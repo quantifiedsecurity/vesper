@@ -20,6 +20,7 @@ use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_a
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::world::{Adt, constructor};
+use @vesper/ffi-lowering::{S, s_new};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper-std/toml::debug::{put_debug_str};
@@ -463,6 +464,19 @@ pub struct M {
     // binder's label: triples of (function index, slot, label symbol).
     slot_labels: ChunkSeq[u64],
     dyn_site: u64,
+    // `vesper run` of a package with `.vsys` imports (foreign.ves): the
+    // libraries' descriptors; whether an unhandled `Ffi$` operation stops
+    // the machine for its caller to answer; and the operation it stopped at.
+    fs: S,
+    // Per library row: its link name `link_names[link_starts[i]..link_starts[i + 1]]`
+    // and whether it is static.
+    link_names: ChunkSeq[u8],
+    link_starts: ChunkSeq[u64],
+    link_static: ChunkSeq[bool],
+    foreign_host: bool,
+    foreign_wait: bool,
+    foreign_effect: u32,
+    foreign_op: u32,
 }
 
 fn fr_zero() -> Fr {
@@ -585,10 +599,36 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         vtab_slots: ChunkSeq::new[u64](),
         slot_labels: ChunkSeq::new[u64](),
         dyn_site: 0,
+        fs: s_new(),
+        link_names: ChunkSeq::new[u8](),
+        link_starts: ChunkSeq::new[u64](),
+        link_static: ChunkSeq::new[bool](),
+        foreign_host: false,
+        foreign_wait: false,
+        foreign_effect: 0,
+        foreign_op: 0,
     }
 }
 
 // ----- text --------------------------------------------------------------------
+
+// The prefix of a library's effect name (`ffi_lowering::EFFECT_PREFIX`).
+pub const FOREIGN_PREFIX: Str = "Ffi$";
+
+// Whether an effect is a library's (`ffi_lowering::is_foreign_effect`).
+pub fn is_foreign_effect(in machine: M, effect: u32) -> bool {
+    let start = machine.ctx.names.start(effect);
+    let want = FOREIGN_PREFIX.as_bytes();
+    if wrapping_sub(machine.ctx.names.end(effect), start) < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if u8_at(in machine.ctx.names.text, add(start, i)) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
 
 pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
     r#out.extend(in text.as_bytes());
@@ -1252,6 +1292,13 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
         return;
     }
     if found == NONE64 {
+        if machine.foreign_host && is_foreign_effect(in machine, effect) {
+            // A library's operation: the caller answers it (foreign.ves).
+            machine.foreign_wait = true;
+            machine.foreign_effect = effect;
+            machine.foreign_op = op_name;
+            return;
+        }
         if !machine.failed {
             machine.failed = true;
             machine.message.clear();
@@ -1808,7 +1855,7 @@ fn index_of(in machine: M, sym: u32) -> u64 {
 }
 
 // The symbol of the text after the last `::` of `sym` (`rsplit("::")`).
-fn short_of(inout machine: M, sym: u32) -> u32 {
+pub fn short_of(inout machine: M, sym: u32) -> u32 {
     let cached = u32_at(in machine.short_syms, w(sym));
     if cached != 0 {
         return wrapping_sub(cached, 1);
@@ -5396,7 +5443,7 @@ pub fn begin_entry(inout machine: M) {
 // A true result denotes a completed or failed entry. The ordinary driver
 // and optional resumable replay share dispatch, fuel and unwinding.
 pub fn entry_step(inout machine: M) -> bool {
-    if machine.failed || machine.declined {
+    if machine.failed || machine.declined || machine.foreign_wait {
         return true;
     }
     if machine.fuel == 0 {
@@ -5422,6 +5469,11 @@ pub fn drive_entry(inout machine: M) {
             break;
         }
     }
+    finish_entry(inout machine);
+}
+
+// The finished entry's value as the message (`Runtime::run`'s `Ok`).
+pub fn finish_entry(inout machine: M) {
     if machine.failed || machine.declined {
         return;
     }
@@ -5953,7 +6005,7 @@ fn write_receiver(inout machine: M, updated: Val) {
 
 // Writes `updated` to the place of argument `index` (`swap` and `replace`):
 // an element view's element, else the argument's bound place.
-fn write_arg_place(inout machine: M, index: u64, updated: Val) {
+pub fn write_arg_place(inout machine: M, index: u64, updated: Val) {
     if machine.failed {
         return;
     }

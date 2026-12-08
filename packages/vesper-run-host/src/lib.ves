@@ -1,0 +1,601 @@
+// @vesper/run-host: the host `vesper run` calls a package's `.vsys`
+// libraries through (#6632, slice 4 of #6504). @vesper/run marshals an
+// operation of an `Ffi$<Library>` effect into a `ForeignCall` (words and
+// buffers); this package binds the library's C symbol and makes the call,
+// as `EvalHost` of src/ffi_lowering/eval_host.rs does with `dlopen` and
+// `dlsym` of src/vsys_commands.rs:
+//
+// - a library the process already links (`c`, `m`, `pthread`, `dl`, and
+//   `System` on macOS) is `dlsym`'d through `RTLD_DEFAULT`; any other link
+//   name is `dlopen`ed from the `--link-search` directories first, then the
+//   system's search path, and stays loaded;
+// - each buffer is copied into `malloc`ed memory, the words that name it get
+//   its address, the function is called with the words through the callback
+//   type of its arity (`Words0`..`Words10`: a C function of integer words),
+//   and the buffers C may write are copied back;
+// - a `CStr` result is copied from the address the function returned.
+//
+// `evaluate_with_host` drives the evaluator: it steps it until it finishes,
+// fails, is declined, or reaches a library's operation.
+
+use @vesper/check-data::util::{add, inc, u64_at, u8_at};
+use @vesper/run::{
+    ForeignCall, M, RunOutput, RUN_DECLINED, RUN_ERROR, RUN_OK, STOP_CALL, answer_foreign_call,
+    begin_foreign, call_is_indirect, call_symbol, fail_foreign, foreign_message, function_name,
+    library_is_static, library_link_name, library_name, result_is_cstr, run_foreign,
+    take_foreign_call, MAX_WORDS
+};
+
+// The link names of the libraries a native process already links.
+const PROCESS_LIBRARIES: Str = "c m pthread dl System";
+// The file name of a library of link name `name` is `lib<name>.so`.
+const LIBRARY_PREFIX: Str = "lib";
+const LIBRARY_SUFFIX: Str = ".so";
+// A directory separator, and the space between link names above.
+const SLASH: u8 = 47;
+const SPACE: u8 = 32;
+
+// A list of strings kept flat: string `i` is `data[starts[i]..ends[i]]`.
+pub struct Strings {
+    data: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+fn strings_new() -> Strings {
+    Strings { data: ChunkSeq::new[u8](), starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() }
+}
+
+impl Strings {
+    fn count(in self) -> u64 {
+        self.starts.len()
+    }
+
+    fn start(in self, i: u64) -> u64 {
+        u64_at(in self.starts, i)
+    }
+
+    fn end(in self, i: u64) -> u64 {
+        u64_at(in self.ends, i)
+    }
+
+    fn push(inout self, in text: Slice[u8]) {
+        self.starts.push(self.data.len());
+        self.data.extend(in text);
+        self.ends.push(self.data.len());
+    }
+}
+
+// The libraries the host has bound: link names and their `dlopen` handles,
+// and the `--link-search` directories.
+pub struct HostState {
+    names: Strings,
+    handles: ChunkSeq[u64],
+    search: Strings,
+}
+
+pub fn host_new() -> HostState {
+    HostState {
+        names: strings_new(),
+        handles: ChunkSeq::new[u64](),
+        search: strings_new(),
+    }
+}
+
+// A directory `--link-search` names, tried before the system's path.
+pub fn add_search_dir(inout host: HostState, in dir: Slice[u8]) {
+    host.search.push(in dir);
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+// Calls the C function at `symbol` of `handle` (or, for a callback type's call, at
+// `address`) with `words`, which are `n` arguments: the raw result and the OS error.
+fn call_words(
+    n: u64,
+    handle: u64,
+    address: u64,
+    in symbol: Slice[u8],
+    in words: Slice[u64]
+) -> Option[(u64, u32)] eff [Ffi[RunHost]] {
+    if n == 0 {
+        let target = if address != 0 {
+            RunHost::words0_at(address)
+        } else {
+            match RunHost::dlsym_words0(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) => Option::Some(RunHost::Words0(f)),
+            Option::None => Option::None,
+        };
+    }
+    if n == 1 {
+        let target = if address != 0 {
+            RunHost::words1_at(address)
+        } else {
+            match RunHost::dlsym_words1(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) => Option::Some(RunHost::Words1(f, word(in words, 0))),
+            Option::None => Option::None,
+        };
+    }
+    if n == 2 {
+        let target = if address != 0 {
+            RunHost::words2_at(address)
+        } else {
+            match RunHost::dlsym_words2(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words2(f, word(in words, 0), word(in words, 1))),
+            Option::None => Option::None,
+        };
+    }
+    if n == 3 {
+        let target = if address != 0 {
+            RunHost::words3_at(address)
+        } else {
+            match RunHost::dlsym_words3(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words3(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    if n == 4 {
+        let target = if address != 0 {
+            RunHost::words4_at(address)
+        } else {
+            match RunHost::dlsym_words4(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words4(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2),
+                    word(in words, 3)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    if n == 5 {
+        let target = if address != 0 {
+            RunHost::words5_at(address)
+        } else {
+            match RunHost::dlsym_words5(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words5(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2),
+                    word(in words, 3),
+                    word(in words, 4)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    if n == 6 {
+        let target = if address != 0 {
+            RunHost::words6_at(address)
+        } else {
+            match RunHost::dlsym_words6(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words6(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2),
+                    word(in words, 3),
+                    word(in words, 4),
+                    word(in words, 5)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    if n == 7 {
+        let target = if address != 0 {
+            RunHost::words7_at(address)
+        } else {
+            match RunHost::dlsym_words7(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words7(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2),
+                    word(in words, 3),
+                    word(in words, 4),
+                    word(in words, 5),
+                    word(in words, 6)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    if n == 8 {
+        let target = if address != 0 {
+            RunHost::words8_at(address)
+        } else {
+            match RunHost::dlsym_words8(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words8(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2),
+                    word(in words, 3),
+                    word(in words, 4),
+                    word(in words, 5),
+                    word(in words, 6),
+                    word(in words, 7)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    if n == 9 {
+        let target = if address != 0 {
+            RunHost::words9_at(address)
+        } else {
+            match RunHost::dlsym_words9(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words9(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2),
+                    word(in words, 3),
+                    word(in words, 4),
+                    word(in words, 5),
+                    word(in words, 6),
+                    word(in words, 7),
+                    word(in words, 8)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    if n == 10 {
+        let target = if address != 0 {
+            RunHost::words10_at(address)
+        } else {
+            match RunHost::dlsym_words10(handle, in symbol) {
+                Result::Ok(f) => f,
+                Result::Err(_) => Option::None,
+            }
+        };
+        return match target {
+            Option::Some(f) =>
+                Option::Some(RunHost::Words10(
+                    f,
+                    word(in words, 0),
+                    word(in words, 1),
+                    word(in words, 2),
+                    word(in words, 3),
+                    word(in words, 4),
+                    word(in words, 5),
+                    word(in words, 6),
+                    word(in words, 7),
+                    word(in words, 8),
+                    word(in words, 9)
+                )),
+            Option::None => Option::None,
+        };
+    }
+    Option::None
+}
+
+// Whether `name` is one of the space-separated `list`.
+fn listed(in name: Slice[u8], in list: Str) -> bool {
+    let bytes = list.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..inc(bytes.len()) {
+        if i == bytes.len() || u8_at_slice(in bytes, i) == SPACE {
+            if wrapping_sub(i, start) == name.len() && bytes[start..i].eq(in name) {
+                return true;
+            }
+            start = inc(i);
+        }
+    }
+    false
+}
+
+fn u8_at_slice(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+// `<dir>/lib<name>.so`, or without the directory.
+fn library_path(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if dir.len() != 0 {
+        path.extend(in dir);
+        path.push(SLASH);
+    }
+    path.extend(in LIBRARY_PREFIX.as_bytes());
+    path.extend(in name);
+    path.extend(in LIBRARY_SUFFIX.as_bytes());
+    path
+}
+
+// The handle `dlsym` looks symbols of the library of link name `name` up
+// in, or the loader's reason.
+fn open_library(
+    inout host: HostState,
+    in name: Slice[u8]
+) -> Result[u64, ChunkSeq[u8]] eff [Ffi[RunHost]] {
+    if listed(in name, in PROCESS_LIBRARIES) {
+        return Result::Ok(RunHost::RTLD_DEFAULT);
+    }
+    for i in 0..host.names.count() {
+        if host.names.data[host.names.start(i)..host.names.end(i)].eq(in name) {
+            return Result::Ok(u64_at(in host.handles, i));
+        }
+    }
+    let mut candidates = strings_new();
+    for i in 0..host.search.count() {
+        let path = library_path(
+            in host.search.data[host.search.start(i)..host.search.end(i)],
+            in name
+        );
+        candidates.push(in path.as_slice());
+    }
+    let bare = library_path(in "".as_bytes(), in name);
+    candidates.push(in bare.as_slice());
+    let mut tried: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..candidates.count() {
+        let from = candidates.start(i);
+        let to = candidates.end(i);
+        let opened = RunHost::dlopen(
+            in candidates.data[from..to],
+            RunHost::RTLD_NOW | RunHost::RTLD_GLOBAL
+        );
+        match opened {
+            Result::Ok(handle) => {
+                if handle != 0 {
+                    host.names.push(in name);
+                    host.handles.push(handle);
+                    return Result::Ok(handle);
+                }
+            },
+            Result::Err(_) => {},
+        }
+        if tried.len() != 0 {
+            tried.extend(in "; ".as_bytes());
+        }
+        tried.extend(in candidates.data[from..to]);
+        tried.extend(in ": dlopen failed".as_bytes());
+    }
+    Result::Err(tried)
+}
+
+// Copies `data` into fresh C memory: its address, or 0.
+fn to_c(in data: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
+    let size = if data.len() == 0 { 1 } else { data.len() };
+    let address = RunHost::malloc(size);
+    if address != 0 && data.len() != 0 {
+        let _ = RunHost::write_bytes(address, in data);
+    }
+    address
+}
+
+// Makes `call`: binds the symbol, copies the buffers out, calls, copies
+// them back. The text of the error when the call cannot be made.
+fn host_call(
+    inout host: HostState,
+    in machine: M,
+    inout call: ForeignCall
+) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let link = library_link_name(in machine, call.lib);
+    let symbol = call_symbol(in machine, call);
+    let indirect = call_is_indirect(in machine, call);
+    let lib_text = library_name(in machine, call.lib);
+    let fun_text = function_name(in machine, call);
+    let mut handle: u64 = 0;
+    if !indirect {
+        // Assembly objects are linked by `vesper build` only.
+        if library_is_static(in machine, call.lib) {
+            why.extend(in "run: library ".as_bytes());
+            why.extend(in lib_text.as_slice());
+            why.extend(
+                in " is provided by the objects of its package, which only `vesper build` links; build an executable instead"
+                    .as_bytes()
+            );
+            return why;
+        }
+        match open_library(inout host, in link.as_slice()) {
+            Result::Ok(h) => handle = h,
+            Result::Err(reason) => {
+                why.extend(in "run: library ".as_bytes());
+                why.extend(in lib_text.as_slice());
+                why.extend(in " links '".as_bytes());
+                why.extend(in link.as_slice());
+                why.extend(in "', which could not be loaded (".as_bytes());
+                why.extend(in reason.as_slice());
+                why.extend(in "); link it into an executable with `vesper build`".as_bytes());
+                return why;
+            },
+        }
+    }
+    // The buffers' C copies, and the words with their addresses.
+    let mut addresses: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..call.buf_starts.len() {
+        addresses.push(to_c(
+            in call.buf_data[u64_at(in call.buf_starts, i)..u64_at(in call.buf_ends, i)]
+        ));
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..call.words.len() {
+        let buffer = u64_at(in call.word_bufs, i);
+        if buffer == NONE_BUFFER {
+            words.push(u64_at(in call.words, i));
+        } else {
+            words.push(u64_at(in addresses, buffer));
+        }
+    }
+    let mut callee: u64 = 0;
+    let mut first: u64 = 0;
+    if indirect {
+        callee = word(in words.as_slice(), 0);
+        first = 1;
+    }
+    let count = wrapping_sub(words.len(), first);
+    let result = call_words(
+        count,
+        handle,
+        callee,
+        in symbol.as_slice(),
+        in words[first..words.len()]
+    );
+    match result {
+        Option::Some((raw, os_error)) => {
+            call.raw = raw;
+            call.os_error = widen_u64(os_error);
+        },
+        Option::None => {
+            why.extend(in "run: ".as_bytes());
+            why.extend(in lib_text.as_slice());
+            why.extend(in "::".as_bytes());
+            why.extend(in fun_text.as_slice());
+            why.extend(in " is not a symbol of the library".as_bytes());
+        },
+    }
+    // C's writes go back to the buffers; a `CStr` result is read now.
+    if why.len() == 0 {
+        for i in 0..call.buf_starts.len() {
+            let written = match call.buf_written.try_get(i) {
+                Option::Some(w) => w,
+                Option::None => false,
+            };
+            if !written {
+                continue;
+            }
+            let start = u64_at(in call.buf_starts, i);
+            let end = u64_at(in call.buf_ends, i);
+            if end != start {
+                let size = wrapping_sub(end, start);
+                let mut back: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                back.resize(size, 0);
+                let _ = RunHost::read_bytes(u64_at(in addresses, i), inout back.as_slice_mut());
+                for k in 0..size {
+                    let ok = call.buf_data.try_set(add(start, k), u8_at(in back, k));
+                }
+            }
+        }
+        if result_is_cstr(in machine, call) {
+            let len = RunHost::string_length(call.raw);
+            call.text.resize(len, 0);
+            if len != 0 {
+                let _ = RunHost::read_bytes(call.raw, inout call.text.as_slice_mut());
+            }
+            call.has_text = true;
+        }
+    }
+    for i in 0..addresses.len() {
+        RunHost::free(u64_at(in addresses, i));
+    }
+    why
+}
+
+// How `FfiError` shows a failure of the evaluator or of a host call.
+const ERROR_PREFIX: Str = "Codegen: ";
+
+// A word that is a plain value, not a buffer's address.
+const NONE_BUFFER: u64 = 18446744073709551615;
+
+// Runs the entry of `bytes` (`@vesper/run`'s input) over `libraries` (the
+// descriptors' words), answering every operation of a library through the
+// host: the status and the text of `evaluate`.
+pub fn evaluate_with_host(
+    in bytes: Slice[u8],
+    in libraries: Slice[u64],
+    inout host: HostState
+) -> RunOutput eff [Ffi[RunHost]] {
+    let mut machine = begin_foreign(in bytes, in libraries);
+    loop {
+        let stop = run_foreign(inout machine);
+        if stop != STOP_CALL {
+            break;
+        }
+        let mut call = take_foreign_call(inout machine);
+        if machine.failed || machine.declined {
+            break;
+        }
+        if !call.refused {
+            let why = host_call(inout host, in machine, inout call);
+            if why.len() != 0 {
+                fail_foreign(inout machine, in why);
+                break;
+            }
+        }
+        answer_foreign_call(inout machine, in call);
+        if machine.failed || machine.declined {
+            break;
+        }
+    }
+    let status = if machine.declined {
+        RUN_DECLINED
+    } else if machine.failed {
+        RUN_ERROR
+    } else {
+        RUN_OK
+    };
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if status == RUN_ERROR {
+        // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
+        // `Codegen: <text>`.
+        message.extend(in ERROR_PREFIX.as_bytes());
+    }
+    let text = foreign_message(in machine);
+    message.extend(in text.as_slice());
+    RunOutput { status: status, message: message }
+}

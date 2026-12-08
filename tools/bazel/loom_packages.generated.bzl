@@ -115,6 +115,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-preludes",
     "packages/vesper-proof-audit",
     "packages/vesper-run",
+    "packages/vesper-run-host",
     "packages/vesper-run-input",
     "packages/vesper-schema-asyncapi",
     "packages/vesper-schema-build",

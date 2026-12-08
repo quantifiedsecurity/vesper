@@ -66,7 +66,17 @@
 use @vesper/check-data::util::{put_text_words};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir::{read_program};
-use self::machine::{M, machine_new, load, read_sites, scan, drive};
+use self::machine::{
+    M, machine_new, load, read_sites, scan, drive, begin_entry, entry_step, finish_entry,
+    clear_entry_arguments
+};
+use self::foreign::{read_libraries};
+pub use self::machine::{M};
+pub use self::foreign::{
+    ForeignCall, LibraryLink, MAX_WORDS, answer_foreign_call, call_is_indirect, call_symbol,
+    fail_foreign, function_name, library_is_static, library_link, library_link_name, library_name,
+    result_is_cstr, take_foreign_call
+};
 use self::replay_entry::{drive_unsigned, drive_boolean, drive_word_args};
 pub use self::replay_entry::MAX_REPLAY_SLICE_ELEMENTS;
 pub use self::machine::{
@@ -159,6 +169,53 @@ pub fn evaluate(in bytes: Slice[u8]) -> RunOutput {
         RUN_OK
     };
     RunOutput { status: status, message: machine.message }
+}
+
+// The evaluation of an entry that reaches the host's libraries (`vesper
+// run` of a package with `.vsys` imports, foreign.ves). `begin_foreign`
+// loads the input and the libraries' descriptors (their words: a count, then
+// per library its handler tier, byte length and canonical descriptor bytes
+// padded to words); `run_foreign` steps the machine until the entry
+// finishes, fails, is declined or reaches a library's operation, which the
+// caller takes with `foreign_call`, makes and answers with `answer_foreign`.
+pub const STOP_DONE: u64 = 0;
+pub const STOP_ERROR: u64 = 1;
+pub const STOP_DECLINED: u64 = 2;
+pub const STOP_CALL: u64 = 3;
+
+pub fn begin_foreign(in bytes: Slice[u8], in libraries: Slice[u64]) -> M {
+    let mut machine = loaded_machine(in bytes);
+    read_libraries(inout machine, in libraries);
+    if !machine.declined {
+        clear_entry_arguments(inout machine);
+        begin_entry(inout machine);
+    }
+    machine
+}
+
+pub fn run_foreign(inout machine: M) -> u64 {
+    loop {
+        if entry_step(inout machine) {
+            break;
+        }
+    }
+    if machine.foreign_wait {
+        return STOP_CALL;
+    }
+    if machine.declined {
+        return STOP_DECLINED;
+    }
+    if machine.failed {
+        return STOP_ERROR;
+    }
+    finish_entry(inout machine);
+    STOP_DONE
+}
+
+pub fn foreign_message(in machine: M) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in machine.message.as_slice());
+    message
 }
 
 pub fn run_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {

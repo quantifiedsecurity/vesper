@@ -662,6 +662,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the JSON document reader and writer of @vesper/lsp-proof-run, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
     ),
     (
+        "vesper-run-host",
+        "`@vesper/run`'s dlopen host for `vesper run` of packages with `.vsys` imports (#6632), not yet linked into the CLI (that waits on the Bridge lowering, slice 1b of #6504): tests/self_host_run_vsys.rs JIT-compiles it over libc and compares it with the Rust evaluator's `EvalHost`",
+    ),
+    (
         "vesper-run-input",
         "@vesper/run's input built from the source, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
     ),
