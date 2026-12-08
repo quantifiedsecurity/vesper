@@ -5223,6 +5223,10 @@ fn overlapping_canonical_impls_match_rust_or_decline() {
 /// row tail may provide the effect through it: declined).
 const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
     (
+        "struct Shared { hits: Atomic[u64] }\neffect Log { fn log(x: u64); }\nfn body(in s: Shared, i: u64) eff [Log] { Log::log(i) }\nfn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, body); 0 }",
+        false,
+    ),
+    (
         "fn effectful() eff [Fail[i64]] {} fn main() { effectful(); }",
         true,
     ),
@@ -5246,6 +5250,13 @@ const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
         "fn effectful() eff [Fail[i64]] {} fn main() eff [Fail[i64]] { effectful(); }",
         false,
     ),
+    // Failing operations report in the order of Rust's walk.
+    ("fn f(a: i64, b: i64) -> i64 { let c = a + b; c + a }", true),
+    ("fn f(a: u64, b: u64) -> u64 { a / b + a + b }", true),
+    ("fn f(a: u64, b: u64) -> u64 { (a + b) / (a - b) }", true),
+    // With another error the function is checked again, and each failing
+    // operation reports where it is typed (`failure_here`).
+    ("fn f(a: u64, b: u64) -> bool { a / b }", true),
 ];
 
 #[test]

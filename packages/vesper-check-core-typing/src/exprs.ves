@@ -562,6 +562,10 @@ pub struct Ck {
     // Nonzero inside the right operand of `false && _` or `true || _`, where
     // Rust's `dead` silences effect requirements.
     dead: u64,
+    // The span of the call or operation whose effects `require_effect` is
+    // following (`NONE64` outside one): where Rust reports E0401.
+    effect_start: u64,
+    effect_end: u64,
     // Set when a `ChunkSeq` place was passed where a shared `Slice` is
     // expected (`shared_sequence_view`): Rust rewrites the module to borrow
     // the whole slice and checks that again (`Checker::view_args`).
@@ -754,6 +758,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         verification_region_returns: false,
         value_callee: false,
         dead: 0,
+        effect_start: NONE64,
+        effect_end: NONE64,
         view_rewrite: false,
         early_try: false,
         loop_floor: 0,
@@ -4147,6 +4153,14 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
 // the body finds (opfacts.ves): `Fail[RuntimeError]` and
 // `Fail[ArithOverflow]`.
 fn failure_effects(inout ck: Ck, ex: Ex) {
+    ck.effect_start = ex.start;
+    ck.effect_end = ex.end;
+    failure_requests(inout ck, ex);
+    ck.effect_start = NONE64;
+    ck.effect_end = NONE64;
+}
+
+fn failure_requests(inout ck: Ck, ex: Ex) {
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if op_fails(inout ck.facts, ex.start, ex.end, true) {
         let error_sym = ck.ctx.names.intern(in RUNTIME_ERROR.as_bytes());
@@ -4285,7 +4299,11 @@ pub fn require_effect(inout ck: Ck, request: Inst) {
     if found != NONE64 {
         resolved(inout ck, request, found);
     } else if depth == 0 {
-        unhandled(inout ck, request);
+        if ck.effect_start == NONE64 {
+            unhandled(inout ck, request);
+        } else {
+            unhandled_at(inout ck, request, ck.effect_start, ck.effect_end);
+        }
     }
     let effect = if found != NONE64 {
         let cap = cap_at(in ck, found);
@@ -5505,7 +5523,11 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 arg_count: eff.n
             };
             if followed {
+                ck.effect_start = ex.start;
+                ck.effect_end = ex.end;
                 require_effect(inout ck, request);
+                ck.effect_start = NONE64;
+                ck.effect_end = NONE64;
             } else {
                 require_value_effect(inout ck, request, ex);
             }
@@ -6286,7 +6308,11 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
         return hole;
     }
     if ck.frames.len() != 0 || handler_observing(in ck) {
+        ck.effect_start = ex.start;
+        ck.effect_end = ex.end;
         callee_effects(inout ck, sig, in vars);
+        ck.effect_start = NONE64;
+        ck.effect_end = NONE64;
     } else {
         let mut capability: ChunkSeq[u8] = ChunkSeq::new[u8]();
         for i in 0..w(sig.inst_count) {

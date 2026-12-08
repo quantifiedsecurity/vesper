@@ -649,12 +649,14 @@ fn atomic_sources() -> Vec<(String, String)> {
 }
 
 /// Generated programs whose atomics text must come from the Vesper input
-/// on every mutant: the count measured when the test was written (21 of
-/// 25; core typing reports the other four: an order annotation on a
-/// `u64`, `inout` worker data or body, and a generic worker body).
-const GENERATED_MATCH_FLOOR: usize = 21;
+/// on every mutant: the count measured when the test was written (20 of
+/// 25; core typing reports the other five: an order annotation on a
+/// `u64`, `inout` worker data or body, a generic worker body, and an
+/// effectful worker body, whose `Log` row Rust reports as E0401 at the
+/// call and core typing now answers the same).
+const GENERATED_MATCH_FLOOR: usize = 20;
 /// The diagnostic lines the generated programs' mutants must make fire.
-const GENERATED_LINE_FLOOR: usize = 11310;
+const GENERATED_LINE_FLOOR: usize = 11278;
 /// The diagnostic codes the generated programs' mutants must make fire:
 /// every `check_world` rule and `check_program`'s private cell.
 const FIRED_CODES: [&str; 5] = ["E0820", "E0821", "E0822", "E0823", "E0824"];

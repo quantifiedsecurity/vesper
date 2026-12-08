@@ -202,7 +202,7 @@ pub fn callee_rows_unported(
     in vars: Vars
 ) {
     if sig.row_tail != 0 {
-        bound_row_unported(inout ck, sig, in vars);
+        bound_row_unported(inout ck, sig, call, in vars);
     }
     for i in 0..w(sig.inst_count) {
         if u8_at(in capability, i) != 0 {
@@ -229,10 +229,18 @@ pub fn callee_rows_unported(
                 arg_count: written.arg_count
             };
             let outcome = row_outcome(inout ck, request);
-            if outcome == ROW_MISMATCH {
+            // The order of a row variable's instances among the callee's
+            // own is not followed: those rows stay a `U` row.
+            if outcome != ROW_PROVIDED && sig.row_tail != 0 {
+                put_row(inout ck, request.name);
+            } else if outcome == ROW_MISMATCH {
                 mismatch(inout ck, request, call);
             } else if outcome == ROW_MISSING {
-                missing(inout ck, request, call);
+                if written.label == 0 {
+                    missing(inout ck, request, call);
+                } else {
+                    put_row(inout ck, request.name);
+                }
             }
         } else if !declared(inout ck, written) || ambiguous_by_mode(in ck, written) {
             put_row(inout ck, written.name);
@@ -248,7 +256,7 @@ pub fn callee_rows_unported(
 // labeled with an alias this chain does not know are Rust's E0406 or a
 // capability it does not follow: the `U` row. An instance labeled with a
 // capability of the checked function is provided by its declaration.
-fn bound_row_unported(inout ck: Ck, sig: FnSig, in vars: Vars) {
+fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
     let bound = vars.get(wrapping_sub(sig.row_tail, 1));
     // A row variable the call binds to nothing is the checked function's own
     // when it spells the same name: `apply` observes it as the function's
@@ -292,8 +300,27 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, in vars: Vars) {
         } else {
             accepted(inout ck, request)
         };
-        if !provided {
+        if provided {
+            continue;
+        }
+        if label != 0 {
             put_row(inout ck, request.name);
+            continue;
+        }
+        // An unlabeled request (or one with a latent label, which Rust
+        // prints whole): E0400 when a capability of the effect has other
+        // arguments, E0401 when the row has none.
+        let outcome = row_outcome(inout ck, request);
+        if outcome == ROW_MISMATCH {
+            mismatch(inout ck, request, call);
+        } else {
+            let written = Inst {
+                name: eff.name,
+                label: eff.label,
+                arg_start: start,
+                arg_count: eff.n
+            };
+            unhandled_at(inout ck, written, call.start, call.end);
         }
     }
 }
@@ -439,43 +466,42 @@ pub fn followed(in ck: Ck, start: u64, end: u64) -> bool {
     false
 }
 
-// Whether a failing operation of the walk's `rows` (start and end pairs, of
-// `P` rows when `partial`, else of `O` rows) is unhandled at the top of the
-// function: its `Fail` is declared by no row and it is outside every closure
-// and handler. Rust reports each one where it types the operation
-// (`failure_here`), so a function with other errors is checked again to
-// order the rows.
-pub fn failure_pending(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) -> bool {
-    let error = if partial {
-        RUNTIME_ERROR
-    } else {
-        ARITH_OVERFLOW
-    };
-    if rows.len() == 0 || declares_fail(inout ck, error) {
-        return false;
-    }
-    for i in 0..rows.len() >> SPAN_SHIFT {
-        let record = wrapping_mul(i, SPAN_WIDTH);
-        let start = u64_at(in rows, add(record, SPAN_START));
-        let end = u64_at(in rows, add(record, SPAN_END));
-        if !followed(in ck, start, end) {
-            return true;
-        }
-    }
-    false
+// A failing operation of `failure_rows`: its span, and whether it is a
+// `Fail[RuntimeError]` one (`primitive_failure` runs before
+// `overflow_failure` on the same operation).
+copy struct FailingOp {
+    start: u64,
+    end: u64,
+    overflow: bool,
 }
 
-// The function's failing operations (`rows`, as in `failure_pending`): each
-// requires `Fail[RuntimeError]` or `Fail[ArithOverflow]`, which core typing
-// follows inside a closure or a handler, and at the top of a function
-// with other errors (`failure_here`). Reports the rest, in order.
-pub fn failure_rows(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) {
-    let error = if partial {
-        RUNTIME_ERROR
-    } else {
+// Whether `a` comes before `b` in the order Rust's walk reports them:
+// operands before the operation (end ascending, the inner of two operations
+// that end together first), then partial before overflow.
+fn op_first(a: FailingOp, b: FailingOp) -> bool {
+    if a.end != b.end {
+        return a.end < b.end;
+    }
+    if a.start != b.start {
+        return a.start > b.start;
+    }
+    ! a.overflow && b.overflow
+}
+
+// The unhandled failing operations among `rows` (start and end pairs of the
+// kind `overflow`), unless the function declares `Fail` of that error.
+fn collect_ops(
+    inout ck: Ck,
+    in rows: ChunkSeq[u64],
+    overflow: bool,
+    inout ops: ChunkSeq[FailingOp]
+) {
+    let error = if overflow {
         ARITH_OVERFLOW
+    } else {
+        RUNTIME_ERROR
     };
-    if ck.inline_failures || rows.len() == 0 || declares_fail(inout ck, error) {
+    if rows.len() == 0 || declares_fail(inout ck, error) {
         return;
     }
     for i in 0..rows.len() >> SPAN_SHIFT {
@@ -483,9 +509,21 @@ pub fn failure_rows(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) {
         let start = u64_at(in rows, add(record, SPAN_START));
         let end = u64_at(in rows, add(record, SPAN_END));
         if !followed(in ck, start, end) {
-            report_error(inout ck, UNHANDLED_FAIL, start, end);
+            ops.push(FailingOp { start: start, end: end, overflow: overflow });
         }
     }
+}
+
+// Whether a failing operation of the walk's `rows` (start and end pairs, of
+// `P` rows when `partial`, else of `O` rows) is unhandled at the top of the
+// function: its `Fail` is declared by no row and it is outside every closure
+// and handler. Rust reports each one where it types the operation
+// (`failure_here`), so a function with other errors is checked again to
+// order the rows.
+pub fn failure_pending(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) -> bool {
+    let mut ops: ChunkSeq[FailingOp] = ChunkSeq::new[FailingOp]();
+    collect_ops(inout ck, in rows, !partial, inout ops);
+    ops.len() != 0
 }
 
 // `primitive_failure` and `overflow_failure` at the top of a function: Rust's
@@ -505,4 +543,68 @@ pub fn failure_here(inout ck: Ck, ex: Ex) {
             report_error(inout ck, UNHANDLED_FAIL, ex.start, ex.end);
         }
     }
+}
+
+// The function's failing operations (`partial` and `overflow`, start and end
+// pairs of the `P` and `O` rows): each requires `Fail[RuntimeError]` or
+// `Fail[ArithOverflow]`, which core typing follows only inside a closure or
+// a handler, and at the top of a function with other errors, which is
+// checked again to report them as it types them (`failure_here`). Rust
+// reports each as the walk reaches it, so the rest go in that order.
+pub fn failure_rows(inout ck: Ck, in partial: ChunkSeq[u64], in overflow: ChunkSeq[u64]) {
+    if ck.inline_failures {
+        return;
+    }
+    let mut ops: ChunkSeq[FailingOp] = ChunkSeq::new[FailingOp]();
+    collect_ops(inout ck, in partial, false, inout ops);
+    collect_ops(inout ck, in overflow, true, inout ops);
+    if ops.len() == 0 {
+        return;
+    }
+    // Each operation's rank is how many come before it (a function has few
+    // failing operations, so the quadratic count is fine; equal operations
+    // keep their order).
+    let fail_name = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
+    let mut ranks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ops.len() {
+        let mut rank: u64 = 0;
+        for j in 0..ops.len() {
+            if i == j {
+                continue;
+            }
+            if op_before(in ops, j, i) {
+                rank = wrapping_add(rank, 1);
+            }
+        }
+        ranks.push(rank);
+    }
+    for rank in 0..ops.len() {
+        for i in 0..ops.len() {
+            if u64_at(in ranks, i) != rank {
+                continue;
+            }
+            match ops.try_get(i) {
+                Option::Some(op) =>
+                    fail(inout ck, UNHANDLED_PLAIN, w(fail_name), 0, 0, op.start, op.end),
+                Option::None => {},
+            }
+        }
+    }
+}
+
+// Whether the operation `j` is reported before the operation `i`; equal
+// operations by index.
+fn op_before(in ops: ChunkSeq[FailingOp], j: u64, i: u64) -> bool {
+    let a = match ops.try_get(j) {
+        Option::Some(o) => o,
+        Option::None => return false,
+    };
+    let b = match ops.try_get(i) {
+        Option::Some(o) => o,
+        Option::None => return false,
+    };
+    if a.end == b.end && a.start == b.start && a.overflow == b.overflow {
+        return j < i;
+    }
+    op_first(a, b)
 }
