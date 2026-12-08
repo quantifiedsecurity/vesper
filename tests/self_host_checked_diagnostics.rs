@@ -605,6 +605,107 @@ const SEQ_FOR_SOURCES: &[(&str, bool)] = &[
 
 const MIN_SEQ_FOR_CERTIFIED: usize = 5;
 
+/// `for x in a` over an array place or literal and `for x in v[a..b]` over a
+/// view of a sequence place, with copy elements. Each case is (source, Rust
+/// accepts it): an accepted source must certify, a rejected one must match
+/// Rust or decline.
+const ARRAY_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in [1u64, 2u64, 3u64] { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, x); } for y in a { t = wrapping_add(t, y); } wrapping_add(t, widen_u64(a.len())) }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for p in [(1u64, 2u64), (3u64, 4u64)] { let (a, b) = p; t = wrapping_add(t, wrapping_add(a, b)); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v[1..3] { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v[1..v.len()] { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    // The body reads the iterated place: Rust accepts it, the proof declines.
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, wrapping_add(x, widen_u64(a.len()))); } t }",
+        false,
+    ),
+    // The body writes the iterated place or a sequence it views (E0301).
+    (
+        "fn total() -> u64 { let mut a: [u64; 3] = [1, 2, 3]; for x in a { a[0] = x; } 0 }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v[0..1] { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v[0..v.len()] { v.clear(); } }",
+        false,
+    ),
+    // Unsuffixed literals take their kind from the uses (not typed yet).
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in [1, 2, 3] { t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    // Not an array: a tuple of two types (E0213).
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in (1u64, true) { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    // An interval of an array (E1525).
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a[0..2] { t = wrapping_add(t, x); } t }",
+        false,
+    ),
+];
+
+const MIN_ARRAY_FOR_CERTIFIED: usize = 6;
+
+#[test]
+fn array_and_view_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in ARRAY_FOR_SOURCES.iter().enumerate() {
+        let name = format!("array for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("array and view for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_ARRAY_FOR_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();

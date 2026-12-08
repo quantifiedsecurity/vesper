@@ -246,9 +246,25 @@ pub fn mode_at(inout ck: Ck, ty: u32, scope: u64) -> u8 {
     checked_mode_at(inout ck, ty, scope)
 }
 
+// The element type of an array (a non-empty tuple of one type), or NONE32.
+fn array_elem(in ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Tuple || node.n == 0 {
+        return NONE32;
+    }
+    let first = ck.ctx.types.arg(ty, 0);
+    for i in 1..widen_u64(node.n) {
+        if ck.ctx.types.arg(ty, i) != first {
+            return NONE32;
+        }
+    }
+    first
+}
+
 // Core typing accepts a non-range iterable only for a shared slice
-// parameter or an interval of it, with copy elements. The loop borrows
-// the iterable and binds an owned copy of each element.
+// parameter or an interval of it, a sequence or array place, with copy
+// elements. The loop borrows the iterable and binds an owned copy of each
+// element.
 pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
     let iter = ck.ex(e);
     let base = if iter.kind == E_INDEX && iter.y != 0 {
@@ -264,7 +280,11 @@ pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
         return false;
     }
     let node = ck.ctx.types.node(ty);
-    // A sequence is iterated only as a whole place (`for x in v`).
+    // A sequence or array is iterated only as a whole place (`for x in v`).
+    if iter.kind == E_NAME && node.kind == TyKind::Tuple {
+        let element = array_elem(in ck, ty);
+        return element != NONE32 && mode_at(inout ck, element, iter.start) == TyMode::Copy;
+    }
     let seq = node.name == ck.ctx.world.k.chunk_seq && iter.kind == E_NAME;
     node.kind == TyKind::Named
         && (node.name == ck.ctx.world.k.slice || seq)
@@ -272,16 +292,40 @@ pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
         && mode_at(inout ck, ck.ctx.types.arg(ty, 0), iter.start) == TyMode::Copy
 }
 
-// Whether `e` iterates a sequence place: the body may read it but Rust
-// rejects a write, `inout` loan or move of it (E0301), so the proof
+// Whether `e` iterates a sequence or array place: the body may read it but
+// Rust rejects a write, `inout` loan or move of it (E0301), so the proof
 // declines when the body names it at all.
 pub fn seq_place_iter(inout ck: Ck, e: u32) -> bool {
     let iter = ck.ex(e);
-    if iter.kind != E_NAME || !copy_slice_iter(inout ck, e) {
+    if !copy_slice_iter(inout ck, e) {
+        return false;
+    }
+    // A view of a sequence or array place (`v[a..b]`) lends the place.
+    if iter.kind == E_INDEX {
+        let base = ex_type(in ck, iter.x);
+        if base == NONE32 {
+            return false;
+        }
+        let node = ck.ctx.types.node(base);
+        return node.kind == TyKind::Tuple || node.name == ck.ctx.world.k.chunk_seq;
+    }
+    let node = ck.ctx.types.node(ex_type(in ck, e));
+    node.kind == TyKind::Tuple || node.name == ck.ctx.world.k.chunk_seq
+}
+
+// Whether `e` is an array literal of copy elements: evaluated once into a
+// hidden binding the loop owns (`Plan::Array { place: false }`).
+pub fn array_literal_iter(inout ck: Ck, e: u32) -> bool {
+    let iter = ck.ex(e);
+    if iter.kind != E_TUPLE || iter.n == 0 {
         return false;
     }
     let ty = ex_type(in ck, e);
-    ck.ctx.types.node(ty).name == ck.ctx.world.k.chunk_seq
+    if ty == NONE32 {
+        return false;
+    }
+    let element = array_elem(in ck, ty);
+    element != NONE32 && mode_at(inout ck, element, iter.start) == TyMode::Copy
 }
 
 // The binding a place expression starts from (`x` of `x.f[i]`), or NONE32.
@@ -2220,7 +2264,8 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         // binding for it is owed afterwards, so a linear stream's loop must
         // run to exhaustion (no `break` or `return` leaves it early).
         let stream = streams_iter(in ck, iter.start);
-        if !range && !stream && !copy_slice_iter(inout ck, ex.x) {
+        let literal = array_literal_iter(inout ck, ex.x);
+        if !range && !stream && !literal && !copy_slice_iter(inout ck, ex.x) {
             st.ok = false;
             return;
         }
@@ -2231,7 +2276,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             st.ok = false;
             return;
         }
-        walk(inout ck, inout st, ex.x, range || stream);
+        walk(inout ck, inout st, ex.x, range || stream || literal);
         loop_body(inout ck, inout st, ex, ex.z, ex.y, stream);
     } else if k == E_TRY {
         walk(inout ck, inout st, ex.x, true);

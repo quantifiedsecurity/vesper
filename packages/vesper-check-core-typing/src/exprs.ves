@@ -34,7 +34,7 @@ use self::methods::{
     inherent_index, is_qualified, is_str, is_string, peek_type, receiver_type, seq_method, seq_new,
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
     byte_string_type, conversion_call, conversion_expr, conversion_of, is_conversion,
-    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, seq_elem, is_slice,
+    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, slice_of, seq_elem, is_slice,
     shared_sequence_view, sequence_view_pass, str_bytes_view
 };
 use self::vectors::{vector_call};
@@ -4923,6 +4923,25 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     } else {
         iter
     };
+    // An array literal is evaluated once into a hidden binding the loop
+    // owns (`Plan::Array { place: false }`); its elements must be copy and
+    // of one resolved type.
+    if iter.kind == E_TUPLE && iter.n > 0 {
+        let actual = expr(inout ck, ex.x);
+        let element = if ck.skip {
+            NONE32
+        } else {
+            array_element(in ck, actual)
+        };
+        if element == NONE32
+            || unresolved(in ck.ctx.types, element)
+            || mode(inout ck, element) != TyMode::Copy
+        {
+            ck.skip = true;
+            return hole;
+        }
+        return for_body(inout ck, ex, element);
+    }
     let slot = if base.kind == E_NAME {
         lookup(in ck, base.x)
     } else {
@@ -4933,20 +4952,33 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         return hole;
     }
     let b = binding(in ck, slot);
-    // A sequence binding is iterated in place, by index, whatever its pass
-    // (`Plan::Seq { place: true }`); a slice must be an `in` parameter.
-    let seq_place = iter.kind == E_NAME && is_seq(in ck, b.ty);
+    // A sequence or array binding is iterated in place, by index, whatever
+    // its pass (`Plan::Seq`/`Plan::Array { place: true }`); a slice must be
+    // an `in` parameter.
+    // `v[a..b]` of a sequence place is a view of it (`Plan::View`).
+    let interval = iter.kind == E_INDEX && iter.y != 0;
+    let seq_place = (iter.kind == E_NAME || (interval && is_seq(in ck, b.ty)))
+        && (is_seq(in ck, b.ty) || array_element(in ck, b.ty) != NONE32);
     if !seq_place && (b.pass != P_IN || b.pat != NONE32 || !is_slice(in ck, b.ty)) {
         ck.skip = true;
         return hole;
     }
-    let element = seq_elem(in ck, b.ty);
+    let element = if seq_place && !is_seq(in ck, b.ty) {
+        array_element(in ck, b.ty)
+    } else {
+        seq_elem(in ck, b.ty)
+    };
     if mode(inout ck, element) != TyMode::Copy || unresolved(in ck.ctx.types, element) {
         ck.skip = true;
         return hole;
     }
     let actual = expr(inout ck, ex.x);
-    if ck.skip || actual != b.ty {
+    let expected = if interval && seq_place {
+        slice_of(inout ck, element)
+    } else {
+        b.ty
+    };
+    if ck.skip || actual != expected {
         ck.skip = true;
         return hole;
     }
