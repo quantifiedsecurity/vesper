@@ -1,0 +1,1008 @@
+// `std::path` on Windows, as strings: the part of `PathBuf` and `Path` the
+// package loader (src/packages.rs) uses for a dependency's directory and
+// the path it shows, so the driver's read answers exactly as Rust's loader
+// does on a Windows host (#6541). The code follows the standard library
+// (library/std/src/path.rs and sys/path/windows_prefix.rs): `parse_prefix`,
+// `Components` (front iteration), `Path::has_root`, `Path::is_absolute`,
+// `Path::parent`, `PathBuf::push` (`Path::join`) and `normalize` of the
+// loader. A path is its bytes (UTF-8); a component is a (kind, start, end)
+// span of them. The tests run the standard library's own cases
+// (library/std/tests/path.rs, `test_decompositions_windows`, `test_push` and
+// `test_pop`), so they run on any host.
+
+// The prefix kinds (`std::path::Prefix`); `PREFIX_NONE` is no prefix.
+pub const PREFIX_NONE: u64 = 0;
+pub const PREFIX_VERBATIM: u64 = 1;
+pub const PREFIX_VERBATIM_UNC: u64 = 2;
+pub const PREFIX_VERBATIM_DISK: u64 = 3;
+pub const PREFIX_DEVICE_NS: u64 = 4;
+pub const PREFIX_UNC: u64 = 5;
+pub const PREFIX_DISK: u64 = 6;
+
+// The kinds of `std::path::Component`.
+pub const COMPONENT_PREFIX: u64 = 0;
+pub const COMPONENT_ROOT: u64 = 1;
+pub const COMPONENT_CUR: u64 = 2;
+pub const COMPONENT_PARENT: u64 = 3;
+pub const COMPONENT_NORMAL: u64 = 4;
+// A component's words in a component list: kind, start and end.
+pub const COMPONENT_WORDS: u64 = 3;
+const COMPONENT_START: u64 = 1;
+const COMPONENT_END: u64 = 2;
+
+const BACKSLASH: u8 = 92;
+const SLASH: u8 = 47;
+const COLON: u8 = 58;
+const DOT: u8 = 46;
+const QUESTION: u8 = 63;
+const NUL: u8 = 0;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+
+// `PrefixParser<8>`: only a path's first eight bytes are read for the
+// markers (`\\`, `?\`, `UNC\`, `.\`), with `/` taken as `\`.
+const MARKER_SCAN: u64 = 8;
+const DOUBLE_SEPARATOR_LEN: u64 = 2;
+// `\\?\` and `\\.\`.
+const DEVICE_MARKER_LEN: u64 = 4;
+// `\\?\UNC\`.
+const VERBATIM_UNC_MARKER_LEN: u64 = 8;
+// `\\?\C:`.
+const VERBATIM_DISK_LEN: u64 = 6;
+const DISK_LEN: u64 = 2;
+// A UNC prefix's separator between the server and the share.
+const SHARE_SEPARATOR_LEN: u64 = 1;
+
+pub copy struct WinPrefix {
+    kind: u64,
+    len: u64
+}
+
+fn at(in p: Slice[u8], i: u64) -> u8 {
+    match p.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => NUL,
+    }
+}
+
+// `is_sep_byte` of Windows.
+fn is_sep(c: u8) -> bool {
+    c == SLASH || c == BACKSLASH
+}
+
+// `is_verbatim_sep`.
+fn is_verbatim_sep(c: u8) -> bool {
+    c == BACKSLASH
+}
+
+// The byte `PrefixParser` sees at `i`.
+fn marker_at(in p: Slice[u8], i: u64) -> u8 {
+    if i >= MARKER_SCAN || i >= p.len() {
+        return NUL;
+    }
+    let c = at(in p, i);
+    if c == SLASH { BACKSLASH } else { c }
+}
+
+// Whether the markers at `from` are `marker`.
+fn marker_is(in p: Slice[u8], from: u64, in marker: Slice[u8]) -> bool {
+    for k in 0..marker.len() {
+        if marker_at(in p, wrapping_add(from, k)) != at(in marker, k) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_ascii_letter(c: u8) -> bool {
+    (c >= UPPER_A && c <= UPPER_Z) || (c >= LOWER_A && c <= LOWER_Z)
+}
+
+// `parse_drive`: `X:` first.
+fn is_drive(in p: Slice[u8], from: u64) -> bool {
+    is_ascii_letter(at(in p, from)) && at(in p, wrapping_add(from, 1)) == COLON
+}
+
+// `parse_drive_exact`: `X:` alone, or before a verbatim separator.
+fn is_drive_exact(in p: Slice[u8], from: u64) -> bool {
+    let third = wrapping_add(from, DISK_LEN);
+    let ends = third >= p.len() || is_verbatim_sep(at(in p, third));
+    ends && is_drive(in p, from)
+}
+
+// `parse_next_component`: the end of the component at `from` (its first
+// separator, or the end of the path).
+fn component_end(in p: Slice[u8], from: u64, verbatim: bool) -> u64 {
+    let mut i = from;
+    loop {
+        if i >= p.len() {
+            return p.len();
+        }
+        let c = at(in p, i);
+        if (verbatim && is_verbatim_sep(c)) || (!verbatim && is_sep(c)) {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Where the component after the one ending at `end` starts.
+fn after_component(in p: Slice[u8], end: u64) -> u64 {
+    if end >= p.len() {
+        p.len()
+    } else {
+        wrapping_add(end, 1)
+    }
+}
+
+// A UNC prefix's length after its marker: the server, then the share.
+fn unc_len(marker: u64, server: u64, share: u64) -> u64 {
+    let mut n = wrapping_add(marker, server);
+    if share > 0 {
+        n = wrapping_add(n, wrapping_add(SHARE_SEPARATOR_LEN, share));
+    }
+    n
+}
+
+// `parse_prefix`.
+pub fn win_parse_prefix(in p: Slice[u8]) -> WinPrefix {
+    let none = WinPrefix { kind: PREFIX_NONE, len: 0 };
+    if !marker_is(in p, 0, in "\\\\".as_bytes()) {
+        if is_drive(in p, 0) {
+            return WinPrefix { kind: PREFIX_DISK, len: DISK_LEN };
+        }
+        return none;
+    }
+    // A verbatim path read with a `/` in its marker is another prefix.
+    let verbatim = marker_is(in p, DOUBLE_SEPARATOR_LEN, in "?\\".as_bytes())
+        && !contains_slash(in p, DEVICE_MARKER_LEN);
+    if verbatim {
+        if marker_is(in p, DEVICE_MARKER_LEN, in "UNC\\".as_bytes()) {
+            let server_end = component_end(in p, VERBATIM_UNC_MARKER_LEN, true);
+            let share_start = after_component(in p, server_end);
+            let share_end = component_end(in p, share_start, true);
+            let server = wrapping_sub(server_end, VERBATIM_UNC_MARKER_LEN);
+            let share = if server_end >= p.len() {
+                0
+            } else {
+                wrapping_sub(share_end, share_start)
+            };
+            return WinPrefix {
+                kind: PREFIX_VERBATIM_UNC,
+                len: unc_len(VERBATIM_UNC_MARKER_LEN, server, share)
+            };
+        }
+        if is_drive_exact(in p, DEVICE_MARKER_LEN) {
+            return WinPrefix { kind: PREFIX_VERBATIM_DISK, len: VERBATIM_DISK_LEN };
+        }
+        let end = component_end(in p, DEVICE_MARKER_LEN, true);
+        return WinPrefix { kind: PREFIX_VERBATIM, len: end };
+    }
+    if marker_is(in p, DOUBLE_SEPARATOR_LEN, in ".\\".as_bytes()) {
+        let end = component_end(in p, DEVICE_MARKER_LEN, false);
+        return WinPrefix { kind: PREFIX_DEVICE_NS, len: end };
+    }
+    let server_end = component_end(in p, DOUBLE_SEPARATOR_LEN, false);
+    let share_start = after_component(in p, server_end);
+    let share_end = component_end(in p, share_start, false);
+    let server = wrapping_sub(server_end, DOUBLE_SEPARATOR_LEN);
+    let share = if server_end >= p.len() {
+        0
+    } else {
+        wrapping_sub(share_end, share_start)
+    };
+    if server > 0 && share > 0 {
+        return WinPrefix { kind: PREFIX_UNC, len: unc_len(DOUBLE_SEPARATOR_LEN, server, share) };
+    }
+    none
+}
+
+// Whether a `/` is among the first `n` bytes.
+fn contains_slash(in p: Slice[u8], n: u64) -> bool {
+    for i in 0..n {
+        if at(in p, i) == SLASH {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_verbatim_kind(kind: u64) -> bool {
+    kind == PREFIX_VERBATIM || kind == PREFIX_VERBATIM_UNC || kind == PREFIX_VERBATIM_DISK
+}
+
+// `WinPrefix::has_implicit_root`: every prefix but a drive.
+fn has_implicit_root(kind: u64) -> bool {
+    kind != PREFIX_NONE && kind != PREFIX_DISK
+}
+
+fn put_component(inout c: ChunkSeq[u64], kind: u64, start: u64, end: u64) {
+    c.push(kind);
+    c.push(start);
+    c.push(end);
+}
+
+fn word(in c: Slice[u64], i: u64) -> u64 {
+    match c.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// `Components` of `p`, front to back, as (kind, start, end) words. The root
+// of a prefix that has an implicit one (`\\server\share`) has an empty span.
+pub fn win_components(in p: Slice[u8]) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let prefix = win_parse_prefix(in p);
+    let verbatim = is_verbatim_kind(prefix.kind);
+    let mut i = prefix.len;
+    if prefix.len > 0 {
+        put_component(inout r#out, COMPONENT_PREFIX, 0, prefix.len);
+    }
+    // The start directory: a physical root, an implicit one, or `.`.
+    if i < p.len() && is_sep(at(in p, i)) {
+        put_component(inout r#out, COMPONENT_ROOT, i, wrapping_add(i, 1));
+        i = wrapping_add(i, 1);
+    } else if prefix.kind != PREFIX_NONE {
+        if has_implicit_root(prefix.kind) && !verbatim {
+            put_component(inout r#out, COMPONENT_ROOT, i, i);
+        }
+    } else if at(in p, i) == DOT
+        && (wrapping_add(i, 1) >= p.len() || is_sep(at(in p, wrapping_add(i, 1))))
+    {
+        put_component(inout r#out, COMPONENT_CUR, i, wrapping_add(i, 1));
+        i = wrapping_add(i, 1);
+    }
+    // The body.
+    loop {
+        if i >= p.len() {
+            break;
+        }
+        let end = component_end(in p, i, verbatim);
+        let width = wrapping_sub(end, i);
+        if width == 1 && at(in p, i) == DOT {
+            if verbatim {
+                put_component(inout r#out, COMPONENT_CUR, i, end);
+            }
+        } else if width == DISK_LEN && at(in p, i) == DOT && at(in p, wrapping_add(i, 1)) == DOT {
+            put_component(inout r#out, COMPONENT_PARENT, i, end);
+        } else if width > 0 {
+            put_component(inout r#out, COMPONENT_NORMAL, i, end);
+        }
+        i = after_component(in p, end);
+    }
+    r#out
+}
+
+// `Path::has_root`.
+pub fn win_has_root(in p: Slice[u8]) -> bool {
+    let prefix = win_parse_prefix(in p);
+    (prefix.len < p.len() && is_sep(at(in p, prefix.len))) || has_implicit_root(prefix.kind)
+}
+
+// `Path::is_absolute` on Windows: a root and a prefix.
+pub fn win_is_absolute(in p: Slice[u8]) -> bool {
+    win_has_root(in p) && win_parse_prefix(in p).kind != PREFIX_NONE
+}
+
+// The text of a component (`as_os_str`).
+pub fn win_component_text(in p: Slice[u8], kind: u64, start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if kind == COMPONENT_ROOT {
+        r#out.push(BACKSLASH);
+    } else if kind == COMPONENT_CUR {
+        r#out.push(DOT);
+    } else if kind == COMPONENT_PARENT {
+        r#out.push(DOT);
+        r#out.push(DOT);
+    } else {
+        r#out.extend(in p[start..end]);
+    }
+    r#out
+}
+
+// `Path::parent`'s length: `None` when the path ends in a root or a prefix,
+// or is empty.
+pub fn win_parent_len(in p: Slice[u8]) -> Option[u64] {
+    let c = win_components(in p);
+    let n = c.len() / COMPONENT_WORDS;
+    if n == 0 {
+        return Option::None;
+    }
+    let last = wrapping_mul(wrapping_sub(n, 1), COMPONENT_WORDS);
+    let kind = word(in c.as_slice(), last);
+    if kind != COMPONENT_NORMAL && kind != COMPONENT_CUR && kind != COMPONENT_PARENT {
+        return Option::None;
+    }
+    let mut keep: u64 = 0;
+    for k in 0..wrapping_sub(n, 1) {
+        let end = word(
+            in c.as_slice(),
+            wrapping_add(wrapping_mul(k, COMPONENT_WORDS), COMPONENT_END)
+        );
+        if end > keep {
+            keep = end;
+        }
+    }
+    Option::Some(keep)
+}
+
+// `PathBuf::pop`.
+pub fn win_pop(inout buf: ChunkSeq[u8]) -> bool {
+    match win_parent_len(in buf.as_slice()) {
+        Option::Some(n) => {
+            buf.truncate(n);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// The components of a verbatim `buf` while `push` rewrites it: kind and
+// text range of `pool`.
+const ITEM_WORDS: u64 = 3;
+const ITEM_KIND: u64 = 0;
+const ITEM_START: u64 = 1;
+const ITEM_END: u64 = 2;
+
+fn put_item(inout items: ChunkSeq[u64], inout pool: ChunkSeq[u8], kind: u64, in text: Slice[u8]) {
+    let start = pool.len();
+    pool.extend(in text);
+    items.push(kind);
+    items.push(start);
+    items.push(pool.len());
+}
+
+// `PathBuf::push` of a path that has no prefix onto a verbatim `buf`: `.`
+// and `..` are removed.
+fn push_verbatim(inout buf: ChunkSeq[u8], in path: Slice[u8]) {
+    let mut items: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut old_seq: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    old_seq.extend(in buf.as_slice());
+    let old = old_seq.as_slice();
+    let old_comps = win_components(in old);
+    let old_n = old_comps.len() / COMPONENT_WORDS;
+    for k in 0..old_n {
+        let at0 = wrapping_mul(k, COMPONENT_WORDS);
+        let kind = word(in old_comps.as_slice(), at0);
+        let text = win_component_text(
+            in old,
+            kind,
+            word(in old_comps.as_slice(), wrapping_add(at0, COMPONENT_START)),
+            word(in old_comps.as_slice(), wrapping_add(at0, COMPONENT_END))
+        );
+        put_item(inout items, inout pool, kind, in text.as_slice());
+    }
+    let comps = win_components(in path);
+    let n = comps.len() / COMPONENT_WORDS;
+    for k in 0..n {
+        let at0 = wrapping_mul(k, COMPONENT_WORDS);
+        let kind = word(in comps.as_slice(), at0);
+        let text = win_component_text(
+            in path,
+            kind,
+            word(in comps.as_slice(), wrapping_add(at0, COMPONENT_START)),
+            word(in comps.as_slice(), wrapping_add(at0, COMPONENT_END))
+        );
+        if kind == COMPONENT_ROOT {
+            items.truncate(ITEM_WORDS);
+            put_item(inout items, inout pool, kind, in text.as_slice());
+        } else if kind == COMPONENT_PARENT {
+            let count = items.len() / ITEM_WORDS;
+            if count > 0 {
+                let last = wrapping_mul(wrapping_sub(count, 1), ITEM_WORDS);
+                if word(in items.as_slice(), wrapping_add(last, ITEM_KIND)) == COMPONENT_NORMAL {
+                    items.truncate(last);
+                }
+            }
+        } else if kind != COMPONENT_CUR {
+            put_item(inout items, inout pool, kind, in text.as_slice());
+        }
+    }
+    let mut res: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut need_sep = false;
+    let count = items.len() / ITEM_WORDS;
+    for k in 0..count {
+        let at0 = wrapping_mul(k, ITEM_WORDS);
+        let kind = word(in items.as_slice(), wrapping_add(at0, ITEM_KIND));
+        let start = word(in items.as_slice(), wrapping_add(at0, ITEM_START));
+        let end = word(in items.as_slice(), wrapping_add(at0, ITEM_END));
+        if need_sep && kind != COMPONENT_ROOT {
+            res.push(BACKSLASH);
+        }
+        let text = pool.as_slice();
+        res.extend(in text[start..end]);
+        if kind == COMPONENT_ROOT {
+            need_sep = false;
+        } else if kind == COMPONENT_PREFIX {
+            // A drive prefix, or an empty one, takes no separator after it.
+            let shown = text[start..end];
+            let prefix = win_parse_prefix(in shown);
+            need_sep = prefix.kind != PREFIX_DISK && end > start;
+        } else {
+            need_sep = true;
+        }
+    }
+    buf.truncate(0);
+    buf.extend(in res.as_slice());
+}
+
+// `PathBuf::push`.
+pub fn win_push(inout buf: ChunkSeq[u8], in path: Slice[u8]) {
+    let last = if buf.len() == 0 {
+        NUL
+    } else {
+        at(in buf.as_slice(), wrapping_sub(buf.len(), 1))
+    };
+    let mut need_sep = buf.len() != 0 && !is_sep(last);
+    let prefix = win_parse_prefix(in buf.as_slice());
+    // A bare drive (`C:`) takes no separator: `C:windows` is relative to the
+    // drive's current directory.
+    if prefix.len > 0 && prefix.len == buf.len() && prefix.kind == PREFIX_DISK {
+        need_sep = false;
+    }
+    let path_prefix = win_parse_prefix(in path);
+    // An absolute path or one with a prefix replaces the buffer.
+    if win_is_absolute(in path) || path_prefix.kind != PREFIX_NONE {
+        buf.truncate(0);
+    } else if is_verbatim_kind(prefix.kind) && path.len() != 0 {
+        push_verbatim(inout buf, in path);
+        return;
+    } else if win_has_root(in path) {
+        // A root with no prefix keeps the buffer's prefix.
+        buf.truncate(prefix.len);
+    } else if need_sep {
+        buf.push(BACKSLASH);
+    }
+    buf.extend(in path);
+}
+
+// `Path::join`.
+pub fn win_join(in dir: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.extend(in dir);
+    win_push(inout buf, in path);
+    buf
+}
+
+// The loader's `normalize` (`a/./b/../c` is `a/c`): the components pushed
+// one by one, `.` dropped and `..` taken back over a normal component.
+pub fn win_normalize(in p: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let comps = win_components(in p);
+    let n = comps.len() / COMPONENT_WORDS;
+    for k in 0..n {
+        let at0 = wrapping_mul(k, COMPONENT_WORDS);
+        let kind = word(in comps.as_slice(), at0);
+        if kind == COMPONENT_CUR {
+            continue;
+        }
+        if kind == COMPONENT_PARENT && ends_in_normal(in r#out.as_slice()) {
+            let _ = win_pop(inout r#out);
+            continue;
+        }
+        let text = win_component_text(
+            in p,
+            kind,
+            word(in comps.as_slice(), wrapping_add(at0, COMPONENT_START)),
+            word(in comps.as_slice(), wrapping_add(at0, COMPONENT_END))
+        );
+        win_push(inout r#out, in text.as_slice());
+    }
+    r#out
+}
+
+// Whether the last component of `p` is a normal one.
+fn ends_in_normal(in p: Slice[u8]) -> bool {
+    let c = win_components(in p);
+    let n = c.len() / COMPONENT_WORDS;
+    if n == 0 {
+        return false;
+    }
+    word(in c.as_slice(), wrapping_mul(wrapping_sub(n, 1), COMPONENT_WORDS)) == COMPONENT_NORMAL
+}
+
+// The loader's `display`: the components joined by `/`, as
+// `display_zero` and `from_zero` hold them: each followed by a 0 byte.
+pub fn win_to_zero(in p: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let comps = win_components(in p);
+    let n = comps.len() / COMPONENT_WORDS;
+    for k in 0..n {
+        let at0 = wrapping_mul(k, COMPONENT_WORDS);
+        let text = win_component_text(
+            in p,
+            word(in comps.as_slice(), at0),
+            word(in comps.as_slice(), wrapping_add(at0, COMPONENT_START)),
+            word(in comps.as_slice(), wrapping_add(at0, COMPONENT_END))
+        );
+        r#out.extend(in text.as_slice());
+        r#out.push(NUL);
+    }
+    r#out
+}
+
+// The path whose components are `zero`'s (0-terminated): the components
+// pushed onto an empty `PathBuf`, as `normalize` does.
+pub fn win_from_zero(in zero: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut s: u64 = 0;
+    for i in 0..zero.len() {
+        if at(in zero, i) == NUL {
+            win_push(inout r#out, in zero[s..i]);
+            s = wrapping_add(i, 1);
+        }
+    }
+    r#out
+}
+
+// `display`: the components joined by `/`.
+pub fn win_display(in p: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let z = win_to_zero(in p);
+    let zero = z.as_slice();
+    let mut first = true;
+    let mut s: u64 = 0;
+    for i in 0..zero.len() {
+        if at(in zero, i) == NUL {
+            if !first {
+                r#out.push(SLASH);
+            }
+            r#out.extend(in zero[s..i]);
+            first = false;
+            s = wrapping_add(i, 1);
+        }
+    }
+    r#out
+}
+
+// A dependency's directory (`dir.join(path)`), and on a relative `dir`
+// with `..` collapsed so a chain of `../` dependencies stays under
+// `MAX_PATH`.
+pub fn win_dependency_dir(in dir: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    let joined = win_join(in dir, in path);
+    if !win_is_absolute(in dir) {
+        let collapsed = win_normalize(in joined.as_slice());
+        if collapsed.len() != 0 {
+            return collapsed;
+        }
+    }
+    joined
+}
+
+// A dependency's shown path, `normalize(&shown.join(path))` for the shown
+// path `shown` (its components, each followed by a 0 byte): the components
+// of the result, in the same form.
+pub fn win_dependency_shown(in shown: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    let base = win_from_zero(in shown);
+    let joined = win_join(in base.as_slice(), in path);
+    let normal = win_normalize(in joined.as_slice());
+    win_to_zero(in normal.as_slice())
+}
+
+// The test lists' separator.
+const PIPE: u8 = 124;
+
+test {
+    // The components of `path` joined by `|`.
+    fn component_list(in path: Slice[u8]) -> ChunkSeq[u8] {
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let comps = win_components(in path);
+        let n = comps.len() / COMPONENT_WORDS;
+        for k in 0..n {
+            let at0 = wrapping_mul(k, COMPONENT_WORDS);
+            if k > 0 {
+                r#out.push(PIPE);
+            }
+            let text = win_component_text(
+                in path,
+                word(in comps.as_slice(), at0),
+                word(in comps.as_slice(), wrapping_add(at0, 1)),
+                word(in comps.as_slice(), wrapping_add(at0, 2))
+            );
+            r#out.extend(in text.as_slice());
+        }
+        r#out
+    }
+
+    fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if at(in a, i) != at(in b, i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // One case of `test_decompositions_windows`: the components, `has_root`,
+    // `is_absolute` and `parent`.
+    fn decomposes(
+        in path: Str,
+        in parts: Str,
+        root: bool,
+        absolute: bool,
+        has_parent: bool,
+        in parent: Str
+    ) -> bool {
+        let p = path.as_bytes();
+        let listed = component_list(in p);
+        if !same(in listed.as_slice(), in parts.as_bytes()) {
+            return false;
+        }
+        if win_has_root(in p) != root || win_is_absolute(in p) != absolute {
+            return false;
+        }
+        match win_parent_len(in p) {
+            Option::Some(n) => has_parent && same(in p[0..n], in parent.as_bytes()),
+            Option::None => !has_parent,
+        }
+    }
+
+    // One case of `test_push`.
+    fn pushes(in base: Str, in path: Str, in expected: Str) -> bool {
+        let joined = win_join(in base.as_bytes(), in path.as_bytes());
+        same(in joined.as_slice(), in expected.as_bytes())
+    }
+
+    // One case of `test_pop`.
+    fn pops(in path: Str, in expected: Str, popped: bool) -> bool {
+        let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        buf.extend(in path.as_bytes());
+        let r = win_pop(inout buf);
+        r == popped && same(in buf.as_slice(), in expected.as_bytes())
+    }
+
+    fn test_std_decompositions_0() -> bool {
+        decomposes("", "", false, false, false, "")
+            && decomposes("foo", "foo", false, false, true, "")
+            && decomposes("/", "\\", true, false, false, "")
+            && decomposes("\\", "\\", true, false, false, "")
+            && decomposes("c:", "c:", false, false, false, "")
+            && decomposes("c:\\", "c:|\\", true, true, false, "")
+            && decomposes("c:/", "c:|\\", true, true, false, "")
+            && decomposes("/foo", "\\|foo", true, false, true, "/")
+    }
+
+    fn test_std_decompositions_1() -> bool {
+        decomposes("foo/", "foo", false, false, true, "")
+            && decomposes("/foo/", "\\|foo", true, false, true, "/")
+            && decomposes("foo/bar", "foo|bar", false, false, true, "foo")
+            && decomposes("/foo/bar", "\\|foo|bar", true, false, true, "/foo")
+            && decomposes("///foo///", "\\|foo", true, false, true, "/")
+            && decomposes("///foo///bar", "\\|foo|bar", true, false, true, "///foo")
+            && decomposes("./.", ".", false, false, true, "")
+            && decomposes("/..", "\\|..", true, false, true, "/")
+    }
+
+    fn test_std_decompositions_2() -> bool {
+        decomposes("../", "..", false, false, true, "")
+            && decomposes("foo/.", "foo", false, false, true, "")
+            && decomposes("foo/..", "foo|..", false, false, true, "foo")
+            && decomposes("foo/./", "foo", false, false, true, "")
+            && decomposes("foo/./bar", "foo|bar", false, false, true, "foo")
+            && decomposes("foo/../", "foo|..", false, false, true, "foo")
+            && decomposes("foo/../bar", "foo|..|bar", false, false, true, "foo/..")
+            && decomposes("./a", ".|a", false, false, true, ".")
+    }
+
+    fn test_std_decompositions_3() -> bool {
+        decomposes(".", ".", false, false, true, "")
+            && decomposes("./", ".", false, false, true, "")
+            && decomposes("a/b", "a|b", false, false, true, "a")
+            && decomposes("a//b", "a|b", false, false, true, "a")
+            && decomposes("a/./b", "a|b", false, false, true, "a")
+            && decomposes("a/b/c", "a|b|c", false, false, true, "a/b")
+            && decomposes("a\\b\\c", "a|b|c", false, false, true, "a\\b")
+            && decomposes("\\a", "\\|a", true, false, true, "\\")
+    }
+
+    fn test_std_decompositions_4() -> bool {
+        decomposes("c:\\foo.txt", "c:|\\|foo.txt", true, true, true, "c:\\")
+            && decomposes(
+                "\\\\server\\share\\foo.txt",
+                "\\\\server\\share|\\|foo.txt",
+                true,
+                true,
+                true,
+                "\\\\server\\share\\"
+            )
+            && decomposes("\\\\server\\share", "\\\\server\\share|\\", true, true, false, "")
+            && decomposes("\\\\server", "\\|server", true, false, true, "\\")
+            && decomposes(
+                "\\\\?\\bar\\foo.txt",
+                "\\\\?\\bar|\\|foo.txt",
+                true,
+                true,
+                true,
+                "\\\\?\\bar\\"
+            )
+            && decomposes("\\\\?\\bar", "\\\\?\\bar", true, true, false, "")
+            && decomposes("\\\\?\\", "\\\\?\\", true, true, false, "")
+            && decomposes(
+                "\\\\?\\UNC\\server\\share\\foo.txt",
+                "\\\\?\\UNC\\server\\share|\\|foo.txt",
+                true,
+                true,
+                true,
+                "\\\\?\\UNC\\server\\share\\"
+            )
+    }
+
+    fn test_std_decompositions_5() -> bool {
+        decomposes("\\\\?\\UNC\\server", "\\\\?\\UNC\\server", true, true, false, "")
+            && decomposes("\\\\?\\UNC\\", "\\\\?\\UNC\\", true, true, false, "")
+            && decomposes(
+                "\\\\?\\C:\\foo.txt",
+                "\\\\?\\C:|\\|foo.txt",
+                true,
+                true,
+                true,
+                "\\\\?\\C:\\"
+            )
+            && decomposes("\\\\?\\C:\\", "\\\\?\\C:|\\", true, true, false, "")
+            && decomposes("\\\\?\\C:", "\\\\?\\C:", true, true, false, "")
+            && decomposes("\\\\?\\foo/bar", "\\\\?\\foo/bar", true, true, false, "")
+            && decomposes("\\\\?\\C:/foo/bar", "\\\\?\\C:/foo/bar", true, true, false, "")
+            && decomposes("\\\\.\\foo\\bar", "\\\\.\\foo|\\|bar", true, true, true, "\\\\.\\foo\\")
+    }
+
+    fn test_std_decompositions_6() -> bool {
+        decomposes("\\\\.\\foo", "\\\\.\\foo|\\", true, true, false, "")
+            && decomposes("\\\\.\\foo/bar", "\\\\.\\foo|\\|bar", true, true, true, "\\\\.\\foo/")
+            && decomposes(
+                "\\\\.\\foo\\bar/baz",
+                "\\\\.\\foo|\\|bar|baz",
+                true,
+                true,
+                true,
+                "\\\\.\\foo\\bar"
+            )
+            && decomposes("\\\\.\\", "\\\\.\\|\\", true, true, false, "")
+            && decomposes("\\\\?\\a\\b\\", "\\\\?\\a|\\|b", true, true, true, "\\\\?\\a\\")
+            && decomposes(
+                "\\\\?\\C:\\foo.txt.zip",
+                "\\\\?\\C:|\\|foo.txt.zip",
+                true,
+                true,
+                true,
+                "\\\\?\\C:\\"
+            )
+            && decomposes(
+                "\\\\?\\C:\\.foo.txt.zip",
+                "\\\\?\\C:|\\|.foo.txt.zip",
+                true,
+                true,
+                true,
+                "\\\\?\\C:\\"
+            )
+            && decomposes("\\\\?\\C:\\.foo", "\\\\?\\C:|\\|.foo", true, true, true, "\\\\?\\C:\\")
+    }
+
+    fn test_std_decompositions_7() -> bool {
+        decomposes("a/.x.y.z", "a|.x.y.z", false, false, true, "a")
+    }
+
+    fn test_std_push_0() -> bool {
+        pushes("", "foo", "foo")
+            && pushes("foo", "bar", "foo\\bar")
+            && pushes("foo/", "bar", "foo/bar")
+            && pushes("foo//", "bar", "foo//bar")
+            && pushes("foo\\\\", "bar", "foo\\\\bar")
+            && pushes("foo/.", "bar", "foo/.\\bar")
+            && pushes("foo./.", "bar", "foo./.\\bar")
+            && pushes("foo\\.", "bar", "foo\\.\\bar")
+    }
+
+    fn test_std_push_1() -> bool {
+        pushes("foo.\\.", "bar", "foo.\\.\\bar")
+            && pushes("foo", "", "foo\\")
+            && pushes("foo", ".", "foo\\.")
+            && pushes("foo", "..", "foo\\..")
+            && pushes("foo", "/", "/")
+            && pushes("/foo/bar", "/", "/")
+            && pushes("/foo/bar", "/baz", "/baz")
+            && pushes("/foo/bar", "\\baz", "\\baz")
+    }
+
+    fn test_std_push_2() -> bool {
+        pushes("/foo/bar", "./baz", "/foo/bar\\./baz")
+            && pushes("/foo/bar", ".\\baz", "/foo/bar\\.\\baz")
+            && pushes("c:\\", "windows", "c:\\windows")
+            && pushes("c:", "windows", "c:windows")
+            && pushes("a\\b\\c", "d", "a\\b\\c\\d")
+            && pushes("\\a\\b\\c", "d", "\\a\\b\\c\\d")
+            && pushes("a\\b", "c\\d", "a\\b\\c\\d")
+            && pushes("a\\b", "\\c\\d", "\\c\\d")
+    }
+
+    fn test_std_push_3() -> bool {
+        pushes("a\\b", ".", "a\\b\\.")
+            && pushes("a\\b", "..\\c", "a\\b\\..\\c")
+            && pushes("a\\b", "C:a.txt", "C:a.txt")
+            && pushes("a\\b", "C:\\a.txt", "C:\\a.txt")
+            && pushes("C:\\a", "C:\\b.txt", "C:\\b.txt")
+            && pushes("C:\\a\\b\\c", "C:d", "C:d")
+            && pushes("C:a\\b\\c", "C:d", "C:d")
+            && pushes("C:", "a\\b\\c", "C:a\\b\\c")
+    }
+
+    fn test_std_push_4() -> bool {
+        pushes("C:", "..\\a", "C:..\\a")
+            && pushes("\\\\server\\share\\foo", "bar", "\\\\server\\share\\foo\\bar")
+            && pushes("\\\\server\\share\\foo", "C:baz", "C:baz")
+            && pushes("\\\\?\\C:\\a\\b", "C:c\\d", "C:c\\d")
+            && pushes("\\\\?\\C:a\\b", "C:c\\d", "C:c\\d")
+            && pushes("\\\\?\\C:\\a\\b", "C:\\c\\d", "C:\\c\\d")
+            && pushes("\\\\?\\foo\\bar", "baz", "\\\\?\\foo\\bar\\baz")
+            && pushes(
+                "\\\\?\\UNC\\server\\share\\foo",
+                "bar",
+                "\\\\?\\UNC\\server\\share\\foo\\bar"
+            )
+    }
+
+    fn test_std_push_5() -> bool {
+        pushes("\\\\?\\UNC\\server\\share", "C:\\a", "C:\\a")
+            && pushes("\\\\?\\UNC\\server\\share", "C:a", "C:a")
+            && pushes("\\\\?\\UNC\\server", "foo", "\\\\?\\UNC\\server\\foo")
+            && pushes("C:\\a", "\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share")
+            && pushes("\\\\.\\foo\\bar", "baz", "\\\\.\\foo\\bar\\baz")
+            && pushes("\\\\.\\foo\\bar", "C:a", "C:a")
+            && pushes("\\\\.\\foo", "..\\bar", "\\\\.\\foo\\..\\bar")
+            && pushes("\\\\?\\C:", "foo", "\\\\?\\C:\\foo")
+    }
+
+    fn test_std_push_6() -> bool {
+        pushes("\\\\?\\C:\\bar", "../foo", "\\\\?\\C:\\foo")
+            && pushes("\\\\?\\C:\\bar", "../../foo", "\\\\?\\C:\\foo")
+            && pushes("\\\\?\\C:", "D:\\foo/./", "D:\\foo/./")
+            && pushes("\\\\?\\A:\\x\\y", "/foo", "\\\\?\\A:\\foo")
+            && pushes("\\\\?\\A:", "..\\foo\\.", "\\\\?\\A:\\foo")
+            && pushes("\\\\?\\A:\\x\\y", ".\\foo\\.", "\\\\?\\A:\\x\\y\\foo")
+    }
+
+    fn test_std_pop_0() -> bool {
+        pops("", "", false)
+            && pops("/", "/", false)
+            && pops("foo", "", true)
+            && pops(".", "", true)
+            && pops("/foo", "/", true)
+            && pops("/foo/bar", "/foo", true)
+            && pops("foo/bar", "foo", true)
+            && pops("foo/.", "", true)
+    }
+
+    fn test_std_pop_1() -> bool {
+        pops("foo//bar", "foo", true)
+            && pops("a\\b\\c", "a\\b", true)
+            && pops("\\a", "\\", true)
+            && pops("\\", "\\", false)
+            && pops("C:\\a\\b", "C:\\a", true)
+            && pops("C:\\a", "C:\\", true)
+            && pops("C:\\", "C:\\", false)
+            && pops("C:a\\b", "C:a", true)
+    }
+
+    fn test_std_pop_2() -> bool {
+        pops("C:a", "C:", true)
+            && pops("C:", "C:", false)
+            && pops("\\\\server\\share\\a\\b", "\\\\server\\share\\a", true)
+            && pops("\\\\server\\share\\a", "\\\\server\\share\\", true)
+            && pops("\\\\server\\share", "\\\\server\\share", false)
+            && pops("\\\\?\\a\\b\\c", "\\\\?\\a\\b", true)
+            && pops("\\\\?\\a\\b", "\\\\?\\a\\", true)
+            && pops("\\\\?\\a", "\\\\?\\a", false)
+    }
+
+    fn test_std_pop_3() -> bool {
+        pops("\\\\?\\C:\\a\\b", "\\\\?\\C:\\a", true)
+            && pops("\\\\?\\C:\\a", "\\\\?\\C:\\", true)
+            && pops("\\\\?\\C:\\", "\\\\?\\C:\\", false)
+            && pops("\\\\?\\UNC\\server\\share\\a\\b", "\\\\?\\UNC\\server\\share\\a", true)
+            && pops("\\\\?\\UNC\\server\\share\\a", "\\\\?\\UNC\\server\\share\\", true)
+            && pops("\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share", false)
+            && pops("\\\\.\\a\\b\\c", "\\\\.\\a\\b", true)
+            && pops("\\\\.\\a\\b", "\\\\.\\a\\", true)
+    }
+
+    fn test_std_pop_4() -> bool {
+        pops("\\\\.\\a", "\\\\.\\a", false) && pops("\\\\?\\a\\b\\", "\\\\?\\a\\", true)
+    }
+
+    // The loader's `normalize`.
+    fn normalizes(in path: Str, in expected: Str) -> bool {
+        let n = win_normalize(in path.as_bytes());
+        same(in n.as_slice(), in expected.as_bytes())
+    }
+
+    fn displays(in path: Str, in expected: Str) -> bool {
+        let d = win_display(in path.as_bytes());
+        same(in d.as_slice(), in expected.as_bytes())
+    }
+
+    // `normalize(shown.join(path))` of the shown path `shown`, displayed.
+    fn shows_dependency(in shown: Str, in path: Str, in expected: Str) -> bool {
+        let zero = win_to_zero(in shown.as_bytes());
+        let dep = win_dependency_shown(in zero.as_slice(), in path.as_bytes());
+        let raw = win_from_zero(in dep.as_slice());
+        let d = win_display(in raw.as_slice());
+        same(in d.as_slice(), in expected.as_bytes())
+    }
+
+    fn dependency_dir_is(in dir: Str, in path: Str, in expected: Str) -> bool {
+        let d = win_dependency_dir(in dir.as_bytes(), in path.as_bytes());
+        same(in d.as_slice(), in expected.as_bytes())
+    }
+
+    fn test_normalize_drops_dots_and_folds_parents() -> bool {
+        normalizes("C:\\a\\b\\..\\c\\.", "C:\\a\\c")
+            && normalizes("C:/a/./b", "C:\\a\\b")
+            && normalizes("a/../..", "..")
+            && normalizes("..\\a", "..\\a")
+            && normalizes("C:..\\a", "C:..\\a")
+            && normalizes("\\a\\b", "\\a\\b")
+            && normalizes("./a", "a")
+    }
+
+    fn test_normalize_keeps_prefixes() -> bool {
+        normalizes("\\\\server\\share\\x\\..\\y", "\\\\server\\share\\y")
+            && normalizes("\\\\server\\share", "\\\\server\\share\\")
+            && normalizes("\\\\?\\C:\\a\\..\\b", "\\\\?\\C:\\b")
+            && normalizes("\\\\?\\C:\\a\\.\\b", "\\\\?\\C:\\a\\b")
+            && normalizes("\\\\?\\C:\\..\\b", "\\\\?\\C:\\b")
+    }
+
+    fn test_display_joins_components_with_slashes() -> bool {
+        displays("a/./b", "a/b")
+            && displays("C:\\foo", "C:/\\/foo")
+            && displays("\\\\server\\share\\x", "\\\\server\\share/\\/x")
+            && displays("//server/share/x", "//server/share/\\/x")
+            && displays("./a", "./a")
+            && displays("", "")
+    }
+
+    fn test_zero_form_round_trips() -> bool {
+        let z = win_to_zero("C:\\a\\b".as_bytes());
+        let raw = win_from_zero(in z.as_slice());
+        same(in raw.as_slice(), in "C:\\a\\b".as_bytes())
+    }
+
+    fn test_dependency_shown_follows_join_then_normalize() -> bool {
+        shows_dependency("C:\\work\\app", "..\\lib", "C:/\\/work/lib")
+            && shows_dependency("C:\\work\\app", "../lib", "C:/\\/work/lib")
+            && shows_dependency("C:\\work\\app", "D:\\other\\lib", "D:/\\/other/lib")
+            && shows_dependency("C:\\work\\app", "\\\\srv\\share\\lib", "\\\\srv\\share/\\/lib")
+            && shows_dependency("C:\\work\\app", "//srv/share/lib", "//srv/share/\\/lib")
+            && shows_dependency("C:\\work\\app", "C:lib", "C:/lib")
+            && shows_dependency("C:\\work\\app", "\\lib", "C:/\\/lib")
+            && shows_dependency("app", "..\\lib", "lib")
+            && shows_dependency("app", "..\\..\\lib", "../lib")
+            && shows_dependency("\\\\?\\C:\\work\\app", "..\\lib", "\\\\?\\C:/\\/work/lib")
+    }
+
+    fn test_dependency_dir_keeps_an_absolute_directory_as_joined() -> bool {
+        dependency_dir_is("C:\\work\\app", "..\\lib", "C:\\work\\app\\..\\lib")
+            && dependency_dir_is("C:\\work\\app", "D:\\x", "D:\\x")
+            && dependency_dir_is("C:\\work\\app", "\\x", "C:\\x")
+            && dependency_dir_is("app", "..\\lib", "lib")
+            && dependency_dir_is("app", "D:\\x", "D:\\x")
+            && dependency_dir_is("\\\\srv\\share\\app", "lib", "\\\\srv\\share\\app\\lib")
+    }
+
+    fn test_absolute_paths_have_a_root_and_a_prefix() -> bool {
+        win_is_absolute("C:\\a".as_bytes())
+            && win_is_absolute("\\\\server\\share".as_bytes())
+            && win_is_absolute("\\\\?\\C:".as_bytes())
+            && win_is_absolute("\\\\.\\NUL".as_bytes())
+            && !win_is_absolute("\\a".as_bytes())
+            && !win_is_absolute("C:a".as_bytes())
+            && !win_is_absolute("1:\\a".as_bytes())
+            && !win_is_absolute("\\\\server".as_bytes())
+    }
+}

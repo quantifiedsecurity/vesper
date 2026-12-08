@@ -316,18 +316,20 @@ fn package_load_matches_the_default_compiler() {
     );
 }
 
+/// The prefix of a Windows verbatim path (`\\?\C:\...`).
+const VERBATIM_PREFIX: &str = r"\\?\";
+
 /// A package source with one function, so a dependency has a root module.
 const LIB_SOURCE: &str = "pub fn one() -> i32 {\n    1\n}\n";
 
 /// An absolute dependency path (`dir.join(path)` is the path itself): the
 /// Vesper reader loads the graph (none handed back) and `vesper check` prints
 /// what the default compiler prints, for a found dependency, a missing
-/// `Loom.toml` and a version that does not match.
+/// `Loom.toml` and a version that does not match. On Windows the path also
+/// comes with forward slashes and with a verbatim prefix (`winpath` of
+/// packages/vesper-driver-front, #6541).
 #[test]
 fn absolute_dependency_paths_match_the_default_compiler() {
-    if cfg!(windows) {
-        return;
-    }
     let default = default_compiler();
     let hybrid = hybrid();
     let base =
@@ -341,7 +343,7 @@ fn absolute_dependency_paths_match_the_default_compiler() {
     )
     .unwrap();
     std::fs::write(dep.join("src/lib.ves"), LIB_SOURCE).unwrap();
-    let cases = [
+    let mut cases = vec![
         ("found", dep.display().to_string(), "0.1"),
         (
             "dotted",
@@ -352,6 +354,20 @@ fn absolute_dependency_paths_match_the_default_compiler() {
         ("version", dep.display().to_string(), "9.0"),
         ("version_caret", dep.display().to_string(), "^9.0"),
     ];
+    if cfg!(windows) {
+        let slashes = dep.display().to_string().replace('\\', "/");
+        cases.push(("slashes", slashes, "0.1"));
+        cases.push((
+            "verbatim",
+            format!(r"{VERBATIM_PREFIX}{}", dep.display()),
+            "0.1",
+        ));
+        cases.push((
+            "verbatim_missing",
+            format!(r"{VERBATIM_PREFIX}{}", base.join("nowhere").display()),
+            "0.1",
+        ));
+    }
     let mut mismatches = vec![];
     for (name, path, version) in cases {
         let user = base.join(name);
@@ -360,7 +376,7 @@ fn absolute_dependency_paths_match_the_default_compiler() {
             user.join("Loom.toml"),
             format!(
                 "[package]\nname = \"@abs/user\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n\
-                 [dependencies]\n\"@abs/dep\" = {{ version = \"{version}\", path = \"{path}\" }}\n"
+                 [dependencies]\n\"@abs/dep\" = {{ version = \"{version}\", path = '{path}' }}\n"
             ),
         )
         .unwrap();
@@ -704,5 +720,146 @@ fn legacy_macros_match_the_default_compiler() {
         }
     }
     let _ = std::fs::remove_dir_all(&base);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The versions a dependency has in `version_spellings_match_the_default_compiler`:
+/// plain, with a pre-release and build metadata, and one the requirements
+/// below mostly match.
+const DEPENDENCY_VERSIONS: &[&str] = &["0.1.0", "0.1.0-beta.2+build.9", "2.5.7"];
+
+/// The spellings `semver::VersionReq` reads: an operator or none, a partial
+/// version, wildcards, a pre-release, build metadata, several comparators and
+/// spaces. A dependency that does not match them shows each as `Display`
+/// writes it (`2` is `^2`, `2.x` is `2.*`, the build metadata drops).
+const REQUIREMENTS: &[&str] = &[
+    "^2",
+    "2",
+    "2.*",
+    "2.x",
+    "~1.2",
+    "~1.2.3",
+    "=1.0.0",
+    "=1.0.0-alpha.1+build.5",
+    ">1.5",
+    ">=1.5, <2",
+    "  >= 1.5.0 ,  < 2.0.0-rc.1  ",
+    " ^1.2.3 ",
+    "<=3.4",
+    "<3",
+    "*",
+    "^0.0.3",
+    "^0.2",
+    "1.2.3",
+    "0.1.0-beta.2",
+    "0.*",
+];
+
+/// A dependency whose requirement does not match its version (or does): the
+/// error shows both as `semver` displays them, whatever their spelling, and
+/// the Vesper reader loads the graph (none handed back, #6541).
+#[test]
+fn version_spellings_match_the_default_compiler() {
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let base =
+        std::env::temp_dir().join(format!("vesper-version-spellings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut mismatches = vec![];
+    for (v, version) in DEPENDENCY_VERSIONS.iter().enumerate() {
+        let dep = base.join(format!("dep{v}"));
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(
+            dep.join("Loom.toml"),
+            format!(
+                "[package]\nname = \"@odd/dep\"\nversion = \"{version}\"\nedition = \"2026\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dep.join("src/lib.ves"), LIB_SOURCE).unwrap();
+        for (r, requirement) in REQUIREMENTS.iter().enumerate() {
+            let name = format!("user{v}_{r}");
+            let user = base.join(&name);
+            std::fs::create_dir_all(user.join("src")).unwrap();
+            std::fs::write(
+                user.join("Loom.toml"),
+                format!(
+                    "[package]\nname = \"@odd/user\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n\
+                     [dependencies]\n\"@odd/dep\" = {{ version = '{requirement}', path = '../dep{v}' }}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(user.join("src/lib.ves"), LIB_SOURCE).unwrap();
+            let argv = ["check", name.as_str()];
+            let d = run(&default, &base, &argv, None);
+            let h = run(&hybrid, &base, &argv, Some("time"));
+            let (report, stderr) = split_report(&h.stderr);
+            if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
+                mismatches.push(format!(
+                    "{version} against {requirement:?}: default {:?} {:?}, hybrid {:?} {:?}",
+                    d.status.code(),
+                    String::from_utf8_lossy(&d.stderr),
+                    h.status.code(),
+                    String::from_utf8_lossy(&stderr)
+                ));
+            }
+            let (_, back) = read(&report);
+            if !report.contains("vesper-hybrid: load read ") || back != 0 {
+                mismatches.push(format!(
+                    "{version} against {requirement:?}: the graph was handed back to Rust"
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The directory the relative inputs below are read from, and the package
+/// (a manifest error, so its `Loom.toml` is shown) and the source with a
+/// parse error (its `.ves` is shown) they name.
+const RELATIVE_INPUT_DIRECTORY: &str = "tests/fixtures/packages";
+const RELATIVE_INPUT_PACKAGES: &[&str] = &["reject/version_mismatch", "reject/parse_error"];
+
+/// A package given by a relative path with `.`, `..` and repeated slashes:
+/// the loader shows its `Loom.toml` as `Path::components` reads the input
+/// (`./a/../b` stays), the sources it finds normalized.
+#[test]
+fn relative_inputs_match_the_default_compiler() {
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let cwd = repository().join(RELATIVE_INPUT_DIRECTORY);
+    let mut mismatches = vec![];
+    for package in RELATIVE_INPUT_PACKAGES {
+        let leaf = package.rsplit('/').next().unwrap();
+        for input in [
+            package.to_string(),
+            format!("./{package}"),
+            format!("{package}/"),
+            format!("reject/./{leaf}"),
+            format!("reject//{leaf}"),
+            format!("reject/../{package}"),
+            format!("../packages/{package}"),
+            format!("./../packages/./{package}/."),
+        ] {
+            let argv = ["check", input.as_str()];
+            let d = run(&default, &cwd, &argv, None);
+            let h = run(&hybrid, &cwd, &argv, Some("time"));
+            let (report, stderr) = split_report(&h.stderr);
+            if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
+                mismatches.push(format!(
+                    "{input}: default {:?} {:?}, hybrid {:?} {:?}",
+                    d.status.code(),
+                    String::from_utf8_lossy(&d.stderr),
+                    h.status.code(),
+                    String::from_utf8_lossy(&stderr)
+                ));
+            }
+            let (_, back) = read(&report);
+            if !report.contains("vesper-hybrid: load read ") || back != 0 {
+                mismatches.push(format!("{input}: the graph was handed back to Rust"));
+            }
+        }
+    }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

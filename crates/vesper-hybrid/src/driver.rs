@@ -418,9 +418,6 @@ const NOT_UTF8: &str = "stream did not contain valid UTF-8";
 const FAIL: i64 = -1;
 /// A pass panicked (the panic hook already printed it).
 const PANIC: i64 = -2;
-/// `hd_assembled` could not decode the graph's bytes: the Vesper driver goes
-/// on with `LoadPackage`, which reads the package here.
-const HANDED_BACK: i64 = -3;
 /// Added to the answer of a package load that kept its package (the
 /// answer is otherwise 0) when the package carries `.vsys` libraries.
 const PACKAGE_VSYS: i64 = 1 << 40;
@@ -833,8 +830,10 @@ pub mod host {
     /// layout at `driver_graph`) or `LoadPackage` read (`graph` empty), as the
     /// Vesper driver assembled it (`assembled_words` of
     /// packages/vesper-driver-front/src/assemble.ves, #1986):
-    /// `LoadPackage`'s result for it, or `HANDED_BACK` for a graph that does
-    /// not decode.
+    /// `LoadPackage`'s result for it, or `FAIL` (the decode error is the
+    /// session's text) for graph bytes that do not decode: the Vesper driver
+    /// wrote them, so that is a bug of its encoder, not a package to read
+    /// again here.
     ///
     /// # Safety
     /// `words` is a lent word slice and `graph` a lent byte slice.
@@ -857,8 +856,12 @@ pub mod host {
                 let rust =
                     || packages::load_for_target(Path::new(o.input()), o.target(), o.include_tests);
                 let assembled = if !graph.is_empty() {
-                    let Ok(graph) = crate::vesper_hybrid::driver_graph(graph) else {
-                        return HANDED_BACK;
+                    let graph = match crate::vesper_hybrid::driver_graph(graph) {
+                        Ok(graph) => graph,
+                        Err(message) => {
+                            s.text = message.into_bytes();
+                            return FAIL;
+                        }
                     };
                     crate::vesper_hybrid::driver_graph_assembled(graph, words, rust)
                 } else if let Some(loading) = s.loading.take() {
