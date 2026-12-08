@@ -54,7 +54,7 @@ use @vesper/cranelift::{
     ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result,
     invalid, is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64,
     ty_i128, ty_i32, ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm,
-    ins_load, ins_stack_addr, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
+    ins_load, ins_stack_addr, ins_stack_load, ins_stack_store, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
     ins_uload32, mem_can_move, mem_readonly, mem_trusted, intern_readonly_data, import_data,
     ins_symbol_value, ins_func_addr, Slot, ins_istore8, ins_istore16, ins_istore32, module_get_function,
     isa_profile_enabled, module_jit, module_kind, set_cold_block, module_get_data, call_conv_default,
@@ -603,6 +603,19 @@ const INST_DATA: u64 = 32;
 // `INST_PINNED_ADDRESS` and `INST_PINNED_DATA`, #5959).
 const INST_PINNED_ADDRESS: u64 = 144;
 const INST_PINNED_DATA: u64 = 145;
+// The handler of an effect other than `Fail`, a perform of one of its
+// operations and a call of the continuation a clause binds (#6683).
+const INST_HANDLE_EFFECT: u64 = 146;
+const INST_PERFORM: u64 = 147;
+const INST_RESUME: u64 = 148;
+// A stateful handler's `(value, state)` pair: two words.
+const PAIR_BYTES: u32 = 16;
+// An operation's entry in `hop_words`: its clause's position, the names its
+// continuation and state bind, its parameter count, then the parameters.
+const OP_CONT: u64 = 1;
+const OP_STATE: u64 = 2;
+const OP_PARAMS: u64 = 3;
+const OP_ENTRY_WORDS: u64 = 4;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
 const INST_READ_COPY: u64 = 35;
@@ -1636,7 +1649,8 @@ pub struct Body {
     // repeated read, for the call that follows (its arguments after the
     // receiver).
     early_temps: ChunkSeq[u32],
-    // The function tags made so far in the body: the next closure's id less one.
+    // The closure ids made so far in the body (function tags, closures and
+    // bound continuations): the next one's id less one.
     tags: u64,
     // The closures made so far, each as its instruction, its capture count
     // and the variable of each captured word.
@@ -1690,9 +1704,6 @@ pub struct Body {
     hkind: ChunkSeq[u64],
     herr: ChunkSeq[u64],
     hcont: ChunkSeq[u64],
-    // The continuations bound so far (`Codegen::closures`' length): each
-    // bound one's control tag is the count after it (#2829).
-    continuations: u64,
     hclause: ChunkSeq[u64],
     hcap_a: ChunkSeq[u64],
     hcap_n: ChunkSeq[u64],
@@ -1701,6 +1712,26 @@ pub struct Body {
     // Where each handler in scope starts in `drops` (`exits_depth`): what a raise
     // frees, the slots of the graphs the handled body opened.
     hbase: ChunkSeq[u64],
+    // An effect handler (#6683) also has: its return selector's variable and
+    // its state's (invalid for `Fail`, and for no state), its identity (the
+    // return blocks of `hret_block` name their owner in `hret_owner`), and its
+    // operations at `hops_at` of `hop_words`: the count, then for each its
+    // clause's position, the names its continuation and state bind and its
+    // parameters' names behind their count.
+    hsel: ChunkSeq[u32],
+    hstate: ChunkSeq[u32],
+    hid: ChunkSeq[u64],
+    hops_at: ChunkSeq[u64],
+    hop_words: ChunkSeq[u64],
+    hret_owner: ChunkSeq[u64],
+    hret_block: ChunkSeq[u32],
+    handler_ids: u64,
+    // The continuations a clause being emitted binds, innermost last: the
+    // name, entry block, handler depth and number of values it takes.
+    cont_name: ChunkSeq[u64],
+    cont_entry: ChunkSeq[u32],
+    cont_depth: ChunkSeq[u64],
+    cont_params: ChunkSeq[u64],
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
@@ -6571,6 +6602,7 @@ impl Body {
             result
         } else if kind == INST_INDIRECT {
             let lane = w.next();
+            let reread_from = w.next();
             // Each argument is kept in a variable (`$closure_arg`) the call
             // reads again in its own block.
             let mut kept: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -6590,8 +6622,10 @@ impl Body {
             let mut originals: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..ops.len() {
                 originals.push(at32(in self.values, at64(in ops, k)));
-                let again = use_var(inout b, Var { id: at32(in kept, k) });
-                let ok = self.values.try_set(at64(in ops, k), again.id);
+                if k >= reread_from {
+                    let again = use_var(inout b, Var { id: at32(in kept, k) });
+                    let ok = self.values.try_set(at64(in ops, k), again.id);
+                }
             }
             if !self.inst(inout b, inout m, inout w) {
                 return false;
@@ -7946,8 +7980,23 @@ impl Body {
                 return false;
             }
             v
-        } else if kind == INST_HANDLE {
-            let r#out = self.handle(inout b, inout m, inout w);
+        } else if kind == INST_HANDLE || kind == INST_HANDLE_EFFECT {
+            let r#out = self.handle(inout b, inout m, inout w, kind == INST_HANDLE_EFFECT, x);
+            if is_invalid(r#out) {
+                return false;
+            }
+            r#out
+        } else if kind == INST_PERFORM {
+            let depth = w.next();
+            let index = w.next();
+            let lane = w.next();
+            let r#out = self.perform_effect(inout b, inout m, inout w, depth, index, lane, in ops);
+            if is_invalid(r#out) {
+                return false;
+            }
+            r#out
+        } else if kind == INST_RESUME {
+            let r#out = self.resume(inout b, inout w, in ops);
             if is_invalid(r#out) {
                 return false;
             }
@@ -8619,7 +8668,9 @@ impl Body {
         inout self,
         inout b: Builder,
         inout m: Module,
-        inout w: Words
+        inout w: Words,
+        effect: bool,
+        state: Value
     ) -> Value eff [Ffi[Cranelift]] {
         let bad = Value { id: invalid() };
         let lane = w.next();
@@ -8632,6 +8683,13 @@ impl Body {
         let selector = declare_var(inout b, ty_i64());
         let zero = ins_iconst(inout b, ty_i64(), 0);
         def_var(inout b, selector, zero);
+        // An effect handler's state, in a variable of its own.
+        let mut state_var = Var { id: invalid() };
+        if effect && !is_invalid(state) {
+            let state_ty = value_type(inout b, state);
+            state_var = declare_var(inout b, state_ty);
+            def_var(inout b, state_var, state);
+        }
         // The aliases: the handler's scope.
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -8671,68 +8729,88 @@ impl Body {
             inout captured_names,
             inout captured_slots
         );
-        let ret_name = w.next();
-        // The `raise` clause, emitted at each raise of the body.
-        let err_name = w.next();
-        let cont_name = w.next();
-        let clause = w.at;
-        let clause_len = w.next();
-        w.at = wrapping_add(w.at, clause_len);
-        self.hexit.push(exit.id);
-        self.hdispatch.push(dispatch.id);
-        self.hkind.push(kind);
-        self.herr.push(err_name);
-        self.hcont.push(cont_name);
-        self.hclause.push(clause);
-        self.hbase.push(self.drops.len());
-        self.hcap_a.push(self.hcap_names.len());
-        self.hcap_n.push(captured_names.len());
-        self.hcap_names.extend(in captured_names.as_slice());
-        self.hcap_slots.extend(in captured_slots.as_slice());
-        let body = self.nested(inout b, inout m, inout w);
-        let hx = self.hexit.pop();
-        let hd = self.hdispatch.pop();
-        let hk = self.hkind.pop();
-        let he = self.herr.pop();
-        let hn_cont = self.hcont.pop();
-        let hc = self.hclause.pop();
-        let _ = self.hbase.pop();
-        let ha = self.hcap_a.pop();
-        let hn = self.hcap_n.pop();
-        if is_invalid(body) {
-            return bad;
+        if effect {
+            if !self.handle_effect(
+                inout b,
+                inout m,
+                inout w,
+                exit,
+                dispatch,
+                dispatched,
+                selector,
+                state_var,
+                kind,
+                in captured_names,
+                in captured_slots
+            ) {
+                return bad;
+            }
+        } else {
+            let ret_name = w.next();
+            // The `raise` clause, emitted at each raise of the body.
+            let err_name = w.next();
+            let cont_name = w.next();
+            let clause = w.at;
+            let clause_len = w.next();
+            w.at = wrapping_add(w.at, clause_len);
+            self.hexit.push(exit.id);
+            self.hdispatch.push(dispatch.id);
+            self.hkind.push(kind);
+            self.herr.push(err_name);
+            self.hcont.push(cont_name);
+            self.hclause.push(clause);
+            self.hbase.push(self.drops.len());
+            self.hcap_a.push(self.hcap_names.len());
+            self.hcap_n.push(captured_names.len());
+            self.hcap_names.extend(in captured_names.as_slice());
+            self.hcap_slots.extend(in captured_slots.as_slice());
+            self.push_fail_handler();
+            let body = self.nested(inout b, inout m, inout w);
+            self.pop_handler_extras();
+            let hx = self.hexit.pop();
+            let hd = self.hdispatch.pop();
+            let hk = self.hkind.pop();
+            let he = self.herr.pop();
+            let hn_cont = self.hcont.pop();
+            let hc = self.hclause.pop();
+            let _ = self.hbase.pop();
+            let ha = self.hcap_a.pop();
+            let hn = self.hcap_n.pop();
+            if is_invalid(body) {
+                return bad;
+            }
+            // The captures again, then the `return` pattern's binding.
+            let mut ret_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut ret_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            self.copy_bindings(
+                inout b,
+                in m,
+                in captured_names,
+                in captured_slots,
+                inout ret_names,
+                inout ret_slots
+            );
+            swap(inout ret_names, inout self.snames);
+            swap(inout ret_slots, inout self.sslots);
+            self.bind_name(inout b, ret_name, body);
+            let result = self.nested(inout b, inout m, inout w);
+            if is_invalid(result) {
+                return bad;
+            }
+            let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            args.push(result.id);
+            ins_jump(inout b, dispatch, in args.as_slice());
+            switch_to_block(inout b, dispatch);
+            let sel = use_var(inout b, selector);
+            let next = create_block(inout b);
+            let hit = ins_icmp_imm(inout b, cc_eq(), sel, 0);
+            let mut out_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            out_args.push(dispatched.id);
+            let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            ins_brif(inout b, hit, exit, in out_args.as_slice(), next, in no_args.as_slice());
+            switch_to_block(inout b, next);
+            ins_trap(inout b, trap_user(DISPATCH_TRAP));
         }
-        // The captures again, then the `return` pattern's binding.
-        let mut ret_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut ret_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        self.copy_bindings(
-            inout b,
-            in m,
-            in captured_names,
-            in captured_slots,
-            inout ret_names,
-            inout ret_slots
-        );
-        swap(inout ret_names, inout self.snames);
-        swap(inout ret_slots, inout self.sslots);
-        self.bind_name(inout b, ret_name, body);
-        let result = self.nested(inout b, inout m, inout w);
-        if is_invalid(result) {
-            return bad;
-        }
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        args.push(result.id);
-        ins_jump(inout b, dispatch, in args.as_slice());
-        switch_to_block(inout b, dispatch);
-        let sel = use_var(inout b, selector);
-        let next = create_block(inout b);
-        let hit = ins_icmp_imm(inout b, cc_eq(), sel, 0);
-        let mut out_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        out_args.push(dispatched.id);
-        let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        ins_brif(inout b, hit, exit, in out_args.as_slice(), next, in no_args.as_slice());
-        switch_to_block(inout b, next);
-        ins_trap(inout b, trap_user(DISPATCH_TRAP));
         // The scope before the handler.
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
@@ -8783,8 +8861,8 @@ impl Body {
         // A bound continuation is the next closure's control tag.
         let cont_name = at64(in self.hcont, depth);
         if cont_name != NO_LOCAL {
-            self.continuations = wrapping_add(self.continuations, 1);
-            let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(self.continuations));
+            self.tags = wrapping_add(self.tags, 1);
+            let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags));
             self.bind_name(inout b, cont_name, tag);
         }
         let back = w.at;
@@ -8803,6 +8881,355 @@ impl Body {
         ins_jump(inout b, Block { id: at32(in self.hdispatch, depth) }, in args.as_slice());
         switch_to_block(inout b, entry);
         resumed
+    }
+
+    // A handler of `Fail` on the handler stack, with no selector, state or
+    // operations of its own.
+    fn push_fail_handler(inout self) {
+        self.hsel.push(invalid());
+        self.hstate.push(invalid());
+        self.hid.push(0);
+        self.hops_at.push(self.hop_words.len());
+    }
+
+    // The handler on top of the stack's extras, off it again.
+    fn pop_handler_extras(inout self) {
+        let _ = self.hsel.pop();
+        let _ = self.hstate.pop();
+        let _ = self.hid.pop();
+        let _ = self.hops_at.pop();
+    }
+
+    // `ExprKind::Handle` of an effect other than `Fail` (#6683) from the
+    // captures on: the handler's state, `return` pattern and operations read
+    // from the plan; the handled body with the handler in scope; the
+    // captures again and the `return` pattern's binding (the pair
+    // `(value, state)` of a stateful handler is built in storage and read
+    // back); the `return` clause; then the jump to the dispatch and its
+    // `return_to` test of each return point the body's resumptions added.
+    fn handle_effect(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        exit: Block,
+        dispatch: Block,
+        dispatched: Value,
+        selector: Var,
+        state_var: Var,
+        kind: u64,
+        in captured_names: ChunkSeq[u64],
+        in captured_slots: ChunkSeq[u64]
+    ) -> bool eff [Ffi[Cranelift]] {
+        let has_state = w.next() != 0;
+        let value_name = w.next();
+        let state_name = w.next();
+        let nops = w.next();
+        let table = self.hop_words.len();
+        self.hop_words.push(nops);
+        for _ in 0..nops {
+            let nparams = w.next();
+            let mut pnames: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for _ in 0..nparams {
+                pnames.push(w.next());
+            }
+            let op_state = w.next();
+            let cont = w.next();
+            let clause = w.at;
+            let clause_len = w.next();
+            w.at = wrapping_add(w.at, clause_len);
+            self.hop_words.push(clause);
+            self.hop_words.push(cont);
+            self.hop_words.push(op_state);
+            self.hop_words.push(nparams);
+            self.hop_words.extend(in pnames.as_slice());
+        }
+        self.handler_ids = wrapping_add(self.handler_ids, 1);
+        let id = self.handler_ids;
+        self.hexit.push(exit.id);
+        self.hdispatch.push(dispatch.id);
+        self.hkind.push(kind);
+        self.herr.push(NO_LOCAL);
+        self.hcont.push(NO_LOCAL);
+        self.hclause.push(0);
+        self.hbase.push(self.drops.len());
+        self.hcap_a.push(self.hcap_names.len());
+        self.hcap_n.push(captured_names.len());
+        self.hcap_names.extend(in captured_names.as_slice());
+        self.hcap_slots.extend(in captured_slots.as_slice());
+        self.hsel.push(selector.id);
+        self.hstate.push(state_var.id);
+        self.hid.push(id);
+        self.hops_at.push(table);
+        self.hret_owner.push(id);
+        self.hret_block.push(exit.id);
+        let body = self.nested(inout b, inout m, inout w);
+        let _ = self.hexit.pop();
+        let _ = self.hdispatch.pop();
+        let _ = self.hkind.pop();
+        let _ = self.herr.pop();
+        let _ = self.hcont.pop();
+        let _ = self.hclause.pop();
+        let _ = self.hbase.pop();
+        let ha = self.hcap_a.pop();
+        let hn = self.hcap_n.pop();
+        self.pop_handler_extras();
+        self.hop_words.truncate(table);
+        if is_invalid(body) {
+            return false;
+        }
+        // The captures again, then the `return` pattern's binding.
+        let mut ret_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut ret_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        self.copy_bindings(
+            inout b,
+            in m,
+            in captured_names,
+            in captured_slots,
+            inout ret_names,
+            inout ret_slots
+        );
+        swap(inout ret_names, inout self.snames);
+        swap(inout ret_slots, inout self.sslots);
+        if has_state {
+            // `(value, state)` stored in a pair's storage and loaded back.
+            let pair = alloc(inout b, in m, PAIR_BYTES);
+            let first = ins_iadd_imm(inout b, pair, 0);
+            ins_store(inout b, PLAIN, body, first, 0);
+            let second = ins_iadd_imm(inout b, pair, wrapping_i64(widen_u64(WORD_BYTES)));
+            let current = use_var(inout b, state_var);
+            ins_store(inout b, PLAIN, current, second, 0);
+            let at_first = ins_iadd_imm(inout b, pair, 0);
+            let first_value = ins_load(inout b, ty_i64(), PLAIN, at_first, 0);
+            self.bind_name(inout b, value_name, first_value);
+            let at_second = ins_iadd_imm(inout b, pair, wrapping_i64(widen_u64(WORD_BYTES)));
+            let second_value = ins_load(inout b, ty_i64(), PLAIN, at_second, 0);
+            self.bind_name(inout b, state_name, second_value);
+        } else {
+            self.bind_name(inout b, value_name, body);
+        }
+        let result = self.nested(inout b, inout m, inout w);
+        if is_invalid(result) {
+            return false;
+        }
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(result.id);
+        ins_jump(inout b, dispatch, in args.as_slice());
+        switch_to_block(inout b, dispatch);
+        let sel = use_var(inout b, selector);
+        for k in 0..self.hret_owner.len() {
+            if at64(in self.hret_owner, k) != id {
+                continue;
+            }
+            let index = self.return_index(id, k);
+            let next = create_block(inout b);
+            let hit = ins_icmp_imm(inout b, cc_eq(), sel, wrapping_i64(index));
+            let mut out_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            out_args.push(dispatched.id);
+            let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let target = Block { id: at32(in self.hret_block, k) };
+            ins_brif(inout b, hit, target, in out_args.as_slice(), next, in no_args.as_slice());
+            switch_to_block(inout b, next);
+        }
+        ins_trap(inout b, trap_user(DISPATCH_TRAP));
+        // This handler's return points are done with.
+        let mut keep_owner: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut keep_block: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..self.hret_owner.len() {
+            if at64(in self.hret_owner, k) != id {
+                keep_owner.push(at64(in self.hret_owner, k));
+                keep_block.push(at32(in self.hret_block, k));
+            }
+        }
+        self.hret_owner = keep_owner;
+        self.hret_block = keep_block;
+        true
+    }
+
+    // The selector index of return point `k` of handler `id`: how many of its
+    // return points come before it (the exit is 0).
+    fn return_index(in self, id: u64, k: u64) -> u64 {
+        let mut index: u64 = 0;
+        for j in 0..k {
+            if at64(in self.hret_owner, j) == id {
+                index = wrapping_add(index, 1);
+            }
+        }
+        index
+    }
+
+    // `perform_values` of operation `index` of the handler at `depth`
+    // (#6683) with `ops` its arguments: the handler's captures copied and the
+    // arguments (then the state) bound to the clause's patterns; the
+    // continuation's entry block (the operation's result, then the state's
+    // new value) and its control tag; the clause, its result coerced to the
+    // handler's and jumped to its dispatch; then emission goes on in the
+    // entry, whose parameters are the result and the state.
+    fn perform_effect(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        depth: u64,
+        index: u64,
+        lane: u64,
+        in ops: ChunkSeq[u64]
+    ) -> Value eff [Ffi[Cranelift]] {
+        let bad = Value { id: invalid() };
+        let mut p = at64(in self.hops_at, depth);
+        p = wrapping_add(p, 1);
+        for _ in 0..index {
+            p = wrapping_add(
+                wrapping_add(p, OP_ENTRY_WORDS),
+                at64(in self.hop_words, wrapping_add(p, OP_PARAMS))
+            );
+        }
+        let clause = at64(in self.hop_words, p);
+        let cont_name = at64(in self.hop_words, wrapping_add(p, OP_CONT));
+        let state_name = at64(in self.hop_words, wrapping_add(p, OP_STATE));
+        let nparams = at64(in self.hop_words, wrapping_add(p, OP_PARAMS));
+        if nparams != ops.len() {
+            return bad;
+        }
+        let a = at64(in self.hcap_a, depth);
+        let n = at64(in self.hcap_n, depth);
+        let mut cap_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut cap_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in a..wrapping_add(a, n) {
+            cap_names.push(at64(in self.hcap_names, k));
+            cap_slots.push(at64(in self.hcap_slots, k));
+        }
+        let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        self.copy_bindings(inout b, in m, in cap_names, in cap_slots, inout names, inout slots);
+        swap(inout names, inout self.snames);
+        swap(inout slots, inout self.sslots);
+        for k in 0..nparams {
+            let arg = self.value(at64(in ops, k));
+            self.bind_name(
+                inout b,
+                at64(in self.hop_words, wrapping_add(wrapping_add(p, OP_ENTRY_WORDS), k)),
+                arg
+            );
+        }
+        let state = Var { id: at32(in self.hstate, depth) };
+        let stateful = state.id != invalid();
+        if stateful {
+            let current = use_var(inout b, state);
+            self.bind_name(inout b, state_name, current);
+        }
+        let entry = create_block(inout b);
+        let resumed = append_block_param(inout b, entry, lane_type(lane));
+        if stateful {
+            let _ = append_block_param(inout b, entry, ty_i64());
+        }
+        // A bound continuation is the next closure's control tag.
+        let mut bound = false;
+        if cont_name != NO_LOCAL {
+            self.tags = wrapping_add(self.tags, 1);
+            let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags));
+            self.bind_name(inout b, cont_name, tag);
+            self.cont_name.push(cont_name);
+            self.cont_entry.push(entry.id);
+            self.cont_depth.push(depth);
+            self.cont_params.push(if stateful { 2 } else { 1 });
+            bound = true;
+        }
+        let back = w.at;
+        w.at = clause;
+        let r#out = self.nested(inout b, inout m, inout w);
+        w.at = back;
+        if bound {
+            let _ = self.cont_name.pop();
+            let _ = self.cont_entry.pop();
+            let _ = self.cont_depth.pop();
+            let _ = self.cont_params.pop();
+        }
+        swap(inout names, inout self.snames);
+        swap(inout slots, inout self.sslots);
+        if is_invalid(r#out) {
+            return r#out;
+        }
+        let output = body_coerce(inout b, r#out, at64(in self.hkind, depth), self.optimize);
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(output.id);
+        ins_jump(inout b, Block { id: at32(in self.hdispatch, depth) }, in args.as_slice());
+        switch_to_block(inout b, entry);
+        if stateful {
+            let next = block_param(inout b, entry, 1);
+            def_var(inout b, state, next);
+        }
+        resumed
+    }
+
+    // `invoke_continuation` (#6683), in the `yes` block of the one-target
+    // dispatch `INST_INDIRECT` makes (the arguments read there again): a tail
+    // resumption jumps to the continuation's entry and goes on in a block
+    // nothing reaches; any other saves the handler's return selector, selects
+    // a new return point, jumps to the entry and goes on in that return point
+    // with the selector restored. The result is the block's parameter.
+    fn resume(
+        inout self,
+        inout b: Builder,
+        inout w: Words,
+        in ops: ChunkSeq[u64]
+    ) -> Value eff [Ffi[Cranelift]] {
+        let bad = Value { id: invalid() };
+        let name = w.next();
+        let tail = w.next() != 0;
+        let lane = w.next();
+        let mut at = NONE64;
+        let mut k = self.cont_name.len();
+        loop {
+            if k == 0 {
+                break;
+            }
+            k = wrapping_sub(k, 1);
+            if at64(in self.cont_name, k) == name {
+                at = k;
+                break;
+            }
+        }
+        if at == NONE64 || ops.len() == 0 || at64(in self.cont_params, at) != wrapping_sub(ops.len(), 1) {
+            return bad;
+        }
+        let entry = Block { id: at32(in self.cont_entry, at) };
+        let depth = at64(in self.cont_depth, at);
+        // The callee is the first operand, the arguments follow.
+        let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for j in 1..ops.len() {
+            values.push(self.value(at64(in ops, j)).id);
+        }
+        if tail {
+            ins_jump(inout b, entry, in values.as_slice());
+            let unreachable = create_block(inout b);
+            let param = append_block_param(inout b, unreachable, lane_type(lane));
+            switch_to_block(inout b, unreachable);
+            param
+        } else {
+            let selector = Var { id: at32(in self.hsel, depth) };
+            let current = use_var(inout b, selector);
+            let saved = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
+            ins_stack_store(inout b, current, saved, 0);
+            let returned = create_block(inout b);
+            let param = append_block_param(inout b, returned, lane_type(lane));
+            let id = at64(in self.hid, depth);
+            let mut index: u64 = 0;
+            for j in 0..self.hret_owner.len() {
+                if at64(in self.hret_owner, j) == id {
+                    index = wrapping_add(index, 1);
+                }
+            }
+            let selected = ins_iconst(inout b, ty_i64(), wrapping_i64(index));
+            self.hret_owner.push(id);
+            self.hret_block.push(returned.id);
+            def_var(inout b, selector, selected);
+            ins_jump(inout b, entry, in values.as_slice());
+            switch_to_block(inout b, returned);
+            let restored = ins_stack_load(inout b, ty_i64(), saved, 0);
+            def_var(inout b, selector, restored);
+            param
+        }
     }
 
     // `return` of struct value index `i` (`size` bytes) through the result
@@ -9535,13 +9962,24 @@ fn emit_body_words_why_divs(
         hkind: ChunkSeq::new[u64](),
         herr: ChunkSeq::new[u64](),
         hcont: ChunkSeq::new[u64](),
-        continuations: 0,
         hclause: ChunkSeq::new[u64](),
         hcap_a: ChunkSeq::new[u64](),
         hcap_n: ChunkSeq::new[u64](),
         hcap_names: ChunkSeq::new[u64](),
         hcap_slots: ChunkSeq::new[u64](),
         hbase: ChunkSeq::new[u64](),
+        hsel: ChunkSeq::new[u32](),
+        hstate: ChunkSeq::new[u32](),
+        hid: ChunkSeq::new[u64](),
+        hops_at: ChunkSeq::new[u64](),
+        hop_words: ChunkSeq::new[u64](),
+        hret_owner: ChunkSeq::new[u64](),
+        hret_block: ChunkSeq::new[u32](),
+        handler_ids: 0,
+        cont_name: ChunkSeq::new[u64](),
+        cont_entry: ChunkSeq::new[u32](),
+        cont_depth: ChunkSeq::new[u64](),
+        cont_params: ChunkSeq::new[u64](),
         discard: invalid(),
         wide_divs: ChunkSeq::new[u64](),
     };

@@ -689,6 +689,16 @@ pub const INST_PINNED_ADDRESS: u64 = 144;
 // A `Pinned { data: s }` (#5959): `INST_DATA`'s words, then the buffer's
 // element bytes. The range is registered once the struct is built.
 pub const INST_PINNED_DATA: u64 = 145;
+// `ExprKind::Handle` of an effect other than `Fail` (#6683): the shared
+// `INST_HANDLE` prefix, then the handler's state, patterns, clauses, handled
+// body and `return` clause (`handle_effect_graphs`).
+pub const INST_HANDLE_EFFECT: u64 = 146;
+// `perform_values` of an operation of a handler in scope: the handler's
+// depth, the operation's index and the result's lane (`body_perform`).
+pub const INST_PERFORM: u64 = 147;
+// `invoke_continuation`: a call of the continuation a clause binds, as a
+// tail resumption or a saved one (`body_resume`).
+pub const INST_RESUME: u64 = 148;
 // The arguments of an atomic call: the receiver, the values (none for a
 // load, two for a compare_exchange, else one) and the memory orders.
 const ATOMIC_RECEIVER_ARGS: u64 = 1;
@@ -2194,6 +2204,9 @@ impl Gen {
                 // A handler's graph sees it under the function's
                 // capability label (`$fncap:f:i`, the checker's
                 // `handler_effects`), which changes nothing here.
+            } else if eff.n == 0 && self.effect_in_scope(eff_name) {
+                // An effect a handler in scope takes (#6683): its operations
+                // are performed at the handler (`INST_PERFORM`).
             } else if eff_name != ops_s.const_time
                 && eff_name != ops_s.realtime
                 && eff_name != ops_s.det_float
@@ -4792,6 +4805,9 @@ impl Gen {
         let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut kind = INST_PLANNED;
         let mut indirect = false;
+        // The first operand an indirect call's own block reads again: a
+        // `resume` call's callee is only read by the dispatch.
+        let mut reread_from: u64 = 0;
         let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
         // An empty tuple `()` is the unit value, as `Codegen::data_into`
         // makes of a layout with no words (bbr `ack_check`, #2873).
@@ -5390,8 +5406,11 @@ impl Gen {
             kind = INST_HANDLE;
             let row = self.handle_row;
             let base = self.handle_base;
-            if !self.body_handle(in h, i, row, base, inout builtin_calls, inout extra) {
+            if !self.body_handle(in h, i, row, base, inout builtin_calls, inout ops, inout extra) {
                 return false;
+            }
+            if self.handle_effect_row(row) {
+                kind = INST_HANDLE_EFFECT;
             }
         } else if i.op == Op::Index {
             kind = INST_INDEX;
@@ -5424,6 +5443,28 @@ impl Gen {
         } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.fail_raise {
             kind = INST_RAISE;
             if !self.body_raise_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
+                return false;
+            }
+        } else if i.op == Op::Call && self.effect_depth(n32(self.program.op(i.a))) != NONE64 {
+            kind = INST_PERFORM;
+            let (depth, index) = self.effect_site(n32(self.program.op(i.a)));
+            if !self.body_perform(
+                in h,
+                i,
+                call,
+                depth,
+                index,
+                inout builtin_calls,
+                inout ops,
+                inout extra
+            ) {
+                return false;
+            }
+        } else if i.op == Op::Indirect && self.site_target == 0 && self.resume_callee(i) {
+            kind = INST_RESUME;
+            indirect = true;
+            reread_from = 1;
+            if !self.body_resume(in h, i, inout ops, inout extra) {
                 return false;
             }
         } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
@@ -5776,6 +5817,7 @@ impl Gen {
                 o.push(u64_at(in ops, k));
             }
             o.push(self.body_lane(i.ty));
+            o.push(reread_from);
             kind_word = kind_word | NO_READ;
         }
         o.push(kind_word);

@@ -25,8 +25,9 @@ use super::blocks::{layout};
 use super::{Gen};
 use super::views::{graph_views};
 use super::body::{
-    CALL_ARGS, CALL_ARG_WORDS, FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL,
-    OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set, inline_site_in
+    CALL_ARGS, CALL_ARG_WORDS, FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, PASS_IN,
+    PASS_SINK, OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set,
+    inline_site_in
 };
 use super::fields::{NODE_STR};
 use super::refusals::{
@@ -54,6 +55,21 @@ const NONE32: u32 = 4294967295;
 // A pattern's kind in the facts.
 const PATTERN_WILD: u64 = 0;
 const PATTERN_BIND: u64 = 1;
+// A `return` pattern that is a pair of wildcards and names: the stateful
+// handler's `(value, state)`. The kind is followed by the first one's kind
+// and name, then the second's.
+const PATTERN_PAIR: u64 = 3;
+
+// A handler of an effect other than `Fail` on the handler stack (`hstack`):
+// this bit, the facts row above `EFFECT_ROW_SHIFT` and the effect's name
+// below. A `Fail` handler's entry is its error type's name alone.
+pub const EFFECT_ENTRY: u64 = 9223372036854775808;
+const EFFECT_ROW_SHIFT: u32 = 32;
+const EFFECT_NAME_MASK: u64 = 4294967295;
+const EFFECT_ROW_MASK: u64 = 2147483647;
+
+// The separator of an effect's name and its operation's in a callee.
+const EFFECT_SEPARATOR: Str = "::";
 
 // A raise taken by a handler in scope rather than the function's own
 // failure exit: the handler's depth (0 the outermost) above this base.
@@ -97,6 +113,11 @@ pub copy struct HandlerRow {
     body: u64,
     ret_kind: u64,
     ret_name: u32,
+    // a pair pattern's first component's kind (its name is `ret_name`) and
+    // its second component (`PATTERN_PAIR`)
+    ret_first_kind: u64,
+    ret_state_kind: u64,
+    ret_state_name: u32,
     ret_graph: u64,
     // ops[op_a..op_a+op_n]
     op_a: u64,
@@ -223,8 +244,20 @@ fn read_row(
     let body = read_graph(inout reader, in bytes, inout names, named);
     let ret_kind = reader.word(in bytes);
     let mut ret_name: u32 = 0;
+    let mut ret_first_kind: u64 = PATTERN_WILD;
+    let mut ret_state_kind: u64 = PATTERN_WILD;
+    let mut ret_state_name: u32 = 0;
     if ret_kind == PATTERN_BIND {
         ret_name = read_text(inout reader, in bytes, inout names);
+    } else if ret_kind == PATTERN_PAIR {
+        ret_first_kind = reader.word(in bytes);
+        if ret_first_kind == PATTERN_BIND {
+            ret_name = read_text(inout reader, in bytes, inout names);
+        }
+        ret_state_kind = reader.word(in bytes);
+        if ret_state_kind == PATTERN_BIND {
+            ret_state_name = read_text(inout reader, in bytes, inout names);
+        }
     }
     let ret_graph = read_graph(inout reader, in bytes, inout names, named);
     let op_a = facts.ops.len();
@@ -259,6 +292,9 @@ fn read_row(
         body: body,
         ret_kind: ret_kind,
         ret_name: ret_name,
+        ret_first_kind: ret_first_kind,
+        ret_state_kind: ret_state_kind,
+        ret_state_name: ret_state_name,
         ret_graph: ret_graph,
         op_a: op_a,
         op_n: op_n,
@@ -371,6 +407,9 @@ fn handler_row_none() -> HandlerRow {
         body: NO_GRAPH,
         ret_kind: NONE64,
         ret_name: 0,
+        ret_first_kind: PATTERN_WILD,
+        ret_state_kind: PATTERN_WILD,
+        ret_state_name: 0,
         ret_graph: NO_GRAPH,
         op_a: 0,
         op_n: 0,
@@ -916,6 +955,7 @@ impl Gen {
         row: u64,
         base: u64,
         inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64]
     ) -> bool {
         if row == 0 {
@@ -923,39 +963,57 @@ impl Gen {
         }
         let r = self.handler(wrapping_sub(row, 1));
         let ops_s = self.ops;
-        if r.effect != ops_s.fail_
-            || r.nargs != 1
-            || r.arg == 0
-            || r.labelled
-            || r.stateful
-            || r.region
-            || r.body == NO_GRAPH
-            || r.ret_graph == NO_GRAPH
-            || (r.ret_kind != PATTERN_WILD && r.ret_kind != PATTERN_BIND)
-            || r.op_n != SLICE_OPS
-        {
-            return self.handle_refused(HANDLE_SHAPE);
-        }
-        let op = self.handler_op(r.op_a);
-        if !self.ctx.names.spells(op.name, in "raise".as_bytes())
-            || op.pat_n != RAISE_PATTERNS
-            || op.graph == NO_GRAPH
-        {
-            return self.handle_refused(HANDLE_CLAUSE);
-        }
-        let err_kind = u64_at(in self.handlers.pats, op.pat_a);
-        let err_name = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_ERR_NAME));
-        let cont_kind = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_CONT_KIND));
-        let cont_name = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_CONT_NAME));
-        if (err_kind != PATTERN_WILD && err_kind != PATTERN_BIND)
-            || (cont_kind != PATTERN_WILD && cont_kind != PATTERN_BIND)
-        {
-            return self.handle_refused(HANDLE_CLAUSE);
-        }
-        // The body shares the storage of a whole sequence moved into it.
-        // The enclosing graph excludes that sequence from its drop slots.
-        if self.program.op(i.a) != 0 {
-            return self.handle_refused(HANDLE_SHARED);
+        let fail = r.effect == ops_s.fail_;
+        let mut op = HandlerOp { name: 0, pat_a: 0, pat_n: 0, graph: NO_GRAPH };
+        let mut err_name: u64 = NO_LOCAL;
+        let mut cont_name: u64 = NO_LOCAL;
+        if fail {
+            if r.nargs != 1
+                || r.arg == 0
+                || r.labelled
+                || r.stateful
+                || r.region
+                || r.body == NO_GRAPH
+                || r.ret_graph == NO_GRAPH
+                || (r.ret_kind != PATTERN_WILD && r.ret_kind != PATTERN_BIND)
+                || r.op_n != SLICE_OPS
+            {
+                return self.handle_refused(HANDLE_SHAPE);
+            }
+            op = self.handler_op(r.op_a);
+            if !self.ctx.names.spells(op.name, in "raise".as_bytes())
+                || op.pat_n != RAISE_PATTERNS
+                || op.graph == NO_GRAPH
+            {
+                return self.handle_refused(HANDLE_CLAUSE);
+            }
+            let err_kind = u64_at(in self.handlers.pats, op.pat_a);
+            err_name = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_ERR_NAME));
+            let cont_kind = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_CONT_KIND));
+            cont_name = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_CONT_NAME));
+            if (err_kind != PATTERN_WILD && err_kind != PATTERN_BIND)
+                || (cont_kind != PATTERN_WILD && cont_kind != PATTERN_BIND)
+            {
+                return self.handle_refused(HANDLE_SHAPE);
+            }
+            // The body shares the storage of a whole sequence moved into it.
+            // The enclosing graph excludes that sequence from its drop slots.
+            if self.program.op(i.a) != 0 {
+                return self.handle_refused(HANDLE_SHARED);
+            }
+        } else {
+            if !self.effect_handler_shape(r)
+                || self.program.op(i.a) != (if r.stateful { 1 } else { 0 })
+            {
+                return self.handle_refused(HANDLE_SHAPE);
+            }
+            // The state's value is the instruction's one operand.
+            if r.stateful
+                && (!self.body_operand(in h, inc(i.a), inout ops)
+                    || self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0)))) != LANE_I64)
+            {
+                return self.handle_refused(HANDLE_SHAPE);
+            }
         }
         let na = self.program.op(add(i.a, HANDLE_ALIASES));
         let moves = self.handler_moves_at(i);
@@ -967,7 +1025,7 @@ impl Gen {
             }
         }
         let lane = self.body_lane(i.ty);
-        if lane == 0 {
+        if lane == 0 || (!fail && lane != LANE_I64) {
             return self.handle_refused(HANDLE_RESULT);
         }
         extra.push(lane);
@@ -1020,6 +1078,17 @@ impl Gen {
         }
         extra.push(captures.len() / PAIR_WORDS);
         extra.extend(in captures.as_slice());
+        if !fail {
+            return self.handle_effect_graphs(
+                in h,
+                r,
+                row,
+                base,
+                inout body_drops,
+                inout builtin_calls,
+                inout extra
+            );
+        }
         extra.push(
             if r.ret_kind == PATTERN_BIND {
                 widen_u64(r.ret_name)
@@ -1064,6 +1133,408 @@ impl Gen {
         true
     }
 
+    // Whether a handler of an effect other than `Fail` is one the plan
+    // takes: an effect with no type arguments and no label, not a region;
+    // a `return` pattern that binds a name or nothing, or for a state the
+    // pair `(value, state)`; each clause's patterns names or wildcards.
+    fn effect_handler_shape(in self, r: HandlerRow) -> bool {
+        if r.nargs != 0
+            || r.labelled
+            || r.region
+            || r.body == NO_GRAPH
+            || r.ret_graph == NO_GRAPH
+            || r.op_n == 0
+        {
+            return false;
+        }
+        if r.stateful {
+            if r.ret_kind == PATTERN_PAIR {
+                if (r.ret_first_kind != PATTERN_WILD && r.ret_first_kind != PATTERN_BIND)
+                    || (r.ret_state_kind != PATTERN_WILD && r.ret_state_kind != PATTERN_BIND)
+                {
+                    return false;
+                }
+            } else if r.ret_kind != PATTERN_WILD {
+                return false;
+            }
+        } else if r.ret_kind != PATTERN_WILD && r.ret_kind != PATTERN_BIND {
+            return false;
+        }
+        let tail = if r.stateful { 2 } else { 1 };
+        for j in 0..r.op_n {
+            let op = self.handler_op(add(r.op_a, j));
+            if op.graph == NO_GRAPH || op.pat_n < tail {
+                return false;
+            }
+            for p in 0..op.pat_n {
+                let kind = u64_at(
+                    in self.handlers.pats,
+                    add(op.pat_a, wrapping_mul(p, PAIR_WORDS))
+                );
+                if kind != PATTERN_WILD && kind != PATTERN_BIND {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // The name pattern `p` of operation `op` binds, or NO_LOCAL for `_`.
+    fn op_pattern_name(in self, op: HandlerOp, p: u64) -> u64 {
+        let at = add(op.pat_a, wrapping_mul(p, PAIR_WORDS));
+        if u64_at(in self.handlers.pats, at) == PATTERN_BIND {
+            u64_at(in self.handlers.pats, inc(at))
+        } else {
+            NO_LOCAL
+        }
+    }
+
+    // The rest of `INST_HANDLE_EFFECT`'s words after the captures (#6683):
+    // whether it has a state, the `return` pattern's names (the value's, then
+    // the state's), the operation count and for each operation its parameter
+    // count, the names its patterns bind (the arguments', the state's, the
+    // continuation's) and its clause's plan, which each perform of the
+    // operation emits with the handlers outside this one; then the handled
+    // body's plan and the `return` clause's.
+    fn handle_effect_graphs(
+        inout self,
+        in h: Header,
+        r: HandlerRow,
+        row: u64,
+        base: u64,
+        inout body_drops: ChunkSeq[u64],
+        inout builtin_calls: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        extra.push(if r.stateful { 1 } else { 0 });
+        let value_name = if r.ret_kind == PATTERN_BIND {
+            widen_u64(r.ret_name)
+        } else if r.ret_kind == PATTERN_PAIR && r.ret_first_kind == PATTERN_BIND {
+            widen_u64(r.ret_name)
+        } else {
+            NO_LOCAL
+        };
+        extra.push(value_name);
+        extra.push(
+            if r.ret_kind == PATTERN_PAIR && r.ret_state_kind == PATTERN_BIND {
+                widen_u64(r.ret_state_name)
+            } else {
+                NO_LOCAL
+            }
+        );
+        let body_base = base;
+        let ret_base = add(body_base, self.graph_call_count(r.body));
+        let mut op_base = add(ret_base, self.graph_call_count(r.ret_graph));
+        // A resumption saves the handler's return point in one slot per
+        // operation site (`LOOP_RESUME_REFUSAL`): the walk declines one in
+        // a loop, so the graphs here have none.
+        if self.graph_cyclic(r.body) || self.graph_cyclic(r.ret_graph) {
+            return self.handle_refused(HANDLE_NESTED_BLOCKS);
+        }
+        extra.push(r.op_n);
+        let tail = if r.stateful { 2 } else { 1 };
+        for j in 0..r.op_n {
+            let op = self.handler_op(add(r.op_a, j));
+            let params = wrapping_sub(op.pat_n, tail);
+            extra.push(params);
+            for p in 0..params {
+                extra.push(self.op_pattern_name(op, p));
+            }
+            extra.push(
+                if r.stateful {
+                    self.op_pattern_name(op, params)
+                } else {
+                    NO_LOCAL
+                }
+            );
+            let cont_name = self.op_pattern_name(op, wrapping_sub(op.pat_n, 1));
+            extra.push(cont_name);
+            // A clause that holds a handler, or a loop, is the walk's alone.
+            if self.graph_cyclic(op.graph) || self.graph_has_handle(op.graph) {
+                return self.handle_refused(HANDLE_NESTED_SHAPE);
+            }
+            let outer_cont = self.bound_cont;
+            self.bound_cont = cont_name;
+            // The continuation is a word (its control tag), as a function
+            // value is in a graph that calls one.
+            let outer_lane = self.fn_lane;
+            self.fn_lane = true;
+            let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
+            self.fn_lane = outer_lane;
+            self.bound_cont = outer_cont;
+            if !ok {
+                return self.handle_refused(HANDLE_RAISE_GRAPH);
+            }
+            op_base = add(op_base, self.graph_call_count(op.graph));
+        }
+        // The handled body, with this handler in scope.
+        self.hstack.push(
+            EFFECT_ENTRY
+                | wrapping_shl_u64(wrapping_sub(row, 1) & EFFECT_ROW_MASK, EFFECT_ROW_SHIFT)
+                | (widen_u64(r.effect) & EFFECT_NAME_MASK)
+        );
+        swap(inout body_drops, inout self.drops);
+        let ok = self.body_nested(r.body, body_base, in h, inout builtin_calls, inout extra);
+        swap(inout body_drops, inout self.drops);
+        let popped = self.hstack.pop();
+        if !ok {
+            return self.handle_refused(HANDLE_BODY_GRAPH);
+        }
+        if !self.body_nested(r.ret_graph, ret_base, in h, inout builtin_calls, inout extra) {
+            return self.handle_refused(HANDLE_RETURN_GRAPH);
+        }
+        true
+    }
+
+    // Whether graph `fi` has a block on a cycle (`Layout::cyclic`).
+    fn graph_cyclic(in self, fi: u64) -> bool {
+        let f = self.program.function(fi);
+        let l = layout(in self.program, f);
+        l.cyclic.len() != 0
+    }
+
+    // Whether graph `fi` holds a handler.
+    fn graph_has_handle(in self, fi: u64) -> bool {
+        let f = self.program.function(fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).op == Op::Handle {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether the callee `callee` of a call is operation `op` of `effect`
+    // (`Effect::op`).
+    fn callee_is_op(inout self, callee: u32, effect: u32, op: u32) -> bool {
+        let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(effect, inout want);
+        want.extend(in EFFECT_SEPARATOR.as_bytes());
+        self.ctx.names.write(op, inout want);
+        let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(callee, inout got);
+        if want.len() != got.len() {
+            return false;
+        }
+        for k in 0..want.len() {
+            if want.try_get(k).unwrap_or(0) != got.try_get(k).unwrap_or(1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The handler of an effect other than `Fail` that takes a call of
+    // `callee` (`perform_values`: the innermost handler of the call's
+    // effect, which must hold a clause for the operation): its depth on the
+    // handler stack, then the operation's index in its clauses. NONE64 for
+    // both when no handler of the effect is in scope.
+    pub fn effect_site(inout self, callee: u32) -> (u64, u64) {
+        let mut k = self.hstack.len();
+        loop {
+            if k == 0 {
+                break;
+            }
+            k = wrapping_sub(k, 1);
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) == 0 {
+                continue;
+            }
+            let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            for j in 0..r.op_n {
+                if self.callee_is_op(callee, r.effect, self.handler_op(add(r.op_a, j)).name) {
+                    return (k, j);
+                }
+            }
+        }
+        (NONE64, NONE64)
+    }
+
+    // Whether a handler of effect `name` is on the handler stack.
+    pub fn effect_in_scope(in self, name: u32) -> bool {
+        for k in 0..self.hstack.len() {
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) != 0
+                && self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK).effect == name
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The depth `effect_site` finds, NONE64 for none.
+    pub fn effect_depth(inout self, callee: u32) -> u64 {
+        let (depth, index) = self.effect_site(callee);
+        depth
+    }
+
+    // The words of a perform of the operation at `depth` and `index`
+    // (`INST_PERFORM`): the arguments as operands (`Pass::Sink` words), then
+    // the handler's depth and the operation's index. False for a call that
+    // is not one of those.
+    pub fn body_perform(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        depth: u64,
+        index: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), wrapping_mul(nargs, CALL_ARG_WORDS));
+        let ntypes = self.program.op(after);
+        let cap = self.program.op(add(inc(after), ntypes));
+        if ntypes != 0 || cap != 0 {
+            return false;
+        }
+        let entry = u64_at(in self.hstack, depth);
+        let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+        let op = self.handler_op(add(r.op_a, index));
+        let tail = if r.stateful { 2 } else { 1 };
+        if nargs != wrapping_sub(op.pat_n, tail) || self.body_lane(i.ty) != LANE_I64 {
+            return false;
+        }
+        for k in 0..nargs {
+            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            if self.program.op(at) != PASS_SINK || !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+            if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) != LANE_I64 {
+                return false;
+            }
+        }
+        builtin_calls.push(call);
+        extra.push(depth);
+        extra.push(index);
+        extra.push(self.body_lane(i.ty));
+        true
+    }
+
+    // Whether the handler row `row` (the `Handle` instruction's, 0 for none)
+    // is one of an effect other than `Fail`.
+    pub fn handle_effect_row(in self, row: u64) -> bool {
+        row != 0 && self.handler(wrapping_sub(row, 1)).effect != self.ops.fail_
+    }
+
+    // Whether the callee of the indirect call `i` is a read of the
+    // continuation the clause being planned binds (`bound_cont`).
+    pub fn resume_callee(in self, i: InstRow) -> bool {
+        if self.bound_cont == NO_LOCAL {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        let def = self.body_def_index(f, self.program.op(i.a));
+        if def == NONE64 {
+            return false;
+        }
+        let d = self.program.inst(def);
+        d.op == Op::Read
+            && self.program.op(d.a) == self.bound_cont
+            && self.program.path(self.program.op(inc(d.a))).n == 0
+            && self.program.op(add(d.a, READ_PROJECTIONS)) == 0
+    }
+
+    // Whether the call at instruction `x` of graph `f` is the clause's tail:
+    // the last instruction of its block, whose value the graph returns
+    // unchanged (`returns_unchanged`), in a `handler_clause` graph that owns
+    // no slot to free.
+    fn resume_is_tail(in self, in h: Header, f: FnRow, x: u64) -> bool {
+        if !self.ctx.names.has_prefix(f.name, in CLAUSE_GRAPH_PREFIX.as_bytes()) {
+            return false;
+        }
+        for k in 0..h.lname.len() {
+            if self.body_drop_bit(u64_at(in h.lname, k)) != 0 {
+                return false;
+            }
+        }
+        let mut found = NONE64;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            if row.ic != 0 && add(row.i0, wrapping_sub(row.ic, 1)) == x {
+                found = bi;
+            }
+        }
+        if found == NONE64 {
+            return false;
+        }
+        let mut value = self.body_value(in h, widen_u64(self.program.inst(x).dest));
+        let mut row = self.program.block(add(f.b0, found));
+        for _ in 0..inc(f.bc) {
+            if row.term == Term::Return {
+                return self.body_value(in h, self.program.op(row.ta)) == value;
+            }
+            if row.term != Term::Jump {
+                return false;
+            }
+            let target = self.program.block(add(f.b0, self.program.op(row.ta)));
+            if self.program.op(inc(row.ta)) != 1
+                || self.body_value(in h, self.program.op(add(row.ta, 2))) != value
+                || target.ic != 0
+            {
+                return false;
+            }
+            let param = self.body_block_param(in h, target.ha, 0);
+            if param == NONE64 || self.body_block_param(in h, target.ha, 1) != NONE64 {
+                return false;
+            }
+            value = param;
+            row = target;
+        }
+        false
+    }
+
+    // The words of `INST_RESUME`: the continuation's name, whether the call
+    // is the clause's tail and the result's lane; the operands are the
+    // callee, then the arguments (the operation's result, then the handler's
+    // new state).
+    pub fn body_resume(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let nargs = self.program.op(inc(i.a));
+        if nargs == 0 || self.body_lane(i.ty) != LANE_I64 {
+            return false;
+        }
+        // The callee is the first operand: the walk reads it with the rest
+        // (`ir_inline::operands`).
+        if !self.body_operand(in h, i.a, inout ops) {
+            return false;
+        }
+        for k in 0..nargs {
+            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let pass = self.program.op(at);
+            if (pass != PASS_SINK && pass != PASS_IN)
+                || !self.body_operand(in h, inc(at), inout ops)
+            {
+                return false;
+            }
+            if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, inc(k))))) != LANE_I64 {
+                return false;
+            }
+        }
+        let f = self.program.function(self.fi);
+        extra.push(self.bound_cont);
+        extra.push(
+            if self.resume_is_tail(in h, f, self.site_inst) {
+                1
+            } else {
+                0
+            }
+        );
+        extra.push(LANE_I64);
+        true
+    }
+
     // Refuses the `Handle` instruction for `detail` (a `HANDLE_*` reason)
     // unless a nested graph already named a more specific one: false.
     fn handle_refused(inout self, detail: u64) -> bool {
@@ -1097,6 +1568,10 @@ pub const CLOSURE_TARGET: u64 = 1099511627776;
 // The prefix of the name of the graph of a closure's body
 // (`ir::nested_name("closure", ..)`), then its start and end offsets.
 const CLOSURE_GRAPH_PREFIX: Str = "$closure_";
+// The name of a handler clause's graph (`ir::nested_name`).
+const CLAUSE_GRAPH_PREFIX: Str = "$handler_clause_";
+// The projection count of a read's operands (`arrays.ves`'s layout).
+const READ_PROJECTIONS: u64 = 3;
 const CLOSURE_GRAPH_PREFIX_LEN: u64 = 9;
 const DECIMAL_BASE: u64 = 10;
 const ASCII_ZERO: u8 = 48;

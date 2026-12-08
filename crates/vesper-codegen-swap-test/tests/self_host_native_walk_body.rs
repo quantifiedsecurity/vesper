@@ -1492,6 +1492,142 @@ fn vesper_fail_handlers_match() {
     });
 }
 
+/// Handlers of effects other than `Fail` (#6683): a stateful handler whose
+/// clause resumes in tail position, a resumption that is not the clause's
+/// tail (its return point saved and the selector restored), a stateful
+/// handler of that kind, a handler of several operations with `sink`
+/// arguments, a bool result, an outer handler's operation performed by an
+/// inner clause, and captured locals.
+const EFFECT_HANDLERS: &str = "
+linear effect Counter {
+    fn next() -> i64;
+}
+linear effect Ask {
+    fn ask(sink a: i64) -> i64;
+}
+linear effect Tick {
+    fn tick() -> i64;
+}
+linear effect Log {
+    fn put(sink x: i64) -> i64;
+    fn get() -> i64;
+}
+linear effect Flag {
+    fn flip() -> bool;
+}
+linear effect Outer {
+    fn pull() -> i64;
+}
+linear effect Inner {
+    fn inn() -> i64;
+}
+fn counted() -> i64 {
+    handle Fail[ArithOverflow] in {
+        handle Counter state counter = 0 in {
+            Counter::next() + Counter::next()
+        } with {
+            return (value, counter) => value + counter,
+            next(counter, resume) => resume(counter, wrapping_add(counter, 1)),
+        }
+    } with {
+        return value => value,
+        raise(overflow, resume) => -1,
+    }
+}
+fn asked() -> i64 {
+    handle Ask in {
+        wrapping_add(Ask::ask(1), Ask::ask(2))
+    } with {
+        return v => v,
+        ask(a, resume) => {
+            let x = resume(wrapping_mul(a, 10));
+            wrapping_add(x, 1)
+        },
+    }
+}
+fn ticks(n: i64) -> i64 {
+    handle Tick state s = n in {
+        wrapping_add(wrapping_add(Tick::tick(), Tick::tick()), Tick::tick())
+    } with {
+        return (v, s) => wrapping_add(v, s),
+        tick(s, resume) => {
+            let r = resume(s, wrapping_add(s, 2));
+            wrapping_add(r, 1)
+        },
+    }
+}
+fn logged() -> i64 {
+    handle Log state total = 10 in {
+        let a = Log::put(5);
+        let b = Log::get();
+        wrapping_add(Log::put(wrapping_add(a, b)), 1)
+    } with {
+        return (value, total) => wrapping_add(wrapping_mul(value, 100), total),
+        put(x, total, resume) => resume(x, wrapping_add(total, x)),
+        get(total, resume) => resume(total, wrapping_add(total, 0)),
+    }
+}
+fn flagged() -> i64 {
+    handle Flag in {
+        if Flag::flip() { 5 } else { 6 }
+    } with {
+        return v => v,
+        flip(resume) => resume(true),
+    }
+}
+fn layered() -> i64 {
+    handle Outer in {
+        handle Inner in {
+            wrapping_add(Inner::inn(), Outer::pull())
+        } with {
+            return v => wrapping_add(v, 1000),
+            inn(resume) => resume(wrapping_mul(Outer::pull(), 2)),
+        }
+    } with {
+        return v => v,
+        pull(resume) => resume(3),
+    }
+}
+fn captured(base: i64, extra: i64) -> i64 {
+    handle Ask in {
+        wrapping_add(Ask::ask(base), base)
+    } with {
+        return v => wrapping_add(v, extra),
+        ask(a, resume) => resume(wrapping_add(a, extra)),
+    }
+}
+fn main() -> i64 {
+    counted() ^ asked() ^ ticks(4) ^ ticks(9) ^ logged() ^ flagged() ^ layered() ^ captured(40, 2)
+}
+";
+
+#[test]
+fn vesper_effect_handlers_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EFFECT_HANDLERS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("effect_handlers", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "effect handlers: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // counted, asked, ticks, flagged, layered, captured and main, in both
+        // builds (and again for the JIT runs off-cross).
+        let min_emitted = if cross() { 14 } else { 28 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} effect handler functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// Explicit `Fail::raise` (#2657): payload-free enum, one-word integer and
 /// enum-with-payload errors raised through the failure record (the
 /// diagnostics port's `add`), a struct error, and raises to a handler in

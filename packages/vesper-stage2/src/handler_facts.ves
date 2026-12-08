@@ -24,6 +24,9 @@
 //         g, g x free name text                 of the whole expression
 //     pattern:
 //         PATTERN_WILD | PATTERN_BIND, name text | PATTERN_OTHER
+//     the return pattern may also be a pair of two of those:
+//         PATTERN_PAIR, PATTERN_WILD | PATTERN_BIND, name text,
+//                       PATTERN_WILD | PATTERN_BIND, name text
 //
 // A text is its byte length, then its bytes in words (little-endian,
 // the last one padded with zeros).
@@ -42,6 +45,9 @@ pub const POOL_HANDLER_FACTS: u64 = 5498700876204622152;
 const PATTERN_WILD: u64 = 0;
 const PATTERN_BIND: u64 = 1;
 const PATTERN_OTHER: u64 = 2;
+// A pair of two wildcards or names: a stateful handler's `(value, state)`.
+const PATTERN_PAIR: u64 = 3;
+const PAIR_ARITY: u64 = 2;
 
 // The nested graphs' name prefixes (@vesper/place-ir-lower `nested_name`).
 const BODY_PREFIX: Str = "$handler_body_";
@@ -241,6 +247,26 @@ fn put_pattern(inout o: ChunkSeq[u64], in l: L, pid: u64) {
     }
 }
 
+// The return pattern: a pattern, or a pair of two wildcards or names.
+fn put_return_pattern(inout o: ChunkSeq[u64], in l: L, pid: u64) {
+    let pt = l.ast.pt(pid);
+    if pt.kind != Pat::Tuple || pt.n != PAIR_ARITY {
+        put_pattern(inout o, in l, pid);
+        return;
+    }
+    let first = l.ast.pt(l.ast.px(pt.b));
+    let second = l.ast.pt(l.ast.px(wrapping_add(pt.b, 1)));
+    let simple = (first.kind == Pat::Wild || first.kind == Pat::Bind)
+        && (second.kind == Pat::Wild || second.kind == Pat::Bind);
+    if !simple {
+        o.push(PATTERN_OTHER);
+        return;
+    }
+    o.push(PATTERN_PAIR);
+    put_pattern(inout o, in l, l.ast.px(pt.b));
+    put_pattern(inout o, in l, l.ast.px(wrapping_add(pt.b, 1)));
+}
+
 // Whether a handler of effect `h` with return clause `ret` is a region
 // block (`regions::block_capacity(effect, ret).is_some()`).
 pub fn region_block(in names: Names, in ast: Ast, h: Hd, ret: Cl) -> bool {
@@ -305,7 +331,7 @@ fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd) {
     let body = nested_name(in BODY_PREFIX, bx.s0, bx.s1);
     put_text(inout o, in body.as_slice());
     if ret.pattern_count == 1 {
-        put_pattern(inout o, in l, l.ast.xs.try_get(ret.pattern_start).unwrap_or(0));
+        put_return_pattern(inout o, in l, l.ast.xs.try_get(ret.pattern_start).unwrap_or(0));
     } else {
         o.push(PATTERN_OTHER);
     }

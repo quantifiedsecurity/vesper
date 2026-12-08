@@ -21,6 +21,9 @@ const NO_GRAPH: u64 = u64::MAX;
 const PATTERN_WILD: u64 = 0;
 const PATTERN_BIND: u64 = 1;
 const PATTERN_OTHER: u64 = 2;
+/// A pair of two wildcards or names: a stateful handler's `(value, state)`.
+const PATTERN_PAIR: u64 = 3;
+const PAIR_ARITY: usize = 2;
 
 fn put_text(out: &mut Vec<u8>, s: &str) {
     out.extend((s.len() as u64).to_le_bytes());
@@ -42,6 +45,23 @@ fn put_pattern(out: &mut Vec<u8>, p: &Pattern) {
             put_text(out, n);
         }
         _ => put(out, PATTERN_OTHER),
+    }
+}
+
+/// The `return` pattern: a pattern, or a pair of two wildcards or names.
+fn put_return_pattern(out: &mut Vec<u8>, p: &Pattern) {
+    if let PatternKind::Tuple(items) = &p.kind
+        && items.len() == PAIR_ARITY
+        && items
+            .iter()
+            .all(|i| matches!(i.kind, PatternKind::Wild | PatternKind::Bind(_)))
+    {
+        put(out, PATTERN_PAIR);
+        for item in items {
+            put_pattern(out, item);
+        }
+    } else {
+        put_pattern(out, p);
     }
 }
 
@@ -70,6 +90,9 @@ fn arg_name(t: &Type) -> &str {
 ///     g, g x free name text                 of the whole expression
 /// pattern:
 ///     PATTERN_WILD | PATTERN_BIND, name text | PATTERN_OTHER
+/// the return pattern may also be a pair of two of those:
+///     PATTERN_PAIR, PATTERN_WILD | PATTERN_BIND, name text,
+///                   PATTERN_WILD | PATTERN_BIND, name text
 /// ```
 ///
 /// A text is its byte length, then its bytes padded to 8.
@@ -117,7 +140,7 @@ pub fn facts(_world: &World, program: &Program) -> Vec<u8> {
             );
             put(&mut out, index(nested_name("handler_body", &body.span)));
             match ret.pats.as_slice() {
-                [p] => put_pattern(&mut out, p),
+                [p] => put_return_pattern(&mut out, p),
                 _ => put(&mut out, PATTERN_OTHER),
             }
             put(
