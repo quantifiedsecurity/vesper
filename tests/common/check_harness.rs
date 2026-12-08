@@ -317,6 +317,17 @@ pub fn corpus() -> &'static [Case] {
 /// most of a corpus test's fixed cost (#1519).
 const MAX_LOAD_WORKERS: usize = 8;
 
+/// Environment variable that lowers [`MAX_LOAD_WORKERS`] for a test whose
+/// Bazel memory reservation cannot hold several large packages being checked
+/// at once (1 to 3 GiB each). The free-memory gate below looks at the whole
+/// machine, so on a 32 GiB runner it never waits and the loaders take memory
+/// other tests have reserved (#6587).
+const LOAD_WORKERS_ENV: &str = "CHECK_HARNESS_LOAD_WORKERS";
+
+fn load_workers() -> usize {
+    env_usize(LOAD_WORKERS_ENV, MAX_LOAD_WORKERS).clamp(1, MAX_LOAD_WORKERS)
+}
+
 /// Stack of a corpus loader thread: the deepest packages recurse far in
 /// the checker.
 const LOAD_STACK_BYTES: usize = 256 << 20;
@@ -389,7 +400,7 @@ fn in_parallel<I: Sync, T: Send>(
 ) -> Vec<(usize, T)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_LOAD_WORKERS));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(load_workers()));
     let next = AtomicUsize::new(0);
     let loading = Mutex::new(0usize);
     let done = Condvar::new();
@@ -508,7 +519,7 @@ fn stream_cases(
         None => (0..programs.len()).map(|p| (None, p)).collect(),
     };
     let mut positions = vec![];
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_LOAD_WORKERS));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(load_workers()));
     let ahead = workers * CORPUS_AHEAD_PER_WORKER;
     std::thread::scope(|scope| {
         let (done, results) = std::sync::mpsc::channel();
@@ -574,6 +585,19 @@ pub fn corpus_cases_where(keep: impl Fn(usize) -> bool) -> Vec<Case> {
     let mut out = vec![];
     for_each_corpus_case_where(keep, |_, c| out.push(c));
     out
+}
+
+/// The name and parsed module of every [`corpus`] case, in corpus order,
+/// for a test that reads no checked world. The modules stay for the life of
+/// the process; the worlds, most of the corpus's memory, do not (#6587).
+#[allow(dead_code)]
+pub fn corpus_modules() -> &'static [(String, vesper::ast::Module)] {
+    static MODULES: OnceLock<Vec<(String, vesper::ast::Module)>> = OnceLock::new();
+    MODULES.get_or_init(|| {
+        let mut out = vec![];
+        for_each_corpus_case(|_, c| out.push((c.name, c.module)));
+        out
+    })
 }
 
 /// Every type a world mentions, each once (by `Debug` text), in a fixed
@@ -1002,6 +1026,32 @@ pub fn differential(
         "{label}: {bad} of {} worlds differ ({lines} lines)",
         corpus.len()
     );
+    bad
+}
+
+/// [`differential`] over a stream of the corpus (one world alive at a time,
+/// [`for_each_corpus_case`]) instead of the whole of [`corpus`], which held
+/// every checked world for the life of the process (#6587).
+#[allow(dead_code)]
+pub fn differential_streamed(
+    label: &str,
+    mut rust: impl FnMut(&Case) -> String,
+    mut vesper: impl FnMut(&Case) -> String,
+) -> usize {
+    let (mut bad, mut lines, mut worlds) = (0, 0, 0);
+    for_each_corpus_case(|_, c| {
+        worlds += 1;
+        let r = rust(&c);
+        let v = vesper(&c);
+        lines += r.lines().count();
+        if let Some(d) = first_difference(&r, &v) {
+            bad += 1;
+            if bad <= 5 {
+                eprintln!("{label}: {} differs at {d}", c.name);
+            }
+        }
+    });
+    eprintln!("{label}: {bad} of {worlds} worlds differ ({lines} lines)");
     bad
 }
 

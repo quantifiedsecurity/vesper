@@ -723,10 +723,7 @@ fn mutants(m: &Module, k: usize) -> Vec<(&'static str, Module)> {
 fn cases() -> &'static [(String, Vec<u8>, String)] {
     static CASES: OnceLock<Vec<(String, Vec<u8>, String)>> = OnceLock::new();
     CASES.get_or_init(|| {
-        let mut modules: Vec<(String, Module)> = corpus()
-            .iter()
-            .map(|c| (c.name.clone(), c.module.clone()))
-            .collect();
+        let mut modules: Vec<(String, Module)> = corpus_modules().to_vec();
         for (name, src) in checker_tests() {
             modules.push((format!("test: {name}"), parse(&src)));
         }
@@ -1179,15 +1176,9 @@ fn session_diagnostics_agree_across_corpus_and_mutants() {
     }
     with_large_stack(|| {
         let f = session_entry();
+        // The corpus modules are borrowed, not cloned: a clone of every module
+        // held about 4 GiB more beside the originals (#6587).
         let mut cases: Vec<(String, Module, String, String)> = vec![];
-        for c in corpus() {
-            cases.push((
-                c.name.clone(),
-                c.module.clone(),
-                "@local/main".into(),
-                "0.0.0".into(),
-            ));
-        }
         for (k, (name, src)) in checker_tests().into_iter().enumerate() {
             let m = parse(&src);
             for (label, x) in mutants(&m, k) {
@@ -1299,10 +1290,10 @@ fn session_diagnostics_agree_across_corpus_and_mutants() {
 
         let mut diffs = 0usize;
         let mut rejected = 0usize;
-        for (name, m, pkg, ver) in &cases {
+        let mut run_case = |name: &str, m: &Module, pkg: &str, ver: &str| {
             let Some((_prepared, input)) = build_session_input_for(m, pkg, ver, 48, 100_000, 16)
             else {
-                continue;
+                return;
             };
             let vesper_diags = pact_words::decode_session_words(&f.words(&input));
             let ident = vesper_pact_binding::PackageIdentity::new(pkg, ver);
@@ -1338,10 +1329,16 @@ fn session_diagnostics_agree_across_corpus_and_mutants() {
                     }
                 }
             }
+        };
+        for (name, m) in corpus_modules() {
+            run_case(name, m, "@local/main", "0.0.0");
+        }
+        for (name, m, pkg, ver) in &cases {
+            run_case(name, m, pkg, ver);
         }
         eprintln!(
             "session_diagnostics: {diffs} of {} cases differ ({rejected} session rejections matched)",
-            cases.len()
+            corpus_modules().len() + cases.len()
         );
         assert_eq!(diffs, 0);
         assert!(
@@ -2150,9 +2147,6 @@ fn mono_check_agrees_with_rust() {
                 .into_iter()
                 .map(|(n, s)| (n, parse(&s)))
                 .collect();
-            for c in corpus() {
-                cases.push((c.name.clone(), c.module.clone()));
-            }
             // Targeted mono edge cases: function value, uninferred arg, generic suggestion,
             // ADT type_bounds, ambiguity, and lexical `use model`.
             let extra_sources = [
@@ -2202,7 +2196,12 @@ fn mono_check_agrees_with_rust() {
 
             let mut checked = 0usize;
             let mut with_errors = 0usize;
-            for (name, m) in &cases {
+            // The corpus modules are borrowed, not cloned (#6587).
+            for (name, m) in cases
+                .iter()
+                .map(|(name, m)| (name, m))
+                .chain(corpus_modules().iter().map(|(name, m)| (name, m)))
+            {
                 let Some(outcome) = pact_frontend::probe_mono_check(m, &identity) else {
                     continue;
                 };
@@ -2249,9 +2248,6 @@ fn mono_plan_agrees_with_rust() {
                 .into_iter()
                 .map(|(n, s)| (n, parse(&s)))
                 .collect();
-            for c in corpus() {
-                cases.push((c.name.clone(), c.module.clone()));
-            }
             let extra_sources = [
                 (
                     "mono_plan_poly_rec_e0615",
@@ -2285,7 +2281,12 @@ fn mono_plan_agrees_with_rust() {
             let mut checked = 0usize;
             let mut total_clones = 0usize;
             let mut total_rewrites = 0usize;
-            for (name, m) in &cases {
+            // The corpus modules are borrowed, not cloned (#6587).
+            for (name, m) in cases
+                .iter()
+                .map(|(name, m)| (name, m))
+                .chain(corpus_modules().iter().map(|(name, m)| (name, m)))
+            {
                 let Some(outcome) = pact_frontend::probe_mono_plan(m, &identity) else {
                     continue;
                 };
@@ -2334,9 +2335,6 @@ fn builtin_wanted_agrees_with_rust() {
                 .into_iter()
                 .map(|(n, s)| (n, parse(&s)))
                 .collect();
-            for c in corpus() {
-                cases.push((c.name.clone(), c.module.clone()));
-            }
             let extra = [
                 ("wanted_plain", "fn main() -> i64 { 0 }"),
                 ("wanted_user_eq", "trait Eq { fn eq(in self, in o: Self) -> bool; } fn f[T: Eq](in x: T) -> bool { true }"),
@@ -2351,7 +2349,12 @@ fn builtin_wanted_agrees_with_rust() {
             }
             let mut checked = 0usize;
             let mut yes = 0usize;
-            for (name, m) in &cases {
+            // The corpus modules are borrowed, not cloned (#6587).
+            for (name, m) in cases
+                .iter()
+                .map(|(name, m)| (name, m))
+                .chain(corpus_modules().iter().map(|(name, m)| (name, m)))
+            {
                 let input = pact_words::encode_builtin_wanted(m);
                 checked += 1;
                 let rust = pact_frontend::builtin_traits_wanted(m);
@@ -2552,7 +2555,7 @@ fn builtin_wanted_speed() {
         return;
     }
     let wanted_fn = package().entry("check_pact_builtin_wanted", true);
-    let modules: Vec<&Module> = corpus().iter().map(|c| &c.module).collect();
+    let modules: Vec<&Module> = corpus_modules().iter().map(|(_, m)| m).collect();
     eprintln!("{} corpus modules", modules.len());
     flip_gate::pairs(
         "builtin-wanted-swap-path",
