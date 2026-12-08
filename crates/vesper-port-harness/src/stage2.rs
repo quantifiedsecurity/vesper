@@ -72,13 +72,6 @@ fn objects_listed_under(open: &str) -> Vec<&'static str> {
     panic!("stage2_objects.bzl: no `{open}` ... `{DEFAULT_OBJECTS_CLOSE}` list")
 }
 
-/// Virtual address space (16 GiB) wasmtime reserves for each linear memory of
-/// the builder, which is more than the 8 GiB Stage 2 heap it is built with.
-/// Reserved space is not resident. A 64-bit memory that outgrows its default
-/// reservation is moved by wasmtime on `memory.grow`, which holds the old and
-/// the new mapping resident together: the hybrid_driver request step peaked at
-/// 12.8 GB that way and 6.1 GB without it.
-const MEMORY_RESERVATION_OPTION: &str = "memory-reservation=17179869184";
 /// The guest directory the builder sees the shared ancestor of its inputs
 /// and outputs at.
 const GUEST_ROOT: &str = "/w";
@@ -97,6 +90,34 @@ const FLAG_STOP_BEFORE_OBJECT: &str = "--stop-before-object";
 const FLAG_OBJECT_ONLY: &str = "--object-only";
 /// A decline reason of 0: the files were written.
 const BUILT: u64 = 0;
+
+/// The Wasmtime `-O` option that sizes each linear memory's address-space
+/// reservation.
+const MEMORY_RESERVATION_OPTION: &str = "memory-reservation";
+/// The address space Wasmtime reserves for each linear memory of the port
+/// and exe builders: the exe builder's 16 GiB memory64 ceiling, above the
+/// port builder's 8 GiB heap. Reserving it commits no RAM. Under Wasmtime's
+/// smaller default, a 64-bit heap that grows past its reservation moves:
+/// Wasmtime copies the whole accessible heap into a new mapping, so both are
+/// resident for a moment and the copy commits every page. hybrid_driver's
+/// first port-builder process peaked at 13.2 GB that way, for an 8 GiB heap
+/// (#6459).
+pub const MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// The Wasmtime options that reserve [`MEMORY_RESERVATION_BYTES`] for each
+/// linear memory, on a 64-bit host (none on a 32-bit one, whose address
+/// space cannot hold it). A precompiled component must be compiled with the
+/// same options it runs with: Wasmtime refuses to load it otherwise.
+pub fn memory_reservation_args() -> Vec<String> {
+    if cfg!(target_pointer_width = "64") {
+        vec![
+            "-O".to_string(),
+            format!("{MEMORY_RESERVATION_OPTION}={MEMORY_RESERVATION_BYTES}"),
+        ]
+    } else {
+        Vec::new()
+    }
+}
 
 /// What the builder did with one port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,11 +230,9 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
         if precompiled {
             command.args(["-C", "cache=n", "--allow-precompiled"]);
         }
-        // A precompiled builder was compiled without the option, and wasmtime
-        // refuses to load code compiled for another engine configuration.
-        if !precompiled {
-            command.args(["-O", MEMORY_RESERVATION_OPTION]);
-        }
+        // So the 64-bit heap never moves as it grows (and a precompiled
+        // builder was compiled with the same reservation).
+        command.args(memory_reservation_args());
         command
             .arg("--dir")
             .arg(format!("{}::{GUEST_ROOT}", base.display()))
@@ -519,8 +538,6 @@ pub const EXE_PHASE_SUFFIXES: [&str; 8] = [
 // Forward this explicitly because Wasmtime does not inherit host variables.
 const EXE_MEMORY_PROFILE: &str = "VESPER_STAGE2_MEMORY_PROFILE";
 const EXE_MEMORY_PROFILE_ON: &str = "1";
-// Match the shipping executable builder's 16 GiB memory64 ceiling.
-const EXE_MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 fn wait_for_profiled_exe(
@@ -839,13 +856,9 @@ fn run_exe_builder_for(
     let mut command = Command::new(r.wasmtime);
     let profile = std::env::var(EXE_MEMORY_PROFILE).as_deref() == Ok(EXE_MEMORY_PROFILE_ON);
     command.arg("run");
-    if cfg!(target_pointer_width = "64") {
-        // Reserve address space, without committing RAM. Otherwise a growing
-        // heap can move and briefly make both mappings resident.
-        command
-            .arg("-O")
-            .arg(format!("memory-reservation={EXE_MEMORY_RESERVATION_BYTES}"));
-    }
+    // Reserve address space, without committing RAM. Otherwise a growing
+    // heap can move and briefly make both mappings resident.
+    command.args(memory_reservation_args());
     if profile {
         command
             .arg("--env")

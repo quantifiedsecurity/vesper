@@ -98,9 +98,17 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
         resource_set = resource_set,
     )
 
-def _stage2_precompile(ctx, component, output):
+# The port tool's precompile modes (crates/vesper-port-harness/src/bin/vesper-port-build.rs).
+_PRECOMPILE = "--stage2-precompile"
+
+# For the composed port builder, which crates/vesper-port-harness runs with a
+# memory reservation (stage2.rs `memory_reservation_args`, #6459) that a
+# precompiled component has to be compiled with too.
+_PRECOMPILE_BUILDER = "--stage2-precompile-builder"
+
+def _stage2_precompile(ctx, component, output, mode = _PRECOMPILE):
     args = ctx.actions.args()
-    args.add_all(["--stage2-precompile", ctx.executable._wasmtime, component, output])
+    args.add_all([mode, ctx.executable._wasmtime, component, output])
     ctx.actions.run(
         executable = ctx.executable._port_tool,
         tools = [ctx.executable._wasmtime],
@@ -185,7 +193,7 @@ def _stage2_port_builder_impl(ctx):
         progress_message = "Composing %s with the Cranelift component" % path,
     )
     if ctx.outputs.precompiled:
-        _stage2_precompile(ctx, out, ctx.outputs.precompiled)
+        _stage2_precompile(ctx, out, ctx.outputs.precompiled, mode = _PRECOMPILE_BUILDER)
     return [DefaultInfo(files = depset([out]))]
 
 stage2_port_builder = rule(
