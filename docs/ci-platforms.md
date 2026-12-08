@@ -208,10 +208,12 @@ rustfmt on every run, except the corpus differentials (`test/self_host_*`,
 tagged `self_host` by `tools/bazel/defs.bzl`): since together they passed
 BuildBuddy's one-hour limit (#1519), the codegen swap point and backend
 differentials (also tagged `self_host_codegen`, by the name prefixes in
-`_SELF_HOST_CODEGEN`) run as the `Self-host codegen differentials` check,
+`_SELF_HOST_CODEGEN`) run as the `Self-host codegen differentials` check (the ones in
+`_SELF_HOST_CODEGEN2`, tagged `self_host_codegen2`, as `Self-host codegen
+differentials 2`, since one check took 3397 s on 2026-12-08),
 those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 `Self-host differentials 2` (#1882), those tagged `self_host_part3` (the
-proof, verify, Lean extraction and Stage 2 input differentials, by the
+`ir_*`, proof, verify, Lean extraction and Stage 2 input differentials, by the
 prefixes in `_SELF_HOST_PART3`) as `Self-host differentials 3`, except
 `self_host_proof_lens` (tagged `self_host_part4`, by `_SELF_HOST_PART4`), which
 runs nightly in `self-host-scheduled.yml` (it outgrew an hour of its own, even with eight shards, on 2026-12-07; no BuildBuddy check runs it), and the rest as

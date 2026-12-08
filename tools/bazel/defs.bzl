@@ -73,6 +73,22 @@ _SELF_HOST_CODEGEN = (
     "wasm_backend",
 )
 
+# Name prefixes, after `self_host_`, of the codegen differentials that run as
+# "Self-host codegen differentials 2" (tag `self_host_codegen2`) instead of the
+# first check. On 2026-12-08 the single check took 3397 s on #6658 (its tests
+# summed to 6700 s, three at a time) and was cut off at the hour on #6661, with
+# self_host_native_walk (760 s) alone at the end. The prefixes below sum to
+# about 3300 s of test time, `codegen_` alone to 3200 s.
+_SELF_HOST_CODEGEN2 = (
+    "bounds_hoist",
+    "ebpf_backend",
+    "ffi_",
+    "freestanding",
+    "native_walk",
+    "walk_state",
+    "wasm_backend",
+)
+
 # Name prefixes, after `self_host_`, of the non-codegen differentials that
 # BuildBuddy runs as "Self-host differentials 2" (tag `self_host_part2`): on
 # one runner, three at a time, all of them neared the one-hour limit (#1882).
@@ -81,11 +97,12 @@ _SELF_HOST_CODEGEN = (
 # `proof_lens` and `verify_format` here on 2026-12-04 (balancing the summed
 # times, 3800 s and 3900 s) made this check outrun the hour on #5813:
 # self_host_check_pact shard 1 ran over 1880 s, against 633 s at most on main.
-# They stay in "Self-host differentials".
+# They stay in "Self-host differentials". The check still took 3275 s on #6658
+# (27 tests summing to 5242 s), so `ir_` (four tests, 1490 s) moved to
+# "Self-host differentials 3", which took 1330 s, on 2026-12-08.
 _SELF_HOST_PART2 = (
     "backend_checks",
     "check",
-    "ir_",
 )
 
 # Name prefixes, after `self_host_`, of the non-codegen differentials that
@@ -94,7 +111,13 @@ _SELF_HOST_PART2 = (
 # past the hour: self_host_proof_audit and self_host_proof_lens took about 30
 # minutes each, self_host_stage2_calls_input about 9, and
 # self_host_verified_codegen is the one the kernel killed at 25GB (#2418).
+# `ir_` came from part 2 on 2026-12-08 with explicit reservations (BUILD.bazel)
+# for the ones over the 6 GiB default; this check keeps ci_tests' 18 GiB budget:
+# at 22 GiB the kernel killed self_host_ir_lower and a `vesper build` of
+# self_host_stage2_calls_input on #6692, the compiles of the other tests holding
+# 20 GiB beside the tests' budget.
 _SELF_HOST_PART3 = (
+    "ir_",
     "lean_extract",
     "proof_",
     "stage2_",
@@ -394,6 +417,8 @@ def vesper_crate(
         reservation = _SELF_HOST_MEMORY
         if self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN):
             self_host.append("self_host_codegen")
+            if test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN2):
+                self_host.append("self_host_codegen2")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART2):
             self_host.append("self_host_part2")
             reservation = _SELF_HOST_MEMORY_RAISED
