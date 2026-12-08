@@ -113,6 +113,11 @@ _SELF_HOST_PART4 = (
 # Bazel's memory reservation for each "Self-host differentials" test.
 _SELF_HOST_MEMORY = "resources:memory:6144"
 
+# The reservation of an untagged test in "Self-host differentials" and
+# "Self-host differentials 2", which run on a 22 GiB local budget (buildbuddy.yaml)
+# and, measured by the CI watcher, hold 5 to 7 GiB each (#6567). Three fit.
+_SELF_HOST_MEMORY_RAISED = "resources:memory:7168"
+
 # Test threads for each "Self-host differentials" test unless its target sets
 # RUST_TEST_THREADS itself. Cargo's default is one thread per CPU, and every
 # case compiles a Vesper entry on its own large-stack thread, so a many-case
@@ -386,14 +391,18 @@ def vesper_crate(
         test_name = label.split("/")[-1]
         self_host = ["self_host"] if test_name.startswith("self_host_") else []
         label_tags = test_tags.get(label, []) + ([] if self_host else all_test_tags)
+        reservation = _SELF_HOST_MEMORY
         if self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN):
             self_host.append("self_host_codegen")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART2):
             self_host.append("self_host_part2")
+            reservation = _SELF_HOST_MEMORY_RAISED
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART4):
             self_host.append("self_host_part4")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART3):
             self_host.append("self_host_part3")
+        elif self_host:
+            reservation = _SELF_HOST_MEMORY_RAISED
         if self_host and not [tag for tag in label_tags if tag.startswith("resources:memory:")]:
             # Four of these at once outgrew the 22 GB runner: the kernel killed
             # the Bazel server mid-run ("Server terminated abruptly", no JVM
@@ -402,7 +411,7 @@ def vesper_crate(
             # differentials get it too: unreserved, four at a time (6.3-7.5 GiB
             # each) filled the 28GB VM and the kernel killed
             # self_host_wasm_backend and self_host_codegen_scalar on #2431/#2435.
-            self_host.append(_SELF_HOST_MEMORY)
+            self_host.append(reservation)
         return label_tags + self_host + ([] if "*" in remote_tests or label in remote_tests else ["no-remote-exec"])
 
     def wrapped_test(label, path_binaries = [], **kwargs):
