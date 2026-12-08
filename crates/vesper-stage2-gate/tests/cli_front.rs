@@ -15,7 +15,8 @@
 //! the reference compiler when [`REFERENCE_ENV`] is absent.
 //!
 //! The cases are every single-file `.ves` source under the corpus roots
-//! (outside a package), as `check`, `check --json`, `emit --emit cst` and
+//! (outside a package), as `check`, `check --json`, `lint` (with and without
+//! `--json`), `emit --emit cst` and
 //! `emit --emit interface` (with and without `--package`),
 //! and each one with a syntax error appended. Beside them run the
 //! option and usage cases of `lint`, `forge`, `doc` and `test` ([`OPTION_CASES`],
@@ -158,13 +159,15 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
 /// cases), and 12357 measured once wide literals, region rewinds and open-row
 /// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
-/// 12368 once element views do (`emit --emit lean` 1024).
+/// 12368 once element views do (`emit --emit lean` 1024), and 12550 since `lint`
+/// of a standalone file answers when the analysis finds nothing but the field
+/// shorthand lint (#6616: 248 of the 1,074 cases).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 12350;
+const MIN_ANSWERED: usize = 12550;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -263,6 +266,8 @@ fn commands(path: &str) -> Vec<Vec<String>> {
     vec![
         s(&["check", path]),
         s(&["check", path, "--json"]),
+        s(&["lint", path]),
+        s(&["lint", "--json", path]),
         s(&["emit", path, "--emit", "cst"]),
         s(&["emit", path, "--emit", "hir"]),
         s(&["emit", path, "--emit", "hir", "--no-ast-opt"]),

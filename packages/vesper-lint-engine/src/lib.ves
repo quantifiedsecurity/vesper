@@ -1,0 +1,529 @@
+// `vesper lint` of one source file in the Rust-free vesper (#6616): the
+// source is checked and lowered in Vesper (@vesper/check-lower-input's
+// lint facts), @vesper/lint analyzes the facts, and the report is printed
+// as src/lint_commands.rs prints it, in text or as JSON.
+//
+// What the engine covers: a file with no `Loom.toml` above it, the default
+// policy, no `--fix`, and a module `lint_surface_ok` admits whose analysis
+// finds only the field shorthand lint (L0104). Every other case is
+// `declined`: the caller refuses it as an engine the Rust compiler still
+// owns.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-data::util::{push_decimal};
+use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
+use @vesper/check-lower-input::{
+    LintFacts, lint_facts, lint_opaque_text, lint_shorthand_candidates, lint_world_of,
+    post_checks_from_source
+};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{k_colon, k_whitespace};
+use @vesper/front::lex::{lex_raw};
+use @vesper/lint::{LintFail, analyze};
+use self::preflight::{preflight_admits};
+
+// `Limits::default()` of crates/vesper-lint/src/lib.rs.
+const MAX_FUNCTIONS: u64 = 256;
+const MAX_ACTIONS: u64 = 16384;
+const MAX_WORK: u64 = 1000000;
+const MAX_CALL_DEPTH: u64 = 64;
+// `MAX_BYTES` of src/lint_commands.rs: the largest source linted.
+const MAX_SOURCE_BYTES: u64 = 262144;
+
+// The reasons of `Skipped` below `OPAQUE` (port.rs `SKIP_REASONS`), and the
+// first code that names an `Opaque` action.
+const OPAQUE_BASE: u64 = 16;
+
+// What one run answers: the standard output text, or a decline.
+pub struct LintRun {
+    declined: bool,
+    stdout: ChunkSeq[u8],
+}
+
+fn declined_run() -> LintRun {
+    LintRun { declined: true, stdout: ChunkSeq::new[u8]() }
+}
+
+// Whether the checker finds no diagnostic in `text` (bpf.ves).
+fn has_no_diagnostics(in text: Str) -> bool {
+    match checked_fields(in text) {
+        CheckedFields::Fields(count, _) => count == 0,
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return false;
+            }
+            match post_checks_from_source(in text) {
+                CheckedFields::Fields(count, _) => count == 0,
+                CheckedFields::Declined(_) => false,
+            }
+        },
+    }
+}
+
+fn word(in w: ChunkSeq[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(0)
+}
+
+// A field shorthand finding: the span, the function and the field.
+// (The names are ranges of a separate byte blob, so the finding is copy.)
+// The bytes `from..to` of `src` appended to `dst`.
+fn extend_range(inout dst: ChunkSeq[u8], in src: Slice[u8], from: u64, to: u64) {
+    dst.extend(in src[from..to]);
+}
+
+copy struct Shorthand {
+    start: u64,
+    end: u64,
+    function_at: u64,
+    function_len: u64,
+    field_at: u64,
+    field_len: u64,
+}
+
+fn no_shorthand() -> Shorthand {
+    Shorthand { start: 0, end: 0, function_at: 0, function_len: 0, field_at: 0, field_len: 0 }
+}
+
+// `field_shorthand_span` of src/tooling/lint.rs: the span of `field: field`
+// when the three tokens `field`, `:`, `field` are the only non-whitespace
+// tokens there, or `NONE`.
+fn shorthand_span(
+    in source: Slice[u8],
+    in t: @vesper/front::Tokens,
+    in names: Slice[u8],
+    field_at: u64,
+    field_len: u64,
+    value_start: u64,
+    value_end: u64
+) -> u64 {
+    // The first token starting at or after the value.
+    let n = t.kind.len();
+    let mut i: u64 = 0;
+    for k in 0..n {
+        if widen_u64(t.start.try_get(k).unwrap_or(0)) < value_start {
+            i = wrapping_add(k, 1);
+        }
+    }
+    if i >= n {
+        return NONE;
+    }
+    let ident_start = widen_u64(t.start.try_get(i).unwrap_or(0));
+    let ident_end = token_end(in t, i);
+    if ident_start != value_start || ident_end != value_end {
+        return NONE;
+    }
+    if !same_text(
+        in source,
+        ident_start,
+        ident_end,
+        in names[field_at..wrapping_add(field_at, field_len)]
+    ) {
+        return NONE;
+    }
+    // The two previous non-whitespace tokens.
+    let mut colon = NONE;
+    let mut key = NONE;
+    let mut back = i;
+    loop {
+        if back == 0 {
+            break;
+        }
+        back = wrapping_sub(back, 1);
+        if t.kind.try_get(back).unwrap_or(0) == k_whitespace() {
+            continue;
+        }
+        if colon == NONE {
+            colon = back;
+        } else {
+            key = back;
+            break;
+        }
+    }
+    if colon == NONE || key == NONE {
+        return NONE;
+    }
+    if t.kind.try_get(colon).unwrap_or(0) != k_colon() {
+        return NONE;
+    }
+    let key_start = widen_u64(t.start.try_get(key).unwrap_or(0));
+    if !same_text(
+        in source,
+        key_start,
+        token_end(in t, key),
+        in names[field_at..wrapping_add(field_at, field_len)]
+    ) {
+        return NONE;
+    }
+    key_start
+}
+
+const NONE: u64 = 18446744073709551615;
+
+fn token_end(in t: @vesper/front::Tokens, i: u64) -> u64 {
+    @vesper/front::lex::token_end(in t, i)
+}
+
+fn same_text(in source: Slice[u8], start: u64, end: u64, in text: Slice[u8]) -> bool {
+    if end > source.len() || wrapping_sub(end, start) != text.len() {
+        return false;
+    }
+    for i in 0..text.len() {
+        if source.try_get(wrapping_add(start, i)).unwrap_or(0) != text.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+fn put_number(inout o: ChunkSeq[u8], n: u64) {
+    push_decimal(inout o, n);
+}
+
+// A string as `serde_json` writes it.
+fn put_json_string(inout o: ChunkSeq[u8], in text: Slice[u8]) {
+    put_json_range(inout o, in text, 0, text.len());
+}
+
+// The bytes `from..to` of `text` as a JSON string.
+fn put_json_range(inout o: ChunkSeq[u8], in text: Slice[u8], from: u64, to: u64) {
+    o.push(34);
+    for i in from..to {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == 34 {
+            put(inout o, in "\\\"");
+        } else if c == 92 {
+            put(inout o, in "\\\\");
+        } else if c == 8 {
+            put(inout o, in "\\b");
+        } else if c == 12 {
+            put(inout o, in "\\f");
+        } else if c == 10 {
+            put(inout o, in "\\n");
+        } else if c == 13 {
+            put(inout o, in "\\r");
+        } else if c == 9 {
+            put(inout o, in "\\t");
+        } else if c < 32 {
+            put(inout o, in "\\u00");
+            o.push(hex_digit(c >> 4));
+            o.push(hex_digit(c & 15));
+        } else {
+            o.push(c);
+        }
+    }
+    o.push(34);
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        wrapping_add(48, nibble)
+    } else {
+        wrapping_add(97, wrapping_sub(nibble, 10))
+    }
+}
+
+// The text a skip reason names, into `o`.
+fn skip_reason_text(reason: u64) -> Str {
+    if reason == 0 {
+        "unresolved direct callee"
+    } else if reason == 1 {
+        "open or polymorphic effect row"
+    } else if reason == 2 {
+        "higher-order or unresolved signature"
+    } else if reason == 3 {
+        "unresolved effect instance"
+    } else if reason == 4 {
+        "recursive or deep call graph"
+    } else if reason == 5 {
+        "unresolved direct call"
+    } else if reason == 6 {
+        "unresolved generic call substitution"
+    } else {
+        "effect instance could not be mapped to caller capability"
+    }
+}
+
+fn put_reason(inout o: ChunkSeq[u8], reason: u64, in facts: LintFacts) {
+    if reason >= OPAQUE_BASE {
+        let code = facts.opaque.try_get(wrapping_sub(reason, OPAQUE_BASE)).unwrap_or(0);
+        put(inout o, in lint_opaque_text(code));
+    } else {
+        put(inout o, in skip_reason_text(reason));
+    }
+}
+
+// The default policy's rules (`Policy::default().rules()`), as JSON.
+const POLICY_JSON: Str = "  \"policy\": {\n    \"provenance\": {\n      \"kind\": \"default\"\n    },\n    \"rules\": [\n      {\n        \"lint\": \"overbroad_inout_projection\",\n        \"severity\": \"warn\",\n        \"configured\": false,\n        \"available\": true\n      },\n      {\n        \"lint\": \"unused_effect_capability\",\n        \"severity\": \"warn\",\n        \"configured\": false,\n        \"available\": true\n      },\n      {\n        \"lint\": \"field_shorthand\",\n        \"severity\": \"warn\",\n        \"configured\": false,\n        \"available\": true\n      }\n    ],\n    \"unavailable\": [],\n    \"plugin_packs_supported\": false,\n    \"usage\": {\n      \"input_bytes\": null,\n      \"decoded_bytes\": 0,\n      \"tokens\": 0,\n      \"nodes\": 0,\n      \"work\": 0\n    }\n  },\n";
+
+// Lints the UTF-8 source `bytes` of a file, printing as `json` says. A
+// decline leaves the source to the Rust compiler.
+pub fn lint_source(in bytes: Slice[u8], json: bool) -> LintRun {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return declined_run();
+    }
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(t) => t,
+        Option::None => return declined_run(),
+    };
+    if !preflight_admits(in bytes) {
+        return declined_run();
+    }
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 || !has_no_diagnostics(in text.as_str()) {
+        return declined_run();
+    }
+    let mut code: u64 = 1;
+    let mut world = match lint_world_of(in text.as_str(), in lowered.ast, inout code) {
+        Option::Some(w) => w,
+        Option::None => return declined_run(),
+    };
+    let facts = lint_facts(in lowered.ast, inout world);
+    if facts.declined != 0 {
+        return declined_run();
+    }
+    let blob_text = match String::from_utf8(in facts.blob.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return declined_run(),
+    };
+    let mut failed = false;
+    let result = handle Fail[LintFail] in {
+        analyze(
+            in facts.words.as_slice(),
+            in blob_text.as_str(),
+            MAX_FUNCTIONS,
+            MAX_ACTIONS,
+            MAX_WORK,
+            MAX_CALL_DEPTH
+        )
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u64](),
+    };
+    if result.len() < 2 {
+        return declined_run();
+    }
+    let work = word(in result, 0);
+    // Findings of the analysis (L0101, L0102) are not rendered yet.
+    if word(in result, 1) != 0 {
+        return declined_run();
+    }
+    let skipped_at = 2;
+    let skipped = word(in result, skipped_at);
+    // The field shorthand findings, by span.
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let candidates = lint_shorthand_candidates(inout world, inout names);
+    if candidates.len() != 0 && word(in candidates, 0) == NONE {
+        return declined_run();
+    }
+    let mut tokens_diags = diags_new();
+    let tokens = lex_raw(in bytes, inout tokens_diags);
+    let mut found: ChunkSeq[Shorthand] = ChunkSeq::new[Shorthand]();
+    // The function and field names of the findings.
+    let mut strings: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let rows = candidates.len() / CANDIDATE_WORDS;
+    for r in 0..rows {
+        let base = wrapping_mul(r, CANDIDATE_WORDS);
+        let fstart = word(in candidates, wrapping_add(base, 2));
+        let flen = word(in candidates, wrapping_add(base, 3));
+        let span_start = shorthand_span(
+            in bytes,
+            in tokens,
+            in names.as_slice(),
+            fstart,
+            flen,
+            word(in candidates, wrapping_add(base, 4)),
+            word(in candidates, wrapping_add(base, 5))
+        );
+        if span_start == NONE {
+            continue;
+        }
+        let span_end = word(in candidates, wrapping_add(base, 5));
+        let nstart = word(in candidates, base);
+        let nlen = word(in candidates, wrapping_add(base, 1));
+        let mut exists = false;
+        for k in 0..found.len() {
+            let other = found.try_get(k).unwrap_or(no_shorthand());
+            if other.start == span_start && other.end == span_end {
+                exists = true;
+            }
+        }
+        if exists {
+            continue;
+        }
+        let function_at = strings.len();
+        extend_range(inout strings, in names.as_slice(), nstart, wrapping_add(nstart, nlen));
+        let field_at = strings.len();
+        extend_range(inout strings, in names.as_slice(), fstart, wrapping_add(fstart, flen));
+        found.push(Shorthand {
+            start: span_start,
+            end: span_end,
+            function_at: function_at,
+            function_len: nlen,
+            field_at: field_at,
+            field_len: flen
+        });
+    }
+    // Findings are ordered by span.
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..found.len() {
+        order.push(i);
+    }
+    for x in 1..order.len() {
+        let mut y = x;
+        loop {
+            if y == 0 {
+                break;
+            }
+            let here = found.try_get(order.try_get(y).unwrap_or(0)).unwrap_or(no_shorthand());
+            let before = found
+                .try_get(order.try_get(wrapping_sub(y, 1)).unwrap_or(0))
+                .unwrap_or(no_shorthand());
+            if here.start < before.start || (here.start == before.start && here.end < before.end) {
+                let hv = order.try_get(y).unwrap_or(0);
+                let _ = order.try_set(y, order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
+                let _ = order.try_set(wrapping_sub(y, 1), hv);
+                y = wrapping_sub(y, 1);
+            } else {
+                break;
+            }
+        }
+    }
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let count = order.len();
+    if json {
+        put(
+            inout o,
+            in "{\n  \"schema_version\": 1,\n  \"status\": \"checked\",\n  \"diagnostics\": "
+        );
+        if count == 0 {
+            put(inout o, in "[],\n");
+        } else {
+            put(inout o, in "[\n");
+            for x in 0..count {
+                let s = found.try_get(order.try_get(x).unwrap_or(0)).unwrap_or(no_shorthand());
+                put(inout o, in "    {\n      \"code\": \"L0104\",\n      \"function\": ");
+                put_json_range(
+                    inout o,
+                    in strings.as_slice(),
+                    s.function_at,
+                    wrapping_add(s.function_at, s.function_len)
+                );
+                put(inout o, in ",\n      \"span\": {\n        \"start\": ");
+                put_number(inout o, s.start);
+                put(inout o, in ",\n        \"end\": ");
+                put_number(inout o, s.end);
+                put(inout o, in "\n      },\n      \"message\": ");
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout message, in "use field shorthand '");
+                extend_range(
+                    inout message,
+                    in strings.as_slice(),
+                    s.field_at,
+                    wrapping_add(s.field_at, s.field_len)
+                );
+                message.push(39);
+                put_json_string(inout o, in message.as_slice());
+                put(
+                    inout o,
+                    in ",\n      \"detail\": {\n        \"kind\": \"field_shorthand\",\n        \"field\": "
+                );
+                put_json_range(
+                    inout o,
+                    in strings.as_slice(),
+                    s.field_at,
+                    wrapping_add(s.field_at, s.field_len)
+                );
+                put(
+                    inout o,
+                    in "\n      },\n      \"fixable\": true,\n      \"severity\": \"warn\"\n    }"
+                );
+                if wrapping_add(x, 1) < count {
+                    o.push(44);
+                }
+                o.push(10);
+            }
+            put(inout o, in "  ],\n");
+        }
+        put(inout o, in "  \"skipped\": ");
+        if skipped == 0 {
+            put(inout o, in "[],\n");
+        } else {
+            put(inout o, in "[\n");
+            for x in 0..skipped {
+                let at = wrapping_add(wrapping_add(skipped_at, 1), wrapping_mul(x, 2));
+                put(inout o, in "    {\n      \"function\": ");
+                let fi = word(in result, at);
+                put_json_range(
+                    inout o,
+                    in facts.blob.as_slice(),
+                    facts.name_starts.try_get(fi).unwrap_or(0),
+                    wrapping_add(
+                        facts.name_starts.try_get(fi).unwrap_or(0),
+                        facts.name_lens.try_get(fi).unwrap_or(0)
+                    )
+                );
+                put(inout o, in ",\n      \"reason\": ");
+                let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_reason(inout reason, word(in result, wrapping_add(at, 1)), in facts);
+                put_json_string(inout o, in reason.as_slice());
+                put(inout o, in "\n    }");
+                if wrapping_add(x, 1) < skipped {
+                    o.push(44);
+                }
+                o.push(10);
+            }
+            put(inout o, in "  ],\n");
+        }
+        put(
+            inout o,
+            in "  \"changed\": false,\n  \"applied_edits\": 0,\n  \"semver\": null,\n  \"work\": "
+        );
+        put_number(inout o, work);
+        put(inout o, in ",\n");
+        put(inout o, in POLICY_JSON);
+        put(
+            inout o,
+            in "  \"outcome\": {\n    \"remaining_denied\": 0,\n    \"remaining_warnings\": "
+        );
+        put_number(inout o, count);
+        put(
+            inout o,
+            in ",\n    \"suppressed\": 0,\n    \"excluded_generated_bodies\": 0,\n    \"unavailable_denied_rules\": []\n  }\n}\n"
+        );
+    } else {
+        for x in 0..count {
+            let s = found.try_get(order.try_get(x).unwrap_or(0)).unwrap_or(no_shorthand());
+            put(inout o, in "Warn L0104 ");
+            extend_range(
+                inout o,
+                in strings.as_slice(),
+                s.function_at,
+                wrapping_add(s.function_at, s.function_len)
+            );
+            o.push(58);
+            put_number(inout o, s.start);
+            put(inout o, in "..");
+            put_number(inout o, s.end);
+            put(inout o, in ": use field shorthand '");
+            extend_range(
+                inout o,
+                in strings.as_slice(),
+                s.field_at,
+                wrapping_add(s.field_at, s.field_len)
+            );
+            put(inout o, in "'\n");
+        }
+        put(inout o, in "lint: ");
+        put_number(inout o, count);
+        put(inout o, in " diagnostic(s), ");
+        put_number(inout o, skipped);
+        put(inout o, in " conservative skip(s), changed=false, remaining deny=0\n");
+    }
+    LintRun { declined: false, stdout: o }
+}
+
+// Words of a shorthand candidate row.
+const CANDIDATE_WORDS: u64 = 6;

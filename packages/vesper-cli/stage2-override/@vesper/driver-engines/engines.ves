@@ -8,7 +8,9 @@
 // takes its place here.
 
 use @vesper/cli-commands::{PrintFailed, print, stdout_stream};
+use @vesper/lint-engine::{lint_source};
 use @vesper/test-engine::{run_unit_tests};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path};
 
 pub fn forge_run(
     _action: u32,
@@ -54,16 +56,112 @@ pub fn doc_run(in _packed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] 
     refused(in "doc")
 }
 
+// `vesper lint FILE` of a file with no `Loom.toml` at or above its
+// directory, the default policy and no `--fix`, `--semver-safe` or
+// `--config`, in Vesper (@vesper/lint-engine, #6616); every other case is
+// refused. A report that cannot be written ends the engine with its error.
 pub fn lint_run(
-    _has_path: bool,
-    in _path: Slice[u8],
-    _fix: bool,
-    _semver_safe: bool,
-    _json: bool,
-    _has_config: bool,
-    in _config: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
-    refused(in "lint")
+    has_path: bool,
+    in path: Slice[u8],
+    fix: bool,
+    semver_safe: bool,
+    json: bool,
+    has_config: bool,
+    in config: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[HybridCommands], Ffi[StdFs]] {
+    if !has_path || fix || semver_safe || has_config || !plain_relative(in path) {
+        return refused(in "lint");
+    }
+    if is_dir_path(in path) || manifest_above(in path) {
+        return refused(in "lint");
+    }
+    let bytes = handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if bytes.len() == 0 {
+        return refused(in "lint");
+    }
+    let run = lint_source(in bytes.as_slice(), json);
+    if run.declined {
+        return refused(in "lint");
+    }
+    let unwritten = handle Fail[PrintFailed] in {
+        print(stdout_stream(), in run.stdout.as_slice());
+        false
+    } with {
+        return v => v,
+        raise(_e, _) => true,
+    };
+    if unwritten {
+        return failed_print();
+    }
+    ChunkSeq::new[u8]()
+}
+
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const MANIFEST_NAME: Str = "Loom.toml";
+// `SourceLimits::default().max_ancestors`.
+const MAX_ANCESTORS: u64 = 256;
+
+// A relative path with no `..` component: the manifest search below only
+// sees the preopened tree, so a path that leaves it is left to the Rust
+// compiler's answer.
+fn plain_relative(in path: Slice[u8]) -> bool {
+    let n = path.len();
+    if n == 0 || path.try_get(0).unwrap_or(0) == SLASH {
+        return false;
+    }
+    let mut i = 0;
+    while i < n {
+        let c = path.try_get(i).unwrap_or(0);
+        let at_start = i == 0 || path.try_get(wrapping_sub(i, 1)).unwrap_or(0) == SLASH;
+        if at_start && c == DOT && path.try_get(wrapping_add(i, 1)).unwrap_or(0) == DOT {
+            let after = path.try_get(wrapping_add(i, 2)).unwrap_or(SLASH);
+            if after == SLASH {
+                return false;
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// Whether a `Loom.toml` sits in the file's directory or any directory above
+// it (nearest-manifest discovery of `package_root`): the directory chain is
+// walked with `..` components, as far up as `max_ancestors`.
+fn manifest_above(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut dir_len = 0;
+    let n = path.len();
+    for i in 0..n {
+        if path.try_get(i).unwrap_or(0) == SLASH {
+            dir_len = i;
+        }
+    }
+    let mut probe: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if dir_len == 0 {
+        probe.push(DOT);
+    } else {
+        probe.extend(in path[0..dir_len]);
+    }
+    let mut level = 0;
+    while level < MAX_ANCESTORS {
+        let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        candidate.extend(in probe.as_slice());
+        candidate.push(SLASH);
+        candidate.extend(in MANIFEST_NAME.as_bytes());
+        if is_file_path(in candidate.as_slice()) {
+            return true;
+        }
+        probe.push(SLASH);
+        probe.push(DOT);
+        probe.push(DOT);
+        level = wrapping_add(level, 1);
+    }
+    false
 }
 
 pub fn verify_run(in _packed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {

@@ -91,6 +91,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-json-doc",
     "packages/vesper-lean-extract",
     "packages/vesper-library-ir",
+    "packages/vesper-lint-engine",
     "packages/vesper-lsp",
     "packages/vesper-lsp-features",
     "packages/vesper-lsp-format",
