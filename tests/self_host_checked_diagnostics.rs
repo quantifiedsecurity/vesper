@@ -5839,6 +5839,44 @@ fn borrowed_parameter_moves_match_rust_or_decline() {
     );
 }
 
+/// A borrowed-parameter move appended to files whose generated code (a
+/// generator's lowered frame, a bound stub) spans the appended function, and
+/// to a Pact module the first pass types clean: the ownership rows are the
+/// module's, found before pass 2.
+const MOVE_ERROR: &str =
+    "struct MutantL { a: u64 } fn mutant_move(v: MutantL) -> u64 { let a = v; let b = v; 0 }";
+
+const GENERATED_SPAN_SOURCES: &[(&str, &str)] = &[
+    (
+        "failing_generator",
+        include_str!("fixtures/lean_extract/failing_generator.ves"),
+    ),
+    (
+        "generator_residual_callback",
+        include_str!("fixtures/lean_extract/generator_residual_callback.ves"),
+    ),
+    (
+        "owned_effect_branch",
+        include_str!("fixtures/lean_extract/owned_effect_branch.ves"),
+    ),
+    (
+        "bounded max",
+        include_str!("fixtures/bounded_generics/max.ves"),
+    ),
+];
+
+#[test]
+fn moves_beside_generated_code_and_bounds_match_rust() {
+    let mut tally = Tally::default();
+    for (name, source) in GENERATED_SPAN_SOURCES {
+        tally.compare(name, &format!("{source}\n{MOVE_ERROR}\n"));
+    }
+    tally.report("moves beside generated code");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert_eq!(tally.matched, GENERATED_SPAN_SOURCES.len());
+}
+
 /// A struct and a function that consume it, then a `main` whose body is
 /// `HANDLER_HEAD` + the line + `HANDLER_TAIL`.
 const HANDLER_PRELUDE: &str = "linear struct Token { id: i64 }

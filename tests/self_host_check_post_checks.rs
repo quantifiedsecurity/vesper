@@ -697,3 +697,18 @@ fn error_world_sources_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(tally.matched >= 3, "{} match", tally.matched);
 }
+
+/// A file with integer literals past `u64::MAX` and a core error: the world
+/// checks after the error never read a literal's value, so the answer is
+/// Rust's rows, not a decline.
+#[test]
+fn wide_literals_with_a_core_error_match_rust() {
+    let source = format!(
+        "{}\n{}\n",
+        include_str!("fixtures/wide_literals.ves"),
+        "fn mutant_arity(x: u64) -> u64 { mutant_arity(x, x) }"
+    );
+    let rows = rust(&source).expect("parses");
+    assert!(rows.iter().any(|d| d.code == "E0207"));
+    assert_eq!(complete(&source), Ok(hybrid_fields(&rows)));
+}

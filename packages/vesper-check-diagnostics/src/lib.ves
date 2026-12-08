@@ -2838,6 +2838,17 @@ fn checked_typed(
                     Option::None => return reason_text(in REASON_DYN_FORWARD),
                 }
             }
+            if pass1_ownership_rows(
+                inout ck,
+                in source,
+                in a,
+                in original,
+                scan_len,
+                input_types,
+                inout d
+            ) {
+                return ChunkSeq::new[u8]();
+            }
             return pass2_reason(in source, in a, in original, in ck, input_types, inout d);
         }
         if diagnostic_past_source(in d, source.len()) {
@@ -3019,6 +3030,13 @@ fn checked_typed(
     if d.unported {
         return reason_text(in REASON_MESSAGE);
     }
+    finish_rows(inout d, in ck, in unwinds, in a);
+    ChunkSeq::new[u8]()
+}
+
+// The rows of the ownership walk after the typing rows, deduplicated as
+// `finish_check` does, then the E0110 rows of the module's `use` imports.
+fn finish_rows(inout d: Diags, in ck: Ck, in unwinds: ChunkSeq[FailUnwind], in a: Ast) {
     for i in 0..unwinds.len() {
         match unwinds.try_get(i) {
             Option::Some(unwind) => report_unwind(inout d, in ck, unwind),
@@ -3044,7 +3062,65 @@ fn checked_typed(
         row.help_b = help_b;
         d.rows.push(row);
     }
-    ChunkSeq::new[u8]()
+}
+
+// A first pass the Pact session typed without a row may still hold ownership
+// errors core typing does not write (a move through a borrowed parameter, a
+// second use of a moved value). Rust's `fail` answers the first pass's rows
+// before pass 2 ever runs, so those rows are the module's. Answers them into
+// `d` and returns true; false leaves the module to pass 2 (any doubt about
+// the first pass's other checks, or no ownership row).
+fn pass1_ownership_rows(
+    inout ck: Ck,
+    in source: Str,
+    in a: Ast,
+    in original: Ast,
+    scan_len: u64,
+    input_types: u64,
+    inout d: Diags,
+) -> bool {
+    if d.unhandled || d.unported || d.rows.len() != 0 {
+        return false;
+    }
+    if rewrite_reason(inout ck).len() != 0 || maybe_invalid_rows(inout ck, input_types) {
+        return false;
+    }
+    let explained = ChunkSeq::new[u32]();
+    if maybe_invalid_type(inout ck, input_types, !stray_numeric_type(in a), in explained)
+        || maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck))
+        || unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
+    {
+        return false;
+    }
+    if maybe_declaration_error(in a) || world_check_reason(in source, in a).len() != 0 {
+        return false;
+    }
+    if trace_prelude(in a) != 0 || has_word(in source.as_bytes(), TRACE_EFFECT) {
+        return false;
+    }
+    let user = source_params(in ck, in a);
+    let mut unwinds = ChunkSeq::new[FailUnwind]();
+    let proj = projections_of(inout ck, in a);
+    let ownership = maybe_ownership_error(
+        inout ck,
+        in user,
+        inout unwinds,
+        in proj,
+        widen_u64(source.len())
+    );
+    if ownership.len() != 0 || unwinds.len() == 0 {
+        return false;
+    }
+    let frozen = frozen_names(inout ck, in source, in a);
+    let binders = frozen_binders(in source, in a);
+    let mut frozen_found = ChunkSeq::new[FailUnwind]();
+    if borrows_frozen(inout ck, in frozen, in binders, inout frozen_found)
+        || frozen_found.len() != 0
+    {
+        return false;
+    }
+    finish_rows(inout d, in ck, in unwinds, in a);
+    true
 }
 
 // `check_forwards`' E0631 row of a forwarded `dyn` argument.
