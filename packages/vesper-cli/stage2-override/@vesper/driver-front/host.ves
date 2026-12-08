@@ -10,9 +10,9 @@ use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
 use @vesper/check-lower-input::{
-    TensorModule, checked_complete, checked_complete_of, emit_ir_input_words_of, optimizer_types,
-    post_checks_from_source, post_checks_of, run_lower_input_words_of, tensor_diagnostics_debug,
-    tensor_module_of
+    TensorModule, checked_complete, checked_complete_of, emit_ir_input_words_of,
+    lean_lower_input_words_of, optimizer_types, post_checks_from_source, post_checks_of,
+    run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
 };
 use @vesper/check-collect::{decls_bytes_of};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -50,6 +50,7 @@ const STEP_CHECK_USES: u32 = 31;
 const STEP_CHECK_FINISH: u32 = 32;
 const STEP_CHECK_REPORT: u32 = 33;
 const STEP_EMIT_IR: u32 = 23;
+const STEP_EMIT_LEAN: u32 = 24;
 const STEP_WORLD_DECLS: u32 = 80;
 const STEP_HIR_INPUT: u32 = 82;
 // The driver reads a package graph itself. The read's own manifest and I/O
@@ -61,6 +62,11 @@ const STEP_HIR_INPUT: u32 = 82;
 // @vesper/check-lower-input).
 const EMIT_IR_LOWER_INPUT: i64 = 2;
 const INPUT_PRODUCED: u64 = 1;
+// `EmitLean`'s request: its first byte asks for the lowering input
+// (`EMIT_LEAN_LOWER_INPUT` of @vesper/driver-passes), and the return code
+// when the session's text holds it (`EMIT_LEAN_LOWER_RESULT`).
+const EMIT_LEAN_LOWER_INPUT: u8 = 1;
+const EMIT_LEAN_LOWER_RESULT: i64 = 1;
 
 // The session: a pass's text, the source the load read, the package graph
 // the load read (the `Graph` step's argument) and whether it is the
@@ -506,6 +512,29 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
     EMIT_IR_LOWER_INPUT
 }
 
+// `EmitLean`: the lowering input of @vesper/lean-extract for the session's
+// module, as `driver_lean_lower_input` encodes the Rust world; `NOT_YET`
+// when the checker or the lowering declines it. A request that does not ask
+// for the lowering input is the Rust session's own extraction, which this
+// host does not have.
+fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
+    if arg.try_get(0).unwrap_or(0) != EMIT_LEAN_LOWER_INPUT {
+        return not_yet(inout s);
+    }
+    let (text, parsed) = match lowering_module(in s) {
+        Lowering::LowerModule(text, parsed) => (text, parsed),
+        Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
+        Lowering::LowerDeclined => return not_yet(inout s),
+    };
+    let words = lean_lower_input_words_of(in text.as_str(), in parsed);
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return not_yet(inout s);
+    }
+    s.text.clear();
+    push_word_bytes(inout s.text, in words, 1);
+    EMIT_LEAN_LOWER_RESULT
+}
+
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
@@ -594,6 +623,9 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
     }
     if which == STEP_EMIT_IR {
         return emit_ir_input(inout s);
+    }
+    if which == STEP_EMIT_LEAN {
+        return emit_lean_input(inout s, in arg);
     }
     if which == step_run() {
         return run_program(inout s);

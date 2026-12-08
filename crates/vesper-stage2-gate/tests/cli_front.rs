@@ -120,12 +120,13 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// the expanded text as the compiler's do, and 9543 since `emit hir` writes
 /// the parse as it is without the AST optimizer (untyped `let`s included) and
 /// the optimizer's `let` annotations spell function and effect-row types
-/// (#6519). The AST
+/// (#6519), and 11537 since `emit --emit lean` answers (#6558: 997 of the
+/// 1,074 sources, with and without `--no-ast-opt`). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 9543;
+const MIN_ANSWERED: usize = 11537;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -197,6 +198,8 @@ fn commands(path: &str) -> Vec<Vec<String>> {
         s(&["emit", path, "--emit", "ir"]),
         s(&["emit", path, "--emit", "ir", "--no-ast-opt"]),
         s(&["emit", path, "--emit", "ir", "--no-opt"]),
+        s(&["emit", path, "--emit", "lean"]),
+        s(&["emit", path, "--emit", "lean", "--no-ast-opt"]),
         s(&["emit", path, "--emit", "interface"]),
         s(&[
             "emit",
