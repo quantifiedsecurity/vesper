@@ -1739,6 +1739,20 @@ fn host_target_of(in os: Slice[u8]) -> Option[Target] {
     Option::None
 }
 
+// The target a build lowers `.vsys` imports for: `triple` when it names a
+// target `.vsys` libraries support (Rust `VSYS_TARGETS`), else the host
+// triple of `os` (`host_target_of`). An empty `triple` is a build with no
+// `--target` handed an OS only.
+fn target_for(in os: Slice[u8], in triple: Slice[u8]) -> Option[Target] {
+    if triple.len() != 0 {
+        match target_of(in triple) {
+            Option::Some(t) => return Option::Some(t),
+            Option::None => {},
+        }
+    }
+    host_target_of(in os)
+}
+
 // The ffi lowering's handler tier for a directive handler
 // (@vesper/ffi-lowering `H_DIRECT`, `H_MPK`).
 const TIER_DIRECT: u64 = 0;
@@ -1763,7 +1777,9 @@ pub fn foreign_sources(
     in os: Slice[u8]
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
-    foreign_inputs_with_discovery(in root_dir, in os, inout discovered)
+    // No `--target`: `.vsys` imports lower for the OS's host triple.
+    let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    foreign_inputs_with_discovery(in root_dir, in os, in no_triple.as_slice(), inout discovered)
 }
 
 pub fn foreign_inputs(
@@ -1771,7 +1787,13 @@ pub fn foreign_inputs(
     in os: Slice[u8]
 ) -> Option[(ChunkSeq[ForeignSource], Option[PackageGraph])] eff [Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
-    match foreign_inputs_with_discovery(in root_dir, in os, inout discovered) {
+    let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match foreign_inputs_with_discovery(
+        in root_dir,
+        in os,
+        in no_triple.as_slice(),
+        inout discovered
+    ) {
         Option::Some(sources) => Option::Some((sources, discovered)),
         Option::None => Option::None,
     }
@@ -1780,10 +1802,11 @@ pub fn foreign_inputs(
 pub fn foreign_inputs_with_discovery(
     in root_dir: Slice[u8],
     in os: Slice[u8],
+    in triple: Slice[u8],
     inout discovered: Option[PackageGraph]
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let mut r#out = ChunkSeq::new[ForeignSource]();
-    let target = match host_target_of(in os) {
+    let target = match target_for(in os, in triple) {
         Option::Some(t) => t,
         Option::None => return Option::Some(r#out),
     };
@@ -2136,33 +2159,25 @@ pub fn plan_unresolved(in plan: Slice[u8]) -> bool {
     }
 }
 
-// Whether `triple` is the target `link_plan_for` expands paths for on OS
-// `os` (`host_target_of`): another architecture needs other objects.
-pub fn link_target_ok(in os: Slice[u8], in triple: Slice[u8]) -> bool {
-    let mut o = ChunkSeq::new[u8]();
-    o.extend(in os);
-    let mut t = ChunkSeq::new[u8]();
-    t.extend(in triple);
-    if same_bytes(in o, OS_LINUX) {
-        return same_bytes(in t, LINUX_X86_64);
+// Whether `triple` is a target `link_plan_for` expands paths for: one the
+// `.vsys` libraries support (Rust `VSYS_TARGETS`). A program with foreign
+// operations builds for any of them; the link uses the caller's linker.
+pub fn link_target_known(in triple: Slice[u8]) -> bool {
+    match target_of(in triple) {
+        Option::Some(_) => true,
+        Option::None => false,
     }
-    if same_bytes(in o, OS_MACOS) {
-        return same_bytes(in t, MACOS_AARCH64);
-    }
-    if same_bytes(in o, OS_WINDOWS) {
-        return same_bytes(in t, WINDOWS_X86_64);
-    }
-    false
 }
 
-// `link_plan` for a native build on OS `os`: the plan text, empty when the
-// OS has no `.vsys` target.
+// `link_plan` for a native build on OS `os` for `triple` (empty for the
+// OS's host triple): the plan text, empty when no `.vsys` target applies.
 pub fn link_plan_for(
     in graph: PackageGraph,
     in os: Slice[u8],
+    in triple: Slice[u8],
     in called: ChunkSeq[ChunkSeq[u8]]
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
-    match host_target_of(in os) {
+    match target_for(in os, in triple) {
         Option::Some(target) => link_plan(in graph, in target, in called),
         Option::None => ChunkSeq::new[u8](),
     }

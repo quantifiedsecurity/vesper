@@ -16,7 +16,11 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vesper_port_harness::stage2::{self, ExeLinkInput};
+use vesper_port_harness::stage2::link_record::{
+    ARGUMENT_SEPARATOR, COMPILE_FLAG, COMPILES_FILE, LINK_ARGS_FILE, LINK_OBJECT_FILE, OUTPUT_FLAG,
+    RECORD_DIR_ENV,
+};
+use vesper_port_harness::stage2::{self, ExeLinkInput, elf_compare};
 
 /// The fixtures, by directory under tests/stage2_executable, and whether
 /// their exit status is defined (a Unit `main` leaves the return register
@@ -376,6 +380,208 @@ fn stage2_executables_match_rust() {
         "{} of {} fixtures differ:\n{}",
         failures.len(),
         FIXTURES.len() + FOREIGN_FIXTURES.len() + 1,
+        failures.join("\n")
+    );
+}
+
+/// Targets `.vsys` libraries support (Rust `VSYS_TARGETS`), built with the
+/// recording linker instead of the host's, which cannot link the others:
+/// the Linux x86-64 host's own (so the fixtures also compare there) and the
+/// targets that are not the host's, with the fixtures built for each. riscv64
+/// has the fixtures that need no per-target `std` descriptor (none exist for
+/// it: Rust refuses `vsys_argc` and `vsys_stdout` there too).
+const CROSS_TARGETS: &[(&str, &[&str])] = &[
+    (TRIPLE, ALL_FOREIGN_FIXTURES),
+    ("aarch64-unknown-linux-gnu", ALL_FOREIGN_FIXTURES),
+    ("aarch64-apple-darwin", ALL_FOREIGN_FIXTURES),
+    ("riscv64gc-unknown-linux-gnu", RISCV64_FIXTURES),
+];
+/// The `.vsys` fixtures that do not import `std`'s fs or env.
+const RISCV64_FIXTURES: &[&str] = &[
+    "vsys_blake3",
+    "vsys_wide_result",
+    "vsys_cstr_list",
+    "vsys_cwstr",
+    "vsys_pinned",
+    "vsys_wire_enum",
+];
+/// Every `.vsys` fixture, by name.
+const ALL_FOREIGN_FIXTURES: &[&str] = &[
+    "vsys_argc",
+    "vsys_blake3",
+    "vsys_wide_result",
+    "vsys_cstr_list",
+    "vsys_cwstr",
+    "vsys_pinned",
+    "vsys_wire_enum",
+    "vsys_stdout",
+];
+/// The linker that records its inputs (src/bin/vesper-link-record.rs).
+const RECORDING_LINKER: &str = env!("CARGO_BIN_EXE_vesper-link-record");
+/// The linker's closing library and the output flag.
+const LINK_MATH: &str = "-lm";
+/// The extension of a package object that needs no compiling.
+const PREBUILT_EXTENSION: &str = "o";
+
+/// The file names of the sources `vesper build` compiled, in order.
+fn recorded_compiles(record: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(record.join(COMPILES_FILE)).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let args: Vec<&str> = line.split(ARGUMENT_SEPARATOR).collect();
+            let source = args.get(args.iter().position(|a| *a == COMPILE_FLAG)? + 1)?;
+            Some(file_name(Path::new(source)))
+        })
+        .collect()
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// One `.vsys` fixture built for `triple` by both compilers: the object, the
+/// package objects compiled and the linker's arguments after the output must
+/// be the same.
+fn compare_cross(
+    builder: &Path,
+    wasmtime: &Path,
+    compiler: &Path,
+    (name, triple): (&str, &str),
+    scratch: &Path,
+) -> Result<(), String> {
+    let package = fixtures().join(name);
+    let dir = scratch.join(format!("{name}-{triple}"));
+    let record = dir.join("record");
+    std::fs::create_dir_all(&record).map_err(|e| format!("{}: {e}", record.display()))?;
+    let object = dir.join("stage2.o");
+    let built = stage2::build_executable(&stage2::ExeRequest {
+        builder,
+        wasmtime,
+        package: &package,
+        target: triple,
+        object: &object,
+        scratch: &dir.join("scratch"),
+    })?;
+    if built.object != 0 {
+        let why = OBJECT_DECLINES
+            .get(built.object as usize)
+            .copied()
+            .unwrap_or("an unknown reason");
+        return Err(format!("declined ({why}): {}", built.error.trim_end()));
+    }
+    checked(
+        Command::new(compiler)
+            .env(RECORD_DIR_ENV, &record)
+            .args(["build", "--target", triple, "--linker", RECORDING_LINKER])
+            .arg(&package)
+            .arg(OUTPUT_FLAG)
+            .arg(dir.join("rust")),
+    )?;
+    let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
+    let theirs = std::fs::read(record.join(LINK_OBJECT_FILE)).map_err(|e| format!("{e}"))?;
+    // An ELF executable's functions each get a section from the Rust
+    // compiler (`function_sections`) and share one `.text` in Stage 2's.
+    if ours != theirs {
+        elf_compare::same_code(&ours, &theirs).map_err(|e| {
+            format!(
+                "objects differ ({} bytes from Stage 2, {} from Rust): {e}",
+                ours.len(),
+                theirs.len()
+            )
+        })?;
+    }
+    let sources: Vec<String> = built
+        .link
+        .iter()
+        .filter_map(|input| match input {
+            ExeLinkInput::Object(file)
+                if file.extension().and_then(|e| e.to_str()) != Some(PREBUILT_EXTENSION) =>
+            {
+                Some(file_name(file))
+            }
+            _ => None,
+        })
+        .collect();
+    if sources != recorded_compiles(&record) {
+        return Err(format!(
+            "package objects compiled differ: Stage 2 {sources:?}, Rust {:?}",
+            recorded_compiles(&record)
+        ));
+    }
+    // After the object and the package objects: `-o <exe>`, then the
+    // libraries, `-lpthread -ldl` and `-lm`.
+    let recorded =
+        std::fs::read_to_string(record.join(LINK_ARGS_FILE)).map_err(|e| e.to_string())?;
+    let args: Vec<&str> = recorded.lines().collect();
+    let output_at = args.iter().position(|a| *a == OUTPUT_FLAG).ok_or("no -o")?;
+    let objects = built
+        .link
+        .iter()
+        .filter(|input| matches!(input, ExeLinkInput::Object(_)))
+        .count();
+    if output_at != 1 + objects {
+        return Err(format!(
+            "Rust links {} package objects, Stage 2 plans {objects}",
+            output_at - 1
+        ));
+    }
+    let mut expected = Command::new(RECORDING_LINKER);
+    stage2::unix_libraries(&mut expected, &built.link, &[], cfg!(target_os = "macos"));
+    let mut expected: Vec<String> = expected
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    expected.push(LINK_MATH.to_owned());
+    let actual: Vec<String> = args[output_at + 2..]
+        .iter()
+        .map(|a| (*a).to_owned())
+        .collect();
+    if actual != expected {
+        return Err(format!(
+            "link arguments differ: Stage 2 {expected:?}, Rust {actual:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn stage2_cross_target_vsys_builds_match_rust() {
+    let builder = env_path(stage2::EXE_BUILDER_ENV);
+    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
+    let (Some(builder), Some(compiler)) = (builder, compiler) else {
+        assert!(
+            !bazel(),
+            "{} and {} must be set under Bazel",
+            stage2::EXE_BUILDER_ENV,
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {} (//:vesper-exe-builder.wasm) and {} (the Rust compiler)",
+            stage2::EXE_BUILDER_ENV,
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cross-vsys-{}", std::process::id()));
+    let mut failures = Vec::new();
+    let mut builds = 0;
+    for &(triple, names) in CROSS_TARGETS {
+        for &name in names {
+            builds += 1;
+            match compare_cross(&builder, &wasmtime, &compiler, (name, triple), &scratch) {
+                Ok(()) => eprintln!("{name} for {triple}: identical"),
+                Err(e) => failures.push(format!("{name} for {triple}: {e}")),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} of {} builds differ:\n{}",
+        failures.len(),
+        builds,
         failures.join("\n")
     );
 }
