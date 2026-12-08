@@ -17,7 +17,7 @@
 
 use @vesper/check-core-typing::exprs::{
     Ck, Ex, answered_diagnostic, answered_function, checked_mode_at, effect_decl, ex_site, fn_index,
-    is_capability_effect, region_call_at
+    is_capability_effect, place_of, region_call_at
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
@@ -272,7 +272,9 @@ pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
     } else {
         iter
     };
-    if base.kind != E_NAME {
+    // A field path of a binding (`g.operations`) is a place as well.
+    let field = iter.kind == E_FIELD;
+    if base.kind != E_NAME && !field {
         return false;
     }
     let ty = ex_type(in ck, e);
@@ -280,6 +282,19 @@ pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
         return false;
     }
     let node = ck.ctx.types.node(ty);
+    if field {
+        let element = if node.kind == TyKind::Tuple {
+            array_elem(in ck, ty)
+        } else if node.kind == TyKind::Named
+            && node.name == ck.ctx.world.k.chunk_seq
+            && node.n == 1
+        {
+            ck.ctx.types.arg(ty, 0)
+        } else {
+            NONE32
+        };
+        return element != NONE32 && mode_at(inout ck, element, iter.start) == TyMode::Copy;
+    }
     // A sequence or array is iterated only as a whole place (`for x in v`).
     if iter.kind == E_NAME && node.kind == TyKind::Tuple {
         let element = array_elem(in ck, ty);
@@ -311,6 +326,71 @@ pub fn seq_place_iter(inout ck: Ck, e: u32) -> bool {
     }
     let node = ck.ctx.types.node(ex_type(in ck, e));
     node.kind == TyKind::Tuple || node.name == ck.ctx.world.k.chunk_seq
+}
+
+// The expression whose field `x` is `e` (an `E_FIELD`), or NONE32.
+fn field_parent(in ck: Ck, e: u32) -> u32 {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_FIELD && ex.x == e {
+            return wrapping_u32(i);
+        }
+    }
+    NONE32
+}
+
+// Whether a call takes the expression `e` as its callee (a method call).
+fn is_callee(in ck: Ck, e: u32) -> bool {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_CALL && ex.x == e {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the body `start..end` of a `for` over the place `e` may touch
+// it. Rust (E0301) rejects a write, `inout` loan or move of the iterated
+// place or of a place that overlaps it; a disjoint field is fine. A name of
+// the root that is not followed by a diverging field path, or whose field
+// is a method receiver, counts as touching.
+pub fn loop_place_touched(in ck: Ck, e: u32, start: u64, end: u64) -> bool {
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, e, inout path);
+    if root == NONE32 {
+        return names_inside(in ck, place_root(in ck, e), start, end);
+    }
+    for i in 0..ck.exs.len() {
+        let occurrence = ck.ex(wrapping_u32(i));
+        if occurrence.kind != E_NAME
+            || occurrence.x != root
+            || occurrence.start < start
+            || occurrence.end > end
+        {
+            continue;
+        }
+        let mut at = wrapping_u32(i);
+        let mut depth: u64 = 0;
+        loop {
+            if depth >= path.len() {
+                return true;
+            }
+            let parent = field_parent(in ck, at);
+            if parent == NONE32 {
+                return true;
+            }
+            if ck.ex(parent).y != u32_at(in path, depth) {
+                if is_callee(in ck, parent) {
+                    return true;
+                }
+                break;
+            }
+            at = parent;
+            depth = wrapping_add(depth, 1);
+        }
+    }
+    false
 }
 
 // Whether `e` is an array literal of copy elements: evaluated once into a
