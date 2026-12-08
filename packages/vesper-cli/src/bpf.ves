@@ -2,13 +2,15 @@
 // source checked and lowered in Vesper (@vesper/ebpf-input), then
 // @vesper/ebpf-backend compiles, verifies and writes the object, as the
 // hybrid's `ebpf_build` (@vesper/driver-passes) does over the Rust world.
-// A source with a diagnostic, or one the Vesper lowering does not cover, is
-// left to the caller (`None`): the Rust session reported them.
+// A source with a diagnostic is reported as the hybrid driver words it
+// (`source has N diagnostic(s)`); one the Vesper front end or lowering does
+// not cover is left to the caller (`None`).
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
-use @vesper/check-lower-input::{post_checks_from_source};
+use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
+use @vesper/check-lower-input::{checked_complete, post_checks_from_source};
 use @vesper/driver::{Options, file_name, has, slot_entry, slot_input, slot_output, with_extension};
 use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/driver-front::front::{SyntaxProbe, syntax_probe};
 use @vesper/ebpf-backend::{ebpf_object_diagnostic};
 use @vesper/ebpf-input::{ebpf_build_source};
 use @vesper-std/env::{os, os_windows};
@@ -17,22 +19,94 @@ use @vesper-std/fs::{IoError, write_path};
 
 // The extension of the object `build --target bpf` writes beside the source.
 const OBJECT_EXTENSION: Str = "o";
+// The bytes of a length, a count or a flag in the diagnostic fields, and of
+// a span's start and end.
+const WORD_BYTES: u64 = 8;
+const SPAN_BYTES: u64 = 16;
 
-// Whether the checker finds no diagnostic in `text`: its fields, or a clean
-// decline and then the post-checks (`check_core`'s), count none.
-fn has_no_diagnostics(in text: Str) -> bool {
-    match checked_fields(in text) {
-        CheckedFields::Fields(count, _) => count == 0,
+// What the front end finds in a source.
+enum Found {
+    // No diagnostic: the build goes on.
+    Clean,
+    // The diagnostics: their count and `push_diag_fields`' layout.
+    Diagnostics(u64, ChunkSeq[u8]),
+    // The source is one the Vesper front end does not cover.
+    Uncovered,
+}
+
+// The diagnostics of `source` as the hybrid's eBPF input reports them:
+// the parse's (or the sugar expansion's), else the checker's (`checked`,
+// then the post-checks of `check_core` for a clean front end).
+fn found_in(in source: Slice[u8], in text: Str) -> Found {
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in source);
+    match syntax_probe(in copy) {
+        SyntaxProbe::SyntaxClean => {},
+        SyntaxProbe::SyntaxErrors(count, fields) => return Found::Diagnostics(count, fields),
+        SyntaxProbe::SyntaxUncovered => return Found::Uncovered,
+    }
+    match checked_complete(in text) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 {
+                Found::Clean
+            } else {
+                Found::Diagnostics(count, fields)
+            }
+        },
         CheckedFields::Declined(reason) => {
             if !is_clean_decline(in reason.as_slice()) {
-                return false;
+                return Found::Uncovered;
             }
             match post_checks_from_source(in text) {
-                CheckedFields::Fields(count, _) => count == 0,
-                CheckedFields::Declined(_) => false,
+                CheckedFields::Fields(count, fields) => {
+                    if count == 0 {
+                        Found::Clean
+                    } else {
+                        Found::Diagnostics(count, fields)
+                    }
+                },
+                CheckedFields::Declined(_) => Found::Uncovered,
             }
         },
     }
+}
+
+// `source has N diagnostic(s)` and a `[code] message` line for each, from
+// the fields of `found_in`, as the hybrid driver words them.
+fn diagnostics_message(count: u64, in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "source has ".as_bytes());
+    write_u64(inout message, count);
+    message.extend(in " diagnostic(s)".as_bytes());
+    // The fields start with their count.
+    let mut at: u64 = WORD_BYTES;
+    for _ in 0..count {
+        let code_len = fields.try_read_u64_le(at).unwrap_or(0);
+        let code_start = wrapping_add(at, WORD_BYTES);
+        let code_end = wrapping_add(code_start, code_len);
+        let text_len = fields.try_read_u64_le(code_end).unwrap_or(0);
+        let text_start = wrapping_add(code_end, WORD_BYTES);
+        let text_end = wrapping_add(text_start, text_len);
+        message.extend(in "\n  [".as_bytes());
+        message.extend(in fields[code_start..code_end]);
+        message.extend(in "] ".as_bytes());
+        message.extend(in fields[text_start..text_end]);
+        // The span, then the related labels and the help.
+        at = wrapping_add(text_end, SPAN_BYTES);
+        let related = fields.try_read_u64_le(at).unwrap_or(0);
+        at = wrapping_add(at, WORD_BYTES);
+        for _ in 0..related {
+            let label_len = fields.try_read_u64_le(wrapping_add(at, SPAN_BYTES)).unwrap_or(0);
+            at = wrapping_add(wrapping_add(at, SPAN_BYTES), wrapping_add(WORD_BYTES, label_len));
+        }
+        let has_help = fields.try_read_u64_le(at).unwrap_or(0);
+        at = wrapping_add(at, WORD_BYTES);
+        if has_help != 0 {
+            let help_len = fields.try_read_u64_le(at).unwrap_or(0);
+            at = wrapping_add(at, wrapping_add(WORD_BYTES, help_len));
+        }
+    }
+    message
 }
 
 fn path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
@@ -65,8 +139,16 @@ pub fn build_bpf(
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
+    match found_in(in source, in text.as_str()) {
+        Found::Clean => {},
+        Found::Uncovered => return Option::None,
+        Found::Diagnostics(count, fields) => {
+            let message = diagnostics_message(count, in fields.as_slice());
+            return Option::Some(path_error(in input.as_slice(), in message.as_slice()));
+        },
+    }
     let lowered = lower_source(in text.as_str());
-    if lowered.p.d.code.len() != 0 || !has_no_diagnostics(in text.as_str()) {
+    if lowered.p.d.code.len() != 0 {
         return Option::None;
     }
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();

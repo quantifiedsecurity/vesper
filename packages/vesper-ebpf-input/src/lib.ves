@@ -10,7 +10,10 @@
 // whose types are ids of the lowered context) and the spans of the
 // declarations, which the lowering does not keep and the parsed module does.
 
-use @vesper/ast::{AdtNode, Ast, EffectDeclNode, FnNode, ItemNode, list_at, list_len, none};
+use @vesper/ast::{
+    AdtNode, Ast, EffectDeclNode, FnNode, ImplNode, ItemNode, TYPE_NAMED, list_at, list_len, none,
+    type_at
+};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind};
@@ -27,6 +30,10 @@ use @vesper-std/intern::{symbol_from_id};
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_EFFECT: u8 = 3;
+const ITEM_IMPL: u8 = 4;
+// The `::` between the type and the method in an impl method's world key.
+const COLON: u8 = 58;
+const SEPARATOR_LEN: u64 = 2;
 
 // A span the parsed module does not give (a declaration it does not name).
 const NO_SPAN: u64 = 0;
@@ -86,6 +93,66 @@ fn effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
             end: 0
         }
     )
+}
+
+fn impl_node(in a: Ast, i: u32) -> ImplNode {
+    a.impls.get_or(
+        idx_from_raw[ImplNode](i),
+        ImplNode { ty: none(), generics: none(), methods: none() }
+    )
+}
+
+// Whether the world key `sym` spells `owner::method`, two names of the
+// parsed module.
+fn is_method_key(in a: Ast, owner: u32, method: u32, in names: Names, sym: u32) -> bool {
+    let (o0, o1) = a.names.span(symbol_from_id(owner));
+    let (m0, m1) = a.names.span(symbol_from_id(method));
+    let owner_len = wrapping_sub(o1, o0);
+    let method_len = wrapping_sub(m1, m0);
+    let joined = wrapping_add(owner_len, SEPARATOR_LEN);
+    if names.size(sym) != wrapping_add(joined, method_len) {
+        return false;
+    }
+    for i in 0..owner_len {
+        if a.names.text_byte(wrapping_add(o0, i)).unwrap_or(0) != names.byte(sym, i) {
+            return false;
+        }
+    }
+    for i in 0..SEPARATOR_LEN {
+        if names.byte(sym, wrapping_add(owner_len, i)) != COLON {
+            return false;
+        }
+    }
+    for i in 0..method_len {
+        if a.names.text_byte(wrapping_add(m0, i)).unwrap_or(0)
+            != names.byte(sym, wrapping_add(joined, i))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The span of the impl method whose world key is `sym` (`Type::method`).
+fn method_span(in a: Ast, in names: Names, sym: u32) -> (u64, u64) {
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let block = impl_node(in a, item.node);
+        let owner = type_at(in a, block.ty);
+        if owner.kind != TYPE_NAMED {
+            continue;
+        }
+        for k in 0..list_len(in a, block.methods) {
+            let f = fn_node(in a, list_at(in a, block.methods, k));
+            if is_method_key(in a, owner.a, f.name, in names, sym) {
+                return (widen_u64(f.start), widen_u64(f.end));
+            }
+        }
+    }
+    (NO_SPAN, NO_SPAN)
 }
 
 // Whether the parsed module's name `id` spells the lowered context's `sym`.
@@ -187,7 +254,12 @@ fn extra_of(inout l: L, in a: Ast, in source: Str, in entry: Str, in file: Str) 
             Option::Some(v) => v,
             Option::None => continue,
         };
-        let (s0, s1) = item_span(in a, ITEM_FUNCTION, in l.ctx.names, f.key);
+        let (top0, top1) = item_span(in a, ITEM_FUNCTION, in l.ctx.names, f.key);
+        let (s0, s1) = if top0 == NO_SPAN && top1 == NO_SPAN {
+            method_span(in a, in l.ctx.names, f.key)
+        } else {
+            (top0, top1)
+        };
         let param_start = extra.params.len();
         for k in 0..f.param_count {
             let p = match l.ast.pms.try_get(wrapping_add(f.param_start, k)) {
