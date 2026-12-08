@@ -40,6 +40,9 @@ const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_UNARY: u8 = 11;
 const E_BINARY: u8 = 12;
+// The short-circuit operators of an `E_BINARY` (`B_AND`, `B_OR` of core typing).
+const BINARY_AND: u32 = 12;
+const BINARY_OR: u32 = 13;
 const E_IF: u8 = 13;
 const E_MATCH: u8 = 14;
 const E_RETURN: u8 = 15;
@@ -156,6 +159,9 @@ pub const FINDING_SHADOW: u8 = 10;
 // An `inout` argument of a nested call against a reserved argument loan of
 // the enclosing call (E0301, one row).
 pub const FINDING_NESTED_LOAN: u8 = 11;
+// A binding a handler kept across an abort, consumed by the handled body
+// (E0402 at the checkpoint).
+pub const FINDING_KEPT: u8 = 12;
 // A mutation of a `let` binding without `mut` (E0313).
 pub const FINDING_FROZEN: u8 = 4;
 // Two `inout` arguments naming one binding (two E0301 rows).
@@ -180,11 +186,30 @@ pub copy struct FailUnwind {
     use_end: u64
 }
 
+// A binding bound outside a handled body that a checkpoint of the body keeps
+// (the handler `frame` catches the abort): the binding's index, and the
+// checkpoint's span.
+copy struct Kept {
+    frame: u64,
+    index: u64,
+    start: u64,
+    end: u64
+}
+
 struct Proof {
     scope: u64,
     binds: ChunkSeq[Bound],
     unwinds: ChunkSeq[FailUnwind],
-    in_handler: bool,
+    // The handled bodies the walk is inside, outermost first (`handler_frames`
+    // of Rust): the effect handled, whether the handler is labeled, the
+    // count of bindings bound outside the body (its `outer`), and an id.
+    frame_effect: ChunkSeq[u32],
+    frame_labeled: ChunkSeq[bool],
+    frame_floor: ChunkSeq[u64],
+    frame_id: ChunkSeq[u64],
+    next_frame: u64,
+    // The bindings a handler of a body keeps across an abort (its `kept`).
+    kept: ChunkSeq[Kept],
     ok: bool,
     // The bindings below this index were bound outside the innermost loop
     // being walked (NONE64 outside loops).
@@ -558,15 +583,55 @@ fn name_before(in ck: Ck, a: u32, b: u32) -> bool {
     an < bn
 }
 
+// The effect name of Rust's `Fail`, which `effect == NONE32` stands for.
+const FAIL_EFFECT: Str = "Fail";
+
+// `catching_frame` answers: no handler of the checkpoint's effect is open
+// (the abort unwinds every live binding), or the handlers cannot be told
+// apart as Rust's `resolve_effect` does.
+const NO_FRAME: u64 = 18446744073709551615;
+const UNSURE_FRAME: u64 = 18446744073709551614;
+
+// The index of the open handler frame that catches an abort of `effect`
+// (NONE32: `Fail`): the one handler of the effect, when it is unlabeled.
+// Several handlers of one effect, or a labeled one, are told apart by labels
+// and type arguments, which the proof does not follow.
+fn catching_frame(inout ck: Ck, in st: Proof, effect: u32) -> u64 {
+    let mut found = NO_FRAME;
+    for i in 0..st.frame_effect.len() {
+        let handled = u32_at(in st.frame_effect, i);
+        let same = if effect == NONE32 {
+            name_is(inout ck, handled, FAIL_EFFECT)
+        } else {
+            handled == effect
+        };
+        if !same {
+            continue;
+        }
+        if found != NO_FRAME || bool_at(in st.frame_labeled, i) {
+            return UNSURE_FRAME;
+        }
+        found = i;
+    }
+    found
+}
+
+// The count of bindings bound outside the innermost handled body.
+fn innermost_floor(in st: Proof) -> u64 {
+    if st.frame_floor.len() == 0 {
+        return 0;
+    }
+    u64_at(in st.frame_floor, wrapping_sub(st.frame_floor.len(), 1))
+}
+
 // An abortable checkpoint of `effect` (NONE32: `Fail`) spanning `start..end`:
 // every live owned linear binding is reported (E0402) in lexical name order.
-// An intervening handler can preserve its outer bindings, so retain the
-// conservative check there.
+// A handler that catches the abort keeps the bindings bound before its body
+// (`check_abort_frame_for`): they are reported later, if the body consumes
+// them. When the catching handler is not known, a binding bound before the
+// innermost handled body is not followed.
 fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32) {
-    if st.in_handler {
-        checkpoint(inout st);
-        return;
-    }
+    let frame = catching_frame(inout ck, in st, effect);
     let mut previous = NONE32;
     loop {
         let mut found = NONE64;
@@ -575,7 +640,16 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             if !owes(b) {
                 continue;
             }
+            // A binding a later one of the same name shadows is out of
+            // Rust's environment.
+            if find(in st, b.name) != i {
+                continue;
+            }
             if b.lin == LIN_UNKNOWN || b.start == st.scope {
+                st.ok = false;
+                return;
+            }
+            if frame == UNSURE_FRAME && i < innermost_floor(in st) {
                 st.ok = false;
                 return;
             }
@@ -590,6 +664,11 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             break;
         }
         let b = bound_at(in st, found);
+        previous = b.name;
+        if frame != NO_FRAME && frame != UNSURE_FRAME && found < u64_at(in st.frame_floor, frame) {
+            keep(inout st, frame, found, start, end);
+            continue;
+        }
         st.unwinds.push(FailUnwind {
             kind: FINDING_ABORT,
             effect: effect,
@@ -601,8 +680,87 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             binding_start: b.start,
             binding_end: b.end
         });
+    }
+}
+
+// The handler `frame` keeps binding `index` across the abort at `start..end`
+// (the first checkpoint that does is the one reported).
+fn keep(inout st: Proof, frame: u64, index: u64, start: u64, end: u64) {
+    let id = u64_at(in st.frame_id, frame);
+    for k in 0..st.kept.len() {
+        let kept = kept_at(in st, k);
+        if kept.frame == id && kept.index == index {
+            return;
+        }
+    }
+    st.kept.push(Kept { frame: id, index: index, start: start, end: end });
+}
+
+fn bool_at(in seq: ChunkSeq[bool], i: u64) -> bool {
+    match seq.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => false,
+    }
+}
+
+fn kept_at(in st: Proof, k: u64) -> Kept {
+    match st.kept.try_get(k) {
+        Option::Some(x) => x,
+        Option::None => Kept { frame: NONE64, index: NONE64, start: 0, end: 0 },
+    }
+}
+
+// The handled body of the frame `id` ended: each binding it kept that the
+// body consumed is reported (E0402 at the checkpoint), in name order, and
+// the frame's kept bindings are dropped.
+fn kept_report(inout ck: Ck, inout st: Proof, id: u64) {
+    let mut previous = NONE32;
+    loop {
+        let mut found = NONE64;
+        for k in 0..st.kept.len() {
+            let kept = kept_at(in st, k);
+            if kept.frame != id {
+                continue;
+            }
+            let b = bound_at(in st, kept.index);
+            if !b.consumed {
+                continue;
+            }
+            if previous != NONE32 && !name_before(in ck, previous, b.name) {
+                continue;
+            }
+            if found == NONE64
+                || name_before(in ck, b.name, bound_at(in st, kept_at(in st, found).index).name)
+            {
+                found = k;
+            }
+        }
+        if found == NONE64 {
+            break;
+        }
+        let kept = kept_at(in st, found);
+        let b = bound_at(in st, kept.index);
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_KEPT,
+            effect: NONE32,
+            use_start: 0,
+            use_end: 0,
+            start: kept.start,
+            end: kept.end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end
+        });
         previous = b.name;
     }
+    let mut rest = ChunkSeq::new[Kept]();
+    for k in 0..st.kept.len() {
+        let kept = kept_at(in st, k);
+        if kept.frame != id {
+            rest.push(kept);
+        }
+    }
+    st.kept = rest;
 }
 
 // An outward Result `?` raises Fail after evaluating and moving its operand.
@@ -1752,6 +1910,17 @@ fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
     (NONE8, NONE32, true)
 }
 
+// Whether the handled effect declares an operation named `op`.
+fn declares_operation(inout ck: Ck, ex: Ex, op: u32) -> bool {
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        if sig.effect == ex.y && names_method(inout ck, sig.name, op) {
+            return true;
+        }
+    }
+    false
+}
+
 // `ty`, a type of the handled effect's declaration, with the handler's type
 // arguments in place of the effect's generics (`handle_checked`).
 fn handled_type(inout ck: Ck, ex: Ex, ty: u32) -> u32 {
@@ -1822,8 +1991,19 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
             return;
         }
     }
+    // A clause (but the return clause) for an operation the effect does not
+    // declare is reported (E0405) and skipped: Rust never walks its body.
+    if c != 0 && !declares_operation(inout ck, ex, cl.name) {
+        return;
+    }
     let outer = copy_binds(in st.binds);
     st.binds = ChunkSeq::new[Bound]();
+    // A clause has its own environment, which no handler's outer environment
+    // holds: its checkpoints report every live binding.
+    let frame_effect = replace(inout st.frame_effect, ChunkSeq::new[u32]());
+    let frame_labeled = replace(inout st.frame_labeled, ChunkSeq::new[bool]());
+    let frame_floor = replace(inout st.frame_floor, ChunkSeq::new[u64]());
+    let frame_id = replace(inout st.frame_id, ChunkSeq::new[u64]());
     for i in 0..widen_u64(cl.pat_count) {
         let pat = u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), i));
         if c == 0 {
@@ -1852,6 +2032,10 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     let clause_body = ck.ex(cl.body);
     exhaust_report(inout ck, inout st, 0, clause_body.start, clause_body.end);
     st.binds = outer;
+    st.frame_effect = frame_effect;
+    st.frame_labeled = frame_labeled;
+    st.frame_floor = frame_floor;
+    st.frame_id = frame_id;
 }
 
 fn known_scalar(in ck: Ck, ty: u32) -> bool {
@@ -1880,9 +2064,19 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     if floor != NONE64 || ex.y == ck.ctx.world.k.region {
         st.args = wrapping_add(st.args, 1);
     }
-    let in_handler = st.in_handler;
-    st.in_handler = true;
+    let id = st.next_frame;
+    st.next_frame = wrapping_add(id, 1);
+    st.frame_effect.push(ex.y);
+    st.frame_labeled.push(u32_at(in ck.targs, wrapping_add(widen_u64(ex.b), widen_u64(ex.m))) != 0);
+    st.frame_floor.push(st.binds.len());
+    st.frame_id.push(id);
     walk(inout ck, inout st, ex.x, true);
+    let depth = wrapping_sub(st.frame_effect.len(), 1);
+    st.frame_effect.truncate(depth);
+    st.frame_labeled.truncate(depth);
+    st.frame_floor.truncate(depth);
+    st.frame_id.truncate(depth);
+    kept_report(inout ck, inout st, id);
     // No jump leaves a clause.
     st.loop_floor = NONE64;
     st.args = wrapping_add(args, 1);
@@ -1894,7 +2088,6 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
     st.loop_floor = floor;
     st.args = args;
-    st.in_handler = in_handler;
 }
 
 // Walks `e`, a value the context owns (`Usage::Own`) when `own`, else a
@@ -1954,7 +2147,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         let before = consumed_count(in st);
         walk(inout ck, inout st, ex.z, true);
         // A short-circuit operand runs on only some paths.
-        if consumed_count(in st) != before {
+        if (ex.y == BINARY_AND || ex.y == BINARY_OR) && consumed_count(in st) != before {
             st.ok = false;
         }
         if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO
@@ -2138,7 +2331,12 @@ pub fn linear_proof(
         scope: lo,
         binds: ChunkSeq::new[Bound](),
         unwinds: ChunkSeq::new[FailUnwind](),
-        in_handler: false,
+        frame_effect: ChunkSeq::new[u32](),
+        frame_labeled: ChunkSeq::new[bool](),
+        frame_floor: ChunkSeq::new[u64](),
+        frame_id: ChunkSeq::new[u64](),
+        next_frame: 0,
+        kept: ChunkSeq::new[Kept](),
         ok: true,
         loop_floor: NONE64,
         loop_entry: ChunkSeq::new[Bound](),

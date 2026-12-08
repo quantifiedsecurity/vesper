@@ -5421,6 +5421,133 @@ fn borrowed_parameter_moves_match_rust_or_decline() {
     );
 }
 
+/// A struct and a function that consume it, then a `main` whose body is
+/// `HANDLER_HEAD` + the line + `HANDLER_TAIL`.
+const HANDLER_PRELUDE: &str = "linear struct Token { id: i64 }
+fn spend(sink t: Token) -> i64 { let Token { id } = t; id }
+fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+";
+
+const HANDLER_TAIL: &str = "
+    } with {
+        return v => v,
+        raise(e, _) => -7,
+    }
+}";
+
+/// Bodies of the handled block of [`HANDLER_PRELUDE`]: a linear binding made
+/// inside the body is live at the overflow of `m + 1`.
+const HANDLED_BODIES: &[&str] = &[
+    "let t = Token { id: 1 }; let m = 9223372036854775807; let w = m + 1; spend(sink t) + w",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; let m = 9223372036854775807; let w = m + 1; let a = spend(sink t); let b = spend(sink u); a + b + w",
+    "let m = 9223372036854775807; let t = Token { id: 1 }; let w = m + 1; spend(sink t) + w",
+    "let m = 9223372036854775807; let w = m + 1; let t = Token { id: 1 }; spend(sink t) + w",
+    "let t = Token { id: 1 }; let a = spend(sink t); let m = 9223372036854775807; a + (m + 1)",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; spend(sink t) + spend(sink u)",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; let m = 9223372036854775807; let w = m + 1; spend(sink t) + spend(sink u) + w",
+];
+
+/// Whole programs: a clause that overflows while it holds the continuation of
+/// a linear effect (E0402), and clauses for an operation the effect does not
+/// declare (E0405).
+const HANDLER_CLAUSE_SOURCES: &[&str] = &[
+    include_str!("fixtures/lockstep/reject_abort_with_live_continuation.ves"),
+    include_str!("fixtures/lockstep/reject_unknown_operation.ves"),
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => k(1),
+        bogus(k) => k(7),
+    }
+}",
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        bogus(k) => { let t = 9223372036854775807; k(t + 1) },
+    }
+}",
+    "effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => 1,
+        other(k) => 2,
+    }
+}",
+];
+
+/// The least of the handler sources the chain answers with Rust's rows.
+const MIN_HANDLER_ANSWERED: usize = 9;
+
+#[test]
+fn handler_abort_and_unknown_operation_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in HANDLED_BODIES.iter().enumerate() {
+        let source = format!("{HANDLER_PRELUDE}{body}{HANDLER_TAIL}");
+        tally.compare(&format!("handled body {i}"), &source);
+    }
+    for (i, source) in HANDLER_CLAUSE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("handler clause {i}"), source);
+    }
+    tally.report("handler sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_HANDLER_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// The shared start of [`KEPT_BODIES`]: a linear struct, its consumer and an
+/// abortable function.
+const KEPT_PRELUDE: &str = "linear struct L {}
+fn eat(sink x: L) { let L {} = x; }
+fn g() -> u64 eff [Fail[u64]] { Fail::raise(1) }
+";
+
+/// The clauses of the handler of [`KEPT_BODIES`].
+const KEPT_CLAUSES: &str = "with { return v => v, raise(e, k) => 0, }";
+
+/// Functions of [`KEPT_PRELUDE`] whose handler catches an abort that crosses
+/// a linear binding made before its body: the body must not consume it (E0402
+/// at the first checkpoint), and a body that leaves it alone is valid.
+const KEPT_BODIES: &[&str] = &[
+    "let x = L {}; handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT",
+    "let x = L {}; let r = handle Fail[u64] in { g() } KEPT; eat(sink x); r",
+    "let y = L {}; let x = L {}; handle Fail[u64] in { let n = g(); eat(sink x); eat(sink y); n } KEPT",
+    "let x = L {}; let r = handle Fail[u64] in { let z = L {}; let n = g(); eat(sink z); n } KEPT; eat(sink x); r",
+    "let x = L {}; handle Fail[u64] in { eat(sink x); g() } KEPT",
+    "let x = L {}; handle Fail[u64] in { handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle Fail[ArithOverflow] in { let m = 18446744073709551615; let w = m + 1; eat(sink x); w } with { return v => v, raise(e, _) => 0, }",
+];
+
+/// The least of [`KEPT_BODIES`] the chain answers with Rust's rows or as clean.
+const MIN_KEPT_ANSWERED: usize = 6;
+
+#[test]
+fn bindings_kept_by_a_catching_handler_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, body) in KEPT_BODIES.iter().enumerate() {
+        let body = body.replace("KEPT", KEPT_CLAUSES);
+        let source = format!("{KEPT_PRELUDE}fn f() -> u64 {{ {body} }}\n");
+        tally.compare(&format!("kept body {i}"), &source);
+    }
+    tally.report("kept bodies");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let answered = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(answered >= MIN_KEPT_ANSWERED, "{answered} answered");
+}
+
 /// Types that mention region handles in a mismatch: Rust's
 /// `regions::mismatch` message, E0792 across regions and E0200 within one.
 const REGION_MISMATCH_SOURCES: &[&str] = &[
