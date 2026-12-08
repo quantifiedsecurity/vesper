@@ -1,0 +1,235 @@
+// `vesper build --codegen verified`'s target and error text (#6558), the
+// pure half of the hybrid driver's `verified_build` (@vesper/driver-passes):
+// the host and the I/O stay with the caller.
+
+// The verified code generator's architectures and operating systems
+// (`verified_codegen::Arch` and `Os`) as the input's target words hold them.
+pub const VERIFIED_X86_64: u8 = 1;
+pub const VERIFIED_AARCH64: u8 = 2;
+pub const VERIFIED_RISCV64: u8 = 3;
+pub const VERIFIED_LINUX: u8 = 1;
+pub const VERIFIED_MACOS: u8 = 2;
+pub const VERIFIED_WINDOWS: u8 = 3;
+// `target_code` packs the architecture over the operating system.
+pub const TARGET_ARCH_STRIDE: u64 = 256;
+// No target: the error's display is in the message.
+pub const NO_TARGET: u64 = 0;
+
+// Length of the `error: ` prefix in front of a code generator error summary.
+const ERROR_PREFIX_LEN: u64 = 7;
+// The newline byte that ends a summary line.
+const NEWLINE: u8 = 10;
+// The lengths of `verified codegen: `, `unsupported ` and ` in '` in a
+// `VerifiedError` display.
+const VERIFIED_HEAD_LEN: u64 = 18;
+const UNSUPPORTED_LEN: u64 = 12;
+const IN_QUOTE_LEN: u64 = 5;
+
+// Whether `text` starts with `prefix`.
+pub fn starts_with(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        let a = match text.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => return false,
+        };
+        let b = match prefix.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => return false,
+        };
+        if a != b {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `needle` occurs in `text`.
+fn contains(in text: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() > text.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(text.len(), needle.len()), 1) {
+        if starts_with(in text[i..text.len()], in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+// The index of the first `needle` in `text` at or after `from`, or the
+// length of `text`.
+fn find(in text: Slice[u8], from: u64, in needle: Slice[u8]) -> u64 {
+    let mut i = from;
+    loop {
+        if wrapping_add(i, needle.len()) > text.len() {
+            return text.len();
+        }
+        if starts_with(in text[i..text.len()], in needle) {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The target word of `arch` and `os_code`.
+pub fn target_code(arch: u8, os_code: u8) -> u64 {
+    wrapping_add(wrapping_mul(widen_u64(arch), TARGET_ARCH_STRIDE), widen_u64(os_code))
+}
+
+// `{:?}` of `verified_codegen::Arch`.
+pub fn arch_name(arch: u8) -> Str {
+    if arch == VERIFIED_X86_64 {
+        "X86_64"
+    } else if arch == VERIFIED_AARCH64 {
+        "Aarch64"
+    } else {
+        "Riscv64"
+    }
+}
+
+// `{:?}` of `verified_codegen::Os`.
+pub fn os_name(os_code: u8) -> Str {
+    if os_code == VERIFIED_LINUX {
+        "Linux"
+    } else if os_code == VERIFIED_MACOS {
+        "MacOs"
+    } else {
+        "Windows"
+    }
+}
+
+// `Target::host`: the code of the host's architecture and operating
+// system (0 for one the generator does not know), or `NO_TARGET` with the
+// error's display in `message`.
+pub fn host_target(host_arch: u8, host_os: u8, inout message: ChunkSeq[u8]) -> u64 {
+    let supported = (host_arch != 0 && host_os == VERIFIED_LINUX)
+        || (host_arch == VERIFIED_AARCH64 && host_os == VERIFIED_MACOS)
+        || (host_arch == VERIFIED_X86_64 && host_os == VERIFIED_WINDOWS);
+    if !supported {
+        message.extend(
+            in "verified codegen: the host is not a supported target; pass --target".as_bytes()
+        );
+        return NO_TARGET;
+    }
+    target_code(host_arch, host_os)
+}
+
+// `verified_codegen::Target::from_triple`: the target's code, or `NO_TARGET`
+// with the error's display in `message`.
+pub fn triple_target(in t: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
+    let a = if starts_with(in t, in "x86_64-".as_bytes()) {
+        VERIFIED_X86_64
+    } else if starts_with(in t, in "aarch64-".as_bytes())
+        || starts_with(in t, in "arm64-".as_bytes())
+    {
+        VERIFIED_AARCH64
+    } else if starts_with(in t, in "riscv64".as_bytes()) {
+        VERIFIED_RISCV64
+    } else {
+        message.extend(in "verified codegen: target: unsupported target '".as_bytes());
+        message.extend(in t);
+        message.extend(in "' (x86_64, aarch64 or riscv64 Linux, aarch64 macOS)".as_bytes());
+        return NO_TARGET;
+    };
+    let s = if contains(in t, in "-linux".as_bytes()) {
+        VERIFIED_LINUX
+    } else if contains(in t, in "-apple-darwin".as_bytes())
+        || contains(in t, in "-macos".as_bytes())
+    {
+        VERIFIED_MACOS
+    } else if contains(in t, in "-windows".as_bytes()) {
+        VERIFIED_WINDOWS
+    } else {
+        message.extend(in "verified codegen: target: unsupported operating system in '".as_bytes());
+        message.extend(in t);
+        message.extend(in "'".as_bytes());
+        return NO_TARGET;
+    };
+    if a != VERIFIED_AARCH64 && s == VERIFIED_MACOS {
+        message.extend(in "verified codegen: target: ".as_bytes());
+        message.extend(in arch_name(a).as_bytes());
+        message.extend(in " macOS is not a verified-codegen target".as_bytes());
+        return NO_TARGET;
+    }
+    if a != VERIFIED_X86_64 && s == VERIFIED_WINDOWS {
+        message.extend(in "verified codegen: target: ".as_bytes());
+        message.extend(in arch_name(a).as_bytes());
+        message.extend(in " Windows is not a verified-codegen target".as_bytes());
+        return NO_TARGET;
+    }
+    target_code(a, s)
+}
+
+// Whether `text` is exactly `word`.
+fn same_bytes(in text: Slice[u8], in word: Str) -> bool {
+    starts_with(in text, in word.as_bytes()) && starts_with(in word.as_bytes(), in text)
+}
+
+// Whether `name` is the `{:?}` of a `verified_codegen::Unsupported`.
+fn unsupported_name(in name: Slice[u8]) -> bool {
+    same_bytes(in name, in "Float")
+        || same_bytes(in name, in "String")
+        || same_bytes(in name, in "Enum")
+        || same_bytes(in name, in "Match")
+        || same_bytes(in name, in "Index")
+        || same_bytes(in name, in "FunctionValue")
+        || same_bytes(in name, in "Generic")
+        || same_bytes(in name, in "Effect")
+        || same_bytes(in name, in "ExternalFunction")
+        || same_bytes(in name, in "StructuralEquality")
+        || same_bytes(in name, in "Type")
+        || same_bytes(in name, in "Operation")
+}
+
+// Whether `display` is one `VerifiedError::from_display` reads back to
+// the same display (anything else it reads as `Invalid(display)`).
+fn verified_display(in display: Slice[u8]) -> bool {
+    let n = display.len();
+    let head = VERIFIED_HEAD_LEN;
+    if !starts_with(in display, in "verified codegen: ".as_bytes()) {
+        return false;
+    }
+    if starts_with(in display[head..n], in "entry: ".as_bytes())
+        || starts_with(in display[head..n], in "target: ".as_bytes())
+        || starts_with(in display[head..n], in "limit: ".as_bytes())
+        || starts_with(in display[head..n], in "invalid input: ".as_bytes())
+    {
+        return true;
+    }
+    if !starts_with(in display[head..n], in "unsupported ".as_bytes()) {
+        return false;
+    }
+    let construct = wrapping_add(head, UNSUPPORTED_LEN);
+    let at = find(in display, construct, in " in '".as_bytes());
+    if at == n || !unsupported_name(in display[construct..at]) {
+        return false;
+    }
+    find(in display, wrapping_add(at, IN_QUOTE_LEN), in "': ".as_bytes()) != n
+}
+
+// The message of the code generator's `error: <display>\n` summary, as
+// Rust's `decode_build` and `VerifiedError`'s display print it.
+pub fn error_message(in summary: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = summary.len();
+    if end > ERROR_PREFIX_LEN {
+        let last = match summary.try_get(wrapping_sub(end, 1)) {
+            Option::Some(c) => c,
+            Option::None => 0,
+        };
+        if last == NEWLINE {
+            end = wrapping_sub(end, 1);
+        }
+    }
+    let start = ERROR_PREFIX_LEN;
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if verified_display(in summary[start..end]) {
+        m.extend(in summary[start..end]);
+        return m;
+    }
+    m.extend(in "verified codegen: invalid input: ".as_bytes());
+    m.extend(in summary[start..end]);
+    m
+}

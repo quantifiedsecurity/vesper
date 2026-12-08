@@ -1,0 +1,193 @@
+// `vesper build --codegen verified` of a source file (slice D of #6558): the
+// source checked and lowered in Vesper (@vesper/verified-input), then
+// @vesper/verified-codegen builds the executable, as the hybrid's
+// `verified_build` (@vesper/driver-passes) does over the Rust world. A
+// package, a non-Linux target, or a program the Vesper input does not cover
+// is left to the caller (`None`): the Rust session built them.
+use @vesper/driver::{Options, has, is, slot_codegen, slot_entry, slot_input, slot_output};
+use @vesper/driver::{slot_policy, slot_target};
+use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/verified-input::{INPUT_BUILT, INPUT_CODEGEN_ERROR, verified_executable};
+use @vesper/verified-input::target::{
+    NO_TARGET, TARGET_ARCH_STRIDE, VERIFIED_AARCH64, VERIFIED_LINUX, VERIFIED_MACOS,
+    VERIFIED_WINDOWS, VERIFIED_X86_64, arch_name, error_message, host_target, os_name, triple_target
+};
+use @vesper-std/env::{os, os_linux, os_macos, os_windows};
+use @vesper-std/fmt::{fmt, write_bytes, write_str};
+use @vesper-std/fs::{
+    IoError, arch, arch_aarch64, arch_x86_64, is_dir_path, set_permissions, unsupported, write_path
+};
+
+// The generator Rust names in `--codegen`.
+const CODEGEN_VERIFIED: Str = "verified";
+// Where the executable goes without `-o`.
+const DEFAULT_OUTPUT: Str = "a.out";
+// The executable's mode on Unix hosts (`0o755`).
+const EXECUTABLE_MODE: u32 = 493;
+// The message of a host-side write or permission failure.
+const SEPARATOR: Str = ": ";
+
+fn path_error(
+    in path: Slice[u8],
+    in message: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in path);
+    line.extend(in SEPARATOR.as_bytes());
+    line.extend(in message);
+    error(in line.as_slice())
+}
+
+// The target of `--target`, or the host's (`Target::host`) without one: its
+// code, or `NO_TARGET` with the error's display in `message` (none when the
+// host is not one the generator knows).
+fn target_of(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdEnv]] {
+    if has(in o, slot_target()) {
+        let triple = value(in o, slot_target());
+        return triple_target(in triple.as_slice(), inout message);
+    }
+    let a = arch();
+    let s = os();
+    let host_arch = if a == arch_x86_64() {
+        VERIFIED_X86_64
+    } else if a == arch_aarch64() {
+        VERIFIED_AARCH64
+    } else {
+        0
+    };
+    let host_os = if s == os_linux() {
+        VERIFIED_LINUX
+    } else if s == os_macos() {
+        VERIFIED_MACOS
+    } else if s == os_windows() {
+        VERIFIED_WINDOWS
+    } else {
+        0
+    };
+    // A host the generator does not know (WASI, under the gate) is the
+    // caller's to answer.
+    if host_arch == 0 || host_os == 0 {
+        return NO_TARGET;
+    }
+    host_target(host_arch, host_os, inout message)
+}
+
+// The exit code of `build --codegen verified` of the source file `source`,
+// or `None` when the caller answers it.
+pub fn build_verified(
+    in o: Options,
+    in source: Slice[u8]
+) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    if !is(in o, slot_codegen(), in CODEGEN_VERIFIED) {
+        return Option::Some(error(in "--codegen accepts only 'verified'".as_bytes()));
+    }
+    if o.verifiers != 0 || has(in o, slot_policy()) || o.tee {
+        return Option::Some(error(
+            in "--verify and --tee do not apply to --codegen verified".as_bytes()
+        ));
+    }
+    let input = value(in o, slot_input());
+    if is_dir_path(in input.as_slice()) {
+        return Option::None;
+    }
+    let mut target_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let target = target_of(in o, inout target_message);
+    if target == NO_TARGET {
+        if target_message.len() == 0 {
+            return Option::None;
+        }
+        return Option::Some(error(in target_message.as_slice()));
+    }
+    let target_arch = target / TARGET_ARCH_STRIDE;
+    let target_os = target % TARGET_ARCH_STRIDE;
+    if wrapping_u8(target_os) != VERIFIED_LINUX {
+        return Option::None;
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let entry_bytes = value(in o, slot_entry());
+    let entry = match String::from_utf8(in entry_bytes.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let mut summary: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut code_size: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut declined: u64 = 0;
+    let status = verified_executable(
+        in text.as_str(),
+        in entry.as_str(),
+        wrapping_sub(target_arch, 1),
+        wrapping_sub(target_os, 1),
+        o.ast_optimize,
+        o.optimize,
+        inout summary,
+        inout object,
+        inout code_size,
+        inout declined
+    );
+    if status == INPUT_CODEGEN_ERROR {
+        let message = error_message(in summary.as_slice());
+        return Option::Some(error(in message.as_slice()));
+    }
+    if status != INPUT_BUILT {
+        return Option::None;
+    }
+    let path = if has(in o, slot_output()) {
+        value(in o, slot_output())
+    } else {
+        let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        p.extend(in DEFAULT_OUTPUT.as_bytes());
+        p
+    };
+    let written = handle Fail[IoError] in {
+        write_path(in path.as_slice(), in object.as_slice());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if written != 0 {
+        let message = io_error_text(wrapping_sub(written, 2));
+        return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
+    }
+    // `make_executable`, a no-op off Unix.
+    if os() != os_windows() {
+        let name = match String::from_utf8(in path.as_slice()) {
+            Option::Some(p) => p,
+            Option::None => String::new(),
+        };
+        let failed = handle Fail[IoError] in {
+            set_permissions(in name, EXECUTABLE_MODE);
+            0
+        } with {
+            return v => v,
+            // A host without permission bits (WASI) has nothing to set.
+            raise(e, _) => if e.kind == unsupported() {
+                0
+            } else {
+                error_word(e)
+            },
+        };
+        if failed != 0 {
+            let message = io_error_text(wrapping_sub(failed, 2));
+            return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
+        }
+    }
+    let line = fmt{
+        new;
+        write_str(in "built "),
+        write_bytes(in path.as_slice()),
+        write_str(in " (verified codegen, "),
+        write_str(in arch_name(wrapping_u8(target_arch))),
+        write_str(in " "),
+        write_str(in os_name(wrapping_u8(target_os))),
+        write_str(in ", "),
+        write_bytes(in code_size.as_slice()),
+        write_str(in " bytes of code)\n")
+    };
+    print(stdout_stream(), in line.as_slice());
+    Option::Some(0)
+}

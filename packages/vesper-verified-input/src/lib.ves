@@ -1,0 +1,506 @@
+// @vesper/verified-input: the input of @vesper/verified-codegen's
+// `compile_bytes` built in Vesper from the source alone, in place of the
+// Rust encoding of the Rust checked world and Place IR program
+// (`compile_input` of tests/common/verified_words.rs), for the Rust-free
+// `vesper build --codegen verified` (slice D of #6558).
+//
+// The chain: @vesper/check-lower-input's typed world and Place IR lowering
+// (`lowered_from_source`), the optimizer `ir_opt::optimize` is (read
+// forwarding, then token threading) when asked, then, as `compile_input`
+// writes them, the target words, the names, types, world and program
+// section, the expression rows of the payload pool, the entry, the instance
+// limit, the functions' generics, the calls' type arguments and the
+// lowering's extras. A module whose program holds a closure or handler
+// expression, or a generic function, is declined: their rows come from the
+// parsed module and the checker's call table, which this input does not
+// read yet.
+
+use @vesper/check-data::input::{put_world};
+use @vesper/check-data::util::{put_text_words, u64_at, w};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{TensorModule, lowered_of, optimizer_types, tensor_module_of};
+use @vesper/optimize::{optimize_checked};
+use @vesper/ir-opt::forward::{forward_program_kept};
+use @vesper/ir-opt::view::{type_classes};
+use @vesper/ir-opt-policy::screen::{screen_program};
+use @vesper/library-ir::tokens::{thread_tokens};
+use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types};
+use @vesper/place-ir::codes::{Pat, PoolKind};
+use @vesper/place-ir-lower::ast::{Cl, Hd};
+use @vesper/place-ir-lower::lower::{L, expression_free_names};
+use @vesper/verified-codegen::{compile_bytes};
+use self::target::{starts_with};
+
+// What `verified_input_source` answers: the input is in `out`, or why not.
+pub const INPUT_BUILT: u64 = 0;
+// The lowering or the world did not finish (the decline code is in `code`).
+pub const INPUT_LOWERING_DECLINED: u64 = 1;
+// The optimizer did not finish (a box-active module, or an optimizer error).
+pub const INPUT_OPTIMIZER_DECLINED: u64 = 2;
+// The program holds a closure or handler expression.
+pub const INPUT_EXPRESSIONS: u64 = 3;
+// The program holds a generic function.
+pub const INPUT_GENERICS: u64 = 4;
+// `verified_executable` only: the code generator refused the program (an
+// entry, limit or unsupported construct); its message is in `summary`.
+pub const INPUT_CODEGEN_ERROR: u64 = 5;
+// `verified_executable` only: the generator answered without a code size.
+pub const INPUT_NO_CODE_SIZE: u64 = 6;
+
+// `verified::Options::new`'s limits.
+const MAX_FUNCTIONS: u64 = 4096;
+const MAX_ROWS: u64 = 1000000;
+const MAX_CODE_BYTES: u64 = 67108864;
+// `max_instances`: instances per function the limit allows.
+const INSTANCES_PER_FUNCTION: u64 = 4;
+// `verified::ResultProtocol::ExitStatus` and `require_certificate: false`.
+const PROTOCOL_EXIT_STATUS: u64 = 0;
+const CERTIFICATE_NOT_REQUIRED: u64 = 0;
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+// `Ex.kind` of a handle expression (`X_HANDLE` of @vesper/place-ir-lower).
+const EXPRESSION_HANDLE: u8 = 22;
+// The expression row kinds (`expr_rows` of tests/common/verified_words.rs):
+// a payload that is no expression, a closure, a `handle`.
+const ROW_NOT_EXPRESSION: u64 = 0;
+const ROW_HANDLE: u64 = 2;
+// A clause pattern's row code: `_`, a name (then the name), any other.
+const PATTERN_WILD: u64 = 0;
+const PATTERN_NAME: u64 = 1;
+const PATTERN_OTHER: u64 = 2;
+// The built-in `Region` effect (`regions::active` of src/regions.rs): its
+// name and its operation count (`regions::OPERATIONS`).
+const REGION_EFFECT: Str = "Region";
+const REGION_OPERATIONS: u64 = 8;
+// A nested or lifted function's name starts with `$`.
+const NESTED_PREFIX: u8 = 36;
+
+fn put_le(inout o: ChunkSeq[u8], word: u64) {
+    for i in 0..WORD_BYTES {
+        o.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(wrapping_mul(i, 8))) & BYTE_MASK));
+    }
+}
+
+fn le_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    for i in 0..words.len() {
+        put_le(inout o, u64_at(in words, i));
+    }
+    o
+}
+
+// `ir_opt::optimize` over the lowered program: read forwarding, then token
+// threading (`optimize_program` of @vesper/driver-front, which also screens
+// the program as the native policy does). Whether it finished.
+fn optimize(inout l: L) -> bool {
+    if l.ctx.world.box_active {
+        return false;
+    }
+    let cls = type_classes(in l.ctx.types, in l.ctx.names);
+    let (keep, kept) = screen_program(in l.program, in l.ctx.names, in cls);
+    if kept != 0 {
+        let n = l.program.insts.len();
+        let mut orig: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+        for k in 0..n {
+            orig.push(k);
+        }
+        let (status, forwarded) = forward_program_kept(
+            inout l.program,
+            in l.ctx.names,
+            in cls,
+            inout orig,
+            in keep
+        );
+        if status != 0 {
+            return false;
+        }
+    }
+    thread_tokens(inout l.program, in l.ctx.names);
+    true
+}
+
+// The span of expression `id`.
+fn span_words(in l: L, id: u64, inout o: ChunkSeq[u64]) {
+    let e = l.ast.ex(id);
+    o.push(e.s0);
+    o.push(e.s1);
+}
+
+// One clause of a `handle` (`clause_row`): its operation name, patterns and
+// body span.
+fn clause_words(in l: L, c: Cl, inout o: ChunkSeq[u64]) {
+    o.push(w(c.name));
+    o.push(c.pattern_count);
+    for j in 0..c.pattern_count {
+        let p = l.ast.pt(l.ast.x(wrapping_add(c.pattern_start, j)));
+        if p.kind == Pat::Wild {
+            o.push(PATTERN_WILD);
+        } else if p.kind == Pat::Bind {
+            o.push(PATTERN_NAME);
+            o.push(p.a);
+        } else {
+            o.push(PATTERN_OTHER);
+        }
+    }
+    span_words(in l, c.body, inout o);
+}
+
+// The `handle` expression of the handler row `h`: its expression index.
+fn handle_expression(in l: L, hd: u64) -> u64 {
+    for i in 0..l.ast.exs.len() {
+        let e = l.ast.ex(i);
+        if e.kind == EXPRESSION_HANDLE && e.a == hd {
+            return i;
+        }
+    }
+    NO_EXPRESSION
+}
+
+// No such expression.
+const NO_EXPRESSION: u64 = 18446744073709551615;
+
+// The expression rows of the payload pool (`expr_rows`): for a `handle`,
+// its span and free names, effect, state, body span and clauses. A payload
+// that is a closure, or whose row is missing, is declined (false).
+fn expression_rows(inout l: L, inout o: ChunkSeq[u64]) -> bool {
+    o.push(l.program.pool_count());
+    for i in 0..l.program.pool_count() {
+        if l.program.pool_row(i).kind != PoolKind::Expr {
+            o.push(ROW_NOT_EXPRESSION);
+            continue;
+        }
+        let mut found = NO_EXPRESSION;
+        let mut hd: u64 = 0;
+        for k in 0..l.ast.hds.len() {
+            let h = match l.ast.hds.try_get(k) {
+                Option::Some(h) => h,
+                Option::None => continue,
+            };
+            if h.pool == i {
+                found = k;
+                hd = k;
+            }
+        }
+        if found == NO_EXPRESSION {
+            return false;
+        }
+        let h = match l.ast.hds.try_get(hd) {
+            Option::Some(h) => h,
+            Option::None => return false,
+        };
+        let id = handle_expression(in l, hd);
+        if id == NO_EXPRESSION {
+            return false;
+        }
+        o.push(ROW_HANDLE);
+        span_words(in l, id, inout o);
+        let (free, known) = expression_free_names(in l.ast, in l.ctx.names, inout l.free_names, id);
+        if !known {
+            return false;
+        }
+        o.push(free.len());
+        for k in 0..free.len() {
+            o.push(w(free.try_get(k).unwrap_or(0)));
+        }
+        o.push(w(h.eff_name));
+        o.push(if h.label == 0 { 0 } else { w(h.label) });
+        o.push(h.arg_ty_count);
+        for k in 0..h.arg_ty_count {
+            o.push(l.ast.x(wrapping_add(h.arg_ty_start, k)));
+        }
+        o.push(if h.has_state { 1 } else { 0 });
+        span_words(in l, h.body, inout o);
+        clause_words(in l, l.ast.clause(h.return_clause), inout o);
+        o.push(h.op_count);
+        for k in 0..h.op_count {
+            clause_words(
+                in l,
+                l.ast.clause(wrapping_add(wrapping_add(h.return_clause, 1), k)),
+                inout o
+            );
+        }
+    }
+    true
+}
+
+// `regions::active`: the module's `Region` effect is the built-in one (linear,
+// not generic, with the built-in operations).
+fn region_prelude_active(in l: L) -> bool {
+    for i in 0..l.ast.effs.len() {
+        let e = match l.ast.effs.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        if l.ctx.names.spells(e.name, in REGION_EFFECT.as_bytes()) {
+            return e.linear && e.generic_count == 0 && e.op_count == REGION_OPERATIONS;
+        }
+    }
+    false
+}
+
+// The input of `compile_bytes` for the source, `entry`, the target's
+// 0-based architecture and operating system, whether the AST optimizer
+// runs first, and whether the Place IR optimizer
+// runs: `INPUT_BUILT` with the bytes in `out`, or a decline.
+pub fn verified_input_source(
+    in source: Str,
+    in entry: Str,
+    arch: u64,
+    os: u64,
+    ast_optimize: bool,
+    optimize_first: bool,
+    inout r#out: ChunkSeq[u8],
+    inout code: u64
+) -> u64 {
+    let parsed = lower_source(in source).ast;
+    // As the driver, which lowers the AST optimizer's rewrite when it
+    // changed an expression (`vesper build` always runs it).
+    let module = if ast_optimize {
+        let typed = match optimizer_types(in source, sink parsed) {
+            Option::Some(t) => t,
+            Option::None => return INPUT_LOWERING_DECLINED,
+        };
+        let (optimized, changed) = optimize_checked(
+            sink typed.ast,
+            in typed.codes,
+            in typed.inferred
+        );
+        if changed {
+            optimized
+        } else {
+            lower_source(in source).ast
+        }
+    } else {
+        parsed
+    };
+    match tensor_module_of(in module) {
+        TensorModule::NotTensor => {},
+        _ => return INPUT_LOWERING_DECLINED,
+    }
+    let mut l = match lowered_of(in source, in module, inout code) {
+        Option::Some(l) => l,
+        Option::None => return INPUT_LOWERING_DECLINED,
+    };
+    if optimize_first && !optimize(inout l) {
+        return INPUT_OPTIMIZER_DECLINED;
+    }
+    // The extras first: they intern the names the tables then hold.
+    let entry_symbol = l.ctx.names.intern(in entry.as_bytes());
+    let mut extras: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !expression_rows(inout l, inout extras) {
+        return INPUT_EXPRESSIONS;
+    }
+    extras.push(w(entry_symbol));
+    extras.push(wrapping_mul(MAX_FUNCTIONS, INSTANCES_PER_FUNCTION));
+    // The functions with a body in the program, with their generics.
+    let mut declared: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut in_program: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..l.ast.fns.len() {
+        let f = match l.ast.fns.try_get(i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        if l.ctx.names.byte(f.name, 0) == NESTED_PREFIX {
+            continue;
+        }
+        declared.push(w(f.name));
+        let mut present = false;
+        for k in 0..l.program.fn_count() {
+            if l.program.function(k).name == f.name {
+                present = true;
+            }
+        }
+        if present {
+            if f.generic_count != 0 {
+                return INPUT_GENERICS;
+            }
+            in_program.push(w(f.name));
+        }
+    }
+    extras.push(in_program.len());
+    for i in 0..in_program.len() {
+        extras.push(u64_at(in in_program, i));
+        extras.push(0);
+    }
+    // No call carries type arguments without a generic function.
+    extras.push(0);
+    // The lowering's extras: the entry, the limits, whether the region
+    // prelude is active and the names of the world's functions.
+    put_text_words(inout extras, in entry.as_bytes());
+    extras.push(MAX_FUNCTIONS);
+    extras.push(MAX_ROWS);
+    extras.push(if region_prelude_active(in l) { 1 } else { 0 });
+    extras.push(declared.len());
+    for i in 0..declared.len() {
+        let name = n32_of(u64_at(in declared, i));
+        let size = l.ctx.names.size(name);
+        let mut text: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](size);
+        for k in 0..size {
+            text.push(l.ctx.names.byte(name, k));
+        }
+        put_text_words(inout extras, in text.as_slice());
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(arch);
+    words.push(os);
+    words.push(PROTOCOL_EXIT_STATUS);
+    words.push(MAX_CODE_BYTES);
+    words.push(CERTIFICATE_NOT_REQUIRED);
+    put_names(inout words, in l.ctx.names);
+    put_types(inout words, in l.ctx.types);
+    put_world(in l.ctx.world, inout words);
+    put_program_section_by_name(in l.program, in l.ctx.names, inout words);
+    words.extend(in extras.as_slice());
+    let packed = le_bytes(in words);
+    r#out.extend(in packed.as_slice());
+    INPUT_BUILT
+}
+
+fn n32_of(value: u64) -> u32 {
+    wrapping_u32(value)
+}
+
+// The packed text at word `at` of `words` (`pack_text`): its bytes go to
+// `out`; the answer is the word after it.
+fn unpack(in words: ChunkSeq[u64], at: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+    let len = match words.try_get(at) {
+        Option::Some(n) => n,
+        Option::None => 0,
+    };
+    let n = wrapping_add(len, WORD_BYTES - 1) / WORD_BYTES;
+    for i in 0..n {
+        let word = match words.try_get(wrapping_add(wrapping_add(at, 1), i)) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        for k in 0..WORD_BYTES {
+            if wrapping_add(wrapping_mul(i, WORD_BYTES), k) < len {
+                r#out.push(wrapping_u8(
+                    wrapping_shr_u64(word, wrapping_u32(wrapping_mul(k, 8))) & BYTE_MASK
+                ));
+            }
+        }
+    }
+    wrapping_add(wrapping_add(at, 1), n)
+}
+
+// The size line's prefix in the generator's summary (`code <bytes>`).
+const CODE_PREFIX: Str = "code ";
+const SUMMARY_NEWLINE: u8 = 10;
+
+// The executable `--codegen verified` builds for the source: `INPUT_BUILT`
+// with its bytes in `object` and the code size's digits in `code_size`,
+// `INPUT_CODEGEN_ERROR` with the generator's `error: ...` summary in
+// `summary`, or a decline of `verified_input_source`.
+pub fn verified_executable(
+    in source: Str,
+    in entry: Str,
+    arch: u64,
+    os: u64,
+    ast_optimize: bool,
+    optimize_first: bool,
+    inout summary: ChunkSeq[u8],
+    inout object: ChunkSeq[u8],
+    inout code_size: ChunkSeq[u8],
+    inout code: u64
+) -> u64 {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = verified_input_source(
+        in source,
+        in entry,
+        arch,
+        os,
+        ast_optimize,
+        optimize_first,
+        inout input,
+        inout code
+    );
+    if status != INPUT_BUILT {
+        return status;
+    }
+    let words = compile_bytes(in input.as_slice());
+    let at = unpack(in words, 0, inout summary);
+    if starts_with(in summary.as_slice(), in "error: ".as_bytes()) {
+        return INPUT_CODEGEN_ERROR;
+    }
+    let _ = unpack(in words, at, inout object);
+    let prefix = CODE_PREFIX.as_bytes();
+    if !starts_with(in summary.as_slice(), in prefix) {
+        return INPUT_NO_CODE_SIZE;
+    }
+    for i in prefix.len()..summary.len() {
+        let c = match summary.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => SUMMARY_NEWLINE,
+        };
+        if c == SUMMARY_NEWLINE {
+            break;
+        }
+        code_size.push(c);
+    }
+    INPUT_BUILT
+}
+
+// The differential's entry (tests/self_host_verified_input.rs): the input is
+// the target's architecture and operating system words, whether the
+// optimizer runs (a word), the entry's byte length (a word) and bytes, then
+// the source. The answer is the status word, then `compile_bytes`' words of
+// the input this builds (none unless built).
+pub fn verified_compile_case(in input: Str) -> ChunkSeq[u64] {
+    let b = input.as_bytes();
+    let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let arch = le_word(in b, 0);
+    let os = le_word(in b, WORD_BYTES);
+    let optimize_first = le_word(in b, wrapping_mul(2, WORD_BYTES)) != 0;
+    let ast_optimize = le_word(in b, wrapping_mul(3, WORD_BYTES)) != 0;
+    let entry_len = le_word(in b, wrapping_mul(4, WORD_BYTES));
+    let entry_start = wrapping_mul(5, WORD_BYTES);
+    let source_start = wrapping_add(entry_start, entry_len);
+    let entry = match String::from_utf8(in b[entry_start..source_start]) {
+        Option::Some(t) => t,
+        Option::None => {
+            o.push(INPUT_LOWERING_DECLINED);
+            return o;
+        },
+    };
+    let source = match String::from_utf8(in b[source_start..b.len()]) {
+        Option::Some(t) => t,
+        Option::None => {
+            o.push(INPUT_LOWERING_DECLINED);
+            return o;
+        },
+    };
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut code: u64 = 0;
+    let status = verified_input_source(
+        in source.as_str(),
+        in entry.as_str(),
+        arch,
+        os,
+        ast_optimize,
+        optimize_first,
+        inout bytes,
+        inout code
+    );
+    o.push(status);
+    if status != INPUT_BUILT {
+        return o;
+    }
+    let built = compile_bytes(in bytes.as_slice());
+    o.extend(in built.as_slice());
+    o
+}
+
+fn le_word(in b: Slice[u8], at: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let byte = match b.try_get(wrapping_add(at, i)) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        word = word | wrapping_shl_u64(widen_u64(byte), wrapping_u32(wrapping_mul(i, 8)));
+    }
+    word
+}
