@@ -1967,6 +1967,22 @@ fn refusal_diagnostics_match_rust() {
             "fn id(x: i64) -> i64 { x } fn main() -> u64 { let a = id; let b = id; if a == b { 1 } else { 0 } }",
         ),
         (
+            "128-bit constant table",
+            "copy struct Table { value: u128 }
+             const USED: Table = Table { value: 42u128 };
+             fn main() -> u64 { if USED.value == 42u128 { 42 } else { 0 } }",
+        ),
+        (
+            "128-bit rotation count",
+            "fn rotate_byte(value: i8, count: u128) -> i8 { rotate_right(value, count) }
+             fn main() -> u64 { let count: u128 = 3; if rotate_byte(1, count) != -128 { 1 } else { 0 } }",
+        ),
+        (
+            "signed 128-bit rotation count",
+            "fn rotate_word(value: u64, count: i128) -> u64 { rotate_left(value, count) }
+             fn main() -> u64 { let n: i128 = -1; if rotate_word(2, n) != 1 { 1 } else { 0 } }",
+        ),
+        (
             "first class continuation",
             "linear effect Ask { fn ask() -> i64; }
              fn main() -> i64 {

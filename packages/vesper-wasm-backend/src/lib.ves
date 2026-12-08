@@ -30,6 +30,10 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/place-ir::{Program, read_program};
 use @vesper/place-ir::codes::{Op};
 
+// The site of a static table that cannot hold its entry (tables.ves).
+const E_STATIC_TABLE_WORD: u64 = 246;
+// The names of a model's vtable functions.
+const VTABLE_PREFIX: Str = "vtable$";
 const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 // The Stage 2 heap that keeps every defined function body (site 93 when it
@@ -389,17 +393,90 @@ pub fn wasm_backend_module(
                 text.extend(in " to WASI".as_bytes());
                 WasmModuleResult::WasmRefusal(text)
             },
-            _ => declined(e),
+            _ => declined(in input, e),
         }
     } else {
-        declined(e)
+        declined(in input, e)
     }
+}
+
+// Rust refuses every 128-bit integer type (`IntegerWidth`), in the first
+// function its lowering reaches that holds one. This port lowers most of
+// them, so it gets here only when it declines such a program too: say what
+// Rust says, for `main` first and then the functions in program order, by
+// the types of their instructions. Rust names the function only when the
+// type reaches it through a constant table; elsewhere (an operation, a
+// signature) the refusal has none.
+fn wide_refusal(in input: Slice[u8], in_function: bool) -> Option[ChunkSeq[u8]] {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in input);
+    let program = read_program(inout reader, in input, in ctx);
+    let mut main_row: u64 = program.fn_count();
+    for f in 0..program.fn_count() {
+        if ctx.names.spells(program.function(f).name, in "main".as_bytes()) {
+            main_row = f;
+        }
+    }
+    let total = program.fn_count();
+    for k in 0..total {
+        let f = if main_row == total {
+            k
+        } else if k == 0 {
+            main_row
+        } else if k <= main_row {
+            wrapping_sub(k, 1)
+        } else {
+            k
+        };
+        let row = program.function(f);
+        for b in 0..row.bc {
+            let blk = program.block(wrapping_add(row.b0, b));
+            for i in 0..blk.ic {
+                let ty = program.inst(wrapping_add(blk.i0, i)).ty;
+                let name = ctx.types.name(ty);
+                let wide = if ctx.names.spells(name, in "u128".as_bytes()) {
+                    "u128"
+                } else if ctx.names.spells(name, in "i128".as_bytes()) {
+                    "i128"
+                } else {
+                    ""
+                };
+                if wide.len() != 0 {
+                    let mut text = ChunkSeq::new[u8]();
+                    text.extend(in "wasm32-wasip2: unsupported IntegerWidth".as_bytes());
+                    if in_function {
+                        text.extend(in " in '".as_bytes());
+                        ctx.names.write(row.name, inout text);
+                        text.push(39);
+                    }
+                    text.extend(in ": integer kind ".as_bytes());
+                    text.extend(in wide.as_bytes());
+                    return Option::Some(text);
+                }
+            }
+        }
+    }
+    Option::None
 }
 
 // The message for a program the backend cannot lower and has no Rust text
 // for: its error class, construct or detail, and site, as `format_werr`
 // spells them.
-fn declined(e: WErr) -> WasmModuleResult {
+fn declined(in input: Slice[u8], e: WErr) -> WasmModuleResult {
+    declined_with(in input, e, e.construct == U_OPERATION && e.site == E_STATIC_TABLE_WORD)
+}
+
+// `declined` for a decline after Rust lowered an exit or loop: its 128-bit
+// refusal names the function.
+fn declined_in_function(in input: Slice[u8], e: WErr) -> WasmModuleResult {
+    declined_with(in input, e, true)
+}
+
+fn declined_with(in input: Slice[u8], e: WErr, in_function: bool) -> WasmModuleResult {
+    match wide_refusal(in input, in_function) {
+        Option::Some(text) => return WasmModuleResult::WasmRefusal(text),
+        Option::None => (),
+    }
     let mut text = ChunkSeq::new[u8]();
     text.extend(
         in "wasm32-wasip2: internal: the Vesper backend cannot lower this program: ".as_bytes()
@@ -416,6 +493,18 @@ fn declined(e: WErr) -> WasmModuleResult {
     WasmModuleResult::WasmDeclined(text)
 }
 
+fn bytes_start_with(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
 fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
     let mut text = ChunkSeq::new[u8]();
     if e.construct == U_INTEGER_WIDTH && e.site == E_LAYOUT_INTEGER_WIDTH {
@@ -425,7 +514,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
     } else if e.construct == U_OPERATION && e.site == E_UNKNOWN_IR_OPERATION {
         let name = input_name(in input, e.fn_sym);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
         text.extend(in name.as_slice());
@@ -436,7 +525,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
         text.extend(in name.as_slice());
@@ -448,7 +537,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported Index in '".as_bytes());
         text.extend(in name.as_slice());
@@ -470,13 +559,22 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
-        text.extend(in "wasm32-wasip2: unsupported ExternalFunction in '".as_bytes());
-        text.extend(in name.as_slice());
-        text.extend(in "': call to '".as_bytes());
-        ctx.names.write(e.detail_sym, inout text);
-        text.extend(in "'".as_bytes());
+        let mut callee = ChunkSeq::new[u8]();
+        ctx.names.write(e.detail_sym, inout callee);
+        if bytes_start_with(in callee.as_slice(), in VTABLE_PREFIX.as_bytes()) {
+            // Rust lowers a model's vtable call as an operation it does not know.
+            text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
+            text.extend(in name.as_slice());
+            text.extend(in "': IR operation unknown to the Wasm backend".as_bytes());
+        } else {
+            text.extend(in "wasm32-wasip2: unsupported ExternalFunction in '".as_bytes());
+            text.extend(in name.as_slice());
+            text.extend(in "': call to '".as_bytes());
+            text.extend(in callee.as_slice());
+            text.extend(in "'".as_bytes());
+        }
     } else if e.construct == U_GENERIC_OPERATION
         && (e.site == E_REGION_BOX_SCALAR || e.site == E_PRIMITIVE_GENERIC_OP)
     {
@@ -486,21 +584,38 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         if e.site == E_REGION_BOX_SCALAR
             && !ctx.names.spells(ctx.types.name(ty), in "RegionBox".as_bytes())
         {
-            return declined(e);
+            return declined(in input, e);
         }
         // Rust can refuse an earlier loop or exit before reaching this
         // instruction. Keep its diagnosis in that case.
         let program = read_program(inout reader, in input, in ctx);
+        let mut early = false;
         for i in 0..program.insts.len() {
             let op = program.inst(i).op;
             if op == Op::Loop || op == Op::Exit {
-                return declined(e);
+                early = true;
             }
+        }
+        // A 128-bit operand is Rust's `IntegerWidth` refusal: with the
+        // function when an exit or loop was lowered first, else without.
+        let ty_name = ctx.types.name(ty);
+        let wide = ctx.names.spells(ty_name, in "u128".as_bytes())
+            || ctx.names.spells(ty_name, in "i128".as_bytes());
+        if wide {
+            if early {
+                return declined_in_function(in input, e);
+            }
+            text.extend(in "wasm32-wasip2: unsupported IntegerWidth: integer kind ".as_bytes());
+            display(in ctx.types, in ctx.names, ty, inout text);
+            return WasmModuleResult::WasmRefusal(text);
+        }
+        if early {
+            return declined(in input, e);
         }
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported GenericOperation in '".as_bytes());
         text.extend(in name.as_slice());
@@ -512,7 +627,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported LabelledEffectRow in '".as_bytes());
         text.extend(in name.as_slice());
@@ -525,7 +640,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported GenericEffectInstance in '".as_bytes());
         text.extend(in name.as_slice());
@@ -538,7 +653,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         let mut name = ChunkSeq::new[u8]();
         ctx.names.write(e.fn_sym, inout name);
         if name.len() == 0 {
-            return declined(e);
+            return declined(in input, e);
         }
         text.extend(in "wasm32-wasip2: unsupported FunctionValue in '".as_bytes());
         text.extend(in name.as_slice());
@@ -557,7 +672,7 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in name.as_slice());
         text.extend(in "': the continuation may only be called directly".as_bytes());
     } else {
-        return declined(e);
+        return declined(in input, e);
     }
     WasmModuleResult::WasmRefusal(text)
 }
