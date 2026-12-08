@@ -9,7 +9,7 @@
 // Names are interned locally by their bytes, so a `Fun` name id is not the
 // program's symbol; the decisions only compare names and read their text.
 
-use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::names::{Names, names_sized};
 use @vesper/check-data::types::{Types, debug_type, default_type, TyKind};
 use @vesper/place-ir::{Program};
 use self::words::{
@@ -21,6 +21,11 @@ use self::fun::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
 const MAX_DEPTH: u64 = 512;
+// A function's local name table starts with this many hash slots (a power of
+// two): it grows if the function has more names, and the 4,096 of `names_new`
+// were zeroed, and left behind in Stage 2's heap, for every function encoded.
+const LOCAL_NAME_SLOTS: u64 = 256;
+const WORD_BYTES: u64 = 8;
 
 // The pool kinds this package adds (rewrite.ves): `SeqOp::Hoisted(access)`
 // and `SeqOp::BoundsGuard`.
@@ -542,7 +547,7 @@ pub fn encode_fun(
 ) -> ChunkSeq[u8] {
     let mut e = Enc {
         r#out: ChunkSeq::new[u64](),
-        loc: names_new(),
+        loc: names_sized(LOCAL_NAME_SLOTS),
         buf: ChunkSeq::new[u8](),
     };
     let f = p.function(fi);
@@ -675,6 +680,14 @@ pub fn encode_fun(
     // Names, then the words, as bytes.
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let nn = e.loc.len();
+    // The size is known, and growing the bytes by doubling left a copy of
+    // them in the heap for every function encoded.
+    let mut size = wrapping_add(WORD_BYTES, wrapping_mul(WORD_BYTES, e.r#out.len()));
+    for s in 0..nn {
+        let len = wrapping_sub(e.loc.end(n32(s)), e.loc.start(n32(s)));
+        size = add(size, add(WORD_BYTES, wrapping_mul(add(len, 7) / 8, 8)));
+    }
+    r#out.reserve(size);
     push_word(inout r#out, nn);
     for s in 0..nn {
         let a = e.loc.start(n32(s));
