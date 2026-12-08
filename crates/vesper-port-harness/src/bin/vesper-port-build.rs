@@ -38,6 +38,9 @@ const STAGE2_EXE: &str = "--stage2-exe";
 // The exe builder's object for any target, and its link plan, with no link
 // (`vesper-windows-cli` in CI: the Windows linker runs on a Windows host).
 const STAGE2_OBJECT: &str = "--stage2-object";
+// The link of such an object and plan into an executable on a Unix host
+// (`macos-vesper-cli` in CI: the Mach-O link runs on a Mac).
+const STAGE2_LINK: &str = "--stage2-link";
 const OBJECT_SCRATCH_DIR: &str = "scratch";
 // The package copy the exe builder reads, inside its scratch directory.
 const OBJECT_INPUT_DIR: &str = "input";
@@ -366,6 +369,33 @@ fn stage2_object(args: &[std::ffi::OsString]) -> Result<(), String> {
     Ok(())
 }
 
+// Link the object `STAGE2_OBJECT` wrote and its plan into `exe` with the host
+// linker, as `vesper build` does (`stage2::link_executable`): the plan's
+// package objects are found under `workspace`, its static libraries in the
+// directories of `LIBRARY_PATH`.
+#[cfg(not(windows))]
+fn stage2_link(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let [workspace, object, plan, exe] = args else {
+        return Err(format!(
+            "{STAGE2_LINK} needs a workspace, an object, a plan and an executable"
+        ));
+    };
+    let plan_path = Path::new(plan);
+    let text =
+        std::fs::read_to_string(plan_path).map_err(|e| format!("{}: {e}", plan_path.display()))?;
+    let inputs = stage2::parse_workspace_link_plan(&text, &absolute(workspace)?)
+        .map_err(|e| format!("{}: {e}", plan_path.display()))?;
+    let scratch = tempfile::tempdir().map_err(|e| format!("a link scratch directory: {e}"))?;
+    stage2::link_executable(&absolute(object)?, &inputs, scratch.path(), &absolute(exe)?)
+}
+
+#[cfg(windows)]
+fn stage2_link(_args: &[std::ffi::OsString]) -> Result<(), String> {
+    Err(format!(
+        "{STAGE2_LINK} links on Unix hosts; Windows uses scripts/windows/link-vesper-exe.ps1"
+    ))
+}
+
 fn absolute(path: &std::ffi::OsStr) -> Result<PathBuf, String> {
     std::path::absolute(path).map_err(|e| format!("{}: {e}", Path::new(path).display()))
 }
@@ -377,6 +407,7 @@ fn main_inner() -> Result<(), String> {
         Some(STAGE2_BUILD_PRECOMPILED) => return stage2_build(&args.collect::<Vec<_>>(), true),
         Some(STAGE2_EXE) => return stage2_exe(&args.collect::<Vec<_>>()),
         Some(STAGE2_OBJECT) => return stage2_object(&args.collect::<Vec<_>>()),
+        Some(STAGE2_LINK) => return stage2_link(&args.collect::<Vec<_>>()),
         Some(STAGE2_PRECOMPILE) => return stage2_precompile(&args.collect::<Vec<_>>(), &[]),
         Some(STAGE2_PRECOMPILE_BUILDER) => {
             return stage2_precompile(

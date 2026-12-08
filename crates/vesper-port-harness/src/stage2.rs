@@ -649,6 +649,28 @@ const LINK_DYNAMIC: &str = "d";
 /// The link plan of the exe builder, with the object paths it names under
 /// [`GUEST_ROOT`] mapped back to `base`.
 fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String> {
+    parse_link_plan_with(text, |path| {
+        let guest = Path::new(path)
+            .strip_prefix(GUEST_ROOT)
+            .map_err(|_| format!("link plan object {path} is not under {GUEST_ROOT}"))?;
+        Ok(base.join(guest))
+    })
+}
+
+/// A link plan `vesper-port-build --stage2-object` wrote: its object paths
+/// are relative to the workspace the package came from, found under
+/// `workspace` here.
+pub fn parse_workspace_link_plan(
+    text: &str,
+    workspace: &Path,
+) -> Result<Vec<ExeLinkInput>, String> {
+    parse_link_plan_with(text, |path| Ok(workspace.join(path)))
+}
+
+fn parse_link_plan_with(
+    text: &str,
+    object_path: impl Fn(&str) -> Result<PathBuf, String>,
+) -> Result<Vec<ExeLinkInput>, String> {
     let mut plan = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(LINK_LIBRARY) {
@@ -665,10 +687,7 @@ fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String>
                 statically,
             });
         } else if let Some(path) = line.strip_prefix(LINK_OBJECT) {
-            let guest = Path::new(path)
-                .strip_prefix(GUEST_ROOT)
-                .map_err(|_| format!("link plan object {path} is not under {GUEST_ROOT}"))?;
-            plan.push(ExeLinkInput::Object(base.join(guest)));
+            plan.push(ExeLinkInput::Object(object_path(path)?));
         } else {
             return Err(format!("malformed link plan line {line:?}"));
         }
@@ -1195,6 +1214,33 @@ mod link_tests {
         assert_eq!(
             parse_link_plan("lib alpha x\n", base).unwrap_err(),
             "malformed link plan line \"lib alpha x\""
+        );
+    }
+
+    #[test]
+    fn workspace_link_plans_name_objects_under_the_workspace() {
+        let workspace = Path::new("/work/vesper");
+        assert_eq!(
+            parse_workspace_link_plan(
+                "lib c d\nlib vesper_cranelift_sys s\nobj packages/vesper-std/hash/sys/c/b3-glue.c\n",
+                workspace
+            )
+            .unwrap(),
+            [
+                ExeLinkInput::Library {
+                    name: "c".to_string(),
+                    statically: false,
+                },
+                ExeLinkInput::Library {
+                    name: "vesper_cranelift_sys".to_string(),
+                    statically: true,
+                },
+                ExeLinkInput::Object(workspace.join("packages/vesper-std/hash/sys/c/b3-glue.c")),
+            ]
+        );
+        assert_eq!(
+            parse_workspace_link_plan("path packages/x.c\n", workspace).unwrap_err(),
+            "malformed link plan line \"path packages/x.c\""
         );
     }
 

@@ -1,0 +1,145 @@
+name: macOS Vesper CLI
+
+# Evidence for flipping macOS to the Vesper-built toolchain (#6645, #5467).
+# The hosted macOS runner cannot build @vesper/cli with Stage 2 (about 15 GiB
+# at its peak), but an object for another target needs no machine of that
+# kind: the Linux job builds the arm64 Mach-O object of packages/vesper-cli
+# for aarch64-apple-darwin with the Stage 2 exe builder, and the macOS job
+# links it into vesper with cc (the link `vesper build` makes: the plan's
+# package objects, `-lc`, the Cranelift static library, `-lm`, an ad-hoc
+# signature) and runs the native example cases on that executable. Same shape
+# as windows-vesper-cli.yml. Pull requests run it only when they touch the
+# files that decide its result, and the nightly run covers the packages;
+# Platforms is untouched and the account's 5 macOS runners see one job.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/macos-vesper-cli.yml
+      - crates/vesper-port-harness/src/bin/vesper-port-build.rs
+      - crates/vesper-port-harness/src/stage2.rs
+      - .aspect/bootstrap-stage2.axl
+  workflow_dispatch:
+  schedule:
+    - cron: '17 8 * * *'
+
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+
+concurrency:
+  group: macos-vesper-cli-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  object:
+    name: macOS CLI object (Stage 2 on Linux)
+    runs-on: ubuntu-latest
+    # About 25 minutes on four cores; the object phases are the long part.
+    timeout-minutes: 120
+    steps:
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          # The Stage 2 seed is in Git LFS (#2671).
+          lfs: true
+      - uses: ./.github/actions/aspect
+      - name: Install the bootstrap toolchain
+        # wasm32-wasip2 builds the Cranelift component Stage 2 calls (#2210).
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-vesper-cli
+      - name: Install pinned wasmtime CLI (v50.0.1)
+        run: aspect ci install-wasmtime
+      - name: Install pinned wac CLI (v0.8.1)
+        run: aspect ci install-wac
+      - name: Build the Cranelift component
+        run: cargo build --locked --release -p vesper-cranelift-component --lib --target wasm32-wasip2
+      - name: Build the exe builder core with the seed, stage A and stage B
+        env:
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+        run: aspect bootstrap stage2 -- exe-builder-core target/macos-cli/exe_core.wasm target/macos-cli/work
+      - name: Compose the exe builder with the Cranelift component
+        run: ${{ runner.temp }}/wac/wac plug target/macos-cli/exe_core.wasm --plug target/wasm32-wasip2/release/vesper_cranelift_component.wasm -o target/macos-cli/exe_builder.wasm
+      - name: Build the driver for the exe builder
+        run: cargo build --locked --release -p vesper-port-harness --bin vesper-port-build
+      - name: Build the macOS object of packages/vesper-cli
+        run: target/release/vesper-port-build --stage2-object ${{ runner.temp }}/wasmtime/wasmtime target/macos-cli/exe_builder.wasm packages/vesper-cli aarch64-apple-darwin target/macos-cli/out/vesper.o target/macos-cli/out/vesper.plan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-vesper-cli-object
+          path: |
+            target/macos-cli/out/vesper.o
+            target/macos-cli/out/vesper.plan
+          retention-days: 3
+          overwrite: true
+
+  macos:
+    needs: object
+    # The merge gate runs in `object`, which this job needs: on a pull request
+    # that cannot merge yet the gate cancels the run and fails that job.
+    if: ${{ github.event_name != 'pull_request' || needs.object.result == 'success' }}
+    name: macOS vesper from the Stage 2 object
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # `vesper-port-build --stage2-link` looks for static libraries here.
+      LIBRARY_PATH: ${{ github.workspace }}/target/release
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/aspect
+      - name: Install the toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-vesper-cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-vesper-cli-object
+          path: target/macos-cli/in
+      - name: Build the Cranelift C-ABI static library
+        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
+      - name: Build the link driver
+        run: cargo build --locked --release -p vesper-port-harness --bin vesper-port-build
+      - name: Link vesper
+        run: target/release/vesper-port-build --stage2-link . target/macos-cli/in/vesper.o target/macos-cli/in/vesper.plan target/macos-cli/vesper
+      - name: Run vesper
+        run: target/macos-cli/vesper --version
+      - name: Validate native Mach-O executables built by the Vesper CLI
+        env:
+          VESPER_NATIVE_BINARY: target/macos-cli/vesper
+        run: aspect ci test-native-executables
