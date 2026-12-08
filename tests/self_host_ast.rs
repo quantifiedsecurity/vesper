@@ -786,7 +786,8 @@ fn written_as_generator(header: &str, source: &str) -> bool {
         return false;
     };
     let head = text.split(['(', '{']).next().unwrap_or("");
-    head.contains("gen fn ")
+    // A malformed header (`gen fn~ name(`) has no space after the keywords.
+    head.contains("gen fn")
 }
 
 fn canonical_generated(dump: &str, source: &str) -> String {
@@ -1505,6 +1506,32 @@ fn default_handler_return_matches_rust_parse() {
         "fn f() { handle Ask state s = 0 in { 1 } with { ask(s, k) => k(2, s), } }",
     ] {
         assert_eq!(compare(source), None);
+    }
+}
+
+/// A handler with several heads keys each extra head's identity return to the
+/// byte after that head's start, whatever the heads and body look like (#6745).
+#[test]
+fn extra_handler_heads_match_rust_parse() {
+    for source in [
+        "fn f() { handle a: Ask, b: Ask in { 1 } with { ask(k) => k(2), } }",
+        "fn f() { handle a: Ask, b: Ask state s = 0 in { 1 } with { ask(s, k) => k(2, s), } }",
+        "fn f() { handle a: rror,\n Ask in { 1 } with { return v => v, } }",
+    ] {
+        assert_eq!(compare(source), None, "{source}");
+    }
+}
+
+/// A refused generator keeps the item type Rust inferred before it refused the
+/// parameters, even when the header is malformed (#6745).
+#[test]
+fn refused_generators_keep_the_inferred_item_type() {
+    for source in [
+        "gen fn g(x) { x }",
+        "gen fn g(x) { yield 1; }",
+        "linear gen fn~ delegated(source {\n        tsink last: Ticket) # -> Ticket {\n    yield from tickets(sink last);\n}\n",
+    ] {
+        assert_eq!(compare(source), None, "{source}");
     }
 }
 
