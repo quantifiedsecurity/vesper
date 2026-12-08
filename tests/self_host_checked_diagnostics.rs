@@ -5171,6 +5171,111 @@ fn failing_operations_beside_errors_match_rust_or_decline() {
     );
 }
 
+const STREAM_PRELUDE: &str = "gen fn nums() -> u64 { yield 1; yield 2; }
+linear struct Ticket { amount: u64 }
+fn consume(sink ticket: Ticket) -> u64 { let Ticket { amount } = ticket; amount }
+linear gen fn tickets(sink last: Ticket) -> Ticket {
+    yield Ticket { amount: 20 };
+    yield last;
+}
+";
+
+/// `for x in source` over an owned generator: `true` sources are valid (Rust
+/// reports nothing and the chain certifies); the others break an ownership
+/// rule and must match Rust or decline, never certify.
+const STREAM_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); break; } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in inout source { t = n; } for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut t: u64 = 0; for n in nums() { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = wrapping_add(t, consume(sink k)); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in inout source { t = consume(sink k); break; } for k in source { t = wrapping_add(t, consume(sink k)); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = 1; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = consume(sink k); break; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = consume(sink k); } for k in source { t = consume(sink k); } t }",
+        false,
+    ),
+    (
+        "linear gen fn relay(sink last: Ticket) -> Ticket { yield from tickets(sink last); } fn main() -> u64 { 0 }",
+        true,
+    ),
+];
+
+#[test]
+fn stream_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in STREAM_FOR_SOURCES.iter().enumerate() {
+        let source = format!("{STREAM_PRELUDE}{body}");
+        let name = format!("stream for {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    let fixture = include_str!("fixtures/lean_extract/linear_generator.ves");
+    tally.compare("linear_generator fixture", fixture);
+    assert_eq!(vesper(fixture), Answer::Declined(CERTIFIED.into()));
+    tally.report("stream for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_STREAM_FOR_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// The valid sources of [`STREAM_FOR_SOURCES`].
+const MIN_STREAM_FOR_CERTIFIED: usize = 6;
+
 /// Moves out of a borrowed parameter (E0305): Rust records the place moved
 /// without a cause, so a later use is E0303 with only the binding label and a
 /// later move is refused again. Each must match Rust's rows or decline.

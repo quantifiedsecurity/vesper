@@ -800,12 +800,13 @@ fn failing_op(in st: Proof, ex: Ex) -> bool {
 }
 
 // Whether a call around the use `e` of `root` names `root` before it (a
-// loan the move would break, E0301).
-fn earlier_in_call(in ck: Ck, e: u32, root: u32) -> bool {
+// loan the move would break, E0301). A call starting before the function
+// (`scope`) is generated code whose span reaches into it.
+fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64) -> bool {
     let moved = ck.ex(e);
     for i in 0..ck.exs.len() {
         let around = ck.ex(wrapping_u32(i));
-        if around.kind != E_CALL || wrapping_u32(i) == e {
+        if around.kind != E_CALL || wrapping_u32(i) == e || around.start < scope {
             continue;
         }
         if around.start > moved.start || around.end < moved.end {
@@ -906,7 +907,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         set_bound(inout st, i, b);
         return;
     }
-    if !b.owned || earlier_in_call(in ck, e, ex.x) {
+    if !b.owned || earlier_in_call(in ck, e, ex.x, st.scope) {
         st.ok = false;
         return;
     }
@@ -1534,7 +1535,7 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
 
 // A `loop` or `for` body: nothing bound outside it may be moved inside it
 // (E0312), and no linear binding is followed inside it.
-fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32) {
+fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32, items: bool) {
     let saved_floor = st.loop_floor;
     let saved_entry = copy_binds(in st.loop_entry);
     let saved_exit = copy_binds(in st.loop_exit);
@@ -1545,12 +1546,19 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32) {
     st.loop_exit = ChunkSeq::new[Bound]();
     st.loop_exited = false;
     if pat != NONE32 {
-        bind_pattern(inout ck, inout st, pat, NONE32, false, true);
+        // The items of an owned stream may be linear.
+        bind_pattern(inout ck, inout st, pat, NONE32, items, true);
     }
     walk(inout ck, inout st, body, true);
     // An unused linear loop body value must be consumed (E0302).
     if lin_of(inout ck, st.scope, ex_type(in ck, body)) != LIN_NO {
         st.ok = false;
+    }
+    // A linear item the `for` pattern bound must be consumed by the body
+    // (E0302 at the body, as for a match arm).
+    if pat != NONE32 && !never_of(in ck, body) {
+        let block = ck.ex(body);
+        exhaust_report(inout ck, inout st, saved, block.start, block.end);
     }
     // The body reaches the next iteration: nothing outside the loop may have
     // been moved on the way (E0312).
@@ -1580,6 +1588,31 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32) {
     st.loop_entry = saved_entry;
     st.loop_exit = saved_exit;
     st.loop_exited = saved_exited;
+}
+
+// Whether the iterable starting at `start` is an owned stream core typing
+// recorded.
+fn streams_iter(in ck: Ck, start: u64) -> bool {
+    for i in 0..ck.stream_iters.len() {
+        if ck.stream_iters.try_get(i).unwrap_or(NONE64) == start {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the body of the `for` `lp` contains a `break` or `return`.
+fn leaves_early(in ck: Ck, lp: Ex) -> bool {
+    for i in 0..ck.exs.len() {
+        let inner = ck.ex(wrapping_u32(i));
+        if (inner.kind == E_BREAK || inner.kind == E_RETURN)
+            && inner.start >= lp.start
+            && inner.end <= lp.end
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // A `break`: the bindings outside the loop join those of the other `break`s.
@@ -1935,7 +1968,10 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         if k == E_BREAK && ex.y != 0 {
             walk(inout ck, inout st, ex.x, true);
-            if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
+            // A linear value leaves the loop as its result; only a lowered
+            // generator's loops (spans starting at the function's) are known
+            // to hand it on.
+            if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO && ex.start != st.scope {
                 st.ok = false;
             }
         }
@@ -1957,15 +1993,27 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         walk(inout ck, inout st, ex.x, true);
         walk(inout ck, inout st, ex.z, true);
     } else if k == E_LOOP {
-        loop_body(inout ck, inout st, ex, ex.x, NONE32);
+        loop_body(inout ck, inout st, ex, ex.x, NONE32, false);
     } else if k == E_FOR {
-        let range = ck.ex(ex.x).kind == E_RANGE;
-        if !range && !copy_slice_iter(inout ck, ex.x) {
+        let iter = ck.ex(ex.x);
+        let range = iter.kind == E_RANGE;
+        // A `for` over an owned stream moves it into the loop; Rust's hidden
+        // binding for it is owed afterwards, so a linear stream's loop must
+        // run to exhaustion (no `break` or `return` leaves it early).
+        let stream = streams_iter(in ck, iter.start);
+        if !range && !stream && !copy_slice_iter(inout ck, ex.x) {
             st.ok = false;
             return;
         }
-        walk(inout ck, inout st, ex.x, range);
-        loop_body(inout ck, inout st, ex, ex.z, ex.y);
+        if stream
+            && lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO
+            && leaves_early(in ck, ex)
+        {
+            st.ok = false;
+            return;
+        }
+        walk(inout ck, inout st, ex.x, range || stream);
+        loop_body(inout ck, inout st, ex, ex.z, ex.y, stream);
     } else if k == E_TRY {
         walk(inout ck, inout st, ex.x, true);
         try_checkpoint(inout ck, inout st, ex);

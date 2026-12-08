@@ -216,6 +216,9 @@ const TABLE_PREFIX: Str = "$table$";
 // and their operand count.
 const SWAP: Str = "swap";
 const REPLACE: Str = "replace";
+// The stream protocol of a `for`: `next(inout self) -> Option[T]`.
+const STREAM_NEXT: Str = "next";
+const STREAM_OPTION: Str = "Option";
 // `ChunkSeq::finish(s)`: consumes an empty sequence.
 const SEQ_FINISH: Str = "ChunkSeq::finish";
 // The fip prelude's box constructors (`fip::BOX_NEW`, `BOX_NEW_IN_CALLER`).
@@ -628,6 +631,8 @@ pub struct Ck {
     // of (call start, call end, value type, trait type) per function, kept
     // like `calls`.
     pub box_coercions: ChunkSeq[u64],
+    // The start of the iterable of each `for` over an owned stream.
+    pub stream_iters: ChunkSeq[u64],
     fn_box_coercions: ChunkSeq[u64],
     // The names closure bodies may capture.
     closure_free: ChunkSeq[u32],
@@ -779,6 +784,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         fn_calls: ChunkSeq::new[u64](),
         fn_call_vars: ChunkSeq::new[u32](),
         box_coercions: ChunkSeq::new[u64](),
+        stream_iters: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
         moves: moves_new(),
@@ -4944,12 +4950,67 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
+// The item type of a stream: the iterable is a bare binding whose type has
+// the inherent method `next(inout self) -> Option[T]` (a generator frame), or
+// NONE32 for any other iterable (`Checker::stream_plan` without the
+// `into_stream` conversion).
+fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
+    if iter.kind != E_NAME || iter.y != 0 {
+        return NONE32;
+    }
+    let ty = peek_type(inout ck, e);
+    if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
+        return NONE32;
+    }
+    let next = ck.ctx.names.intern(in STREAM_NEXT.as_bytes());
+    let f = inherent_index(inout ck, ty, next);
+    if f == NONE32 {
+        return NONE32;
+    }
+    let sig = ck.fsig(f);
+    if sig.param_count != 1 || sig.generic_count != 0 {
+        return NONE32;
+    }
+    let param = ck.params.try_get(w(sig.param_start));
+    let inout_self = match param {
+        Option::Some(p) => p.pass == P_INOUT,
+        Option::None => false,
+    };
+    let result = sig.result;
+    let node = ck.ctx.types.node(result);
+    if !inout_self
+        || node.kind != TyKind::Named
+        || node.name != ck.ctx.names.intern(in STREAM_OPTION.as_bytes())
+        || node.n != 1
+    {
+        return NONE32;
+    }
+    ck.ctx.types.arg(result, 0)
+}
+
+// A `for` over an owned stream: the loop variable binds each item.
+fn for_stream(inout ck: Ck, ex: Ex, item: u32) -> u32 {
+    ck.stream_iters.push(ck.ex(ex.x).start);
+    let actual = expr(inout ck, ex.x);
+    if !ck.skip && mode(inout ck, actual) == TyMode::Copy {
+        ck.skip = true;
+    }
+    if ck.skip {
+        return ck.ctx.types.infer;
+    }
+    for_body(inout ck, ex, item)
+}
+
 // The bounds of a range join to the loop variable's kind.
 fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let iter = ck.ex(ex.x);
     if iter.kind != E_RANGE {
+        let item = stream_item(inout ck, iter, ex.x);
+        if item != NONE32 {
+            return for_stream(inout ck, ex, item);
+        }
         return for_shared_slice(inout ck, ex, iter);
     }
     // A range of unsuffixed literals takes the kind of the loop
