@@ -1,0 +1,240 @@
+// `vesper-traceparent`: validate an exact W3C TraceContext version-00 header
+// and print its canonical form (crates/vesper-tools/src/traceparent.rs).
+use @vesper/beacon::{SpanContext, TraceError, parse_traceparent_55};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, json_bool,
+    json_member, json_string, print, push_decimal, push_hex, report_error, same, starts_with_byte
+};
+
+const HELP: Str = "Usage: vesper traceparent HEADER [--json]\n\nValidate an exact W3C TraceContext version-00 header and emit its canonical form.\nOnly lowercase hexadecimal and nonzero trace/parent IDs are accepted.\nUnknown flag bits are preserved; sampled is bit zero. No tracing state is created.\n";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const JSON_FLAG: Str = "--json";
+const OPTION_START: u8 = 45;
+const LINE_FEED: u8 = 10;
+// The schema number of the JSON report.
+const SCHEMA_VERSION: u64 = 1;
+const HYPHEN: u8 = 45;
+const TRACE_ID_DIGITS: u64 = 16;
+const SPAN_ID_DIGITS: u64 = 16;
+const FLAGS_DIGITS: u64 = 2;
+const SAMPLED_BIT: u64 = 1;
+
+// What the arguments ask for.
+enum Request {
+    Help,
+    Header(ChunkSeq[u8]),
+    Rejected(ChunkSeq[u8]),
+}
+
+// The arguments in order, as `parse` of the Rust tool reads them.
+fn parse_arguments(in args: Arguments) -> Request {
+    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut have_header = false;
+    let count = argument_count(in args);
+    for i in 0..count {
+        let a = argument(in args, i);
+        let text = a.as_slice();
+        if same(in text, in HELP_LONG.as_bytes()) || same(in text, in HELP_SHORT.as_bytes()) {
+            return Request::Help;
+        }
+        if same(in text, in JSON_FLAG.as_bytes()) {
+            continue;
+        }
+        if starts_with_byte(in text, OPTION_START) {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in "unknown traceparent option '".as_bytes());
+            message.extend(in text);
+            message.push(39);
+            return Request::Rejected(message);
+        }
+        if have_header {
+            return Request::Rejected(copy_of("traceparent accepts one header"));
+        }
+        header.extend(in text);
+        have_header = true;
+    }
+    if !have_header {
+        return Request::Rejected(copy_of("traceparent requires a header; see --help"));
+    }
+    Request::Header(header)
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+// `Display` of `vesper_beacon::TraceError`.
+fn trace_error_text(error: TraceError) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match error {
+        TraceError::InvalidLength { actual } => {
+            r#out.extend(in "traceparent v00 requires 55 bytes, received ".as_bytes());
+            push_decimal(inout r#out, widen_u64(actual));
+        },
+        TraceError::MissingHyphen { offset } => {
+            r#out.extend(in "traceparent missing hyphen at byte ".as_bytes());
+            push_decimal(inout r#out, widen_u64(offset));
+        },
+        TraceError::InvalidHex { offset } => {
+            r#out.extend(in "traceparent requires lowercase hex at byte ".as_bytes());
+            push_decimal(inout r#out, widen_u64(offset));
+        },
+        TraceError::UnsupportedVersion { version } => {
+            r#out.extend(in "unsupported traceparent version ".as_bytes());
+            push_hex(inout r#out, widen_u64(version), FLAGS_DIGITS);
+            r#out.extend(in "; only 00 is supported".as_bytes());
+        },
+        TraceError::ZeroTraceId =>
+            r#out.extend(in "traceparent trace ID must be nonzero".as_bytes()),
+        TraceError::ZeroSpanId => r#out.extend(in "traceparent span ID must be nonzero".as_bytes()),
+    }
+    r#out
+}
+
+fn parse_header(in header: Slice[u8]) -> Result[SpanContext, TraceError] {
+    handle Fail[TraceError] in {
+        parse_traceparent_55(in header)
+    } with {
+        return v => Result::Ok(v),
+        raise(e, _) => Result::Err(e),
+    }
+}
+
+// `serde_json::to_string_pretty` of the invalid report, then a line feed.
+fn invalid_report(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(123);
+    json_member(inout r#out, in "error", true);
+    json_string(inout r#out, in message);
+    json_member(inout r#out, in "schema_version", false);
+    push_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "status", false);
+    json_string(inout r#out, in "invalid".as_bytes());
+    r#out.push(LINE_FEED);
+    r#out.push(125);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn hex_text(value: u64, digits: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_hex(inout r#out, value, digits);
+    r#out
+}
+
+// `serde_json::to_string_pretty` of the valid report, then a line feed.
+fn valid_report(in context: SpanContext, in canonical: Slice[u8]) -> ChunkSeq[u8] {
+    let flags = widen_u64(context.trace_flags);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(123);
+    json_member(inout r#out, in "canonical", true);
+    json_string(inout r#out, in canonical);
+    json_member(inout r#out, in "parent_span_id", false);
+    let span = hex_text(context.span_id, SPAN_ID_DIGITS);
+    json_string(inout r#out, in span.as_slice());
+    json_member(inout r#out, in "sampled", false);
+    json_bool(inout r#out, flags & SAMPLED_BIT != 0);
+    json_member(inout r#out, in "schema_version", false);
+    push_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "status", false);
+    json_string(inout r#out, in "valid".as_bytes());
+    json_member(inout r#out, in "trace_flags", false);
+    let flag_text = hex_text(flags, FLAGS_DIGITS);
+    json_string(inout r#out, in flag_text.as_slice());
+    json_member(inout r#out, in "trace_id", false);
+    let mut trace = hex_text(context.trace_hi, TRACE_ID_DIGITS);
+    push_hex(inout trace, context.trace_lo, TRACE_ID_DIGITS);
+    json_string(inout r#out, in trace.as_slice());
+    json_member(inout r#out, in "version", false);
+    json_string(inout r#out, in "00".as_bytes());
+    r#out.push(LINE_FEED);
+    r#out.push(125);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+// The canonical form: version 00, the 32-digit trace ID, the 16-digit
+// parent ID and the two flag digits, joined by hyphens
+// (`W3cSpanContext::to_traceparent`).
+fn canonical_text(in context: SpanContext) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in "00".as_bytes());
+    r#out.push(HYPHEN);
+    push_hex(inout r#out, context.trace_hi, TRACE_ID_DIGITS);
+    push_hex(inout r#out, context.trace_lo, TRACE_ID_DIGITS);
+    r#out.push(HYPHEN);
+    push_hex(inout r#out, context.span_id, SPAN_ID_DIGITS);
+    r#out.push(HYPHEN);
+    push_hex(inout r#out, widen_u64(context.trace_flags), FLAGS_DIGITS);
+    r#out
+}
+
+fn has_json_flag(in args: Arguments) -> bool {
+    for i in 0..argument_count(in args) {
+        let a = argument(in args, i);
+        if same(in a.as_slice(), in JSON_FLAG.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// The text of an error, as `Err(message)` ends the Rust tool: the JSON
+// report first when `--json` asked for it, then `vesper: <message>`.
+fn fail(in message: Slice[u8], json: bool) -> u64 eff [Ffi[StdFs]] {
+    if json {
+        let report = invalid_report(in message);
+        if !print(in report.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    report_error(in message);
+    EXIT_FAILED
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    let json = has_json_flag(in args);
+    match parse_arguments(in args) {
+        Request::Help => {
+            if print(in HELP.as_bytes()) {
+                EXIT_OK
+            } else {
+                EXIT_PANIC
+            }
+        },
+        Request::Rejected(message) => fail(in message.as_slice(), json),
+        Request::Header(header) => match parse_header(in header.as_slice()) {
+            Result::Err(error) => {
+                let message = trace_error_text(error);
+                let mut full: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                full.extend(in "invalid traceparent: ".as_bytes());
+                full.extend(in message.as_slice());
+                fail(in full.as_slice(), json)
+            },
+            Result::Ok(context) => {
+                let canonical = canonical_text(in context);
+                let text = if json {
+                    valid_report(in context, in canonical.as_slice())
+                } else {
+                    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    line.extend(in canonical.as_slice());
+                    line.push(LINE_FEED);
+                    line
+                };
+                if print(in text.as_slice()) {
+                    EXIT_OK
+                } else {
+                    EXIT_PANIC
+                }
+            },
+        },
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

@@ -1,0 +1,222 @@
+// @vesper/tool-kit: the shared parts of the `vesper-<tool>` executables
+// written in Vesper (#6647). It mirrors `vesper_tools::main` of
+// crates/vesper-tools/src/lib.rs: an error is `vesper: <message>` on
+// stderr and status 1. The serde_json text writers match what the Rust
+// tools print, so a Vesper tool and its Rust twin are byte-comparable.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{write_stderr, write_stdout, IoError};
+
+// The status of a tool that ends in an error (`process::exit(1)`).
+pub const EXIT_FAILED: u64 = 1;
+// The status of a tool that ends well.
+pub const EXIT_OK: u64 = 0;
+// The status of a Rust program whose `main` panicked (a failed `println!`).
+pub const EXIT_PANIC: u64 = 101;
+
+const LINE_FEED: u8 = 10;
+const DOUBLE_QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const COMMA: u8 = 44;
+const FIRST_PRINTABLE: u8 = 32;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const ESCAPE_B: u8 = 98;
+const ESCAPE_F: u8 = 102;
+const ESCAPE_N: u8 = 110;
+const ESCAPE_R: u8 = 114;
+const ESCAPE_T: u8 = 116;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A_LESS_TEN: u8 = 87;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_BITS_SHIFT: u64 = 4;
+const NIBBLE_MASK: u8 = 15;
+const DECIMAL_BASE: u64 = 10;
+const JSON_INDENT: Str = "  ";
+
+// The arguments after the program name, as `std::env::args().skip(1)`
+// gives them: the bytes of all of them, and where each one ends.
+pub struct Arguments {
+    pub bytes: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64],
+}
+
+pub fn arguments() -> Arguments eff [Ffi[StdEnv]] {
+    let mut all = Arguments { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
+    let count = arg_count();
+    for i in 1..count {
+        match arg_bytes(i) {
+            Option::Some(a) => {
+                all.bytes.extend(in a.as_slice());
+                all.ends.push(all.bytes.len());
+            },
+            Option::None => (),
+        }
+    }
+    all
+}
+
+// How many arguments there are.
+pub fn argument_count(in args: Arguments) -> u64 {
+    args.ends.len()
+}
+
+// Argument `i` (0 is the first after the program name), a copy.
+pub fn argument(in args: Arguments, i: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    if i > 0 {
+        start = match args.ends.try_get(wrapping_sub(i, 1)) {
+            Option::Some(e) => e,
+            Option::None => 0,
+        };
+    }
+    let end = match args.ends.try_get(i) {
+        Option::Some(e) => e,
+        Option::None => start,
+    };
+    r#out.extend(in args.bytes[start..end]);
+    r#out
+}
+
+// Whether `a` is exactly `b`.
+pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+// Whether `text` starts with the byte `first`.
+pub fn starts_with_byte(in text: Slice[u8], first: u8) -> bool {
+    text.len() != 0 && byte_at(in text, 0) == first
+}
+
+// Write `text` to standard output; false when the write failed (Rust's
+// `print!` panics then, and the tool ends with `EXIT_PANIC`).
+pub fn print(in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in text);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// `vesper: <message>` and a line feed on standard error: what an `Err` of a
+// tool's `run` prints. The status the tool then returns is `EXIT_FAILED`.
+pub fn report_error(in message: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in "vesper: ".as_bytes());
+    line.extend(in message);
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// The decimal digits of `value`.
+pub fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_decimal(inout r#out, value / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
+}
+
+// One lowercase hex digit of the low nibble of `nibble`.
+pub fn hex_digit(nibble: u8) -> u8 {
+    let n = nibble & NIBBLE_MASK;
+    if n < 10 {
+        wrapping_add(n, DIGIT_ZERO)
+    } else {
+        wrapping_add(n, LETTER_A_LESS_TEN)
+    }
+}
+
+// The low `digits` hex digits of `value`, lowercase, zero padded
+// (`{value:0digits$x}`).
+pub fn push_hex(inout r#out: ChunkSeq[u8], value: u64, digits: u64) {
+    let mut low_first: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut rest = value;
+    for _i in 0..digits {
+        low_first.push(hex_digit(wrapping_u8(rest & widen_u64(NIBBLE_MASK))));
+        rest = rest >> NIBBLE_BITS_SHIFT;
+    }
+    let mut at = digits;
+    while at > 0 {
+        at = wrapping_sub(at, 1);
+        r#out.push(byte_at(in low_first.as_slice(), at));
+    }
+}
+
+// A JSON string as serde_json writes it: `"` and `\` escaped, the control
+// bytes as `\b \f \n \r \t` or `\u00xx`, everything else as is.
+pub fn json_string(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.push(DOUBLE_QUOTE);
+    for i in 0..text.len() {
+        let byte = byte_at(in text, i);
+        if byte == DOUBLE_QUOTE || byte == BACKSLASH {
+            r#out.push(BACKSLASH);
+            r#out.push(byte);
+        } else if byte < FIRST_PRINTABLE {
+            r#out.push(BACKSLASH);
+            if byte == BACKSPACE {
+                r#out.push(ESCAPE_B);
+            } else if byte == FORM_FEED {
+                r#out.push(ESCAPE_F);
+            } else if byte == LINE_FEED {
+                r#out.push(ESCAPE_N);
+            } else if byte == CARRIAGE_RETURN {
+                r#out.push(ESCAPE_R);
+            } else if byte == TAB {
+                r#out.push(ESCAPE_T);
+            } else {
+                r#out.extend(in "u00".as_bytes());
+                r#out.push(hex_digit(byte >> NIBBLE_BITS));
+                r#out.push(hex_digit(byte));
+            }
+        } else {
+            r#out.push(byte);
+        }
+    }
+    r#out.push(DOUBLE_QUOTE);
+}
+
+// One member of a pretty-printed object at depth 1, as
+// `serde_json::to_string_pretty` writes it: a line feed, the indent, the
+// key, `: `, then the caller writes the value. A comma goes before it
+// unless it is the first member.
+pub fn json_member(inout r#out: ChunkSeq[u8], in key: Str, first: bool) {
+    if !first {
+        r#out.push(COMMA);
+    }
+    r#out.push(LINE_FEED);
+    r#out.extend(in JSON_INDENT.as_bytes());
+    json_string(inout r#out, in key.as_bytes());
+    r#out.extend(in ": ".as_bytes());
+}
+
+pub fn json_bool(inout r#out: ChunkSeq[u8], value: bool) {
+    if value {
+        r#out.extend(in "true".as_bytes());
+    } else {
+        r#out.extend(in "false".as_bytes());
+    }
+}
