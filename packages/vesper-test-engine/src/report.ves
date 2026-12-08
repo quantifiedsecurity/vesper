@@ -1,0 +1,187 @@
+// The reports of `vesper test`: the text lines of `test_report::unit_text`
+// and the JSON of `run` (src/test_runner.rs), over one file's results.
+
+use @vesper/cli-commands::{json_bool, json_key, json_string};
+use @vesper/test-runner::report::{unit_text};
+use @vesper/test-runner::util::{push_decimal};
+use super::words::{cursor_new, next_text, put_flag, put_text, put_word, put_flag, status_error};
+
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const LINE_FEED: u8 = 10;
+// The engine every test is reported on (#6606: the Rust-free vesper has no
+// JIT) and `TestMode::Unit`'s serde name.
+const ENGINE: Str = "evaluator";
+const MODE_UNIT_NAME: Str = "Unit";
+
+// One test's report (`UnitTestCaseReport`).
+pub struct Case {
+    pub name: ChunkSeq[u8],
+    pub line: u64,
+    pub column: u64,
+    pub passed: bool,
+    pub message: ChunkSeq[u8],
+    pub has_result: bool,
+    pub result: ChunkSeq[u8]
+}
+
+// One file's report (`UnitTestFileReport`).
+pub struct FileReport {
+    pub display: ChunkSeq[u8],
+    pub has_error: bool,
+    pub error: ChunkSeq[u8],
+    pub cases: ChunkSeq[Case]
+}
+
+pub fn failed_tests(in file: FileReport) -> u64 {
+    let mut failed: u64 = 0;
+    for i in 0..file.cases.len() {
+        match file.cases.try_get(i) {
+            Option::Some(c) => {
+                if !c.passed {
+                    failed = wrapping_add(failed, 1);
+                }
+            },
+            Option::None => {},
+        };
+    }
+    failed
+}
+
+pub fn file_passed(in file: FileReport) -> bool {
+    !file.has_error && failed_tests(in file) == 0
+}
+
+// The `unit_text` input of one file.
+fn text_input(in file: FileReport) -> ChunkSeq[u8] {
+    let mut w: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_word(inout w, 1);
+    put_text(inout w, in file.display.as_slice());
+    put_flag(inout w, file.has_error);
+    if file.has_error {
+        put_text(inout w, in file.error.as_slice());
+    }
+    put_word(inout w, file.cases.len());
+    for i in 0..file.cases.len() {
+        match file.cases.try_get(i) {
+            Option::Some(c) => {
+                put_text(inout w, in c.name.as_slice());
+                put_word(inout w, c.line);
+                put_word(inout w, c.column);
+                put_flag(inout w, c.passed);
+                put_text(inout w, in c.message.as_slice());
+                put_text(inout w, in ENGINE.as_bytes());
+                // No pin, no capsule.
+                put_word(inout w, 0);
+                put_word(inout w, 0);
+            },
+            Option::None => {},
+        };
+    }
+    w
+}
+
+// The lines `vesper test` prints.
+pub fn report_text(in file: FileReport) -> ChunkSeq[u8] {
+    let input = text_input(in file);
+    let result = unit_text(in input.as_slice());
+    let mut c = cursor_new(sink result);
+    match status_error(inout c) {
+        Option::Some(message) => message,
+        Option::None => next_text(inout c),
+    }
+}
+
+fn json_number(inout r#out: ChunkSeq[u8], value: u64) {
+    push_decimal(inout r#out, value);
+}
+
+fn json_case(inout r#out: ChunkSeq[u8], in c: Case) {
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "anvil_mode", true);
+    json_string(inout r#out, in MODE_UNIT_NAME.as_bytes());
+    json_key(inout r#out, in "column", false);
+    json_number(inout r#out, c.column);
+    json_key(inout r#out, in "engine", false);
+    json_string(inout r#out, in ENGINE.as_bytes());
+    json_key(inout r#out, in "line", false);
+    json_number(inout r#out, c.line);
+    json_key(inout r#out, in "message", false);
+    json_string(inout r#out, in c.message.as_slice());
+    json_key(inout r#out, in "name", false);
+    json_string(inout r#out, in c.name.as_slice());
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, c.passed);
+    if c.has_result {
+        json_key(inout r#out, in "result", false);
+        json_string(inout r#out, in c.result.as_slice());
+    }
+    r#out.push(RIGHT_BRACE);
+}
+
+fn json_file(inout r#out: ChunkSeq[u8], in file: FileReport) {
+    r#out.push(LEFT_BRACE);
+    let mut first = true;
+    if file.has_error {
+        json_key(inout r#out, in "error", true);
+        json_string(inout r#out, in file.error.as_slice());
+        first = false;
+    }
+    json_key(inout r#out, in "file", first);
+    json_string(inout r#out, in file.display.as_slice());
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, file_passed(in file));
+    json_key(inout r#out, in "tests", false);
+    r#out.push(LEFT_BRACKET);
+    for i in 0..file.cases.len() {
+        if i != 0 {
+            r#out.push(COMMA);
+        }
+        match file.cases.try_get(i) {
+            Option::Some(c) => json_case(inout r#out, in c),
+            Option::None => {},
+        };
+    }
+    r#out.push(RIGHT_BRACKET);
+    r#out.push(RIGHT_BRACE);
+}
+
+// `println!("{}", json!({"mode": "unit", "passed": .., "total": ..,
+// "failed": .., "files": ..}))`.
+pub fn report_json(in file: FileReport, passed: bool) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "failed", true);
+    json_number(inout r#out, failed_tests(in file));
+    json_key(inout r#out, in "files", false);
+    r#out.push(LEFT_BRACKET);
+    json_file(inout r#out, in file);
+    r#out.push(RIGHT_BRACKET);
+    json_key(inout r#out, in "mode", false);
+    json_string(inout r#out, in "unit".as_bytes());
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, passed);
+    json_key(inout r#out, in "total", false);
+    json_number(inout r#out, file.cases.len());
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+// The error line of a failed run under `--json`.
+pub fn error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "error", true);
+    json_string(inout r#out, in message);
+    json_key(inout r#out, in "mode", false);
+    json_string(inout r#out, in "unit".as_bytes());
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, false);
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+    r#out
+}

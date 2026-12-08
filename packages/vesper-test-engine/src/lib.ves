@@ -1,0 +1,304 @@
+// @vesper/test-engine: `vesper test FILE` of the Rust-free vesper (#6606,
+// part of #2921), the unit-test half of src/test_runner.rs over the Rust-free
+// `run` path. A standalone source's `test_*`, `@test` and `test { }`
+// functions run on the Vesper evaluator, one lowered program per file.
+//
+// Every test is reported on the `evaluator` engine and without a fallback
+// reason: the Rust-free vesper has no JIT (Matt, 2026-12-08), which the
+// differential masks. What this engine does not run yet is a decline: a
+// package or directory target, `@case` rows, expect-error, property,
+// SimPulse and budget-gate tests, `--mutate`, `--doc`, `--engines all`,
+// `--link-search`, a source sugar expands or that is not UTF-8, a module
+// the Vesper checker or the evaluator does not answer.
+//
+// - options.ves: the arguments (`parse_args`).
+// - source.ves: the package probe and `read_source`.
+// - tests.ves: discovery over @vesper/test-runner.
+// - evaluate.ves: the checks and the evaluator.
+// - report.ves: the text and JSON reports.
+
+use @vesper/driver-front::front::{SUGAR_NONE, diagnostic_count, parse_for, syntax_fields};
+use @vesper/driver-front::front::{macro_start};
+use @vesper/sugar::driver::{expand_words, imports_none};
+use @vesper/test-runner::util::{location, push_decimal};
+use self::evaluate::{Outcome, Verdict, check_module, lowered_program, parse_tests, run_test};
+use self::options::{Options, parse_options};
+use self::report::{Case, FileReport, error_json, file_passed, report_json, report_text};
+use self::source::{Probe, Source, probe, read_source};
+use self::tests::{Discovery, ROW_WORDS, discover_unit};
+use @vesper-std/fs::{is_dir_path};
+
+// What running the command left: whether this engine declines it, what it
+// printed on stdout, and its error (the message after `vesper: `).
+pub struct Run {
+    pub declined: bool,
+    pub stdout: ChunkSeq[u8],
+    pub error: ChunkSeq[u8]
+}
+
+const SEMANTIC: Str = "semantic";
+const SYNTAX: Str = "syntax";
+const FIRST_DIAGNOSTIC_OFFSET: u64 = 8;
+const WORD_BYTES: u64 = 8;
+
+fn declined_run() -> Run {
+    Run { declined: true, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() }
+}
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+// The run that fails with `message`, printing the JSON error under `--json`.
+fn failed_run(in o: Options, in message: Slice[u8]) -> Run {
+    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.json {
+        stdout.extend(in error_json(in message).as_slice());
+    }
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.extend(in message);
+    Run { declined: false, stdout: stdout, error: error }
+}
+
+// `test_diagnostic` with no case wrappers: "N <kind> error(s); first: CODE
+// MESSAGE".
+fn diagnostic_text(
+    count: u64,
+    in kind: Str,
+    in code: Slice[u8],
+    in message: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout text, count);
+    text.push(32);
+    text.extend(in kind.as_bytes());
+    text.extend(in " error(s); first: ".as_bytes());
+    text.extend(in code);
+    text.push(32);
+    text.extend(in message);
+    text
+}
+
+fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let last = wrapping_sub(hay.len(), needle.len());
+    for start in 0..wrapping_add(last, 1) {
+        let mut matched = true;
+        for k in 0..needle.len() {
+            if hay.try_get(wrapping_add(start, k)).unwrap_or(0) != needle.try_get(k).unwrap_or(0) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+// One failed file: its error, no tests.
+fn file_error(in display: Slice[u8], in message: ChunkSeq[u8]) -> FileReport {
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    shown.extend(in display);
+    FileReport { display: shown, has_error: true, error: message, cases: ChunkSeq::new[Case]() }
+}
+
+// The finished command over one file's report.
+fn finish(in o: Options, in file: FileReport) -> Run {
+    let passed = file_passed(in file);
+    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.json {
+        stdout.extend(in report_json(in file, passed).as_slice());
+    } else {
+        stdout.extend(in report_text(in file).as_slice());
+    }
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !passed {
+        let mut failed: u64 = 0;
+        for i in 0..file.cases.len() {
+            match file.cases.try_get(i) {
+                Option::Some(c) => {
+                    if !c.passed {
+                        failed = wrapping_add(failed, 1);
+                    }
+                },
+                Option::None => {},
+            };
+        }
+        let mut file_errors: u64 = 0;
+        if file.has_error {
+            file_errors = 1;
+        }
+        push_decimal(inout error, failed);
+        error.extend(in " test(s) failed (".as_bytes());
+        push_decimal(inout error, file_errors);
+        error.extend(in " file error(s))".as_bytes());
+    }
+    Run { declined: false, stdout: stdout, error: error }
+}
+
+// The first syntax diagnostic of the parse's `fields` and its text.
+fn syntax_error(in text: Str, count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let bytes = fields.as_slice();
+    let code_len = bytes.try_read_u64_le(FIRST_DIAGNOSTIC_OFFSET).unwrap_or(0);
+    let code_start = wrapping_add(FIRST_DIAGNOSTIC_OFFSET, WORD_BYTES);
+    let code_end = wrapping_add(code_start, code_len);
+    let message_len = bytes.try_read_u64_le(code_end).unwrap_or(0);
+    let message_start = wrapping_add(code_end, WORD_BYTES);
+    let message_end = wrapping_add(message_start, message_len);
+    diagnostic_text(
+        count,
+        in SYNTAX,
+        in bytes[code_start..code_end],
+        in bytes[message_start..message_end]
+    )
+}
+
+// The command for a standalone source. `display` is the path as given.
+fn run_source(in o: Options, in display: Slice[u8], in text: Str) -> Run {
+    let source = text.as_bytes();
+    // `@case` rows are not run yet.
+    if contains(in source, in "@case".as_bytes()) {
+        return declined_run();
+    }
+    let words = parse_for(in text, true);
+    let count = diagnostic_count(in words);
+    if count != 0 {
+        // The sugar expansion and the macro error are Rust's.
+        match macro_start(in source, true) {
+            Option::Some(_) => return declined_run(),
+            Option::None => {},
+        };
+        let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        copy.extend(in source);
+        let expanded = expand_words(in copy, in imports_none(), true);
+        if expanded.try_get(0).unwrap_or(0) != SUGAR_NONE {
+            return declined_run();
+        }
+        let fields = syntax_fields(in words);
+        return finish(in o, in file_error(in display, syntax_error(in text, count, in fields)));
+    }
+    let ast = parse_tests(in text);
+    let (names, rows) = match discover_unit(in source, in ast) {
+        Discovery::FoundUnit(names, rows) => (names, rows),
+        Discovery::DiscoverFailed(message) => {
+            return finish(in o, in file_error(in display, message));
+        },
+        Discovery::FoundOtherMode => return declined_run(),
+    };
+    let total = rows.len() / ROW_WORDS;
+    let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for t in 0..total {
+        let at = wrapping_mul(t, ROW_WORDS);
+        let name_start = rows.try_get(at).unwrap_or(0);
+        let entry_start = rows.try_get(wrapping_add(at, 1)).unwrap_or(0);
+        if !o.has_filter
+            || contains(in names.as_slice()[name_start..entry_start], in o.filter.as_slice())
+        {
+            selected.push(t);
+        }
+    }
+    if total == 0 {
+        let mut message = text_of(in "no Vesper unit tests found in ");
+        message.extend(in display);
+        return failed_run(in o, in message.as_slice());
+    }
+    if selected.len() == 0 {
+        let mut message = text_of(in "no Vesper unit tests matched filter '");
+        message.extend(in o.filter.as_slice());
+        message.push(39);
+        return failed_run(in o, in message.as_slice());
+    }
+    // `world.diagnostics`: the module must check clean.
+    match check_module(in text, in ast) {
+        Verdict::VerdictClean => {},
+        Verdict::VerdictDiagnosed(count, code, message) => {
+            let shown = diagnostic_text(
+                count,
+                in SEMANTIC,
+                in code.as_slice(),
+                in message.as_slice()
+            );
+            return finish(in o, in file_error(in display, shown));
+        },
+        Verdict::VerdictUnchecked => return declined_run(),
+    };
+    let mut program = match lowered_program(in text) {
+        Option::Some(l) => l,
+        Option::None => return declined_run(),
+    };
+    let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
+    for k in 0..selected.len() {
+        let t = selected.try_get(k).unwrap_or(0);
+        let at = wrapping_mul(t, ROW_WORDS);
+        let name_start = rows.try_get(at).unwrap_or(0);
+        let entry_start = rows.try_get(wrapping_add(at, 1)).unwrap_or(0);
+        let entry_end = rows.try_get(wrapping_add(at, 2)).unwrap_or(0);
+        let span_start = rows.try_get(wrapping_add(at, 3)).unwrap_or(0);
+        let entry = match String::from_utf8(in names.as_slice()[entry_start..entry_end]) {
+            Option::Some(e) => e,
+            Option::None => return declined_run(),
+        };
+        let (line, column) = location(in source, span_start);
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        name.extend(in names.as_slice()[name_start..entry_start]);
+        match run_test(in text, inout program, in entry.as_str(), o.fuel) {
+            Outcome::TestDeclined => return declined_run(),
+            Outcome::TestEnded(passed, result, message) => {
+                let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let has_result = match result {
+                    Option::Some(r) => {
+                        shown = r;
+                        true
+                    },
+                    Option::None => false,
+                };
+                cases.push(Case {
+                    name: name,
+                    line: line,
+                    column: column,
+                    passed: passed,
+                    message: message,
+                    has_result: has_result,
+                    result: shown
+                });
+            },
+        };
+    }
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    shown.extend(in display);
+    finish(
+        in o,
+        in FileReport { display: shown, has_error: false, error: ChunkSeq::new[u8](), cases: cases }
+    )
+}
+
+// `vesper test` over the packed arguments `@vesper/cli-engine-commands`
+// validated.
+pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
+    let o = parse_options(in packed);
+    if o.unsupported || o.path.len() == 0 {
+        return declined_run();
+    }
+    if is_dir_path(in o.path.as_slice()) {
+        return declined_run();
+    }
+    match probe(in o.path.as_slice()) {
+        Probe::ProbeFailed(message) => return failed_run(in o, in message.as_slice()),
+        Probe::ProbePackaged => return declined_run(),
+        Probe::ProbeStandalone => {},
+    };
+    match read_source(in o.path.as_slice()) {
+        Source::SourceFailed(message) => failed_run(in o, in message.as_slice()),
+        Source::SourceNotUtf8 => declined_run(),
+        Source::SourceText(text) => run_source(in o, in o.path.as_slice(), in text.as_str()),
+    }
+}

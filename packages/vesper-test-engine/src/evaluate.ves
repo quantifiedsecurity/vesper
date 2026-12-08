@@ -1,0 +1,211 @@
+// The checks and the evaluator of `vesper test` over the Rust-free `run`
+// path: what @vesper/driver-front's host does for `vesper run` (the AST
+// optimizer, the Place IR lowering, the IR optimizer), kept as one lowered
+// program that each test's entry runs on (`run_tests_on_world`).
+
+use @vesper/ast::{Ast};
+use @vesper/ast::lower::{lower_source_tests};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
+use @vesper/check-lower-input::{
+    TensorModule, checked_complete_of, optimizer_types, post_checks_of, run_lower_input_words_of,
+    tensor_module_of
+};
+use @vesper/driver-front::ir::{IrStatus, optimize_program};
+use @vesper/optimize::{optimize_checked};
+use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
+use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
+use @vesper/run::{RUN_DECLINED, RUN_OK};
+use @vesper/run-input::{run_checked};
+
+// The first word of the lowering input when it was produced
+// (`PRODUCED` of @vesper/check-lower-input).
+const INPUT_PRODUCED: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+
+// What the checks say of the module.
+pub enum Verdict {
+    // Clean: the diagnostics' count is 0.
+    VerdictClean,
+    // The checker's diagnostics: their count and the first one's code and
+    // message.
+    VerdictDiagnosed(u64, ChunkSeq[u8], ChunkSeq[u8]),
+    // The Vesper checker does not answer this module yet.
+    VerdictUnchecked
+}
+
+// A `u64` LE and a length-prefixed text of `push_diag_fields`' bytes.
+fn read_word(in bytes: Slice[u8], at: u64) -> u64 {
+    bytes.try_read_u64_le(at).unwrap_or(0)
+}
+
+fn read_text(in bytes: Slice[u8], at: u64) -> ChunkSeq[u8] {
+    let len = read_word(in bytes, at);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let start = wrapping_add(at, WORD_BYTES);
+    if wrapping_add(start, len) <= bytes.len() {
+        text.extend(in bytes[start..wrapping_add(start, len)]);
+    }
+    text
+}
+
+fn diagnosed(count: u64, in fields: ChunkSeq[u8]) -> Verdict {
+    if count == 0 {
+        return Verdict::VerdictClean;
+    }
+    // The fields start with their count, then each diagnostic: code and
+    // message texts first.
+    let bytes = fields.as_slice();
+    let code = read_text(in bytes, WORD_BYTES);
+    let code_end = wrapping_add(wrapping_add(WORD_BYTES, WORD_BYTES), code.len());
+    let message = read_text(in bytes, code_end);
+    Verdict::VerdictDiagnosed(count, code, message)
+}
+
+// `check::check` of the test module `a` of `text`: the Vesper checker's
+// diagnostics as `check_frontend` of the CLI's host answers them.
+pub fn check_module(in text: Str, in a: Ast) -> Verdict {
+    match checked_complete_of(in text, in a) {
+        CheckedFields::Fields(count, fields) => diagnosed(count, in fields),
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return Verdict::VerdictUnchecked;
+            }
+            match post_checks_of(in text, in a) {
+                CheckedFields::Fields(count, fields) => diagnosed(count, in fields),
+                CheckedFields::Declined(_) => Verdict::VerdictUnchecked,
+            }
+        },
+    }
+}
+
+// The parse of `text` with its test blocks.
+pub fn parse_tests(in text: Str) -> Ast {
+    lower_source_tests(in text, false).ast
+}
+
+// The parse after the AST optimizer (`optimize::optimize`), or None when the
+// checker does not type the source in Vesper yet.
+fn optimized(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
+    let (typed, codes, inferred) = match optimizer_types(in text, sink ast) {
+        Option::Some(t) => (t.ast, t.codes, t.inferred),
+        Option::None => return Option::None,
+    };
+    Option::Some(optimize_checked(sink typed, in codes, in inferred))
+}
+
+// The module `vesper run` lowers: the optimized parse when the optimizer
+// rewrote an expression, else the parse; a tensor module elaborated.
+fn lowered_module(in text: Str) -> Option[Ast] {
+    let parsed = parse_tests(in text);
+    let (rewritten, changed) = match optimized(in text, sink parsed) {
+        Option::Some(result) => result,
+        Option::None => return Option::None,
+    };
+    let chosen = if changed {
+        rewritten
+    } else {
+        parse_tests(in text)
+    };
+    match tensor_module_of(in chosen) {
+        TensorModule::NotTensor => Option::Some(chosen),
+        TensorModule::TensorElaborated(lowered) => Option::Some(lowered),
+        TensorModule::TensorUnsupported => Option::None,
+        TensorModule::TensorInvalid(_) => Option::None,
+    }
+}
+
+// `words` from word 1 as bytes.
+fn word_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 1..words.len() {
+        let mut rest = words.try_get(i).unwrap_or(0);
+        for _ in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(rest & BYTE_MASK));
+            rest = wrapping_shr_u64(rest, BYTE_BITS);
+        }
+    }
+    bytes
+}
+
+// The lowered, optimized program of `text`, or None when this host does not
+// lower it.
+pub fn lowered_program(in text: Str) -> Option[L] {
+    let parsed = lowered_module(in text)?;
+    let words = run_lower_input_words_of(in text, in parsed);
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return Option::None;
+    }
+    let bytes = word_bytes(in words);
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let mut ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
+    if !expand_source_matches(inout ast, in ctx.names) {
+        return Option::None;
+    }
+    let mut l = l_new(sink ctx, sink ast);
+    lower_all(inout l);
+    if l.skipped != 0 || optimize_program(inout l) != IrStatus::Ok {
+        return Option::None;
+    }
+    Option::Some(l)
+}
+
+// How one test ended.
+pub enum Outcome {
+    // `evaluate_outcome`'s (passed, result, message).
+    TestEnded(bool, Option[ChunkSeq[u8]], ChunkSeq[u8]),
+    // The evaluator declines the program.
+    TestDeclined
+}
+
+const ERR_PREFIX: Str = "Err(";
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    if text.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if text.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+// `evaluate_outcome` of the run of `entry`.
+pub fn run_test(in text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
+    let answer = run_checked(in text, inout l, in entry, fuel);
+    if answer.status == RUN_DECLINED {
+        return Outcome::TestDeclined;
+    }
+    if answer.status != RUN_OK {
+        return Outcome::TestEnded(false, Option::None, answer.message);
+    }
+    let shown = answer.message;
+    if starts_with(in shown.as_slice(), in "true") && shown.len() == 4 {
+        return Outcome::TestEnded(true, Option::Some(shown), text_of(in "ok"));
+    }
+    if starts_with(in shown.as_slice(), in "false") && shown.len() == 5 {
+        return Outcome::TestEnded(
+            false,
+            Option::Some(shown),
+            text_of(in "assertion failed: test returned false")
+        );
+    }
+    if starts_with(in shown.as_slice(), in ERR_PREFIX) {
+        let mut message: ChunkSeq[u8] = text_of(in "test returned ");
+        message.extend(in shown.as_slice());
+        return Outcome::TestEnded(false, Option::Some(shown), message);
+    }
+    Outcome::TestEnded(true, Option::Some(shown), text_of(in "ok"))
+}

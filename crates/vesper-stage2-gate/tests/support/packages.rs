@@ -650,6 +650,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/run's input built from the source, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
     ),
     (
+        "vesper-test-engine",
+        "`vesper test` of the Rust-free `vesper` (#6606): the unit tests of a standalone file on the Vesper evaluator, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
         "vesper-sundance",
         "@vesper/sundance's bounded propositional model search, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
     ),

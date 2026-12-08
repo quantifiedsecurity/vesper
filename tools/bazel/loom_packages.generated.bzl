@@ -159,6 +159,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-sugar",
     "packages/vesper-sundance",
     "packages/vesper-tempest",
+    "packages/vesper-test-engine",
     "packages/vesper-test-runner",
     "packages/vesper-tool-kit",
     "packages/vesper-tool-traceparent",

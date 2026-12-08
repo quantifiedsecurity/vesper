@@ -1,0 +1,155 @@
+// The options of `vesper test`, from the NUL-terminated arguments
+// @vesper/cli-engine-commands validated (src/test_runner.rs `parse_args`).
+
+const NUL: u8 = 0;
+const DASH: u8 = 45;
+const UNDERSCORE: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const LOWER_X: u8 = 120;
+const DECIMAL: u64 = 10;
+const HEXADECIMAL: u64 = 16;
+const HEX_LETTER_OFFSET: u64 = 10;
+pub const DEFAULT_FUEL: u64 = 1000000;
+
+pub struct Options {
+    pub path: ChunkSeq[u8],
+    pub json: bool,
+    pub has_filter: bool,
+    pub filter: ChunkSeq[u8],
+    pub fuel: u64,
+    // An option whose engine is not in Vesper yet: `--mutate`, `--doc`,
+    // `--engines all`, `--link-search`.
+    pub unsupported: bool
+}
+
+fn same(in bytes: Slice[u8], in text: Str) -> bool {
+    let want = text.as_bytes();
+    if bytes.len() != want.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The value of a digit byte in `radix`, or `radix` for a byte that is none.
+fn digit_value(byte: u8, radix: u64) -> u64 {
+    if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+        return widen_u64(wrapping_sub(byte, DIGIT_ZERO));
+    }
+    if radix == HEXADECIMAL {
+        if byte >= LOWER_A && byte <= LOWER_F {
+            return wrapping_add(widen_u64(wrapping_sub(byte, LOWER_A)), HEX_LETTER_OFFSET);
+        }
+        if byte >= UPPER_A && byte <= UPPER_F {
+            return wrapping_add(widen_u64(wrapping_sub(byte, UPPER_A)), HEX_LETTER_OFFSET);
+        }
+    }
+    radix
+}
+
+// `parse_u64` of src/test_runner.rs: `_` ignored, an optional `0x` prefix.
+fn parse_u64(in text: Slice[u8], default: u64) -> u64 {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if byte != UNDERSCORE {
+            digits.push(byte);
+        }
+    }
+    let mut radix = DECIMAL;
+    let mut start: u64 = 0;
+    if digits.len() >= 2
+        && digits.try_get(0).unwrap_or(0) == DIGIT_ZERO
+        && digits.try_get(1).unwrap_or(0) == LOWER_X
+    {
+        radix = HEXADECIMAL;
+        start = 2;
+    }
+    let mut value: u64 = 0;
+    for i in start..digits.len() {
+        let digit = digit_value(digits.try_get(i).unwrap_or(0), radix);
+        if digit >= radix {
+            return default;
+        }
+        value = wrapping_add(wrapping_mul(value, radix), digit);
+    }
+    value
+}
+
+// The end of the argument that starts at `start`.
+fn arg_end(in packed: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    loop {
+        if at >= packed.len() || packed.try_get(at).unwrap_or(0) == NUL {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+pub fn parse_options(in packed: Slice[u8]) -> Options {
+    let mut o = Options {
+        path: ChunkSeq::new[u8](),
+        json: false,
+        has_filter: false,
+        filter: ChunkSeq::new[u8](),
+        fuel: DEFAULT_FUEL,
+        unsupported: false
+    };
+    let mut at: u64 = 0;
+    loop {
+        if at >= packed.len() {
+            break;
+        }
+        let end = arg_end(in packed, at);
+        let text = packed[at..end];
+        let next = wrapping_add(end, 1);
+        let value_end = arg_end(in packed, next);
+        let mut value = packed[0..0];
+        if next < packed.len() {
+            value = packed[next..value_end];
+        }
+        let mut consumed = end;
+        if same(in text, in "--json") {
+            o.json = true;
+        } else if same(in text, in "--filter") {
+            o.has_filter = true;
+            o.filter.extend(in value);
+            consumed = value_end;
+        } else if same(in text, in "--fuel") {
+            o.fuel = parse_u64(in value, DEFAULT_FUEL);
+            consumed = value_end;
+        } else if same(in text, in "--no-cache") || same(in text, in "--no-opt") {} else if same(
+            in text,
+            in "--engines"
+        ) {
+            if same(in value, in "all") {
+                o.unsupported = true;
+            }
+            consumed = value_end;
+        } else if same(in text, in "--mutate-dependency")
+            || same(in text, in "--link-search")
+            || same(in text, in "--max-mutants")
+            || same(in text, in "--mutant-offset")
+        {
+            o.unsupported = true;
+            consumed = value_end;
+        } else if same(in text, in "--mutate") || same(in text, in "--doc") {
+            o.unsupported = true;
+        } else if text.len() != 0 && text.try_get(0).unwrap_or(0) != DASH && o.path.len() == 0 {
+            o.path.extend(in text);
+        }
+        at = wrapping_add(consumed, 1);
+    }
+    o
+}

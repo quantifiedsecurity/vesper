@@ -1,0 +1,211 @@
+// Test discovery of a parsed standalone source (`TestSource::prepare` and
+// `discover_tests` of src/test_runner.rs): the `discover` input of
+// @vesper/test-runner built from the AST, and its result decoded for the
+// unit tests this engine runs.
+
+use @vesper/ast::{
+    Ast, EffectNode, EffectsNode, FnNode, ItemNode, ParamNode, list_at, list_len, none
+};
+use @vesper/test-runner::discover::{discover};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+use super::words::{
+    Cursor, cursor_new, next_flag, next_text, next_word, put_flag, put_text, put_word, skip_option,
+    status_error
+};
+
+// `ItemNode::kind` of a function.
+const ITEM_FUNCTION: u8 = 2;
+// `TestMode` numbers of tests_words (`mode` of tests/common/test_runner_words.rs).
+const MODE_UNIT: u64 = 0;
+// `FaultProfile` words: none, the three named ones, else a custom text.
+const FAULT_NONE: u64 = 0;
+const FAULT_NAMED_LAST: u64 = 3;
+
+// What discovery found.
+pub enum Discovery {
+    // The unit tests in source order: `names` and `entries` hold each
+    // test's display name and function name; `rows` holds, per test, the
+    // start and end of each in those buffers and the span start.
+    FoundUnit(ChunkSeq[u8], ChunkSeq[u64]),
+    // `discover`'s error message (a test that is generic, bodyless, ...).
+    DiscoverFailed(ChunkSeq[u8]),
+    // A test of another mode, or a `@test_case` pin: not run by this engine.
+    FoundOtherMode
+}
+
+pub fn name_bytes(in a: Ast, id: u32) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if id == none() {
+        return bytes;
+    }
+    let (start, end_at) = a.names.span(symbol_from_id(id));
+    for i in start..end_at {
+        bytes.push(a.names.text_byte(i).unwrap_or(0));
+    }
+    bytes
+}
+
+// The function of the `index`th top-level item.
+fn function_of(in a: Ast, index: u64) -> Option[FnNode] {
+    let id = a.m_items.try_get(index).unwrap_or(none());
+    let item = a.items.get(idx_from_raw[ItemNode](id))?;
+    if item.kind != ITEM_FUNCTION {
+        return Option::None;
+    }
+    a.fns.get(idx_from_raw[FnNode](item.node))
+}
+
+pub fn function_name(in a: Ast, index: u64) -> ChunkSeq[u8] {
+    match function_of(in a, index) {
+        Option::Some(f) => name_bytes(in a, f.name),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// The `discover` input of the module `a` parsed from `source`: no case rows.
+fn discover_input(in source: Slice[u8], in a: Ast) -> ChunkSeq[u8] {
+    let mut w: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout w, in source);
+    put_word(inout w, a.m_items.len());
+    for index in 0..a.m_items.len() {
+        let f = match function_of(in a, index) {
+            Option::Some(f) => f,
+            Option::None => {
+                put_word(inout w, 0);
+                continue;
+            },
+        };
+        put_word(inout w, 1);
+        let name = name_bytes(in a, f.name);
+        put_text(inout w, in name.as_slice());
+        put_word(inout w, widen_u64(f.start));
+        put_word(inout w, widen_u64(f.end));
+        put_flag(inout w, list_len(in a, f.generics) != 0);
+        put_flag(inout w, f.body != none());
+        let params = list_len(in a, f.params);
+        put_word(inout w, params);
+        for p in 0..params {
+            let param = a.params.get_or(
+                idx_from_raw[ParamNode](list_at(in a, f.params, p)),
+                ParamNode {
+                    name: none(),
+                    pass: 0,
+                    projections: 0,
+                    projection_passes: 0,
+                    ty: 0,
+                    start: 0,
+                    end: 0
+                }
+            );
+            let param_name = name_bytes(in a, param.name);
+            put_text(inout w, in param_name.as_slice());
+            // The parameter types only matter to the property tests, which
+            // this engine does not run.
+            put_text(inout w, in "".as_bytes());
+        }
+        let row = a.effects.get_or(
+            idx_from_raw[EffectsNode](f.effects),
+            EffectsNode { instances: 0, tail: none() }
+        );
+        let effects = list_len(in a, row.instances);
+        put_word(inout w, effects);
+        for e in 0..effects {
+            let effect = a.effect_nodes.get_or(
+                idx_from_raw[EffectNode](list_at(in a, row.instances, e)),
+                EffectNode { label: none(), name: none(), args: 0 }
+            );
+            let effect_name = name_bytes(in a, effect.name);
+            put_text(inout w, in effect_name.as_slice());
+        }
+    }
+    // No `@case` rows.
+    put_word(inout w, 0);
+    w
+}
+
+// A word that is 0 when absent, else followed by its value.
+fn skip_flagged_word(inout c: Cursor) {
+    if next_flag(inout c) {
+        let value = next_word(inout c);
+    }
+}
+
+// One discovered test's plan, read past; false when it is not a plain unit
+// test: another mode, a pin, or an `expect_error` spec.
+fn skip_plan(inout c: Cursor) -> bool {
+    let name = next_text(inout c);
+    let mode = next_word(inout c);
+    // has_property_params, uses_simpulse
+    let property_params = next_flag(inout c);
+    let simpulse = next_flag(inout c);
+    skip_option(inout c);
+    skip_option(inout c);
+    // zero_alloc, const_time, realtime
+    let zero_alloc = next_flag(inout c);
+    let const_time = next_flag(inout c);
+    let realtime = next_flag(inout c);
+    let has_expect_error = next_flag(inout c);
+    if has_expect_error {
+        return false;
+    }
+    let property_cases = next_word(inout c);
+    let sim_schedules = next_word(inout c);
+    let profile = next_word(inout c);
+    if profile > FAULT_NAMED_LAST {
+        let custom = next_text(inout c);
+    }
+    let seed = next_word(inout c);
+    let pins = next_word(inout c);
+    if pins != 0 {
+        return false;
+    }
+    // fuel_limit and timeout_ms: a flag, then the value only when set.
+    skip_flagged_word(inout c);
+    skip_flagged_word(inout c);
+    let ignore = next_flag(inout c);
+    let nondeterministic = next_flag(inout c);
+    let ambient = next_flag(inout c);
+    mode == MODE_UNIT
+}
+
+// The `@test_case` rows of a test (`raw_cases`): false when there is one.
+fn skip_raw_cases(inout c: Cursor) -> bool {
+    next_word(inout c) == 0
+}
+
+// `discover` over the parsed module `a` of `source`.
+pub fn discover_unit(in source: Slice[u8], in a: Ast) -> Discovery {
+    let input = discover_input(in source, in a);
+    let result = discover(in input.as_slice());
+    let mut c = cursor_new(sink result);
+    match status_error(inout c) {
+        Option::Some(message) => return Discovery::DiscoverFailed(message),
+        Option::None => {},
+    };
+    let count = next_word(inout c);
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        let index = next_word(inout c);
+        let name = next_text(inout c);
+        let span_start = next_word(inout c);
+        let span_end = next_word(inout c);
+        if !skip_plan(inout c) || !skip_raw_cases(inout c) {
+            return Discovery::FoundOtherMode;
+        }
+        let entry = function_name(in a, index);
+        let name_start = names.len();
+        names.extend(in name.as_slice());
+        let entry_start = names.len();
+        names.extend(in entry.as_slice());
+        rows.push(name_start);
+        rows.push(entry_start);
+        rows.push(names.len());
+        rows.push(span_start);
+    }
+    Discovery::FoundUnit(names, rows)
+}
+
+// Words of `rows` per test.
+pub const ROW_WORDS: u64 = 4;

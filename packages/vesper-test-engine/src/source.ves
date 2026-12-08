@@ -1,0 +1,214 @@
+// The test source of `vesper test FILE`: the package probe of
+// `PackageTarget::discover` and `read_source` (src/test_runner.rs).
+
+use @vesper-std/fs::{
+    IoError, canonicalize_path, error_text, is_dir_path, is_file_path, kind_file, metadata_path,
+    read_path_limit
+};
+
+// `MAX_SOURCE_BYTES` and `SourceLimits::default().max_ancestors`.
+const MAX_SOURCE_BYTES: u64 = 524288;
+const MAX_ANCESTORS: u64 = 256;
+const SLASH: u8 = 47;
+const MANIFEST: Str = "Loom.toml";
+const SOURCE_DIR: Str = "src";
+
+// What `PackageTarget::discover` makes of a file target.
+pub enum Probe {
+    // No package owns the file: a standalone source.
+    ProbeStandalone,
+    // A package's source module: `TestProgram::package` runs it.
+    ProbePackaged,
+    // The canonicalization of the file's directory failed: the message.
+    ProbeFailed(ChunkSeq[u8])
+}
+
+// What `read_source` makes of a file.
+pub enum Source {
+    SourceText(String),
+    // The message of `read_source`'s `Err`.
+    SourceFailed(ChunkSeq[u8]),
+    // Not UTF-8: its message is Rust's `Utf8Error`, which is not ported.
+    SourceNotUtf8
+}
+
+// What an I/O step left: whether it failed, and the failure's message.
+struct IoStep {
+    failed: bool,
+    message: ChunkSeq[u8]
+}
+
+fn io_ok() -> IoStep {
+    IoStep { failed: false, message: ChunkSeq::new[u8]() }
+}
+
+fn io_failed(in prefix: Slice[u8], e: IoError) -> IoStep eff [Ffi[StdFs]] {
+    IoStep { failed: true, message: io_message(in prefix, e) }
+}
+
+fn io_message(in prefix: Slice[u8], e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in prefix);
+    message.extend(in ": ".as_bytes());
+    let detail = error_text(e);
+    message.extend(in detail.as_slice());
+    message
+}
+
+// `path` without its last component, `Path::parent`: `None` at the root.
+fn parent_of(in path: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut end = path.len();
+    // Trailing separators do not make a component.
+    loop {
+        if end <= 1 || path.try_get(wrapping_sub(end, 1)).unwrap_or(0) != SLASH {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    if end == 0 || (end == 1 && path.try_get(0).unwrap_or(0) == SLASH) {
+        return Option::None;
+    }
+    let mut cut = end;
+    loop {
+        if cut == 0 || path.try_get(wrapping_sub(cut, 1)).unwrap_or(0) == SLASH {
+            break;
+        }
+        cut = wrapping_sub(cut, 1);
+    }
+    let mut parent: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if cut == 0 {
+        return Option::Some(parent);
+    }
+    // Keep a lone leading separator.
+    let mut keep = wrapping_sub(cut, 1);
+    loop {
+        if keep <= 1 || path.try_get(wrapping_sub(keep, 1)).unwrap_or(0) != SLASH {
+            break;
+        }
+        keep = wrapping_sub(keep, 1);
+    }
+    if keep == 0 {
+        keep = 1;
+    }
+    parent.extend(in path[0..keep]);
+    Option::Some(parent)
+}
+
+fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    if dir.len() == 0 || dir.try_get(wrapping_sub(dir.len(), 1)).unwrap_or(0) != SLASH {
+        path.push(SLASH);
+    }
+    path.extend(in name.as_bytes());
+    path
+}
+
+fn has_prefix(in path: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if path.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if path.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    path.len() == prefix.len() || path.try_get(prefix.len()).unwrap_or(0) == SLASH
+}
+
+// `PackageTarget::discover` for a file target.
+pub fn probe(in target: Slice[u8]) -> Probe eff [Ffi[StdFs]] {
+    let mut start: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match parent_of(in target) {
+        Option::Some(parent) => {
+            if parent.len() == 0 {
+                start.push(46);
+            } else {
+                start.extend(in parent.as_slice());
+            }
+        },
+        Option::None => start.extend(in target),
+    };
+    let mut canonical: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let step = handle Fail[IoError] in {
+        canonical = canonicalize_path(in start.as_slice());
+        io_ok()
+    } with {
+        return v => v,
+        raise(e, _) => io_failed(in start.as_slice(), e),
+    };
+    if step.failed {
+        return Probe::ProbeFailed(step.message);
+    }
+    let mut dir = canonical.as_slice();
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut found = false;
+    for _ in 0..MAX_ANCESTORS {
+        let manifest = join(in dir, in MANIFEST);
+        if is_dir_path(in dir) && is_file_path(in manifest.as_slice()) {
+            found = true;
+            root.extend(in dir);
+            break;
+        }
+        match parent_of(in dir) {
+            Option::Some(parent) => {
+                if parent.len() == 0 {
+                    break;
+                }
+                let up = parent;
+                dir = canonical.as_slice()[0..up.len()];
+            },
+            Option::None => break,
+        };
+    }
+    if !found {
+        return Probe::ProbeStandalone;
+    }
+    let src = join(in root.as_slice(), in SOURCE_DIR);
+    if is_dir_path(in src.as_slice()) && has_prefix(in canonical.as_slice(), in src.as_slice()) {
+        return Probe::ProbePackaged;
+    }
+    Probe::ProbeStandalone
+}
+
+// `read_source`.
+pub fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
+    let mut is_file = false;
+    let step = handle Fail[IoError] in {
+        is_file = metadata_path(in path).kind == kind_file();
+        io_ok()
+    } with {
+        return v => v,
+        raise(e, _) => io_failed(in path, e),
+    };
+    if step.failed {
+        return Source::SourceFailed(step.message);
+    }
+    if !is_file {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in path);
+        message.extend(in ": test input must be a regular file".as_bytes());
+        return Source::SourceFailed(message);
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let read = handle Fail[IoError] in {
+        bytes = read_path_limit(in path, wrapping_add(MAX_SOURCE_BYTES, 1));
+        io_ok()
+    } with {
+        return v => v,
+        raise(e, _) => io_failed(in path, e),
+    };
+    if read.failed {
+        return Source::SourceFailed(read.message);
+    }
+    if bytes.len() > MAX_SOURCE_BYTES {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in path);
+        message.extend(in ": exceeds 524288-byte test source limit".as_bytes());
+        return Source::SourceFailed(message);
+    }
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) => Source::SourceText(text),
+        Option::None => Source::SourceNotUtf8,
+    }
+}
