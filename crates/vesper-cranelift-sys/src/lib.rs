@@ -522,9 +522,11 @@ impl Builder {
         }
         let Some(f) = self.func else { return };
         // SAFETY: a finalized builder owns its function and nothing borrows it.
-        let Ok(mut bytes) = postcard::to_allocvec(unsafe { f.as_ref() }) else {
+        let Ok(raw) = postcard::to_allocvec(unsafe { f.as_ref() }) else {
             return;
         };
+        let mut bytes = lz4_flex::block::compress_prepend_size(&raw);
+        drop(raw);
         bytes.shrink_to_fit();
         self.words = seam::Words::default();
         self.func = None;
@@ -536,8 +538,10 @@ impl Builder {
     /// Bring a parked function back.
     fn unpark(&mut self) -> Result<(), String> {
         if let Some(bytes) = self.parked.take() {
+            let raw = lz4_flex::block::decompress_size_prepended(&bytes)
+                .map_err(|e| format!("parked function: {e}"))?;
             let func: Function =
-                postcard::from_bytes(&bytes).map_err(|e| format!("parked function: {e}"))?;
+                postcard::from_bytes(&raw).map_err(|e| format!("parked function: {e}"))?;
             self.func = Some(NonNull::from(Box::leak(Box::new(func))));
         }
         Ok(())

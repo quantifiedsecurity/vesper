@@ -157,7 +157,8 @@ pub unsafe fn finalized_function(b: *const Builder) -> Option<Function> {
     // SAFETY: the caller's contract.
     let b = unsafe { b.as_ref() }?;
     if let Some(bytes) = &b.parked {
-        return postcard::from_bytes(bytes).ok();
+        let raw = lz4_flex::block::decompress_size_prepended(bytes).ok()?;
+        return postcard::from_bytes(&raw).ok();
     }
     let func = b.func.filter(|_| b.finalized && b.error.is_none())?;
     // SAFETY: a finalized builder owns its function and nothing borrows it.
