@@ -5242,6 +5242,40 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+/// A field with a modality beside no declaration error is the ownership
+/// walk's: a `@@linear` field makes its struct linear (E0302 when dropped),
+/// and an argument past a callee's parameters (E0207) is never typed, so it
+/// consumes nothing.
+const LINEAR_FIELD_SOURCES: &[&str] = &[
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; 0 }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; let OwnedFd { raw } = fd; raw }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn close(sink fd: OwnedFd) -> i64 { let OwnedFd { raw } = fd; raw } fn main() -> i64 { close(OwnedFd { raw: 7 }) }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; let g = fd; 0 }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(x: u64) -> u64 { g(x, x) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(sink t: Ticket) -> i64 { f(t, t) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(sink a: Ticket, sink b: Ticket) -> i64 { f(a, b) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(x: u64) -> u64 { let h = |y: u64| y; h(x, x) }",
+];
+
+/// The fewest of [`LINEAR_FIELD_SOURCES`] answered with Rust's rows.
+const MIN_LINEAR_FIELD_ANSWERED: usize = 5;
+
+#[test]
+fn linear_fields_and_extra_arguments_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in LINEAR_FIELD_SOURCES.iter().enumerate() {
+        tally.compare(&format!("linear field {i}"), source);
+    }
+    tally.report("linear field sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_LINEAR_FIELD_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
 /// The fewest of [`FAILING_OPERATION_SOURCES`] the chain answers with Rust's
 /// rows (all of them today).
 const MIN_FAILING_OPERATION_ANSWERED: usize = 9;
