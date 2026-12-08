@@ -873,6 +873,92 @@ fn field_place_for_loops_match_rust_or_decline() {
     );
 }
 
+/// `for x in v.as_slice()` / `for b in s.as_bytes()`: a shared whole view of a
+/// place, with copy elements. Each case is (source, Rust accepts it).
+const VIEW_METHOD_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(in s: Str) -> u64 { let mut t: u64 = 0; for b in s.as_bytes() { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn total(s: String) -> u64 { let mut t: u64 = 0; for b in s.as_bytes() { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    (
+        "struct G { ops: ChunkSeq[u64], name: u64 }\nfn total(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops.as_slice() { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    // The body reads the viewed place: Rust accepts it, the proof declines.
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, widen_u64(v.len())); } t }",
+        false,
+    ),
+    // The body writes the viewed place (E0301).
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice() { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice() { v.clear(); } }",
+        false,
+    ),
+    // A mutable view is a loan, not a view.
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice_mut() { } }",
+        false,
+    ),
+    // Non-copy elements cannot be viewed yet (E0213).
+    (
+        "fn total(v: ChunkSeq[String]) -> u64 { let mut t: u64 = 0; for s in v.as_slice() { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+];
+
+const MIN_VIEW_METHOD_CERTIFIED: usize = 4;
+
+#[test]
+fn view_method_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in VIEW_METHOD_SOURCES.iter().enumerate() {
+        let name = format!("view method for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("view method for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_VIEW_METHOD_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();

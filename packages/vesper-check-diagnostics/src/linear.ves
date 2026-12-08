@@ -19,6 +19,7 @@ use @vesper/check-core-typing::exprs::{
     Ck, Ex, answered_diagnostic, answered_function, checked_mode_at, effect_decl, ex_site, fn_index,
     is_capability_effect, place_of, region_call_at
 };
+use @vesper/check-core-typing::methods::shared_view_base;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
@@ -267,6 +268,21 @@ fn array_elem(in ck: Ck, ty: u32) -> u32 {
 // element.
 pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
     let iter = ck.ex(e);
+    // A shared whole view of a place (`v.as_slice()`, `s.as_bytes()`) is a
+    // slice of copy elements read by index.
+    let view = shared_view_base(in ck, e);
+    if view != NONE32 {
+        let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let ty = ex_type(in ck, e);
+        if place_of(in ck, view, inout path) == NONE32 || ty == NONE32 {
+            return false;
+        }
+        let node = ck.ctx.types.node(ty);
+        return node.kind == TyKind::Named
+            && node.name == ck.ctx.world.k.slice
+            && node.n == 1
+            && mode_at(inout ck, ck.ctx.types.arg(ty, 0), iter.start) == TyMode::Copy;
+    }
     let base = if iter.kind == E_INDEX && iter.y != 0 {
         ck.ex(iter.x)
     } else {
@@ -315,6 +331,16 @@ pub fn seq_place_iter(inout ck: Ck, e: u32) -> bool {
     if !copy_slice_iter(inout ck, e) {
         return false;
     }
+    // A view lends its receiver unless that is itself a (shared) slice.
+    let view = shared_view_base(in ck, e);
+    if view != NONE32 {
+        let receiver = ex_type(in ck, view);
+        if receiver == NONE32 {
+            return false;
+        }
+        let node = ck.ctx.types.node(receiver);
+        return !(node.kind == TyKind::Named && node.name == ck.ctx.world.k.slice);
+    }
     // A view of a sequence or array place (`v[a..b]`) lends the place.
     if iter.kind == E_INDEX {
         let base = ex_type(in ck, iter.x);
@@ -326,6 +352,15 @@ pub fn seq_place_iter(inout ck: Ck, e: u32) -> bool {
     }
     let node = ck.ctx.types.node(ex_type(in ck, e));
     node.kind == TyKind::Tuple || node.name == ck.ctx.world.k.chunk_seq
+}
+
+// The place a `for` iterates: the receiver of a whole view, else `e`.
+pub fn iterated_place(in ck: Ck, e: u32) -> u32 {
+    let view = shared_view_base(in ck, e);
+    if view != NONE32 {
+        return view;
+    }
+    e
 }
 
 // The expression whose field `x` is `e` (an `E_FIELD`), or NONE32.
