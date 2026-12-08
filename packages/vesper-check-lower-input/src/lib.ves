@@ -48,7 +48,7 @@
 // Rust's (`atomics_from_source` and its mutants).
 
 use @vesper/ast::lower::{lower_source};
-use @vesper/ast::{Ast, ListRef, TypeNode, expr_at, none, type_at};
+use @vesper/ast::{Ast, EffectNode, EffectsNode, ListRef, TypeNode, expr_at, none, type_at};
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
 };
@@ -1336,6 +1336,8 @@ pub const OPTIMIZER_ROW_WORDS: u64 = 3;
 // `@vesper/ast` type kinds written for an inferred `let` type.
 const AST_TYPE_NAMED: u8 = 1;
 const AST_TYPE_TUPLE: u8 = 2;
+const AST_TYPE_FUNCTION: u8 = 3;
+const AST_TYPE_ROW: u8 = 4;
 // `@vesper/ast` statement kind of a `let` and type kind of an inferred type.
 const AST_STMT_LET: u8 = 1;
 // `@vesper/ast` expression kinds, and the reserved wrapping intrinsics.
@@ -1395,10 +1397,97 @@ fn ast_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
     list.raw()
 }
 
+// The AST name spelled like checker symbol `sym`, or `none()` for a symbol
+// that is not UTF-8.
+fn ast_name(in ctx: Ctx, inout ast: Ast, sym: u32) -> u32 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ctx.names.write(sym, inout text);
+    match String::from_utf8(in text.as_slice()) {
+        Option::Some(t) => ast.names.intern(in t.as_str()).id(),
+        Option::None => none(),
+    }
+}
+
+// The AST effects of checker row `row_id` (the instances with their labels
+// and arguments, and the tail), or `none()` for a row with a type the AST
+// cannot spell.
+fn ast_effects(in ctx: Ctx, inout ast: Ast, row_id: u32) -> u32 {
+    let row = ctx.types.row(row_id);
+    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..widen_u64(row.n) {
+        let eff = ctx.types.effect_at(wrapping_add(widen_u64(row.a), i));
+        let mut label = none();
+        if eff.label != 0 {
+            label = ast_name(in ctx, inout ast, wrapping_sub(eff.label, 1));
+            if label == none() {
+                return none();
+            }
+        }
+        let name = ast_name(in ctx, inout ast, eff.name);
+        if name == none() {
+            return none();
+        }
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for j in 0..widen_u64(eff.n) {
+            let item = ctx.types.items.try_get(wrapping_add(widen_u64(eff.a), j)).unwrap_or(none());
+            let arg = ast_type(in ctx, inout ast, item);
+            if arg == none() {
+                return none();
+            }
+            args.push(arg);
+        }
+        let args_list = ast_list(inout ast, in args);
+        let id = ast.effect_nodes.alloc(EffectNode { label: label, name: name, args: args_list });
+        ids.push(id.raw());
+    }
+    let instances = ast_list(inout ast, in ids);
+    let mut tail = none();
+    if row.tail != 0 {
+        tail = ast_name(in ctx, inout ast, wrapping_sub(row.tail, 1));
+        if tail == none() {
+            return none();
+        }
+    }
+    ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
+}
+
 // The AST type of checker type `ty`, or `none()` for one the optimizer's
-// `let` annotations do not write yet (functions, rows, literals, inferred).
+// `let` annotations do not write yet (literals, inferred).
 fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
     let node = ctx.types.node(ty);
+    if node.kind == TyKind::Fn {
+        let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..widen_u64(node.n) {
+            let param = ast_type(in ctx, inout ast, ctx.types.arg(ty, i));
+            if param == none() {
+                return none();
+            }
+            words.push(wrapping_u32(widen_u64(ctx.types.param_pass(ty, i))));
+            words.push(param);
+        }
+        let params = ast_list(inout ast, in words);
+        let result = ast_type(in ctx, inout ast, node.r);
+        let effects = ast_effects(in ctx, inout ast, node.r2);
+        if result == none() || effects == none() {
+            return none();
+        }
+        let id = ast.types.alloc(TypeNode {
+            kind: AST_TYPE_FUNCTION,
+            a: params,
+            b: result,
+            c: effects,
+            d: wrapping_u32(widen_u64(node.mode))
+        });
+        return id.raw();
+    }
+    if node.kind == TyKind::Row {
+        let effects = ast_effects(in ctx, inout ast, node.r2);
+        if effects == none() {
+            return none();
+        }
+        let id = ast.types.alloc(TypeNode { kind: AST_TYPE_ROW, a: effects, b: 0, c: 0, d: 0 });
+        return id.raw();
+    }
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
     }

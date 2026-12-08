@@ -117,12 +117,15 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// the post-checks run over it too, and 7859 since `emit hir` and `emit ir`
 /// answer packages (and the gate runs those cases), and 7863 since a graph
 /// with sugar regions answers, and 7869 since its diagnostics print against
-/// the expanded text as the compiler's do. The AST
+/// the expanded text as the compiler's do, and 9543 since `emit hir` writes
+/// the parse as it is without the AST optimizer (untyped `let`s included) and
+/// the optimizer's `let` annotations spell function and effect-row types
+/// (#6519). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 7869;
+const MIN_ANSWERED: usize = 9543;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
