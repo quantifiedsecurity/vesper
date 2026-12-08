@@ -3552,7 +3552,24 @@ const LOAN_PRELUDE: &str = "struct Pair { a: u64 }
 fn pair(inout a: u64, inout b: u64) {}
 fn pair_struct(inout a: Pair, inout b: Pair) {}
 fn bump(inout a: u64) -> u64 { a }
+fn mix(inout a: u64, b: u64) {}
 ";
+
+/// `f(in x)` for an `inout` parameter: Rust reports E0308 and, for a frozen
+/// `let`, E0313 right after it. One pair answers; several interleave and
+/// decline.
+const MISMATCH_PRELUDE: &str = "fn target(inout x: i64) {}\n";
+
+const MISMATCH_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn main() { let x = 1; target(in x); }", true),
+    ("fn main() { let mut x = 1; target(in x); }", false),
+    (
+        "fn main() { let x = 1; target(in x); target(in x); }",
+        false,
+    ),
+    ("fn main() { let x = 1; target(inout x); }", true),
+    ("fn run(inout x: i64) { target(in x); }", false),
+];
 
 const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
     ("fn run(sink a: u64) { pair(inout a, inout a); }", true),
@@ -3567,6 +3584,23 @@ const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
     ),
     (
         "fn run(sink a: u64) { pair(inout a, bump(inout a)); }",
+        false,
+    ),
+    ("fn run(sink a: u64) { mix(inout a, bump(inout a)); }", true),
+    (
+        "fn run(inout a: u64) { mix(inout a, bump(inout a)); }",
+        true,
+    ),
+    (
+        "fn run(sink a: u64, sink b: u64) { mix(inout a, bump(inout b)); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { let x = bump(inout a); mix(inout a, x); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { mix(inout a, bump(inout a)); mix(inout a, bump(inout a)); }",
         false,
     ),
 ];
@@ -3600,6 +3634,32 @@ fn loan_findings_match_rust_or_decline() {
         }
     }
     tally.report("loan finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+#[test]
+fn pass_mismatch_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in MISMATCH_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{MISMATCH_PRELUDE}{body}");
+        let name = format!("pass mismatch {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("pass mismatch sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }

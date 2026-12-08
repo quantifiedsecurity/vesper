@@ -25,9 +25,9 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_LOAN, FINDING_MOVED, FINDING_SHARED_WRITE, FailUnwind, builtin_receiver,
-    copy_slice_iter, ex_type, linear_function, linear_proof, marked, mode_at, names_inside,
-    names_method, place_root, row_spans, span_count, span_end, span_start
+    FINDING_LOAN, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHARED_WRITE, FailUnwind,
+    builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked, mode_at,
+    names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -645,7 +645,7 @@ fn call_conflicts(
     let callee = ck.ex(ex.x);
     let mut lo = ex.start;
     let mut hi = ex.end;
-    let pair = inout_pair(inout ck, ex, inout found);
+    let pair = inout_pair(inout ck, ex, inout found) || nested_loan(inout ck, ex, inout found);
     if callee.kind == E_FIELD {
         let answered = answered_function(in ck, ex.start, ex.end);
         let mut pass = if answered != NONE32 {
@@ -827,6 +827,75 @@ fn inout_pair(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     }
     found.push(FailUnwind {
         kind: FINDING_LOAN,
+        effect: NONE32,
+        start: two.start,
+        end: two.end,
+        name: one.x,
+        binding_start: binding_start,
+        binding_end: binding_end,
+        use_start: one.start,
+        use_end: one.end
+    });
+    true
+}
+
+// A call `f(inout x, g(inout x))` of user functions, `x` a parameter of the
+// function passed `sink` or `inout`: the nested `inout x` conflicts with the
+// reserved loan of the first argument while the call's arguments are
+// evaluated (one E0301 finding at the nested argument). Answers whether the
+// call is exactly that.
+fn nested_loan(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_NAME || ex.n != 2 {
+        return false;
+    }
+    let f = fn_index(in ck, callee.x);
+    if f == NONE32 || param_pass(in ck, f, 0) != P_INOUT {
+        return false;
+    }
+    let first = arg_at(in ck, widen_u64(ex.a));
+    let second = arg_at(in ck, wrapping_add(widen_u64(ex.a), 1));
+    if !first.explicit || first.pass != P_INOUT {
+        return false;
+    }
+    let inner = ck.ex(second.expr);
+    if inner.kind != E_CALL || inner.n != 1 {
+        return false;
+    }
+    let inner_callee = ck.ex(inner.x);
+    if inner_callee.kind != E_NAME {
+        return false;
+    }
+    let g = fn_index(in ck, inner_callee.x);
+    if g == NONE32 || param_pass(in ck, g, 0) != P_INOUT {
+        return false;
+    }
+    let nested = arg_at(in ck, widen_u64(inner.a));
+    if !nested.explicit || nested.pass != P_INOUT {
+        return false;
+    }
+    let one = ck.ex(first.expr);
+    let two = ck.ex(nested.expr);
+    if one.kind != E_NAME || two.kind != E_NAME || one.y != 0 || two.y != 0 || one.x != two.x {
+        return false;
+    }
+    let site = ex_site(in ck, first.expr);
+    if site == NONE64 || site != ex_site(in ck, nested.expr) {
+        return false;
+    }
+    let mut owned = false;
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == site && p.name == one.x && (p.pass == P_SINK || p.pass == P_INOUT) {
+            owned = true;
+        }
+    }
+    let (binding_start, binding_end) = binder_span(in ck, one.x, site);
+    if !owned || binding_start == NONE64 {
+        return false;
+    }
+    found.push(FailUnwind {
+        kind: FINDING_NESTED_LOAN,
         effect: NONE32,
         start: two.start,
         end: two.end,

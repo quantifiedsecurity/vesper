@@ -88,8 +88,9 @@ use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN,
-    FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHADOW, FINDING_SHARED_WRITE,
+    FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start,
+    wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -220,7 +221,12 @@ const E_INDEX: u8 = 40;
 const OPTION_NAME: Str = "Option";
 
 // `pass_word(Pass::Inout)` of the stream.
+const PASS_IN: u8 = 0;
 const PASS_INOUT: u8 = 1;
+// `FailUnwind.use_start` of a frozen finding whose argument also carried a
+// pass-mode mismatch (E0308): Rust's row for it comes first.
+const FROZEN_AFTER_MISMATCH: u64 = 1;
+const MISMATCH_CODE: Str = "E0308";
 
 // The method separator of world function names (`Type::method`).
 const METHOD_SEPARATOR: Str = "::";
@@ -453,6 +459,40 @@ fn deduplicated(in d: Diags) -> ChunkSeq[Diag] {
         }
     }
     kept
+}
+
+// Whether the typing rows are exactly one E0308 pass-mode mismatch and the
+// one finding is at its span, so the finding (which follows the typing rows)
+// comes right after its mismatch, as in Rust's evaluation order. Several
+// pairs interleave in Rust, which is not modelled.
+fn mismatch_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    if d.rows.len() != 1 || unwinds.len() != 1 {
+        return false;
+    }
+    let want = MISMATCH_CODE.as_bytes();
+    for i in 0..unwinds.len() {
+        let unwind = match unwinds.try_get(i) {
+            Option::Some(u) => u,
+            Option::None => return false,
+        };
+        let row = diag_at(in d.rows, i);
+        if unwind.kind != FINDING_FROZEN
+            || unwind.use_start != FROZEN_AFTER_MISMATCH
+            || row.start != unwind.start
+            || row.end != unwind.end
+            || wrapping_sub(row.code_b, row.code_a) != want.len()
+        {
+            return false;
+        }
+        for k in 0..want.len() {
+            if d.text.try_get(wrapping_add(row.code_a, k)).unwrap_or(0)
+                != want.try_get(k).unwrap_or(1)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
@@ -1371,6 +1411,24 @@ fn borrows_frozen(
                 let span = ck.ex(arg.expr);
                 let candidate = if arg.pass == PASS_INOUT && param_declared_inout(in ck, f, k) {
                     frozen_finding(in ck, in binders, arg.expr, span.start, span.end)
+                } else if arg.explicit && arg.pass == PASS_IN && param_declared_inout(in ck, f, k) {
+                    // `f(in x)` for an `inout` parameter: E0308, then the
+                    // call is checked as an `inout` lend.
+                    match frozen_finding(in ck, in binders, arg.expr, span.start, span.end) {
+                        Option::Some(finding) =>
+                            Option::Some(FailUnwind {
+                                kind: finding.kind,
+                                effect: finding.effect,
+                                start: finding.start,
+                                end: finding.end,
+                                name: finding.name,
+                                binding_start: finding.binding_start,
+                                binding_end: finding.binding_end,
+                                use_start: FROZEN_AFTER_MISMATCH,
+                                use_end: finding.use_end
+                            }),
+                        Option::None => Option::None,
+                    }
                 } else {
                     Option::None
                 };
@@ -1569,6 +1627,11 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     first.help_a = help_a;
     first.help_b = help_b;
     d.rows.push(first);
+    report_active_loan(inout d, in ck, unwind);
+}
+
+// The row for an access that conflicts with an active argument loan.
+fn report_active_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut active = ChunkSeq::new[u8]();
     active.extend(in LOAN_ACTIVE_START.as_bytes());
     ck.ctx.names.write(unwind.name, inout active);
@@ -1648,6 +1711,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     }
     if unwind.kind == FINDING_LOAN {
         report_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_NESTED_LOAN {
+        report_active_loan(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
@@ -2768,7 +2835,7 @@ fn checked_typed(
         if unwinds.len() == 0 && d.rows.len() == 0 {
             return reason_text(in REASON_CLEAN);
         }
-    } else if unwinds.len() != 0 {
+    } else if unwinds.len() != 0 && !mismatch_precedes(in d, in unwinds) {
         // The ownership walk runs separately from core typing. Mixed diagnostics
         // need their original evaluation order before the driver can print them.
         return reason_text(in REASON_UNWIND_ORDER);
