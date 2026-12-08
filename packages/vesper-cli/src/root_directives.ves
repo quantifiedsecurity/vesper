@@ -1,0 +1,241 @@
+// `// @export` directives in the root package's other files, as Rust's
+// `export_directives_source` reads them (src/main.rs) for `build --lib`.
+// The export path reads directives from the root module (`src/lib.ves`, or
+// `src/main.ves`) only. `// @export abi N` names no item, so Rust also reads
+// it, with a warning, from another file of the package when the root module
+// has none (ports placed it in whichever file sorted first). Any other
+// directive names an item and is an error outside the root module.
+use @vesper-std/fs::{IoError, is_file_path, kind_file, read_path, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_join, entry_kind, walk_path};
+
+const SOURCE_DIR: Str = "/src";
+const ROOT_LIB: Str = "/lib.ves";
+const ROOT_MAIN: Str = "/main.ves";
+const SOURCE_SUFFIX: Str = ".ves";
+const EXPORT_PREFIX: Str = "// @export";
+const ABI_DIRECTIVE: Str = "abi";
+const WARNING_HEAD: Str = "warning: ";
+const WARNING_MIDDLE: Str = ": `// @export ";
+const WARNING_TAIL: Str = "` belongs in the root module ";
+const WARNING_END: Str = "; it is read from here for now\n";
+const ERROR_MIDDLE: Str = "` is outside the root module; @export directives are read from ";
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn starts_with(in s: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if s.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if byte_of(in s, i) != byte_of(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ends_with(in s: Slice[u8], in suffix: Str) -> bool {
+    let p = suffix.as_bytes();
+    if s.len() < p.len() {
+        return false;
+    }
+    let from = wrapping_sub(s.len(), p.len());
+    for i in 0..p.len() {
+        if byte_of(in s, wrapping_add(from, i)) != byte_of(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == RETURN || b == NEWLINE
+}
+
+// `s` without leading and trailing blanks (`str::trim`).
+fn trimmed(in s: Slice[u8]) -> Slice[u8] {
+    let mut from: u64 = 0;
+    let mut to = s.len();
+    loop {
+        if from >= to || !blank(byte_of(in s, from)) {
+            break;
+        }
+        from = wrapping_add(from, 1);
+    }
+    loop {
+        if to <= from || !blank(byte_of(in s, wrapping_sub(to, 1))) {
+            break;
+        }
+        to = wrapping_sub(to, 1);
+    }
+    s[from..to]
+}
+
+// What follows `// @export` on `line`, trimmed, when `line` is a directive
+// line (after leading blanks).
+fn directive_rest(in line: Slice[u8]) -> Option[Slice[u8]] {
+    let mut from: u64 = 0;
+    loop {
+        if from >= line.len() || !blank(byte_of(in line, from)) {
+            break;
+        }
+        from = wrapping_add(from, 1);
+    }
+    let body = line[from..line.len()];
+    if !starts_with(in body, in EXPORT_PREFIX) {
+        return Option::None;
+    }
+    let skip = EXPORT_PREFIX.as_bytes().len();
+    Option::Some(trimmed(in body[skip..body.len()]))
+}
+
+fn line_end(in text: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        if i >= text.len() || byte_of(in text, i) == NEWLINE {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Whether any line of `text` is an `abi` directive.
+fn has_abi_directive(in text: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= text.len() {
+            return false;
+        }
+        let end = line_end(in text, at);
+        match directive_rest(in text[at..end]) {
+            Option::Some(rest) => {
+                if starts_with(in rest, in ABI_DIRECTIVE) {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+        at = wrapping_add(end, 1);
+    }
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_of(in a, i) != byte_of(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_or_empty(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    }
+}
+
+// The directive lines to append to the root module's source for the package
+// at `package`, and the refusal when another file of the package holds a
+// directive that is not `abi`. A warning for each `abi` directive outside
+// the root module goes to the standard error stream.
+pub struct RootDirectives {
+    pub extra: ChunkSeq[u8],
+    pub refusal: ChunkSeq[u8],
+}
+
+pub fn root_directives(in package: Slice[u8]) -> RootDirectives eff [Ffi[StdFs], Fail[IoError]] {
+    let mut found = RootDirectives { extra: ChunkSeq::new[u8](), refusal: ChunkSeq::new[u8]() };
+    let mut source_dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    source_dir.extend(in package);
+    source_dir.extend(in SOURCE_DIR.as_bytes());
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    root.extend(in source_dir.as_slice());
+    root.extend(in ROOT_LIB.as_bytes());
+    if !is_file_path(in root.as_slice()) {
+        root = ChunkSeq::new[u8]();
+        root.extend(in source_dir.as_slice());
+        root.extend(in ROOT_MAIN.as_bytes());
+        if !is_file_path(in root.as_slice()) {
+            return found;
+        }
+    }
+    let root_text = read_or_empty(in root.as_slice());
+    let mut abi_seen = has_abi_directive(in root_text.as_slice());
+    let listing = handle Fail[IoError] in {
+        Option::Some(walk_path(in source_dir.as_slice()))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    let entries = match listing {
+        Option::Some(e) => e,
+        Option::None => return found,
+    };
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        let file = entry_join(in source_dir.as_slice(), in entries, i);
+        if !ends_with(in file.as_slice(), in SOURCE_SUFFIX)
+            || same_bytes(in file.as_slice(), in root.as_slice())
+        {
+            continue;
+        }
+        let text = read_or_empty(in file.as_slice());
+        let all = text.as_slice();
+        let mut at: u64 = 0;
+        loop {
+            if at >= all.len() {
+                break;
+            }
+            let end = line_end(in all, at);
+            let line = all[at..end];
+            at = wrapping_add(end, 1);
+            let rest = match directive_rest(in line) {
+                Option::Some(r) => r,
+                Option::None => continue,
+            };
+            if starts_with(in rest, in ABI_DIRECTIVE) {
+                let mut warning: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                warning.extend(in WARNING_HEAD.as_bytes());
+                warning.extend(in file.as_slice());
+                warning.extend(in WARNING_MIDDLE.as_bytes());
+                warning.extend(in rest);
+                warning.extend(in WARNING_TAIL.as_bytes());
+                warning.extend(in root.as_slice());
+                warning.extend(in WARNING_END.as_bytes());
+                write_stderr(in warning.as_slice());
+                if !abi_seen {
+                    abi_seen = true;
+                    found.extra.extend(in EXPORT_PREFIX.as_bytes());
+                    found.extra.push(SPACE);
+                    found.extra.extend(in rest);
+                    found.extra.push(NEWLINE);
+                }
+            } else {
+                let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                refusal.extend(in file.as_slice());
+                refusal.extend(in WARNING_MIDDLE.as_bytes());
+                refusal.extend(in rest);
+                refusal.extend(in ERROR_MIDDLE.as_bytes());
+                refusal.extend(in root.as_slice());
+                found.refusal = refusal;
+                return found;
+            }
+        }
+    }
+    found
+}
