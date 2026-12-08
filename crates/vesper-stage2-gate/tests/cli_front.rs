@@ -171,6 +171,14 @@ const EXPORT_REFUSALS: &[(&str, &str)] = &[
         "labeled",
         "pub fn f() -> u64 eff [Fail[ArithOverflow]] { 1 }\neffect Tick { fn tick() -> u64; }\npub fn g() -> u64 eff [Tick] { Tick::tick() }",
     ),
+    (
+        "tensor_effect",
+        "pub fn scale(t: Tensor[F32, [4]], u: Tensor[F32, [4]]) -> Tensor[F32, [4]] eff [Tensor] {\n    Tensor::add(t, u)\n}",
+    ),
+    (
+        "tensor_generic",
+        "pub fn project[M: dim, K: dim, N: dim](\n    x: Tensor[F32, [M, K]],\n    w: Tensor[F32, [K, N]]\n) -> Tensor[F32, [M, N]] eff [Tensor] {\n    Tensor::matmul(x, w)\n}",
+    ),
     ("fn_param", "pub fn f(g: fn(u64) -> u64) -> u64 { 1 }"),
     (
         "fn_params",
@@ -178,7 +186,7 @@ const EXPORT_REFUSALS: &[(&str, &str)] = &[
     ),
 ];
 /// Every refusal above answers.
-const MIN_EXPORT_REFUSALS: usize = 7;
+const MIN_EXPORT_REFUSALS: usize = 9;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The package an `emit --emit interface` case exports under.

@@ -43,8 +43,9 @@ use @vesper/stage2::collect::{CollectedProgram, FnInfo, ParamInfo, collect_progr
 use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{
-    ForeignSource, assemble_library_front, discover_graph_compact, foreign_source,
-    library_declarations_shared, load_library_export_graph, sugar_policy_exports_valid
+    ForeignSource, assemble_library_front, assemble_tensor_library_front, discover_graph_compact,
+    foreign_source, library_declarations_shared, load_library_export_graph,
+    sugar_policy_exports_valid
 };
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
 use @vesper/stage2::loader::{NativePackage, discovered_native_packages, discovered_vsys_paths};
@@ -74,6 +75,8 @@ pub const DECLINE_REFUSED: u8 = 6;
 pub const DECLINE_DIAGNOSTICS: u8 = 7;
 // The target has no `.vsys` support.
 pub const DECLINE_TARGET: u8 = 8;
+// A tensor library whose front cannot be shared with the native lowering.
+pub const DECLINE_TENSOR: u8 = 9;
 
 // A little-endian word of the planner's input: its bytes, and a byte's bits.
 const WORD_BYTES: u64 = 8;
@@ -241,6 +244,10 @@ pub struct ExportReuse {
     // directives read after the source's own (`Directives::instances`
     // extended with the command line's).
     instances: ChunkSeq[u8],
+    // The root module's source when it writes tensor types (#6563): the
+    // library's front assembles it as the AST `tensor_types` lowers it to.
+    // Empty for any other library.
+    tensor_source: ChunkSeq[u8],
 }
 
 pub fn export_reuse(enabled: bool) -> ExportReuse {
@@ -249,7 +256,8 @@ pub fn export_reuse(enabled: bool) -> ExportReuse {
         retained: false,
         scratch: 0,
         front: Option::None,
-        instances: ChunkSeq::new[u8]()
+        instances: ChunkSeq::new[u8](),
+        tensor_source: ChunkSeq::new[u8]()
     }
 }
 
@@ -2302,7 +2310,20 @@ fn export_plan_input_discovered(
         },
         Option::None => return declined(DECLINE_LOAD),
     };
-    let mut front = assemble_library_front(in encoded.as_slice(), share);
+    // A tensor library's front is kept for the native lowering, which lowers
+    // the module again as it reassembles it.
+    if reuse.tensor_source.len() != 0 && !share {
+        return declined(DECLINE_TENSOR);
+    }
+    let mut front = if reuse.tensor_source.len() != 0 {
+        assemble_tensor_library_front(
+            in encoded.as_slice(),
+            share,
+            in reuse.tensor_source.as_slice()
+        )
+    } else {
+        assemble_library_front(in encoded.as_slice(), share)
+    };
     if assembly_parse_errors(in front.assembly) != 0 {
         return declined(DECLINE_DIAGNOSTICS);
     }

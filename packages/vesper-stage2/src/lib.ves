@@ -1,6 +1,7 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
 use @vesper/ast::{Ast, ast_clone_in_heap, ast_new};
+use @vesper/ast::lower::{lower_source};
 use @vesper/ast::generators::{
     GENERATOR_PUSH_MESSAGE, GeneratorOracle, GeneratorShell, drop_push_shells, generator_shells,
     import_push_shells, inline_push_proxies, lower_deferred_generators
@@ -14,13 +15,14 @@ use @vesper/check-data::util::{
     u64_at, w
 };
 use @vesper/check-data::world::{World, set_by_symbol};
-use @vesper/check-lower-input::{OptimizerTypes, optimizer_rows};
+use @vesper/check-lower-input::{OptimizerTypes, TensorModule, optimizer_rows, tensor_module_of};
 use @vesper/optimize::{optimize_checked};
 use @vesper/place-ir::{Program};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
 use @vesper/check-names-packages::{
     AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
-    assembly_begin_bytes, assembly_file_is, assembly_metadata, assembly_parse_errors
+    assembly_begin_bytes, assembly_begin_given_bytes, assembly_file_is, assembly_metadata,
+    assembly_parse_errors
 };
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
@@ -864,7 +866,12 @@ fn lower_dir_with_modules(
         },
     };
     profile_heap(profile, in "assemble_modules");
-    let mut front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    let mut front = assemble_native_front(
+        in encoded.as_slice(),
+        true,
+        sink foreign,
+        in NO_TENSOR_SOURCE.as_bytes()
+    );
     // A comparison entry lowers the unoptimized front (a `.vsys` library) with
     // Rust's shapes as well.
     front.rust_shape = rust_shape;
@@ -918,16 +925,57 @@ pub struct LibraryFront {
     // emitter's differ (`Try` rows of an effect, joined tuple literals). The
     // native object build (`optimize_library_front`) leaves it off.
     rust_shape: bool,
+    // The root module's source when it writes tensor types: the root module
+    // is then assembled from the AST `tensor_types` lowers it to, not from
+    // its parse (#6563). Empty for any other front. Every assembly of the
+    // front (the AST optimizer's second pass too) lowers it afresh.
+    tensor_source: ChunkSeq[u8],
 }
 
 pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFront {
-    assemble_native_front(in encoded, retain, sink foreign_none())
+    assemble_native_front(in encoded, retain, sink foreign_none(), in NO_TENSOR_SOURCE.as_bytes())
+}
+
+// The front of a library whose root module `tensor_source` writes tensor types.
+pub fn assemble_tensor_library_front(
+    in encoded: Slice[u8],
+    retain: bool,
+    in tensor_source: Slice[u8]
+) -> LibraryFront {
+    assemble_native_front(in encoded, retain, sink foreign_none(), in tensor_source)
+}
+
+// No tensor source: the root module is parsed.
+const NO_TENSOR_SOURCE: Str = "";
+
+// The assembly of `encoded` with the root module given as the lowering of
+// `tensor_source` when that is not empty (and as its parse when it does not
+// lower).
+fn begin_front_assembly(in encoded: Slice[u8], in tensor_source: Slice[u8]) -> Assembly {
+    if tensor_source.len() != 0 {
+        match String::from_utf8(in tensor_source) {
+            Option::Some(text) => {
+                let parsed = lower_source(in text.as_str()).ast;
+                match tensor_module_of(in parsed) {
+                    TensorModule::TensorElaborated(lowered) => {
+                        return assembly_begin_given_bytes(in encoded, sink lowered);
+                    },
+                    TensorModule::NotTensor => {},
+                    TensorModule::TensorUnsupported => {},
+                    TensorModule::TensorInvalid(_) => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    assembly_begin_bytes(in encoded)
 }
 
 fn assemble_native_front(
     in encoded: Slice[u8],
     retain: bool,
-    sink foreign: Foreign
+    sink foreign: Foreign,
+    in tensor_source: Slice[u8]
 ) -> LibraryFront {
     // The front end's tables are moved into this region once the assembly
     // is done, and everything after it is freed (#2931): assembling a
@@ -938,6 +986,9 @@ fn assemble_native_front(
     // `optimize_library_front`) keeps them.
     let mut kept: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](encoded.len());
     kept.extend(in encoded);
+    // The tensor source is kept the same way: the front outlives that reset.
+    let mut source: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](tensor_source.len());
+    source.extend(in tensor_source);
     let mut front_perm_buf = ChunkSeq::new[u8]();
     let scratch = if !retain || stage2_heap_mark() == 0 {
         0
@@ -945,7 +996,7 @@ fn assemble_native_front(
         front_perm_buf.reserve(FRONT_PERM_BYTES);
         stage2_heap_mark()
     };
-    let mut a = assembly_begin_bytes(in encoded);
+    let mut a = begin_front_assembly(in encoded, in tensor_source);
     let mut mods = ChunkSeq::new[AssembledModule]();
     loop {
         match assemble_next_bytes(inout a, in encoded) {
@@ -962,7 +1013,8 @@ fn assemble_native_front(
         foreign: foreign,
         scratch: scratch,
         encoded: kept,
-        rust_shape: false
+        rust_shape: false,
+        tensor_source: source
     }
 }
 
@@ -1042,7 +1094,8 @@ fn optimize_library_front_with(
         foreign: first_foreign,
         scratch: mark,
         encoded: encoded,
-        rust_shape: _first_shape
+        rust_shape: _first_shape,
+        tensor_source: tensor_source
     } = front;
     let unmarked = LibraryFront {
         assembly: first_assembly,
@@ -1051,7 +1104,8 @@ fn optimize_library_front_with(
         foreign: first_foreign,
         scratch: mark,
         encoded: ChunkSeq::new[u8](),
-        rust_shape: rust_shape
+        rust_shape: rust_shape,
+        tensor_source: ChunkSeq::new[u8]()
     };
     let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
@@ -1067,7 +1121,7 @@ fn optimize_library_front_with(
         front_perm_buf.reserve(FRONT_PERM_BYTES);
         stage2_heap_mark()
     };
-    let mut a = assembly_begin_bytes(in encoded.as_slice());
+    let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
     let mut mods = ChunkSeq::new[AssembledModule]();
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
@@ -1132,7 +1186,8 @@ fn optimize_library_front_with(
         foreign: foreign,
         scratch: scratch,
         encoded: encoded,
-        rust_shape: rust_shape
+        rust_shape: rust_shape,
+        tensor_source: tensor_source
     };
     (Option::Some(front), ChunkSeq::new[u8]())
 }
@@ -1192,7 +1247,8 @@ fn lower_assembled_dir(
         foreign: foreign,
         scratch: m_front,
         encoded: _encoded,
-        rust_shape: rust_shape
+        rust_shape: rust_shape,
+        tensor_source: _tensor_source
     } = front;
     let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
     let mut a = a0;

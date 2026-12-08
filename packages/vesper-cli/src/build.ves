@@ -1339,7 +1339,7 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     if !is_package(in input.as_slice()) {
         return not_yet_str(in NOT_YET_LIB_FILE);
     }
-    build_lib_at(in o, in input.as_slice(), in input.as_slice())
+    build_lib_at(in o, in input.as_slice(), in input.as_slice(), in NO_TENSOR_SOURCE.as_bytes())
 }
 
 // `vesper build --lib` of a source that writes tensor types.
@@ -1357,8 +1357,9 @@ pub fn lib_tensor(
     in o: Options,
     in text: Str,
     in input: Slice[u8],
-    instances: bool
-) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    instances: bool,
+    in scratch: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
     if !o.optimize || !o.ast_optimize || instances {
         return lib_tensor_declined();
     }
@@ -1379,11 +1380,22 @@ pub fn lib_tensor(
             TensorModule::TensorElaborated(_) => {},
         }
     }
-    if source_has_pub_fn(in text) {
-        lib_tensor_declined()
-    } else {
-        lib_no_exports()
+    if !source_has_pub_fn(in text) {
+        return lib_no_exports();
     }
+    // A module the optimizer left as it is is built from its lowering: the
+    // library's front assembles the root module as that AST (#6563). One it
+    // rewrote (and the recheck accepted) is not built yet.
+    if changed {
+        return lib_tensor_declined();
+    }
+    match tensor_module_of(in optimized) {
+        TensorModule::TensorElaborated(_) => {},
+        TensorModule::TensorUnsupported => return lib_tensor_declined(),
+        TensorModule::TensorInvalid(_) => return lib_tensor_declined(),
+        TensorModule::NotTensor => return lib_tensor_declined(),
+    }
+    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes())
 }
 
 // `vesper build --lib` of a source that declares no `pub fn`.
@@ -1399,6 +1411,20 @@ pub fn build_lib_single(
     in source: Slice[u8],
     in scratch: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    build_lib_single_with(in o, in source, in scratch, in NO_TENSOR_SOURCE.as_bytes())
+}
+
+// No tensor source: the library's root module is parsed.
+const NO_TENSOR_SOURCE: Str = "";
+
+// `build_lib_single`, the root module assembled as the lowering of
+// `tensor_source` when that is not empty.
+fn build_lib_single_with(
+    in o: Options,
+    in source: Slice[u8],
+    in scratch: Slice[u8],
+    in tensor_source: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
     if let Option::Some(status) = lib_refused(in o) {
         return status;
     }
@@ -1407,7 +1433,7 @@ pub fn build_lib_single(
         Option::None => return not_yet_str(in NOT_YET_LIB_FILE),
     };
     let input = value(in o, slot_input());
-    let status = build_lib_at(in o, in root.as_slice(), in input.as_slice());
+    let status = build_lib_at(in o, in root.as_slice(), in input.as_slice(), in tensor_source);
     package_remove(in root.as_slice());
     status
 }
@@ -1417,7 +1443,8 @@ pub fn build_lib_single(
 fn build_lib_at(
     in o: Options,
     in input: Slice[u8],
-    in named: Slice[u8]
+    in named: Slice[u8],
+    in tensor_source: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
@@ -1444,6 +1471,7 @@ fn build_lib_at(
     let optimized = o.optimize && o.ast_optimize;
     let mut reuse = export_reuse(true);
     reuse.instances = lib_instance_directives(in o);
+    reuse.tensor_source.extend(in tensor_source);
     reuse.scratch = stage2_heap_mark();
     let exported = export_step(
         in input,
