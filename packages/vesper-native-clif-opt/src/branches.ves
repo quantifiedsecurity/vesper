@@ -151,12 +151,6 @@ pub struct Cfg {
     inst: ChunkSeq[u32],
 }
 
-// Whether `i` ends a block of the layout.
-fn is_terminator_in_layout(in f: Func, i: u32) -> bool {
-    let b = inst_block(in f, i);
-    b != NONE && f.blk(w(b)).placed && f.last_inst(b) == i
-}
-
 // Whether destination `d` of `i` is the first of `i`'s destinations at
 // its block (an instruction is one predecessor of a block however many of
 // its destinations go there).
@@ -170,14 +164,40 @@ fn first_dest_at(in f: Func, i: u32, d: u64) -> bool {
     true
 }
 
+// Marks (TERMINATOR) each instruction that is the last of the placed block
+// it belongs to, indexed by instruction number, found from the blocks. The
+// per-instruction test this replaces copied three table rows for every
+// instruction, and `cfg_of` runs once per optimizer step.
+const TERMINATOR: u8 = 1;
+
+fn layout_terminators(in f: Func) -> ChunkSeq[u8] {
+    let ni = f.ninsts();
+    let mut marks = ChunkSeq::new[u8]();
+    marks.resize(ni, 0);
+    for b0 in 0..f.nblocks() {
+        let b = n32(b0);
+        if !f.blk(b0).placed {
+            continue;
+        }
+        let t = f.last_inst(b);
+        if t != NONE && w(t) < ni && inst_block(in f, t) == b {
+            let ok = marks.try_set(w(t), TERMINATOR);
+        }
+    }
+    marks
+}
+
 pub fn cfg_of(in f: Func) -> Cfg {
     let nb = f.nblocks();
     let ni = f.ninsts();
+    let terminators = layout_terminators(in f);
     let mut at = ChunkSeq::new[u64]();
     at.resize(inc(nb), 0);
-    for i0 in 0..ni {
+    let mut i0: u64 = 0;
+    for mark in terminators.as_slice() {
         let i = n32(i0);
-        if !is_terminator_in_layout(in f, i) {
+        i0 = inc(i0);
+        if mark != TERMINATOR {
             continue;
         }
         for d in 0..f.ndests(i) {
@@ -195,9 +215,11 @@ pub fn cfg_of(in f: Func) -> Cfg {
     fill.extend(in at.as_slice());
     let mut insts = ChunkSeq::new[u32]();
     insts.resize(at.try_get(nb).unwrap_or(0), NONE);
-    for i0 in 0..ni {
-        let i = n32(i0);
-        if !is_terminator_in_layout(in f, i) {
+    let mut j0: u64 = 0;
+    for mark in terminators.as_slice() {
+        let i = n32(j0);
+        j0 = inc(j0);
+        if mark != TERMINATOR {
             continue;
         }
         for d in 0..f.ndests(i) {
