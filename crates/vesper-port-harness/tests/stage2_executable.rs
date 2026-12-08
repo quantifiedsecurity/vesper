@@ -1292,6 +1292,80 @@ fn cli_lib_compare(
     Ok(())
 }
 
+/// A library whose `pub fn` opens a stateful handler: `build --lib --no-opt`
+/// lowers it flat (#6391), so its object is not Rust's, but the build must
+/// succeed and answer the interface and summary Rust does.
+const HANDLER_LIBRARY: &str = "pub linear effect Counter {\n    fn next() -> i64;\n}\n\nfn tick(n: i64) -> i64 eff [c: Counter] {\n    wrapping_add(c.next(), n)\n}\n\npub fn count_once() -> i64 {\n    handle c: Counter state k = 0 in {\n        tick(5)\n    } with {\n        return (value, k) => wrapping_add(value, k),\n        next(k, resume) => resume(k, wrapping_add(k, 1)),\n    }\n}\n";
+
+#[test]
+fn rust_free_vesper_build_lib_no_opt_handler_builds() {
+    let (Some(cli), Some(compiler)) = (
+        env_path(STAGE2_CLI_ENV),
+        env_path(vesper_port_harness::COMPILER_ENV),
+    ) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the Rust compiler");
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch = std::env::temp_dir().join(format!(
+        "vesper-stage2-cli-lib-handler-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(scratch.join(GUEST_TEMP)).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let dir = scratch.join("handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = dir.join("handler.ves");
+    std::fs::write(&host, HANDLER_LIBRARY).unwrap();
+    let guest = |file: &str| format!("{GUEST_ROOT}/handler/{file}");
+    let ours = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &[
+            "build",
+            "--lib",
+            &guest("handler.ves"),
+            "--no-opt",
+            "-o",
+            &guest("ours.o"),
+            "--interface",
+            &guest("ours.json"),
+            "--target",
+            TRIPLE,
+        ],
+    )
+    .unwrap();
+    let theirs = run(Command::new(&compiler)
+        .args(["build", "--lib", "--no-opt"])
+        .arg(&host)
+        .arg("-o")
+        .arg(dir.join("theirs.o"))
+        .arg("--interface")
+        .arg(dir.join("theirs.json"))
+        .args(["--target", TRIPLE]))
+    .unwrap();
+    let ours_stderr = String::from_utf8_lossy(&ours.stderr).into_owned();
+    assert!(
+        ours.status.success() && ours_stderr.is_empty(),
+        "the Rust-free vesper failed: {ours_stderr:?}"
+    );
+    assert!(theirs.status.success());
+    let object = std::fs::read(dir.join("ours.o")).unwrap();
+    assert!(!object.is_empty(), "no object was written");
+    assert_eq!(
+        std::fs::read(dir.join("ours.json")).unwrap(),
+        std::fs::read(dir.join("theirs.json")).unwrap(),
+        "the interface differs"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn rust_free_vesper_build_lib_matches_rust() {
     let cli = env_path(STAGE2_CLI_ENV);
