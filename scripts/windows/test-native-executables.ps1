@@ -19,16 +19,26 @@ try {
     }
     $artifacts = [IO.Directory]::CreateTempSubdirectory('vesper-native-')
     try {
+        # Every case runs, so one refusal does not hide the others.
+        $failures = @()
         foreach ($case in $cases) {
             $name, $expected = $case -split ':', 2
             $output = Join-Path $artifacts.FullName "$name${env:VESPER_NATIVE_SUFFIX}"
             & $compiler build "examples/$name.ves" -o $output
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) {
+                $failures += "${name}: build failed with exit code $LASTEXITCODE"
+                continue
+            }
             & $output
             if ($LASTEXITCODE -ne [int]$expected) {
-                throw "${name}: expected $expected, got $LASTEXITCODE"
+                $failures += "${name}: expected $expected, got $LASTEXITCODE"
+                continue
             }
             Write-Output "${name}: host exit $expected"
+        }
+        if ($failures) {
+            $failures | ForEach-Object { [Console]::Error.WriteLine($_) }
+            throw "$($failures.Count) of $($cases.Count) native example cases failed"
         }
     } finally {
         $artifacts.Delete($true)
