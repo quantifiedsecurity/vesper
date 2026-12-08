@@ -10,15 +10,17 @@
 // writes them, the target words, the names, types, world and program
 // section, the expression rows of the payload pool, the entry, the instance
 // limit, the functions' generics, the calls' type arguments and the
-// lowering's extras. A module whose program holds a closure or handler
-// expression, or a generic function, is declined: their rows come from the
-// parsed module and the checker's call table, which this input does not
-// read yet.
+// lowering's extras. A module whose program holds a closure expression is
+// declined (a handler's rows come from the parsed module, which this input
+// reads); the functions' generics and the calls' type arguments come from the
+// checker's call table.
 
 use @vesper/check-data::input::{put_world};
 use @vesper/check-data::util::{put_text_words, u64_at, w};
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{TensorModule, lowered_of, optimizer_types, tensor_module_of};
+use @vesper/check-lower-input::{
+    TensorModule, lowered_with_calls, optimizer_types, tensor_module_of
+};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ir-opt::forward::{forward_program_kept};
 use @vesper/ir-opt::view::{type_classes};
@@ -39,8 +41,6 @@ pub const INPUT_LOWERING_DECLINED: u64 = 1;
 pub const INPUT_OPTIMIZER_DECLINED: u64 = 2;
 // The program holds a closure or handler expression.
 pub const INPUT_EXPRESSIONS: u64 = 3;
-// The program holds a generic function.
-pub const INPUT_GENERICS: u64 = 4;
 // `verified_executable` only: the code generator refused the program (an
 // entry, limit or unsupported construct); its message is in `summary`.
 pub const INPUT_CODEGEN_ERROR: u64 = 5;
@@ -279,7 +279,8 @@ pub fn verified_input_source(
         TensorModule::NotTensor => {},
         _ => return INPUT_LOWERING_DECLINED,
     }
-    let mut l = match lowered_of(in source, in module, inout code) {
+    let mut calls: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut l = match lowered_with_calls(in source, in module, inout code, inout calls) {
         Option::Some(l) => l,
         Option::None => return INPUT_LOWERING_DECLINED,
     };
@@ -297,6 +298,7 @@ pub fn verified_input_source(
     // The functions with a body in the program, with their generics.
     let mut declared: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut in_program: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut generics: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..l.ast.fns.len() {
         let f = match l.ast.fns.try_get(i) {
             Option::Some(f) => f,
@@ -313,19 +315,28 @@ pub fn verified_input_source(
             }
         }
         if present {
-            if f.generic_count != 0 {
-                return INPUT_GENERICS;
-            }
             in_program.push(w(f.name));
+            generics.push(f.generic_count);
+            for k in 0..f.generic_count {
+                let g = l.ast.generic(wrapping_add(f.generic_start, k));
+                generics.push(w(g.name));
+                generics.push(if g.is_row { 1 } else { 0 });
+            }
         }
     }
     extras.push(in_program.len());
+    let mut at: u64 = 0;
     for i in 0..in_program.len() {
         extras.push(u64_at(in in_program, i));
-        extras.push(0);
+        let count = u64_at(in generics, at);
+        let width = wrapping_add(wrapping_mul(count, 2), 1);
+        for k in 0..width {
+            extras.push(u64_at(in generics, wrapping_add(at, k)));
+        }
+        at = wrapping_add(at, width);
     }
-    // No call carries type arguments without a generic function.
-    extras.push(0);
+    // The calls' type arguments, as the checker's table holds them.
+    extras.extend(in calls.as_slice());
     // The lowering's extras: the entry, the limits, whether the region
     // prelude is active and the names of the world's functions.
     put_text_words(inout extras, in entry.as_bytes());

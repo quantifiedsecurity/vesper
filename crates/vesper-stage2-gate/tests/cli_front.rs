@@ -230,7 +230,7 @@ const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// fixtures of tests/self_host_verified_codegen.rs.
 const VERIFIED_FIXTURES: &str = "tests/fixtures/verified_codegen";
 /// The programs of those fixtures the Rust-free `vesper` must build.
-const MIN_VERIFIED_ANSWERS: usize = 18;
+const MIN_VERIFIED_ANSWERS: usize = 21;
 /// The `--codegen` flags that name no generator, or a refused combination.
 const VERIFIED_FLAG_CASES: &[&[&str]] = &[
     &["--codegen", "bogus"],
