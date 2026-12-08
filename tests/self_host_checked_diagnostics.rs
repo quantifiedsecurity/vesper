@@ -1623,6 +1623,97 @@ fn name_and_declaration_rows_match_rust() {
     );
 }
 
+/// Programs whose declared types name an unknown type (E0101), a region
+/// handle without a capability (E0797) or handle a capability effect
+/// (E0701). Each is `(source, answered)`: an answered one comes back as
+/// Rust's rows; an unanswered one must match Rust or decline, because the
+/// name is also written where `valid_type` checks a type the declared sites
+/// do not model, or the order of the rows needs more than one function.
+const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
+    ("fn main(x: Absent) {}", true),
+    (
+        "fn f(x: Absent, y: Missing) {} fn main() -> i64 { 0 }",
+        true,
+    ),
+    ("fn f(x: Absent) -> Gone {} fn main() -> i64 { 0 }", false),
+    (
+        "copy struct Bad { a: Missing, b: Gone } fn main() -> i64 { 0 }",
+        true,
+    ),
+    (
+        "copy struct Zed { a: Q } copy struct Alpha { b: R } fn main() -> i64 { 0 }",
+        true,
+    ),
+    ("copy struct Bad { f: Missing } fn bad(x: Absent) {}", true),
+    ("fn main(x: (Absent, i64)) {}", true),
+    ("fn main(f: fn(Missing) -> Gone) {}", true),
+    ("fn main(sink cb: fn() eff [Fail[Unknown]]) {}", true),
+    ("fn main(x: ChunkSeq[Absent]) {}", true),
+    (
+        "effect E { fn op(x: Nope) -> u64; fn two(y: u64) -> Nope2; } fn main() -> i64 { 0 }",
+        true,
+    ),
+    (
+        "fn leak() -> RegionBox[r, i64] { leak() } fn main() -> i64 { 0 }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { handle Realtime in { 1 } with { return value => value, } }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { handle ConstDenorm in { 1 } with { return v => v, } }",
+        true,
+    ),
+    // The name is also written at a site the declared types do not model.
+    ("fn main() { let x: Absent = 1; }", false),
+    ("fn main() { let f = |q: Absent| 1; }", false),
+    ("fn main() -> i64 { let x = Absent { a: 1 }; 0 }", false),
+    ("fn main(y: Absent) -> i64 { let z: Absent = y; 0 }", false),
+    // A generic of another declaration, a wrong arity or shape.
+    ("fn id[T](x: T) -> T { x } fn main(y: T) {}", false),
+    ("fn main(x: ChunkSeq[Absent, i64]) {}", false),
+    ("fn main(x: i64[u8]) {}", false),
+    ("fn main(x: Vec[u8, 3]) {}", false),
+    // Rows of several functions come in name order.
+    ("fn f(x: Absent) {} fn g(y: Absent2) {}", false),
+    // An unknown type has no mode of its own: Rust treats it as linear.
+    (
+        "fn f(x: Absent) -> i64 { let y = x; 0 } fn main() -> i64 { 0 }",
+        false,
+    ),
+    ("fn f(sink s: Absent) {} fn main() -> i64 { 0 }", false),
+];
+
+/// The least of [`UNKNOWN_TYPE_SOURCES`] the chain answers.
+const MIN_UNKNOWN_TYPE_ANSWERED: usize = 14;
+
+#[test]
+fn unknown_type_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, (source, answered)) in UNKNOWN_TYPE_SOURCES.iter().enumerate() {
+        let name = format!("unknown type {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        if *answered {
+            assert!(
+                matches!(vesper(source), Answer::Rows(_)),
+                "{name}: not answered: {source}"
+            );
+        }
+    }
+    tally.report("unknown type sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_UNKNOWN_TYPE_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// `break`, `continue` and `return` that leave a closure, a handled body or a
 /// handler clause (E0213): each must match Rust or decline, and the first
 /// [`MIN_CONTROL_ANSWERED`] must be answered.

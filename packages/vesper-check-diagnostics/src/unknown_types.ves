@@ -1,0 +1,599 @@
+// E0101 for an unknown type name in a declared type (`Checker::valid_type`
+// of src/check.rs): fields of ADTs, parameters and results of functions and
+// of effect operations, and the type arguments of the effects a function
+// type names. The walk follows `valid_type` for the shapes it models and
+// refuses (`false`) any other rule: a vector, region or `dyn` spelling, a
+// wrong arity, an unknown or capability effect, a duplicate label.
+//
+// Types are walked in the AST, one site at a time, because core typing's
+// types are hash-consed and lose where a type was written. A name this
+// reports must still be accounted for by the declared sites alone
+// (`unknown_names`): every whole-word occurrence of it in the source is one
+// of the type nodes the walk visited, so no body annotation, closure
+// parameter, cast or turbofish argument (sites `valid_type` also checks)
+// can write the same row.
+
+use @vesper/ast::{
+    Ast, EffectNode, EffectsNode, FnNode, FieldNode, GenericNode, ParamNode, TypeNode, VariantNode,
+    AdtNode, EffectDeclNode, FUNCTION_PARAM_TYPE, FUNCTION_PARAM_WORDS, TYPE_FUNCTION, TYPE_NAMED,
+    TYPE_ROW, TYPE_TUPLE, list_at, list_len, none
+};
+use @vesper/check-collect::{name_text};
+use @vesper/check-core-typing::exprs::{Ck, effect_decl, is_capability_effect};
+use @vesper/check-core-typing::regions::{region_declared};
+use @vesper-std/arena::{idx_from_raw};
+
+const NONE32: u32 = 4294967295;
+// `World::lookup` of a name that no ADT holds.
+const NO_ADT: u32 = NONE32;
+const UNDERSCORE: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+// The type arguments of `ChunkSeq` and `Slice`, and of the region handles
+// `RegionBox[r, T]` and `Watermark[r]` (`regions::validate_type`).
+const SEQ_ARGS: u64 = 1;
+const REGION_BOX_ARGS: u64 = 2;
+const WATERMARK_ARGS: u64 = 1;
+// The label of a region handle is its first argument.
+const HANDLE_LABEL: u64 = 0;
+const HANDLE_PAYLOAD: u64 = 1;
+
+// What a walk found: E0101 for an unknown type `name`, E0797 for a region
+// handle `name` with the wrong number (`count`) of arguments, or E0797 for
+// a handle whose label `other` (a row variable) names no region capability.
+pub const FINDING_UNKNOWN: u8 = 0;
+pub const FINDING_REGION_ARITY: u8 = 1;
+pub const FINDING_REGION_LABEL: u8 = 2;
+
+pub copy struct TypeFinding {
+    kind: u8,
+    name: u32,
+    other: u32,
+    count: u64
+}
+
+fn type_at(in a: Ast, t: u32) -> TypeNode {
+    a.types.get_or(idx_from_raw[TypeNode](t), TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 })
+}
+
+fn effects_at(in a: Ast, e: u32) -> EffectsNode {
+    a.effects.get_or(idx_from_raw[EffectsNode](e), EffectsNode { instances: 0, tail: none() })
+}
+
+fn effect_at(in a: Ast, e: u32) -> EffectNode {
+    a.effect_nodes
+        .get_or(idx_from_raw[EffectNode](e), EffectNode { label: none(), name: none(), args: 0 })
+}
+
+fn generic_at(in a: Ast, g: u32) -> GenericNode {
+    a.generics
+        .get_or(idx_from_raw[GenericNode](g), GenericNode { name: none(), bound: 0, row: false })
+}
+
+pub fn adt_node(in a: Ast, i: u64) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](wrapping_u32(i)),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: none(),
+            variants: none(),
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+pub fn effect_decl_node(in a: Ast, i: u64) -> EffectDeclNode {
+    a.effect_decls.get_or(
+        idx_from_raw[EffectDeclNode](wrapping_u32(i)),
+        EffectDeclNode { name: none(), linear: false, generics: 0, ops: 0, start: 0, end: 0 }
+    )
+}
+
+pub fn fn_node(in a: Ast, i: u32) -> FnNode {
+    a.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: none(),
+            params: none(),
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+pub fn param_node(in a: Ast, i: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](i),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: 0,
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+pub fn variant_node(in a: Ast, i: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: none(), fields: none(), named: false }
+    )
+}
+
+pub fn field_node(in a: Ast, i: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: none(), ty: none(), modality: 3, temperature: 0 }
+    )
+}
+
+// The checker's symbol of the AST name `sym`, or `NONE32` when the checker
+// never saw the text.
+fn ck_name(in a: Ast, in ck: Ck, sym: u32) -> u32 {
+    let text = name_text(in a, sym);
+    ck.ctx.names.lookup(text.as_bytes())
+}
+
+// Whether the generics list `generics` declares `sym`: any generic, or only
+// one that is not an effect row.
+fn declares(in a: Ast, generics: u32, sym: u32, rows_only: bool, plain_only: bool) -> bool {
+    for i in 0..list_len(in a, generics) {
+        let g = generic_at(in a, list_at(in a, generics, i));
+        if g.name != sym {
+            continue;
+        }
+        if rows_only && !g.row {
+            continue;
+        }
+        if plain_only && g.row {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+// `seq::mentions_slice` of an AST type: whether `Slice` is named anywhere.
+fn mentions_slice(in a: Ast, in ck: Ck, t: u32) -> bool {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_NAMED {
+        if ck_name(in a, in ck, n.a) == ck.ctx.world.k.slice {
+            return true;
+        }
+        for i in 0..list_len(in a, n.b) {
+            if mentions_slice(in a, in ck, list_at(in a, n.b, i)) {
+                return true;
+            }
+        }
+    } else if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if mentions_slice(in a, in ck, list_at(in a, n.a, i)) {
+                return true;
+            }
+        }
+    } else if n.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, n.a) / FUNCTION_PARAM_WORDS) {
+            let at = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
+            if mentions_slice(in a, in ck, list_at(in a, n.a, at)) {
+                return true;
+            }
+        }
+        return mentions_slice(in a, in ck, n.b);
+    }
+    false
+}
+
+// `Checker::valid_effects` for the effects `e`: the type arguments of every
+// effect the module declares, in order. Anything the walk does not model
+// (an effect row not in scope, a repeated label, a capability or unknown
+// effect, a wrong argument count) refuses.
+fn effect_names(
+    in a: Ast,
+    in ck: Ck,
+    e: u32,
+    generics: u32,
+    inout found: ChunkSeq[TypeFinding]
+) -> bool {
+    let effects = effects_at(in a, e);
+    if effects.tail != none() && !declares(in a, generics, effects.tail, true, false) {
+        return false;
+    }
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, effects.instances) {
+        let inst = effect_at(in a, list_at(in a, effects.instances, i));
+        if inst.label != none() {
+            for j in 0..labels.len() {
+                if labels.try_get(j).unwrap_or(none()) == inst.label {
+                    return false;
+                }
+            }
+            labels.push(inst.label);
+        }
+        let name = ck_name(in a, in ck, inst.name);
+        if name == NONE32 || is_capability_effect(in ck, name) {
+            return false;
+        }
+        let decl = effect_decl(in ck, name);
+        if decl.name == NONE32 || widen_u64(decl.generic_count) != list_len(in a, inst.args) {
+            return false;
+        }
+        for j in 0..list_len(in a, inst.args) {
+            if !type_names(in a, in ck, list_at(in a, inst.args, j), generics, inout found) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// `Checker::valid_type` of the AST type `t` in the scope of `generics`: the
+// AST names of the unknown types it writes E0101 for, in order, appended to
+// `found`. False when the type needs a rule this walk does not follow.
+pub fn type_names(
+    in a: Ast,
+    in ck: Ck,
+    t: u32,
+    generics: u32,
+    inout found: ChunkSeq[TypeFinding]
+) -> bool {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if !type_names(in a, in ck, list_at(in a, n.a, i), generics, inout found) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if n.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, n.a) / FUNCTION_PARAM_WORDS) {
+            let at = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
+            if !type_names(in a, in ck, list_at(in a, n.a, at), generics, inout found) {
+                return false;
+            }
+        }
+        if !type_names(in a, in ck, n.b, generics, inout found) {
+            return false;
+        }
+        return effect_names(in a, in ck, n.c, generics, inout found);
+    }
+    if n.kind == TYPE_ROW {
+        return effect_names(in a, in ck, n.a, generics, inout found);
+    }
+    if n.kind != TYPE_NAMED {
+        return true;
+    }
+    let k = ck.ctx.world.k;
+    let known = ck_name(in a, in ck, n.a);
+    let args = list_len(in a, n.b);
+    if known != NONE32 {
+        // Vector spellings are checked as a whole (E1401), elsewhere.
+        if known == k.vec || known == k.mask {
+            return true;
+        }
+        if known == k.chunk_seq || known == k.slice {
+            if args != SEQ_ARGS {
+                return false;
+            }
+            let element = list_at(in a, n.b, 0);
+            if type_at(in a, element).kind == TYPE_FUNCTION
+                || mentions_slice(in a, in ck, element)
+            {
+                return false;
+            }
+            return type_names(in a, in ck, element, generics, inout found);
+        }
+        if known == k.region_box || known == k.watermark {
+            return handle_names(in a, in ck, n, known == k.region_box, generics, inout found);
+        }
+        // `dyn`, `TiledSeq`, `Box` and `Region` have rules of their own.
+        if known == k.dyn_ || known == k.tiled_seq || known == k.box_ || known == k.region {
+            return false;
+        }
+        let adt = ck.ctx.world.lookup(known);
+        if adt != NO_ADT {
+            if widen_u64(ck.ctx.world.adt(adt).gn) != args {
+                return false;
+            }
+            return type_args(in a, in ck, n.b, generics, inout found);
+        }
+        if k.is_scalar(known) || known == k.string || known == k.str_ {
+            if args != 0 {
+                return false;
+            }
+            return true;
+        }
+    }
+    if declares(in a, generics, n.a, false, true) {
+        if args != 0 {
+            return false;
+        }
+        return true;
+    }
+    if declares(in a, generics, n.a, true, false) {
+        return type_args(in a, in ck, n.b, generics, inout found);
+    }
+    found.push(TypeFinding { kind: FINDING_UNKNOWN, name: n.a, other: none(), count: 0 });
+    type_args(in a, in ck, n.b, generics, inout found)
+}
+
+// `regions::validate_type` of `RegionBox[r, T]` (`plain`: two arguments) or
+// `Watermark[r]`, then the arguments after the label (`Checker::valid_type`).
+// A label the source spells as a row variable `r` names no capability here:
+// `unknown_names` has checked that `r` is written nowhere else.
+fn handle_names(
+    in a: Ast,
+    in ck: Ck,
+    n: TypeNode,
+    box: bool,
+    generics: u32,
+    inout found: ChunkSeq[TypeFinding]
+) -> bool {
+    if !region_declared(in ck) {
+        return false;
+    }
+    let args = list_len(in a, n.b);
+    let arity = if box { REGION_BOX_ARGS } else { WATERMARK_ARGS };
+    if args != arity {
+        found.push(TypeFinding {
+            kind: FINDING_REGION_ARITY,
+            name: n.a,
+            other: wrapping_u32(arity),
+            count: args
+        });
+    } else {
+        let label = type_at(in a, list_at(in a, n.b, HANDLE_LABEL));
+        if label.kind != TYPE_ROW {
+            return false;
+        }
+        let row = effects_at(in a, label.a);
+        if row.tail == none() || list_len(in a, row.instances) != 0 {
+            return false;
+        }
+        found.push(TypeFinding {
+            kind: FINDING_REGION_LABEL,
+            name: n.a,
+            other: row.tail,
+            count: 0
+        });
+    }
+    for i in HANDLE_PAYLOAD..args {
+        if !type_names(in a, in ck, list_at(in a, n.b, i), generics, inout found) {
+            return false;
+        }
+    }
+    true
+}
+
+fn type_args(
+    in a: Ast,
+    in ck: Ck,
+    list: u32,
+    generics: u32,
+    inout found: ChunkSeq[TypeFinding]
+) -> bool {
+    for i in 0..list_len(in a, list) {
+        if !type_names(in a, in ck, list_at(in a, list, i), generics, inout found) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether every function type of a type site is walkable and the names it
+// writes: for a function's signature (result, parameters, effects) a call to
+// `signature_names`.
+pub fn signature_names(
+    in a: Ast,
+    in ck: Ck,
+    f: FnNode,
+    inout found: ChunkSeq[TypeFinding]
+) -> bool {
+    if !type_names(in a, in ck, f.result, f.generics, inout found) {
+        return false;
+    }
+    for p in 0..list_len(in a, f.params) {
+        let param = param_node(in a, list_at(in a, f.params, p));
+        if !type_names(in a, in ck, param.ty, f.generics, inout found) {
+            return false;
+        }
+    }
+    effect_names(in a, in ck, f.effects, f.generics, inout found)
+}
+
+// The function effects of `f` apart: the names `valid_effects` of a
+// function's own row writes.
+pub fn row_names(in a: Ast, in ck: Ck, f: FnNode, inout found: ChunkSeq[TypeFinding]) -> bool {
+    effect_names(in a, in ck, f.effects, f.generics, inout found)
+}
+
+// Whether function `index` is an operation of an effect declaration: its
+// types are the effect's sites, not a function's.
+pub fn is_effect_op(in a: Ast, index: u64) -> bool {
+    for i in 0..a.effect_decls.len() {
+        let effect = effect_decl_node(in a, i);
+        for o in 0..list_len(in a, effect.ops) {
+            if widen_u64(list_at(in a, effect.ops, o)) == index {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The names of every declared type site of the module, in visit order, and
+// whether every site is walkable.
+fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        for v in 0..list_len(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, v));
+            for f in 0..list_len(in a, variant.fields) {
+                let field = field_node(in a, list_at(in a, variant.fields, f));
+                if !type_names(in a, in ck, field.ty, adt.generics, inout found) {
+                    return false;
+                }
+            }
+        }
+    }
+    for i in 0..a.effect_decls.len() {
+        let effect = effect_decl_node(in a, i);
+        for o in 0..list_len(in a, effect.ops) {
+            let op = fn_node(in a, list_at(in a, effect.ops, o));
+            if !operation_names(in a, in ck, effect.generics, op, inout found) {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.fns.len() {
+        if is_effect_op(in a, i) {
+            continue;
+        }
+        if !signature_names(in a, in ck, fn_node(in a, wrapping_u32(i)), inout found) {
+            return false;
+        }
+    }
+    true
+}
+
+// The names of an effect operation `op` of an effect with `generics`:
+// parameters, then the result.
+pub fn operation_names(
+    in a: Ast,
+    in ck: Ck,
+    generics: u32,
+    op: FnNode,
+    inout found: ChunkSeq[TypeFinding]
+) -> bool {
+    for p in 0..list_len(in a, op.params) {
+        let param = param_node(in a, list_at(in a, op.params, p));
+        if !type_names(in a, in ck, param.ty, generics, inout found) {
+            return false;
+        }
+    }
+    type_names(in a, in ck, op.result, generics, inout found)
+}
+
+fn ident_byte(c: u8) -> bool {
+    (c >= DIGIT_ZERO && c <= DIGIT_NINE)
+        || c == UNDERSCORE
+        || (c >= UPPER_A && c <= UPPER_Z)
+        || (c >= LOWER_A && c <= LOWER_Z)
+}
+
+// How many times `word` stands alone as an identifier in `b`.
+fn word_count(in b: Slice[u8], in word: Slice[u8]) -> u64 {
+    let mut count = 0;
+    if word.len() == 0 || b.len() < word.len() {
+        return 0;
+    }
+    for i in 0..wrapping_add(wrapping_sub(b.len(), word.len()), 1) {
+        let mut same = true;
+        for j in 0..word.len() {
+            if b.try_get(wrapping_add(i, j)).unwrap_or(0) != word.try_get(j).unwrap_or(1) {
+                same = false;
+                break;
+            }
+        }
+        if !same {
+            continue;
+        }
+        let before = if i == 0 {
+            0
+        } else {
+            b.try_get(wrapping_sub(i, 1)).unwrap_or(0)
+        };
+        let after = b.try_get(wrapping_add(i, word.len())).unwrap_or(0);
+        if !ident_byte(before) && !ident_byte(after) {
+            count = wrapping_add(count, 1);
+        }
+    }
+    count
+}
+
+// The spelling of a finding that must appear nowhere else in the source, or
+// `none()`.
+fn counted_name(f: TypeFinding) -> u32 {
+    if f.kind == FINDING_UNKNOWN {
+        f.name
+    } else if f.kind == FINDING_REGION_LABEL {
+        f.other
+    } else {
+        none()
+    }
+}
+
+// The checker's symbols of the unknown type names `valid_type` rejects in
+// the declared sites of `a`, when those sites account for every occurrence
+// of each name in `source`; none (`Option::None`) when a site is not
+// walkable, no name is unknown or a name is written anywhere else too.
+pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq[u32]] {
+    // Trait declarations, inherent impls and conformances hold methods in
+    // `a.fns` that Rust does not check as functions (unused traits are
+    // dropped, conformances are rewritten): their sites are not modeled.
+    if a.traits.len() > 0 || a.impls.len() > 0 || a.confs.len() > 0 {
+        return Option::None;
+    }
+    let mut found = ChunkSeq::new[TypeFinding]();
+    if !all_names(in a, in ck, inout found) || found.len() == 0 {
+        return Option::None;
+    }
+    let bytes = source.as_bytes();
+    let mut explained = ChunkSeq::new[u32]();
+    for i in 0..found.len() {
+        let finding = found
+            .try_get(i)
+            .unwrap_or(TypeFinding {
+                kind: FINDING_UNKNOWN,
+                name: none(),
+                other: none(),
+                count: 0
+            });
+        // The spelling that must appear nowhere else: the unknown type, or
+        // the label of a handle. An arity error counts no name.
+        let sym = counted_name(finding);
+        if sym == none() {
+            continue;
+        }
+        let mut visits = 0;
+        for j in 0..found.len() {
+            let other = found.try_get(j).unwrap_or(finding);
+            if other.kind == finding.kind && counted_name(other) == sym {
+                visits = wrapping_add(visits, 1);
+            }
+        }
+        let text = name_text(in a, sym);
+        // A bare number is a lane count, not a type name: `valid_type` and
+        // the shape rules own it.
+        let first = text.as_bytes().try_get(0).unwrap_or(0);
+        if first >= DIGIT_ZERO && first <= DIGIT_NINE {
+            return Option::None;
+        }
+        // Each visit is one occurrence the source spells.
+        if word_count(in bytes, in text.as_bytes()) != visits {
+            return Option::None;
+        }
+        // Interned: a label the checker never met is still the name the
+        // scope guards look for.
+        explained.push(ck.ctx.names.intern(in text.as_bytes()));
+    }
+    Option::Some(explained)
+}

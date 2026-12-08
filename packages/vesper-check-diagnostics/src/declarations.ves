@@ -7,6 +7,10 @@
 use @vesper/ast::{AdtNode, Ast, FieldNode, FnNode, ParamNode, VariantNode, list_at, list_len, none};
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{Ck};
+use self::unknown_types::{
+    FINDING_REGION_ARITY, FINDING_REGION_LABEL, TypeFinding, effect_decl_node, fn_node,
+    is_effect_op, row_names, type_names
+};
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD};
 use @vesper/check-data::types::{TyMode};
 use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
@@ -149,6 +153,12 @@ pub const DECL_DUP_VARIANT: u8 = 0;
 pub const DECL_DUP_FIELD: u8 = 1;
 pub const DECL_RELAX: u8 = 2;
 pub const DECL_DUP_PARAM: u8 = 3;
+// `valid_type`'s E0101 for an unknown type name (`name`, an AST symbol).
+pub const DECL_UNKNOWN_TYPE: u8 = 4;
+// `regions::validate_type`'s E0797: a handle `name` with `count` type
+// arguments, or one whose label `other` names no region capability.
+pub const DECL_REGION_ARITY: u8 = 5;
+pub const DECL_REGION_LABEL: u8 = 6;
 
 // One diagnostic. `name` is the AST symbol of the field of a `DECL_RELAX`
 // row; `from` is the mode of its type and `to` the modality it claims.
@@ -158,11 +168,22 @@ pub copy struct DeclRow {
     end: u64,
     name: u32,
     from: u8,
-    to: u8
+    to: u8,
+    other: u32,
+    count: u64
 }
 
 fn row(kind: u8, start: u64, end: u64) -> DeclRow {
-    DeclRow { kind: kind, start: start, end: end, name: none(), from: 0, to: 0 }
+    DeclRow {
+        kind: kind,
+        start: start,
+        end: end,
+        name: none(),
+        from: 0,
+        to: 0,
+        other: none(),
+        count: 0
+    }
 }
 
 // Whether a variant of `adt` repeats a name or has a field repeating one or
@@ -185,6 +206,47 @@ fn adt_may_break(in a: Ast, adt: AdtNode) -> bool {
         }
     }
     repeats(in variant_names)
+}
+
+// One E0101 row for each unknown type name of a site.
+fn push_unknown(
+    in names: ChunkSeq[TypeFinding],
+    start: u64,
+    end: u64,
+    inout rows: ChunkSeq[DeclRow]
+) {
+    for i in 0..names.len() {
+        let finding = names
+            .try_get(i)
+            .unwrap_or(TypeFinding { kind: 0, name: none(), other: none(), count: 0 });
+        let kind = if finding.kind == FINDING_REGION_ARITY {
+            DECL_REGION_ARITY
+        } else if finding.kind == FINDING_REGION_LABEL {
+            DECL_REGION_LABEL
+        } else {
+            DECL_UNKNOWN_TYPE
+        };
+        let mut found = row(kind, start, end);
+        found.name = finding.name;
+        found.other = finding.other;
+        found.count = finding.count;
+        rows.push(found);
+    }
+}
+
+// Whether a field of `adt` names an unknown type.
+fn adt_unknown(in a: Ast, in ck: Ck, adt: AdtNode) -> bool {
+    for v in 0..list_len(in a, adt.variants) {
+        let variant = variant_at(in a, list_at(in a, adt.variants, v));
+        for f in 0..list_len(in a, variant.fields) {
+            let field = field_at(in a, list_at(in a, variant.fields, f));
+            let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+            if !type_names(in a, in ck, field.ty, adt.generics, inout names) || names.len() != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Whether `x` sorts before `y` as a `String` does.
@@ -242,11 +304,15 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u64 {
 // does not follow: an ADT or function of the module the world does not
 // carry the same way, several functions with a repeated parameter, or an
 // affine generator state with a repeated or relaxed field (E0321).
-pub fn declaration_rows(in a: Ast, inout ck: Ck) -> Option[ChunkSeq[DeclRow]] {
+// With `types`, the unknown type names of the declared types
+// (unknown_types.ves) add their E0101 rows in place: the caller checked that
+// the module's declared sites are all walkable.
+pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq[DeclRow]] {
     let mut rows: ChunkSeq[DeclRow] = ChunkSeq::new[DeclRow]();
     let mut broken: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..a.adts.len() {
-        if adt_may_break(in a, adt_at(in a, i)) {
+        let adt = adt_at(in a, i);
+        if adt_may_break(in a, adt) || (types && adt_unknown(in a, in ck, adt)) {
             broken.push(i);
         }
     }
@@ -306,6 +372,13 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck) -> Option[ChunkSeq[DeclRow]] {
                     rows.push(row(DECL_DUP_FIELD, widen_u64(adt.start), widen_u64(adt.end)));
                 }
                 field_names.push(field.name);
+                if types {
+                    let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+                    if !type_names(in a, in ck, field.ty, adt.generics, inout names) {
+                        return Option::None;
+                    }
+                    push_unknown(in names, widen_u64(adt.start), widen_u64(adt.end), inout rows);
+                }
                 if field.modality == NO_MODALITY {
                     continue;
                 }
@@ -331,17 +404,77 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck) -> Option[ChunkSeq[DeclRow]] {
             }
         }
     }
+    if types {
+        // `Checker::declarations` visits the effects after the ADTs: each
+        // operation's parameters, then its result.
+        let mut broken_effects = 0;
+        for i in 0..a.effect_decls.len() {
+            let effect = effect_decl_node(in a, i);
+            let mut found: ChunkSeq[DeclRow] = ChunkSeq::new[DeclRow]();
+            for o in 0..list_len(in a, effect.ops) {
+                let op = fn_node(in a, list_at(in a, effect.ops, o));
+                for p in 0..list_len(in a, op.params) {
+                    let param = param_at(in a, list_at(in a, op.params, p));
+                    let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+                    if !type_names(in a, in ck, param.ty, effect.generics, inout names) {
+                        return Option::None;
+                    }
+                    push_unknown(
+                        in names,
+                        widen_u64(param.start),
+                        widen_u64(param.end),
+                        inout found
+                    );
+                }
+                let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+                if !type_names(in a, in ck, op.result, effect.generics, inout names) {
+                    return Option::None;
+                }
+                push_unknown(in names, widen_u64(op.start), widen_u64(op.end), inout found);
+            }
+            if found.len() != 0 {
+                broken_effects = wrapping_add(broken_effects, 1);
+                rows.extend(in found.as_slice());
+            }
+        }
+        // Effects come by name: one broken effect needs no ordering.
+        if broken_effects > 1 {
+            return Option::None;
+        }
+    }
     let mut broken_fns = 0;
     for i in 0..a.fns.len() {
         let f = fn_at(in a, i);
         let mut param_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut found: ChunkSeq[DeclRow] = ChunkSeq::new[DeclRow]();
+        let operation = types && is_effect_op(in a, i);
+        if types && !operation {
+            let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+            if !type_names(in a, in ck, f.result, f.generics, inout names) {
+                return Option::None;
+            }
+            push_unknown(in names, widen_u64(f.start), widen_u64(f.end), inout found);
+        }
         for p in 0..list_len(in a, f.params) {
             let param = param_at(in a, list_at(in a, f.params, p));
+            if types && !operation {
+                let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+                if !type_names(in a, in ck, param.ty, f.generics, inout names) {
+                    return Option::None;
+                }
+                push_unknown(in names, widen_u64(param.start), widen_u64(param.end), inout found);
+            }
             if has32(in param_names, param.name) {
                 found.push(row(DECL_DUP_PARAM, widen_u64(param.start), widen_u64(param.end)));
             }
             param_names.push(param.name);
+        }
+        if types && !operation {
+            let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+            if !row_names(in a, in ck, f, inout names) {
+                return Option::None;
+            }
+            push_unknown(in names, widen_u64(f.start), widen_u64(f.end), inout found);
         }
         if found.len() != 0 {
             broken_fns = wrapping_add(broken_fns, 1);

@@ -78,8 +78,8 @@ use self::builtin_prelude::{
     builtins_of, lowered_injection, request_free_items
 };
 use self::declarations::{
-    DECL_DUP_FIELD, DECL_DUP_PARAM, DECL_DUP_VARIANT, DECL_RELAX, DeclRow, declaration_rows,
-    maybe_declaration_error
+    DECL_DUP_FIELD, DECL_DUP_PARAM, DECL_DUP_VARIANT, DECL_RELAX, DECL_REGION_ARITY,
+    DECL_REGION_LABEL, DECL_UNKNOWN_TYPE, DeclRow, declaration_rows, maybe_declaration_error
 };
 use self::dyn_lower::{DynStage, ForwardFailure, forward_failures, lower_dyn_module};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
@@ -106,6 +106,7 @@ use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope};
+use self::unknown_types::{unknown_names};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -277,6 +278,11 @@ const REASON_DECLARATION: Str = "declarations";
 // The declaration rows' codes, and `Mode`'s codes (`TyMode`).
 const CODE_DUPLICATE: Str = "E0100";
 const CODE_RELAX: Str = "E0105";
+const CODE_UNKNOWN_TYPE: Str = "E0101";
+const CODE_REGION: Str = "E0797";
+const HELP_REGION_LABEL: Str = "bind one with `region r { ... }` or declare `eff [r: Region]`";
+const HELP_REGION_BOX: Str = "write RegionBox[r, T] for a T allocated in region r";
+const HELP_WATERMARK: Str = "write Watermark[r] for a checkpoint of region r";
 const MODE_CODE_COPY: u8 = 0;
 const MODE_CODE_AFFINE: u8 = 1;
 // A clean world naming `Trace` whose rules (E0750-E0754, src/
@@ -917,7 +923,14 @@ fn valid_region_handle(in ck: Ck, ty: u32) -> bool {
     row.n == 0 && row.tail != 0
 }
 
-fn maybe_invalid_type(inout ck: Ck, input_types: u64, numeric_ok: bool) -> bool {
+// `explained`: the unknown names (checker symbols) whose rows the declaration
+// pass writes; an argument-free node of one is not counted.
+fn maybe_invalid_type(
+    inout ck: Ck,
+    input_types: u64,
+    numeric_ok: bool,
+    in explained: ChunkSeq[u32]
+) -> bool {
     let k = ck.ctx.world.k;
     let generics = generic_names(in ck);
     // The profile of an `Isa[P]` row entry is not read as a type either.
@@ -949,6 +962,9 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64, numeric_ok: bool) -> bool 
             || contains32(in profiles, wrapping_u32(t))
             || contains32(in object_traits, wrapping_u32(t))
         {
+            continue;
+        }
+        if node.n == 0 && contains32(in explained, node.name) {
             continue;
         }
         // A lane count the source writes only where its shape is checked.
@@ -1663,7 +1679,16 @@ fn report_active_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 }
 
 fn no_decl_row() -> DeclRow {
-    DeclRow { kind: DECL_DUP_PARAM, start: 0, end: 0, name: none(), from: 0, to: 0 }
+    DeclRow {
+        kind: DECL_DUP_PARAM,
+        start: 0,
+        end: 0,
+        name: none(),
+        from: 0,
+        to: 0,
+        other: none(),
+        count: 0
+    }
 }
 
 // `{:?}` of a `Mode` by its code.
@@ -1686,6 +1711,25 @@ fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
         message.extend(in "duplicate field".as_bytes());
     } else if row.kind == DECL_DUP_PARAM {
         message.extend(in "duplicate parameter".as_bytes());
+    } else if row.kind == DECL_UNKNOWN_TYPE {
+        let unknown = name_text(in a, row.name);
+        message.extend(in "unknown type '".as_bytes());
+        message.extend(in unknown.as_bytes());
+        message.extend(in "'".as_bytes());
+    } else if row.kind == DECL_REGION_ARITY {
+        let handle = name_text(in a, row.name);
+        message.extend(in handle.as_bytes());
+        message.extend(in " expects ".as_bytes());
+        push_decimal(inout message, widen_u64(row.other));
+        message.extend(in " type arguments, found ".as_bytes());
+        push_decimal(inout message, row.count);
+    } else if row.kind == DECL_REGION_LABEL {
+        let handle = name_text(in a, row.name);
+        let label = name_text(in a, row.other);
+        message.extend(in "the first argument of ".as_bytes());
+        message.extend(in handle.as_bytes());
+        message.extend(in " must name a region capability in scope, found ".as_bytes());
+        message.extend(in label.as_bytes());
     } else {
         let field = name_text(in a, row.name);
         message.extend(in "field '".as_bytes());
@@ -1697,10 +1741,28 @@ fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
     }
     let code = if row.kind == DECL_RELAX {
         CODE_RELAX
+    } else if row.kind == DECL_UNKNOWN_TYPE {
+        CODE_UNKNOWN_TYPE
+    } else if row.kind == DECL_REGION_ARITY || row.kind == DECL_REGION_LABEL {
+        CODE_REGION
     } else {
         CODE_DUPLICATE
     };
-    let diag = new_diag(inout d, in code.as_bytes(), in message.as_slice(), row.start, row.end);
+    let mut diag = new_diag(inout d, in code.as_bytes(), in message.as_slice(), row.start, row.end);
+    let mut help = HELP_REGION_LABEL;
+    if row.kind == DECL_REGION_ARITY {
+        help = if row.other == REGION_BOX_ARGS {
+            HELP_REGION_BOX
+        } else {
+            HELP_WATERMARK
+        };
+    }
+    if row.kind == DECL_REGION_ARITY || row.kind == DECL_REGION_LABEL {
+        let (help_a, help_b) = add_text(inout d, in help.as_bytes());
+        diag.has_help = true;
+        diag.help_a = help_a;
+        diag.help_b = help_b;
+    }
     d.rows.push(diag);
 }
 
@@ -2716,8 +2778,24 @@ fn checked_typed(
     // A world with no diagnostics yet is clean only once the guards below
     // pass too: the checks after them are `post_checks_from_source`'s.
     let clean = d.rows.len() == 0;
-    if maybe_invalid_type(inout ck, input_types, !stray_numeric_type(in a)) {
-        return reason_text(in REASON_UNKNOWN_TYPE);
+    // An unknown type name written only at declared sites is E0101 there
+    // (`declaration_rows`); any other doubt about a type declines.
+    let numeric_ok = !stray_numeric_type(in a);
+    let mut explained = ChunkSeq::new[u32]();
+    let mut type_rows = false;
+    if maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) {
+        if clean {
+            match unknown_names(in source, in a, inout ck) {
+                Option::Some(names) => {
+                    explained = names;
+                    type_rows = true;
+                },
+                Option::None => {},
+            }
+        }
+        if !type_rows || maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) {
+            return reason_text(in REASON_UNKNOWN_TYPE);
+        }
     }
     if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
         return reason_text(in REASON_UNKNOWN_TYPE);
@@ -2726,11 +2804,28 @@ fn checked_typed(
     // instances copy; the module's type arena still holds the dropped
     // functions' generic names.
     if !second {
-        let unscoped = if resolving {
-            unscoped_generic(inout ck, in source, scan_len, in a, in original)
+        let mut unscoped = if resolving {
+            unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
         } else {
-            unscoped_generic(inout ck, in source, scan_len, in a, in a)
+            unscoped_generic(inout ck, in source, scan_len, in a, in a, in explained)
         };
+        // A region label the declared sites alone spell is E0797 there.
+        if unscoped && clean && !type_rows {
+            match unknown_names(in source, in a, inout ck) {
+                Option::Some(names) => {
+                    explained = names;
+                    type_rows = true;
+                },
+                Option::None => {},
+            }
+            if type_rows {
+                unscoped = if resolving {
+                    unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
+                } else {
+                    unscoped_generic(inout ck, in source, scan_len, in a, in a, in explained)
+                };
+            }
+        }
         if unscoped {
             return reason_text(in REASON_UNKNOWN_TYPE);
         }
@@ -2776,8 +2871,8 @@ fn checked_typed(
         return reason_text(in REASON_DECLARATION);
     }
     if clean {
-        if maybe_declaration_error(in a) {
-            match declaration_rows(in a, inout ck) {
+        if type_rows || maybe_declaration_error(in a) {
+            match declaration_rows(in a, inout ck, type_rows) {
                 Option::Some(found) => {
                     if found.len() == 0 || unwinds.len() != 0 {
                         return reason_text(in REASON_DECLARATION);
