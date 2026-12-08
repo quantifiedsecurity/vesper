@@ -1,0 +1,548 @@
+// The script launcher (`execute` of src/script_commands.rs, #6624): `vesper
+// [--aot | --jit | --sandbox] SCRIPT.ves [ARGS...]` and `vesper run|jit`
+// with a launcher flag, a `--`, or a source that selects a script (a
+// shebang or a loom fence). A script exits with its `main`'s value and
+// prints nothing of its own.
+//
+// What runs here: a script with no manifest, no scripting syntax and no
+// effects, on the evaluator for `--aot` and `--jit` alike (a pure script's
+// answer does not depend on how it runs). Everything else the launcher does
+// is `None` (the caller's command layers) or a decline: `--sandbox`, agent
+// mode, a loom manifest, `cmd"..."`/`@cli`/std scripting imports, effects,
+// and a source the front finds faulty.
+use @vesper/cli-commands::tool::{compiler_command, tool};
+use @vesper/driver::{
+    Args, Options, args_count, args_new, args_push, eq, parse, parse_script_args, parsed_ok,
+    parsed_script_help, script_launch, script_tier_none, script_tier_sandbox, any_script_flag,
+    cmd_jit, cmd_run, slot_input
+};
+use @vesper/driver::cli::{script_help};
+use @vesper/driver-front::{
+    error, error_word, io_error_text, is_failure, load_input, print, stdout_stream, text, value,
+    world_decls
+};
+use @vesper/driver-front::check::{check};
+use @vesper/driver-front::front::{FrontParse, parse_front};
+use @vesper/driver-front::host::{
+    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, dh_run_value, host_session_new
+};
+use @vesper/driver-front::world::{
+    any_effects, function, is_none, main_result, param_count, world_of
+};
+use @vesper-std/env::{var_bytes};
+use @vesper-std/fs::{IoError, is_dir_path, read_path};
+
+const COMMAND_RUN: Str = "run";
+const COMMAND_JIT: Str = "jit";
+const RESOLVE: Str = "resolve";
+const EMBED_FLAG: Str = "--embed";
+const SCRIPT_EXTENSION: Str = ".ves";
+const SHEBANG: Str = "#!";
+const UTF8_BOM: Str = "\u{feff}";
+const MANIFEST_FENCE: Str = "```loom";
+const INNER_DOC_PREFIX: Str = "//!";
+const AGENT_MODE: Str = "VESPER_AGENT_MODE";
+const AGENT_MODE_ON: Str = "1";
+const TIER_AOT: Str = "--aot";
+const TIER_JIT: Str = "--jit";
+const TIER_SANDBOX: Str = "--sandbox";
+const MISSING_SCRIPT: Str = "missing script file";
+const TIER_PATH: Str = "a direct tier flag must be followed by a script path";
+const GRANTS_NEED_SANDBOX: Str = "--allow-read, --allow-write, --allow-env and --fuel require --sandbox for a script";
+const MAIN_MISSING: Str = "missing main function";
+const MAIN_INVALID: Str = "script main must take no arguments and return an integer or Unit";
+const ENTRY: Str = "main";
+const ERROR_COLON: Str = ": ";
+// A script is not bounded by fuel (the JIT and AOT tiers have none): the
+// evaluator gets the most `--fuel` takes.
+const SCRIPT_FUEL: Str = "9223372036854775807";
+const FRONT_COMMAND: Str = "run";
+const FRONT_FUEL_OPTION: Str = "--fuel";
+// The evaluator's text of a `Unit` entry, and of a negative integer's sign.
+const UNIT_TEXT: Str = "()";
+const MINUS: u8 = 45;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_RADIX: u64 = 10;
+// A process exit status keeps the low byte of `main`'s value as the host
+// reports it.
+const EXIT_STATUS_MASK: u64 = 255;
+// The scripting syntax that makes the Rust launcher treat a source as a
+// script without a shebang (`script::has_syntax`), as the substrings that
+// precede it: `cmd"..."`, `@cli`, `OsStrView`, and the std scripting
+// libraries' imports.
+const SYNTAX_COMMAND_TAG: Str = "cmd\"";
+const SYNTAX_CLI_ANNOTATION: Str = "@cli";
+const SYNTAX_OS_STR_VIEW: Str = "OsStrView";
+const SYNTAX_STD_CLI: Str = "@vesper-std/cli";
+const SYNTAX_STD_ENV: Str = "@vesper-std/env";
+const SYNTAX_STD_FS: Str = "@vesper-std/fs";
+const SYNTAX_STD_PROCESS: Str = "@vesper-std/process";
+const SYNTAX_MARKER_SCRIPT: Str = "@vesper-std/script";
+
+fn bom_len() -> u64 {
+    UTF8_BOM.as_bytes().len()
+}
+
+fn doc_prefix_len() -> u64 {
+    INNER_DOC_PREFIX.as_bytes().len()
+}
+
+fn starts_with(in s: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if s.len() < p.len() {
+        return false;
+    }
+    eq(in s[0..p.len()], in prefix)
+}
+
+fn contains(in s: Slice[u8], in needle: Str) -> bool {
+    let n = needle.as_bytes();
+    if n.len() > s.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    let last = wrapping_sub(s.len(), n.len());
+    loop {
+        if i > last {
+            return false;
+        }
+        if eq(in s[i..wrapping_add(i, n.len())], in needle) {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn ends_with_ignore_case(in s: Slice[u8], in suffix: Str) -> bool {
+    let p = suffix.as_bytes();
+    if s.len() < p.len() {
+        return false;
+    }
+    let tail = s[wrapping_sub(s.len(), p.len())..s.len()];
+    for i in 0..p.len() {
+        let a = lower(tail.try_get(i).unwrap_or(0));
+        let b = lower(p.try_get(i).unwrap_or(0));
+        if a != b {
+            return false;
+        }
+    }
+    true
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 {
+        return wrapping_add(c, 32);
+    }
+    c
+}
+
+fn arg_bytes_at(in args: Args, i: u64) -> ChunkSeq[u8] {
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let start = if i == 0 {
+        0
+    } else {
+        args.ends.try_get(wrapping_sub(i, 1)).unwrap_or(0)
+    };
+    let end = args.ends.try_get(i).unwrap_or(start);
+    r.extend(in args.bytes.as_slice()[start..end]);
+    r
+}
+
+// `path_is_script`: a `.ves` file, or a file that starts with a shebang
+// (after an optional byte order mark).
+fn path_is_script(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if ends_with_ignore_case(in path, in SCRIPT_EXTENSION) && !is_dir_path(in path) {
+        return true;
+    }
+    let bytes = handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    let body = bytes.as_slice();
+    if starts_with(in body, in UTF8_BOM) {
+        return starts_with(in body[bom_len()..body.len()], in SHEBANG);
+    }
+    starts_with(in body, in SHEBANG)
+}
+
+// `script_header_end` and the loom fence in it: a header line that is a
+// `//!` doc line whose text trims to the manifest fence.
+fn has_manifest_fence(in source: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    if starts_with(in source, in UTF8_BOM) {
+        at = bom_len();
+    }
+    if starts_with(in source[at..source.len()], in SHEBANG) {
+        // The shebang line is not a header doc line.
+        loop {
+            if at >= source.len() {
+                return false;
+            }
+            let c = source.try_get(at).unwrap_or(0);
+            at = wrapping_add(at, 1);
+            if c == 10 {
+                break;
+            }
+        }
+    }
+    loop {
+        if at >= source.len() || !starts_with(in source[at..source.len()], in INNER_DOC_PREFIX) {
+            return false;
+        }
+        let mut end = at;
+        loop {
+            if end >= source.len() {
+                break;
+            }
+            let c = source.try_get(end).unwrap_or(0);
+            end = wrapping_add(end, 1);
+            if c == 10 {
+                break;
+            }
+        }
+        let line = trim(in source[wrapping_add(at, doc_prefix_len())..end]);
+        if eq(in line, in MANIFEST_FENCE) {
+            return true;
+        }
+        at = end;
+    }
+}
+
+fn trim(in s: Slice[u8]) -> Slice[u8] {
+    let mut a: u64 = 0;
+    let mut b = s.len();
+    loop {
+        if a >= b || !white(s.try_get(a).unwrap_or(0)) {
+            break;
+        }
+        a = wrapping_add(a, 1);
+    }
+    loop {
+        if a >= b || !white(s.try_get(wrapping_sub(b, 1)).unwrap_or(0)) {
+            break;
+        }
+        b = wrapping_sub(b, 1);
+    }
+    s[a..b]
+}
+
+fn white(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+// Whether the source may be scripting syntax the Rust launcher rewrites.
+fn may_have_script_syntax(in source: Slice[u8]) -> bool {
+    contains(in source, in SYNTAX_COMMAND_TAG)
+        || contains(in source, in SYNTAX_CLI_ANNOTATION)
+        || contains(in source, in SYNTAX_OS_STR_VIEW)
+        || contains(in source, in SYNTAX_STD_CLI)
+        || contains(in source, in SYNTAX_STD_ENV)
+        || contains(in source, in SYNTAX_STD_FS)
+        || contains(in source, in SYNTAX_STD_PROCESS)
+        || contains(in source, in SYNTAX_MARKER_SCRIPT)
+}
+
+// `source_selects_script`: a script path whose source has a shebang or a
+// loom fence, or scripting syntax.
+fn source_selects_script(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if !path_is_script(in path) {
+        return false;
+    }
+    let bytes = handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    let body = bytes.as_slice();
+    let mut at: u64 = 0;
+    if starts_with(in body, in UTF8_BOM) {
+        at = bom_len();
+    }
+    starts_with(in body[at..body.len()], in SHEBANG)
+        || has_manifest_fence(in body)
+        || may_have_script_syntax(in body)
+}
+
+fn agent_mode() -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in AGENT_MODE) {
+        Option::Some(v) => eq(in v.as_slice(), in AGENT_MODE_ON),
+        Option::None => false,
+    }
+}
+
+// A launcher answer: the exit status, or a decline with the command's name
+// for the caller's `not yet`.
+pub enum Launched {
+    // Not a script launch: the command layers go on.
+    LaunchNone,
+    // The launcher's exit status.
+    LaunchStatus(u64),
+    // The launcher would run this and the Rust-free vesper does not yet.
+    LaunchDeclined,
+}
+
+// `uses_script_entry` and `execute`: `args` holds the command first.
+pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let n = args_count(in args);
+    if n == 0 {
+        return Launched::LaunchNone;
+    }
+    let first = arg_bytes_at(in args, 0);
+    let name = first.as_slice();
+    if eq(in name, in RESOLVE) && n > 1 {
+        let second = arg_bytes_at(in args, 1);
+        if eq(in second.as_slice(), in EMBED_FLAG) {
+            return Launched::LaunchDeclined;
+        }
+    }
+    let direct_tier = eq(in name, in TIER_AOT)
+        || eq(in name, in TIER_JIT)
+        || eq(in name, in TIER_SANDBOX);
+    let direct = !starts_with(in name, in "-")
+        && !compiler_command(in name)
+        && !tool(in name)
+        && path_is_script(in name);
+    if direct || direct_tier {
+        let mut script_path = first;
+        let mut tier = script_tier_none();
+        if !direct {
+            if n < 2 {
+                return Launched::LaunchStatus(wrapping_u64(error(in MISSING_SCRIPT.as_bytes())));
+            }
+            script_path = arg_bytes_at(in args, 1);
+            if !path_is_script(in script_path.as_slice()) {
+                return Launched::LaunchStatus(wrapping_u64(error(in TIER_PATH.as_bytes())));
+            }
+            if !agent_mode() {
+                tier = direct_tier_of(in name);
+            }
+        }
+        return run_script(in script_path.as_slice(), tier, false, false);
+    }
+    let cli_run = eq(in name, in COMMAND_RUN);
+    let cli_jit = eq(in name, in COMMAND_JIT);
+    if !cli_run && !cli_jit {
+        return Launched::LaunchNone;
+    }
+    let launcher = script_launch(in args);
+    let mut source_script = false;
+    if !launcher {
+        for i in 1..n {
+            let a = arg_bytes_at(in args, i);
+            if !starts_with(in a.as_slice(), in "-") {
+                if source_selects_script(in a.as_slice())
+                    || (cli_run && agent_mode() && path_is_script(in a.as_slice()))
+                {
+                    source_script = true;
+                }
+            }
+        }
+    }
+    if !launcher && !source_script {
+        return Launched::LaunchNone;
+    }
+    let command = if cli_jit { cmd_jit() } else { cmd_run() };
+    let p = parse_script_args(in args, command);
+    if p.status == parsed_script_help() {
+        print(stdout_stream(), in script_help().as_bytes());
+        return Launched::LaunchStatus(0);
+    }
+    if p.status != parsed_ok() {
+        return Launched::LaunchStatus(wrapping_u64(error(in p.message.as_slice())));
+    }
+    let o = p.options;
+    let input = value(in o, slot_input());
+    // `run PACKAGE -- ...` stays with the package commands.
+    if is_dir_path(in input.as_slice()) && !any_script_flag(in args) {
+        return Launched::LaunchNone;
+    }
+    let mut tier = o.script_tier;
+    if cli_jit && tier == script_tier_none() {
+        tier = script_tier_jit_value();
+    }
+    run_script(in input.as_slice(), tier, o.script_grants || o.script_fuel, true)
+}
+
+fn script_tier_jit_value() -> u64 {
+    @vesper/driver::script_tier_jit()
+}
+
+fn direct_tier_of(in name: Slice[u8]) -> u64 {
+    if eq(in name, in TIER_AOT) {
+        return @vesper/driver::script_tier_aot();
+    }
+    if eq(in name, in TIER_JIT) {
+        return script_tier_jit_value();
+    }
+    script_tier_sandbox()
+}
+
+// The `error_word` of reading `path`, or 0 when it reads.
+fn read_failure(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let _bytes = read_path(in path);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    }
+}
+
+fn io_failed(in path: Slice[u8], word: u64) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let reason = io_error_text(word);
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ERROR_COLON.as_bytes());
+    message.extend(in reason.as_slice());
+    Launched::LaunchStatus(wrapping_u64(error(in message.as_slice())))
+}
+
+// The script at `path` on tier `tier` (`script_tier_*`); `grants` is whether
+// a sandbox grant or `--fuel` was given.
+fn run_script(
+    in path: Slice[u8],
+    tier: u64,
+    grants: bool,
+    launcher: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let failure = read_failure(in path);
+    if failure != 0 {
+        return io_failed(in path, failure);
+    }
+    let bytes = handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    // A loom manifest (dependencies, ceiling, lock, tier) is not read yet.
+    if has_manifest_fence(in bytes.as_slice()) || may_have_script_syntax(in bytes.as_slice()) {
+        return Launched::LaunchDeclined;
+    }
+    let mut resolved = tier;
+    if resolved == script_tier_none() && agent_mode() {
+        resolved = script_tier_sandbox();
+    }
+    if resolved != script_tier_sandbox() && grants {
+        return Launched::LaunchStatus(wrapping_u64(error(in GRANTS_NEED_SANDBOX.as_bytes())));
+    }
+    if resolved == script_tier_sandbox() {
+        return Launched::LaunchDeclined;
+    }
+    run_pure(in path, bytes)
+}
+
+// The front end of the script as `run` of a file, then its world and the
+// evaluator.
+fn run_pure(
+    in path: Slice[u8],
+    source: ChunkSeq[u8]
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in path);
+    args_push(inout front_args, in FRONT_FUEL_OPTION.as_bytes());
+    args_push(inout front_args, in SCRIPT_FUEL.as_bytes());
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return Launched::LaunchDeclined;
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return Launched::LaunchDeclined;
+    }
+    let got = run_in_session(inout s, in o, in path, source);
+    dh_close(inout s);
+    got
+}
+
+fn run_in_session(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8],
+    source: ChunkSeq[u8]
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || package {
+        return Launched::LaunchDeclined;
+    }
+    dh_front_begin();
+    match parse_front(in source, in path, false, false) {
+        FrontParse::ParsedClean(words) => {
+            if is_failure(dh_parsed(inout s, in words.as_slice(), in source.as_slice())) {
+                return Launched::LaunchDeclined;
+            }
+        },
+        _ => return Launched::LaunchDeclined,
+    }
+    if check(inout s) != 0 {
+        return Launched::LaunchDeclined;
+    }
+    if is_failure(world_decls(inout s, in source.as_slice(), true)) {
+        return Launched::LaunchDeclined;
+    }
+    let decls = text(in s);
+    let world = world_of(sink decls);
+    // The capability ceiling cannot be checked against a function that
+    // requests an effect: those scripts are declined.
+    if any_effects(in world) {
+        return Launched::LaunchDeclined;
+    }
+    let entry = function(in world, in ENTRY.as_bytes());
+    if is_none(entry) {
+        return Launched::LaunchStatus(wrapping_u64(error(in MAIN_MISSING.as_bytes())));
+    }
+    if param_count(in world, entry) != 0 || !main_result(in world, entry) {
+        return Launched::LaunchStatus(wrapping_u64(error(in MAIN_INVALID.as_bytes())));
+    }
+    // `world_decls` replaced the session's text: the evaluator's answer
+    // comes back in it.
+    let r = dh_run_value(inout s);
+    if is_failure(r) {
+        return Launched::LaunchDeclined;
+    }
+    let answer = text(in s);
+    match exit_status(in answer.as_slice()) {
+        Option::Some(status) => Launched::LaunchStatus(status),
+        Option::None => Launched::LaunchDeclined,
+    }
+}
+
+// `exit_value`: the evaluator's text of an integer is its decimal (the low
+// bits of a wider one are the same low bits), `Unit` exits 0.
+fn exit_status(in answer: Slice[u8]) -> Option[u64] {
+    if eq(in answer, in UNIT_TEXT) {
+        return Option::Some(0);
+    }
+    let mut i: u64 = 0;
+    let mut negative = false;
+    if answer.len() > 0 && answer.try_get(0).unwrap_or(0) == MINUS {
+        negative = true;
+        i = 1;
+    }
+    if i >= answer.len() {
+        return Option::None;
+    }
+    let mut v: u64 = 0;
+    loop {
+        if i >= answer.len() {
+            break;
+        }
+        let c = answer.try_get(i).unwrap_or(0);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return Option::None;
+        }
+        v = wrapping_add(wrapping_mul(v, DECIMAL_RADIX), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        i = wrapping_add(i, 1);
+    }
+    if negative {
+        v = wrapping_sub(0, v);
+    }
+    Option::Some(v & EXIT_STATUS_MASK)
+}

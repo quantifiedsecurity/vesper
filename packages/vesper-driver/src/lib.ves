@@ -268,6 +268,33 @@ pub struct Options {
     pub lib: bool,
     pub verifiers: u64,
     pub fuel: u64,
+    // The script launcher's own options (`parse_script`; the options record
+    // does not carry them): the tier flag (`SCRIPT_TIER_*`), whether a
+    // sandbox grant or `--fuel` was given, `--locked`, and the last
+    // `--capability-ceiling` value.
+    pub script_tier: u64,
+    pub script_grants: bool,
+    pub script_fuel: bool,
+    pub script_locked: bool,
+    pub script_has_ceiling: bool,
+    pub script_ceiling: ChunkSeq[u8],
+}
+
+// `Options::script_tier`: no tier flag, or the flag given.
+pub fn script_tier_none() -> u64 {
+    0
+}
+
+pub fn script_tier_aot() -> u64 {
+    1
+}
+
+pub fn script_tier_jit() -> u64 {
+    2
+}
+
+pub fn script_tier_sandbox() -> u64 {
+    3
 }
 
 fn options_new(command: u32) -> Options {
@@ -288,6 +315,12 @@ fn options_new(command: u32) -> Options {
         lib: false,
         verifiers: 0,
         fuel: default_fuel(),
+        script_tier: script_tier_none(),
+        script_grants: false,
+        script_fuel: false,
+        script_locked: false,
+        script_has_ceiling: false,
+        script_ceiling: ChunkSeq::new[u8](),
     };
     for _ in 0..slot_count() {
         o.starts.push(none_start());
@@ -781,6 +814,7 @@ pub fn parse(in args: Args) -> Parsed {
             match parse_fuel(in args.bytes[v0..v1]) {
                 Option::Some(f) => {
                     o.fuel = f;
+                    o.script_fuel = true;
                 },
                 Option::None => {
                     return fail_str(sink o, in "invalid fuel value");
@@ -929,7 +963,7 @@ fn dashdash(in args: Args) -> u64 {
 
 // Whether `run` or `jit` arguments go to the script launcher: a `--`, or
 // a launcher flag before it.
-fn script_launch(in args: Args) -> bool {
+pub fn script_launch(in args: Args) -> bool {
     let end = dashdash(in args);
     if end < args_count(in args) {
         return true;
@@ -1011,6 +1045,23 @@ fn ceiling_error(in text: Slice[u8]) -> Str {
     ""
 }
 
+// `parse_script` for the launcher in a command layer that parsed the
+// arguments itself.
+pub fn parse_script_args(in args: Args, command: u32) -> Parsed {
+    parse_script(in args, command)
+}
+
+// Whether any argument is a launcher flag (`is_script_flag`), before or
+// after a `--`.
+pub fn any_script_flag(in args: Args) -> bool {
+    for i in 1..args_count(in args) {
+        if is_script_flag(in args.bytes[arg_start(in args, i)..arg_end(in args, i)]) {
+            return true;
+        }
+    }
+    false
+}
+
 // The script launcher's arguments (`execute` with `Options::parse`): help
 // first, then each launcher argument before `--` in turn. The record
 // carries the command and the script path.
@@ -1029,6 +1080,9 @@ fn parse_script(in args: Args, command: u32) -> Parsed {
     }
     let mut o = o;
     let mut tier = command == cmd_jit();
+    if tier {
+        o.script_tier = script_tier_jit();
+    }
     let mut path_seen = false;
     let mut i: u64 = 1;
     loop {
@@ -1055,9 +1109,17 @@ fn parse_script(in args: Args, command: u32) -> Parsed {
                 return fail_str(sink o, in SCRIPT_TIERS);
             }
             tier = true;
+            o.script_tier = if eq(in name, in "--aot") {
+                script_tier_aot()
+            } else if eq(in name, in "--jit") {
+                script_tier_jit()
+            } else {
+                script_tier_sandbox()
+            };
             continue;
         }
         if !inline && eq(in name, in "--locked") {
+            o.script_locked = true;
             continue;
         }
         let fuel = eq(in name, in "--fuel");
@@ -1083,6 +1145,9 @@ fn parse_script(in args: Args, command: u32) -> Parsed {
             i = wrapping_add(i, 1);
         }
         let v = args.bytes[v0..v1];
+        if script_grant(in name) {
+            o.script_grants = true;
+        }
         if fuel {
             match parse_fuel(in v) {
                 Option::Some(f) => {
@@ -1090,6 +1155,7 @@ fn parse_script(in args: Args, command: u32) -> Parsed {
                         return fail_str(sink o, in SCRIPT_FUEL);
                     }
                     o.fuel = f;
+                    o.script_fuel = true;
                 },
                 Option::None => {
                     return fail_str(sink o, in SCRIPT_FUEL);
@@ -1101,6 +1167,9 @@ fn parse_script(in args: Args, command: u32) -> Parsed {
             if e.len() != 0 {
                 return fail_str(sink o, in e);
             }
+            o.script_has_ceiling = true;
+            o.script_ceiling.clear();
+            o.script_ceiling.extend(in v);
         }
     }
     if !path_seen {
