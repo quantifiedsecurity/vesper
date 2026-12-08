@@ -20,10 +20,10 @@ use @vesper/place-ir-lower::lower::{L};
 use self::effects::{call_key, sorted_calls};
 use self::lint_surface::{
     lint_bytes_eq, lint_effect_decl_node, lint_effect_node, lint_effects_node, lint_fn_node,
-    lint_param_node, lint_surface_ok
+    lint_impl_node, lint_impl_type_name, lint_param_node, lint_surface_ok
 };
 use @vesper-std/arena::{idx_from_raw};
-use @vesper/ast::{ItemNode, FnNode};
+use @vesper/ast::{FnNode, ItemNode, ParamNode};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -38,6 +38,7 @@ pub const LINT_DECLINED_SHORTHAND: u64 = 6;
 
 // `ItemNode` kinds.
 const ITEM_FUNCTION: u8 = 2;
+const ITEM_IMPL: u8 = 4;
 const ITEM_EFFECT: u8 = 3;
 
 // The words of `Type` in the fact stream (port.rs `Encoded::ty_node`) and of
@@ -445,16 +446,53 @@ fn has_prefix_dollar(in text: Slice[u8]) -> bool {
 
 // ---------------------------------------------------------------- the module
 
-// The user functions of the module in name order: their `FnNode` ids.
-fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
-    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+// The name of a function as the facts give it: `name`, or `Type::name` for a
+// method of the inherent impl block `owner` (an `ImplNode` id).
+fn function_name(in a: Ast, id: u32, owner: u32) -> ChunkSeq[u8] {
+    let f = lint_fn_node(in a, id);
+    let t = name_text(in a, f.name);
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if owner != none() {
+        let o = name_text(in a, lint_impl_type_name(in a, lint_impl_node(in a, owner)));
+        r.extend(in o.as_bytes());
+        r.extend(in "::".as_bytes());
+    }
+    r.extend(in t.as_bytes());
+    r
+}
+
+// `function_name` of a packed entry.
+fn entry_name(in a: Ast, entry: u64) -> ChunkSeq[u8] {
+    function_name(in a, n32(entry & ENTRY_ID_MASK), n32(entry >> ENTRY_OWNER_SHIFT))
+}
+
+fn entry_id(entry: u64) -> u32 {
+    n32(entry & ENTRY_ID_MASK)
+}
+
+fn entry_owner(entry: u64) -> u32 {
+    n32(entry >> ENTRY_OWNER_SHIFT)
+}
+
+const ENTRY_ID_MASK: u64 = 4294967295;
+const ENTRY_OWNER_SHIFT: u64 = 32;
+
+// The user functions of the module and the methods of its impl blocks in name
+// order, as packed entries (impl node << 32 | `FnNode` id).
+fn sorted_entries(in a: Ast) -> ChunkSeq[u64] {
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
             idx_from_raw[ItemNode](a.m_items.try_get(i).unwrap_or(none())),
             ItemNode { kind: 0, node: none() }
         );
         if item.kind == ITEM_FUNCTION {
-            ids.push(item.node);
+            ids.push(pack_entry(item.node, none()));
+        } else if item.kind == ITEM_IMPL {
+            let block = lint_impl_node(in a, item.node);
+            for j in 0..list_len(in a, block.methods) {
+                ids.push(pack_entry(list_at(in a, block.methods, j), item.node));
+            }
         }
     }
     // Insertion sort by name text.
@@ -464,19 +502,31 @@ fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
             if j == 0 {
                 break;
             }
-            let left = lint_fn_node(in a, ids.try_get(wrapping_sub(j, 1)).unwrap_or(none()));
-            let right = lint_fn_node(in a, ids.try_get(j).unwrap_or(none()));
-            let lt = name_text(in a, left.name);
-            let rt = name_text(in a, right.name);
-            if text_less(in rt.as_bytes(), in lt.as_bytes()) {
-                let swapped = ids.try_get(j).unwrap_or(none());
-                let _ = ids.try_set(j, ids.try_get(wrapping_sub(j, 1)).unwrap_or(none()));
+            let left = entry_name(in a, ids.try_get(wrapping_sub(j, 1)).unwrap_or(0));
+            let right = entry_name(in a, ids.try_get(j).unwrap_or(0));
+            if text_less(in right.as_slice(), in left.as_slice()) {
+                let swapped = ids.try_get(j).unwrap_or(0);
+                let _ = ids.try_set(j, ids.try_get(wrapping_sub(j, 1)).unwrap_or(0));
                 let _ = ids.try_set(wrapping_sub(j, 1), swapped);
                 j = wrapping_sub(j, 1);
             } else {
                 break;
             }
         }
+    }
+    ids
+}
+
+fn pack_entry(id: u32, owner: u32) -> u64 {
+    widen_u64(id) | (widen_u64(owner) << ENTRY_OWNER_SHIFT)
+}
+
+// The `FnNode` ids of `sorted_entries`.
+fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
+    let entries = sorted_entries(in a);
+    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..entries.len() {
+        ids.push(entry_id(entries.try_get(i).unwrap_or(0)));
     }
     ids
 }
@@ -725,6 +775,69 @@ const RESULT_ERROR_ARG: u64 = 1;
 // The actions of the lowered body `fi` of the function `fname` as
 // `program_facts` lists them, or false when a call is one the facts do not
 // model.
+// The `Fail::raise` call at `at` (the prelude effect `Fail[E]`): a `Perform`
+// of `Fail` with the call's `E` as its argument. False when the call is not
+// that or its `E` is not known.
+fn put_fail_raise(
+    inout f: Facts,
+    in l: L,
+    at: u64,
+    in effect: Slice[u8],
+    in operation: Slice[u8],
+    row: u64,
+    in calls: ChunkSeq[u64],
+    in call_vars: ChunkSeq[u32],
+    in table: CallTable
+) -> bool {
+    if !lint_bytes_eq(in effect, in FAIL_NAME.as_bytes())
+        || !lint_bytes_eq(in operation, in RAISE_NAME.as_bytes())
+        || row == NONE64
+    {
+        return false;
+    }
+    let n = calls
+        .try_get(wrapping_add(wrapping_mul(row, CALL_ROW_WIDTH), CALL_ROW_VAR_COUNT))
+        .unwrap_or(0);
+    let first_var = table.firsts.try_get(row).unwrap_or(0);
+    let mut arg = NONE32;
+    for v in 0..n {
+        let base = wrapping_add(first_var, wrapping_mul(v, CALL_VAR_WIDTH));
+        let name = ctx_text(in l.ctx.names, call_vars.try_get(base).unwrap_or(0));
+        if lint_bytes_eq(in name.as_slice(), in FAIL_GENERIC.as_bytes()) {
+            arg = call_vars.try_get(wrapping_add(base, 1)).unwrap_or(NONE32);
+        }
+    }
+    if arg == NONE32 {
+        return false;
+    }
+    let nargs = l.program.op(wrapping_add(at, CALL_ARGS));
+    let types_at = wrapping_add(
+        wrapping_add(at, CALL_ARGS),
+        wrapping_add(1, wrapping_mul(nargs, ARG_WORDS))
+    );
+    let ntypes = l.program.op(types_at);
+    let cap = l.program.op(wrapping_add(wrapping_add(types_at, 1), ntypes));
+    f.acts.words.push(ACTION_PERFORM);
+    if cap == 0 {
+        f.acts.words.push(0);
+    } else {
+        f.acts.words.push(1);
+        put_ctx_name(inout f.acts, in l.ctx.names, n32(wrapping_sub(cap, 1)));
+    }
+    put_text(inout f.acts, in FAIL_NAME.as_bytes());
+    f.acts.words.push(1);
+    if !put_ctx_type(inout f.acts, in l.ctx.names, in l.ctx.types, arg, 0) {
+        return false;
+    }
+    count_action(inout f);
+    true
+}
+
+const FAIL_NAME: Str = "Fail";
+const RAISE_NAME: Str = "raise";
+// The generic parameter of the prelude effect `Fail[E]`.
+const FAIL_GENERIC: Str = "E";
+
 fn put_actions(
     inout f: Facts,
     inout l: L,
@@ -839,8 +952,22 @@ fn put_actions(
                         } else {
                             let decl = effect_decl(in a, in left.as_slice());
                             if decl == none() {
-                                // A prelude effect: its operations are not modeled.
-                                return false;
+                                // A prelude effect: only `Fail::raise` is modeled.
+                                let r = call_row(in calls, in table, span_key(inst.s0, inst.s1));
+                                if !put_fail_raise(
+                                    inout f,
+                                    in l,
+                                    at,
+                                    in left.as_slice(),
+                                    in right.as_slice(),
+                                    r,
+                                    in calls,
+                                    in call_vars,
+                                    in table
+                                ) {
+                                    return false;
+                                }
+                                continue;
                             }
                             let op_id = effect_op(in a, decl, in right.as_slice());
                             if op_id == none() {
@@ -1027,14 +1154,13 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     if !lint_surface_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
-    let ids = sorted_functions(in a);
+    let ids = sorted_entries(in a);
     // The world's functions are the module's own: the lowered program has
     // those and the functions lifted from closures and handlers, nothing else.
     let mut user_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..ids.len() {
-        let f = lint_fn_node(in a, ids.try_get(i).unwrap_or(none()));
-        let t = name_text(in a, f.name);
-        user_names.extend(in t.as_bytes());
+        let t = entry_name(in a, ids.try_get(i).unwrap_or(0));
+        user_names.extend(in t.as_slice());
         user_names.push(0);
     }
     let mut named: u64 = 0;
@@ -1062,9 +1188,10 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     let mut bases: ChunkSeq[u64] = ChunkSeq::new[u64]();
     f.acts.words.push(ids.len());
     for i in 0..ids.len() {
-        let node = lint_fn_node(in a, ids.try_get(i).unwrap_or(none()));
+        let node = lint_fn_node(in a, entry_id(ids.try_get(i).unwrap_or(0)));
         let name_start = f.acts.blob.len();
-        put_parse_name(inout f.acts, in a, node.name);
+        let full_name = entry_name(in a, ids.try_get(i).unwrap_or(0));
+        put_text(inout f.acts, in full_name.as_slice());
         starts.push(name_start);
         lens.push(wrapping_sub(f.acts.blob.len(), name_start));
         bases.push(f.actions);
@@ -1075,8 +1202,9 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
         // No generics.
         f.acts.words.push(0);
         f.acts.words.push(list_len(in a, node.params));
+        let self_ty = impl_self_type(in a, entry_owner(ids.try_get(i).unwrap_or(0)));
         for p in 0..list_len(in a, node.params) {
-            if !put_parse_param(inout f.acts, in a, list_at(in a, node.params, p)) {
+            if !put_parse_param(inout f.acts, in a, list_at(in a, node.params, p), self_ty) {
                 return declined(LINT_DECLINED_TYPE);
             }
         }
@@ -1086,8 +1214,7 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
         if !put_parse_effects(inout f.acts, in a, node.effects, 0) {
             return declined(LINT_DECLINED_TYPE);
         }
-        let text = name_text(in a, node.name);
-        let fi = ir_function(in w.l, in text.as_bytes());
+        let fi = ir_function(in w.l, in full_name.as_slice());
         if fi == NONE64 {
             return declined(LINT_DECLINED_BODY);
         }
@@ -1106,10 +1233,10 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
         f.acts.words.push(list_len(in a, node.params));
         for p in 0..list_len(in a, node.params) {
             let pid = list_at(in a, node.params, p);
-            if !put_parse_param(inout f.acts, in a, pid) {
+            if !put_parse_param(inout f.acts, in a, pid, self_ty) {
                 return declined(LINT_DECLINED_TYPE);
             }
-            put_struct_fields(inout f.acts, in a, in w.l, pid);
+            put_struct_fields(inout f.acts, in a, in w.l, pid, self_ty);
         }
     }
     LintFacts {
@@ -1126,8 +1253,34 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     }
 }
 
+// The type node of the impl block `owner` (an `ImplNode` id), or none() for
+// a free function.
+fn impl_self_type(in a: Ast, owner: u32) -> u32 {
+    if owner == none() {
+        return none();
+    }
+    lint_impl_node(in a, owner).ty
+}
+
+// A parameter's type node: a method's `self` with no written type has the
+// impl's type (`Checker::collect` in src/check.rs).
+fn param_type(in a: Ast, p: ParamNode, self_ty: u32) -> u32 {
+    if self_ty == none() || type_at(in a, p.ty).kind != TYPE_INFER_KIND {
+        return p.ty;
+    }
+    let name = name_text(in a, p.name);
+    if lint_bytes_eq(in name.as_bytes(), in SELF_NAME.as_bytes()) {
+        return self_ty;
+    }
+    p.ty
+}
+
+const SELF_NAME: Str = "self";
+// `TypeNode` kind of an unwritten type.
+const TYPE_INFER_KIND: u8 = 5;
+
 // A parameter as `Encoded::param` writes it.
-fn put_parse_param(inout o: Out, in a: Ast, id: u32) -> bool {
+fn put_parse_param(inout o: Out, in a: Ast, id: u32, self_ty: u32) -> bool {
     let p = lint_param_node(in a, id);
     put_parse_name(inout o, in a, p.name);
     o.words.push(pass_word(p.pass));
@@ -1139,7 +1292,7 @@ fn put_parse_param(inout o: Out, in a: Ast, id: u32) -> bool {
             put_parse_name(inout o, in a, list_at(in a, names, j));
         }
     }
-    if !put_parse_type(inout o, in a, p.ty, 0) {
+    if !put_parse_type(inout o, in a, param_type(in a, p, self_ty), 0) {
         return false;
     }
     o.words.push(widen_u64(p.start));
@@ -1149,9 +1302,9 @@ fn put_parse_param(inout o: Out, in a: Ast, id: u32) -> bool {
 
 // The field names of the structure a parameter's type names
 // (`ParameterFacts::struct_fields`).
-fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32) {
+fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32, self_ty: u32) {
     let p = lint_param_node(in a, id);
-    let n = type_at(in a, p.ty);
+    let n = type_at(in a, param_type(in a, p, self_ty));
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if n.kind == TYPE_NAMED {
         let text = name_text(in a, n.a);

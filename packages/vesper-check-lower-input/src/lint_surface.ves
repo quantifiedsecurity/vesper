@@ -8,7 +8,9 @@ use @vesper/ast::{
     list_len, none, type_at, PROJECTION_TYPE_NAME, TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED,
     TYPE_ROW, TYPE_TUPLE
 };
-use @vesper/ast::{AdtNode, EffectDeclNode, FieldNode, FnNode, ItemNode, ParamNode, VariantNode};
+use @vesper/ast::{
+    AdtNode, EffectDeclNode, FieldNode, FnNode, ImplNode, ItemNode, ParamNode, VariantNode
+};
 use @vesper/check-collect::{name_text};
 use @vesper-std/arena::{idx_from_raw};
 
@@ -16,6 +18,7 @@ use @vesper-std/arena::{idx_from_raw};
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_EFFECT: u8 = 3;
+const ITEM_IMPL: u8 = 4;
 
 // The limits of `surface_expansion`.
 const MAX_ITEMS: u64 = 256;
@@ -114,6 +117,18 @@ pub fn lint_fn_node(in a: Ast, i: u32) -> FnNode {
             end: 0
         }
     )
+}
+
+pub fn lint_impl_node(in a: Ast, i: u32) -> ImplNode {
+    a.impls.get_or(
+        idx_from_raw[ImplNode](i),
+        ImplNode { ty: none(), generics: none(), methods: none() }
+    )
+}
+
+// The name symbol of the plain named type of an impl block.
+pub fn lint_impl_type_name(in a: Ast, block: ImplNode) -> u32 {
+    type_at(in a, block.ty).a
 }
 
 pub fn lint_effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
@@ -556,8 +571,8 @@ fn mentions_self(in a: Ast, t: u32) -> bool {
 }
 
 // Whether the parsed module `a` is one the lint facts cover and Rust's
-// `surface_expansion` admits: functions, ADTs and effects only, no generics
-// or aliases.
+// `surface_expansion` admits: functions, inherent impls, ADTs and effects
+// only, no generics or aliases.
 pub fn lint_surface_ok(in a: Ast) -> bool {
     if a.m_items.len() > MAX_ITEMS {
         return false;
@@ -583,7 +598,7 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
             }
             x.adt_names.push(adt.name);
             x.adt_nodes.push(item.node);
-        } else if item.kind != ITEM_FUNCTION && item.kind != ITEM_EFFECT {
+        } else if item.kind != ITEM_FUNCTION && item.kind != ITEM_EFFECT && item.kind != ITEM_IMPL {
             return false;
         }
     }
@@ -625,6 +640,26 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
         if item.kind == ITEM_FUNCTION {
             if !visit_function(in a, inout x, lint_fn_node(in a, item.node)) {
                 return false;
+            }
+        } else if item.kind == ITEM_IMPL {
+            // `Item::Impl`: no generics, the type, then each method.
+            let block = lint_impl_node(in a, item.node);
+            if block.generics != none() && list_len(in a, block.generics) != 0 {
+                return false;
+            }
+            // The facts name a method `Type::name`: the type is a plain name.
+            let impl_ty = type_at(in a, block.ty);
+            if impl_ty.kind != TYPE_NAMED || list_len(in a, impl_ty.b) != 0 {
+                return false;
+            }
+            if !visit_type(in a, inout x, block.ty, 0) {
+                return false;
+            }
+            for j in 0..list_len(in a, block.methods) {
+                let method = lint_fn_node(in a, list_at(in a, block.methods, j));
+                if !visit_function(in a, inout x, method) {
+                    return false;
+                }
             }
         } else if item.kind == ITEM_EFFECT {
             let decl = lint_effect_decl_node(in a, item.node);
