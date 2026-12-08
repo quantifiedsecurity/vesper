@@ -452,7 +452,7 @@ fn post_checks_match_rust() {
 const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
 
 /// Every valid tensor fixture is computed.
-const MIN_TENSOR_MATCHED: usize = 7;
+const MIN_TENSOR_MATCHED: usize = 8;
 
 #[test]
 fn tensor_programs_reach_clean_post_checks() {

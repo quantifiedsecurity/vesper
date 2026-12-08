@@ -4470,9 +4470,8 @@ fn linear_generator_sources_match_rust_or_decline() {
 }
 
 /// The tensor shape errors in `tests/fixtures/tensor_types/reject` the chain
-/// reports exactly as Rust does; the wire layout rejects (`wire_*`) stay
-/// declined.
-const MIN_TENSOR_REJECTS_MATCHED: usize = 34;
+/// reports exactly as Rust does, the wire layout rejects (`wire_*`) included.
+const MIN_TENSOR_REJECTS_MATCHED: usize = 45;
 
 #[test]
 fn tensor_shape_errors_match_rust() {
