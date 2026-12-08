@@ -39,6 +39,7 @@ use @vesper/driver::{
     slot_target_features, value_end, value_start, windows_link_args_nul, windows_linker_flavor,
     with_extension
 };
+use @vesper/ast::{Ast};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-lower-input::{
@@ -1344,7 +1345,8 @@ pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // rewrote is checked again (`native_export::compile_package_module`): an
 // annotation it wrote can fail there (E0761), which is the answer. A source
 // that then has no `pub fn` is `lib_no_exports`; a tensor library with one is
-// compiled from the lowered world, which this build does not do yet.
+// built from the lowered module (#6563). `--instance` and a mixed optimizer
+// setting are not built.
 pub fn lib_tensor(
     in o: Options,
     in text: Str,
@@ -1352,10 +1354,14 @@ pub fn lib_tensor(
     instances: bool,
     in scratch: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
-    if !o.optimize || !o.ast_optimize || instances {
+    if instances || o.optimize != o.ast_optimize {
         return lib_tensor_declined();
     }
     let parsed = lower_source(in text).ast;
+    if !o.optimize {
+        // `--no-opt`: no optimizer runs, so there is no recheck either.
+        return lib_tensor_unoptimized(in o, in text, in input, in scratch, sink parsed);
+    }
     let typed = match optimizer_types(in text, sink parsed) {
         Option::Some(t) => t,
         Option::None => return lib_tensor_declined(),
@@ -1375,17 +1381,37 @@ pub fn lib_tensor(
     if !source_has_pub_fn(in text) {
         return lib_no_exports();
     }
-    // A module the optimizer left as it is is built from its lowering: the
-    // library's front assembles the root module as that AST (#6563). One it
-    // rewrote (and the recheck accepted) is not built yet.
-    if changed {
-        return lib_tensor_declined();
-    }
+    // The library's front assembles the root module as the lowering of the
+    // source and the library build optimizes it afresh (#6563), which gives
+    // the module Rust compiles when the optimizer rewrote it and the recheck
+    // accepted the rewrite.
     match tensor_module_of(in optimized) {
         TensorModule::TensorElaborated(_) => {},
         TensorModule::TensorUnsupported => return lib_tensor_declined(),
         TensorModule::TensorInvalid(_) => return lib_tensor_declined(),
         TensorModule::NotTensor => return lib_tensor_declined(),
+    }
+    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes())
+}
+
+// `lib_tensor` of `--no-opt`: Rust checks the module once and compiles it
+// unoptimized, so a source with no `pub fn` is `lib_no_exports` and any other
+// is built from the lowering when the lowering is clean.
+fn lib_tensor_unoptimized(
+    in o: Options,
+    in text: Str,
+    in input: Slice[u8],
+    in scratch: Slice[u8],
+    sink parsed: Ast
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    match tensor_module_of(in parsed) {
+        TensorModule::TensorElaborated(_) => {},
+        TensorModule::TensorUnsupported => return lib_tensor_declined(),
+        TensorModule::TensorInvalid(_) => return lib_tensor_declined(),
+        TensorModule::NotTensor => return lib_tensor_declined(),
+    }
+    if !source_has_pub_fn(in text) {
+        return lib_no_exports();
     }
     build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes())
 }
