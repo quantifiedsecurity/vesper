@@ -779,3 +779,32 @@ fn wide_literals_with_a_core_error_match_rust() {
     assert!(rows.iter().any(|d| d.code == "E0207"));
     assert_eq!(complete(&source), Ok(hybrid_fields(&rows)));
 }
+
+/// A string view used as a receiver of a by-value `String` parameter: the
+/// parameter is read, not written, so Rust's E1531 rows are answered rather
+/// than declined as `ownership-shared`.
+const STRING_RECEIVER_SOURCES: &[(&str, &str)] = &[
+    ("view length", "fn f(v: String) -> u64 { v.as_str().len() }"),
+    (
+        "view bytes as an in argument",
+        "fn takeb(in b: Slice[u8]) -> u64 { b.len() }
+fn f(v: String) -> u64 { takeb(in v.as_str().as_bytes()) }",
+    ),
+    (
+        "view of an in parameter",
+        "fn f(in v: String) -> u64 { v.as_str().len() }",
+    ),
+    (
+        "view beside another read",
+        "fn f(v: String) -> u64 { let n = v.as_str().len(); n + v.len() }",
+    ),
+];
+
+#[test]
+fn string_receiver_views_match_rust() {
+    for (name, source) in STRING_RECEIVER_SOURCES {
+        let rows = rust(source).expect("parses");
+        assert!(!rows.is_empty(), "{name}: Rust accepts it");
+        assert_eq!(complete(source), Ok(hybrid_fields(&rows)), "{name}");
+    }
+}
