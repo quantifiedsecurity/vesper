@@ -392,11 +392,10 @@ const VECTOR_SOURCES: &[&str] = &[
 ];
 
 /// A vector source Rust rejects with E0305 (a non-`copy` aggregate moved
-/// through an `in` parameter): the ownership rule the front end declines on.
-const OWNERSHIP_DECLINED_VECTOR_SOURCES: &[(&str, &str)] = &[(
-    "ownership-move",
-    "struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
-)];
+/// through an `in` parameter): the front end answers Rust's rows instead of
+/// declining on the ownership rule, and never as "type-validity".
+const OWNERSHIP_REJECTED_VECTOR_SOURCES: &[&str] =
+    &["struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }"];
 
 #[test]
 fn vector_sources_match_rust() {
@@ -415,10 +414,11 @@ fn vector_sources_match_rust() {
 }
 
 #[test]
-fn vector_ownership_declines_are_not_type_validity() {
+fn vector_ownership_errors_answer_rust_rows() {
     let _quiet = quiet_panics();
-    for (reason, source) in OWNERSHIP_DECLINED_VECTOR_SOURCES {
-        assert_eq!(front(source), Err((*reason).into()), "{source}");
+    for source in OWNERSHIP_REJECTED_VECTOR_SOURCES {
+        let rows = rust(source).expect("Rust rejects the source");
+        assert_eq!(front(source), Ok(hybrid_fields(&rows)), "{source}");
     }
 }
 

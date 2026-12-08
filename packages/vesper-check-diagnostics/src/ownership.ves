@@ -25,9 +25,9 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_LOAN, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHARED_WRITE, FailUnwind,
-    builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked, mode_at,
-    names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
+    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHARED_WRITE,
+    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked,
+    mode_at, names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -1292,6 +1292,22 @@ fn place_operand(in ck: Ck, e: u32) -> bool {
     false
 }
 
+// The E0305 finding of moving the place `at` of the borrowed parameter
+// `root`, declared at `binding_start..binding_end`.
+fn borrowed_move_finding(at: Ex, root: u32, binding_start: u64, binding_end: u64) -> FailUnwind {
+    FailUnwind {
+        kind: FINDING_BORROWED_MOVE,
+        effect: NONE32,
+        start: at.start,
+        end: at.end,
+        name: root,
+        binding_start: binding_start,
+        binding_end: binding_end,
+        use_start: at.start,
+        use_end: at.end
+    }
+}
+
 // The straight-line use after a move (E0303), when that is all the move
 // conflicts with: the first move of the binding at `e`'s site, then every
 // later use of it, in one run of the function (no branch, loop, closure or
@@ -1388,9 +1404,12 @@ fn affine_findings(
         return false;
     }
     let moved = ck.ex(first);
-    if borrowed_param(inout ck, in user, in spans, moved.start, root, true, false)
-        || move_blocked(inout ck, first, root, false)
-    {
+    // A move out of a borrowed parameter is refused (E0305); Rust still
+    // records the place as moved, but without a cause, so a later use is
+    // E0303 with no "earlier ownership-taking use" label, and a later move
+    // is refused again.
+    let refused = borrowed_param(inout ck, in user, in spans, moved.start, root, true, false);
+    if move_blocked(inout ck, first, root, false) {
         return false;
     }
     let (binding_start, binding_end) = binder_span(in ck, root, site);
@@ -1398,6 +1417,9 @@ fn affine_findings(
         return false;
     }
     let mut later: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    if refused {
+        later.push(borrowed_move_finding(moved, root, binding_start, binding_end));
+    }
     for k in 0..ordered.len() {
         let u = match ordered.try_get(k) {
             Option::Some(x) => x,
@@ -1408,6 +1430,9 @@ fn affine_findings(
             continue;
         }
         if exclusive(in ck, moved, use_ex) {
+            return false;
+        }
+        if refused && marked(in callees, u) {
             return false;
         }
         for i in 0..ck.exs.len() {
@@ -1435,9 +1460,12 @@ fn affine_findings(
             name: root,
             binding_start: binding_start,
             binding_end: binding_end,
-            use_start: moved.start,
-            use_end: moved.end
+            use_start: if refused { NONE64 } else { moved.start },
+            use_end: if refused { NONE64 } else { moved.end }
         });
+        if refused && !marked(in borrowed, u) {
+            later.push(borrowed_move_finding(use_ex, root, binding_start, binding_end));
+        }
     }
     if later.len() == 0 {
         return false;
@@ -1674,17 +1702,9 @@ pub fn maybe_ownership_error(
         {
             return OWNERSHIP_MOVE;
         }
-        // A linear move out of a borrowed parameter is E0305, a finding of
-        // the linear proof above.
-        let proven = linear && borrowed_param(
-            inout ck,
-            in user,
-            in spans,
-            ex.start,
-            root,
-            false,
-            false
-        );
+        // A move out of a borrowed parameter is E0305, a finding of the
+        // linear proof above or of `affine_findings`.
+        let proven = borrowed_param(inout ck, in user, in spans, ex.start, root, false, false);
         if !matched && !proven {
             writes.push(Write { root: root, start: ex.start, end: ex.end });
         }

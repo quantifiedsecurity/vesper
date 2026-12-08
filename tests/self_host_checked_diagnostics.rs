@@ -5132,3 +5132,38 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+
+/// Moves out of a borrowed parameter (E0305): Rust records the place moved
+/// without a cause, so a later use is E0303 with only the binding label and a
+/// later move is refused again. Each must match Rust's rows or decline.
+const BORROWED_MOVE_SOURCES: &[&str] = &[
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; let b = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(inout v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; let b = v; let c = v; 0 }",
+    "struct L { a: u64 } fn read(x: L) -> u64 { 0 } fn f(v: L) -> u64 { let a = v; read(v) }",
+    "struct L { a: u64 } fn read(x: L) -> u64 { 0 } fn f(v: L) -> u64 { read(v); let a = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; v.a }",
+    "struct L { a: u64 } fn f(v: L, c: bool) -> u64 { if c { let a = v; } 0 }",
+    "struct L { a: u64 } fn f(sink v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(sink v: L) -> u64 { let a = v; let b = v; 0 }",
+];
+
+/// How many of `BORROWED_MOVE_SOURCES` answer with Rust's exact rows.
+const BORROWED_MOVE_MIN_MATCHED: usize = 8;
+
+#[test]
+fn borrowed_parameter_moves_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in BORROWED_MOVE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("borrowed move {i}"), source);
+    }
+    tally.report("borrowed parameter moves");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= BORROWED_MOVE_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
