@@ -392,13 +392,19 @@ fn hoist_out_of_loops(
         {
             continue;
         }
-        let mut clobber = false;
-        let mut written = no_fields();
+        // The loop's blocks in reverse post order, found once: the clobber
+        // scan and every hoisting round walk exactly these.
+        let mut members = ChunkSeq::new[u32]();
         for q in 0..rpo.len() {
             let b = u32_at(in rpo, q);
-            if !in_loop_reachable(in l, in rank, b, lp) {
-                continue;
+            if in_loop_reachable(in l, in rank, b, lp) {
+                members.push(b);
             }
+        }
+        let mut clobber = false;
+        let mut written = no_fields();
+        let clobber_view = members.as_slice();
+        for b in clobber_view {
             let mut i = f.first_inst(b);
             loop {
                 if i == NONE || clobber {
@@ -426,11 +432,21 @@ fn hoist_out_of_loops(
             continue;
         }
         let mut safe = ChunkSeq::new[u32]();
-        for q in 0..rpo.len() {
-            let b = u32_at(in rpo, q);
-            if !dominates(in dom, in rank, b, preheader) {
-                continue;
+        // The blocks that dominate the preheader are its chain of immediate
+        // dominators (the entry's is itself); `safe` only answers `has`, so
+        // the order they are walked in does not matter.
+        let mut above = ChunkSeq::new[u32]();
+        let mut x = preheader;
+        loop {
+            above.push(x);
+            let up = u32_at(in dom.idom, w(x));
+            if up == x || up == NONE {
+                break;
             }
+            x = up;
+        }
+        let above_view = above.as_slice();
+        for b in above_view {
             let mut i = f.first_inst(b);
             loop {
                 if i == NONE {
@@ -449,11 +465,8 @@ fn hoist_out_of_loops(
             let mut hi_inst = ChunkSeq::new[u32]();
             let mut hi_base = ChunkSeq::new[u32]();
             let mut hi_off = ChunkSeq::new[u64]();
-            for q in 0..rpo.len() {
-                let b = u32_at(in rpo, q);
-                if !in_loop_reachable(in l, in rank, b, lp) {
-                    continue;
-                }
+            let round_view = members.as_slice();
+            for b in round_view {
                 let mut i = f.first_inst(b);
                 loop {
                     if i == NONE {
@@ -472,12 +485,17 @@ fn hoist_out_of_loops(
                             let mut field = false;
                             if !hdr && is_entry_param(in f, r.base) && has(in handles, res) {
                                 field = true;
-                                for k in 0..written.p.len() {
-                                    if u32_at(in written.p, k) == r.base
-                                        && near(u64_at(in written.off, k), r.off)
-                                    {
+                                // One walk over the stored bases (a slice
+                                // loop, not `u32_at` per element); the first
+                                // store that reaches the load settles it.
+                                let stored = written.p.as_slice();
+                                let mut k: u64 = 0;
+                                for base in stored {
+                                    if base == r.base && near(u64_at(in written.off, k), r.off) {
                                         field = false;
+                                        break;
                                     }
+                                    k = inc(k);
                                 }
                             }
                             if hdr || field {
