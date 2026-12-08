@@ -1068,6 +1068,114 @@ fn lent_element_for_loops_match_rust_or_decline() {
     assert!(certified >= MIN_LENT_CERTIFIED, "{certified} certified");
 }
 
+/// A linear handle live across builtin calls that have no effect row of
+/// their own (sequence and slice methods, integer conversions), as the
+/// generated FFI code of `@vesper-std/fs` holds a directory handle: the body
+/// goes where `BODY` stands. The flag says whether the program is valid.
+const LINEAR_BUILTIN_PREFIX: &str = "linear struct Dir { fd: u64 }
+linear effect Sys {
+    fn fdopendir(fd: u64) -> Option[Dir];
+    fn readdir(inout d: Dir) -> u64;
+    fn closedir(sink d: Dir) -> u64;
+    fn fill(address: u64, inout dst: Slice[u8]) -> u64;
+}
+// A frozen `bytes` elsewhere must not make `inout bytes[a..b]` look frozen.
+fn other() -> u64 {
+    let bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.len()
+}
+fn tree(fd: u64, in prefix: Slice[u8], inout bytes: ChunkSeq[u8]) -> u64 eff [Sys] {
+    let opened = Sys::fdopendir(fd);
+    let mut d = match opened {
+        Option::Some(d) => d,
+        Option::None => return 1,
+    };
+    let p = Sys::readdir(inout d);
+";
+
+const LINEAR_BUILTIN_SUFFIX: &str = "    let _ = Sys::closedir(sink d);
+    0
+}
+";
+
+const LINEAR_BUILTIN_BODIES: &[(&str, bool)] = &[
+    ("let t = wrapping_u8(p);", true),
+    ("let t = widen_u64(wrapping_u8(p));", true),
+    ("let t = prefix.len();", true),
+    ("let t = prefix.try_get(0);", true),
+    ("bytes.extend(in prefix);", true),
+    ("bytes.push(47); let k = bytes.len();", true),
+    ("bytes.resize(3, 0); bytes.truncate(1);", true),
+    (
+        "if prefix.len() > 0 { bytes.extend(in prefix); bytes.push(47); }
+    let at = bytes.len();
+    let end = wrapping_add(at, p);
+    bytes.resize(end, 0);
+    let k = wrapping_u8(end);",
+        true,
+    ),
+    (
+        "bytes.resize(8, 0); let n = Sys::fill(p, inout bytes[0..8]);",
+        true,
+    ),
+    (
+        "let cap = prefix.len(); let mut scratch: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](cap); scratch.push(1);",
+        true,
+    ),
+    // A failing call still discards the handle (E0402): Rust rejects it.
+    ("let y = may(p);", false),
+    // The handle moved before the builtin call: E0303 or a decline.
+    ("let moved = d; let k = bytes.len();", false),
+];
+
+const MIN_LINEAR_BUILTIN_CERTIFIED: usize = 10;
+
+#[test]
+fn linear_across_builtin_calls_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in LINEAR_BUILTIN_BODIES.iter().enumerate() {
+        let source = format!(
+            "copy struct E {{ code: u64 }}
+fn may(x: u64) -> u64 eff [Fail[E]] {{
+    if x == 0 {{ Fail::raise(E {{ code: 1 }}) }} else {{ x }}
+}}
+{LINEAR_BUILTIN_PREFIX}    {body}
+{LINEAR_BUILTIN_SUFFIX}"
+        );
+        let name = format!("linear across builtin {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("linear across builtin sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LINEAR_BUILTIN_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
