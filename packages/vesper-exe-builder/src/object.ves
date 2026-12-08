@@ -15,7 +15,7 @@ use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
 use @vesper/export-build::{link_target_known, plan_unresolved, target_os};
 use @vesper/export-build::native_request::{append_windows_stack_probes};
 use @vesper/export-build::calls_input::{
-    CALLS_OK, CallsInput, calls_wire_bytes, calls_wire_len, put_calls_wire,
+    CALLS_OK, CallsInput, calls_wire_bytes, calls_wire_len, mark_emit_entry, put_calls_wire,
     stage2_entry_calls_input, stage2_entry_calls_input_lowered,
     stage2_entry_calls_input_with_optimizers
 };
@@ -187,10 +187,11 @@ fn request_step(
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
+    emit: bool,
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
-    let calls = stage2_entry_calls_input(
+    let mut calls = stage2_entry_calls_input(
         in root,
         in os.as_slice(),
         in triple,
@@ -199,6 +200,9 @@ fn request_step(
         profile
     );
     profile_heap(profile, in "park_native_request");
+    if emit && calls.declined == CALLS_OK {
+        mark_emit_entry(inout calls);
+    }
     park_calls(in calls, in triple, in object, keep_clif, optimize)
 }
 
@@ -272,17 +276,30 @@ pub fn park_request_optimized(
     in object: Slice[u8],
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, false, optimize)
+    park_request_kept(in root, in triple, in object, false, false, false, optimize)
+}
+
+// `park_request_optimized` for `emit --emit object`: `main` is compiled as
+// it is written, where only `build` requires no arguments and an integer or
+// Unit result (@vesper/native-lib `declare_task`).
+pub fn park_request_emit(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    optimize: bool
+) -> u64 eff [Ffi[StdFs]] {
+    park_request_kept(in root, in triple, in object, false, false, true, optimize)
 }
 
 // `park_request` for a request that keeps the CLIF text, which
-// `clif_from_request` reads back.
+// `clif_from_request` reads back, for `emit --emit clif` (any `main`, as
+// `park_request_emit`).
 pub fn park_request_clif(
     in root: Slice[u8],
     in triple: Slice[u8],
     in object: Slice[u8]
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, true, OPTIMIZE)
+    park_request_kept(in root, in triple, in object, false, true, true, OPTIMIZE)
 }
 
 pub fn park_request_profiled(
@@ -291,7 +308,7 @@ pub fn park_request_profiled(
     in object: Slice[u8],
     profile: bool
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, profile, false, OPTIMIZE)
+    park_request_kept(in root, in triple, in object, profile, false, false, OPTIMIZE)
 }
 
 fn park_request_kept(
@@ -300,10 +317,11 @@ fn park_request_kept(
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
+    emit: bool,
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
-    let reason = request_step(in root, in triple, in object, profile, keep_clif, optimize);
+    let reason = request_step(in root, in triple, in object, profile, keep_clif, emit, optimize);
     profile_heap(profile, in "request_before_heap_reset");
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);

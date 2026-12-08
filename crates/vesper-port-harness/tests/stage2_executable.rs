@@ -853,6 +853,99 @@ fn rust_free_run_matches_reference() {
     }
 }
 
+/// `main`s whose shape only `build` checks (no arguments, an integer or Unit
+/// result): `emit --emit object|clif` compiles them all (#6666).
+const EMIT_MAINS: [(&str, &str); 3] = [
+    ("float", "fn main() -> f64 { 7.5 % 2.0 }\n"),
+    ("argument", "fn main(x: i64) -> i64 { x }\n"),
+    ("integer", "fn main() -> i64 { 3 }\n"),
+];
+const EMIT_FORMATS: [&str; 2] = ["object", "clif"];
+/// What `build` answers a `main` of the wrong shape.
+const BAD_MAIN_MESSAGE: &str =
+    "executable main must take no arguments and return an integer or Unit";
+
+#[test]
+fn rust_free_emit_compiles_any_main() {
+    let Some((cli, compiler)) =
+        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
+    else {
+        assert!(
+            !bazel(),
+            "the Stage 2 CLI and reference compiler are required under Bazel"
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    std::fs::create_dir(root.join(GUEST_TEMP)).unwrap();
+    let wasmtime = stage2::wasmtime();
+    for (name, source) in EMIT_MAINS {
+        let file = format!("{name}.ves");
+        std::fs::write(root.join(&file), source).unwrap();
+        for format in EMIT_FORMATS {
+            let expected = root.join(format!("{name}.rust.{format}"));
+            let actual = root.join(format!("{name}.stage2.{format}"));
+            let reference = run(Command::new(&compiler)
+                .current_dir(root)
+                .args(["emit", &file, "--emit", format, "--target", TRIPLE, "-o"])
+                .arg(&expected))
+            .unwrap();
+            assert!(
+                reference.status.success(),
+                "Rust emit {name} {format}: {reference:?}"
+            );
+            let candidate = stage2_cli(
+                &wasmtime,
+                &cli,
+                root,
+                &[
+                    "emit",
+                    &format!("{GUEST_ROOT}/{file}"),
+                    "--emit",
+                    format,
+                    "--target",
+                    TRIPLE,
+                    "-o",
+                    &format!("{GUEST_ROOT}/{name}.stage2.{format}"),
+                ],
+            )
+            .unwrap();
+            assert!(
+                candidate.status.success(),
+                "Stage 2 emit {name} {format}: {candidate:?}"
+            );
+            assert_eq!(
+                std::fs::read(&expected).unwrap(),
+                std::fs::read(&actual).unwrap(),
+                "emit {name} {format}"
+            );
+        }
+        // `build` still refuses a `main` of the wrong shape, as Rust does.
+        if name == "integer" {
+            continue;
+        }
+        let candidate = stage2_cli(
+            &wasmtime,
+            &cli,
+            root,
+            &[
+                "build",
+                &format!("{GUEST_ROOT}/{file}"),
+                "-o",
+                &format!("{GUEST_ROOT}/{name}.out"),
+            ],
+        )
+        .unwrap();
+        assert!(!candidate.status.success(), "build {name}: {candidate:?}");
+        assert!(
+            String::from_utf8_lossy(&candidate.stderr).contains(BAD_MAIN_MESSAGE),
+            "build {name}: {candidate:?}"
+        );
+    }
+}
+
 #[test]
 fn rust_free_check_localizes_large_qualified_name_sets() {
     let Some((cli, compiler)) =

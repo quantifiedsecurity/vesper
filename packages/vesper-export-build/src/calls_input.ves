@@ -134,6 +134,8 @@ pub struct CallsInput {
     // the link plan of a program that calls foreign operations: the
     // libraries to link and the objects to compile first (`link_plan`)
     links: ChunkSeq[u8],
+    // the index in `tail` of the entry task's flags word (`mark_emit_entry`)
+    entry_flags_at: u64,
 }
 
 fn row_kind(kind: u8) -> u64 {
@@ -492,7 +494,8 @@ fn calls_input_of(
                 verified: false,
                 foreign: false,
                 libraries: ChunkSeq::new[ChunkSeq[u8]](),
-                links: ChunkSeq::new[u8]()
+                links: ChunkSeq::new[u8](),
+                entry_flags_at: 0
             };
         },
     };
@@ -520,7 +523,8 @@ fn calls_input_of(
                 verified: false,
                 foreign: false,
                 libraries: ChunkSeq::new[ChunkSeq[u8]](),
-                links: ChunkSeq::new[u8]()
+                links: ChunkSeq::new[u8](),
+                entry_flags_at: 0
             };
         },
     };
@@ -601,6 +605,14 @@ pub fn put_calls_wire(inout q: ChunkSeq[u8], in c: CallsInput) {
     }
 }
 
+// Marks the entry task of `c` as `emit`'s: @vesper/native-lib then accepts
+// any `main` as Rust's `emit --emit object|clif` does, where only `build`
+// requires no arguments and an integer or Unit result.
+pub fn mark_emit_entry(inout c: CallsInput) {
+    let flags = u64_at(in c.tail, c.entry_flags_at);
+    let _ = c.tail.try_set(c.entry_flags_at, flags | TASK_EMIT);
+}
+
 // The wire as its own byte string, for a caller that reads it back (the
 // calls-input test driver); the request path uses `put_calls_wire`.
 pub fn calls_wire_bytes(in c: CallsInput) -> ChunkSeq[u8] {
@@ -651,7 +663,8 @@ fn calls_input_from_lowered(
             verified: false,
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
-            links: ChunkSeq::new[u8]()
+            links: ChunkSeq::new[u8](),
+            entry_flags_at: 0
         };
     }
     if object_walk && !optimize && lw.low.ast.hds.len() != 0 {
@@ -664,7 +677,8 @@ fn calls_input_from_lowered(
             verified: false,
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
-            links: ChunkSeq::new[u8]()
+            links: ChunkSeq::new[u8](),
+            entry_flags_at: 0
         };
     }
     let views = element_view_spans(inout lw);
@@ -703,9 +717,16 @@ fn calls_input_from_lowered(
             verified: false,
             foreign: false,
             libraries: ChunkSeq::new[ChunkSeq[u8]](),
-            links: ChunkSeq::new[u8]()
+            links: ChunkSeq::new[u8](),
+            entry_flags_at: 0
         };
     }
+    // The task list ends the calls section: the first root's flags word is
+    // the second of its pair.
+    let entry_flags_at = wrapping_sub(
+        tail.len(),
+        wrapping_sub(wrapping_mul(root_syms.len(), TASK_WORDS), 1)
+    );
     // The foreign-call facts after the calls section, which
     // @vesper/native-lib hands its body plans (#2751).
     put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout tail);
@@ -720,7 +741,8 @@ fn calls_input_from_lowered(
         verified: verified,
         foreign: foreign,
         libraries: libraries,
-        links: ChunkSeq::new[u8]()
+        links: ChunkSeq::new[u8](),
+        entry_flags_at: entry_flags_at
     }
 }
 
@@ -731,6 +753,11 @@ const TASK_LIBRARY: u64 = 4;
 const TASK_MORE_ROOTS: u64 = 8;
 // An executable entry task: no flag bit.
 const TASK_ENTRY: u64 = 0;
+// `emit`'s entry task: the entry is compiled as it is written, without
+// `build`'s check of `main`'s shape.
+const TASK_EMIT: u64 = 16;
+// A task's words: its entry symbol and its flags.
+const TASK_WORDS: u64 = 2;
 
 fn put_section(
     in lw: Lowered,
