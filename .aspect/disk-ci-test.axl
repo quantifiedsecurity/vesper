@@ -3,6 +3,9 @@
 load("./lib/process.axl", "capture", "check", "exit_code")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
+# `watch` samples memory every 30 s and prints a disk line every fourth sample.
+_WATCH_SAMPLES_BEFORE_FAILURE = 4
+
 # How the selection hands its targets to `bazel test`.
 _PATTERN_FILE = "--target_pattern_file="
 
@@ -39,10 +42,15 @@ def mock_disk_tool(ctx, cwd, tool, argv):
             ctx.std.io.stdout.write(json.encode(argv) + "\n")
         return 124 if watching else 0
     if tool == "sleep":
-        equal(argv, ["120"])
-        if ctx.std.fs.exists(slept):
+        equal(argv, ["30"])
+        # Four samples, one disk line, then the fifth sleep fails.
+        if len(ctx.std.fs.try_read_to_string(slept) or "") >= _WATCH_SAMPLES_BEFORE_FAILURE:
             return 22
-        ctx.std.fs.write(slept, "")
+        equal(ctx.std.fs.try_append(slept, "."), True)
+        return 0
+    if tool == "sudo":
+        equal(argv, ["-n", "dmesg"])
+        ctx.std.io.stdout.write("boot noise\nOut of memory: Killed process 77 (fixture) anon-rss:1kB\n")
         return 0
     equal(tool, "bazel")
     if ctx.std.env.var("VESPER_FIXTURE_CASE") == "disk-affected" and argv[0] in ["query", "test"]:
@@ -71,7 +79,7 @@ def _test(ctx):
     workspace = fixture_workspace(ctx, "vesper-disk-ci-test-")
     root, cwd = workspace.root, workspace.cwd
     user = capture(ctx, "id", ["-u"], root).strip()
-    env = dict(fixture_launcher(ctx, workspace, "disk-clean", ["find", "df", "bazel", "du", "sleep"]),
+    env = dict(fixture_launcher(ctx, workspace, "disk-clean", ["find", "df", "bazel", "du", "sleep", "sudo"]),
                VESPER_FIXTURE_USER = user, TMPDIR = "vesper-tmp scratch", VESPER_CI_MIN_FREE_GB = "9")
     scratch = root + "/vesper-tmp scratch"
     outside = root + "/outside/keep"
@@ -113,7 +121,11 @@ def _test(ctx):
 
     env["VESPER_FIXTURE_CASE"] = "disk-watch"
     watch = invoke_fixture(ctx, command + ["--", "watch"], cwd, 22, env)
-    line = watch.stdout.strip()
+    lines = watch.stdout.strip().splitlines()
+    equal(len(lines), _WATCH_SAMPLES_BEFORE_FAILURE + 1)
+    for memory in lines[:-1]:
+        equal(memory.startswith("memory: ") and " GiB used; resident GiB: " in memory, True)
+    line = lines[-1]
     equal(line.startswith("reclaim-disk: ") and line.endswith(" 12 GB free"), True)
     equal([len(field) for field in line.split()[1].split(":")], [2, 2, 2])
     equal(all([field.isdigit() for field in line.split()[1].split(":")]), True)
@@ -123,6 +135,8 @@ def _test(ctx):
     lane = ["ci", "bazel-tests", "--", "--config=ci", "//:target name"]
     output = invoke_fixture(ctx, lane, cwd, 37, env).stdout
     equal(output.index("Bazel test") < output.index("reclaim-disk: disk use"), True)
+    contains("reclaim-disk: 1 kernel out-of-memory lines\n  Out of memory: Killed process 77 (fixture)", output)
+    equal(output.index("Out of memory: Killed process 77") < output.index("reclaim-disk: disk use"), True)
     ctx.std.fs.write(lean, "\n")
     contains("Lean executable path is required", invoke_fixture(ctx, lane, cwd, 1, env).stderr)
     ctx.std.fs.write(lean, "/actual lean/bin/lean\n")

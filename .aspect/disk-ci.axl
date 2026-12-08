@@ -5,6 +5,23 @@ load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path
 
 _SCRATCH_NAMES = ["vesper-*", "stage1-*", "blake3-*", "native-*", ".tmp*"]
 
+# The `watch` loop samples the VM's memory every _SAMPLE_SECONDS, prints a disk
+# line every _DISK_EVERY_SAMPLES samples (120 s) and a table of the largest
+# resident sizes seen so far every _PEAKS_EVERY_SAMPLES samples (10 min). Hosted
+# runners kill tests with no assertion failure when the VM runs out of memory
+# (#6567); these lines say which process held it.
+_SAMPLE_SECONDS = 30
+_DISK_EVERY_SAMPLES = 4
+_PEAKS_EVERY_SAMPLES = 20
+_WATCH_SAMPLES = 1000000
+_TOP_GROUPS = 6
+_PEAK_ROWS = 12
+_PAGE_KIB = 4
+_KIB_PER_GIB = 1048576
+_TENTHS = 10
+_OOM_MARKERS = ["Out of memory", "Killed process", "oom-kill"]
+_OOM_LINES = 30
+
 def _temporary(ctx: TaskContext, root: str) -> str:
     return root_path(root, ctx.std.env.var("TMPDIR") or "/tmp")
 
@@ -26,15 +43,79 @@ def _report(ctx: TaskContext, root: str, temporary: str, heading: str):
             directories.append(info.stdout.strip())
     command(ctx, "timeout", ["120", "du", "-sh"] + directories, root).stderr("null").status()
 
+def _gib(kib: int) -> str:
+    return "%d.%d" % (kib // _KIB_PER_GIB, (kib % _KIB_PER_GIB) * _TENTHS // _KIB_PER_GIB)
+
+def _meminfo_kib(ctx: TaskContext, field: str) -> int:
+    for line in (ctx.std.fs.try_read_to_string("/proc/meminfo") or "").splitlines():
+        if line.startswith(field + ":"):
+            return int(line.split()[1])
+    return 0
+
+def _process_rss(ctx: TaskContext):
+    """Resident KiB per executable name: (the sum, the largest single process)."""
+    total = {}
+    largest = {}
+    for entry in ctx.std.fs.try_read_dir("/proc") or []:
+        pid = entry.path.rsplit("/", 1)[-1]
+        if not pid.isdigit():
+            continue
+        statm = ctx.std.fs.try_read_to_string("/proc/" + pid + "/statm")
+        cmdline = ctx.std.fs.try_read_to_string("/proc/" + pid + "/cmdline")
+        if not statm or not cmdline:
+            continue
+        name = cmdline.split("\x00")[0].rsplit("/", 1)[-1]
+        resident = int(statm.split()[1]) * _PAGE_KIB
+        total[name] = total.get(name, 0) + resident
+        largest[name] = max(largest.get(name, 0), resident)
+    return total, largest
+
+def _sample_memory(ctx: TaskContext, peaks: dict) -> str:
+    """One `memory:` line; folds the sample into `peaks` (name -> [sum, largest])."""
+    total, largest = _process_rss(ctx)
+    for name in total:
+        seen = peaks.get(name, [0, 0])
+        peaks[name] = [max(seen[0], total[name]), max(seen[1], largest[name])]
+    used = _meminfo_kib(ctx, "MemTotal") - _meminfo_kib(ctx, "MemAvailable")
+    top = sorted(total.items(), key = lambda item: -item[1])[:_TOP_GROUPS]
+    return "memory: %s of %s GiB used; resident GiB: %s" % (
+        _gib(used),
+        _gib(_meminfo_kib(ctx, "MemTotal")),
+        ", ".join(["%s %s" % (name, _gib(kib)) for name, kib in top]),
+    )
+
+def _peaks_line(peaks: dict) -> str:
+    top = sorted(peaks.items(), key = lambda item: -item[1][0])[:_PEAK_ROWS]
+    return "memory peaks: resident GiB (sum, largest process): " + ", ".join(
+        ["%s %s (%s)" % (name, _gib(seen[0]), _gib(seen[1])) for name, seen in top],
+    )
+
+def _report_oom_kills(ctx: TaskContext, root: str):
+    """Print the kernel's out-of-memory kills, which name the process and its size."""
+    if not ctx.std.process.which("sudo"):
+        return
+    log = command(ctx, "sudo", ["-n", "dmesg"], root).stdout("piped").stderr("null").spawn().wait_with_output()
+    if not log.status.success:
+        return
+    kills = [line for line in log.stdout.splitlines() if any([marker in line for marker in _OOM_MARKERS])]
+    ctx.std.io.stdout.write("reclaim-disk: %d kernel out-of-memory lines\n" % len(kills))
+    for line in kills[-_OOM_LINES:]:
+        ctx.std.io.stdout.write("  " + line + "\n")
+
 def _reclaim(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     temporary = _temporary(ctx, root)
     argv = ctx.args.tool_args
     if argv == ["watch"]:
-        for _ in range(1000000):
-            check(ctx, "sleep", ["120"], root)
-            clock = capture(ctx, "date", ["-u", "+%H:%M:%S"], root).strip()
-            ctx.std.io.stdout.write("reclaim-disk: %s %d GB free\n" % (clock, _free_gb(ctx, root)))
+        peaks = {}
+        for sample in range(1, _WATCH_SAMPLES):
+            check(ctx, "sleep", [str(_SAMPLE_SECONDS)], root)
+            ctx.std.io.stdout.write(_sample_memory(ctx, peaks) + "\n")
+            if sample % _PEAKS_EVERY_SAMPLES == 0:
+                ctx.std.io.stdout.write(_peaks_line(peaks) + "\n")
+            if sample % _DISK_EVERY_SAMPLES == 0:
+                clock = capture(ctx, "date", ["-u", "+%H:%M:%S"], root).strip()
+                ctx.std.io.stdout.write("reclaim-disk: %s %d GB free\n" % (clock, _free_gb(ctx, root)))
         return 0
     if argv == ["report"]:
         _report(ctx, root, temporary, "disk use")
@@ -82,12 +163,16 @@ def start_disk_watcher(ctx: TaskContext, root: str):
     watcher = command(ctx, ctx.std.env.current_exe(), ["ci", "reclaim-disk", "--", "watch"], root).process_group(0).spawn()
     ctx.defer(lambda: _stop_disk_watcher(watcher))
 
+def _after_tests(ctx: TaskContext, root: str):
+    _report_oom_kills(ctx, root)
+    _report(ctx, root, _temporary(ctx, root), "disk use")
+
 def _bazel_tests(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     lean = ctx.std.fs.read_to_string(root + "/.ci-lean-path").rstrip("\r\n")
     if not lean:
         ctx.std.process.exit(1, "The CI Lean executable path is required")
-    ctx.defer(lambda: _report(ctx, root, _temporary(ctx, root), "disk use"))
+    ctx.defer(lambda: _after_tests(ctx, root))
     start_disk_watcher(ctx, root)
     lane = affected_lane(ctx, root, ctx.args.tool_args)
     if lane == None:
