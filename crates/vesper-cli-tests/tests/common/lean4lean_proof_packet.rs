@@ -948,7 +948,7 @@ fn read_source(path: &Path) -> FixedSource {
 }
 
 fn fixed_sources(spec: &PacketSpec) -> BTreeMap<String, FixedSource> {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate::support::repo_root();
     let mut sources = BTreeMap::new();
     assert!(spec.source_modules.len() <= SOURCE_COUNT);
     for &module in spec.source_modules {
@@ -981,7 +981,7 @@ fn matches_record(bytes: &[u8], record: &Value) -> bool {
         && digest(&record["blake3"]) == blake3::hash(bytes).as_bytes().as_slice()
 }
 fn provenance(sources: &BTreeMap<String, FixedSource>) -> Value {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate::support::repo_root();
     let read = |relative: &str| {
         let p = repo.join(relative);
         assert!(fs::symlink_metadata(&p).unwrap().file_type().is_file());
@@ -1303,7 +1303,7 @@ impl Fixture {
         let launcher = std::env::var_os("VESPER_LEAN").unwrap_or_else(|| "lean".into());
         let prefix = execute(
             Command::new(launcher)
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .current_dir(crate::support::repo_root())
                 .arg("--print-prefix"),
             30,
             started,
@@ -1395,7 +1395,7 @@ impl Fixture {
             "toolchain_prefix":self.prefix,"module":module,
             "output_root":output.root,"output_module":output_module});
         fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
-        let tool = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let tool = crate::support::repo_root()
             .join("tools/resource-model42/KernelSnapshot.lean")
             .canonicalize()
             .unwrap();
@@ -1655,6 +1655,8 @@ impl Fixture {
             .arg(&self.lean)
             .args(["--timeout", "300", "--json"]);
         windows_environment(&mut command);
+        // The cleared environment drops the hybrid's swap set.
+        crate::support::shipped_swaps(&mut command, &self.vesper);
         for root in roots {
             command.args(["--theorem", root]);
         }
@@ -1685,31 +1687,9 @@ impl Fixture {
     }
 }
 
+/// The compiler under test (`$VESPER`, else the shipped compiler).
 fn resolve_vesper() -> PathBuf {
-    let named = PathBuf::from(env!("CARGO_BIN_EXE_vesper"));
-    if named.is_absolute() || named.components().count() > 1 {
-        return named
-            .canonicalize()
-            .expect("actual Cargo/Bazel vesper binary");
-    }
-    // Bazel deliberately supplies a bare name and its launcher installs the
-    // real binary directory on PATH. Resolve it before isolating child envs.
-    for directory in std::env::split_paths(&std::env::var_os("PATH").expect("tool PATH")) {
-        let candidate = directory.join(&named);
-        if candidate.is_file() {
-            return candidate.canonicalize().unwrap();
-        }
-        if cfg!(windows) && named.extension().is_none() {
-            let candidate = directory.join(format!("{}.exe", named.to_str().unwrap()));
-            if candidate.is_file() {
-                return candidate.canonicalize().unwrap();
-            }
-        }
-    }
-    panic!(
-        "required actual vesper executable {} absent from PATH",
-        named.display()
-    );
+    crate::support::vesper_path()
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -1856,8 +1836,7 @@ fn artifact_refusals(
 fn alias_axiom_control(base: &Fixture) {
     let original = base.sibling("AliasPolicy", true);
     let module = "ResourceSnapshotAliasAxiom";
-    let directory =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/resource-model42/fixtures");
+    let directory = crate::support::repo_root().join("tools/resource-model42/fixtures");
     let modules = [
         "ResourceSnapshotAliasAxiomB",
         "ResourceSnapshotAliasAxiomA",
@@ -1978,7 +1957,7 @@ pub fn run(packet: Packet) {
     assert!(!source_gate(&fixture, &sources));
     let provenance_source: Value = serde_json::from_slice(
         &fs::read(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            crate::support::repo_root()
                 .join("tools/lean4lean-foundations42/source-provenance.json"),
         )
         .unwrap(),
