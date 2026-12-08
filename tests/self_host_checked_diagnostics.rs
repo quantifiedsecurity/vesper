@@ -733,6 +733,34 @@ fn integer_for_iterables_answer_e0213() {
     );
 }
 
+/// An owned linear stream iterated by value needs an exhaustion witness
+/// (Rust's E0302); a stream type that lacks one must never certify.
+const WITNESS_PRELUDE: &str = "linear struct Src { n: u64 }
+impl Src { fn next(inout self) -> Option[u64] { Option::None } }
+";
+
+#[test]
+fn linear_stream_without_witness_never_certifies() {
+    let _quiet = quiet_panics();
+    let source = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in s {{ t = wrapping_add(t, x); }} t }}"
+    );
+    let rows = rust(&source).expect(&source);
+    assert!(rows.iter().any(|d| d.code == "E0302"), "{rows:?}");
+    let answer = vesper(&source);
+    assert!(
+        matches!(answer, Answer::Declined(ref why) if why.as_str() != CERTIFIED)
+            || answer == Answer::Rows(rows_of(&rows)),
+        "{answer:?}"
+    );
+    // Iterated with `inout`, the stream is consumed by the destructure.
+    let inout = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in inout s {{ t = wrapping_add(t, x); }} let Src {{ n }} = s; t }}"
+    );
+    assert!(rust(&inout).expect(&inout).is_empty());
+    assert_eq!(vesper(&inout), Answer::Declined(CERTIFIED.into()));
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
