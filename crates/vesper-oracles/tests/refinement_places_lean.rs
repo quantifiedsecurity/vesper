@@ -1,6 +1,9 @@
 //! Kernel-check soundness extensions against their freshly compiled dependencies.
 use std::{collections::BTreeSet, path::PathBuf, process::Command};
 
+/// The repository root: this crate lives at `crates/vesper-oracles`.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
 fn declarations(source: &str) -> BTreeSet<String> {
     let mut namespace = "";
     let mut names = BTreeSet::new();
@@ -35,10 +38,9 @@ fn refinement_helpers_and_operational_results_are_audited() {
         "CodegenFlowValidation",
         "CodegenFailScope",
     ] {
-        let source = std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("lean/{module}.lean")),
-        )
-        .unwrap();
+        let source =
+            std::fs::read_to_string(PathBuf::from(REPO_ROOT).join(format!("lean/{module}.lean")))
+                .unwrap();
         for name in declarations(&source) {
             assert!(
                 source.contains(&format!("#print axioms {name}\n")),
@@ -54,7 +56,7 @@ fn compiled_soundness_extensions_have_only_standard_axioms() {
         eprintln!("VESPER_LEAN unset; refinement kernel checks skipped locally");
         return;
     };
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(REPO_ROOT);
     let dir = std::env::temp_dir().join(format!("vesper-refinement-places-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     struct Cleanup(PathBuf);

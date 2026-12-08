@@ -1,56 +1,58 @@
-//! `lean/MetatheoryPlaces.lean`: source hygiene always; with `VESPER_LEAN`
+//! `lean/Metatheory/Labels.lean`: source hygiene always; with `VESPER_LEAN`
 //! set (as in CI) compile it with the pinned Lean and check the kernel axiom
 //! report of every theorem.
 //!
-//! The theorems are about the Lean model of a place calculus with mutable
-//! owned locals, a Place Capability Graph, second-class `shr`/`mut` borrows,
-//! fibers and suspended stacks (type safety, borrow soundness, total linear
-//! exhaustion, the Zero-Pin corollary), not about the Rust compiler.
+//! The theorems are about the Lean model of a λ_Vesper fragment with
+//! generative handler labels: a label context in the typing judgment, a fresh
+//! runtime label per handler instance, dispatch by instance, progress,
+//! preservation, type safety, lexical scoping and capability escape. They are
+//! not about the Rust compiler.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const NAMESPACE: &str = "Vesper.Metatheory.Places";
+/// The repository root: this crate lives at `crates/vesper-oracles`.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+const NAMESPACE: &str = "Vesper.Metatheory.Labels";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+/// A floor on the declared theorems, so a truncated model fails the audit.
+const MIN_THEOREMS: usize = 50;
 /// The headline results; the report lists all of them.
-const KEY_THEOREMS: [&str; 30] = [
+const KEY_THEOREMS: [&str; 26] = [
+    "LCtx.sub_ext",
+    "LCtx.fresh_ext",
+    "weaken_sig",
+    "weaken_row",
+    "subst_ty",
+    "decompose",
+    "perform_handled",
+    "head_pres",
     "preservation",
     "preservation_steps",
     "progress",
+    "progress_pure",
     "type_safety",
-    "init_ok",
-    "linear_held_exactly_once",
-    "total_linear_exhaustion",
-    "no_dangling_borrow",
-    "mut_borrows_exclusive",
-    "same_frame_mut_disjoint",
-    "shr_never_aliases_mut",
-    "running_frame_unaliased",
-    "zero_pin_no_self_reference",
-    "fstep_reloc",
-    "zero_pin_relocation",
-    "write_stack",
-    "slot_write_ok",
-    "call_bs",
-    "call_ok",
-    "sinks_ok",
-    "Examples.prog_ok",
-    "Examples.main_exhausts",
-    "Examples.overlapping_inout_rejected",
-    "Examples.sink_overlapping_borrow_rejected",
-    "Examples.spawn_with_borrow_rejected",
-    "Examples.move_out_of_borrow_rejected",
-    "Examples.write_through_shr_rejected",
-    "Examples.overwrite_linear_rejected",
-    "Examples.leak_rejected",
-    "Examples.branch_disagreement_rejected",
+    "reachable_perform_handled",
+    "no_unhandled_effect",
+    "gen_label_fresh",
+    "frame_allocated",
+    "capability_escape_rejected",
+    "performing_closure_escape_rejected",
+    "lexicalProgram_typed",
+    "lexicalProgram_reaches_perform",
+    "lexical_dispatch",
+    "lexicalProgram_runs",
+    "collapse_performPoint",
+    "global_label_misroutes",
+    "lexicalProgram_safe",
 ];
 
 /// Resolve an elan proxy to the pinned toolchain's real binary from the
 /// checkout (which holds `lean-toolchain`), as `tests/proof_audit_cli.rs` does.
 fn resolve_lean(lean: String) -> String {
     let Ok(output) = std::process::Command::new(&lean)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(REPO_ROOT)
         .arg("--print-prefix")
         .output()
     else {
@@ -68,7 +70,7 @@ fn resolve_lean(lean: String) -> String {
 }
 
 fn model() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lean/MetatheoryPlaces.lean")
+    PathBuf::from(REPO_ROOT).join("lean/Metatheory/Labels.lean")
 }
 
 fn strip_comments(source: &str) -> String {
@@ -126,8 +128,8 @@ fn declared_theorems(code: &str) -> Vec<String> {
 }
 
 #[test]
-fn places_source_has_no_escape_hatches_and_audits_every_theorem() {
-    let source = std::fs::read_to_string(model()).expect("read lean/MetatheoryPlaces.lean");
+fn labels_source_has_no_escape_hatches_and_audits_every_theorem() {
+    let source = std::fs::read_to_string(model()).expect("read lean/Metatheory/Labels.lean");
     let code = strip_comments(&source);
     for banned in [
         "sorry",
@@ -140,17 +142,18 @@ fn places_source_has_no_escape_hatches_and_audits_every_theorem() {
         "@[extern",
         "opaque ",
     ] {
-        assert!(
-            !code.contains(banned),
-            "MetatheoryPlaces.lean contains {banned:?}"
-        );
+        assert!(!code.contains(banned), "Labels.lean contains {banned:?}");
     }
     assert!(
         !code.contains("import "),
         "the model uses Lean core only, without imports"
     );
     let theorems = declared_theorems(&code);
-    assert!(theorems.len() >= 150, "only {} theorems", theorems.len());
+    assert!(
+        theorems.len() >= MIN_THEOREMS,
+        "only {} theorems",
+        theorems.len()
+    );
     let unique: BTreeSet<&String> = theorems.iter().collect();
     assert_eq!(unique.len(), theorems.len(), "duplicate theorem names");
     for theorem in &theorems {
@@ -166,12 +169,12 @@ fn places_source_has_no_escape_hatches_and_audits_every_theorem() {
 }
 
 #[test]
-fn places_metatheory_compiles_with_only_standard_axioms() {
+fn labels_metatheory_compiles_with_only_standard_axioms() {
     let Ok(lean) = std::env::var("VESPER_LEAN") else {
-        eprintln!("VESPER_LEAN unset; Lean compilation of MetatheoryPlaces.lean skipped");
+        eprintln!("VESPER_LEAN unset; Lean compilation of Labels.lean skipped");
         return;
     };
-    let source = std::fs::read_to_string(model()).expect("read lean/MetatheoryPlaces.lean");
+    let source = std::fs::read_to_string(model()).expect("read lean/Metatheory/Labels.lean");
     let theorems = declared_theorems(&strip_comments(&source));
 
     // Compile a private regular-file copy: Bazel runfiles are symlinks.
@@ -180,7 +183,7 @@ fn places_metatheory_compiles_with_only_standard_axioms() {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "vesper-metatheory-places-{}-{nanos}",
+        "vesper-metatheory-labels-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir(&dir).expect("private Lean directory");
@@ -191,14 +194,14 @@ fn places_metatheory_compiles_with_only_standard_axioms() {
         }
     }
     let _cleanup = Cleanup(dir.clone());
-    std::fs::write(dir.join("MetatheoryPlaces.lean"), &source).expect("copy model");
+    std::fs::write(dir.join("Labels.lean"), &source).expect("copy model");
 
     let lean = resolve_lean(lean);
     // Run from the checkout so an unresolved elan proxy still finds
     // `lean-toolchain`; the source itself is the private copy.
     let out = std::process::Command::new(&lean)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .arg(dir.join("MetatheoryPlaces.lean"))
+        .current_dir(REPO_ROOT)
+        .arg(dir.join("Labels.lean"))
         .output()
         .expect("spawn Lean");
     let stdout = String::from_utf8(out.stdout).expect("UTF-8 report");
@@ -210,8 +213,16 @@ fn places_metatheory_compiles_with_only_standard_axioms() {
     );
     assert!(!stdout.contains("sorryAx"), "sorry in the axiom report");
 
-    let mut audited = BTreeSet::new();
+    // Lean wraps long axiom lists; continuation lines start with a space.
+    let mut lines: Vec<String> = Vec::new();
     for line in stdout.lines() {
+        match lines.last_mut() {
+            Some(last) if line.starts_with(' ') => last.push_str(line),
+            _ => lines.push(line.to_string()),
+        }
+    }
+    let mut audited = BTreeSet::new();
+    for line in &lines {
         let Some(rest) = line.strip_prefix('\'') else {
             continue;
         };

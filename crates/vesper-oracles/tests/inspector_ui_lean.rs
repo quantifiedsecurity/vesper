@@ -1,10 +1,13 @@
-//! `lean/CodexSearchAndLayout.lean` (§19.4): verified structurally and
+//! `lean/InspectorUiSpecs.lean` (§37.6): verified structurally and
 //! kernel-checked when `VESPER_LEAN` is set.
 use std::{path::PathBuf, process::Command};
 
+/// The repository root: this crate lives at `crates/vesper-oracles`.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
 fn model() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lean/CodexSearchAndLayout.lean");
-    std::fs::read_to_string(path).expect("read CodexSearchAndLayout.lean")
+    let path = PathBuf::from(REPO_ROOT).join("lean/InspectorUiSpecs.lean");
+    std::fs::read_to_string(path).expect("read InspectorUiSpecs.lean")
 }
 
 #[test]
@@ -22,10 +25,8 @@ fn model_has_no_escape_hatches() {
         }
     }
     for theorem in [
-        "codex_hoogle_mode_match_sound",
-        "modeSearchMatches_sound",
-        "codex_wire_diagram_zero_holes",
-        "wire_spans_zero_holes",
+        "appView_all_controls_accessible",
+        "close_never_drops_uncommitted_txn",
     ] {
         assert!(
             text.contains(&format!("theorem {theorem}")),
@@ -37,14 +38,14 @@ fn model_has_no_escape_hatches() {
 #[test]
 fn lean_kernel_checks_the_model() {
     let Ok(lean) = std::env::var("VESPER_LEAN") else {
-        eprintln!("VESPER_LEAN unset; CodexSearchAndLayout.lean not kernel-checked locally");
+        eprintln!("VESPER_LEAN unset; InspectorUiSpecs.lean not kernel-checked locally");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("vesper-codex-lean-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vesper-inspector-ui-lean-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let copy = dir.join("CodexSearchAndLayout.lean");
+    let copy = dir.join("InspectorUiSpecs.lean");
     std::fs::write(&copy, model()).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::path::Path::new(REPO_ROOT);
     let cwd = if root.join("lean-toolchain").is_file() {
         root
     } else {

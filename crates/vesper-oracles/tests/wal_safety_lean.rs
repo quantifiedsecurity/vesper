@@ -1,10 +1,13 @@
-//! `lean/GrammarNonMalleability.lean` (§30.4): verified structurally and
-//! kernel-checked when `VESPER_LEAN` is set.
+//! `lean/WalSafety.lean` (§8.3): verified structurally and kernel-checked when
+//! `VESPER_LEAN` is set.
 use std::{path::PathBuf, process::Command};
 
+/// The repository root: this crate lives at `crates/vesper-oracles`.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
 fn model() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lean/GrammarNonMalleability.lean");
-    std::fs::read_to_string(path).expect("read GrammarNonMalleability.lean")
+    let path = PathBuf::from(REPO_ROOT).join("lean/WalSafety.lean");
+    std::fs::read_to_string(path).expect("read WalSafety.lean")
 }
 
 #[test]
@@ -22,10 +25,10 @@ fn model_has_no_escape_hatches() {
         }
     }
     for theorem in [
-        "canonical_roundtrip_implies_non_malleable",
-        "canonical_leb128_2byte_rejects_overlong",
-        "canonical_leb128_injective",
-        "canonical_leb128_boundary_vectors",
+        "Broker.config_preserved_by_setIndexMetrics",
+        "Broker.get_set_indexMetrics",
+        "appendBatch_crc_err_aborts_cleanly",
+        "appendBatch_ok_commits_and_releases",
     ] {
         assert!(
             text.contains(&format!("theorem {theorem}")),
@@ -37,14 +40,14 @@ fn model_has_no_escape_hatches() {
 #[test]
 fn lean_kernel_checks_the_model() {
     let Ok(lean) = std::env::var("VESPER_LEAN") else {
-        eprintln!("VESPER_LEAN unset; GrammarNonMalleability.lean not kernel-checked locally");
+        eprintln!("VESPER_LEAN unset; WalSafety.lean not kernel-checked locally");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("vesper-grammar-lean-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vesper-wal-safety-lean-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let copy = dir.join("GrammarNonMalleability.lean");
+    let copy = dir.join("WalSafety.lean");
     std::fs::write(&copy, model()).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::path::Path::new(REPO_ROOT);
     let cwd = if root.join("lean-toolchain").is_file() {
         root
     } else {

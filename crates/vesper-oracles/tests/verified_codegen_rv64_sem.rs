@@ -11,6 +11,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// The repository root: this crate lives at `crates/vesper-oracles`.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
 const NAMESPACE: &str = "Vesper.VerifiedCodegen.Rv64.Sem";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 /// One lemma per emitted sequence, and the theorems that compose them.
@@ -51,7 +54,7 @@ const KEY_THEOREMS: [&str; 33] = [
 ];
 
 fn repo() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(REPO_ROOT)
 }
 
 fn read(rel: &str) -> String {

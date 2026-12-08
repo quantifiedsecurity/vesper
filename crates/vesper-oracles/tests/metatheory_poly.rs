@@ -1,55 +1,91 @@
-//! `lean/Metatheory/Labels.lean`: source hygiene always; with `VESPER_LEAN`
-//! set (as in CI) compile it with the pinned Lean and check the kernel axiom
-//! report of every theorem.
+//! `lean/Metatheory/Polymorphism.lean`: source hygiene always; with
+//! `VESPER_LEAN` set (as in CI) compile it with the pinned Lean and check the
+//! kernel axiom report of every theorem.
 //!
-//! The theorems are about the Lean model of a λ_Vesper fragment with
-//! generative handler labels: a label context in the typing judgment, a fresh
-//! runtime label per handler instance, dispatch by instance, progress,
-//! preservation, type safety, lexical scoping and capability escape. They are
-//! not about the Rust compiler.
+//! The theorems are about the Lean model of the λ_Vesper fragment with
+//! recursion, generic type variables, first-class row polymorphism and
+//! lexical discharge of handler labels (progress, preservation, fuel safety,
+//! one-shot resumption, Theorem 2 per kind, type and row substitution, label
+//! escape), not about the Rust compiler.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const NAMESPACE: &str = "Vesper.Metatheory.Labels";
+/// The repository root: this crate lives at `crates/vesper-oracles`.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+const NAMESPACE: &str = "Vesper.Metatheory.Polymorphism";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-/// A floor on the declared theorems, so a truncated model fails the audit.
-const MIN_THEOREMS: usize = 50;
 /// The headline results; the report lists all of them.
-const KEY_THEOREMS: [&str; 26] = [
-    "LCtx.sub_ext",
-    "LCtx.fresh_ext",
-    "weaken_sig",
-    "weaken_row",
+const KEY_THEOREMS: [&str; 61] = [
+    "scalar_linear_floor_kind",
+    "scalar_default_floor_kind",
+    "scalar_linear_wrapper_not_copy",
     "subst_ty",
-    "decompose",
-    "perform_handled",
+    "plug_inv",
     "head_pres",
     "preservation",
-    "preservation_steps",
     "progress",
-    "progress_pure",
     "type_safety",
-    "reachable_perform_handled",
-    "no_unhandled_effect",
-    "gen_label_fresh",
-    "frame_allocated",
-    "capability_escape_rejected",
-    "performing_closure_escape_rejected",
-    "lexicalProgram_typed",
-    "lexicalProgram_reaches_perform",
-    "lexical_dispatch",
-    "lexicalProgram_runs",
-    "collapse_performPoint",
-    "global_label_misroutes",
-    "lexicalProgram_safe",
+    "release_at_most_once",
+    "one_shot_resumption",
+    "total_linear_exhaustion",
+    "total_linear_exhaustion_per_kind",
+    "eval_total",
+    "eval_sound",
+    "eval_exhaustion",
+    "inst_ty",
+    "inst_open",
+    "row_poly_safety",
+    "tsub_ty",
+    "kind_tsub_le",
+    "tvar_safety",
+    "rapp_inst",
+    "handle_discharges",
+    "run_performs_in_row",
+    "escaped_closure_never_performs",
+    "handler_result_label_free",
+    "captured_kont_self_contained",
+    "loop_typed",
+    "loop_diverges",
+    "loop_out_of_fuel",
+    "count_typed",
+    "count_runs",
+    "count_evaluates",
+    "dup_typed",
+    "dup_at_nat",
+    "dup_linear_rejected",
+    "poly_use_typed",
+    "poly_use_runs",
+    "escape_rejected",
+    "st_handler_exhausts",
+    "lin_closure_twice_rejected",
+    "linear_state_across_abort_rejected",
+    "RowLacks.substitution_preserves",
+    "RowLacks.composition_respects",
+    "RowLacks.lift_respects",
+    "RowLacks.opening_preserves",
+    "RowLacks.closed_instantiations_iff",
+    "RowLacks.capture_rejected",
+    "RowLacks.closing_composition",
+    "inst_open_general",
+    "RowLacks.syntactic_avoidance_is_not_stable",
+    "splitR_identical_implies_empty",
+    "vt_fixc_environment_copy",
+    "vt_fixc_resource_free",
+    "typed_fixc_only_discarded_resources",
+    "fixc_handle_capture_rejected",
+    "fixc_continuation_capture_rejected",
+    "RecursiveCapture.reaches_repeated_consumption",
+    "RecursiveCapture.repeated_consumption_stuck",
+    "RecursiveCapture.repeated_consumption_not_terminal",
 ];
 
 /// Resolve an elan proxy to the pinned toolchain's real binary from the
 /// checkout (which holds `lean-toolchain`), as `tests/proof_audit_cli.rs` does.
 fn resolve_lean(lean: String) -> String {
     let Ok(output) = std::process::Command::new(&lean)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(REPO_ROOT)
         .arg("--print-prefix")
         .output()
     else {
@@ -67,7 +103,7 @@ fn resolve_lean(lean: String) -> String {
 }
 
 fn model() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lean/Metatheory/Labels.lean")
+    PathBuf::from(REPO_ROOT).join("lean/Metatheory/Polymorphism.lean")
 }
 
 fn strip_comments(source: &str) -> String {
@@ -125,8 +161,8 @@ fn declared_theorems(code: &str) -> Vec<String> {
 }
 
 #[test]
-fn labels_source_has_no_escape_hatches_and_audits_every_theorem() {
-    let source = std::fs::read_to_string(model()).expect("read lean/Metatheory/Labels.lean");
+fn poly_source_has_no_escape_hatches_and_audits_every_theorem() {
+    let source = std::fs::read_to_string(model()).expect("read lean/Metatheory/Polymorphism.lean");
     let code = strip_comments(&source);
     for banned in [
         "sorry",
@@ -139,18 +175,17 @@ fn labels_source_has_no_escape_hatches_and_audits_every_theorem() {
         "@[extern",
         "opaque ",
     ] {
-        assert!(!code.contains(banned), "Labels.lean contains {banned:?}");
+        assert!(
+            !code.contains(banned),
+            "Polymorphism.lean contains {banned:?}"
+        );
     }
     assert!(
         !code.contains("import "),
         "the model uses Lean core only, without imports"
     );
     let theorems = declared_theorems(&code);
-    assert!(
-        theorems.len() >= MIN_THEOREMS,
-        "only {} theorems",
-        theorems.len()
-    );
+    assert!(theorems.len() >= 250, "only {} theorems", theorems.len());
     let unique: BTreeSet<&String> = theorems.iter().collect();
     assert_eq!(unique.len(), theorems.len(), "duplicate theorem names");
     for theorem in &theorems {
@@ -166,12 +201,12 @@ fn labels_source_has_no_escape_hatches_and_audits_every_theorem() {
 }
 
 #[test]
-fn labels_metatheory_compiles_with_only_standard_axioms() {
+fn poly_metatheory_compiles_with_only_standard_axioms() {
     let Ok(lean) = std::env::var("VESPER_LEAN") else {
-        eprintln!("VESPER_LEAN unset; Lean compilation of Labels.lean skipped");
+        eprintln!("VESPER_LEAN unset; Lean compilation of Polymorphism.lean skipped");
         return;
     };
-    let source = std::fs::read_to_string(model()).expect("read lean/Metatheory/Labels.lean");
+    let source = std::fs::read_to_string(model()).expect("read lean/Metatheory/Polymorphism.lean");
     let theorems = declared_theorems(&strip_comments(&source));
 
     // Compile a private regular-file copy: Bazel runfiles are symlinks.
@@ -180,7 +215,7 @@ fn labels_metatheory_compiles_with_only_standard_axioms() {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "vesper-metatheory-labels-{}-{nanos}",
+        "vesper-metatheory-poly-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir(&dir).expect("private Lean directory");
@@ -191,14 +226,14 @@ fn labels_metatheory_compiles_with_only_standard_axioms() {
         }
     }
     let _cleanup = Cleanup(dir.clone());
-    std::fs::write(dir.join("Labels.lean"), &source).expect("copy model");
+    std::fs::write(dir.join("Polymorphism.lean"), &source).expect("copy model");
 
     let lean = resolve_lean(lean);
     // Run from the checkout so an unresolved elan proxy still finds
     // `lean-toolchain`; the source itself is the private copy.
     let out = std::process::Command::new(&lean)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .arg(dir.join("Labels.lean"))
+        .current_dir(REPO_ROOT)
+        .arg(dir.join("Polymorphism.lean"))
         .output()
         .expect("spawn Lean");
     let stdout = String::from_utf8(out.stdout).expect("UTF-8 report");

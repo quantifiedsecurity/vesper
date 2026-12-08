@@ -3,8 +3,11 @@
 //! kernel-checked when `VESPER_LEAN` is set.
 use std::{path::PathBuf, process::Command};
 
+/// The repository root: this crate lives at `crates/vesper-oracles`.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
 fn model() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lean/IgnisTriBackendEquiv.lean");
+    let path = PathBuf::from(REPO_ROOT).join("lean/IgnisTriBackendEquiv.lean");
     std::fs::read_to_string(path).expect("read IgnisTriBackendEquiv.lean")
 }
 
@@ -148,7 +151,7 @@ fn lean_kernel_checks_the_model() {
     std::fs::create_dir_all(&dir).unwrap();
     let copy = dir.join("IgnisTriBackendEquiv.lean");
     std::fs::write(&copy, model()).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::path::Path::new(REPO_ROOT);
     let cwd = if root.join("lean-toolchain").is_file() {
         root
     } else {
