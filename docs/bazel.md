@@ -23,6 +23,18 @@ bazel build //:vesper_shipped && bazel-bin/shipped/vesper --help
 bazel run @rules_rust//:rustfmt                   # reformat every Rust target
 ```
 
+`//:vesper_shipped` is the hybrid by default. `--config=shipped_stage2` makes it
+the Rust-free `@vesper/cli` that Stage 2 builds (`//:vesper_shipped_stage2`, about
+48 minutes and 15 GiB), for every target that depends on it:
+
+```sh
+bazel build --config=shipped_stage2 //:vesper_shipped
+bazel test --config=shipped_stage2 //crates/vesper-cli-tests/...
+```
+
+The checklist of what the default switch changes is
+[e5-flip-checklist.md](maintenance/e5-flip-checklist.md).
+
 Native Windows builds do not link yet: the hermetic toolchain links MSVC
 binaries through `clang-cl`, and rustc passes it `link.exe`-style arguments
 (rules_rs 0.2.4 with llvm 0.8.26). Use Cargo on Windows for now; CI does the
