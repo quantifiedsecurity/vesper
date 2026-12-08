@@ -19,7 +19,7 @@ Taken from `stage2-deletion/ship-blockers-2026-12-08.md`; re-measure before rely
 
 - [ ] `.vsys` packages in the Stage 2 host: `check`, `run`, `jit`, `emit` of a package that uses `@vesper-std/fs`, `env`, `process` or `hash` (#6504). Today `vesper check packages/vesper-cli` says "not yet".
 - [ ] `crates/vesper-cli-tests` (82 files) against the Stage 2 binary with a recorded pass/fail table (#6602).
-- [ ] The E5 speed gate has a recorded ABBA number (#6615, `scripts/ci/flip-gate/vesper-shipped.json`). Speed is recorded, not enforced (AGENTS.md).
+- [ ] The E5 speed gate has a recorded ABBA number (#6615, `scripts/ci/flip-gate/vesper-shipped.json`). Speed is recorded, not enforced (AGENTS.md). The `build packages/vesper-cli` workload links the static `libvesper_cranelift_sys` that `packages/vesper-cranelift` declares, so both sides pass `--link-search bazel-bin/crates/vesper-cranelift-sys` (the gate builds `//crates/vesper-cranelift-sys:vesper-cranelift-sys-static` first, #6762); without it the link fails with "cannot find -lvesper_cranelift_sys" on either vesper. A first ABBA of the `check` commands showed Stage 2 answering "not yet" for both packages, so no speed number exists until those checks pass.
 - [ ] Engines that still answer "not yet": `test` (#6606), `doc`, `lint`, `forge`, `verify --extract`, `ebpf check --load`, `lsp`, `sim-host`, `tool-facts`, the script entry (`vesper SCRIPT.ves`, `--sandbox`).
 - [ ] Build targets and flags: `--target bpf` (#6565), `wasm32-wasip2` (#6590), freestanding triples (#6601), `--codegen verified` (#6558), `--verify*`, `--tee`, `--no-ast-opt`/`--no-ir-opt`.
 - [ ] Windows: the Vesper-built `vesper.exe` links and runs (#6595). Linux ships first; macOS and Windows may trail.
