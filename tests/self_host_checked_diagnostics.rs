@@ -1176,6 +1176,123 @@ fn may(x: u64) -> u64 eff [Fail[E]] {{
     );
 }
 
+/// `for t in ["a", "bc"]` binds a `Str` selected from the literals
+/// (`Plan::StaticText`): the body may use it like any `Str` binding.
+const STATIC_TEXT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total() -> u64 {
+    let mut n: u64 = 0;
+    for t in [\"--emit\", \"hir\", \"-o\"] { n = wrapping_add(n, t.len()); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn width(in s: Str) -> u64 { s.len() }
+fn nested(k: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..k {
+        for a in [\"x\", \"yz\"] {
+            let copy = a;
+            n = wrapping_add(n, wrapping_add(width(copy), i));
+        }
+    }
+    n
+}",
+        true,
+    ),
+    (
+        "fn first_long() -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"x\", \"yz\", \"w\"] {
+        if a.len() > 1 { break; }
+        n = wrapping_add(n, 1);
+    }
+    n
+}",
+        true,
+    ),
+    (
+        "fn only() -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"only\"] { n = wrapping_add(n, a.len()); }
+    n
+}",
+        true,
+    ),
+    // The loop variable moved twice (Rust rejects it).
+    (
+        "fn width(sink s: Str) -> u64 { s.len() }
+fn twice() -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"x\", \"yz\"] {
+        n = wrapping_add(n, width(a));
+        n = wrapping_add(n, width(a));
+    }
+    n
+}",
+        false,
+    ),
+    // A linear value consumed in the loop body repeats (E0312).
+    (
+        "linear struct Token { n: u64 }
+fn take(sink t: Token) -> u64 { t.n }
+fn run() -> u64 {
+    let t = Token { n: 1 };
+    let mut n: u64 = 0;
+    for a in [\"x\", \"yz\"] { n = wrapping_add(n, take(t)); }
+    n
+}",
+        false,
+    ),
+    // Items that are not all literals are not static text.
+    (
+        "fn pick(in s: String) -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"x\", s] { n = wrapping_add(n, 1); }
+    n
+}",
+        false,
+    ),
+];
+
+const MIN_STATIC_TEXT_CERTIFIED: usize = 4;
+
+#[test]
+fn static_text_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in STATIC_TEXT_SOURCES.iter().enumerate() {
+        let name = format!("static text for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("static text for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_STATIC_TEXT_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();

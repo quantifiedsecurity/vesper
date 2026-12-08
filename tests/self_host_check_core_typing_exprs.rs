@@ -475,3 +475,34 @@ fn array_place_loop_types_match_rust() {
          }",
     );
 }
+
+/// `for t in ["a", "bc"]` binds a `Str` selected from the literals by a
+/// hidden index (`Plan::StaticText`).
+#[test]
+fn static_text_loop_types_match_rust() {
+    assert_types_match_rust(
+        "fn total() -> u64 {
+             let mut n: u64 = 0;
+             for t in [\"--emit\", \"hir\", \"-o\"] {
+                 n = wrapping_add(n, t.len());
+             }
+             n
+         }
+         fn width(in s: Str) -> u64 { s.len() }
+         fn single() -> u64 {
+             let mut n: u64 = 0;
+             for t in [\"only\"] { n = wrapping_add(n, width(t)); }
+             n
+         }
+         fn nested(k: u64) -> u64 {
+             let mut n: u64 = 0;
+             for i in 0..k {
+                 for a in [\"x\", \"yz\"] {
+                     let copy = a;
+                     n = wrapping_add(n, wrapping_add(copy.len(), i));
+                 }
+             }
+             n
+         }",
+    );
+}
