@@ -19,6 +19,16 @@ use std::fmt::Write;
 use std::sync::OnceLock;
 use vesper::ast::Diagnostic;
 
+/// Fewer compared cases than this is a small slice.
+const SMALL_SLICE_CASES: usize = 50;
+/// Fewer compared cases than this is a stride-sampled run (the full corpus
+/// is about 1,700 cases).
+const SAMPLED_CASES: usize = 500;
+/// The share left to Rust must stay under 1 in this many cases, by run size.
+const FLOOR_SMALL_SLICE: usize = 5;
+const FLOOR_SAMPLED: usize = 7;
+const FLOOR_FULL: usize = 10;
+
 fn package() -> &'static Package {
     static P: OnceLock<Package> = OnceLock::new();
     P.get_or_init(|| Package::load("packages/vesper-ir-check"))
@@ -46,7 +56,7 @@ fn diagnostics_text(ds: &[Diagnostic]) -> String {
 }
 
 /// The hybrid build's input for `c`, or `None` when Rust answers for it
-/// (a world with element views, which `@vesper/ir-check` does not have yet).
+/// (a world with `i128` or `u128`, which `program_encodable` refuses).
 fn input(c: &IrCase) -> Option<Vec<u8>> {
     check_words::ir_input(c.world, &c.program)
 }
@@ -110,10 +120,22 @@ fn differential_cases(
          {rust_only} left to Rust, {:.1} s)",
         start.elapsed().as_secs_f64()
     );
-    // Under Bazel's sampling (CHECK_HARNESS_STRIDE, #1381) the unoptimized
-    // slice compares only a dozen cases, so one more world left to Rust
-    // moves the share by 8 points: allow a fifth there, a tenth otherwise.
-    let floor = if cases < 50 { 5 } else { 10 };
+    // The share of cases left to Rust must stay under 1 in `floor`. Under
+    // Bazel's sampling (CHECK_HARNESS_STRIDE, #1381) the unoptimized slice
+    // compares only a dozen cases, so one more world left to Rust moves the
+    // share by 8 points: allow a fifth there. The sampled mutants run
+    // compares about 90 cases, and a sample that holds both worlds that
+    // use `i128`/`u128` (`packages/vesper-check-tensor-types` and
+    // `crates/vesper-kinetic/vesper`, 6 cases each, which
+    // `program_encodable` refuses) leaves 13% to Rust: allow one in
+    // `FLOOR_SAMPLED`. Any new Loom package shifts that sample (#6701).
+    let floor = if cases < SMALL_SLICE_CASES {
+        FLOOR_SMALL_SLICE
+    } else if cases < SAMPLED_CASES {
+        FLOOR_SAMPLED
+    } else {
+        FLOOR_FULL
+    };
     assert!(
         rust_only * floor < cases,
         "{rust_only} cases left to Rust against {cases} compared"

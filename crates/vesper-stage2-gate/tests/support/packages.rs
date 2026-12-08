@@ -574,6 +574,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --target bpf`'s eBPF input from the Vesper checker (#6565), built under Stage 2 as a dependency of @vesper/cli and compared with the shipped compiler's objects by tests/cli_front.rs",
     ),
     (
+        "vesper-editor-guard",
+        "@vesper/editor-guard, the resource guards of the editor front end's `check_source` (#6657): built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above, `tool-facts chroma`)",
+    ),
+    (
         "vesper-ebpf-load",
         "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 declines every load)",
     ),

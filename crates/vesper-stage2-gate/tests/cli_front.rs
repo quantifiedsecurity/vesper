@@ -1124,6 +1124,63 @@ const TOOL_FACTS_CASES: &[&[&str]] = &[
         "--package",
         "@demo/x",
     ],
+    &["chroma", "--out", "{out}", "--source", "{dir}/broken.ves"],
+    &[
+        "chroma",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+    ],
+    &["chroma", "--out", "{out}", "--source", "{dir}/ok.ves"],
+    &["chroma", "--out", "{out}"],
+    &["chroma", "--source", "{dir}/ok.ves"],
+    &["shot", "--out", "{out}", "--source", "{dir}/broken.ves"],
+    &[
+        "shot",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/broken.ves",
+        "--span",
+        "0..40",
+        "--span",
+        "3..4",
+    ],
+    &[
+        "shot",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+        "--span",
+        "16..17",
+        "--span",
+        "0..40",
+        "--span",
+        "17..18",
+        "--span",
+        "0..1",
+    ],
+    &[
+        "shot",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/ok.ves",
+        "--span",
+        "0..1",
+    ],
+    &[
+        "shot",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+        "--doctest",
+        "{dir}/ok.ves",
+    ],
+    &["shot", "--span", "1..", "--out", "{out}"],
     &["bogus", "--out", "{out}", "--source", "{dir}/ok.ves"],
     &["bogus", "--out", "{out}", "--source", "{dir}/missing.ves"],
     &["publish", "--bogus"],
@@ -1148,6 +1205,10 @@ const TOOL_FACTS_CASES: &[&[&str]] = &[
 ];
 /// (Reading a directory as the source is left out: WASI reports `EBADF` where
 /// a native process reports `EISDIR`, so only a native run can compare it.)
+/// How much of each differing facts file is printed.
+const MAX_DIFFERENCE_HEAD: usize = 400;
+/// A callout span that covers a whole source of the corpus.
+const SHOT_WHOLE_SPAN: usize = 1 << 20;
 /// The packages `publish` names its interface under.
 const TOOL_FACTS_PACKAGES: &[&str] = &["@demo/corpus", "std/demo"];
 /// At least this many `tool-facts` cases must answer (not decline).
@@ -1163,6 +1224,15 @@ fn tool_facts_fixtures(dir: &Path) {
     std::fs::write(dir.join("broken.ves"), SYNTAX_ERROR).unwrap();
     std::fs::write(dir.join("unchecked.ves"), "fn f() -> u64 { x }\n").unwrap();
     std::fs::write(dir.join("not-utf8.ves"), [0xff, 0xfe, b'\n']).unwrap();
+}
+
+/// The span of the fallback in a `chroma` facts document: the `start` and
+/// `end` of its `"span":{"end":E,"start":S}`.
+fn fallback_span(json: &str) -> Option<(usize, usize)> {
+    let rest = json.split("\"span\":{\"end\":").nth(1)?;
+    let (end, rest) = rest.split_once(",\"start\":")?;
+    let start: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((start.parse().ok()?, end.parse().ok()?))
 }
 
 /// `vesper tool-facts` answers as the shipped compiler: the exit status,
@@ -1218,6 +1288,50 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             .collect(),
         ));
     }
+    for (_, path) in &inputs {
+        let path = path.to_string_lossy().into_owned();
+        let chroma = |kind: &str, spans: &[(usize, usize)]| -> Vec<String> {
+            let mut args = vec![
+                "tool-facts".to_string(),
+                kind.to_string(),
+                "--source".to_string(),
+                path.clone(),
+            ];
+            for (start, end) in spans {
+                args.push("--span".to_string());
+                args.push(format!("{start}..{end}"));
+            }
+            args.extend(["--out".to_string(), "{out}".to_string()]);
+            args
+        };
+        cases.push((dir, chroma("chroma", &[])));
+        // The callout spans: the fallback's own span (from the shipped
+        // compiler) and its first byte, then fixed windows.
+        let mut spans = vec![(0, 1), (8, 16), (0, SHOT_WHOLE_SPAN)];
+        let probe = dir.join("probe.json");
+        let _ = std::fs::remove_file(&probe);
+        let probe_args = [
+            "tool-facts",
+            "chroma",
+            "--source",
+            path.as_str(),
+            "--out",
+            &probe.to_string_lossy(),
+        ]
+        .map(String::from);
+        reference(exe, &probe_args, dir);
+        if let Some((start, end)) = std::fs::read_to_string(&probe)
+            .ok()
+            .and_then(|json| fallback_span(&json))
+        {
+            spans.extend([
+                (start, end),
+                (start, start + 1),
+                (start.saturating_sub(1), end),
+            ]);
+        }
+        cases.push((dir, chroma("shot", &spans)));
+    }
     let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
     let mut shown = Vec::new();
     for (cwd, template) in cases {
@@ -1257,6 +1371,16 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             || facts(&ours_out) != facts(&theirs_out)
         {
             mismatches += 1;
+            let head = |path: &Path| {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_DIFFERENCE_HEAD)]).into_owned()
+            };
+            eprintln!(
+                "differs: {}\n  ours:    {}\n  shipped: {}",
+                args.join(" "),
+                head(&ours_out),
+                head(&theirs_out)
+            );
             if shown.len() < MAX_SHOWN {
                 shown.push(format!(
                     "vesper {}\n=== ours\n{}facts: {:?}\n=== shipped\n{}facts: {:?}",

@@ -1,0 +1,1445 @@
+// The guards the editor front end runs before it checks a source
+// (`check_source` of src/tooling/frontend.rs): the lexical limits and the
+// documentation preflight (`vesper_doc::source_preflight_with`), the parsed
+// AST gate (`editor_ast_guard`) and the nominal expansion of
+// `surface_expansion` (src/tooling/doc.rs). A source one of them refuses has
+// no check errors and no facts: `vesper tool-facts chroma` answers the
+// refusal's reason as a `budget` fallback.
+//
+// `lexical_trip` is the part before the parse and `ast_trip` the part after
+// it. Each answers 0 when the source passes, a reason code (`trip_message`)
+// when Rust refuses it, or `GUARD_UNKNOWN` where this port does not tell:
+// the inferred-tuple and generic-constructor envelope of
+// src/tooling/frontend/tuple_growth.rs (#6657) and the printed size of a
+// row type.
+use @vesper/ast::{
+    AdtNode, ArgNode, Ast, ClauseNode, ConfNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode,
+    FnNode, ImplNode, ItemNode, ParamNode, StmtNode, TraitNode, TraitRefNode, VariantNode,
+    WhereNode, BoundNode, AssocBindNode, expr_at, list_at, list_len, none, pat_at, type_at
+};
+use @vesper/ast::lower::{lower_source};
+use @vesper/front::{Tokens, Diags};
+use @vesper/front::lex::{lex_raw, token_end};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{
+    k_bom, k_block_comment, k_comment, k_fn, k_if, k_l_brace, k_l_bracket, k_l_paren, k_lower,
+    k_r_brace, k_r_bracket, k_r_paren, k_semi, k_shebang, k_upper, k_whitespace
+};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+// ------------------------------------------------------------ the limits
+
+// The analysis limits (`AnalysisLimits`) the guards read.
+pub copy struct GuardLimits {
+    ast_nodes: u64,
+    type_nodes: u64,
+    depth: u64,
+    identifier_bytes: u64,
+    printed_type_bytes: u64
+}
+
+// `AnalysisLimits::default()`: the editor profile.
+pub fn editor_limits() -> GuardLimits {
+    GuardLimits {
+        ast_nodes: 2048,
+        type_nodes: 2048,
+        depth: 48,
+        identifier_bytes: 256,
+        printed_type_bytes: 2048
+    }
+}
+
+// `CHROMA_LIMITS` of src/tool_facts.rs: the guarded front end's hard maxima.
+pub fn hard_limits() -> GuardLimits {
+    GuardLimits {
+        ast_nodes: 8192,
+        type_nodes: 32768,
+        depth: 64,
+        identifier_bytes: 1024,
+        printed_type_bytes: 8192
+    }
+}
+
+// The lexer's token ceiling of the editor profile.
+const MAX_TOKENS: u64 = 16384;
+
+// The fixed bounds `vesper_doc::PreflightLimits::default()` and
+// `preflight_limits` scale.
+const PREFLIGHT_SEGMENT_FLOOR: u64 = 256;
+const PREFLIGHT_SEGMENT_CEILING: u64 = 16384;
+const PREFLIGHT_SEGMENT_DIVISOR: u64 = 8;
+const PREFLIGHT_NESTING_FLOOR: u64 = 48;
+const PREFLIGHT_NESTING_CEILING: u64 = 64;
+const PREFLIGHT_CONDITIONALS_FLOOR: u64 = 64;
+const PREFLIGHT_CONDITIONALS_CEILING: u64 = 4096;
+const PREFLIGHT_CONDITIONALS_DIVISOR: u64 = 32;
+const PREFLIGHT_FUNCTIONS_FLOOR: u64 = 128;
+const PREFLIGHT_FUNCTIONS_CEILING: u64 = 4096;
+const PREFLIGHT_FUNCTIONS_DIVISOR: u64 = 16;
+
+// The AST gate's own bounds.
+const MAX_EFFECT_GENERICS: u64 = 64;
+const MAX_FUNCTION_ARITY: u64 = 64;
+const MAX_EFFECT_INSTANCES: u64 = 64;
+// The depth limit of `surface_expansion`.
+const MAX_NOMINAL_DEPTH: u64 = 48;
+
+// ----------------------------------------------------------------- codes
+
+// The reason codes (0 passes). `GUARD_UNKNOWN` is this port's own: the
+// source needs a guard it does not have.
+pub const GUARD_UNKNOWN: u64 = 255;
+const R_IDENTIFIER: u64 = 2;
+const R_TOKENS: u64 = 3;
+const R_NESTING: u64 = 4;
+const R_CONDITIONALS: u64 = 5;
+const R_FUNCTIONS: u64 = 6;
+const R_SEGMENT: u64 = 7;
+const R_NODES: u64 = 8;
+const R_METADATA: u64 = 9;
+const R_PENDING: u64 = 10;
+const R_EFFECT_GENERICS: u64 = 11;
+const R_ARITY: u64 = 12;
+const R_SELECTORS: u64 = 13;
+const R_INSTANCES: u64 = 14;
+const R_GENERIC_VALUE: u64 = 15;
+const R_GENERIC_METHOD: u64 = 16;
+const R_CLOSURE: u64 = 17;
+const R_CONFORMANCE: u64 = 18;
+const R_PRINTED: u64 = 19;
+const R_EXPANSION: u64 = 20;
+const R_EXPANSION_DEPTH: u64 = 21;
+const R_RECURSIVE: u64 = 22;
+
+// The `reason` text of a code, as Rust words it.
+pub fn trip_message(code: u64) -> Str {
+    match code {
+        R_IDENTIFIER => "analysis identifier byte budget exceeded",
+        R_TOKENS => "source token limit exceeded",
+        R_NESTING => "source nesting limit exceeded",
+        R_CONDITIONALS => "source conditional-chain limit exceeded",
+        R_FUNCTIONS => "source function-token limit exceeded",
+        R_SEGMENT => "source weighted expression/signature limit exceeded",
+        R_NODES => "parsed AST node/depth budget exceeded",
+        R_METADATA => "analysis AST metadata budget exceeded",
+        R_PENDING => "analysis pending AST node budget exceeded",
+        R_EFFECT_GENERICS => "analysis effect generic count limit exceeded",
+        R_ARITY => "analysis function parameter/generic count limit exceeded",
+        R_SELECTORS => "analysis selector metadata budget exceeded",
+        R_INSTANCES => "analysis effect instance count limit exceeded",
+        R_GENERIC_VALUE => "generic value/constructor inference is unsupported before checking",
+        R_GENERIC_METHOD => "generic method inference is unsupported before checking",
+        R_CLOSURE =>
+            "inferred closure growth is unsupported without a direct complete arrow annotation",
+        R_CONFORMANCE => "generic conformance inference is unsupported before checking",
+        R_PRINTED => "analysis printed type budget exceeded",
+        R_EXPANSION => "source nominal expansion budget exceeded",
+        R_EXPANSION_DEPTH => "source nominal expansion depth exceeded",
+        _ => "recursive nominal dependencies are unsupported by documentation preflight",
+    }
+}
+
+fn clamp(value: u64, floor: u64, ceiling: u64) -> u64 {
+    if value < floor {
+        floor
+    } else if value > ceiling {
+        ceiling
+    } else {
+        value
+    }
+}
+
+fn larger(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// ------------------------------------------------- lexical limits, preflight
+
+fn trivia(k: u8) -> bool {
+    k == k_whitespace()
+        || k == k_comment()
+        || k == k_block_comment()
+        || k == k_bom()
+        || k == k_shebang()
+}
+
+fn opens(k: u8) -> bool {
+    k == k_l_brace() || k == k_l_paren() || k == k_l_bracket()
+}
+
+fn closes(k: u8) -> bool {
+    k == k_r_brace() || k == k_r_paren() || k == k_r_bracket()
+}
+
+// `source_preflight_with` over the token table, its lexical bounds scaled by
+// the AST profile (`preflight_limits`).
+fn preflight(in t: Tokens, in limits: GuardLimits) -> u64 {
+    let max_segment = clamp(
+        limits.ast_nodes / PREFLIGHT_SEGMENT_DIVISOR,
+        PREFLIGHT_SEGMENT_FLOOR,
+        PREFLIGHT_SEGMENT_CEILING
+    );
+    let max_nesting = clamp(limits.depth, PREFLIGHT_NESTING_FLOOR, PREFLIGHT_NESTING_CEILING);
+    let max_conditionals = clamp(
+        limits.ast_nodes / PREFLIGHT_CONDITIONALS_DIVISOR,
+        PREFLIGHT_CONDITIONALS_FLOOR,
+        PREFLIGHT_CONDITIONALS_CEILING
+    );
+    let max_functions = clamp(
+        limits.ast_nodes / PREFLIGHT_FUNCTIONS_DIVISOR,
+        PREFLIGHT_FUNCTIONS_FLOOR,
+        PREFLIGHT_FUNCTIONS_CEILING
+    );
+    let n = t.kind.len();
+    if n > MAX_TOKENS {
+        return R_TOKENS;
+    }
+    let mut depth: u64 = 0;
+    let mut functions: u64 = 0;
+    let mut conditionals: u64 = 0;
+    // Each frame: the unfinished cost and the peak of completed statements.
+    let mut current: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut peak: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    current.push(0);
+    peak.push(0);
+    for i in 0..n {
+        let k = t.kind.try_get(i).unwrap_or(0);
+        if trivia(k) {
+            continue;
+        }
+        if opens(k) {
+            depth = wrapping_add(depth, 1);
+            if depth > max_nesting {
+                return R_NESTING;
+            }
+        } else if closes(k) {
+            if depth > 0 {
+                depth = wrapping_sub(depth, 1);
+            }
+        }
+        if k == k_if() {
+            conditionals = wrapping_add(conditionals, 1);
+            if conditionals > max_conditionals {
+                return R_CONDITIONALS;
+            }
+        }
+        if k == k_fn() {
+            functions = wrapping_add(functions, 1);
+            if functions > max_functions {
+                return R_FUNCTIONS;
+            }
+        }
+        let frames = current.len();
+        if opens(k) {
+            current.push(0);
+            peak.push(0);
+        } else if closes(k) {
+            if frames > 1 {
+                let child_current = current.try_get(wrapping_sub(frames, 1)).unwrap_or(0);
+                let child_peak = peak.try_get(wrapping_sub(frames, 1)).unwrap_or(0);
+                current.truncate(wrapping_sub(frames, 1));
+                peak.truncate(wrapping_sub(frames, 1));
+                let parent = wrapping_sub(frames, 2);
+                let cost = wrapping_add(larger(child_current, child_peak), 1);
+                let grown = wrapping_add(current.try_get(parent).unwrap_or(0), cost);
+                let set_current = current.try_set(parent, grown);
+                let set_peak = peak.try_set(
+                    parent,
+                    larger(peak.try_get(parent).unwrap_or(0), grown)
+                );
+            }
+            if k == k_r_brace() && current.len() == 1 {
+                let reset_current = current.try_set(0, 0);
+                let reset_peak = peak.try_set(0, 0);
+            }
+        } else if k == k_semi() {
+            let top = wrapping_sub(frames, 1);
+            let reset = current.try_set(top, 0);
+        } else {
+            let top = wrapping_sub(frames, 1);
+            let grown = wrapping_add(current.try_get(top).unwrap_or(0), 1);
+            let set_current = current.try_set(top, grown);
+            let set_peak = peak.try_set(top, larger(peak.try_get(top).unwrap_or(0), grown));
+        }
+        let top_peak = peak.try_get(wrapping_sub(current.len(), 1)).unwrap_or(0);
+        if top_peak > max_segment {
+            return R_SEGMENT;
+        }
+    }
+    0
+}
+
+// The guards before the parse: the lexer's limits and identifier size, then
+// the preflight. A source with lexical errors passes (its errors are the
+// parse failure).
+pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
+    let mut d: Diags = diags_new();
+    let t = lex_raw(in text.as_bytes(), inout d);
+    if d.code.len() != 0 {
+        return 0;
+    }
+    let n = t.kind.len();
+    // The lexer's own token ceiling: not told apart at its edge.
+    if n >= MAX_TOKENS {
+        return GUARD_UNKNOWN;
+    }
+    for i in 0..n {
+        let k = t.kind.try_get(i).unwrap_or(0);
+        if k == k_lower() || k == k_upper() {
+            let start = widen_u64(t.start.try_get(i).unwrap_or(0));
+            if wrapping_sub(token_end(in t, i), start) > limits.identifier_bytes {
+                return R_IDENTIFIER;
+            }
+        }
+    }
+    preflight(in t, in limits)
+}
+
+// ---------------------------------------------------------- node access
+
+fn item_at(in ast: Ast, i: u32) -> ItemNode {
+    ast.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: 0 })
+}
+
+fn adt_at(in ast: Ast, i: u32) -> AdtNode {
+    ast.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: 0,
+            mode: 0,
+            generics: none(),
+            variants: none(),
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn variant_at(in ast: Ast, i: u32) -> VariantNode {
+    ast.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: 0, fields: none(), named: false }
+    )
+}
+
+fn field_at(in ast: Ast, i: u32) -> FieldNode {
+    ast.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: 0, ty: none(), modality: 3, temperature: 0 }
+    )
+}
+
+fn effect_decl_at(in ast: Ast, i: u32) -> EffectDeclNode {
+    ast.effect_decls.get_or(
+        idx_from_raw[EffectDeclNode](i),
+        EffectDeclNode { name: 0, linear: false, generics: none(), ops: none(), start: 0, end: 0 }
+    )
+}
+
+fn impl_at(in ast: Ast, i: u32) -> ImplNode {
+    ast.impls.get_or(
+        idx_from_raw[ImplNode](i),
+        ImplNode { ty: none(), generics: none(), methods: none() }
+    )
+}
+
+fn trait_at(in ast: Ast, i: u32) -> TraitNode {
+    ast.traits.get_or(
+        idx_from_raw[TraitNode](i),
+        TraitNode {
+            name: 0,
+            public: false,
+            generics: none(),
+            assoc: none(),
+            methods: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn conf_at(in ast: Ast, i: u32) -> ConfNode {
+    ast.confs.get_or(
+        idx_from_raw[ConfNode](i),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: none(),
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: none(),
+            assoc: none(),
+            methods: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn trait_ref_at(in ast: Ast, i: u32) -> TraitRefNode {
+    ast.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](i),
+        TraitRefNode { package: none(), name: 0, args: none(), start: 0, end: 0 }
+    )
+}
+
+fn where_at(in ast: Ast, i: u32) -> WhereNode {
+    ast.wheres.get_or(
+        idx_from_raw[WhereNode](i),
+        WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+    )
+}
+
+fn assoc_bind_at(in ast: Ast, i: u32) -> AssocBindNode {
+    ast.assoc_binds.get_or(
+        idx_from_raw[AssocBindNode](i),
+        AssocBindNode { name: 0, ty: none(), start: 0, end: 0 }
+    )
+}
+
+fn bound_at(in ast: Ast, i: u32) -> BoundNode {
+    ast.bounds.get_or(
+        idx_from_raw[BoundNode](i),
+        BoundNode { param: 0, trait_ref: none(), start: 0, end: 0, owner: 0 }
+    )
+}
+
+fn clause_at(in ast: Ast, i: u32) -> ClauseNode {
+    ast.clauses
+        .get_or(idx_from_raw[ClauseNode](i), ClauseNode { name: 0, pats: none(), body: none() })
+}
+
+fn fn_at(in ast: Ast, i: u32) -> FnNode {
+    ast.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: 0,
+            fip: false,
+            generics: none(),
+            params: none(),
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn param_at(in ast: Ast, i: u32) -> ParamNode {
+    ast.params.get_or(
+        idx_from_raw[ParamNode](i),
+        ParamNode {
+            name: 0,
+            pass: 0,
+            projections: none(),
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn effects_at(in ast: Ast, i: u32) -> EffectsNode {
+    ast.effects
+        .get_or(idx_from_raw[EffectsNode](i), EffectsNode { instances: none(), tail: none() })
+}
+
+fn effect_at(in ast: Ast, i: u32) -> EffectNode {
+    ast.effect_nodes
+        .get_or(idx_from_raw[EffectNode](i), EffectNode { label: none(), name: 0, args: none() })
+}
+
+fn stmt_at(in ast: Ast, i: u32) -> StmtNode {
+    ast.stmts.get_or(
+        idx_from_raw[StmtNode](i),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn arg_at(in ast: Ast, i: u32) -> ArgNode {
+    ast.args.get_or(
+        idx_from_raw[ArgNode](i),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+    )
+}
+
+// The node kind numbers of @vesper/ast.
+const ITEM_ADT: u8 = 1;
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
+const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONFORMANCE: u8 = 6;
+const EXPR_LITERAL: u8 = 1;
+const EXPR_NAME: u8 = 2;
+const EXPR_TUPLE: u8 = 3;
+const EXPR_STRUCT: u8 = 4;
+const EXPR_BLOCK: u8 = 5;
+const EXPR_CALL: u8 = 6;
+const EXPR_FIELD: u8 = 7;
+const EXPR_INDEX: u8 = 8;
+const EXPR_TRY: u8 = 9;
+const EXPR_UNARY: u8 = 10;
+const EXPR_BINARY: u8 = 11;
+const EXPR_ASSIGN: u8 = 12;
+const EXPR_IF: u8 = 13;
+const EXPR_MATCH: u8 = 14;
+const EXPR_CLOSURE: u8 = 15;
+const EXPR_HANDLE: u8 = 16;
+const EXPR_LOOP: u8 = 17;
+const EXPR_FOR: u8 = 18;
+const EXPR_RANGE: u8 = 19;
+const EXPR_BREAK: u8 = 20;
+const EXPR_RETURN: u8 = 21;
+const PAT_TUPLE: u8 = 4;
+const PAT_CONSTRUCTOR: u8 = 5;
+const TYPE_NAMED: u8 = 1;
+const TYPE_TUPLE: u8 = 2;
+const TYPE_FUNCTION: u8 = 3;
+const TYPE_ROW: u8 = 4;
+const TYPE_INFER: u8 = 5;
+const STMT_LET: u8 = 1;
+// The words of a `(name, node)` pair list.
+const PAIR_WORDS: u64 = 2;
+
+// ------------------------------------------------------- printed types
+
+// The printed byte length of a type (`Display of Type`), cut off at one past
+// `cap`; `PRINT_UNKNOWN` for a row type (printed through `Debug` of its
+// effects).
+const PRINT_UNKNOWN: u64 = 18446744073709551615;
+const PRINT_DYN: Str = "dyn";
+const PRINT_DYN_PREFIX_BYTES: u64 = 4;
+const PRINT_BRACKETS_BYTES: u64 = 2;
+const PRINT_SEPARATOR_BYTES: u64 = 2;
+const PRINT_FN_OPEN_BYTES: u64 = 3;
+const PRINT_FN_CLOSE_BYTES: u64 = 5;
+const PRINT_INFER_BYTES: u64 = 1;
+
+fn symbol_bytes(in ast: Ast, sym: u32, inout scratch: String) -> u64 {
+    scratch.clear();
+    let ok = ast.names.resolve_into(symbol_from_id(sym), inout scratch);
+    scratch.as_bytes().len()
+}
+
+fn is_dyn(in ast: Ast, sym: u32, inout scratch: String) -> bool {
+    scratch.clear();
+    let ok = ast.names.resolve_into(symbol_from_id(sym), inout scratch);
+    let bytes = scratch.as_bytes();
+    let want = PRINT_DYN.as_bytes();
+    if bytes.len() != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if bytes.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// The lengths of the types of `list` from word `first`, `step` words apart
+// (a pair list holds the pass first), joined by `, `.
+fn print_list(
+    in ast: Ast,
+    list: u32,
+    first: u64,
+    step: u64,
+    cap: u64,
+    inout scratch: String
+) -> u64 {
+    let n = list_len(in ast, list);
+    let mut total: u64 = 0;
+    let mut count: u64 = 0;
+    let mut i = first;
+    loop {
+        if i >= n {
+            break;
+        }
+        let len = print_len(in ast, list_at(in ast, list, i), cap, inout scratch);
+        if len == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        total = wrapping_add(total, len);
+        if count != 0 {
+            total = wrapping_add(total, PRINT_SEPARATOR_BYTES);
+        }
+        if total > cap {
+            return wrapping_add(cap, 1);
+        }
+        count = wrapping_add(count, 1);
+        i = wrapping_add(i, step);
+    }
+    total
+}
+
+fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 {
+    let node = type_at(in ast, type_id);
+    let over = wrapping_add(cap, 1);
+    let mut total: u64 = 0;
+    if node.kind == TYPE_NAMED {
+        let args = list_len(in ast, node.b);
+        if args == 1 && is_dyn(in ast, node.a, inout scratch) {
+            let inner = print_len(in ast, list_at(in ast, node.b, 0), cap, inout scratch);
+            if inner == PRINT_UNKNOWN {
+                return PRINT_UNKNOWN;
+            }
+            total = wrapping_add(PRINT_DYN_PREFIX_BYTES, inner);
+        } else {
+            total = symbol_bytes(in ast, node.a, inout scratch);
+            if args != 0 {
+                let inner = print_list(in ast, node.b, 0, 1, cap, inout scratch);
+                if inner == PRINT_UNKNOWN {
+                    return PRINT_UNKNOWN;
+                }
+                total = wrapping_add(wrapping_add(total, PRINT_BRACKETS_BYTES), inner);
+            }
+        }
+    } else if node.kind == TYPE_TUPLE {
+        let inner = print_list(in ast, node.a, 0, 1, cap, inout scratch);
+        if inner == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        total = wrapping_add(PRINT_BRACKETS_BYTES, inner);
+    } else if node.kind == TYPE_FUNCTION {
+        // The pass of each parameter precedes its type.
+        let params = print_list(in ast, node.a, 1, PAIR_WORDS, cap, inout scratch);
+        let result = print_len(in ast, node.b, cap, inout scratch);
+        if params == PRINT_UNKNOWN || result == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        total = wrapping_add(
+            wrapping_add(PRINT_FN_OPEN_BYTES, params),
+            wrapping_add(PRINT_FN_CLOSE_BYTES, result)
+        );
+    } else if node.kind == TYPE_INFER {
+        total = PRINT_INFER_BYTES;
+    } else {
+        // A row, or an integer literal type that no source writes.
+        return PRINT_UNKNOWN;
+    }
+    if total > cap {
+        return over;
+    }
+    total
+}
+
+// ------------------------------------------------------------ the AST gate
+
+// A node on the stack: the tag, the node and its depth (three words).
+const NODE_WORDS: u64 = 3;
+const NODE_WORD_BACK: u64 = 2;
+const TAG_ITEM: u64 = 1;
+const TAG_FUNCTION: u64 = 2;
+const TAG_TYPE: u64 = 3;
+const TAG_EFFECTS: u64 = 4;
+const TAG_EXPR: u64 = 5;
+const TAG_PATTERN: u64 = 6;
+const TAG_CLAUSE: u64 = 7;
+const SPAN_SHIFT: u32 = 32;
+
+struct Guard {
+    todo: ChunkSeq[u64],
+    // The generic function and method names, and the generic constructor
+    // names, each a flag per name symbol.
+    values: ChunkSeq[u8],
+    ctors: ChunkSeq[u8],
+    // The spans (start << 32 | end) of the closures with a direct arrow
+    // annotation.
+    closures: ChunkSeq[u64],
+    count: u64,
+    growth: bool,
+    scratch: String
+}
+
+fn mark(inout table: ChunkSeq[u8], sym: u32) {
+    let slot = widen_u64(sym);
+    loop {
+        if table.len() > slot {
+            break;
+        }
+        table.push(0);
+    }
+    let set = table.try_set(slot, 1);
+}
+
+fn mark_text(inout table: ChunkSeq[u8], inout ast: Ast, in text: Str) {
+    let sym = ast.names.intern(in text).id();
+    mark(inout table, sym);
+}
+
+fn marked(in table: ChunkSeq[u8], sym: u32) -> bool {
+    table.try_get(widen_u64(sym)).unwrap_or(0) == 1
+}
+
+fn push_node(inout g: Guard, tag: u64, node: u32, depth: u64) {
+    g.todo.push(tag);
+    g.todo.push(widen_u64(node));
+    g.todo.push(depth);
+}
+
+fn pending(in g: Guard) -> u64 {
+    g.todo.len() / NODE_WORDS
+}
+
+fn span_key(start: u32, end: u32) -> u64 {
+    wrapping_add(wrapping_shl_u64(widen_u64(start), SPAN_SHIFT), widen_u64(end))
+}
+
+fn allow_closure(inout g: Guard, in ast: Ast, expr_id: u32) {
+    let e = expr_at(in ast, expr_id);
+    g.closures.push(span_key(e.start, e.end));
+}
+
+fn closure_allowed(in g: Guard, start: u32, end: u32) -> bool {
+    let key = span_key(start, end);
+    for i in 0..g.closures.len() {
+        if g.closures.try_get(i).unwrap_or(0) == key {
+            return true;
+        }
+    }
+    false
+}
+
+// `prefix::name` as one symbol; `prefix` is NONE for the empty text.
+fn qualified(inout ast: Ast, inout buf: String, prefix: u32, name: u32) -> u32 {
+    buf.clear();
+    if prefix != none() {
+        let ok = ast.names.resolve_into(symbol_from_id(prefix), inout buf);
+    }
+    buf.push_str(in "::");
+    let ok2 = ast.names.resolve_into(symbol_from_id(name), inout buf);
+    ast.names.intern(in buf).id()
+}
+
+// The name of a `Named` type, else NONE (the empty text).
+fn type_head(in ast: Ast, type_id: u32) -> u32 {
+    let node = type_at(in ast, type_id);
+    if node.kind == TYPE_NAMED {
+        node.a
+    } else {
+        none()
+    }
+}
+
+// The generic function, method and constructor names of the items
+// (`ast_items_guard`'s first loop); the code of a generic conformance.
+fn inventory(inout g: Guard, inout ast: Ast) -> u64 {
+    let mut buf = String::new();
+    mark_text(inout g.ctors, inout ast, in "Some");
+    mark_text(inout g.ctors, inout ast, in "None");
+    mark_text(inout g.ctors, inout ast, in "Ok");
+    mark_text(inout g.ctors, inout ast, in "Err");
+    mark_text(inout g.ctors, inout ast, in "Option::Some");
+    mark_text(inout g.ctors, inout ast, in "Option::None");
+    mark_text(inout g.ctors, inout ast, in "Result::Ok");
+    mark_text(inout g.ctors, inout ast, in "Result::Err");
+    let items = ast.m_items.len();
+    for i in 0..items {
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+        if item.kind == ITEM_FUNCTION {
+            let f = fn_at(in ast, item.node);
+            if list_len(in ast, f.generics) != 0 {
+                mark(inout g.values, f.name);
+            }
+        } else if item.kind == ITEM_IMPL {
+            let impl_node = impl_at(in ast, item.node);
+            let head = type_head(in ast, impl_node.ty);
+            let methods = list_len(in ast, impl_node.methods);
+            for q in 0..methods {
+                let f = fn_at(in ast, list_at(in ast, impl_node.methods, q));
+                if list_len(in ast, impl_node.generics) != 0 || list_len(in ast, f.generics) != 0 {
+                    mark(inout g.values, f.name);
+                    let head_qualified = qualified(inout ast, inout buf, head, f.name);
+                    mark(inout g.values, head_qualified);
+                }
+            }
+        } else if item.kind == ITEM_ADT {
+            let adt = adt_at(in ast, item.node);
+            if list_len(in ast, adt.generics) != 0 {
+                mark(inout g.ctors, adt.name);
+                let variants = list_len(in ast, adt.variants);
+                for v in 0..variants {
+                    let variant = variant_at(in ast, list_at(in ast, adt.variants, v));
+                    mark(inout g.ctors, variant.name);
+                    let variant_qualified = qualified(inout ast, inout buf, adt.name, variant.name);
+                    mark(inout g.ctors, variant_qualified);
+                }
+            }
+        } else if item.kind == ITEM_TRAIT {
+            let t = trait_at(in ast, item.node);
+            let methods = list_len(in ast, t.methods);
+            for q in 0..methods {
+                let f = fn_at(in ast, list_at(in ast, t.methods, q));
+                if list_len(in ast, t.generics) != 0 || list_len(in ast, f.generics) != 0 {
+                    mark(inout g.values, f.name);
+                    let method_qualified = qualified(inout ast, inout buf, t.name, f.name);
+                    mark(inout g.values, method_qualified);
+                }
+            }
+        } else if item.kind == ITEM_CONFORMANCE {
+            let c = conf_at(in ast, item.node);
+            if list_len(in ast, c.generics) != 0 {
+                return R_CONFORMANCE;
+            }
+            let head = type_head(in ast, c.self_ty);
+            let trait_name = trait_ref_at(in ast, c.trait_ref).name;
+            let methods = list_len(in ast, c.methods);
+            for q in 0..methods {
+                let f = fn_at(in ast, list_at(in ast, c.methods, q));
+                if list_len(in ast, f.generics) != 0 {
+                    mark(inout g.values, f.name);
+                    let head_qualified = qualified(inout ast, inout buf, head, f.name);
+                    mark(inout g.values, head_qualified);
+                    let trait_qualified = qualified(inout ast, inout buf, trait_name, f.name);
+                    mark(inout g.values, trait_qualified);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn push_effect_args(in ast: Ast, inout g: Guard, effects: u32, depth: u64) {
+    let node = effects_at(in ast, effects);
+    let count = list_len(in ast, node.instances);
+    for i in 0..count {
+        let instance = effect_at(in ast, list_at(in ast, node.instances, i));
+        let arg_count = list_len(in ast, instance.args);
+        for j in 0..arg_count {
+            push_node(inout g, TAG_TYPE, list_at(in ast, instance.args, j), depth);
+        }
+    }
+}
+
+// `count += amount` against the AST budget, `code` when it is exceeded.
+fn charge(inout g: Guard, amount: u64, limits: GuardLimits, code: u64) -> u64 {
+    g.count = wrapping_add(g.count, amount);
+    if g.count > limits.ast_nodes {
+        return code;
+    }
+    0
+}
+
+fn visit_item(in ast: Ast, inout g: Guard, id: u32, next: u64, limits: GuardLimits) -> u64 {
+    let item = item_at(in ast, id);
+    if item.kind == ITEM_ADT {
+        let adt = adt_at(in ast, item.node);
+        let amount = wrapping_add(list_len(in ast, adt.variants), list_len(in ast, adt.generics));
+        let code = charge(inout g, amount, limits, R_METADATA);
+        if code != 0 {
+            return code;
+        }
+        let variants = list_len(in ast, adt.variants);
+        for v in 0..variants {
+            let variant = variant_at(in ast, list_at(in ast, adt.variants, v));
+            let fields = list_len(in ast, variant.fields);
+            for f in 0..fields {
+                push_node(
+                    inout g,
+                    TAG_TYPE,
+                    field_at(in ast, list_at(in ast, variant.fields, f)).ty,
+                    next
+                );
+            }
+        }
+    } else if item.kind == ITEM_FUNCTION {
+        push_node(inout g, TAG_FUNCTION, item.node, next);
+    } else if item.kind == ITEM_EFFECT {
+        let decl = effect_decl_at(in ast, item.node);
+        let generics = list_len(in ast, decl.generics);
+        if generics > MAX_EFFECT_GENERICS {
+            return R_EFFECT_GENERICS;
+        }
+        g.count = wrapping_add(g.count, generics);
+        let ops = list_len(in ast, decl.ops);
+        for q in 0..ops {
+            push_node(inout g, TAG_FUNCTION, list_at(in ast, decl.ops, q), next);
+        }
+    } else if item.kind == ITEM_IMPL {
+        let impl_node = impl_at(in ast, item.node);
+        push_node(inout g, TAG_TYPE, impl_node.ty, next);
+        let methods = list_len(in ast, impl_node.methods);
+        for q in 0..methods {
+            push_node(inout g, TAG_FUNCTION, list_at(in ast, impl_node.methods, q), next);
+        }
+    } else if item.kind == ITEM_TRAIT {
+        let t = trait_at(in ast, item.node);
+        let methods = list_len(in ast, t.methods);
+        for q in 0..methods {
+            push_node(inout g, TAG_FUNCTION, list_at(in ast, t.methods, q), next);
+        }
+    } else {
+        let c = conf_at(in ast, item.node);
+        push_node(inout g, TAG_TYPE, c.self_ty, next);
+        let trait_args = trait_ref_at(in ast, c.trait_ref).args;
+        for t in 0..list_len(in ast, trait_args) {
+            push_node(inout g, TAG_TYPE, list_at(in ast, trait_args, t), next);
+        }
+        for b in 0..list_len(in ast, c.assoc) {
+            push_node(
+                inout g,
+                TAG_TYPE,
+                assoc_bind_at(in ast, list_at(in ast, c.assoc, b)).ty,
+                next
+            );
+        }
+        for w in 0..list_len(in ast, c.wheres) {
+            let clause = where_at(in ast, list_at(in ast, c.wheres, w));
+            push_node(inout g, TAG_TYPE, clause.ty, next);
+            let where_args = trait_ref_at(in ast, clause.trait_ref).args;
+            for t in 0..list_len(in ast, where_args) {
+                push_node(inout g, TAG_TYPE, list_at(in ast, where_args, t), next);
+            }
+        }
+        let methods = list_len(in ast, c.methods);
+        for q in 0..methods {
+            push_node(inout g, TAG_FUNCTION, list_at(in ast, c.methods, q), next);
+        }
+    }
+    0
+}
+
+fn visit_function(in ast: Ast, inout g: Guard, id: u32, next: u64, limits: GuardLimits) -> u64 {
+    let f = fn_at(in ast, id);
+    let params = list_len(in ast, f.params);
+    let generics = list_len(in ast, f.generics);
+    if params > MAX_FUNCTION_ARITY || generics > MAX_FUNCTION_ARITY {
+        return R_ARITY;
+    }
+    let code = charge(inout g, wrapping_add(params, generics), limits, R_METADATA);
+    if code != 0 {
+        return code;
+    }
+    // A function returning an arrow may end in a closure.
+    if type_at(in ast, f.result).kind == TYPE_FUNCTION && f.body != none() {
+        let body = expr_at(in ast, f.body);
+        if body.kind == EXPR_BLOCK && body.b != none() {
+            if expr_at(in ast, body.b).kind == EXPR_CLOSURE {
+                allow_closure(inout g, in ast, body.b);
+            }
+        }
+    }
+    for i in 0..params {
+        let p = param_at(in ast, list_at(in ast, f.params, i));
+        let paths = list_len(in ast, p.projections);
+        for q in 0..paths {
+            let path = list_len(in ast, list_at(in ast, p.projections, q));
+            let code2 = charge(inout g, wrapping_add(path, 1), limits, R_SELECTORS);
+            if code2 != 0 {
+                return code2;
+            }
+        }
+        push_node(inout g, TAG_TYPE, p.ty, next);
+    }
+    push_node(inout g, TAG_TYPE, f.result, next);
+    push_node(inout g, TAG_EFFECTS, f.effects, next);
+    if f.body != none() {
+        push_node(inout g, TAG_EXPR, f.body, next);
+    }
+    0
+}
+
+fn visit_type(in ast: Ast, inout g: Guard, id: u32, next: u64) {
+    let node = type_at(in ast, id);
+    if node.kind == TYPE_NAMED {
+        for i in 0..list_len(in ast, node.b) {
+            push_node(inout g, TAG_TYPE, list_at(in ast, node.b, i), next);
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            push_node(inout g, TAG_TYPE, list_at(in ast, node.a, i), next);
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        let params = list_len(in ast, node.a) / PAIR_WORDS;
+        for i in 0..params {
+            push_node(
+                inout g,
+                TAG_TYPE,
+                list_at(in ast, node.a, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)),
+                next
+            );
+        }
+        push_node(inout g, TAG_TYPE, node.b, next);
+        push_node(inout g, TAG_EFFECTS, node.c, next);
+    } else if node.kind == TYPE_ROW {
+        push_node(inout g, TAG_EFFECTS, node.a, next);
+    }
+}
+
+fn visit_effects(in ast: Ast, inout g: Guard, id: u32, next: u64, limits: GuardLimits) -> u64 {
+    let node = effects_at(in ast, id);
+    let instances = list_len(in ast, node.instances);
+    if instances > MAX_EFFECT_INSTANCES {
+        return R_INSTANCES;
+    }
+    let code = charge(inout g, instances, limits, R_METADATA);
+    if code != 0 {
+        return code;
+    }
+    for i in 0..instances {
+        let instance = effect_at(in ast, list_at(in ast, node.instances, i));
+        for j in 0..list_len(in ast, instance.args) {
+            push_node(inout g, TAG_TYPE, list_at(in ast, instance.args, j), next);
+        }
+    }
+    0
+}
+
+fn visit_pattern(in ast: Ast, inout g: Guard, id: u32, next: u64) {
+    let node = pat_at(in ast, id);
+    if node.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            push_node(inout g, TAG_PATTERN, list_at(in ast, node.a, i), next);
+        }
+    } else if node.kind == PAT_CONSTRUCTOR {
+        let fields = list_len(in ast, node.b) / PAIR_WORDS;
+        for i in 0..fields {
+            push_node(
+                inout g,
+                TAG_PATTERN,
+                list_at(in ast, node.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)),
+                next
+            );
+        }
+    }
+}
+
+fn visit_clause(in ast: Ast, inout g: Guard, id: u32, next: u64) {
+    let c = clause_at(in ast, id);
+    for i in 0..list_len(in ast, c.pats) {
+        push_node(inout g, TAG_PATTERN, list_at(in ast, c.pats, i), next);
+    }
+    push_node(inout g, TAG_EXPR, c.body, next);
+}
+
+fn visit_expr(in ast: Ast, inout g: Guard, id: u32, next: u64) -> u64 {
+    let e = expr_at(in ast, id);
+    let kind = e.kind;
+    if kind == EXPR_NAME {
+        if marked(in g.values, e.a) {
+            return R_GENERIC_VALUE;
+        }
+        if marked(in g.ctors, e.a) {
+            g.growth = true;
+        }
+    } else if kind == EXPR_TUPLE {
+        let n = list_len(in ast, e.a);
+        if n != 0 {
+            g.growth = true;
+        }
+        for i in 0..n {
+            push_node(inout g, TAG_EXPR, list_at(in ast, e.a, i), next);
+        }
+    } else if kind == EXPR_STRUCT {
+        if marked(in g.ctors, e.a) {
+            g.growth = true;
+        }
+        let fields = list_len(in ast, e.b) / PAIR_WORDS;
+        for i in 0..fields {
+            push_node(
+                inout g,
+                TAG_EXPR,
+                list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)),
+                next
+            );
+        }
+    } else if kind == EXPR_BLOCK {
+        for i in 0..list_len(in ast, e.a) {
+            let s = stmt_at(in ast, list_at(in ast, e.a, i));
+            if s.kind == STMT_LET {
+                if type_at(in ast, s.ty).kind == TYPE_FUNCTION
+                    && expr_at(in ast, s.value).kind == EXPR_CLOSURE
+                {
+                    allow_closure(inout g, in ast, s.value);
+                }
+                push_node(inout g, TAG_PATTERN, s.pat, next);
+                push_node(inout g, TAG_TYPE, s.ty, next);
+                push_node(inout g, TAG_EXPR, s.value, next);
+            } else {
+                push_node(inout g, TAG_EXPR, s.value, next);
+            }
+        }
+        if e.b != none() {
+            push_node(inout g, TAG_EXPR, e.b, next);
+        }
+    } else if kind == EXPR_CALL {
+        push_node(inout g, TAG_EXPR, e.a, next);
+        for i in 0..list_len(in ast, e.b) {
+            push_node(inout g, TAG_TYPE, list_at(in ast, e.b, i), next);
+        }
+        for i in 0..list_len(in ast, e.c) {
+            push_node(inout g, TAG_EXPR, arg_at(in ast, list_at(in ast, e.c, i)).expr, next);
+        }
+    } else if kind == EXPR_FIELD {
+        if marked(in g.values, e.b) {
+            return R_GENERIC_METHOD;
+        }
+        push_node(inout g, TAG_EXPR, e.a, next);
+    } else if kind == EXPR_TRY {
+        push_node(inout g, TAG_EXPR, e.a, next);
+    } else if kind == EXPR_UNARY {
+        push_node(inout g, TAG_EXPR, e.b, next);
+    } else if kind == EXPR_INDEX {
+        push_node(inout g, TAG_EXPR, e.a, next);
+        push_node(inout g, TAG_EXPR, e.b, next);
+    } else if kind == EXPR_BINARY || kind == EXPR_ASSIGN {
+        push_node(inout g, TAG_EXPR, e.b, next);
+        push_node(inout g, TAG_EXPR, e.c, next);
+    } else if kind == EXPR_IF {
+        push_node(inout g, TAG_EXPR, e.a, next);
+        push_node(inout g, TAG_EXPR, e.b, next);
+        if e.c != none() {
+            push_node(inout g, TAG_EXPR, e.c, next);
+        }
+    } else if kind == EXPR_MATCH {
+        push_node(inout g, TAG_EXPR, e.a, next);
+        let arms = list_len(in ast, e.b) / PAIR_WORDS;
+        for i in 0..arms {
+            let at = wrapping_mul(i, PAIR_WORDS);
+            push_node(inout g, TAG_PATTERN, list_at(in ast, e.b, at), next);
+            push_node(inout g, TAG_EXPR, list_at(in ast, e.b, wrapping_add(at, 1)), next);
+        }
+    } else if kind == EXPR_LOOP {
+        push_node(inout g, TAG_EXPR, e.a, next);
+    } else if kind == EXPR_BREAK || kind == EXPR_RETURN {
+        if e.a != none() {
+            push_node(inout g, TAG_EXPR, e.a, next);
+        }
+    } else if kind == EXPR_RANGE {
+        push_node(inout g, TAG_EXPR, e.a, next);
+        push_node(inout g, TAG_EXPR, e.b, next);
+    } else if kind == EXPR_FOR {
+        push_node(inout g, TAG_PATTERN, e.a, next);
+        push_node(inout g, TAG_EXPR, e.b, next);
+        push_node(inout g, TAG_EXPR, e.c, next);
+    } else if kind == EXPR_CLOSURE {
+        if !closure_allowed(in g, e.start, e.end) {
+            return R_CLOSURE;
+        }
+        for i in 0..list_len(in ast, e.a) {
+            push_node(inout g, TAG_TYPE, param_at(in ast, list_at(in ast, e.a, i)).ty, next);
+        }
+        push_node(inout g, TAG_TYPE, e.c, next);
+        push_node(inout g, TAG_EFFECTS, e.d, next);
+        push_node(inout g, TAG_EXPR, e.e, next);
+    } else if kind == EXPR_HANDLE {
+        let effect = effect_at(in ast, e.a);
+        for i in 0..list_len(in ast, effect.args) {
+            push_node(inout g, TAG_TYPE, list_at(in ast, effect.args, i), next);
+        }
+        if e.b != none() {
+            push_node(inout g, TAG_PATTERN, e.b, next);
+            push_node(inout g, TAG_EXPR, e.c, next);
+        }
+        push_node(inout g, TAG_EXPR, e.d, next);
+        for i in 0..list_len(in ast, e.e) {
+            push_node(inout g, TAG_CLAUSE, list_at(in ast, e.e, i), next);
+        }
+    }
+    0
+}
+
+// `editor_ast_guard` over the module: the first refusal's code, 0 when it
+// passes, or `GUARD_UNKNOWN` for an inferred tuple or generic constructor
+// (`tuple_growth::guard`).
+fn gate(in ast: Ast, inout g: Guard, limits: GuardLimits) -> u64 {
+    let items = ast.m_items.len();
+    if items > limits.ast_nodes {
+        return R_NODES;
+    }
+    for i in 0..items {
+        push_node(inout g, TAG_ITEM, ast.m_items.try_get(i).unwrap_or(0), 0);
+    }
+    let bounds = ast.m_bounds.len();
+    for i in 0..bounds {
+        let bound = bound_at(in ast, ast.m_bounds.try_get(i).unwrap_or(0));
+        let args = trait_ref_at(in ast, bound.trait_ref).args;
+        for j in 0..list_len(in ast, args) {
+            push_node(inout g, TAG_TYPE, list_at(in ast, args, j), 0);
+        }
+    }
+    g.count = wrapping_add(ast.m_model_uses.len(), bounds);
+    if g.count > limits.ast_nodes {
+        return R_METADATA;
+    }
+    loop {
+        let len = g.todo.len();
+        if len < NODE_WORDS {
+            break;
+        }
+        let tag = g.todo.try_get(wrapping_sub(len, NODE_WORDS)).unwrap_or(0);
+        let node = wrapping_u32(g.todo.try_get(wrapping_sub(len, NODE_WORD_BACK)).unwrap_or(0));
+        let depth = g.todo.try_get(wrapping_sub(len, 1)).unwrap_or(0);
+        g.todo.truncate(wrapping_sub(len, NODE_WORDS));
+        g.count = wrapping_add(g.count, 1);
+        if g.count > limits.ast_nodes || depth > limits.depth {
+            return R_NODES;
+        }
+        let next = wrapping_add(depth, 1);
+        if tag == TAG_TYPE {
+            let printed = print_len(in ast, node, limits.printed_type_bytes, inout g.scratch);
+            if printed == PRINT_UNKNOWN {
+                return GUARD_UNKNOWN;
+            }
+            if printed > limits.printed_type_bytes {
+                return R_PRINTED;
+            }
+        }
+        if pending(in g) > limits.ast_nodes {
+            return R_PENDING;
+        }
+        let mut code: u64 = 0;
+        if tag == TAG_ITEM {
+            code = visit_item(in ast, inout g, node, next, limits);
+        } else if tag == TAG_FUNCTION {
+            code = visit_function(in ast, inout g, node, next, limits);
+        } else if tag == TAG_TYPE {
+            visit_type(in ast, inout g, node, next);
+        } else if tag == TAG_EFFECTS {
+            code = visit_effects(in ast, inout g, node, next, limits);
+        } else if tag == TAG_EXPR {
+            code = visit_expr(in ast, inout g, node, next);
+        } else if tag == TAG_PATTERN {
+            visit_pattern(in ast, inout g, node, next);
+        } else {
+            visit_clause(in ast, inout g, node, next);
+        }
+        if code != 0 {
+            return code;
+        }
+    }
+    if g.growth {
+        return GUARD_UNKNOWN;
+    }
+    0
+}
+
+// ---------------------------------------------------- nominal expansion
+
+// `surface_expansion`'s state: the budget left, the path of ADT names being
+// unfolded and the ADT of each name symbol (the last declared one).
+struct Nominal {
+    remaining: u64,
+    path: ChunkSeq[u32],
+    adt_of: ChunkSeq[u32]
+}
+
+fn on_path(in nominal: Nominal, name: u32) -> bool {
+    for i in 0..nominal.path.len() {
+        let path_name = match nominal.path.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => none(),
+        };
+        if path_name == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The budget and depth step of `visit`.
+fn step(inout nominal: Nominal, depth: u64) -> u64 {
+    if nominal.remaining == 0 {
+        return R_EXPANSION;
+    }
+    nominal.remaining = wrapping_sub(nominal.remaining, 1);
+    if depth > MAX_NOMINAL_DEPTH {
+        return R_EXPANSION_DEPTH;
+    }
+    0
+}
+
+// `visit` of a `Type::Named(name, args)`, after its budget and depth step.
+fn visit_named(in ast: Ast, inout nominal: Nominal, name: u32, args: u32, depth: u64) -> u64 {
+    let next = wrapping_add(depth, 1);
+    for i in 0..list_len(in ast, args) {
+        let code = visit_nominal(in ast, inout nominal, list_at(in ast, args, i), next);
+        if code != 0 {
+            return code;
+        }
+    }
+    let adt = match nominal.adt_of.try_get(widen_u64(name)) {
+        Option::Some(v) => v,
+        Option::None => none(),
+    };
+    if adt == none() {
+        return 0;
+    }
+    if on_path(in nominal, name) {
+        return R_RECURSIVE;
+    }
+    nominal.path.push(name);
+    let adt_node = adt_at(in ast, adt);
+    for v in 0..list_len(in ast, adt_node.variants) {
+        let variant = variant_at(in ast, list_at(in ast, adt_node.variants, v));
+        for f in 0..list_len(in ast, variant.fields) {
+            let ty = field_at(in ast, list_at(in ast, variant.fields, f)).ty;
+            let code = visit_nominal(in ast, inout nominal, ty, next);
+            if code != 0 {
+                return code;
+            }
+        }
+    }
+    let path_len = nominal.path.len();
+    nominal.path.truncate(wrapping_sub(path_len, 1));
+    0
+}
+
+fn visit_nominal(in ast: Ast, inout nominal: Nominal, type_id: u32, depth: u64) -> u64 {
+    let code = step(inout nominal, depth);
+    if code != 0 {
+        return code;
+    }
+    let node = type_at(in ast, type_id);
+    let next = wrapping_add(depth, 1);
+    if node.kind == TYPE_NAMED {
+        return visit_named(in ast, inout nominal, node.a, node.b, depth);
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            let inner = visit_nominal(in ast, inout nominal, list_at(in ast, node.a, i), next);
+            if inner != 0 {
+                return inner;
+            }
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        let params = list_len(in ast, node.a) / PAIR_WORDS;
+        for i in 0..params {
+            let ty = list_at(in ast, node.a, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+            let inner = visit_nominal(in ast, inout nominal, ty, next);
+            if inner != 0 {
+                return inner;
+            }
+        }
+        return visit_nominal(in ast, inout nominal, node.b, next);
+    }
+    0
+}
+
+// Whether the text of symbol `lhs` sorts before that of `rhs` (byte order).
+fn text_less(
+    in ast: Ast,
+    lhs: u32,
+    rhs: u32,
+    inout lhs_text: String,
+    inout rhs_text: String
+) -> bool {
+    lhs_text.clear();
+    rhs_text.clear();
+    let ok1 = ast.names.resolve_into(symbol_from_id(lhs), inout lhs_text);
+    let ok2 = ast.names.resolve_into(symbol_from_id(rhs), inout rhs_text);
+    let lhs_bytes = lhs_text.as_bytes();
+    let rhs_bytes = rhs_text.as_bytes();
+    let lhs_len = lhs_bytes.len();
+    let rhs_len = rhs_bytes.len();
+    let common_len = if lhs_len < rhs_len { lhs_len } else { rhs_len };
+    for i in 0..common_len {
+        let lhs_byte = lhs_bytes.try_get(i).unwrap_or(0);
+        let rhs_byte = rhs_bytes.try_get(i).unwrap_or(0);
+        if lhs_byte != rhs_byte {
+            return lhs_byte < rhs_byte;
+        }
+    }
+    lhs_len < rhs_len
+}
+
+fn surface_expansion(in ast: Ast, limit: u64, sym_count: u64) -> u64 {
+    let mut nominal = Nominal {
+        remaining: limit,
+        path: ChunkSeq::new[u32](),
+        adt_of: ChunkSeq::new[u32]()
+    };
+    loop {
+        if nominal.adt_of.len() >= sym_count {
+            break;
+        }
+        nominal.adt_of.push(none());
+    }
+    // The ADT names, each once.
+    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+        if item.kind == ITEM_ADT {
+            let name = adt_at(in ast, item.node).name;
+            let slot = widen_u64(name);
+            let had = match nominal.adt_of.try_get(slot) {
+                Option::Some(v) => v,
+                Option::None => none(),
+            };
+            if had == none() {
+                names.push(name);
+            }
+            let set = nominal.adt_of.try_set(slot, item.node);
+        }
+    }
+    // BTreeMap order: by name text.
+    let mut lhs_text = String::new();
+    let mut rhs_text = String::new();
+    let n = names.len();
+    for i in 1..n {
+        let cur_name = names.try_get(i).unwrap_or(0);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev_name = names.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            if !text_less(in ast, cur_name, prev_name, inout lhs_text, inout rhs_text) {
+                break;
+            }
+            let set = names.try_set(j, prev_name);
+            j = wrapping_sub(j, 1);
+        }
+        let set2 = names.try_set(j, cur_name);
+    }
+    for i in 0..n {
+        let name = names.try_get(i).unwrap_or(0);
+        nominal.path.clear();
+        let code = step(inout nominal, 0);
+        if code != 0 {
+            return code;
+        }
+        let named_code = visit_named(in ast, inout nominal, name, none(), 0);
+        if named_code != 0 {
+            return named_code;
+        }
+    }
+    0
+}
+
+// ------------------------------------------------------------------ entry
+
+// The guards after the parse, for a source that parses: `editor_ast_guard`
+// and then `surface_expansion`.
+pub fn ast_trip(in text: Str, in limits: GuardLimits) -> u64 {
+    let mut lowered = lower_source(in text);
+    let mut g = Guard {
+        todo: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[u8](),
+        ctors: ChunkSeq::new[u8](),
+        closures: ChunkSeq::new[u64](),
+        count: 0,
+        growth: false,
+        scratch: String::new()
+    };
+    // `editor_ast_guard` counts the items before anything else.
+    if lowered.ast.m_items.len() > limits.ast_nodes {
+        return R_NODES;
+    }
+    let inventoried = inventory(inout g, inout lowered.ast);
+    if inventoried != 0 {
+        return inventoried;
+    }
+    let gated = gate(in lowered.ast, inout g, limits);
+    if gated != 0 {
+        return gated;
+    }
+    surface_expansion(in lowered.ast, limits.type_nodes, lowered.ast.names.len())
+}
