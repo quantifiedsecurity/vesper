@@ -44,13 +44,13 @@ use self::report::{
 };
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
-    callee_rows_unported, closure_observed, open_row, resolved, undeclared, unhandled, unhandled_at,
-    unported_argument
+    callee_rows_unported, closure_observed, failure_here, open_row, resolved, undeclared, unhandled,
+    unhandled_at, unported_argument
 };
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
-    OpFacts, array_element, begin_run, facts_new, finish_run, note_body, note_pattern, op_fails,
-    write_ops
+    OpFacts, array_element, begin_run, facts_new, failures_pending, finish_run, note_body,
+    note_pattern, op_fails, write_ops
 };
 use self::regions::{
     contains_capability, region_active, region_annotation, region_capability, region_deref,
@@ -653,6 +653,9 @@ pub struct Ck {
     // open literal binding (`LiteralTyping::open`).
     errors: u64,
     open_literal: bool,
+    // Whether `failure_here` reports the top-level failing operations as the
+    // body is typed (a function with other errors), not after it.
+    inline_failures: bool,
     // `LiteralTyping`: the open bindings' patterns, their uses (use
     // expression, binding pattern), the hinted kinds (pattern, type) and
     // whether this is a probe run.
@@ -788,6 +791,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         fn_actual: NONE32,
         errors: 0,
         open_literal: false,
+        inline_failures: false,
         lt_open: ChunkSeq::new[u32](),
         lt_uses: ChunkSeq::new[u32](),
         lt_hints: ChunkSeq::new[u32](),
@@ -1878,6 +1882,8 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     }
     if ck.frames.len() != 0 || handler_observing(in ck) {
         failure_effects(inout ck, ex);
+    } else if ck.inline_failures {
+        failure_here(inout ck, ex);
     }
     let ty = instantiate_latent(inout ck, ty, expected);
     if expected != hole {
@@ -6856,7 +6862,14 @@ fn run_body(
     ck.fn_actual = refine_annotation(inout ck.ctx.types, sig.result, actual);
     // A run that asked about failing operations before the walk of its
     // body knew them is checked again.
-    if finish_run(inout ck, body, sig_index) {
+    // A function with errors reports its unhandled failing operations in
+    // order with them, so it is checked once more.
+    let stale = finish_run(inout ck, body, sig_index);
+    let ordered = !stale && !ck.inline_failures && ck.errors != 0 && failures_pending(inout ck);
+    if ordered {
+        ck.inline_failures = true;
+    }
+    if stale || ordered {
         run_body(inout ck, sig_index, body, first, body_mark, in hints, probe);
     }
 }
@@ -6889,6 +6902,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     ck.r#out.push(32);
     put_u64(inout ck.r#out, end);
     ck.r#out.push(10);
+    ck.inline_failures = false;
     let body_mark = ck.r#out.len();
     let mut no_hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
     run_body(inout ck, sig_index, body, first, body_mark, in no_hints, false);

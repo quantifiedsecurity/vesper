@@ -5132,6 +5132,44 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+/// The fewest of [`FAILING_OPERATION_SOURCES`] the chain answers with Rust's
+/// rows (all of them today).
+const MIN_FAILING_OPERATION_ANSWERED: usize = 9;
+
+/// Failing operations (checked arithmetic, division, indexing) of a function
+/// that declares no `Fail`, beside other errors: Rust reports each E0401 where
+/// it types the operation, between the rows of its operands and the row of
+/// its result.
+const FAILING_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> u64 { 1u32 + 2u64 }",
+    "fn f() -> u64 { true + 1 }",
+    "fn f(a: u64, b: u64) -> u64 { let x: bool = a + b; 0 }",
+    "fn f(a: u64, b: u64) -> u64 { wrapping_add(a + b, missing) }",
+    "fn f(a: u64, b: u64) -> u64 { let x = a + b; let y = x * b; false }",
+    "fn f(a: u64, b: u64) -> u64 { a / b + true }",
+    "fn f(a: i64, b: i64) -> i64 { missing + a / b }",
+    "fn f(a: u64, b: u64) -> bool { a + b }",
+    "fn f(a: f64, b: u64) -> f64 { a + b }",
+    "fn f(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] { a + b + true }",
+    "fn f(a: u64) -> u64 { let g = |x: u64| x + a; g(1) + true }",
+];
+
+#[test]
+fn failing_operations_beside_errors_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in FAILING_OPERATION_SOURCES.iter().enumerate() {
+        tally.compare(&format!("failing operation {i}"), source);
+    }
+    tally.report("failing operation sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_FAILING_OPERATION_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
 
 /// Moves out of a borrowed parameter (E0305): Rust records the place moved
 /// without a cause, so a later use is E0303 with only the binding label and a
@@ -5166,4 +5204,52 @@ fn borrowed_parameter_moves_match_rust_or_decline() {
         "{} match",
         tally.matched
     );
+}
+
+/// Types that mention region handles in a mismatch: Rust's
+/// `regions::mismatch` message, E0792 across regions and E0200 within one.
+const REGION_MISMATCH_SOURCES: &[&str] = &[
+    "fn f() -> i64 { region a { let p = a.box(1); let q: i64 = p; 0 } }",
+    "fn f() -> i64 { region a { region b { let p = a.box(1); let q: RegionBox[b, i64] = p; 0 } } }",
+    "fn f() -> i64 { region a { let p = a.box(1); let q: RegionBox[a, bool] = p; 0 } }",
+    "fn f() -> i64 { region a { let p = a.box(1); let q: (i64, RegionBox[a, i64]) = (1, p); let r: RegionBox[a, i64] = q; 0 } }",
+    "fn f() -> i64 { region a { region b { let m = a.checkpoint(); let n: Watermark[b] = m; 0 } } }",
+    "fn f() -> i64 { region a { let m = a.checkpoint(); let n: RegionBox[a, i64] = m; 0 } }",
+];
+
+#[test]
+fn region_type_mismatches_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in REGION_MISMATCH_SOURCES.iter().enumerate() {
+        tally.compare(&format!("region mismatch {i}"), source);
+    }
+    tally.report("region mismatch sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// A row variable's word is a value elsewhere: a parameter or a scrutinee named
+/// like a generic of another function neither makes it unscoped nor hides a
+/// real unscoped row.
+const ROW_NAME_SOURCES: &[&str] = &[
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } enum Mutant { A, B } fn m(e: Mutant) -> u64 { match e { Mutant::A => 1 } }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 { true }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 eff [e] { 1 }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(sink g: fn(u64) -> u64 eff [e]) -> u64 { 1 }",
+];
+
+#[test]
+fn row_variable_words_outside_brackets_are_values() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in ROW_NAME_SOURCES.iter().enumerate() {
+        tally.compare(&format!("row name {i}"), source);
+    }
+    tally.report("row name sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    // The first two are answered; an undeclared `e` inside a row declines.
+    assert_eq!(tally.matched, 2);
+    assert_eq!(tally.declined.values().sum::<usize>(), 2);
 }

@@ -10,6 +10,7 @@ use self::exprs::{
     Ck, Ex, FnSig, Inst, cap_at, function_capability, is_capability_effect, is_latent_request,
     open_type, request_label, same_inst_args
 };
+use self::opfacts::{op_fails};
 use self::relations::{compatible};
 use self::report::{error as report_error, fail};
 
@@ -30,6 +31,7 @@ const NEWLINE: u8 = 10;
 // The failures of `primitive_failure` and `overflow_failure` (keep equal
 // to exprs.ves).
 const FAIL_NAME: Str = "Fail";
+const UNHANDLED_FAIL: Str = "E0401 unhandled effect 'Fail'; add it to the effect row or install a lexical handler";
 const RUNTIME_ERROR: Str = "RuntimeError";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 // `Fail[E]` takes one type argument.
@@ -395,7 +397,7 @@ fn row_outcome(inout ck: Ck, request: Inst) -> u8 {
 }
 
 // Whether the function's row declares `Fail[error]`.
-fn declares_fail(inout ck: Ck, in error: Str) -> bool {
+pub fn declares_fail(inout ck: Ck, in error: Str) -> bool {
     // Lookups, not interns: a name the world does not hold is declared by
     // no row, and adding one would shift every later name's id in the
     // context the lowering reads.
@@ -420,7 +422,7 @@ fn declares_fail(inout ck: Ck, in error: Str) -> bool {
 
 // Whether the span `start..end` is inside a closure or the body of a
 // handler, where `failure_effects` requires its failure.
-fn followed(in ck: Ck, start: u64, end: u64) -> bool {
+pub fn followed(in ck: Ck, start: u64, end: u64) -> bool {
     for i in 0..ck.exs.len() {
         let ex = ck.ex(n32(i));
         let around = if ex.kind == E_CLOSURE {
@@ -437,17 +439,43 @@ fn followed(in ck: Ck, start: u64, end: u64) -> bool {
     false
 }
 
-// The function's failing operations (`rows`, start and end pairs, of `P`
-// rows when `partial`, else of `O` rows): each requires
-// `Fail[RuntimeError]` or `Fail[ArithOverflow]`, which core typing follows
-// only inside a closure or a handler.
-pub fn failure_rows(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) {
+// Whether a failing operation of the walk's `rows` (start and end pairs, of
+// `P` rows when `partial`, else of `O` rows) is unhandled at the top of the
+// function: its `Fail` is declared by no row and it is outside every closure
+// and handler. Rust reports each one where it types the operation
+// (`failure_here`), so a function with other errors is checked again to
+// order the rows.
+pub fn failure_pending(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) -> bool {
     let error = if partial {
         RUNTIME_ERROR
     } else {
         ARITH_OVERFLOW
     };
     if rows.len() == 0 || declares_fail(inout ck, error) {
+        return false;
+    }
+    for i in 0..rows.len() >> SPAN_SHIFT {
+        let record = wrapping_mul(i, SPAN_WIDTH);
+        let start = u64_at(in rows, add(record, SPAN_START));
+        let end = u64_at(in rows, add(record, SPAN_END));
+        if !followed(in ck, start, end) {
+            return true;
+        }
+    }
+    false
+}
+
+// The function's failing operations (`rows`, as in `failure_pending`): each
+// requires `Fail[RuntimeError]` or `Fail[ArithOverflow]`, which core typing
+// follows inside a closure or a handler, and at the top of a function
+// with other errors (`failure_here`). Reports the rest, in order.
+pub fn failure_rows(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) {
+    let error = if partial {
+        RUNTIME_ERROR
+    } else {
+        ARITH_OVERFLOW
+    };
+    if ck.inline_failures || rows.len() == 0 || declares_fail(inout ck, error) {
         return;
     }
     for i in 0..rows.len() >> SPAN_SHIFT {
@@ -455,17 +483,26 @@ pub fn failure_rows(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) {
         let start = u64_at(in rows, add(record, SPAN_START));
         let end = u64_at(in rows, add(record, SPAN_END));
         if !followed(in ck, start, end) {
-            if ck.errors != 0 {
-                let fail = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
-                put_row(inout ck, fail);
-                return;
-            }
-            report_error(
-                inout ck,
-                "E0401 unhandled effect 'Fail'; add it to the effect row or install a lexical handler",
-                start,
-                end
-            );
+            report_error(inout ck, UNHANDLED_FAIL, start, end);
+        }
+    }
+}
+
+// `primitive_failure` and `overflow_failure` at the top of a function: Rust's
+// E0401 at the operation `ex`, where it types it.
+pub fn failure_here(inout ck: Ck, ex: Ex) {
+    for pass in 0..2 {
+        let partial = pass == 0;
+        let error = if partial {
+            RUNTIME_ERROR
+        } else {
+            ARITH_OVERFLOW
+        };
+        if op_fails(inout ck.facts, ex.start, ex.end, partial)
+            && !declares_fail(inout ck, error)
+            && !followed(in ck, ex.start, ex.end)
+        {
+            report_error(inout ck, UNHANDLED_FAIL, ex.start, ex.end);
         }
     }
 }
