@@ -780,6 +780,46 @@ fn wide_literals_with_a_core_error_match_rust() {
     assert_eq!(complete(&source), Ok(hybrid_fields(&rows)));
 }
 
+/// A text view no `let` binds as a view is E1531 where it is typed: the view
+/// of a call result, which is no place that outlives the binding, and a view
+/// bound by `let mut`.
+const LET_VIEW_SOURCES: &[(&str, &str)] = &[
+    (
+        "view of a call result",
+        "fn mk() -> String { String::new() }
+fn f() -> u64 { let a = mk().as_str().as_bytes(); a.len() }",
+    ),
+    (
+        "mutable view of a local",
+        "fn mk() -> String { String::new() }
+fn f() -> u64 { let s = mk(); let mut a = s.as_str(); a.len() }",
+    ),
+    (
+        "mutable byte view of a local",
+        "fn mk() -> String { String::new() }
+fn f() -> u64 { let s = mk(); let mut a = s.as_bytes(); a.len() }",
+    ),
+    (
+        "two views of call results",
+        "fn mk() -> String { String::new() }
+fn f() -> u64 { let a = mk().as_str(); let b = mk().as_bytes(); a.len() + b.len() }",
+    ),
+    (
+        "byte view of a call result",
+        "fn mk() -> String { String::new() }
+fn f() -> u64 { let a = mk().as_bytes(); a.len() }",
+    ),
+];
+
+#[test]
+fn let_bound_text_views_match_rust() {
+    for (name, source) in LET_VIEW_SOURCES {
+        let rows = rust(source).expect("parses");
+        assert!(!rows.is_empty(), "{name}: Rust accepts it");
+        assert_eq!(complete(source), Ok(hybrid_fields(&rows)), "{name}");
+    }
+}
+
 /// A string view used as a receiver of a by-value `String` parameter: the
 /// parameter is read, not written, so Rust's E1531 rows are answered rather
 /// than declined as `ownership-shared`.
