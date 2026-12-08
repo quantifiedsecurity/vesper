@@ -714,6 +714,15 @@ pub struct ProgramFacts {
     drop_starts: ChunkSeq[u32],
     drop_counts: ChunkSeq[u32],
     drops: ChunkSeq[u32],
+    // `drop_callees`' index: the nested graphs as (start, end, graph) rows
+    // sorted like `refs`; per name symbol the first graph of that name + 1
+    // (0 for none) and per graph the next of its name + 1; and whether every
+    // nested span has its start at or before its end, which the sorted
+    // lookup needs.
+    nested_spans: ChunkSeq[Ref],
+    name_head: ChunkSeq[u32],
+    name_next: ChunkSeq[u32],
+    nested_ordered: bool,
 }
 
 fn ref_at(in refs: ChunkSeq[Ref], i: u64) -> Ref {
@@ -866,6 +875,10 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
         drop_starts: ChunkSeq::new[u32](),
         drop_counts: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u32](),
+        nested_spans: ChunkSeq::new[Ref](),
+        name_head: ChunkSeq::new[u32](),
+        name_next: ChunkSeq::new[u32](),
+        nested_ordered: true,
     };
     let mut marks: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..program.fn_count() {
@@ -944,8 +957,30 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
         facts.nested.push(is_nested);
         facts.nested_starts.push(span_start);
         facts.nested_ends.push(span_end);
+        if is_nested {
+            if span_start > span_end {
+                facts.nested_ordered = false;
+            }
+            facts.nested_spans.push(Ref { s0: span_start, s1: span_end, sym: n32(fi) });
+        }
     }
     sort_refs(inout facts.refs);
+    sort_refs(inout facts.nested_spans);
+    // The graphs of one name chain in program order: the chain is built from
+    // the last graph back.
+    let count = facts.fn_names.len();
+    facts.name_next.resize(count, 0);
+    let mut at = count;
+    loop {
+        if at == 0 {
+            break;
+        }
+        at = wrapping_sub(at, 1);
+        let name = u32_at(in facts.fn_names, at);
+        let held = u32_at(in facts.name_head, w(name));
+        let ok = facts.name_next.try_set(at, held);
+        set_by_symbol(inout facts.name_head, name, inc32(n32(at)));
+    }
     facts
 }
 
@@ -978,24 +1013,98 @@ pub fn drop_callees(
     }
     let info = calls.fn_info(func_index);
     let start = r#out.len();
-    for i in 0..facts.fn_names.len() {
-        if !drops_of(in facts, i, name, info.s0, info.s1) {
-            continue;
-        }
-        let drop_start = w(u32_at(in facts.drop_starts, i));
-        let drop_count = w(u32_at(in facts.drop_counts, i));
-        for j in 0..drop_count {
-            let callee = u32_at(in facts.drops, add(drop_start, j));
-            let mut dup = false;
-            for x in start..r#out.len() {
-                if u32_at(in r#out, x) == callee {
-                    dup = true;
-                }
-            }
-            if !dup {
-                r#out.push(callee);
+    if !facts.nested_ordered {
+        for i in 0..facts.fn_names.len() {
+            if drops_of(in facts, i, name, info.s0, info.s1) {
+                push_drops_of(in facts, i, start, inout r#out);
             }
         }
+        return;
+    }
+    // The graphs `drops_of` accepts, in program order: those named `name` and
+    // the nested ones inside the span, found by a lookup in the sorted rows.
+    let mut graphs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut chain = u32_at(in facts.name_head, w(name));
+    loop {
+        if chain == 0 {
+            break;
+        }
+        let graph = wrapping_sub(chain, 1);
+        graphs.push(graph);
+        chain = u32_at(in facts.name_next, w(graph));
+    }
+    let mut lo: u64 = 0;
+    let mut hi = facts.nested_spans.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        if ref_at(in facts.nested_spans, mid).s0 < info.s0 {
+            lo = inc(mid);
+        } else {
+            hi = mid;
+        }
+    }
+    loop {
+        if lo >= facts.nested_spans.len() {
+            break;
+        }
+        let row = ref_at(in facts.nested_spans, lo);
+        if row.s0 > info.s1 {
+            break;
+        }
+        if row.s1 <= info.s1 {
+            graphs.push(row.sym);
+        }
+        lo = inc(lo);
+    }
+    sort_graphs(inout graphs);
+    let mut last = NONE32;
+    for k in 0..graphs.len() {
+        let graph = u32_at(in graphs, k);
+        if graph != last {
+            push_drops_of(in facts, w(graph), start, inout r#out);
+        }
+        last = graph;
+    }
+}
+
+// Graph `i`'s drop callees onto `out`, none that `out` has from `start` on.
+fn push_drops_of(in facts: ProgramFacts, i: u64, start: u64, inout r#out: ChunkSeq[u32]) {
+    let drop_start = w(u32_at(in facts.drop_starts, i));
+    let drop_count = w(u32_at(in facts.drop_counts, i));
+    for j in 0..drop_count {
+        let callee = u32_at(in facts.drops, add(drop_start, j));
+        let mut dup = false;
+        for x in start..r#out.len() {
+            if u32_at(in r#out, x) == callee {
+                dup = true;
+            }
+        }
+        if !dup {
+            r#out.push(callee);
+        }
+    }
+}
+
+// Ascending order (insertion sort: a graph has few).
+fn sort_graphs(inout graphs: ChunkSeq[u32]) {
+    for i in 1..graphs.len() {
+        let x = u32_at(in graphs, i);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let y = u32_at(in graphs, wrapping_sub(j, 1));
+            if y <= x {
+                break;
+            }
+            let ok = graphs.try_set(j, y);
+            j = wrapping_sub(j, 1);
+        }
+        let ok = graphs.try_set(j, x);
     }
 }
 

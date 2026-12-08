@@ -43,6 +43,55 @@ struct Groups {
     at: ChunkSeq[u64],
     len: ChunkSeq[u64],
     words: ChunkSeq[u64],
+    // An open-addressing table of group number + 1 (0 is empty) by hash,
+    // with `mask` + 1 slots, twice the blocks there are at least. Keys are
+    // unique among the groups, so a lookup finds the one group there is.
+    slots: ChunkSeq[u32],
+    mask: u64,
+}
+
+// The smallest table size.
+const MIN_SLOTS: u64 = 16;
+// Slots per block.
+const SLOTS_PER_BLOCK: u64 = 2;
+
+fn groups_new(blocks: u64) -> Groups {
+    let mut size = MIN_SLOTS;
+    loop {
+        if size >= wrapping_mul(blocks, SLOTS_PER_BLOCK) {
+            break;
+        }
+        size = wrapping_mul(size, 2);
+    }
+    let mut g = Groups {
+        block: ChunkSeq::new[u32](),
+        hash: ChunkSeq::new[u64](),
+        at: ChunkSeq::new[u64](),
+        len: ChunkSeq::new[u64](),
+        words: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[u32](),
+        mask: wrapping_sub(size, 1)
+    };
+    g.slots.resize(size, 0);
+    g
+}
+
+// Adds the group of `block` with key `key` of hash `h`.
+fn add_group(inout g: Groups, block: u32, in key: ChunkSeq[u64], h: u64) {
+    let q = g.block.len();
+    g.block.push(block);
+    g.hash.push(h);
+    g.at.push(g.words.len());
+    g.len.push(key.len());
+    g.words.extend(in key.as_slice());
+    let mut probe = h & g.mask;
+    loop {
+        if u32_at(in g.slots, probe) == 0 {
+            break;
+        }
+        probe = inc(probe) & g.mask;
+    }
+    let ok = g.slots.try_set(probe, wrapping_u32(inc(q)));
 }
 
 fn hash_of(in key: ChunkSeq[u64]) -> u64 {
@@ -55,7 +104,14 @@ fn hash_of(in key: ChunkSeq[u64]) -> u64 {
 
 // The first block of the group whose key is `key`, or NONE.
 fn find(in g: Groups, in key: ChunkSeq[u64], h: u64) -> u32 {
-    for q in 0..g.block.len() {
+    let mut probe = h & g.mask;
+    loop {
+        let slot = u32_at(in g.slots, probe);
+        if slot == 0 {
+            return NONE;
+        }
+        let q = w(wrapping_sub(slot, 1));
+        probe = inc(probe) & g.mask;
         if u64_at(in g.hash, q) != h || u64_at(in g.len, q) != key.len() {
             continue;
         }
@@ -71,7 +127,6 @@ fn find(in g: Groups, in key: ChunkSeq[u64], h: u64) -> u32 {
             return u32_at(in g.block, q);
         }
     }
-    NONE
 }
 
 // A block's key, or an empty one for a block that branches to itself or
@@ -156,13 +211,7 @@ pub fn merge_tails(inout f: Func) {
             }
         }
         let entry = f.first_block();
-        let mut g = Groups {
-            block: ChunkSeq::new[u32](),
-            hash: ChunkSeq::new[u64](),
-            at: ChunkSeq::new[u64](),
-            len: ChunkSeq::new[u64](),
-            words: ChunkSeq::new[u64]()
-        };
+        let mut g = groups_new(blocks.len());
         let mut replace = ChunkSeq::new[u32]();
         replace.resize(nb, NONE);
         let mut gone = ChunkSeq::new[u32]();
@@ -181,11 +230,7 @@ pub fn merge_tails(inout f: Func) {
                 let set = replace.try_set(w(block), first);
                 gone.push(block);
             } else {
-                g.block.push(block);
-                g.hash.push(h);
-                g.at.push(g.words.len());
-                g.len.push(key.len());
-                g.words.extend(in key.as_slice());
+                add_group(inout g, block, in key, h);
             }
         }
         if gone.len() == 0 {

@@ -36,6 +36,10 @@ pub struct Graph {
     // per block: its reverse post-order number + 1, 0 when unreachable
     rpo_num: ChunkSeq[u32],
     idom: ChunkSeq[u32],
+    // per reachable block: its preorder number in the dominator tree, and
+    // the size of its subtree (`dominates` is an interval test on them)
+    dom_pre: ChunkSeq[u32],
+    dom_size: ChunkSeq[u32],
     // per block: its innermost loop, NONE for none
     loop_of: ChunkSeq[u32],
     // per loop
@@ -109,16 +113,9 @@ impl Graph {
         if !a_reachable || !b_reachable {
             return !a_reachable && !b_reachable;
         }
-        let mut walk = b;
-        loop {
-            if walk == a {
-                return true;
-            }
-            if walk == self.entry || walk == NONE {
-                return false;
-            }
-            walk = u32_at(in self.idom, w(walk));
-        }
+        let pre_a = u32_at(in self.dom_pre, w(a));
+        let pre_b = u32_at(in self.dom_pre, w(b));
+        pre_a <= pre_b && pre_b < wrapping_add(pre_a, u32_at(in self.dom_size, w(a)))
     }
 
     pub fn innermost(in self, b: u32) -> u32 {
@@ -173,6 +170,8 @@ pub fn graph(in f: Func) -> Graph {
         post: ChunkSeq::new[u32](),
         rpo_num: ChunkSeq::new[u32](),
         idom: ChunkSeq::new[u32](),
+        dom_pre: ChunkSeq::new[u32](),
+        dom_size: ChunkSeq::new[u32](),
         loop_of: ChunkSeq::new[u32](),
         loop_header: ChunkSeq::new[u32](),
         loop_parent: ChunkSeq::new[u32]()
@@ -195,6 +194,7 @@ pub fn graph(in f: Func) -> Graph {
         put(inout g.rpo_num, w(blk), wrapping_u32(inc(q)));
     }
     dominators(inout g);
+    dominator_intervals(inout g, block_count);
     loop_headers(inout g);
     loop_blocks(inout g);
     g
@@ -348,6 +348,40 @@ fn dominators(inout g: Graph) {
                 changed = true;
             }
         }
+    }
+}
+
+// Each reachable block's preorder number in the dominator tree and its
+// subtree's size, so that `a` dominates `b` exactly when `b`'s number is in
+// `a`'s range. A block's immediate dominator comes before it in reverse
+// post-order: sizes add up from the last block back, and each block takes
+// the next free number of its dominator's range, past the dominator's own.
+fn dominator_intervals(inout g: Graph, block_count: u64) {
+    g.dom_pre.resize(block_count, 0);
+    g.dom_size.resize(block_count, 0);
+    let mut next_free = ChunkSeq::new[u32]();
+    next_free.resize(block_count, 0);
+    let count = g.post.len();
+    for q in 0..count {
+        put(inout g.dom_size, w(g.rpo_block(q)), 1);
+    }
+    for k in 1..count {
+        let blk = g.rpo_block(wrapping_sub(count, k));
+        let parent = w(u32_at(in g.idom, w(blk)));
+        put(
+            inout g.dom_size,
+            parent,
+            wrapping_add(u32_at(in g.dom_size, parent), u32_at(in g.dom_size, w(blk)))
+        );
+    }
+    put(inout next_free, w(g.entry), 1);
+    for q in 1..count {
+        let blk = w(g.rpo_block(q));
+        let parent = w(u32_at(in g.idom, blk));
+        let pre = u32_at(in next_free, parent);
+        put(inout g.dom_pre, blk, pre);
+        put(inout next_free, blk, wrapping_add(pre, 1));
+        put(inout next_free, parent, wrapping_add(pre, u32_at(in g.dom_size, blk)));
     }
 }
 

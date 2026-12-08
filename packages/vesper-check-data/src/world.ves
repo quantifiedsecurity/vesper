@@ -231,7 +231,25 @@ pub struct World {
     // `world.partial_ops` and `world.overflow_ops`.
     partial_ops: ChunkSeq[SpanRow],
     overflow_ops: ChunkSeq[SpanRow],
+    // `World::constructor`'s index (`index_constructors`): an open-addressing
+    // table from a variant name's symbol + 1 (0 is an empty slot) to the
+    // first ADT, in table order, that has a variant of that name. It holds
+    // while `ctor_adts` and `ctor_variants` are the table sizes it was built
+    // from; `CTOR_UNINDEXED` there means none was built.
+    ctor_keys: ChunkSeq[u32],
+    ctor_firsts: ChunkSeq[u32],
+    ctor_adts: u64,
+    ctor_variants: u64,
 }
+
+// `ctor_adts` of a world with no constructor index.
+const CTOR_UNINDEXED: u64 = 18446744073709551615;
+// The index has at least this many slots per variant, a power of two in all.
+const CTOR_SLOTS_PER_VARIANT: u64 = 2;
+const CTOR_MIN_SLOTS: u64 = 16;
+// The slot hash takes the symbol times this odd constant, from this bit up.
+const CTOR_HASH_MULTIPLIER: u64 = 11400714819323198485;
+const CTOR_HASH_SHIFT: u64 = 32;
 
 pub fn world_new(k: Known) -> World {
     World {
@@ -254,6 +272,10 @@ pub fn world_new(k: Known) -> World {
         borrowed_text_targets: ChunkSeq::new[BorrowedTextTarget](),
         partial_ops: ChunkSeq::new[SpanRow](),
         overflow_ops: ChunkSeq::new[SpanRow](),
+        ctor_keys: ChunkSeq::new[u32](),
+        ctor_firsts: ChunkSeq::new[u32](),
+        ctor_adts: CTOR_UNINDEXED,
+        ctor_variants: CTOR_UNINDEXED,
     }
 }
 
@@ -479,6 +501,10 @@ impl World {
             borrowed_text_targets: copy_seq[BorrowedTextTarget](in self.borrowed_text_targets),
             partial_ops: copy_span_rows(in self.partial_ops),
             overflow_ops: copy_span_rows(in self.overflow_ops),
+            ctor_keys: copy_seq[u32](in self.ctor_keys),
+            ctor_firsts: copy_seq[u32](in self.ctor_firsts),
+            ctor_adts: self.ctor_adts,
+            ctor_variants: self.ctor_variants,
         }
     }
 
@@ -533,6 +559,76 @@ impl World {
 
     pub fn index(inout self, name: u32, adt: u32) {
         set_by_symbol(inout self.by_name, name, inc32(adt));
+    }
+
+    // Builds `World::constructor`'s index over the ADTs and variants there
+    // are now. A world whose ADTs are not all in `by_name` at their own
+    // position (a name twice, or one never indexed) gets none, and so keeps
+    // the scan, which is the definition. An ADT or variant added later
+    // stales the index: `constructor` checks the counts.
+    pub fn index_constructors(inout self) {
+        let adt_count = self.adts.len();
+        let variant_count = self.variants.len();
+        for i in 0..adt_count {
+            let adt = self.adt(n32(i));
+            if self.lookup(adt.name) != n32(i) {
+                self.ctor_adts = CTOR_UNINDEXED;
+                return;
+            }
+        }
+        let mut slots = CTOR_MIN_SLOTS;
+        loop {
+            if slots >= wrapping_mul(variant_count, CTOR_SLOTS_PER_VARIANT) {
+                break;
+            }
+            slots = wrapping_mul(slots, 2);
+        }
+        let mask = wrapping_sub(slots, 1);
+        let mut keys: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](slots);
+        keys.resize(slots, 0);
+        let mut firsts: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](slots);
+        firsts.resize(slots, 0);
+        for i in 0..adt_count {
+            let adt = self.adt(n32(i));
+            for j in 0..w(adt.vn) {
+                let key = inc32(self.variant(add(w(adt.va), j)).name);
+                let mut probe = ctor_hash(key) & mask;
+                loop {
+                    let held = u32_at(in keys, probe);
+                    if held == 0 {
+                        let ok = keys.try_set(probe, key);
+                        let ok2 = firsts.try_set(probe, n32(i));
+                        break;
+                    }
+                    if held == key {
+                        break;
+                    }
+                    probe = inc(probe) & mask;
+                }
+            }
+        }
+        self.ctor_keys = keys;
+        self.ctor_firsts = firsts;
+        self.ctor_adts = adt_count;
+        self.ctor_variants = variant_count;
+    }
+
+    // The first ADT in table order with a variant named `short` (`NO_ADT`
+    // for none), through the index.
+    fn first_adt_with_variant(in self, short: u32) -> u32 {
+        let key = inc32(short);
+        let mask = wrapping_sub(self.ctor_keys.len(), 1);
+        let mut probe = ctor_hash(key) & mask;
+        loop {
+            let held = u32_at(in self.ctor_keys, probe);
+            if held == 0 {
+                return NO_ADT;
+            }
+            if held == key {
+                return u32_at(in self.ctor_firsts, probe);
+            }
+            probe = inc(probe) & mask;
+        }
     }
 
     // `world.effects.get(name)`, as an effect index, or NONE32.
@@ -714,6 +810,9 @@ pub fn vector_words(in types: Types, in names: Names, known: Known, ty: u32) -> 
 // NONE32. Returns (adt, variant index) packed as adt * 2^32 + variant, or
 // NONE (all ones).
 pub fn constructor(in world: World, qual: u32, short: u32) -> u64 {
+    if world.ctor_adts == world.adts.len() && world.ctor_variants == world.variants.len() {
+        return constructor_indexed(in world, qual, short);
+    }
     for i in 0..world.adts.len() {
         let adt = world.adt(n32(i));
         if qual == NONE32 || qual == adt.name {
@@ -723,6 +822,35 @@ pub fn constructor(in world: World, qual: u32, short: u32) -> u64 {
                     return wrapping_add(wrapping_mul(i, 4294967296), add(w(adt.va), j));
                 }
             }
+        }
+    }
+    18446744073709551615
+}
+
+fn ctor_hash(key: u32) -> u64 {
+    wrapping_mul(w(key), CTOR_HASH_MULTIPLIER) >> CTOR_HASH_SHIFT
+}
+
+// `constructor` through the index: the ADT is the one named `qual` (names
+// are unique, so `by_name` has it) or the table's first with the variant;
+// the variant is that ADT's first of the name, as the scan finds it.
+fn constructor_indexed(in world: World, qual: u32, short: u32) -> u64 {
+    let i = if qual == NONE32 {
+        world.first_adt_with_variant(short)
+    } else {
+        world.lookup(qual)
+    };
+    if i == NO_ADT {
+        return 18446744073709551615;
+    }
+    let adt = world.adt(i);
+    if qual != NONE32 && qual != adt.name {
+        return 18446744073709551615;
+    }
+    for j in 0..w(adt.vn) {
+        let variant = world.variant(add(w(adt.va), j));
+        if variant.name == short {
+            return wrapping_add(wrapping_mul(w(i), 4294967296), add(w(adt.va), j));
         }
     }
     18446744073709551615

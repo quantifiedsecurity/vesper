@@ -227,15 +227,15 @@ impl Abi for vesper__check_2data__world__Variant {
 /// Owned handle of a Vesper `IrInput` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_hybrid_ir_check_IrInput_drop`.
 pub struct IrInput {
-    words: [u64; 76],
+    words: [u64; 80],
 }
 
 impl IrInput {
     /// # Safety
     /// `words` must hold a `IrInput` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 76];
-        owned.copy_from_slice(&words[..76]);
+        let mut owned = [0u64; 80];
+        owned.copy_from_slice(&words[..80]);
         Self { words: owned }
     }
 
@@ -273,22 +273,22 @@ pub struct IrInputRef<'a> {
 impl<'a> IrInputRef<'a> {
     pub fn c(&self) -> vesper__check_2data__input__CtxRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__check_2data__input__CtxRef { words: &w[0..76] }
+        vesper__check_2data__input__CtxRef { words: &w[0..80] }
     }
 }
 
 /// Owned handle of a Vesper `vesper__check_2data__input__Ctx` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_hybrid_ir_check_vesper__check_2data__input__Ctx_drop`.
 pub struct vesper__check_2data__input__Ctx {
-    words: [u64; 76],
+    words: [u64; 80],
 }
 
 impl vesper__check_2data__input__Ctx {
     /// # Safety
     /// `words` must hold a `vesper__check_2data__input__Ctx` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 76];
-        owned.copy_from_slice(&words[..76]);
+        let mut owned = [0u64; 80];
+        owned.copy_from_slice(&words[..80]);
         Self { words: owned }
     }
 
@@ -334,15 +334,15 @@ impl<'a> vesper__check_2data__input__CtxRef<'a> {
     }
     pub fn world(&self) -> vesper__check_2data__world__WorldRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__check_2data__world__WorldRef { words: &w[24..74] }
+        vesper__check_2data__world__WorldRef { words: &w[24..78] }
     }
     pub fn tmap(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[74]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[78]) }
     }
     pub fn nmap(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[75]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[79]) }
     }
 }
 
@@ -543,15 +543,15 @@ impl<'a> vesper__check_2data__types__TypesRef<'a> {
 /// Owned handle of a Vesper `vesper__check_2data__world__World` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_hybrid_ir_check_vesper__check_2data__world__World_drop`.
 pub struct vesper__check_2data__world__World {
-    words: [u64; 50],
+    words: [u64; 54],
 }
 
 impl vesper__check_2data__world__World {
     /// # Safety
     /// `words` must hold a `vesper__check_2data__world__World` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 50];
-        owned.copy_from_slice(&words[..50]);
+        let mut owned = [0u64; 54];
+        owned.copy_from_slice(&words[..54]);
         Self { words: owned }
     }
 
@@ -663,6 +663,22 @@ impl<'a> vesper__check_2data__world__WorldRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[49]) }
     }
+    pub fn ctor_keys(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[50]) }
+    }
+    pub fn ctor_firsts(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[51]) }
+    }
+    pub fn ctor_adts(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[52..])
+    }
+    pub fn ctor_variants(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[53..])
+    }
 }
 
 /// An owned Rust tree of a Vesper `IrInput` value (export ABI v4): `IrInput::encode`
@@ -685,7 +701,7 @@ impl IrInput {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &IrInputTree) -> Self {
-        let mut words = [0u64; 76];
+        let mut words = [0u64; 80];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_ir_input(tree, &mut words) };
@@ -699,9 +715,9 @@ impl IrInput {
 }
 
 /// # Safety
-/// `w` holds 76 zeroed words; the value written there owns what it allocates.
+/// `w` holds 80 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_ir_input(tree: &IrInputTree, w: &mut [u64]) {
-    unsafe { encode_vesper__check_2data__input___ctx(&tree.c, &mut w[0..76]) };
+    unsafe { encode_vesper__check_2data__input___ctx(&tree.c, &mut w[0..80]) };
 }
 
 /// An owned Rust tree of a Vesper `vesper__check_2data__input__Ctx` value (export ABI v4): `vesper__check_2data__input__Ctx::encode`
@@ -732,7 +748,7 @@ impl vesper__check_2data__input__Ctx {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &vesper__check_2data__input__CtxTree) -> Self {
-        let mut words = [0u64; 76];
+        let mut words = [0u64; 80];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_vesper__check_2data__input___ctx(tree, &mut words) };
@@ -746,13 +762,13 @@ impl vesper__check_2data__input__Ctx {
 }
 
 /// # Safety
-/// `w` holds 76 zeroed words; the value written there owns what it allocates.
+/// `w` holds 80 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_vesper__check_2data__input___ctx(tree: &vesper__check_2data__input__CtxTree, w: &mut [u64]) {
     unsafe { encode_vesper__check_2data__names___names(&tree.names, &mut w[0..5]) };
     unsafe { encode_vesper__check_2data__types___types(&tree.types, &mut w[5..24]) };
-    unsafe { encode_vesper__check_2data__world___world(&tree.world, &mut w[24..74]) };
-    w[74] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tmap) };
-    w[75] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.nmap) };
+    unsafe { encode_vesper__check_2data__world___world(&tree.world, &mut w[24..78]) };
+    w[78] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tmap) };
+    w[79] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.nmap) };
 }
 
 /// An owned Rust tree of a Vesper `vesper__check_2data__names__Names` value (export ABI v4): `vesper__check_2data__names__Names::encode`
@@ -922,6 +938,10 @@ pub struct vesper__check_2data__world__WorldTree {
     pub borrowed_text_targets: Vec<vesper__check_2data__world__BorrowedTextTarget>,
     pub partial_ops: Vec<vesper__check_2data__world__SpanRow>,
     pub overflow_ops: Vec<vesper__check_2data__world__SpanRow>,
+    pub ctor_keys: Vec<u32>,
+    pub ctor_firsts: Vec<u32>,
+    pub ctor_adts: u64,
+    pub ctor_variants: u64,
 }
 
 impl vesper__check_2data__world__WorldRef<'_> {
@@ -947,6 +967,10 @@ impl vesper__check_2data__world__WorldRef<'_> {
             borrowed_text_targets: self.borrowed_text_targets().to_vec(),
             partial_ops: self.partial_ops().to_vec(),
             overflow_ops: self.overflow_ops().to_vec(),
+            ctor_keys: self.ctor_keys().to_vec(),
+            ctor_firsts: self.ctor_firsts().to_vec(),
+            ctor_adts: self.ctor_adts(),
+            ctor_variants: self.ctor_variants(),
         }
     }
 }
@@ -955,7 +979,7 @@ impl vesper__check_2data__world__World {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &vesper__check_2data__world__WorldTree) -> Self {
-        let mut words = [0u64; 50];
+        let mut words = [0u64; 54];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_vesper__check_2data__world___world(tree, &mut words) };
@@ -969,7 +993,7 @@ impl vesper__check_2data__world__World {
 }
 
 /// # Safety
-/// `w` holds 50 zeroed words; the value written there owns what it allocates.
+/// `w` holds 54 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_vesper__check_2data__world___world(tree: &vesper__check_2data__world__WorldTree, w: &mut [u64]) {
     w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.adts) };
     w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.generics) };
@@ -990,6 +1014,10 @@ unsafe fn encode_vesper__check_2data__world___world(tree: &vesper__check_2data__
     w[47] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.borrowed_text_targets) };
     w[48] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.partial_ops) };
     w[49] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.overflow_ops) };
+    w[50] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.ctor_keys) };
+    w[51] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.ctor_firsts) };
+    Abi::put(&tree.ctor_adts, &mut w[52..]);
+    Abi::put(&tree.ctor_variants, &mut w[53..]);
 }
 
 /// # Safety
@@ -1634,7 +1662,7 @@ pub fn format() -> u64 {
 
 /// Calls `ir_input_new` of the Vesper library `hybrid_ir_check` (`vesper_hybrid_ir_check_ir_input_new`).
 pub fn ir_input_new() -> IrInput {
-    let mut result = [0u64; 76];
+    let mut result = [0u64; 80];
     // SAFETY: `vesper_hybrid_ir_check_ir_input_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
