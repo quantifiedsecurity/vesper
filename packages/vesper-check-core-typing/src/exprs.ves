@@ -96,6 +96,10 @@ const ISA_EFFECT: Str = "Isa";
 // The label's field in `$latent:<origin>:<label>:<Eff>` (after two colons).
 const LATENT_LABEL_FIELD: u64 = 2;
 const HANDLER_CAP_PREFIX: Str = "$cap";
+// `catches` records no lexical handler (the capability is the function's own).
+const NO_HANDLER: u64 = 18446744073709551615;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
 const FUNCTION_ORIGIN: u8 = 102;
 const COLON: u8 = 58;
 const DOLLAR: u8 = 36;
@@ -543,6 +547,14 @@ pub struct Ck {
     // Handler capabilities in scope, innermost last (`Checker::caps` past
     // the function's own), and how many handlers enclose the expression.
     handler_caps: ChunkSeq[Inst],
+    // The span of the expression whose effect requests are being resolved,
+    // and for each request that resolved a capability (`require_effect`):
+    // its span, the effect's name, and the start of the lexical handler that
+    // caught it (NO_HANDLER for a capability of the checked function or none).
+    // Never truncated: the linear proof reads it after typing.
+    request_start: u64,
+    request_end: u64,
+    catches: ChunkSeq[u64],
     // `Checker::cap_aliases`: source capability labels and the capability
     // labels they name (both symbol + 1), innermost last.
     alias_from: ChunkSeq[u32],
@@ -750,6 +762,9 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         clauses: ChunkSeq::new[ClauseX](),
         clause_pats: ChunkSeq::new[u32](),
         handler_caps: ChunkSeq::new[Inst](),
+        request_start: 0,
+        request_end: 0,
+        catches: ChunkSeq::new[u64](),
         alias_from: ChunkSeq::new[u32](),
         alias_to: ChunkSeq::new[u32](),
         handlers: 0,
@@ -4153,6 +4168,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
 // the body finds (opfacts.ves): `Fail[RuntimeError]` and
 // `Fail[ArithOverflow]`.
 fn failure_effects(inout ck: Ck, ex: Ex) {
+    set_request(inout ck, ex);
     ck.effect_start = ex.start;
     ck.effect_end = ex.end;
     failure_requests(inout ck, ex);
@@ -4276,6 +4292,49 @@ fn text_is(in text: ChunkSeq[u8], in want: Str) -> bool {
     text.len() == len_of(want) && starts_with(in text, want)
 }
 
+// The effect requests that follow belong to the expression `ex`.
+fn set_request(inout ck: Ck, ex: Ex) {
+    ck.request_start = ex.start;
+    ck.request_end = ex.end;
+}
+
+// A request of `name` at the current request span resolved to the capability
+// `found` (`cap_at` index, NONE64 for none): the linear proof learns which
+// lexical handler catches an abort there (`check_abort_frame_for`'s target).
+fn record_catch(inout ck: Ck, name: u32, found: u64) {
+    let mut handler = NO_HANDLER;
+    if found != NONE64 && found < ck.handler_caps.len() {
+        let label = cap_label(inout ck, found);
+        handler = handler_start(inout ck, label);
+    }
+    ck.catches.push(ck.request_start);
+    ck.catches.push(ck.request_end);
+    ck.catches.push(widen_u64(name));
+    ck.catches.push(handler);
+}
+
+// The start of the handler whose capability label is `label` (`$cap<start>`),
+// or NO_HANDLER for any other label.
+fn handler_start(inout ck: Ck, label: u32) -> u64 {
+    if label == 0 {
+        return NO_HANDLER;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(wrapping_sub(label, 1), inout text);
+    if !starts_with(in text, HANDLER_CAP_PREFIX) {
+        return NO_HANDLER;
+    }
+    let mut start: u64 = 0;
+    for i in len_of(HANDLER_CAP_PREFIX)..text.len() {
+        let d = u8_at(in text, i);
+        start = wrapping_add(
+            wrapping_mul(start, DECIMAL_BASE),
+            wrapping_sub(widen_u64(d), widen_u64(ASCII_ZERO))
+        );
+    }
+    start
+}
+
 // `Checker::require_effect` inside a closure or a handler: the resolved
 // effect (or the request) joins the innermost handler's observed effects
 // at this depth, and the closure's observed row unless a capability of the
@@ -4296,6 +4355,7 @@ pub fn require_effect(inout ck: Ck, request: Inst) {
     if ck.skip {
         return;
     }
+    record_catch(inout ck, request.name, found);
     if found != NONE64 {
         resolved(inout ck, request, found);
     } else if depth == 0 {
@@ -4584,6 +4644,7 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         // Outside closures and observing handlers this only records an
         // unported requirement (`U effect`), as `require_effect` does there.
+        set_request(inout ck, ex);
         require_effect(inout ck, fail);
     }
     if ok != hole {
@@ -5539,6 +5600,7 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 arg_start: start,
                 arg_count: eff.n
             };
+            set_request(inout ck, ex);
             if followed {
                 ck.effect_start = ex.start;
                 ck.effect_end = ex.end;
@@ -6324,6 +6386,7 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
     if ck.skip {
         return hole;
     }
+    set_request(inout ck, ex);
     if ck.frames.len() != 0 || handler_observing(in ck) {
         ck.effect_start = ex.start;
         ck.effect_end = ex.end;
@@ -6433,6 +6496,7 @@ fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
             arg_start: start,
             arg_count: sig.generic_count
         };
+        set_request(inout ck, ex);
         require_effect(inout ck, request);
     }
     result
@@ -6490,6 +6554,7 @@ fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, ex: Ex) -> u32 {
         arg_start: cap.arg_start,
         arg_count: cap.arg_count
     };
+    set_request(inout ck, ex);
     require_effect(inout ck, request);
     result
 }

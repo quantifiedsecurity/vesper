@@ -5700,10 +5700,15 @@ const KEPT_BODIES: &[&str] = &[
     "let x = L {}; handle Fail[u64] in { eat(sink x); g() } KEPT",
     "let x = L {}; handle Fail[u64] in { handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
     "let x = L {}; handle Fail[ArithOverflow] in { let m = 18446744073709551615; let w = m + 1; eat(sink x); w } with { return v => v, raise(e, _) => 0, }",
+    "let x = L {}; let r = handle Fail[u64] in { handle Fail[u64] in { g() } KEPT } with { return v => v, raise(e, k) => 1, }; eat(sink x); r",
+    "let x = L {}; handle Fail[u64] in { let y = L {}; let r = handle Fail[u64] in { let n = g(); eat(sink y); n } KEPT; eat(sink x); r } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle Fail[u64] in { handle Fail[bool] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle c: Fail[u64] in { let n = g(); eat(sink x); n } KEPT",
+    "let x = L {}; handle Fail[u64] in { handle b: Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
 ];
 
 /// The least of [`KEPT_BODIES`] the chain answers with Rust's rows or as clean.
-const MIN_KEPT_ANSWERED: usize = 6;
+const MIN_KEPT_ANSWERED: usize = 12;
 
 #[test]
 fn bindings_kept_by_a_catching_handler_match_rust_or_decline() {
