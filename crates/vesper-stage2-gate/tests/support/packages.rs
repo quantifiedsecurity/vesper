@@ -570,6 +570,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the command engines still in Rust (#1996), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 refuses each engine)",
     ),
     (
+        "vesper-ebpf-input",
+        "`vesper build --target bpf`'s eBPF input from the Vesper checker (#6565), built under Stage 2 as a dependency of @vesper/cli and compared with the shipped compiler's objects by tests/cli_front.rs",
+    ),
+    (
         "vesper-ebpf-load",
         "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 declines every load)",
     ),

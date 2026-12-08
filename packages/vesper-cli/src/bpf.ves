@@ -1,0 +1,121 @@
+// `vesper build --target bpf` of a source file (slice C of #6558): the
+// source checked and lowered in Vesper (@vesper/ebpf-input), then
+// @vesper/ebpf-backend compiles, verifies and writes the object, as the
+// hybrid's `ebpf_build` (@vesper/driver-passes) does over the Rust world.
+// A source with a diagnostic, or one the Vesper lowering does not cover, is
+// left to the caller (`None`): the Rust session reported them.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
+use @vesper/check-lower-input::{post_checks_from_source};
+use @vesper/driver::{Options, file_name, has, slot_entry, slot_input, slot_output, with_extension};
+use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/ebpf-backend::{ebpf_object_diagnostic};
+use @vesper/ebpf-input::{ebpf_build_source};
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fmt::{write_u64};
+use @vesper-std/fs::{IoError, write_path};
+
+// The extension of the object `build --target bpf` writes beside the source.
+const OBJECT_EXTENSION: Str = "o";
+
+// Whether the checker finds no diagnostic in `text`: its fields, or a clean
+// decline and then the post-checks (`check_core`'s), count none.
+fn has_no_diagnostics(in text: Str) -> bool {
+    match checked_fields(in text) {
+        CheckedFields::Fields(count, _) => count == 0,
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return false;
+            }
+            match post_checks_from_source(in text) {
+                CheckedFields::Fields(count, _) => count == 0,
+                CheckedFields::Declined(_) => false,
+            }
+        },
+    }
+}
+
+fn path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in path);
+    line.extend(in ": ".as_bytes());
+    line.extend(in message);
+    error(in line.as_slice())
+}
+
+// The exit code of `build --target bpf` of the source file `source`, or
+// `None` when the caller answers it.
+pub fn build_bpf(
+    in o: Options,
+    in source: Slice[u8]
+) -> Option[i64] eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let entry_bytes = value(in o, slot_entry());
+    let entry = match String::from_utf8(in entry_bytes.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let input = value(in o, slot_input());
+    let leaf = file_name(in input.as_slice(), os() == os_windows());
+    let whole = input.as_slice();
+    let file = match String::from_utf8(in whole[leaf.start..leaf.end]) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 || !has_no_diagnostics(in text.as_str()) {
+        return Option::None;
+    }
+    let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut declined: u64 = 0;
+    let status = ebpf_build_source(
+        in text.as_str(),
+        in lowered.ast,
+        in entry.as_str(),
+        in file.as_str(),
+        inout object,
+        inout tail,
+        inout declined
+    );
+    if declined != 0 {
+        return Option::None;
+    }
+    if status != 0 {
+        if tail.len() != 0 {
+            if ebpf_object_diagnostic(status) {
+                return Option::Some(error(in tail.as_slice()));
+            }
+            return Option::Some(path_error(in input.as_slice(), in tail.as_slice()));
+        }
+        return Option::Some(error(in "driver: eBPF backend returned no diagnostic".as_bytes()));
+    }
+    let path = if has(in o, slot_output()) {
+        value(in o, slot_output())
+    } else {
+        with_extension(in input.as_slice(), in OBJECT_EXTENSION, os() == os_windows())
+    };
+    let failed = handle Fail[IoError] in {
+        write_path(in path.as_slice(), in object.as_slice());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed != 0 {
+        let message = io_error_text(failed);
+        return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in "wrote ".as_bytes());
+    line.extend(in path.as_slice());
+    line.extend(in " (".as_bytes());
+    write_u64(inout line, object.len());
+    line.extend(in " bytes): ".as_bytes());
+    line.extend(in tail.as_slice());
+    print(stdout_stream(), in line.as_slice());
+    Option::Some(0)
+}

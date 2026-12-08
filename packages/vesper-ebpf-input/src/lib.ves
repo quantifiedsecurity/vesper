@@ -1,0 +1,286 @@
+// @vesper/ebpf-input: the input of @vesper/ebpf-backend built in Vesper from
+// the source alone, in place of the Rust encoding of the Rust checked world
+// and Place IR program (`input` of tests/common/ebpf_words.rs), for the
+// Rust-free `vesper build --target bpf` (slice C of #6558).
+//
+// The chain: @vesper/check-lower-input's typed world and Place IR lowering
+// (`lowered_of`), then the backend's task tables (`Extra`), which the Rust
+// encoding writes as the `ebpf_section`: the source, the signatures of the
+// world's functions and effect operations (the lowering's function table,
+// whose types are ids of the lowered context) and the spans of the
+// declarations, which the lowering does not keep and the parsed module does.
+
+use @vesper/ast::{AdtNode, Ast, EffectDeclNode, FnNode, ItemNode, list_at, list_len, none};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{inc32, n32, w};
+use @vesper/check-data::world::{set_by_symbol};
+use @vesper/check-lower-input::{lowered_of};
+use @vesper/ebpf-backend::{ebpf_backend_build_lowered};
+use @vesper/ebpf-backend::extra::{Extra, XEff, XFn, XOp, XParam};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+// `ItemNode.kind` of the module items the spans come from.
+const ITEM_ADT: u8 = 1;
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
+
+// A span the parsed module does not give (a declaration it does not name).
+const NO_SPAN: u64 = 0;
+
+// What `ebpf_build_source` answers besides the backend's status: the
+// lowering declined the module (the decline code in `code`).
+pub const BUILT: u64 = 0;
+
+fn item_node(in a: Ast, i: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
+}
+
+fn adt_node(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: none(),
+            variants: none(),
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn fn_node(in a: Ast, i: u32) -> FnNode {
+    a.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: none(),
+            params: none(),
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
+    a.effect_decls.get_or(
+        idx_from_raw[EffectDeclNode](i),
+        EffectDeclNode {
+            name: none(),
+            linear: false,
+            generics: none(),
+            ops: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+// Whether the parsed module's name `id` spells the lowered context's `sym`.
+fn same_name(in a: Ast, id: u32, in names: Names, sym: u32) -> bool {
+    let (from, to) = a.names.span(symbol_from_id(id));
+    let len = wrapping_sub(to, from);
+    if len != names.size(sym) {
+        return false;
+    }
+    for i in 0..len {
+        if a.names.text_byte(wrapping_add(from, i)).unwrap_or(0) != names.byte(sym, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The span of the module item of `kind` named `sym`: (start, end), or no span.
+fn item_span(in a: Ast, kind: u8, in names: Names, sym: u32) -> (u64, u64) {
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != kind {
+            continue;
+        }
+        if kind == ITEM_ADT {
+            let d = adt_node(in a, item.node);
+            if same_name(in a, d.name, in names, sym) {
+                return (widen_u64(d.start), widen_u64(d.end));
+            }
+        } else if kind == ITEM_FUNCTION {
+            let f = fn_node(in a, item.node);
+            if same_name(in a, f.name, in names, sym) {
+                return (widen_u64(f.start), widen_u64(f.end));
+            }
+        } else {
+            let e = effect_decl_node(in a, item.node);
+            if same_name(in a, e.name, in names, sym) {
+                return (widen_u64(e.start), widen_u64(e.end));
+            }
+        }
+    }
+    (NO_SPAN, NO_SPAN)
+}
+
+// The span of operation `op` of the effect declaration named `effect`.
+fn op_span(in a: Ast, in names: Names, effect: u32, op: u32) -> (u64, u64) {
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_EFFECT {
+            continue;
+        }
+        let e = effect_decl_node(in a, item.node);
+        if !same_name(in a, e.name, in names, effect) {
+            continue;
+        }
+        for k in 0..list_len(in a, e.ops) {
+            let f = fn_node(in a, list_at(in a, e.ops, k));
+            if same_name(in a, f.name, in names, op) {
+                return (widen_u64(f.start), widen_u64(f.end));
+            }
+        }
+    }
+    (NO_SPAN, NO_SPAN)
+}
+
+// The task tables of the lowered module `l` (`ebpf_section` of
+// tests/common/ebpf_words.rs): `a` is the parsed module `source` is the text of.
+fn extra_of(inout l: L, in a: Ast, in source: Str, in entry: Str, in file: Str) -> Extra {
+    let entry_name = l.ctx.names.intern(in entry.as_bytes());
+    let file_name = l.ctx.names.intern(in file.as_bytes());
+    let mut extra = Extra {
+        entry: entry_name,
+        file: file_name,
+        has_source: true,
+        source: ChunkSeq::new[u8](),
+        adt_s0: ChunkSeq::new[u64](),
+        adt_s1: ChunkSeq::new[u64](),
+        fns: ChunkSeq::new[XFn](),
+        params: ChunkSeq::new[XParam](),
+        eff_names: ChunkSeq::new[u32](),
+        fn_by_name: ChunkSeq::new[u32](),
+        decls: ChunkSeq::new[XEff](),
+        ops: ChunkSeq::new[XOp](),
+        op_params: ChunkSeq::new[u32](),
+        decl_by_name: ChunkSeq::new[u32]()
+    };
+    extra.source.extend(in source.as_bytes());
+    for i in 0..l.ctx.world.adts.len() {
+        let adt = match l.ctx.world.adts.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let (s0, s1) = item_span(in a, ITEM_ADT, in l.ctx.names, adt.name);
+        extra.adt_s0.push(s0);
+        extra.adt_s1.push(s1);
+    }
+    for i in 0..l.ast.fns.len() {
+        let f = match l.ast.fns.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let (s0, s1) = item_span(in a, ITEM_FUNCTION, in l.ctx.names, f.key);
+        let param_start = extra.params.len();
+        for k in 0..f.param_count {
+            let p = match l.ast.pms.try_get(wrapping_add(f.param_start, k)) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            extra.params.push(XParam { name: p.name, pass: p.pass, ty: p.ty, s0: p.s0, s1: p.s1 });
+        }
+        let eff_start = extra.eff_names.len();
+        let mut tail = false;
+        let row_type = l.ctx.types.node(f.effects);
+        if row_type.kind == TyKind::Row {
+            let row = l.ctx.types.row(row_type.r2);
+            for k in 0..w(row.n) {
+                extra.eff_names.push(l.ctx.types.effect_at(wrapping_add(w(row.a), k)).name);
+            }
+            tail = row.tail != 0;
+        }
+        set_by_symbol(inout extra.fn_by_name, f.key, inc32(n32(extra.fns.len())));
+        extra.fns.push(XFn {
+            name: f.key,
+            s0: s0,
+            s1: s1,
+            generic_count: f.generic_count,
+            param_start: param_start,
+            param_count: f.param_count,
+            result: f.result,
+            eff_start: eff_start,
+            eff_count: wrapping_sub(extra.eff_names.len(), eff_start),
+            tail: tail
+        });
+    }
+    for i in 0..l.ast.effs.len() {
+        let e = match l.ast.effs.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let (s0, s1) = item_span(in a, ITEM_EFFECT, in l.ctx.names, e.name);
+        let op_start = extra.ops.len();
+        for k in 0..e.op_count {
+            let o = match l.ast.eops.try_get(wrapping_add(e.op_start, k)) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            let (o0, o1) = op_span(in a, in l.ctx.names, e.name, o.name);
+            let param_start = extra.op_params.len();
+            for j in 0..o.param_count {
+                let p = match l.ast.pms.try_get(wrapping_add(o.param_start, j)) {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                };
+                extra.op_params.push(p.ty);
+            }
+            extra.ops.push(XOp {
+                name: o.name,
+                s0: o0,
+                s1: o1,
+                param_start: param_start,
+                param_count: o.param_count,
+                result: o.result
+            });
+        }
+        set_by_symbol(inout extra.decl_by_name, e.name, inc32(n32(extra.decls.len())));
+        extra.decls.push(XEff {
+            name: e.name,
+            generic_count: e.generic_count,
+            s0: s0,
+            s1: s1,
+            op_start: op_start,
+            op_count: e.op_count
+        });
+    }
+    extra
+}
+
+// `vesper build --target bpf` of the module `a` of `source`, from `entry`,
+// the object's file name `file` for the line table: `ebpf_backend_build`'s
+// status with the object and the diagnostic or summary in `tail`, and in
+// `code` the lowering's decline (nonzero, with a nonzero status and nothing
+// else written) when the module is not one the Vesper lowering covers.
+pub fn ebpf_build_source(
+    in source: Str,
+    in a: Ast,
+    in entry: Str,
+    in file: Str,
+    inout object: ChunkSeq[u8],
+    inout tail: ChunkSeq[u8],
+    inout code: u64
+) -> u64 {
+    let mut l = match lowered_of(in source, in a, inout code) {
+        Option::Some(l) => l,
+        Option::None => return 1,
+    };
+    let extra = extra_of(inout l, in a, in source, in entry, in file);
+    ebpf_backend_build_lowered(inout l.ctx, in l.program, in extra, inout object, inout tail)
+}

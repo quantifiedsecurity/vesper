@@ -74,6 +74,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-driver-passes",
     "packages/vesper-ebpf-backend",
     "packages/vesper-ebpf-check",
+    "packages/vesper-ebpf-input",
     "packages/vesper-ebpf-load",
     "packages/vesper-egraph",
     "packages/vesper-exe-builder",
