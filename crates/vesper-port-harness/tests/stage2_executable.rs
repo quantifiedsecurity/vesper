@@ -845,6 +845,72 @@ const SCRIPT_CASES: &[&[&str]] = &[
     &["--jit"],
 ];
 
+/// Sources for `vesper jit FILE` (#6757): `main` values of each kind, an entry
+/// that takes arguments, a missing entry, a named entry, and a fault.
+const JIT_FIXTURES: &[(&str, &[u8])] = &[
+    ("jit_seven.ves", b"fn main() -> i64 { 7 }\n"),
+    ("jit_wide.ves", b"fn main() -> i64 { 300 }\n"),
+    ("jit_unit.ves", b"fn main() -> () { }\n"),
+    ("jit_bool.ves", b"fn main() -> bool { true }\n"),
+    ("jit_takes.ves", b"fn main(x: i64) -> i64 { x }\n"),
+    ("jit_nomain.ves", b"fn helper() -> i64 { 1 }\n"),
+    (
+        "jit_entry.ves",
+        b"fn other() -> i64 { 11 }\nfn main() -> i64 { 1 }\n",
+    ),
+    ("jit_div.ves", b"fn main() -> i64 { 1 / 0 }\n"),
+    ("jit_broken.ves", b"fn main( -> i64 { 1 }\n"),
+];
+/// `vesper jit` argument lists over `JIT_FIXTURES`.
+const JIT_CASES: &[&[&str]] = &[
+    &["jit", "jit_seven.ves"],
+    &["jit", "jit_wide.ves"],
+    &["jit", "jit_unit.ves"],
+    &["jit", "jit_bool.ves"],
+    &["jit", "jit_takes.ves"],
+    &["jit", "jit_nomain.ves"],
+    &["jit", "jit_div.ves"],
+    &["jit", "jit_broken.ves"],
+    &["jit", "--entry", "other", "jit_entry.ves"],
+    &["jit", "--fuel", "5", "jit_seven.ves"],
+    &["jit", "--no-opt", "jit_seven.ves"],
+    &["jit", "jit_absent.ves"],
+    &["jit", "jit_seven.ves", "jit_wide.ves"],
+    &["jit"],
+];
+/// The least `jit` cases that the Rust-free `vesper` must answer (not decline).
+const JIT_MIN_COMPARED: usize = 9;
+
+/// `vesper jit SOURCE.ves` (#6757): the native Rust-free `vesper` runs a
+/// source file on the evaluator and prints the value as the Rust compiler's
+/// JIT does, with its entry errors; a decline is skipped.
+fn check_jit_source(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("jit-source");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in JIT_FIXTURES {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let mut compared = 0;
+    for case in JIT_CASES {
+        let ours = run(Command::new(exe).args(*case).current_dir(&dir)).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(Command::new(compiler).args(*case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= JIT_MIN_COMPARED,
+        "only {compared} of {} jit cases ran in the Rust-free vesper",
+        JIT_CASES.len()
+    );
+}
+
 /// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
 /// native Rust-free `vesper` answers as the Rust compiler does; the sandbox,
 /// manifest and dependency forms decline and are skipped.
@@ -932,6 +998,7 @@ fn stage2_builds_the_rust_free_vesper() {
         );
     }
     check_script(&exe, &compiler, scratch);
+    check_jit_source(&exe, &compiler, scratch);
     let hello = fixtures().join("hello");
     for command in ["check", "run", "jit"] {
         let ours = run(Command::new(&exe).arg(command).arg(&hello)).unwrap();
