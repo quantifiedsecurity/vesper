@@ -284,7 +284,7 @@ impl<'a> AttrStream<'a> {
                 let fn_tok = self.bump();
                 if matches!(self.kind(), K::Lower | K::Upper) {
                     let name_tok = self.bump();
-                    let fn_name = self.source[name_tok.span.clone()].to_owned();
+                    let fn_name = lexer::lower_name(&self.source[name_tok.span.clone()]).to_owned();
                     if pending_test.is_some()
                         || !pending_cases.is_empty()
                         || !pending_named_cases.is_empty()
