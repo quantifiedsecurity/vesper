@@ -3400,25 +3400,15 @@ pub fn object_with_observer(
 ) -> Result<(Vec<u8>, String), String> {
     object_instrumented(world, entry, target, optimize, observer, None)
 }
+type ObjectWithMachineCode = (Vec<u8>, String, elf::MachineCode);
+
 /// Lane 27: [`object_with_observer`] with a caller-built ISA, so
 /// [`freestanding`] can emit `riscv64imac-unknown-none-elf` and
 /// `aarch64-unknown-none` objects without widening [`object_isa`]'s hosted
 /// target check. The caller owns every flag of `isa`. An entry whose only
 /// effects are `Fail` instances is accepted and takes the hidden
-/// failure-record pointer as its last parameter.
-pub fn object_for_isa(
-    world: &World,
-    entry: &str,
-    isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
-    optimize: bool,
-    observer: Option<&mut dyn FnMut(EmittedFunction)>,
-) -> Result<(Vec<u8>, String), String> {
-    object_for_isa_inner(world, entry, isa, optimize, observer, false)
-        .map(|(object, clif, _)| (object, clif))
-}
-
-type ObjectWithMachineCode = (Vec<u8>, String, elf::MachineCode);
-
+/// failure-record pointer as its last parameter. The result carries the
+/// machine code.
 pub(crate) fn object_for_isa_with_machine_code(
     world: &World,
     entry: &str,

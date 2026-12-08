@@ -65,13 +65,6 @@ impl Dim {
     pub fn as_const(&self) -> Option<u64> {
         self.vars.is_empty().then_some(self.coeff)
     }
-    /// The single variable `v` when the dimension is exactly `v`.
-    pub fn as_var(&self) -> Option<&str> {
-        match (self.coeff, self.vars.iter().next(), self.vars.len()) {
-            (1, Some((v, 1)), 1) => Some(v),
-            _ => None,
-        }
-    }
     pub fn mul(&self, other: &Self) -> Result<Self, DimError> {
         let coeff = self
             .coeff

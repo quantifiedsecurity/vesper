@@ -230,13 +230,6 @@ fn checked_function_hash(name: &str, f: &Function, world: &crate::check::World) 
     h.finalize().to_hex().to_string()
 }
 
-/// Context for property verdicts whose callable dependencies are represented
-/// by the function graph. Keep declaration order, field layouts, and aliases,
-/// but exclude source positions and unrelated function bodies.
-pub fn property_declarations_hash(module: &Module) -> Option<blake3::Hash> {
-    declarations_hash(module, None)
-}
-
 /// Hash the normalized ADTs and effects that the checked property uses.
 pub fn checked_property_declarations_hash(
     module: &Module,

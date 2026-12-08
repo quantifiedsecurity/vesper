@@ -2,7 +2,7 @@
 //! `aarch64-unknown-none` (§26, §7; wave seven lane 27).
 //!
 //! [`build_image`] compiles a checked entry function with the ordinary
-//! Cranelift backend ([`crate::native::object_for_isa`]) for a bare-metal ISA
+//! Cranelift backend ([`crate::native::object_for_isa_with_machine_code`]) for a bare-metal ISA
 //! and links it, with no allocator, no Pulse scheduler and no libc, into a
 //! static ELF executable for a [`Board`]:
 //!
