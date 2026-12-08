@@ -63,7 +63,8 @@ use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::{
-    CheckedFields, InjectedModule, injected_answers, names_beacon_types, source_params,
+    CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
+    checked_fields_of_deferred, injected_answers, names_beacon_types, source_params,
     telemetry_injected_module
 };
 use @vesper/check-diagnostics::telemetry::{telemetry_rows};
@@ -378,6 +379,31 @@ fn typed_from(
     in answer_texts: ChunkSeq[u8],
     inout code: u64
 ) -> Option[Typed] {
+    typed_from_in(
+        sink w,
+        in typing,
+        verification,
+        verification_regions,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )
+}
+
+// `typed_from`, optionally for a world whose typing found diagnostics (none
+// skipped, none of unknown type): the world checks `check_core` runs after an
+// error read the types core typing recorded.
+fn typed_from_in(
+    sink w: Collected,
+    in typing: ChunkSeq[u64],
+    verification: bool,
+    verification_regions: bool,
+    with_errors: bool,
+    in answers: ChunkSeq[u64],
+    in answer_texts: ChunkSeq[u8],
+    inout code: u64
+) -> Option[Typed] {
     if w.c.diags.len() != 0 {
         code = DECLINED_COLLECT;
         return Option::None;
@@ -394,7 +420,7 @@ fn typed_from(
     check_exprs(inout reader, in bytes, inout ck);
     let text = copy_seq(in ck.r#out);
     let rows = read_rows(in ck.ctx, in text);
-    if rows.skipped != 0 || rows.diagnostics != 0 {
+    if rows.skipped != 0 || (rows.diagnostics != 0 && !with_errors) {
         code = DECLINED_TYPING;
         return Option::None;
     }
@@ -1255,6 +1281,149 @@ fn post_checks_typed(
     }
     let (count, bytes) = post.fields();
     CheckedFields::Fields(count, bytes)
+}
+
+// The rows of the world checks `check_core` runs after an error, in its
+// order: `seq`, `strings` and `atomics` `check_world`, then the constants'
+// (`arrays`). The checks gated on a clean world (capability effects, vector,
+// tiled ADTs, regions, fip, the IR checks) do not run. Declines when the
+// typing of `a` skipped a function or left a type unknown.
+pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
+    match elaborate_module(in a) {
+        TensorStage::NoTensors => (),
+        TensorStage::TensorLowered(_lowered) => return post_declined(REASON_TENSOR),
+        TensorStage::TensorRefused => return post_declined(REASON_TENSOR),
+        TensorStage::TensorDiagnosed(_rows) => return post_declined(REASON_TENSOR),
+    }
+    let mut code = PRODUCED;
+    let typing = typing_input_words_of(in source, in a);
+    if word_at(in typing, 0) != PRODUCED {
+        return post_declined_code(DECLINED_WORLD);
+    }
+    let w = checked_collected_of(in a);
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    let mut t = match typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        in answers,
+        in answer_texts,
+        inout code
+    ) {
+        Option::Some(t) => t,
+        Option::None => return post_declined_code(code),
+    };
+    let mut post = post_new();
+    let regions = regions_stream(inout t, regions_as_written());
+    let first = word_at(in regions, 0);
+    if first != PRODUCED {
+        return post_declined_code(first);
+    }
+    let world_bytes = le_bytes(in regions, 1);
+    let results = str_results(in t.ck);
+    let world = post_world_bytes(in world_bytes.as_slice(), in str_bodies(in t.ck, in results));
+    if world.str_result && results.unknown {
+        return post_declined(REASON_STR_RESULT);
+    }
+    post.add_diags(in world.seq);
+    post.add_diags(in world.strings);
+    let empty = program_new();
+    let atomics = atomics_stream(
+        inout t.ck.ctx,
+        in t.w,
+        t.checked,
+        atomics_as_written(),
+        in empty,
+        false
+    );
+    let atomics_first = word_at(in atomics, 0);
+    if atomics_first != PRODUCED {
+        return post_declined_code(atomics_first);
+    }
+    let atomics_bytes = le_bytes(in atomics, 1);
+    let split = check_atomics_split_bytes(in atomics_bytes.as_slice());
+    post.add_lines(in split.world.as_slice());
+    const_diagnostics(inout t.ck.ctx, in t.w, inout post);
+    let (count, bytes) = post.fields();
+    CheckedFields::Fields(count, bytes)
+}
+
+// The front end's answer with the world checks' rows after the errors
+// (`checked_fields`, which declines such a source): `Fields`, or the reason.
+pub fn checked_complete(in source: Str) -> CheckedFields {
+    match checked_fields_deferred(in source) {
+        DeferredFields::Complete(fields) => fields,
+        DeferredFields::WorldPending(count, bytes, why) => {
+            let a = lower_source(in source).ast;
+            world_after(in source, in a, count, sink bytes, sink why)
+        },
+    }
+}
+
+// `checked_complete` over the module `a` the caller lowered.
+pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
+    match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::Complete(fields) => fields,
+        DeferredFields::WorldPending(count, bytes, why) => {
+            world_after(in source, in a, count, sink bytes, sink why)
+        },
+    }
+}
+
+// `value` as a u64 LE.
+fn put_count(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for k in 0..WORD_BYTES {
+        r#out.push(wrapping_u8(word & BYTE_MASK));
+        word = wrapping_shr_u64(word, BYTE_BITS);
+    }
+}
+
+fn world_after(
+    in source: Str,
+    in a: Ast,
+    count: u64,
+    sink bytes: ChunkSeq[u8],
+    sink why: ChunkSeq[u8]
+) -> CheckedFields {
+    match error_world_rows(in source, in a) {
+        CheckedFields::Fields(more, extra) => {
+            // Each byte string starts with its count (a u64 LE).
+            let total = wrapping_add(count, more);
+            let mut joined = ChunkSeq::new[u8]();
+            put_count(inout joined, total);
+            let kept = bytes.as_slice();
+            let added = extra.as_slice();
+            let kept_end = kept.len();
+            let added_end = added.len();
+            let skip = WORD_BYTES;
+            let kept_tail = kept[skip..kept_end];
+            let added_tail = added[skip..added_end];
+            joined.extend(in kept_tail);
+            joined.extend(in added_tail);
+            CheckedFields::Fields(total, joined)
+        },
+        CheckedFields::Declined(_) => CheckedFields::Declined(why),
+    }
+}
+
+// `checked_complete` for the differential, laid out as `post_checks_packed`.
+pub fn checked_complete_packed(in source: Str) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u8]();
+    match checked_complete(in source) {
+        CheckedFields::Fields(count, bytes) => {
+            r#out.push(POST_FIELDS_TAG);
+            r#out.extend(in bytes.as_slice());
+        },
+        CheckedFields::Declined(reason) => {
+            r#out.push(POST_DECLINED_TAG);
+            r#out.extend(in reason.as_slice());
+        },
+    }
+    pack_text(in r#out)
 }
 
 // `post_checks_from_source` for the differential: `pack_text` of a tag

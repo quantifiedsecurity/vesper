@@ -345,7 +345,13 @@ struct Diags {
     unhandled: bool,
     // The forwarded `dyn` arguments of the lowered module (`DynLowered`),
     // checked once pass 1 is clean.
-    dyn_forwards: ChunkSeq[u64]
+    dyn_forwards: ChunkSeq[u64],
+    // Whether the world checks `check_core` runs after an error (`seq`,
+    // `strings`, `atomics`, `arrays`) are left to the caller: the answer then
+    // carries the rows before them and `world_pending` names the reason the
+    // chain would otherwise decline.
+    defer_world: bool,
+    world_pending: ChunkSeq[u8]
 }
 
 fn diags_new() -> Diags {
@@ -355,7 +361,9 @@ fn diags_new() -> Diags {
         rels: ChunkSeq::new[Rel](),
         unported: false,
         unhandled: false,
-        dyn_forwards: ChunkSeq::new[u64]()
+        dyn_forwards: ChunkSeq::new[u64](),
+        defer_world: false,
+        world_pending: ChunkSeq::new[u8]()
     }
 }
 
@@ -2937,7 +2945,12 @@ fn checked_typed(
     }
     let unported = world_check_reason(in source, in a);
     if unported.len() != 0 {
-        return reason_text(in unported);
+        // Pact's passes check the module with the trait resolver, which runs
+        // no world check; only a module without one is `check_core`'s.
+        if !d.defer_world || resolving || second {
+            return reason_text(in unported);
+        }
+        d.world_pending = reason_text(in unported);
     }
     if d.unported {
         return reason_text(in REASON_MESSAGE);
@@ -3089,6 +3102,55 @@ pub fn checked_fields(in source: Str) -> CheckedFields {
     let mut d = diags_new();
     let reason = checked(in source, inout d);
     fields_of(sink reason, in d)
+}
+
+// What `checked_fields_deferred` answers.
+pub enum DeferredFields {
+    // `checked_fields`' answer: nothing is left to the caller.
+    Complete(CheckedFields),
+    // The rows before the world checks (count and bytes, as `Fields`), and
+    // the reason `checked_fields` declines with: the caller appends the rows
+    // of `seq`, `strings`, `atomics` and `arrays` `check_world`, or declines.
+    WorldPending(u64, ChunkSeq[u8], ChunkSeq[u8])
+}
+
+// `checked_fields`, but a source whose world checks may add rows after the
+// errors answers `WorldPending` instead of declining.
+pub fn checked_fields_deferred(in source: Str) -> DeferredFields {
+    let mut d = diags_new();
+    d.defer_world = true;
+    let reason = checked(in source, inout d);
+    deferred_of(sink reason, sink d)
+}
+
+// `checked_fields_deferred` over the module `a` the caller lowered.
+pub fn checked_fields_of_deferred(in source: Str, in a: Ast) -> DeferredFields {
+    let mut d = diags_new();
+    d.defer_world = true;
+    let reason = checked_package(in source, in a, inout d);
+    deferred_of(sink reason, sink d)
+}
+
+fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {
+    let pending = d.world_pending.len() != 0;
+    let why = copy_text(in d.world_pending.as_slice());
+    match fields_of(sink reason, in d) {
+        CheckedFields::Fields(count, bytes) => {
+            if pending {
+                DeferredFields::WorldPending(count, bytes, why)
+            } else {
+                DeferredFields::Complete(CheckedFields::Fields(count, bytes))
+            }
+        },
+        CheckedFields::Declined(why_not) =>
+            DeferredFields::Complete(CheckedFields::Declined(why_not)),
+    }
+}
+
+fn copy_text(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
 }
 
 // `checked_fields` over the module `a` the caller lowered (a package
