@@ -2995,6 +2995,11 @@ pub const BODY_PARAM_ENUM: u64 = 10;
 // A pinned buffer (`Pinned[T]`): its sequence's `(data, len)`, which C may
 // keep after the call.
 pub const BODY_PARAM_PINNED: u64 = 11;
+// Or-ed into the form of the first variadic parameter of a call on an Apple
+// target: Apple arm64 passes variadic arguments on the stack, so the call
+// fills the integer argument registers the fixed words leave with zero words
+// first (`sys::Variadic`, `Codegen::foreign_perform`).
+pub const BODY_PARAM_VARIADIC_FIRST: u64 = 256;
 pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
@@ -3269,8 +3274,8 @@ fn effect_lib(in state: S, eff_name: u32) -> u64 {
 // a scalar word per parameter and for the result, then how it reads the
 // OS error code (BODY_ERRNO_NONE, or `os_error`, `body_os_error` of the
 // target, for an `errno` import); or BODY_CALL_OTHER for a call the body
-// plans leave to the walk (a variadic one when `apple`, `body_apple` of
-// the target).
+// plans leave to the walk (a variadic call of a callback type when `apple`,
+// `body_apple` of the target).
 pub fn body_call(
     inout state: S,
     eff_name: u32,
@@ -3320,10 +3325,15 @@ pub fn body_call(
     );
     words.push(func.param_count);
     // Apple targets pass variadic arguments on the stack, after zero
-    // padding words; elsewhere a variadic call is a fixed one.
-    let mut plain = lib_row.handler == H_DIRECT && !(apple && func.has_variadic) && !func.mapped;
+    // padding words, which the call of a direct import makes (the first
+    // variadic parameter's form is marked); elsewhere a variadic call is a
+    // fixed one.
+    let mut plain = lib_row.handler == H_DIRECT
+        && !(apple && func.has_variadic && func.indirect)
+        && !func.mapped;
     let mut enums = ChunkSeq::new[u64]();
     for k in 0..func.param_count {
+        let form_at = words.len();
         let p = state.par(add(func.param_start, k));
         if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
             words.push(BODY_PARAM_SCALAR);
@@ -3385,6 +3395,10 @@ pub fn body_call(
             words.push(body_scalar(p.elem_scalar));
         } else {
             plain = false;
+        }
+        if apple && func.has_variadic && k == func.variadic_first && words.len() > form_at {
+            let form = words.try_get(form_at).unwrap_or(0);
+            let _ = words.try_set(form_at, form | BODY_PARAM_VARIADIC_FIRST);
         }
     }
     if func.result.tag == VT_UNIT {

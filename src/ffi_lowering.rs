@@ -2025,7 +2025,9 @@ pub mod plan_probe {
     /// no plan is installed or `effect` is no imported library's.
     ///
     /// A plain call has the `direct` handler, no mapping and no variadic
-    /// tail on an Apple target (elsewhere variadic words pass like fixed
+    /// tail of a callback type on an Apple target (a direct call's first
+    /// variadic parameter has [`BODY_PARAM_VARIADIC_FIRST`] or-ed into its
+    /// form there; elsewhere variadic words pass like fixed
     /// ones), a direct one no `@vesper-std/cpu` code, and a runtime-shared
     /// symbol only with the runtime's word signature (an indirect one's first parameter is the pointer's handle),
     /// its parameters are scalars, `bool`s, handles, slices, C strings
@@ -2066,9 +2068,11 @@ pub mod plan_probe {
         } else {
             BODY_CALL_DIRECT
         };
+        let apple = triple.vendor == target_lexicon::Vendor::Apple;
         let mut words = vec![call, function.parameters().len() as u64];
         let mut enums = Vec::new();
-        for p in function.parameters() {
+        for (index, p) in function.parameters().iter().enumerate() {
+            let form_at = words.len();
             match p.ty() {
                 ParameterType::Value(sys::ValueType::Scalar(s)) => {
                     words.extend([BODY_PARAM_SCALAR, scalar(*s)])
@@ -2113,6 +2117,9 @@ pub mod plan_probe {
                 } => words.extend([BODY_PARAM_SCALAR_POINTER, scalar(*s)]),
                 _ => return Some((symbol, vec![BODY_CALL_OTHER])),
             }
+            if apple && function.variadic_from() == Some(index) {
+                words[form_at] |= BODY_PARAM_VARIADIC_FIRST;
+            }
         }
         match function.result() {
             sys::ValueType::Unit => words.extend([BODY_RESULT_UNIT, 0]),
@@ -2138,11 +2145,11 @@ pub mod plan_probe {
         words.push(errno);
         words.extend(enums);
         // Apple targets pass variadic arguments on the stack, after zero
-        // padding words (`sys::Variadic`); elsewhere a variadic call is a
-        // fixed one.
-        let apple = triple.vendor == target_lexicon::Vendor::Apple;
+        // padding words (`sys::Variadic`), which a direct call makes (the
+        // first variadic parameter's form is marked); elsewhere a variadic
+        // call is a fixed one.
         let plain = plan.handler == Handler::Direct
-            && !(apple && function.variadic_from().is_some())
+            && !(apple && function.variadic_from().is_some() && function.is_indirect())
             && function.mapping_length().is_none()
             && (function.is_indirect()
                 || cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none()));
@@ -2268,6 +2275,11 @@ pub mod plan_probe {
     /// A pinned buffer (`Pinned[T]`): its sequence's `(data, len)`, C's to
     /// keep after the call.
     pub const BODY_PARAM_PINNED: u64 = 11;
+    /// Or-ed into the form of the first variadic parameter of a call on an
+    /// Apple target: Apple arm64 passes variadic arguments on the stack, so
+    /// the call fills the integer argument registers the fixed words leave
+    /// with zero words first (`sys::Variadic`, `foreign_perform`).
+    pub const BODY_PARAM_VARIADIC_FIRST: u64 = 256;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;

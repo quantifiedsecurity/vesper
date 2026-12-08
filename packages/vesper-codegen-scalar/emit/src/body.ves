@@ -934,6 +934,13 @@ const FOREIGN_PARAM_PACKED_U32: u64 = 9;
 const FOREIGN_PARAM_ENUM: u64 = 10;
 // A pinned buffer: its sequence's `(data, len)`.
 const FOREIGN_PARAM_PINNED: u64 = 11;
+// Or-ed into the first variadic parameter's form on an Apple target
+// (`BODY_PARAM_VARIADIC_FIRST`), over the form's own bits.
+const FOREIGN_PARAM_VARIADIC_FIRST: u64 = 256;
+const FOREIGN_PARAM_FORM_MASK: u64 = 255;
+// AArch64's integer argument registers, x0 to x7: the words Apple's variadic
+// arguments skip before they land on the stack.
+const ARM64_INTEGER_ARGUMENT_REGISTERS: u64 = 8;
 
 copy struct PackedU32Argument {
     native: Value,
@@ -2583,6 +2590,10 @@ impl Body {
         let mut packed = ChunkSeq::new[PackedU32Argument]();
         let nargs = w.next();
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        // Where an Apple target's zero words go among the arguments, and how
+        // many (`FOREIGN_PARAM_VARIADIC_FIRST`).
+        let mut pad_at: u64 = 0;
+        let mut pad_count: u64 = 0;
         let mut ti: u64 = 0;
         for k in 0..nargs {
             // Argument `k`'s value is operand `k` (`ir_inline::operands`),
@@ -2745,8 +2756,21 @@ impl Body {
                 let raw = self.use_local(inout b, l);
                 body_coerce(inout b, raw, read, self.optimize)
             };
-            let form = w.next();
+            let marked_form = w.next();
+            let form = marked_form & FOREIGN_PARAM_FORM_MASK;
             let scalar = w.next();
+            if (marked_form & FOREIGN_PARAM_VARIADIC_FIRST) != 0 {
+                // Apple arm64 passes variadic arguments on the stack: zero
+                // words fill the integer argument registers the fixed
+                // words leave (`sys::Variadic`), right before this one.
+                pad_at = args.len();
+                if pad_at < ARM64_INTEGER_ARGUMENT_REGISTERS {
+                    pad_count = wrapping_sub(ARM64_INTEGER_ARGUMENT_REGISTERS, pad_at);
+                }
+                for _ in 0..pad_count {
+                    sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                }
+            }
             if form == FOREIGN_PARAM_SLICE
                 || form == FOREIGN_PARAM_CSTR
                 || form == FOREIGN_PARAM_CSTR_LIST
@@ -2859,6 +2883,25 @@ impl Body {
                 };
                 args.push(narrowed.id);
             }
+        }
+        if pad_count != 0 {
+            // The zero words are made after every argument is, and each is
+            // inserted at the same place, so the last made comes first
+            // (`foreign_perform`).
+            let mut zeros: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for _ in 0..pad_count {
+                zeros.push(ins_iconst(inout b, ty_i64(), 0).id);
+            }
+            let mut padded: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for j in 0..args.len() {
+                if j == pad_at {
+                    for z in 0..pad_count {
+                        padded.push(at32(in zeros, wrapping_sub(wrapping_sub(pad_count, 1), z)));
+                    }
+                }
+                padded.push(at32(in args, j));
+            }
+            args = padded;
         }
         let result = w.next();
         let mut scalar: u64 = 0;
