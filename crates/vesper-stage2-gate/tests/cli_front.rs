@@ -114,6 +114,9 @@ const OPTION_CASES: &[&[&str]] = &[
     &["verify", "--refute", "x.ves"],
     &["verify", "--refute", "--help"],
     &["verify", "x.ves", "--refute", "--fuel", "10"],
+    &["check", "x.ves", "--tee"],
+    &["emit", "x.ves", "--emit", "object", "--tee"],
+    &["build", "--lib", "x.ves", "--tee"],
 ];
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
@@ -226,6 +229,10 @@ const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
 const MIN_BPF_ANSWERS: usize = 3;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
+/// A package with `.vsys` imports: `build --tee` refuses it as the shipped
+/// compiler does (a link and a measurement cannot run under WASI, so the
+/// refusals are what the gate compares, #6619).
+const VSYS_PACKAGE: &str = "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// The programs `build --codegen verified` compiles (#6558, slice D): the
@@ -551,6 +558,43 @@ fn check_export_refusals(cli: &Compiler, exe: &Path, dir: &Path) {
     assert!(
         answered >= MIN_EXPORT_REFUSALS,
         "only {answered} export refusals answered"
+    );
+}
+
+/// `build --tee` of a package with `.vsys` imports is refused as the shipped
+/// compiler refuses it, and builds nothing.
+fn check_tee_refusals(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let args = vec![
+        String::from("build"),
+        String::from(VSYS_PACKAGE),
+        String::from("--tee"),
+        String::from("--target"),
+        String::from(LIB_TARGET),
+        String::from("-o"),
+        dir.join("tee.out").to_string_lossy().into_owned(),
+    ];
+    let argv: Vec<_> = std::iter::once(String::from("vesper"))
+        .chain(args.iter().cloned())
+        .collect();
+    let ours = cli
+        .prepared
+        .answer(&argv, repo)
+        .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+    assert!(
+        !is_decline(&ours, &args),
+        "vesper {args:?} declined:\n{}",
+        show(&ours)
+    );
+    let theirs = reference(exe, &args, repo);
+    assert!(
+        ours == theirs,
+        "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+        show(&ours),
+        show(&theirs)
+    );
+    assert!(
+        !dir.join("tee.out").exists() && !dir.join("tee.vesper.o").exists(),
+        "a refused --tee build left files behind"
     );
 }
 
@@ -1290,6 +1334,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_tensor_programs(&cli, &exe, &repo, &dir);
         check_bpf_programs(&cli, &exe, &repo, &dir);
         check_export_refusals(&cli, &exe, &dir);
+        check_tee_refusals(&cli, &exe, &repo, &dir);
         check_verified_programs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);

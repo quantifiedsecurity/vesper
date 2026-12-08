@@ -27,15 +27,20 @@
 // the request's triple so Cranelift detects the host CPU, as Rust does
 // (@vesper/export-build `request_isa`).
 //
+// `--tee` measures the linked executable as `src/main.rs`'s `measure_tee`
+// does (`vesper-tee measure <path>`, @vesper/cli-commands), once `built
+// <path>` is printed. A package with `.vsys` imports refuses it as the Rust
+// CLI does (`vsys_commands::run`).
+//
 // Everything else `build` takes says it is not here yet: `--target bpf`,
 // `wasm32-wasip2` and the freestanding triples
 // (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
-// flags, `--tee` and `--codegen`.
+// flags and `--codegen`.
 use @vesper/driver::{
-    Args, Options, cmd_build, eq, exclusive, format_windows_linker_failed, has, item_count,
-    lib_default_name, lib_instance_directives, lib_job_checks, lib_mode, list_instance,
-    list_link_search, parse, parsed_help, parsed_ok, slot_entry, slot_input, slot_interface,
-    slot_lib_name, slot_linker, slot_output, slot_rust_binding, slot_rust_types, slot_target,
+    Args, Options, cmd_build, eq, format_windows_linker_failed, has, item_count, lib_default_name,
+    lib_instance_directives, lib_job_checks, lib_mode, list_instance, list_link_search, parse,
+    parsed_help, parsed_ok, slot_codegen, slot_entry, slot_input, slot_interface, slot_lib_name,
+    slot_linker, slot_output, slot_policy, slot_rust_binding, slot_rust_types, slot_target,
     slot_target_features, value_end, value_start, windows_link_args_nul, windows_linker_flavor,
     with_extension
 };
@@ -61,6 +66,7 @@ use @vesper/port-builder::steps::{
     request_step_tensor, request_step_shared
 };
 use @vesper/driver::cli::cli_help;
+use @vesper/cli-commands::tool::{measure_tee};
 use @vesper/driver::triple::{is_freestanding, is_windows};
 use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request_optimized,
@@ -224,7 +230,10 @@ const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
-const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen";
+const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy and --codegen";
+// `vsys_commands::run`'s refusal of the options `exclusive` names for a
+// package with `.vsys` imports.
+const VSYS_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen do not apply to packages with .vsys imports yet";
 const NOT_YET_NO_OPT: Str = "--no-opt";
 // The parked request could not be rewritten for the ISA options (`--target-features`).
 const NOT_YET_FEATURES: Str = "--target-features: the parked request did not read back";
@@ -232,6 +241,7 @@ const NOT_YET_TARGET: Str = "--target ";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
 const NOT_YET_HOST: Str = "for this host";
+const NOT_YET_TEE_PACKAGE: Str = "--tee of a build whose request is not parked";
 
 fn str_bytes(in s: Str) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1002,12 +1012,19 @@ pub fn apply_target_features(
     }
 }
 
+// The options that make `build` not take the command yet: the verifier
+// flags, the verifier policy and `--codegen` (`exclusive` of @vesper/driver
+// without `--tee`, which `build_executable` routes).
+fn untee_exclusive(in o: Options) -> bool {
+    o.verifiers != 0 || has(in o, slot_policy()) || has(in o, slot_codegen())
+}
+
 // What `build` (and `emit --emit object|clif`) does not take here yet, or
 // empty. `--no-ast-opt` and `--no-ir-opt` alone are `emit`'s: `build`
 // refuses them while the options are parsed, and the object path reads
 // only `optimize` (the IR optimizer), as it never runs the AST optimizer.
 pub fn declined(in o: Options) -> ChunkSeq[u8] {
-    if exclusive(in o) {
+    if untee_exclusive(in o) {
         return str_bytes(in NOT_YET_EXCLUSIVE);
     }
     if has(in o, slot_target()) {
@@ -1058,7 +1075,7 @@ pub fn run_build(
         // `build_single` builds it.
         return not_yet_str(in NOT_YET_FILE);
     }
-    build_executable(in o, in input.as_slice(), has_schema_steps(in input.as_slice()))
+    build_executable(in o, in input.as_slice(), has_schema_steps(in input.as_slice()), true)
 }
 
 // Whether `args` are a `vesper build` of one readable source file (not a
@@ -1093,17 +1110,19 @@ pub fn build_single(
         Option::Some(r) => r,
         Option::None => return not_yet_str(in NOT_YET_FILE),
     };
-    let status = build_executable(in o, in root.as_slice(), false);
+    let status = build_executable(in o, in root.as_slice(), false, false);
     package_remove(in root.as_slice());
     status
 }
 
 // The executable of the package at `root` for the parsed options `o`
-// (`schema`: it has schema codegen steps). The exit status.
+// (`schema`: it has schema codegen steps; `package`: it is the package the
+// user named, not the one module of a source file). The exit status.
 fn build_executable(
     in o: Options,
     in root: Slice[u8],
-    schema: bool
+    schema: bool,
+    package: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
     let entry = value(in o, slot_entry());
     if !eq(in entry.as_slice(), in ENTRY) {
@@ -1137,6 +1156,15 @@ fn build_executable(
     } else {
         park_request_optimized(in root, in triple.as_slice(), in object.as_slice(), optimized)
     };
+    // `--tee` of a package: the Rust CLI refuses it before any check when the
+    // package has `.vsys` imports, which only the link plan (parked with the
+    // request) tells here, so a build that stops before the request is not
+    // answered.
+    let tee_package = o.tee && package;
+    if tee_package && reason != OBJECT_BUILT {
+        remove_quietly(in object.as_slice());
+        return not_yet_str(in NOT_YET_TEE_PACKAGE);
+    }
     if reason == STEP_IO {
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
         m.extend(in object.as_slice());
@@ -1148,6 +1176,18 @@ fn build_executable(
         let text = parked_text(in object.as_slice());
         remove_quietly(in object.as_slice());
         return error(in text.as_slice());
+    }
+    let plan = read_plan(in object.as_slice());
+    let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
+    if o.tee && plan.len() != 0 {
+        // Package `.vsys` imports, or `.vsys` imports of a source file the
+        // Rust CLI treats otherwise.
+        remove_quietly(in object.as_slice());
+        remove_quietly(in plan_path.as_slice());
+        if package {
+            return error(in VSYS_EXCLUSIVE.as_bytes());
+        }
+        return not_yet_str(in NOT_YET_TEE_PACKAGE);
     }
     if !apply_target_features(in o, in triple.as_slice(), in object.as_slice()) {
         remove_quietly(in object.as_slice());
@@ -1164,8 +1204,6 @@ fn build_executable(
         }
         return error(in built.error.as_slice());
     }
-    let plan = read_plan(in object.as_slice());
-    let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
     let os = target_os(in triple.as_slice());
     let macos = eq(in os.as_slice(), in OS_MACOS_NAME);
     let windows_target = is_windows(in triple.as_slice());
@@ -1211,6 +1249,11 @@ fn build_executable(
     line.extend(in path.as_slice());
     line.push(NEWLINE);
     write_stdout(in line.as_slice());
+    if o.tee {
+        // `build --tee`: the executable's measurement, with this process's
+        // standard streams.
+        return wrapping_u64(measure_tee(in path.as_slice()));
+    }
     EXIT_OK
 }
 
