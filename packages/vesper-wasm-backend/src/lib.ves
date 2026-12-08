@@ -37,12 +37,28 @@ const VTABLE_PREFIX: Str = "vtable$";
 const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 // The Stage 2 heap that keeps every defined function body (site 93 when it
-// runs out): 320 MiB. The CLI's own build keeps 254 MiB of bodies (266845496
-// bytes, measured with the Lean extractor, the eBPF input and the verified
-// code generator in it), so 320 MiB leaves about 25% of headroom. The heap
-// was 192 MiB until #6558, then 256 MiB, and 128 MiB before Stage 2 outgrew
-// that (#1996).
-const DEFINE_PERM_BYTES: u64 = 335544320;
+// runs out) is sized from the plan: `DEFINE_PERM_BYTES_PER_INST` for each
+// planned instance, at least `DEFINE_PERM_FLOOR_BYTES`. What the bodies and
+// the state each round keeps took, measured (#6613): 36371128 bytes for the
+// 467 instances of packages/vesper-coma/receipt-replay-fixture (78 KiB an
+// instance, so cost is not proportional to the plan for a small program),
+// 115692392 for the 8411 of @vesper/stage2 (13755 an instance) and
+// 266862920 for the 18560 of @vesper/cli (14378 an instance). The floor is
+// the fixed 192 MiB every program but the CLI built in until #6558; above
+// 11.5K instances 17 KiB an instance leaves 18% over @vesper/cli. The fixed
+// sizes before were 128 MiB, 192 MiB, 256 MiB and 320 MiB.
+const DEFINE_PERM_BYTES_PER_INST: u64 = 17408;
+const DEFINE_PERM_FLOOR_BYTES: u64 = 201326592;
+
+// The bytes the define heap reserves for `insts` planned instances.
+fn define_perm_bytes(insts: u64) -> u64 {
+    let sized = wrapping_mul(insts, DEFINE_PERM_BYTES_PER_INST);
+    if sized < DEFINE_PERM_FLOOR_BYTES {
+        DEFINE_PERM_FLOOR_BYTES
+    } else {
+        sized
+    }
+}
 // The most 64 KiB pages a 32-bit Wasm memory can have (4 GiB).
 const MAX_MEMORY_PAGES: u64 = 65536;
 // The most pages a wide (64-bit) heap may ask for: 16 GiB.
@@ -153,10 +169,11 @@ fn compile_with_facts_core(
         }
     } else {
         let mut reserve_limits = lowerer.pre_reserve_define_all();
+        let perm_bytes = define_perm_bytes(lowerer.plan.insts.len());
         let mut d_perm_buf = ChunkSeq::new[u8]();
-        d_perm_buf.reserve(DEFINE_PERM_BYTES);
+        d_perm_buf.reserve(perm_bytes);
         let d_perm_end = stage2_heap_mark();
-        let mut d_perm = wrapping_sub(d_perm_end, DEFINE_PERM_BYTES);
+        let mut d_perm = wrapping_sub(d_perm_end, perm_bytes);
         let mut d_mark = d_perm_end;
         for i in 0..lowerer.plan.insts.len() {
             let n_mask = lowerer.ctx.names.mask_val();
@@ -731,5 +748,15 @@ pub fn wasm_backend_compile_diag_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
             r#out.push(e.site);
             r#out
         },
+    }
+}
+
+test {
+    fn test_define_perm_bytes_scales_with_instances_above_the_floor() -> bool {
+        define_perm_bytes(0) == DEFINE_PERM_FLOOR_BYTES
+            && define_perm_bytes(467) == DEFINE_PERM_FLOOR_BYTES
+            && define_perm_bytes(8411) >= 115692392
+            && define_perm_bytes(18560) == wrapping_mul(18560, DEFINE_PERM_BYTES_PER_INST)
+            && define_perm_bytes(18560) > 266862920
     }
 }
