@@ -1,0 +1,708 @@
+// `vesper forge` in the Rust-free vesper (#6623), slice 1: the stages of
+// src/forge_commands.rs `run` and of src/forge_frontend/mod.rs
+// `expand_source` that run before a macro is expanded.
+//
+//   1. the source file: a regular UTF-8 file within the byte limit, opened
+//      without following a final symbolic link (`read_regular`);
+//   2. the `--policy` file and its strict `PolicyConfig` shape;
+//   3. `validate_config`;
+//   4. the strict source macro parse (`macro_source::parse`) and the
+//      identifier length limit.
+//
+// A refusal at any of those is answered as the shipped compiler answers it:
+// for `check` the `rejected` JSON line on standard output, for every action
+// the message as the error. Whatever would go on (a source that parses, a
+// `sugar` module, a policy that does not match the strict shape) is
+// `declined`: the caller refuses it as an engine the Rust compiler still
+// owns.
+use @vesper/front::kinds::{k_lower, k_upper};
+use @vesper/front::source_macro::{macro_error_text};
+use @vesper/front::{macro_source_compiler_rows};
+use @vesper/json-doc::json::{
+    ARRAY, Doc, NONE, OBJECT, STRING, entries, entry_key, entry_value, failed, item, items, kind,
+    parse, put, put_error, put_str_of, put_string, put_u64, root, str_is
+};
+use @vesper/proof-audit::text::{put_io, utf8_valid};
+use @vesper-std/fs::{IoError, kind_file, read_nofollow_limit, symlink_metadata_path};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+// `CompileLimits::default()`.
+const MAX_SOURCE_BYTES: u64 = 131072;
+const MAX_METADATA_BYTES: u64 = 2097152;
+const MAX_IDENTIFIER_BYTES: u64 = 256;
+// `MAX_POLICY` of src/forge_commands.rs, and the metadata cap `validate_config`
+// encodes the policy against.
+const MAX_POLICY_BYTES: u64 = 65536;
+// `STAGE_WORK`: what each stage of `compile_macros` reserves.
+const STAGE_WORK: u64 = 16777216;
+// `macro_source::Limits::default()` below the three the compiler sets.
+const MAX_MACRO_TOKENS: u64 = 16384;
+const MAX_MACROS: u64 = 32;
+const MAX_FUNCTIONS: u64 = 128;
+const MAX_INVOCATIONS: u64 = 256;
+const MAX_PARAMETERS: u64 = 8;
+const MAX_DEPTH: u64 = 48;
+// `validate_config`: lengths of a package, a macro name and an effect grant,
+// and how many grants and macro policies a configuration holds.
+const MAX_PACKAGE_BYTES: u64 = 256;
+const MAX_GRANT_BYTES: u64 = 256;
+const MAX_GRANTS: u64 = 128;
+const MAX_MACRO_POLICIES: u64 = 128;
+// The rejection output and the error text keep at most this many characters.
+const POLICY_SCHEMA: Str = "vesper.forge.policy/1";
+const SOURCE_SCHEMA: Str = "vesper.forge.source/1";
+
+// The words of `macro_source_compiler_rows`: an error is three words (code,
+// start, end); a success starts with a header of eight, whose entries 1 to 6
+// count the rows of each table and entry 7 the tokens. The rows have
+// `ROW_WORDS` words each, and the token words follow them.
+const ERROR_WORDS: u64 = 3;
+const HEADER_WORDS: u64 = 8;
+const HEADER_TOKENS: u64 = 7;
+const TOKEN_KIND_BITS: u64 = 8;
+const TOKEN_KIND_MASK: u64 = 255;
+// `macro_source::ErrorKind` codes of the error words, and `Resource` base.
+const ERROR_UNSUPPORTED: u64 = 4;
+const ERROR_BUDGET: u64 = 10;
+// The error words hold no span when `start` is this.
+const NO_SPAN: u64 = 18446744073709551615;
+
+// What one run answers: standard output, the error text (empty when the run
+// succeeded), or a decline.
+pub struct ForgeRun {
+    pub declined: bool,
+    pub stdout: ChunkSeq[u8],
+    pub error: ChunkSeq[u8],
+}
+
+fn declined_run() -> ForgeRun {
+    ForgeRun { declined: true, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() }
+}
+
+// The `Stage`s of src/forge_frontend/mod.rs a rejection here names.
+copy enum Stage {
+    StageParse,
+    StageResource,
+    StageUnsupported,
+    StageConfig,
+    StageIo,
+}
+
+fn stage_name(stage: Stage) -> Str {
+    match stage {
+        Stage::StageParse => "parse",
+        Stage::StageResource => "resource",
+        Stage::StageUnsupported => "unsupported",
+        Stage::StageConfig => "config",
+        Stage::StageIo => "io",
+    }
+}
+
+// A rejected input: the stage and message, the source the digest is of (none
+// when the source was not read), and the one diagnostic a macro parse error
+// carries (`FORGE_PARSE` over a span).
+struct Rejection {
+    stage: Stage,
+    message: ChunkSeq[u8],
+    has_source: bool,
+    has_span: bool,
+    start: u64,
+    end: u64,
+}
+
+fn rejection(stage: Stage, in message: Slice[u8]) -> Rejection {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in message);
+    Rejection { stage: stage, message: text, has_source: false, has_span: false, start: 0, end: 0 }
+}
+
+// The lowercase hex BLAKE3 digest of `bytes`, as `blake3::hash(..).to_hex()`.
+fn put_hash(inout out_: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let mut hex = String::new();
+    digest_hex(blake3(in bytes), inout hex);
+    out_.extend(in hex.as_bytes());
+}
+
+// What `reject_with_origins` writes for `check`: one JSON line.
+fn put_rejected(inout out_: ChunkSeq[u8], in r: Rejection, in source: Slice[u8]) {
+    put(inout out_, in "{\"schema\":");
+    put_string(inout out_, in SOURCE_SCHEMA.as_bytes());
+    put(inout out_, in ",\"status\":\"rejected\",\"stage\":");
+    put_string(inout out_, in stage_name(r.stage).as_bytes());
+    put(inout out_, in ",\"message\":");
+    put_string(inout out_, in r.message.as_slice());
+    if r.has_source {
+        put(inout out_, in ",\"source_blake3\":\"");
+        put_hash(inout out_, in source);
+        put(inout out_, in "\"");
+    } else {
+        put(inout out_, in ",\"source_blake3\":null");
+    }
+    put(inout out_, in ",\"expanded_source\":null,\"diagnostics\":[");
+    if r.has_span {
+        put(inout out_, in "{\"code\":\"FORGE_PARSE\",\"message\":");
+        put_string(inout out_, in r.message.as_slice());
+        put(inout out_, in ",\"span\":{\"start\":");
+        put_u64(inout out_, r.start);
+        put(inout out_, in ",\"end\":");
+        put_u64(inout out_, r.end);
+        put(inout out_, in "}}");
+    }
+    put(inout out_, in "],\"source_map\":[]}\n");
+}
+
+// The run that ends in `r`: `check` writes the JSON, every action returns
+// the message as the error.
+fn rejected_run(check: bool, in r: Rejection, in source: Slice[u8]) -> ForgeRun {
+    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if check {
+        put_rejected(inout stdout, in r, in source);
+    }
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.extend(in r.message.as_slice());
+    ForgeRun { declined: false, stdout: stdout, error: error }
+}
+
+// What `read_regular` finds: the bytes, or the rejection.
+struct Read {
+    ok: bool,
+    bytes: ChunkSeq[u8],
+    rejection: Rejection,
+}
+
+fn read_failed(stage: Stage, in message: Slice[u8]) -> Read {
+    Read { ok: false, bytes: ChunkSeq::new[u8](), rejection: rejection(stage, in message) }
+}
+
+// What `read_regular`'s second step reports: the first byte of the answer.
+const READ_OK: u8 = 0;
+const READ_TOO_BIG: u8 = 1;
+const READ_IO_ERROR: u8 = 2;
+const NOT_REGULAR: Str = "source macros require a regular UTF-8 file without final symlinks";
+
+// The answer of a failed read: its tag, then the error's text.
+fn io_failure(e: IoError) -> ChunkSeq[u8] {
+    let mut answer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    answer.push(READ_IO_ERROR);
+    put_io(inout answer, e);
+    answer
+}
+
+// `read_regular` of src/forge_commands.rs: a regular file (not a final
+// symbolic link), opened without following one, at most `max` bytes, UTF-8.
+// (The handlers answer with a byte sequence: a tag and the bytes or the text.)
+fn read_regular(in path: Slice[u8], max: u64) -> Read eff [Ffi[StdFs]] {
+    let probe = handle Fail[IoError] in {
+        let meta = symlink_metadata_path(in path);
+        let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if meta.kind != kind_file() {
+            note.extend(in NOT_REGULAR.as_bytes());
+        }
+        note
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_io(inout note, e);
+            note
+        },
+    };
+    if probe.len() != 0 {
+        return read_failed(Stage::StageIo, in probe.as_slice());
+    }
+    let answer = handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path, wrapping_add(max, 1));
+        let mut tagged: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !opened.id.regular || opened.id.size > max || opened.bytes.len() > max {
+            tagged.push(READ_TOO_BIG);
+        } else {
+            tagged.push(READ_OK);
+            tagged.extend(in opened.bytes.as_slice());
+        }
+        tagged
+    } with {
+        return v => v,
+        raise(e, _) => io_failure(e),
+    };
+    let all = answer.as_slice();
+    let tag = all.try_get(0).unwrap_or(READ_IO_ERROR);
+    let body = all[1..all.len()];
+    if tag == READ_IO_ERROR {
+        return read_failed(Stage::StageIo, in body);
+    }
+    if tag == READ_TOO_BIG {
+        return read_failed(
+            Stage::StageResource,
+            in "source macro file byte limit exceeded".as_bytes()
+        );
+    }
+    if !utf8_valid(in body) {
+        return read_failed(Stage::StageIo, in "source macro files must be UTF-8".as_bytes());
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in body);
+    Read { ok: true, bytes: bytes, rejection: rejection(Stage::StageIo, in "".as_bytes()) }
+}
+
+// ------------------------------------------------------------------ policy
+
+// `validate_config`'s messages.
+const MSG_INVALID_CONFIGURATION: Str = "invalid source macro configuration";
+const MSG_INVALID_MACRO_POLICY: Str = "duplicate or invalid macro policy";
+const MSG_TOO_MANY_GRANTS: Str = "too many effect grants";
+const MSG_INVALID_GRANT: Str = "duplicate or invalid effect grant";
+const MSG_METADATA_EXCEEDED: Str = "source macro metadata exceeded";
+
+// The keys of a policy and of one macro's grant.
+const KEY_SCHEMA: Str = "schema";
+const KEY_MACRO_EMITS: Str = "macro_emits";
+const KEY_CALLER_CEILING: Str = "caller_ceiling";
+const KEY_NAME: Str = "name";
+const KEY_EFFECTS: Str = "effects";
+
+fn bytes_of(in doc: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, node);
+    text
+}
+
+// `put_string` of the string node `node`.
+fn put_node_string(inout text: ChunkSeq[u8], in doc: Doc, node: u64) {
+    let bytes = bytes_of(in doc, node);
+    put_string(inout text, in bytes.as_slice());
+}
+
+// Whether the string nodes `a` and `b` hold the same text.
+fn same_node_text(in doc: Doc, a: u64, b: u64) -> bool {
+    let left = bytes_of(in doc, a);
+    let right = bytes_of(in doc, b);
+    same_bytes(in left.as_slice(), in right.as_slice())
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// How often the object `node` has the key `key`.
+fn key_count(in doc: Doc, node: u64, in key: Str) -> u64 {
+    let mut found: u64 = 0;
+    for i in 0..entries(in doc, node) {
+        if str_is(in doc, entry_key(in doc, node, i), in key.as_bytes()) {
+            found = wrapping_add(found, 1);
+        }
+    }
+    found
+}
+
+// Whether every key of the object `node` is one of `first`, `second`, `third`
+// (the empty text names no key) and none occurs twice.
+fn keys_known(in doc: Doc, node: u64, in first: Str, in second: Str, in third: Str) -> bool {
+    for i in 0..entries(in doc, node) {
+        let key = entry_key(in doc, node, i);
+        let known = str_is(in doc, key, in first.as_bytes())
+            || str_is(in doc, key, in second.as_bytes())
+            || str_is(in doc, key, in third.as_bytes());
+        if !known {
+            return false;
+        }
+    }
+    key_count(in doc, node, in first) <= 1
+        && key_count(in doc, node, in second) <= 1
+        && key_count(in doc, node, in third) <= 1
+}
+
+// Whether `node` is an array of strings.
+fn all_strings(in doc: Doc, node: u64) -> bool {
+    if kind(in doc, node) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in doc, node) {
+        if kind(in doc, item(in doc, node, i)) != STRING {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the document has exactly the shape serde derives for
+// `PolicyConfig` (`deny_unknown_fields`, `schema` required, the lists
+// defaulted): an object of those keys once each, whose `macro_emits` are
+// objects of a `name` string and an `effects` array of strings, and whose
+// `caller_ceiling` is an array of strings. A document of any other shape is
+// left to serde's own messages, which the engine does not reproduce.
+fn strict_shape(in doc: Doc, root_id: u64) -> bool {
+    if kind(in doc, root_id) != OBJECT {
+        return false;
+    }
+    if !keys_known(in doc, root_id, in KEY_SCHEMA, in KEY_MACRO_EMITS, in KEY_CALLER_CEILING) {
+        return false;
+    }
+    let schema = key_node(in doc, root_id, in KEY_SCHEMA);
+    if schema == NONE || kind(in doc, schema) != STRING {
+        return false;
+    }
+    let ceiling = key_node(in doc, root_id, in KEY_CALLER_CEILING);
+    if ceiling != NONE && !all_strings(in doc, ceiling) {
+        return false;
+    }
+    let emits = key_node(in doc, root_id, in KEY_MACRO_EMITS);
+    if emits == NONE {
+        return true;
+    }
+    if kind(in doc, emits) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in doc, emits) {
+        let grant = item(in doc, emits, i);
+        if kind(in doc, grant) != OBJECT
+            || !keys_known(in doc, grant, in KEY_NAME, in KEY_EFFECTS, in "")
+        {
+            return false;
+        }
+        let name = key_node(in doc, grant, in KEY_NAME);
+        let effects = key_node(in doc, grant, in KEY_EFFECTS);
+        if name == NONE
+            || kind(in doc, name) != STRING
+            || effects == NONE
+            || !all_strings(in doc, effects)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The value of the key `key` of the object `node`, or NONE.
+fn key_node(in doc: Doc, node: u64, in key: Str) -> u64 {
+    for i in 0..entries(in doc, node) {
+        if str_is(in doc, entry_key(in doc, node, i), in key.as_bytes()) {
+            return entry_value(in doc, node, i);
+        }
+    }
+    NONE
+}
+
+// `validate_grants` of the array of strings `node` (NONE: an empty list):
+// the message of the first failure, or the empty text.
+fn grants_error(in doc: Doc, node: u64) -> Str {
+    let count = items(in doc, node);
+    if count > MAX_GRANTS {
+        return MSG_TOO_MANY_GRANTS;
+    }
+    for i in 0..count {
+        let name = bytes_of(in doc, item(in doc, node, i));
+        if name.len() == 0 || name.len() > MAX_GRANT_BYTES {
+            return MSG_INVALID_GRANT;
+        }
+        for j in 0..i {
+            if same_node_text(in doc, item(in doc, node, i), item(in doc, node, j)) {
+                return MSG_INVALID_GRANT;
+            }
+        }
+    }
+    ""
+}
+
+// `validate_config` over a policy of strict shape: the message of the first
+// failure, or the empty text.
+fn config_error(in doc: Doc, root_id: u64, in package: Slice[u8]) -> Str {
+    let emits = key_node(in doc, root_id, in KEY_MACRO_EMITS);
+    let ceiling = key_node(in doc, root_id, in KEY_CALLER_CEILING);
+    let schema = key_node(in doc, root_id, in KEY_SCHEMA);
+    if package.len() == 0
+        || package.len() > MAX_PACKAGE_BYTES
+        || !str_is(in doc, schema, in POLICY_SCHEMA.as_bytes())
+        || items(in doc, emits) > MAX_MACRO_POLICIES
+        || items(in doc, ceiling) > MAX_MACRO_POLICIES
+    {
+        return MSG_INVALID_CONFIGURATION;
+    }
+    for i in 0..items(in doc, emits) {
+        let grant = item(in doc, emits, i);
+        let name_node = key_node(in doc, grant, in KEY_NAME);
+        let name = bytes_of(in doc, name_node);
+        let mut duplicate = false;
+        for j in 0..i {
+            let earlier = key_node(in doc, item(in doc, emits, j), in KEY_NAME);
+            if same_node_text(in doc, name_node, earlier) {
+                duplicate = true;
+            }
+        }
+        if name.len() == 0 || name.len() > MAX_IDENTIFIER_BYTES || duplicate {
+            return MSG_INVALID_MACRO_POLICY;
+        }
+        let effects = key_node(in doc, grant, in KEY_EFFECTS);
+        if grants_error(in doc, effects).len() != 0 {
+            return grants_error(in doc, effects);
+        }
+    }
+    grants_error(in doc, ceiling)
+}
+
+// The length of the policy as serde_json writes it (`encoded_size`).
+fn encoded_policy_bytes(in doc: Doc, root_id: u64) -> u64 {
+    let emits = key_node(in doc, root_id, in KEY_MACRO_EMITS);
+    let ceiling = key_node(in doc, root_id, in KEY_CALLER_CEILING);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout text, in "{\"schema\":");
+    put_node_string(inout text, in doc, key_node(in doc, root_id, in KEY_SCHEMA));
+    put(inout text, in ",\"macro_emits\":[");
+    for i in 0..items(in doc, emits) {
+        if i != 0 {
+            text.push(COMMA);
+        }
+        let grant = item(in doc, emits, i);
+        put(inout text, in "{\"name\":");
+        put_node_string(inout text, in doc, key_node(in doc, grant, in KEY_NAME));
+        put(inout text, in ",\"effects\":");
+        put_string_list(inout text, in doc, key_node(in doc, grant, in KEY_EFFECTS));
+        put(inout text, in "}");
+    }
+    put(inout text, in "],\"caller_ceiling\":");
+    put_string_list(inout text, in doc, ceiling);
+    put(inout text, in "}");
+    text.len()
+}
+
+const COMMA: u8 = 44;
+
+fn put_string_list(inout text: ChunkSeq[u8], in doc: Doc, node: u64) {
+    text.push(OPEN_BRACKET);
+    for i in 0..items(in doc, node) {
+        if i != 0 {
+            text.push(COMMA);
+        }
+        put_node_string(inout text, in doc, item(in doc, node, i));
+    }
+    text.push(CLOSE_BRACKET);
+}
+
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+
+// What the policy stage finds: no policy was named, or it is valid and the
+// run goes on; or the run ends (a decline or a rejection).
+enum PolicyStage {
+    StageGo,
+    StageStop(ForgeRun),
+}
+
+// Whether `bytes` holds nothing but JSON whitespace.
+fn blank(in bytes: Slice[u8]) -> bool {
+    for i in 0..bytes.len() {
+        let c = bytes.try_get(i).unwrap_or(0);
+        if c != SPACE && c != NEWLINE && c != CARRIAGE_RETURN && c != TAB {
+            return false;
+        }
+    }
+    true
+}
+
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+
+// `serde_json::from_str::<PolicyConfig>` and `validate_config` of the policy
+// file `path` for `package`; `source` is what a rejection hashes.
+fn policy_stage(
+    check: bool,
+    in path: Slice[u8],
+    in package: Slice[u8],
+    in source: Slice[u8]
+) -> PolicyStage eff [Ffi[StdFs]] {
+    let read = read_regular(in path, MAX_POLICY_BYTES);
+    if !read.ok {
+        // `read_regular`'s failures are reported at the Config stage.
+        let mut r = rejection(Stage::StageConfig, in read.rejection.message.as_slice());
+        r.has_source = true;
+        return PolicyStage::StageStop(rejected_run(check, in r, in source));
+    }
+    let doc = parse(in read.bytes.as_slice());
+    if failed(in doc) {
+        // serde reports an empty document as the Value parser does; every
+        // other syntax error may be a shape error first.
+        if !blank(in read.bytes.as_slice()) {
+            return PolicyStage::StageStop(declined_run());
+        }
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_error(inout message, in doc, in read.bytes.as_slice());
+        let mut r = rejection(Stage::StageConfig, in message.as_slice());
+        r.has_source = true;
+        return PolicyStage::StageStop(rejected_run(check, in r, in source));
+    }
+    let root_id = root(in doc);
+    if !strict_shape(in doc, root_id) {
+        return PolicyStage::StageStop(declined_run());
+    }
+    let problem = config_error(in doc, root_id, in package);
+    if problem.len() != 0 {
+        let mut r = rejection(Stage::StageConfig, in problem.as_bytes());
+        r.has_source = true;
+        return PolicyStage::StageStop(rejected_run(check, in r, in source));
+    }
+    if encoded_policy_bytes(in doc, root_id) > MAX_POLICY_BYTES {
+        let mut r = rejection(Stage::StageResource, in MSG_METADATA_EXCEEDED.as_bytes());
+        r.has_source = true;
+        return PolicyStage::StageStop(rejected_run(check, in r, in source));
+    }
+    PolicyStage::StageGo
+}
+
+// --------------------------------------------------------------- the stages
+
+// What `macro_source::parse` makes of the source, as `compile_macros` reads
+// it: the run ends in a rejection, or the source parsed (and the identifier
+// limit held).
+fn parse_stage(check: bool, in source: Slice[u8]) -> PolicyStage {
+    let mut limits: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](9);
+    limits.push(MAX_SOURCE_BYTES);
+    limits.push(MAX_MACRO_TOKENS);
+    limits.push(MAX_MACROS);
+    limits.push(MAX_FUNCTIONS);
+    limits.push(MAX_INVOCATIONS);
+    limits.push(MAX_PARAMETERS);
+    limits.push(MAX_DEPTH);
+    limits.push(MAX_METADATA_BYTES);
+    limits.push(STAGE_WORK);
+    let words = macro_source_compiler_rows(in source, in limits.as_slice());
+    if words.len() == ERROR_WORDS {
+        let code = words.try_get(0).unwrap_or(0);
+        let start = words.try_get(1).unwrap_or(NO_SPAN);
+        let end = words.try_get(2).unwrap_or(NO_SPAN);
+        let stage = if code >= ERROR_BUDGET {
+            Stage::StageResource
+        } else if code == ERROR_UNSUPPORTED {
+            Stage::StageUnsupported
+        } else {
+            Stage::StageParse
+        };
+        let text = macro_error_text(code);
+        let mut r = rejection(stage, in text.as_bytes());
+        r.has_source = true;
+        if start != NO_SPAN {
+            r.has_span = true;
+            r.start = start;
+            r.end = end;
+        }
+        return PolicyStage::StageStop(rejected_run(check, in r, in source));
+    }
+    if tokens_exceed_identifier_limit(in words.as_slice(), source.len()) {
+        let mut r = rejection(Stage::StageResource, in MSG_IDENTIFIER_LIMIT.as_bytes());
+        r.has_source = true;
+        return PolicyStage::StageStop(rejected_run(check, in r, in source));
+    }
+    PolicyStage::StageGo
+}
+
+const MSG_IDENTIFIER_LIMIT: Str = "source macro identifier limit exceeded";
+
+// The table rows of a parse: the word count of each, in order (definitions,
+// parameters, functions, names, invocations, arguments).
+const DEFINITION_WORDS: u64 = 8;
+const PARAMETER_WORDS: u64 = 4;
+const FUNCTION_WORDS: u64 = 8;
+const NAME_WORDS: u64 = 2;
+const INVOCATION_WORDS: u64 = 8;
+const ARGUMENT_WORDS: u64 = 2;
+
+// Whether a lower- or upper-case identifier token of the parse is longer than
+// `max_identifier_bytes`. A token ends where the next starts (the last, at the
+// source's end).
+fn tokens_exceed_identifier_limit(in words: Slice[u64], source_len: u64) -> bool {
+    let tokens = words.try_get(HEADER_TOKENS).unwrap_or(0);
+    let mut first = HEADER_WORDS;
+    first = wrapping_add(first, wrapping_mul(words.try_get(1).unwrap_or(0), DEFINITION_WORDS));
+    first = wrapping_add(first, wrapping_mul(words.try_get(2).unwrap_or(0), PARAMETER_WORDS));
+    first = wrapping_add(first, wrapping_mul(words.try_get(3).unwrap_or(0), FUNCTION_WORDS));
+    first = wrapping_add(first, wrapping_mul(words.try_get(4).unwrap_or(0), NAME_WORDS));
+    first = wrapping_add(first, wrapping_mul(words.try_get(5).unwrap_or(0), INVOCATION_WORDS));
+    first = wrapping_add(first, wrapping_mul(words.try_get(6).unwrap_or(0), ARGUMENT_WORDS));
+    for t in 0..tokens {
+        let word = words.try_get(wrapping_add(first, t)).unwrap_or(0);
+        let token_kind = word & TOKEN_KIND_MASK;
+        if token_kind != widen_u64(k_lower()) && token_kind != widen_u64(k_upper()) {
+            continue;
+        }
+        let start = word >> TOKEN_KIND_BITS;
+        let end = match words.try_get(wrapping_add(wrapping_add(first, t), 1)) {
+            Option::Some(next) => {
+                if wrapping_add(t, 1) < tokens {
+                    next >> TOKEN_KIND_BITS
+                } else {
+                    source_len
+                }
+            },
+            Option::None => source_len,
+        };
+        if wrapping_sub(end, start) > MAX_IDENTIFIER_BYTES {
+            return true;
+        }
+    }
+    false
+}
+
+// `vesper forge ACTION INPUT [--package P] [--policy F] [--provenance F]` as
+// far as this slice answers it.
+pub fn forge_source(
+    action: u32,
+    in input: Slice[u8],
+    in package: Slice[u8],
+    has_policy: bool,
+    in policy: Slice[u8]
+) -> ForgeRun eff [Ffi[StdFs]] {
+    let check = action == ACTION_CHECK;
+    let read = read_regular(in input, MAX_SOURCE_BYTES);
+    if !read.ok {
+        return rejected_run(check, in read.rejection, in "".as_bytes());
+    }
+    let source = read.bytes.as_slice();
+    if has_policy {
+        match policy_stage(check, in policy, in package, in source) {
+            PolicyStage::StageStop(run) => {
+                return run;
+            },
+            PolicyStage::StageGo => {},
+        }
+    }
+    // The configuration of a run with no policy file is the default policy,
+    // which `validate_config` rejects only for the package.
+    if !has_policy && (package.len() == 0 || package.len() > MAX_PACKAGE_BYTES) {
+        let mut r = rejection(Stage::StageConfig, in MSG_INVALID_CONFIGURATION.as_bytes());
+        r.has_source = true;
+        return rejected_run(check, in r, in source);
+    }
+    // A module that declares sugar goes through the sugar expansion first.
+    if contains_sugar(in source) {
+        return declined_run();
+    }
+    match parse_stage(check, in source) {
+        PolicyStage::StageStop(run) => run,
+        PolicyStage::StageGo => declined_run(),
+    }
+}
+
+const ACTION_CHECK: u32 = 0;
+
+// `source.contains("sugar")`.
+fn contains_sugar(in source: Slice[u8]) -> bool {
+    let needle = "sugar".as_bytes();
+    if source.len() < needle.len() {
+        return false;
+    }
+    let last = wrapping_sub(source.len(), needle.len());
+    for at in 0..wrapping_add(last, 1) {
+        if same_bytes(in source[at..wrapping_add(at, needle.len())], in needle) {
+            return true;
+        }
+    }
+    false
+}

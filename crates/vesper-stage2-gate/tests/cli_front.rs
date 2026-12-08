@@ -16,7 +16,7 @@
 //!
 //! The cases are every single-file `.ves` source under the corpus roots
 //! (outside a package), as `check`, `check --json`, `lint` (with and without
-//! `--json`), `emit --emit cst` and
+//! `--json`), `forge check|expand|lean|migrate` (#6623), `emit --emit cst` and
 //! `emit --emit interface` (with and without `--package`),
 //! and each one with a syntax error appended. Beside them run the
 //! option and usage cases of `lint`, `forge`, `doc` and `test` ([`OPTION_CASES`],
@@ -161,13 +161,15 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
 /// 12368 once element views do (`emit --emit lean` 1024), and 12550 since `lint`
 /// of a standalone file answers when the analysis finds nothing but the field
-/// shorthand lint (#6616: 248 of the 1,074 cases).
+/// shorthand lint (#6616: 248 of the 1,074 cases), and 15199 since `forge`
+/// answers the input stages and the strict macro parse (#6623: 2,580 of the
+/// 4,296 corpus cases, with every `forge` option case).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 12560;
+const MIN_ANSWERED: usize = 15199;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -255,6 +257,19 @@ const VERIFIED_FLAG_CASES: &[&[&str]] = &[
         "mips-unknown-linux-gnu",
     ],
 ];
+/// The source a `forge` input case reads: a valid macro source, so only the
+/// input stages decide the answer.
+const FORGE_SOURCE: &str = "tests/fixtures/source_macros/keep.ves";
+/// A source the strict macro parse refuses (an attribute is outside the Tier 1
+/// profile), with a span.
+const FORGE_UNSUPPORTED_SOURCE: &str = "#[inline]\nfn main() -> i64 { 1 }\n";
+/// An identifier longer than the identifier limit (256 bytes).
+const FORGE_LONG_IDENTIFIER: usize = 300;
+/// The most bytes a source or policy file may hold, and one more.
+const FORGE_MAX_SOURCE_BYTES: usize = 131072;
+const FORGE_MAX_POLICY_BYTES: usize = 65536;
+/// Input cases the Rust-free `vesper forge` must answer (not decline).
+const MIN_FORGE_INPUT_ANSWERS: usize = 150;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The reference compiler already built by the scheduled bootstrap job.
@@ -268,6 +283,10 @@ fn commands(path: &str) -> Vec<Vec<String>> {
         s(&["check", path, "--json"]),
         s(&["lint", path]),
         s(&["lint", "--json", path]),
+        s(&["forge", "check", path]),
+        s(&["forge", "expand", path]),
+        s(&["forge", "lean", path]),
+        s(&["forge", "migrate", path]),
         s(&["emit", path, "--emit", "cst"]),
         s(&["emit", path, "--emit", "hir"]),
         s(&["emit", path, "--emit", "hir", "--no-ast-opt"]),
@@ -564,6 +583,210 @@ fn check_export_refusals(cli: &Compiler, exe: &Path, dir: &Path) {
     assert!(
         answered >= MIN_EXPORT_REFUSALS,
         "only {answered} export refusals answered"
+    );
+}
+
+/// The policy files `forge` reads, by name.
+fn forge_policies(dir: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let valid = r#"{"schema":"vesper.forge.policy/1","macro_emits":[{"name":"keep","effects":["Fail"]}],"caller_ceiling":["Fail"]}"#;
+    let many = |what: &str, n: usize| -> String {
+        let names: Vec<String> = (0..n).map(|i| format!("\"e{i}\"")).collect();
+        match what {
+            "ceiling" => format!(
+                r#"{{"schema":"vesper.forge.policy/1","caller_ceiling":[{}]}}"#,
+                names.join(",")
+            ),
+            _ => format!(
+                r#"{{"schema":"vesper.forge.policy/1","macro_emits":[{{"name":"m","effects":[{}]}}]}}"#,
+                names.join(",")
+            ),
+        }
+    };
+    let macros: Vec<String> = (0..129)
+        .map(|i| format!(r#"{{"name":"m{i}","effects":[]}}"#))
+        .collect();
+    let long = "x".repeat(FORGE_LONG_IDENTIFIER);
+    let texts: Vec<(&str, String)> = vec![
+        ("valid", valid.into()),
+        ("minimal", r#"{"schema":"vesper.forge.policy/1"}"#.into()),
+        ("spaced", "  {\n \"schema\" : \"vesper.forge.policy/1\" \n}\n".into()),
+        ("schema", r#"{"schema":"other"}"#.into()),
+        ("empty", String::new()),
+        ("blank", " \n\t\n".into()),
+        ("broken", r#"{"schema":"#.into()),
+        ("unknown", r#"{"schema":"vesper.forge.policy/1","x":1}"#.into()),
+        ("missing", "{}".into()),
+        ("typed", r#"{"schema":1}"#.into()),
+        ("dup_field", r#"{"schema":"vesper.forge.policy/1","schema":"vesper.forge.policy/1"}"#.into()),
+        (
+            "dup_macro",
+            r#"{"schema":"vesper.forge.policy/1","macro_emits":[{"name":"a","effects":[]},{"name":"a","effects":[]}]}"#.into(),
+        ),
+        (
+            "empty_macro",
+            r#"{"schema":"vesper.forge.policy/1","macro_emits":[{"name":"","effects":[]}]}"#.into(),
+        ),
+        (
+            "long_macro",
+            format!(r#"{{"schema":"vesper.forge.policy/1","macro_emits":[{{"name":"{long}","effects":[]}}]}}"#),
+        ),
+        (
+            "dup_grant",
+            r#"{"schema":"vesper.forge.policy/1","caller_ceiling":["Fail","Fail"]}"#.into(),
+        ),
+        (
+            "empty_grant",
+            r#"{"schema":"vesper.forge.policy/1","caller_ceiling":[""]}"#.into(),
+        ),
+        (
+            "macro_dup_grant",
+            r#"{"schema":"vesper.forge.policy/1","macro_emits":[{"name":"a","effects":["E","E"]}]}"#.into(),
+        ),
+        ("many_ceiling", many("ceiling", 129)),
+        ("many_effects", many("effects", 129)),
+        ("many_macros", format!(r#"{{"schema":"vesper.forge.policy/1","macro_emits":[{}]}}"#, macros.join(","))),
+        (
+            "escaped",
+            r#"{"schema":"vesper.forge.policy/1","caller_ceiling":["a\u00e9\n"]}"#.into(),
+        ),
+        ("array", "[]".into()),
+        ("string", "\"x\"".into()),
+    ];
+    let mut out = Vec::new();
+    for (name, text) in texts {
+        let path = dir.join(format!("policy_{name}.json"));
+        std::fs::write(&path, text).unwrap();
+        out.push((name.to_string(), path));
+    }
+    let oversized = dir.join("policy_oversized.json");
+    std::fs::write(
+        &oversized,
+        format!(
+            r#"{{"schema":"vesper.forge.policy/1","caller_ceiling":["{}"]}}"#,
+            "x".repeat(FORGE_MAX_POLICY_BYTES)
+        ),
+    )
+    .unwrap();
+    out.push(("oversized".into(), oversized));
+    let bad_utf8 = dir.join("policy_utf8.json");
+    std::fs::write(&bad_utf8, [b'{', 0xff, b'}']).unwrap();
+    out.push(("utf8".into(), bad_utf8));
+    out
+}
+
+/// The arguments of every `forge` input case, run in `dir` (the paths are
+/// relative to it, or absolute).
+fn forge_input_cases(repo: &Path, dir: &Path) -> Vec<Vec<String>> {
+    let source = repo.join(FORGE_SOURCE).to_string_lossy().into_owned();
+    let write = |name: &str, bytes: &[u8]| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let unsupported = write("unsupported.ves", FORGE_UNSUPPORTED_SOURCE.as_bytes());
+    let empty = write("empty.ves", b"");
+    let utf8 = write("utf8.ves", &[b'f', b'n', b' ', 0xff]);
+    let long_ident = write(
+        "long_ident.ves",
+        format!(
+            "fn {}() -> i64 {{ 1 }}\n",
+            "a".repeat(FORGE_LONG_IDENTIFIER)
+        )
+        .as_bytes(),
+    );
+    let limit = write("limit.ves", " ".repeat(FORGE_MAX_SOURCE_BYTES).as_bytes());
+    let over = write(
+        "over.ves",
+        " ".repeat(FORGE_MAX_SOURCE_BYTES + 1).as_bytes(),
+    );
+    let sugar = write(
+        "sugar.ves",
+        b"sugar s: call { rule (s!()) => {1} }\nfn main() -> i64 { 1 }\n",
+    );
+    let directory = dir.to_string_lossy().into_owned();
+    let missing = dir.join("missing.ves").to_string_lossy().into_owned();
+    let link = dir.join("link.ves");
+    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    let link = link.to_string_lossy().into_owned();
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    let mut add = |action: &str, rest: &[&str]| {
+        let mut args = vec![String::from("forge"), String::from(action)];
+        args.extend(rest.iter().map(|a| a.to_string()));
+        cases.push(args);
+    };
+    for action in ["check", "expand", "lean", "migrate"] {
+        for input in [
+            &unsupported,
+            &empty,
+            &utf8,
+            &long_ident,
+            &limit,
+            &over,
+            &sugar,
+            &directory,
+            &missing,
+            &link,
+            &source,
+        ] {
+            add(action, &[input]);
+        }
+        add(action, &[&source, "--package", ""]);
+        add(action, &[&unsupported, "--package", ""]);
+        add(action, &[&source, "--package", &"p".repeat(256)]);
+        add(action, &[&source, "--package", "@demo/forged"]);
+        add(action, &[&unsupported, "--package", "@demo/forged"]);
+        for (_, policy) in forge_policies(dir) {
+            let policy = policy.to_string_lossy().into_owned();
+            add(action, &[&source, "--policy", &policy]);
+            add(action, &[&unsupported, "--policy", &policy]);
+        }
+        add(action, &[&source, "--policy", &missing]);
+        add(action, &[&source, "--policy", &directory]);
+        add(action, &[&missing, "--policy", &missing]);
+    }
+    cases
+}
+
+/// `forge` of the input-stage cases answers as the shipped compiler does, or
+/// declines.
+fn check_forge_inputs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let work = dir.join("forge-inputs");
+    std::fs::create_dir_all(&work).unwrap();
+    let (mut answered, mut declined, mut shown) = (0usize, 0usize, Vec::new());
+    for args in forge_input_cases(repo, &work) {
+        let argv: Vec<_> = std::iter::once(String::from("vesper"))
+            .chain(args.iter().cloned())
+            .collect();
+        let ours = cli
+            .prepared
+            .answer(&argv, repo)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            declined += 1;
+            continue;
+        }
+        answered += 1;
+        let theirs = reference(exe, &args, repo);
+        if ours != theirs && shown.len() < MAX_SHOWN {
+            shown.push(format!(
+                "vesper {}\n=== ours\n{}=== shipped\n{}",
+                args.join(" "),
+                show(&ours),
+                show(&theirs)
+            ));
+        }
+    }
+    eprintln!("forge inputs: {answered} answered, {declined} declined");
+    assert!(
+        shown.is_empty(),
+        "forge input answers differ from the shipped compiler:\n{}",
+        shown.join("\n")
+    );
+    assert!(
+        answered >= MIN_FORGE_INPUT_ANSWERS,
+        "only {answered} forge input cases answered"
     );
 }
 
@@ -1466,6 +1689,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_export_refusals(&cli, &exe, &dir);
         check_tee_refusals(&cli, &exe, &repo, &dir);
         check_verified_programs(&cli, &exe, &repo, &dir);
+        check_forge_inputs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
