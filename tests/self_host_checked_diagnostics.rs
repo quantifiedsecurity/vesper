@@ -523,8 +523,118 @@ fn shared_slice_loops_borrow_the_iterable() {
     );
     assert_eq!(
         vesper_fields(changes_length),
-        Err("skipped-function".into())
+        Err("ownership-loop-place".into())
     );
+}
+
+/// `for x in v` over a `ChunkSeq` place of copy elements iterates it by
+/// index without moving it. Each case is (body, Rust accepts it): an
+/// accepted source must certify, a rejected one must match Rust or decline.
+const SEQ_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(in v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); v.push(2); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } for y in v { t = wrapping_add(t, y); } t }",
+        true,
+    ),
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let w = v; let mut t: u64 = 0; for x in w { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for _ in v { t = wrapping_add(t, 1); } t }",
+        true,
+    ),
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } let w = v; wrapping_add(t, widen_u64(w.len())) }",
+        true,
+    ),
+    // The body reads the place: Rust accepts it, the proof declines.
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, wrapping_add(x, widen_u64(v.len()))); } t }",
+        false,
+    ),
+    // The body writes, lends `inout` or moves the iterated place (E0301).
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { let w = v; t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    (
+        "fn take(sink v: ChunkSeq[u64]) {}\nfn grow(v: ChunkSeq[u64]) { for x in v { take(v); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v { v.clear(); } }",
+        false,
+    ),
+    // The sequence moved before the loop (E0303).
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let w = v; let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(w.len())) }",
+        false,
+    ),
+    // The sequence moved after the loop, then used (E0303).
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } let w = v; wrapping_add(t, widen_u64(v.len()) + widen_u64(w.len())) }",
+        false,
+    ),
+    // Non-copy elements bind an element view (not typed yet).
+    (
+        "fn total(v: ChunkSeq[String]) -> u64 { let mut t: u64 = 0; for s in v { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    // A tuple pattern over a place of copy elements.
+    (
+        "fn total(v: ChunkSeq[(u64, u64)]) -> u64 { let mut t: u64 = 0; for (a, b) in v { t = wrapping_add(t, wrapping_add(a, b)); } t }",
+        false,
+    ),
+];
+
+const MIN_SEQ_FOR_CERTIFIED: usize = 5;
+
+#[test]
+fn sequence_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in SEQ_FOR_SOURCES.iter().enumerate() {
+        let name = format!("seq for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("sequence for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_SEQ_FOR_CERTIFIED, "{certified} certified");
 }
 
 #[test]
