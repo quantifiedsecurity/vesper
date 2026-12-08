@@ -1,0 +1,50 @@
+// `vesper ebpf check`, with `--load` (`src/ebpf_commands.rs`, #6620):
+// @vesper/cli-commands parses the command line, reads the program and
+// prints @vesper/ebpf-check's report (#2906), and @vesper/ebpf-load loads
+// the program into the kernel (#2833), applying CO-RE relocations and kfunc
+// ids against the running kernel's BTF and building the program BTF a
+// callback needs. This is the hybrid's @vesper/driver-commands ebpf.ves
+// over the same two packages; on wasm32-wasip2 the load refuses.
+use @vesper/driver::{Args};
+use @vesper/ebpf-load::{load as kernel_load};
+use @vesper/cli-commands::ebpf::{ebpf_request, ebpf_report, read_program, read_error};
+use @vesper/cli-commands::{PrintFailed, print, fail, stdout_stream};
+
+// The report on stdout, then the kernel load when `--load` asked for it.
+fn ebpf_check(
+    in path: Slice[u8],
+    load: bool,
+    disassemble: bool,
+    budget: u64
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[EbpfSys], Fail[PrintFailed]] {
+    let read = read_program(in path);
+    if !read.ok {
+        return read_error(in path, in read.error.as_slice());
+    }
+    let checked = ebpf_report(in path, in read.bytes.as_slice(), disassemble, budget);
+    if checked.error.len() != 0 || !load {
+        return checked.error;
+    }
+    let loaded = kernel_load(in checked.prog);
+    print(stdout_stream(), in loaded.print.as_slice());
+    loaded.error
+}
+
+pub fn run_ebpf(
+    in args: Args
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[EbpfSys], Fail[PrintFailed]] {
+    let request = ebpf_request(in args);
+    if request.done {
+        return request.code;
+    }
+    let err = ebpf_check(
+        in request.input.as_slice(),
+        request.load,
+        request.disassemble,
+        request.budget
+    );
+    if err.len() == 0 {
+        return 0;
+    }
+    fail(in err.as_slice())
+}

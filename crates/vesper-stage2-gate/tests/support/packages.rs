@@ -579,7 +579,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-ebpf-load",
-        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 declines every load)",
+        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES and inside the Rust-free `vesper` (vesper-cli, #6620); src-wasip2 declines every load",
     ),
     (
         "vesper-export-build",

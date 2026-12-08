@@ -384,6 +384,57 @@ fn stage2_executables_match_rust() {
     );
 }
 
+/// Programs of `vesper ebpf check --load`: raw instruction slots as
+/// 16 hex digits in memory byte order (`r0 = 0; exit`, and `exit` alone,
+/// which the pre-flight verifier rejects for the unset `r0`).
+const EBPF_LOAD_PROGRAMS: &[(&str, &str)] = &[
+    ("accepted.hex", "b700000000000000\n9500000000000000\n"),
+    ("rejected.hex", "9500000000000000\n"),
+    ("malformed.hex", "b7000000\n"),
+];
+/// The options after each program: the listing, a stack budget the report
+/// must honor, and the options in either order.
+const EBPF_LOAD_ARGUMENTS: &[&[&str]] = &[
+    &["--load"],
+    &["--load", "--disassemble"],
+    &["--load", "--stack-budget", "8"],
+    &["--stack-budget", "8", "--load"],
+];
+
+/// `vesper ebpf check --load` (#6620): the native Rust-free `vesper` loads
+/// into the running kernel through `@vesper/ebpf-load`, or reports that
+/// `bpf(2)` is unavailable, as the Rust compiler's `kernel_load` does.
+fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("ebpf-load");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for (name, text) in EBPF_LOAD_PROGRAMS {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        for arguments in EBPF_LOAD_ARGUMENTS {
+            let mut case = vec!["ebpf".to_string(), "check".to_string(), path.clone()];
+            case.extend(arguments.iter().map(|a| a.to_string()));
+            cases.push(case);
+        }
+    }
+    cases.push(
+        ["ebpf", "check", "--load", "missing.hex"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+    );
+    for case in &cases {
+        let ours = run(Command::new(exe).args(case).current_dir(&dir)).unwrap();
+        let theirs = run(Command::new(compiler).args(case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+    }
+}
+
 /// The sources of `vesper verify --extract` (#6621): a program with a
 /// contract, a program with structs and its Lean proofs, and a source the
 /// Vesper front end faults (declined, not compared).
@@ -819,6 +870,7 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {command} answers differently for the hello package"
         );
     }
+    check_ebpf_load(&exe, &compiler, scratch);
     check_verify_extract(&exe, &compiler, scratch);
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
