@@ -29,7 +29,8 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-data::{pack_text};
 use self::state::{
     Binding, St, at32, at64, at8, intern_str, join_path, kind_model, kind_value, emit, err, hi, inc,
-    kind_has, kind_sugar, lo, n32, none, pair, push_sym, put, put_decimal, put_sym, st_new, w
+    kind_has, kind_sugar, lo, n32, no_help, none, pair, push_sym, put, put_decimal, put_sym, st_new,
+    w
 };
 use self::load::{
     adt_at, back, begin_module, collect_all, collect_all_bytes, decode, decode_bytes,
@@ -874,6 +875,78 @@ pub fn append_parse_diagnostics(in assembly: Assembly, inout detail: ChunkSeq[u8
         detail.push(DIAGNOSTIC_NEWLINE);
         message = end;
     }
+}
+
+/// Replaces the parse diagnostics of `module` with the one `code` error over
+/// `start..end` of its file saying `message`, at the place of the module's
+/// first (`ModuleSugar::discover` keeps only the legacy macro error of a
+/// module that has one).
+pub fn assembly_replace_parse_diagnostics(
+    inout assembly: Assembly,
+    module: u32,
+    code: u64,
+    start: u64,
+    end: u64,
+    in message: Slice[u8]
+) {
+    let file = w(at32(in assembly.loader.mod_file, w(module)));
+    let (rows, text, dropped) = replaced_parse_diagnostics(
+        in assembly.loader,
+        file,
+        code,
+        start,
+        end,
+        in message
+    );
+    assembly.loader.parse_diag_rows = rows;
+    assembly.loader.parse_diag_text = text;
+    assembly
+        .loader
+        .parse_errors = wrapping_add(wrapping_sub(assembly.loader.parse_errors, dropped), 1);
+}
+
+// The parse diagnostic rows and texts of `loader` with the rows of `file`
+// replaced by one, and how many it dropped.
+fn replaced_parse_diagnostics(
+    in loader: St,
+    file: u64,
+    code: u64,
+    start: u64,
+    end: u64,
+    in message: Slice[u8]
+) -> (ChunkSeq[u64], ChunkSeq[u8], u64) {
+    let count = loader.parse_diag_rows.len() / DIAGNOSTIC_ROW_WORDS;
+    let messages = loader.parse_diag_text.as_slice();
+    let mut rows = ChunkSeq::new[u64]();
+    let mut text = ChunkSeq::new[u8]();
+    let mut dropped: u64 = 0;
+    let mut placed = false;
+    let mut at: u64 = 0;
+    for index in 0..count {
+        let row = index *% DIAGNOSTIC_ROW_WORDS;
+        let size = at64(in loader.parse_diag_rows, row +% PARSE_MESSAGE_SIZE_OFFSET);
+        let next = at +% size;
+        if at64(in loader.parse_diag_rows, row) == file {
+            dropped = wrapping_add(dropped, 1);
+            if !placed {
+                placed = true;
+                rows.push(file);
+                rows.push(code);
+                rows.push(start);
+                rows.push(end);
+                rows.push(message.len());
+                rows.push(no_help());
+                text.extend(message);
+            }
+        } else {
+            for k in 0..DIAGNOSTIC_ROW_WORDS {
+                rows.push(at64(in loader.parse_diag_rows, row +% k));
+            }
+            text.extend(messages[at..next]);
+        }
+        at = next;
+    }
+    (rows, text, dropped)
 }
 
 /// The modules whose parse has diagnostics, in module order.

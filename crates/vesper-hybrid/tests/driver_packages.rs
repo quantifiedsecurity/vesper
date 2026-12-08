@@ -593,3 +593,116 @@ fn manifest_syntax_errors_match_the_default_compiler() {
     let _ = std::fs::remove_dir_all(&base);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// The files of a package: relative path and text.
+type Files = Vec<(&'static str, String)>;
+
+/// A legacy `macro` in a module whose parse failed: `vesper check` prints only
+/// the migration error over the macro's keyword (`ModuleSugar::discover`) and
+/// expands none of the module's sugar, as the default compiler does, with the
+/// graph read in Vesper (none handed back), for the root package, for a
+/// dependency, beside imported sugar and beside another module's own syntax
+/// error.
+#[test]
+fn legacy_macros_match_the_default_compiler() {
+    const MACRO: &str =
+        "macro keep($value: expr) -> expr {\n    quote {\n        $value\n    }\n}\n";
+    const SUGAR: &str = "pub sugar twice: call {\n    rule (twice!($value:expr_syntax)) => {\n        wrapping_add($value, $value)\n    }\n}\n";
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let base = std::env::temp_dir().join(format!("vesper-legacy-macro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let manifest = |name: &str, dependency: bool| {
+        let mut text =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+        if dependency {
+            text.push_str(
+                "\n[dependencies]\n\"@macro/dep\" = { version = \"0.1\", path = \"dep\" }\n",
+            );
+        }
+        text
+    };
+    let main = format!("{MACRO}\nfn main() -> u64 {{\n    keep!(21)\n}}\n");
+    let main_with_sugar = format!(
+        "use self::helpers::{{twice}};\n\n{MACRO}\nfn main() -> u64 {{\n    keep!(twice!(21))\n}}\n"
+    );
+    let own_sugar = format!("{SUGAR}\n{MACRO}\nfn main() -> u64 {{\n    twice!(21)\n}}\n");
+    // (name, root files, dependency files)
+    let cases: [(&str, Files, Files); 5] = [
+        ("plain", vec![("src/main.ves", main.clone())], vec![]),
+        (
+            "imported_sugar",
+            vec![
+                ("src/main.ves", main_with_sugar),
+                ("src/helpers.ves", SUGAR.to_owned()),
+            ],
+            vec![],
+        ),
+        ("own_sugar", vec![("src/main.ves", own_sugar)], vec![]),
+        (
+            "other_module_error",
+            vec![
+                (
+                    "src/main.ves",
+                    format!(
+                        "use self::helpers::{{one}};\n\n{MACRO}\nfn main() -> u64 {{\n    one()\n}}\n"
+                    ),
+                ),
+                (
+                    "src/helpers.ves",
+                    "pub fn one( -> u64 {\n    1\n}\n".to_owned(),
+                ),
+            ],
+            vec![],
+        ),
+        (
+            "dependency",
+            vec![("src/lib.ves", LIB_SOURCE.to_owned())],
+            vec![(
+                "src/lib.ves",
+                format!("{MACRO}\npub fn one() -> u64 {{\n    1\n}}\n"),
+            )],
+        ),
+    ];
+    let mut mismatches = vec![];
+    for (name, root, dependency) in cases {
+        let package = base.join(name);
+        let dep = package.join("dep");
+        let has_dependency = !dependency.is_empty();
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            package.join("Loom.toml"),
+            manifest("@macro/user", has_dependency),
+        )
+        .unwrap();
+        for (path, text) in &root {
+            std::fs::write(package.join(path), text).unwrap();
+        }
+        if has_dependency {
+            std::fs::create_dir_all(dep.join("src")).unwrap();
+            std::fs::write(dep.join("Loom.toml"), manifest("@macro/dep", false)).unwrap();
+            for (path, text) in &dependency {
+                std::fs::write(dep.join(path), text).unwrap();
+            }
+        }
+        let argv = ["check", name];
+        let d = run(&default, &base, &argv, None);
+        let h = run(&hybrid, &base, &argv, Some("time"));
+        let (report, stderr) = split_report(&h.stderr);
+        if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
+            mismatches.push(format!(
+                "{name}: default {:?} {:?}, hybrid {:?} {:?}",
+                d.status.code(),
+                String::from_utf8_lossy(&d.stderr),
+                h.status.code(),
+                String::from_utf8_lossy(&stderr)
+            ));
+        }
+        let (_, back) = read(&report);
+        if !report.contains("vesper-hybrid: load read ") || back != 0 {
+            mismatches.push(format!("{name}: the graph was handed back to Rust"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

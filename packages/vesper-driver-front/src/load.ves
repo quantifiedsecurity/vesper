@@ -51,11 +51,12 @@ use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes, push_decimal
 use self::lossy::lossy;
 // The parse errors of a graph with manifest errors, and the sugar regions
 // of an expanded graph.
+use self::front::{MACRO_CODE_NUMBER, MACRO_KEYWORD, MACRO_MESSAGE, macro_start};
 use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_origins};
 // The sugar of a graph whose modules do not all parse (#2529).
 use @vesper/check-names-packages::{
     Assembly, assembly_begin_tests_bytes, assembly_failed_modules, assembly_parse_errors,
-    resolve_sugar_imports_bytes
+    assembly_replace_parse_diagnostics, resolve_sugar_imports_bytes
 };
 use @vesper/sugar::{sugar_expand_scoped_words};
 use @vesper/sugar::driver::{inspect_module_sugars};
@@ -2268,7 +2269,11 @@ fn discover_sugar(inout l: Ld, inout g: Sg, in failed: ChunkSeq[u32]) -> bool {
             Option::Some(v) => v,
             Option::None => continue,
         };
-        if !surface.has_sugar {
+        // A module with a legacy `macro` reports only that migration error
+        // and is not expanded (`ModuleSugar::discover`).
+        if !surface.has_sugar
+            || macro_start(in source.as_slice(), module_tests(in l, m)).is_some()
+        {
             continue;
         }
         let first_decl = g.decls.len() / DECL;
@@ -2998,6 +3003,37 @@ fn has_module(in modules: ChunkSeq[u64], m: u64) -> bool {
 
 // ---------------------------------------------------------- entry
 
+// A module whose parse failed and that has a legacy `macro` reports only the
+// migration error over the macro's keyword (`ModuleSugar::discover`).
+fn keep_legacy_macro_errors(
+    in l: Ld,
+    inout assembly: Assembly,
+    in graph: Slice[u8],
+    tests_package: u64
+) {
+    let failed = assembly_failed_modules(in assembly);
+    for k in 0..failed.len() {
+        let m = match failed.try_get(k) {
+            Option::Some(v) => widen_u64(v),
+            Option::None => continue,
+        };
+        let f = file_of(in l, m);
+        let source = tx(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END));
+        match macro_start(in source.as_slice(), module_tests(in l, m)) {
+            Option::Some(start) =>
+                assembly_replace_parse_diagnostics(
+                    inout assembly,
+                    wrapping_u32(m),
+                    MACRO_CODE_NUMBER,
+                    start,
+                    wrapping_add(start, MACRO_KEYWORD.len()),
+                    in MACRO_MESSAGE.as_bytes()
+                ),
+            Option::None => {},
+        }
+    }
+}
+
 // Reads the package graph at the driver's input `input`, and hands it to
 // the session (`Graph`): its assembler input for `assembled_words`. `Option::None`
 // when the Rust loader loads the graph: the session's `LoadPackage` then
@@ -3174,6 +3210,7 @@ pub fn read_graph(
             Option::None => return GraphRead::GraphHandedBack,
         }
     }
+    keep_legacy_macro_errors(in l, inout assembly, in input.as_slice(), in tests_package);
     // The graph's own bytes go to the host with the assembly (`dh_assembled`).
     let arg = graph_arg(in l, in input.as_slice());
     GraphRead::GraphReadDone(input, assembly, origins, arg)
