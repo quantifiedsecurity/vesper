@@ -100,6 +100,7 @@ STAGE2_OBJECTS = [
     "hybrid_verified_codegen",
     "hybrid_sugar",
     "resonance",
+    "hybrid_run",
 ]
 
 # Libraries whose Stage 2 object is byte-identical with the Rust compiler's but
