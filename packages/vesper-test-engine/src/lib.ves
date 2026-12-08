@@ -21,12 +21,19 @@ use @vesper/driver-front::front::{SUGAR_NONE, diagnostic_count, parse_for, synta
 use @vesper/driver-front::front::{macro_start};
 use @vesper/sugar::driver::{expand_words, imports_none};
 use @vesper/test-runner::util::{location, push_decimal};
-use self::evaluate::{Outcome, Verdict, check_module, lowered_program, parse_tests, run_test};
+use self::evaluate::{
+    Outcome, Verdict, check_module, lowered_program, lowered_program_of, parse_tests, run_test
+};
 use self::options::{Options, parse_options};
 use self::report::{Case, FileReport, error_json, file_passed, report_json, report_text};
-use self::source::{Probe, Source, probe, read_source};
+use self::source::{Probe, Source, manifest_name, probe, read_source};
 use self::tests::{Discovery, ROW_WORDS, discover_unit};
 use @vesper-std/fs::{is_dir_path};
+use @vesper/driver-front::assemble::assembled_words_from;
+use @vesper/driver-front::load::{GraphRead, read_graph};
+use @vesper/driver-front::host::{
+    HostSession, dh_assembled, dh_session_ast, dh_session_text, dh_set_quiet, host_session_new
+};
 
 // What running the command left: whether this engine declines it, what it
 // printed on stdout, and its error (the message after `vesper: `).
@@ -36,6 +43,7 @@ pub struct Run {
     pub error: ChunkSeq[u8]
 }
 
+const DOT_BYTE: u8 = 46;
 const SEMANTIC: Str = "semantic";
 const SYNTAX: Str = "syntax";
 const FIRST_DIAGNOSTIC_OFFSET: u64 = 8;
@@ -163,7 +171,14 @@ fn syntax_error(in text: Str, count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u
 }
 
 // The command for a standalone source. `display` is the path as given.
-fn run_source(in o: Options, in display: Slice[u8], in text: Str) -> Run {
+fn run_source(
+    in o: Options,
+    in display: Slice[u8],
+    in text: Str,
+    packaged: bool,
+    in session: HostSession,
+    in entry_prefix: Slice[u8]
+) -> Run {
     let source = text.as_bytes();
     // `@case` rows are not run yet.
     if contains(in source, in "@case".as_bytes()) {
@@ -217,24 +232,44 @@ fn run_source(in o: Options, in display: Slice[u8], in text: Str) -> Run {
         message.push(39);
         return failed_run(in o, in message.as_slice());
     }
-    // `world.diagnostics`: the module must check clean.
-    match check_module(in text, in ast) {
-        Verdict::VerdictClean => {},
-        Verdict::VerdictDiagnosed(count, code, message) => {
-            let shown = diagnostic_text(
-                count,
-                in SEMANTIC,
-                in code.as_slice(),
-                in message.as_slice()
-            );
-            return finish(in o, in file_error(in display, shown));
-        },
-        Verdict::VerdictUnchecked => return declined_run(),
+    // The text the program's spans index: the file's own, or a package's
+    // joined modules.
+    let mut joined = String::new();
+    let mut program = if packaged {
+        // The package load checked the assembled modules.
+        joined = match dh_session_text(in session) {
+            Option::Some(t) => t,
+            Option::None => return declined_run(),
+        };
+        let merged = match dh_session_ast(in session, in joined.as_str()) {
+            Option::Some(a) => a,
+            Option::None => return declined_run(),
+        };
+        match lowered_program_of(in joined.as_str(), in merged) {
+            Option::Some(l) => l,
+            Option::None => return declined_run(),
+        }
+    } else {
+        // `world.diagnostics`: the module must check clean.
+        match check_module(in text, in ast) {
+            Verdict::VerdictClean => {},
+            Verdict::VerdictDiagnosed(count, code, message) => {
+                let shown = diagnostic_text(
+                    count,
+                    in SEMANTIC,
+                    in code.as_slice(),
+                    in message.as_slice()
+                );
+                return finish(in o, in file_error(in display, shown));
+            },
+            Verdict::VerdictUnchecked => return declined_run(),
+        };
+        match lowered_program(in text) {
+            Option::Some(l) => l,
+            Option::None => return declined_run(),
+        }
     };
-    let mut program = match lowered_program(in text) {
-        Option::Some(l) => l,
-        Option::None => return declined_run(),
-    };
+    let run_text = if packaged { joined.as_str() } else { text };
     let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
@@ -243,14 +278,24 @@ fn run_source(in o: Options, in display: Slice[u8], in text: Str) -> Run {
         let entry_start = rows.try_get(wrapping_add(at, 1)).unwrap_or(0);
         let entry_end = rows.try_get(wrapping_add(at, 2)).unwrap_or(0);
         let span_start = rows.try_get(wrapping_add(at, 3)).unwrap_or(0);
-        let entry = match String::from_utf8(in names.as_slice()[entry_start..entry_end]) {
+        let entry_name = if entry_prefix.len() == 0 {
+            let mut plain: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            plain.extend(in names.as_slice()[entry_start..entry_end]);
+            plain
+        } else {
+            let mut qualified: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            qualified.extend(in entry_prefix);
+            push_escaped(inout qualified, in names.as_slice()[entry_start..entry_end]);
+            qualified
+        };
+        let entry = match String::from_utf8(in entry_name.as_slice()) {
             Option::Some(e) => e,
             Option::None => return declined_run(),
         };
         let (line, column) = location(in source, span_start);
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         name.extend(in names.as_slice()[name_start..entry_start]);
-        match run_test(in text, inout program, in entry.as_str(), o.fuel) {
+        match run_test(in run_text, inout program, in entry.as_str(), o.fuel) {
             Outcome::TestDeclined => return declined_run(),
             Outcome::TestEnded(passed, result, message) => {
                 let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -281,6 +326,154 @@ fn run_source(in o: Options, in display: Slice[u8], in text: Str) -> Run {
     )
 }
 
+// The package source file `o.path` under `root`: the package is loaded with
+// its test blocks, and the file's tests run over the assembled program.
+fn run_package(in o: Options, in root: Slice[u8]) -> Run eff [Ffi[StdFs]] {
+    let mut session = host_session_new();
+    if !load_quietly(inout session, in root) {
+        return declined_run();
+    }
+    match read_source(in o.path.as_slice()) {
+        Source::SourceFailed(message) => failed_run(in o, in message.as_slice()),
+        Source::SourceNotUtf8 => declined_run(),
+        Source::SourceText(text) => {
+            let shown = display_in(in root, in o.path.as_slice());
+            let name = manifest_name(in root);
+            let prefix = entry_prefix(in name.as_slice(), in shown.as_slice());
+            run_source(
+                in o,
+                in shown.as_slice(),
+                in text.as_str(),
+                true,
+                in session,
+                in prefix.as_slice()
+            )
+        },
+    }
+}
+
+const UNDERSCORE: u8 = 95;
+const HYPHEN: u8 = 45;
+const SLASH_BYTE: u8 = 47;
+const AT_BYTE: u8 = 64;
+const SOURCE_PREFIX: Str = "src/";
+const SOURCE_SUFFIX: Str = ".ves";
+const ROOT_LIB: Str = "lib";
+const ROOT_MAIN: Str = "main";
+
+// `escape_component` of src/packages.rs: `_` and `-` become `_1` and `_2`.
+fn push_escaped(inout bytes: ChunkSeq[u8], in text: Slice[u8]) {
+    for i in 0..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if byte == UNDERSCORE {
+            bytes.push(UNDERSCORE);
+            bytes.push(49);
+        } else if byte == HYPHEN {
+            bytes.push(UNDERSCORE);
+            bytes.push(50);
+        } else {
+            bytes.push(byte);
+        }
+    }
+}
+
+fn is_bytes(in a: Slice[u8], in b: Str) -> bool {
+    a.len() == b.len() && starts_with(in a, in b)
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    if text.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if text.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The qualified-name prefix of the items of the module `shown` (a path like
+// `src/shapes/square.ves`) of package `name` (`packages::mangled` without
+// the item): empty for the root module, whose items keep their names.
+fn entry_prefix(in name: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
+    let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if name.len() == 0 || !starts_with(in shown, in SOURCE_PREFIX) {
+        return prefix;
+    }
+    let module_start = SOURCE_PREFIX.len();
+    let module_end = wrapping_sub(shown.len(), SOURCE_SUFFIX.len());
+    let module = shown[module_start..module_end];
+    if is_bytes(in module, in ROOT_LIB) || is_bytes(in module, in ROOT_MAIN) {
+        return prefix;
+    }
+    let trimmed = if name.try_get(0).unwrap_or(0) == AT_BYTE {
+        name[1..name.len()]
+    } else {
+        name
+    };
+    let mut slash = trimmed.len();
+    for i in 0..trimmed.len() {
+        if trimmed.try_get(i).unwrap_or(0) == SLASH_BYTE {
+            slash = i;
+            break;
+        }
+    }
+    if slash == trimmed.len() {
+        push_escaped(inout prefix, in "".as_bytes());
+        prefix.push(UNDERSCORE);
+        prefix.push(UNDERSCORE);
+        push_escaped(inout prefix, in trimmed);
+    } else {
+        push_escaped(inout prefix, in trimmed[0..slash]);
+        prefix.push(UNDERSCORE);
+        prefix.push(UNDERSCORE);
+        let after = wrapping_add(slash, 1);
+        push_escaped(inout prefix, in trimmed[after..trimmed.len()]);
+    }
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(module.len(), 1) {
+        if i == module.len() || module.try_get(i).unwrap_or(0) == SLASH_BYTE {
+            prefix.push(UNDERSCORE);
+            prefix.push(UNDERSCORE);
+            push_escaped(inout prefix, in module[start..i]);
+            start = wrapping_add(i, 1);
+        }
+    }
+    prefix.push(UNDERSCORE);
+    prefix.push(UNDERSCORE);
+    prefix
+}
+
+// Loads the package at `root` with its test blocks and no diagnostics
+// printed: false when the load does not end clean (a package with errors,
+// a `.vsys` library or a graph this host does not read is left to Rust).
+fn load_quietly(inout session: HostSession, in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match read_graph(inout session, in root, false, in "".as_bytes(), false, true) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
+        },
+        GraphRead::GraphManifestErrors(_, _, _) => false,
+        GraphRead::GraphLoadFailed(_) => false,
+        GraphRead::GraphHandedBack => false,
+    }
+}
+
+// `path` relative to the package `root`, as Rust shows a source module.
+fn display_in(in root: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let cut = if root.len() == 1 && root.try_get(0).unwrap_or(0) == DOT_BYTE {
+        0
+    } else {
+        wrapping_add(root.len(), 1)
+    };
+    shown.extend(in path[cut..path.len()]);
+    shown
+}
+
 // `vesper test` over the packed arguments `@vesper/cli-engine-commands`
 // validated.
 pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
@@ -293,12 +486,21 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
     }
     match probe(in o.path.as_slice()) {
         Probe::ProbeFailed(message) => return failed_run(in o, in message.as_slice()),
-        Probe::ProbePackaged => return declined_run(),
+        Probe::ProbePackaged(root) => return run_package(in o, in root.as_slice()),
         Probe::ProbeStandalone => {},
     };
     match read_source(in o.path.as_slice()) {
         Source::SourceFailed(message) => failed_run(in o, in message.as_slice()),
         Source::SourceNotUtf8 => declined_run(),
-        Source::SourceText(text) => run_source(in o, in o.path.as_slice(), in text.as_str()),
+        Source::SourceText(text) => {
+            run_source(
+                in o,
+                in o.path.as_slice(),
+                in text.as_str(),
+                false,
+                in host_session_new(),
+                in "".as_bytes()
+            )
+        },
     }
 }

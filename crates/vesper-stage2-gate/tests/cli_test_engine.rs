@@ -162,6 +162,32 @@ const OPTIONS: &[&[&str]] = &[
     &["--fuel", "50000", "--json"],
 ];
 
+/// Package fixtures: files written under the work directory, and the
+/// source modules of them that are tested.
+const PACKAGE_FILES: &[(&str, &str)] = &[
+    (
+        "pkg/Loom.toml",
+        "[package]\nname = \"@gate/pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    (
+        "pkg/src/lib.ves",
+        "use self::util::{triple};\n\nfn double(n: i64) -> i64 {\n    wrapping_add(n, n)\n}\n\ntest {\n    @test\n    fn test_double() -> bool {\n        double(2) == 4\n    }\n\n    @test\n    fn test_broken() -> bool {\n        double(2) == 5\n    }\n\n    @test\n    fn test_uses_util() -> bool {\n        triple(1) == 3\n    }\n}\n",
+    ),
+    (
+        "bad/Loom.toml",
+        "[package]\nname = \"@gate/bad\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    (
+        "bad/src/lib.ves",
+        "fn wrong() -> i64 {\n    true\n}\n\ntest {\n    @test\n    fn test_wrong() -> bool {\n        wrong() == 1\n    }\n}\n",
+    ),
+    (
+        "pkg/src/util.ves",
+        "pub fn triple(n: i64) -> i64 {\n    wrapping_add(n, wrapping_add(n, n))\n}\n\ntest {\n    @test\n    fn test_triple() -> bool {\n        triple(2) == 6\n    }\n}\n",
+    ),
+];
+const PACKAGE_TARGETS: &[&str] = &["pkg/src/lib.ves", "pkg/src/util.ves", "bad/src/lib.ves"];
+
 /// Usage and error cases with no file or a missing one.
 const OPTION_CASES: &[&[&str]] = &[
     &["test"],
@@ -327,12 +353,24 @@ fn cli_test_engine_answers_as_the_shipped_compiler() {
         for (name, source) in SOURCES {
             std::fs::write(work.join(name), source).unwrap();
         }
+        for (name, text) in PACKAGE_FILES {
+            let path = work.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
         let only = std::env::var(ONLY_ENV).ok();
         let mut cases: Vec<(PathBuf, Vec<String>)> = Vec::new();
         let s = |v: &[&str]| -> Vec<String> { v.iter().map(|a| a.to_string()).collect() };
         for (name, _) in SOURCES {
             for options in OPTIONS {
                 let mut args = s(&["test", name]);
+                args.extend(options.iter().map(|a| a.to_string()));
+                cases.push((work.clone(), args));
+            }
+        }
+        for target in PACKAGE_TARGETS {
+            for options in [&[][..], &["--json"][..], &["--filter", "triple"][..]] {
+                let mut args = s(&["test", target]);
                 args.extend(options.iter().map(|a| a.to_string()));
                 cases.push((work.clone(), args));
             }

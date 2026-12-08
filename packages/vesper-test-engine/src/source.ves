@@ -1,6 +1,7 @@
 // The test source of `vesper test FILE`: the package probe of
 // `PackageTarget::discover` and `read_source` (src/test_runner.rs).
 
+use @vesper/loom-calculus::loader::{parse_manifest};
 use @vesper-std/fs::{
     IoError, canonicalize_path, error_text, is_dir_path, is_file_path, kind_file, metadata_path,
     read_path_limit
@@ -12,13 +13,15 @@ const MAX_ANCESTORS: u64 = 256;
 const SLASH: u8 = 47;
 const MANIFEST: Str = "Loom.toml";
 const SOURCE_DIR: Str = "src";
+const PARENT_DIR: Str = "..";
 
 // What `PackageTarget::discover` makes of a file target.
 pub enum Probe {
     // No package owns the file: a standalone source.
     ProbeStandalone,
-    // A package's source module: `TestProgram::package` runs it.
-    ProbePackaged,
+    // A package's source module: `TestProgram::package` runs it. The
+    // package's root directory.
+    ProbePackaged(ChunkSeq[u8]),
     // The canonicalization of the file's directory failed: the message.
     ProbeFailed(ChunkSeq[u8])
 }
@@ -96,6 +99,10 @@ fn parent_of(in path: Slice[u8]) -> Option[ChunkSeq[u8]] {
 
 fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if is_text(in dir, in ".") {
+        path.extend(in name.as_bytes());
+        return path;
+    }
     path.extend(in dir);
     if dir.len() == 0 || dir.try_get(wrapping_sub(dir.len(), 1)).unwrap_or(0) != SLASH {
         path.push(SLASH);
@@ -116,22 +123,74 @@ fn has_prefix(in path: Slice[u8], in prefix: Slice[u8]) -> bool {
     path.len() == prefix.len() || path.try_get(prefix.len()).unwrap_or(0) == SLASH
 }
 
+const DOT: u8 = 46;
+
+fn is_text(in bytes: Slice[u8], in text: Str) -> bool {
+    bytes.len() == text.len() && has_suffix(in bytes, in text)
+}
+
+// Whether `path` ends with `text`.
+fn has_suffix(in path: Slice[u8], in text: Str) -> bool {
+    let suffix = text.as_bytes();
+    if path.len() < suffix.len() {
+        return false;
+    }
+    let skip = wrapping_sub(path.len(), suffix.len());
+    for i in 0..suffix.len() {
+        if path.try_get(wrapping_add(skip, i)).unwrap_or(0) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The directory above `dir` for the ancestor walk, lexically: a relative
+// path goes up through `.` and `..` (a WASI component sees only relative
+// paths under its preopens, so the walk does not use the canonical path;
+// they differ only through symbolic links and `..` inside the target).
+fn up_of(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if is_text(in dir, in "/") {
+        return Option::None;
+    }
+    let mut up: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if is_text(in dir, in ".") {
+        up.extend(in PARENT_DIR.as_bytes());
+        return Option::Some(up);
+    }
+    if is_text(in dir, in "..") || has_suffix(in dir, in "/..") {
+        up.extend(in dir);
+        up.push(SLASH);
+        up.extend(in PARENT_DIR.as_bytes());
+        return Option::Some(up);
+    }
+    match parent_of(in dir) {
+        Option::Some(parent) => {
+            if parent.len() == 0 {
+                up.push(DOT);
+                return Option::Some(up);
+            }
+            Option::Some(parent)
+        },
+        Option::None => Option::None,
+    }
+}
+
 // `PackageTarget::discover` for a file target.
 pub fn probe(in target: Slice[u8]) -> Probe eff [Ffi[StdFs]] {
     let mut start: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match parent_of(in target) {
         Option::Some(parent) => {
             if parent.len() == 0 {
-                start.push(46);
+                start.push(DOT);
             } else {
                 start.extend(in parent.as_slice());
             }
         },
         Option::None => start.extend(in target),
     };
-    let mut canonical: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // Rust canonicalizes the directory first: an unreadable one is the error.
     let step = handle Fail[IoError] in {
-        canonical = canonicalize_path(in start.as_slice());
+        let _ = canonicalize_path(in start.as_slice());
         io_ok()
     } with {
         return v => v,
@@ -140,35 +199,51 @@ pub fn probe(in target: Slice[u8]) -> Probe eff [Ffi[StdFs]] {
     if step.failed {
         return Probe::ProbeFailed(step.message);
     }
-    let mut dir = canonical.as_slice();
-    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    dir.extend(in start.as_slice());
     let mut found = false;
     for _ in 0..MAX_ANCESTORS {
-        let manifest = join(in dir, in MANIFEST);
-        if is_dir_path(in dir) && is_file_path(in manifest.as_slice()) {
+        let manifest = join(in dir.as_slice(), in MANIFEST);
+        if is_dir_path(in dir.as_slice()) && is_file_path(in manifest.as_slice()) {
             found = true;
-            root.extend(in dir);
             break;
         }
-        match parent_of(in dir) {
-            Option::Some(parent) => {
-                if parent.len() == 0 {
-                    break;
-                }
-                let up = parent;
-                dir = canonical.as_slice()[0..up.len()];
-            },
+        match up_of(in dir.as_slice()) {
+            Option::Some(up) => dir = up,
             Option::None => break,
         };
     }
     if !found {
         return Probe::ProbeStandalone;
     }
-    let src = join(in root.as_slice(), in SOURCE_DIR);
-    if is_dir_path(in src.as_slice()) && has_prefix(in canonical.as_slice(), in src.as_slice()) {
-        return Probe::ProbePackaged;
+    let src = join(in dir.as_slice(), in SOURCE_DIR);
+    if is_dir_path(in src.as_slice()) && has_prefix(in start.as_slice(), in src.as_slice()) {
+        return Probe::ProbePackaged(dir);
     }
     Probe::ProbeStandalone
+}
+
+// The `[package]` name of the manifest of `root`, empty when it cannot be
+// read.
+pub fn manifest_name(in root: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let path = join(in root, in MANIFEST);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let read = handle Fail[IoError] in {
+        bytes = read_path_limit(in path.as_slice(), MAX_SOURCE_BYTES);
+        io_ok()
+    } with {
+        return v => v,
+        raise(e, _) => io_failed(in path.as_slice(), e),
+    };
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if read.failed {
+        return name;
+    }
+    let manifest = parse_manifest(in bytes.as_slice());
+    if manifest.ok {
+        name.extend(in manifest.pool.as_slice()[manifest.name_start..manifest.name_end]);
+    }
+    name
 }
 
 // `read_source`.
