@@ -37,6 +37,12 @@ swaps already take.
   reports `driver built N wasm components / eBPF objects in Vesper (M fell
   back to Rust)`.
 
+> Update (#3195): step 16 (`WasmBuild`) and `VESPER_HYBRID_DRIVER_WASM` are
+> gone. The wasm fallbacks above no longer reach Rust: a world that does not
+> encode fails with the Rust backend's own diagnostic (`WasmInput`), and a
+> backend or wrapper decline or an unstageable output is an error of the
+> Vesper driver.
+
 ### Evidence (Linux x86_64, release, `RUSTFLAGS` default)
 
 Tests: crates/vesper-hybrid/tests/driver.rs,

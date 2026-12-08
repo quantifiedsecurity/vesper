@@ -14,7 +14,7 @@ use @vesper/driver-front::{
     FrontEnd, Opened, delegate, drive_front, error, error_word, io_error_text, is_failure,
     open_compile, pass, pass_failed, pass_with, print, stderr_stream, stdout_stream, step,
     step_with, text, value, world_decls, step_ebpf_input, step_lib_build, step_optimize, step_jit,
-    step_run, step_wasm_build, step_wasm_input
+    step_run, step_wasm_input
 };
 use @vesper/driver::{
     Options, cmd_run, cmd_jit, cmd_build, slot_input, slot_output, slot_entry, slot_target,
@@ -494,6 +494,10 @@ fn wasm_temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     }
 }
 
+// `@vesper/wit-component` could not wrap the core module and gave no
+// diagnostic.
+const WASM_WRAP_DECLINED: Str = "wasm32-wasip2: internal: the Vesper component encoder declined this module";
+
 fn wasm_build(
     inout s: HostSession,
     in o: Options
@@ -501,9 +505,6 @@ fn wasm_build(
     let r = step(inout s, step_wasm_input());
     if is_failure(r) {
         return pass_failed(in s, r);
-    }
-    if r == 0 {
-        return pass(inout s, step_wasm_build());
     }
     if r == WASM_MISSING_ENTRY {
         return wasm_missing_entry(in o);
@@ -538,12 +539,7 @@ fn wasm_build(
             return error(in message.as_slice());
         },
         WasmModuleResult::WasmRefusal(message) => return error(in message.as_slice()),
-        WasmModuleResult::WasmDeclined => {
-            // The swap would decline it too: the Rust pass skips it.
-            let mut declined: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            declined.push(1);
-            return pass_with(inout s, step_wasm_build(), in declined.as_slice());
-        },
+        WasmModuleResult::WasmDeclined(message) => return error(in message.as_slice()),
     }
     let mut component: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut diagnostic = ChunkSeq::new[u8]();
@@ -563,7 +559,7 @@ fn wasm_build(
             };
             return error(in message.as_slice());
         }
-        return pass(inout s, step_wasm_build());
+        return error(in WASM_WRAP_DECLINED.as_bytes());
     }
     let mut path = value(in o, slot_output());
     if !has(in o, slot_output()) {
@@ -601,10 +597,12 @@ fn wasm_build(
         raise(e, _) => error_word(e),
     };
     if failed != 0 {
-        if !staged && temporary.len() == 0 {
-            return pass(inout s, step_wasm_build());
-        }
-        let failed_path = if staged { path } else { temporary };
+        // A host with no staging prefix names the output itself.
+        let failed_path = if staged || temporary.len() == 0 {
+            path
+        } else {
+            temporary
+        };
         let detail = io_error_text(wrapping_sub(failed, 2));
         let message = fmt{
             new;

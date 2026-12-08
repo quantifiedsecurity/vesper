@@ -894,7 +894,7 @@ struct WasmRun {
 
 const WASM_STATS_PREFIX: &str = "vesper-hybrid: driver built ";
 const WASM_STATS_COMPONENTS: &str = " wasm components ";
-const WASM_STATS_NO_FALLBACK: &str = "wasm components in Vesper (0 fell back to Rust)";
+const WASM_STATS_IN_VESPER: &str = "wasm components in Vesper";
 /// The default compiler's refusal of an entry whose parameters flatten past
 /// the canonical ABI's 16 core values (src/wasm_backend/component.rs). The
 /// Vesper port passes them as one record in memory instead (#590), so the
@@ -917,7 +917,6 @@ fn wasm_driver_reports_output_path_and_rename_errors() {
     let run = |compiler: &Path, path, stats| {
         Command::new(compiler)
             .current_dir(&scratch)
-            .env_remove("VESPER_HYBRID_DRIVER_WASM")
             .env("VESPER_HYBRID_STATS", stats)
             .args(["build", "--target", "wasm32-wasip2", "-o", path])
             .arg(&input)
@@ -937,7 +936,7 @@ fn wasm_driver_reports_output_path_and_rename_errors() {
             report
                 .lines()
                 .any(|line| line.starts_with(WASM_STATS_PREFIX)
-                    && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                    && line.ends_with(WASM_STATS_IN_VESPER)),
             "{path:?}: {vesper:?}"
         );
         let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
@@ -971,7 +970,7 @@ fn wasm_driver_reports_output_path_and_rename_errors() {
             String::from_utf8_lossy(&vesper.stderr)
                 .lines()
                 .any(|line| line.starts_with(WASM_STATS_PREFIX)
-                    && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                    && line.ends_with(WASM_STATS_IN_VESPER)),
             "{vesper:?}"
         );
         let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
@@ -1004,7 +1003,6 @@ fn wasm_driver_reports_temporary_open_errors() {
     let run = |compiler: &Path, path: &Path, stats| {
         let child = Command::new(compiler)
             .current_dir(&scratch)
-            .env_remove("VESPER_HYBRID_DRIVER_WASM")
             .env("VESPER_HYBRID_STATS", stats)
             .args(["build", "--target", "wasm32-wasip2", "-o"])
             .arg(path)
@@ -1026,7 +1024,7 @@ fn wasm_driver_reports_temporary_open_errors() {
             report
                 .lines()
                 .any(|line| line.starts_with(WASM_STATS_PREFIX)
-                    && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                    && line.ends_with(WASM_STATS_IN_VESPER)),
             "{path:?}: {vesper:?}"
         );
         let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
@@ -1049,36 +1047,6 @@ fn wasm_driver_reports_temporary_open_errors() {
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
-#[test]
-fn wasm_driver_counts_fallback_before_input_encoding() {
-    let scratch = std::env::temp_dir().join(format!("vesper-wasm-fallback-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).unwrap();
-    let input = scratch.join("main.ves");
-    std::fs::write(&input, "fn main() -> i64 { 42 }").unwrap();
-    let run = wasm_run(
-        &hybrid(),
-        &scratch,
-        "out.wasm",
-        &input,
-        false,
-        &[
-            ("VESPER_HYBRID_DRIVER_WASM", "0"),
-            ("VESPER_HYBRID_STATS", "1"),
-        ],
-    );
-    std::fs::remove_dir_all(scratch).unwrap();
-    assert!(run.output.status.success() && run.written.is_some());
-    let stats = String::from_utf8_lossy(&run.output.stderr);
-    assert!(
-        stats.lines().any(|line| line
-            == concat!(
-                "vesper-hybrid: driver built ",
-                "0 wasm components in Vesper (1 fell back to Rust)"
-            )),
-        "{stats}"
-    );
-}
-
 fn wasm_run(
     compiler: &Path,
     scratch: &Path,
@@ -1092,7 +1060,6 @@ fn wasm_run(
     let mut c = Command::new(compiler);
     c.current_dir(scratch)
         .env_remove("VESPER_HYBRID_STATS")
-        .env_remove("VESPER_HYBRID_DRIVER_WASM")
         .args(["build", "--target", "wasm32-wasip2", "-o"])
         .arg(&out);
     if no_opt {
@@ -1199,7 +1166,7 @@ fn wasm_driver_reports_recursive_and_deep_exports() {
                 report
                     .lines()
                     .any(|line| line.starts_with(WASM_STATS_PREFIX)
-                        && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                        && line.ends_with(WASM_STATS_IN_VESPER)),
                 "{report}"
             );
             let (_, stderr) = stat(
@@ -1296,7 +1263,7 @@ fn wasm_driver_reports_wit_refusals() {
                     report
                         .lines()
                         .any(|line| line.starts_with(WASM_STATS_PREFIX)
-                            && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                            && line.ends_with(WASM_STATS_IN_VESPER)),
                     "{source}: {report}"
                 );
             }
@@ -1310,19 +1277,6 @@ fn wasm_driver_reports_wit_refusals() {
                 wasm_diff(&rust, &vesper).is_empty(),
                 "{source}: {:?}",
                 vesper.output
-            );
-            let legacy = wasm_run(
-                &hybrid,
-                &scratch,
-                "legacy.wasm",
-                &input,
-                no_opt,
-                &[("VESPER_HYBRID_DRIVER_WASM", "0")],
-            );
-            assert!(
-                wasm_diff(&rust, &legacy).is_empty(),
-                "{source}: {:?}",
-                legacy.output
             );
         }
     }
@@ -1378,7 +1332,7 @@ fn wasm_driver_reports_function_block_limit() {
                 report
                     .lines()
                     .any(|line| line.starts_with(WASM_STATS_PREFIX)
-                        && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                        && line.ends_with(WASM_STATS_IN_VESPER)),
                 "{report}"
             );
         }
@@ -1484,25 +1438,20 @@ fn check_wasm_execution(
     }
 }
 
-/// `vesper build --target wasm32-wasip2` (#1895): the Vesper driver encodes
-/// the checked world through the session, builds the component with
-/// @vesper/wasm-backend and @vesper/wit-component and writes it itself.
+/// `vesper build --target wasm32-wasip2` (#1895, #3195): the Vesper driver
+/// encodes the checked world through the session, builds the component with
+/// @vesper/wasm-backend and @vesper/wit-component and writes it itself. No
+/// Rust backend step stands behind it: a program the Vesper backend cannot
+/// lower is the driver's own error.
 ///
 /// Over every corpus program with a `main` (every `VESPER_WASM_STRIDE`th
-/// under Bazel), with and without `--no-opt`:
-/// - the hybrid agrees byte for byte (exit status, stdout, stderr,
-///   component) with itself on the Rust pass (`VESPER_HYBRID_DRIVER_WASM=0`,
-///   the `wasm` swap inside `wasm_backend::compile`), which is what the
-///   driver replaces;
-/// - against the default compiler, the allowed differences are the two the
-///   wasm swap already has: programs the port lowers and Rust refuses
-///   (loops, wide integers; tests/self_host_wasm_backend.rs runs them) and
-///   the optimizer's accepted equal-cost ties. Selected components also check
-///   execution against the Rust evaluator.
-///
-/// `VESPER_WASM_RUST_REFERENCE_ONLY=1` skips the legacy hybrid comparison.
-/// The standalone compiler comparisons, evaluator checks and fallback
-/// assertions still run.
+/// under Bazel), with and without `--no-opt`, the driver agrees byte for
+/// byte (exit status, stdout, stderr, component) with the default compiler,
+/// except for the two differences the wasm swap already has: programs the
+/// port lowers and Rust refuses (loops, wide integers;
+/// tests/self_host_wasm_backend.rs runs them) and the optimizer's accepted
+/// equal-cost ties. Selected components also check execution against the
+/// Rust evaluator.
 #[test]
 fn wasm_build_matches_the_rust_pass() {
     let root = repository();
@@ -1513,8 +1462,6 @@ fn wasm_build_matches_the_rust_pass() {
         hybrid.canonicalize().unwrap(),
         "the standalone Wasm reference must use the default compiler"
     );
-    let rust_reference_only =
-        std::env::var("VESPER_WASM_RUST_REFERENCE_ONLY").as_deref() == Ok("1");
     let stride: usize = std::env::var("VESPER_WASM_STRIDE")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1616,7 +1563,6 @@ fn wasm_build_matches_the_rust_pass() {
     files.push(path);
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
     let mut evaluator_runs = 0;
-    let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut strict_rust_runs = 0;
     let (mut strict_rust_time, mut strict_vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut mismatches = vec![];
@@ -1630,18 +1576,6 @@ fn wasm_build_matches_the_rust_pass() {
             runs += 1;
             let tag = format!("{relative}{}", if no_opt { " --no-opt" } else { "" });
             let standalone = || wasm_run(&default, &scratch, "d.wasm", input, no_opt, &[]);
-            let rust_pass = || {
-                (!rust_reference_only).then(|| {
-                    wasm_run(
-                        &hybrid,
-                        &scratch,
-                        "r.wasm",
-                        input,
-                        no_opt,
-                        &[("VESPER_HYBRID_DRIVER_WASM", "0")],
-                    )
-                })
-            };
             let driver = || {
                 wasm_run(
                     &hybrid,
@@ -1653,12 +1587,12 @@ fn wasm_build_matches_the_rust_pass() {
                 )
             };
             // Reverse the order so the Vesper driver alternates between
-            // running before and after each reference.
-            let (d, v, r) = if (i + usize::from(no_opt)) % 2 == 0 {
-                (standalone(), driver(), rust_pass())
+            // running before and after the reference.
+            let (d, v) = if (i + usize::from(no_opt)) % 2 == 0 {
+                (standalone(), driver())
             } else {
-                let (r, v, d) = (rust_pass(), driver(), standalone());
-                (d, v, r)
+                let v = driver();
+                (standalone(), v)
             };
             if input.starts_with(&root)
                 || v.output.status.success()
@@ -1680,8 +1614,8 @@ fn wasm_build_matches_the_rust_pass() {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
                 assert!(
                     stats.lines().any(|line| line.starts_with(WASM_STATS_PREFIX)
-                        && line.ends_with(WASM_STATS_NO_FALLBACK)),
-                    "{tag}: Wasm driver used the Rust fallback: {stats}"
+                        && line.ends_with(WASM_STATS_IN_VESPER)),
+                    "{tag}: Wasm driver did not build in Vesper: {stats}"
                 );
             }
             let (n, stderr) = stat(&v.output.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
@@ -1691,19 +1625,6 @@ fn wasm_build_matches_the_rust_pass() {
                 output: Output { stderr, ..v.output },
                 ..v
             };
-            if let Some(r) = r {
-                rust_time += r.time;
-                vesper_time += v.time;
-                let diff = wasm_diff(&r, &v);
-                if !diff.is_empty() {
-                    mismatches.push(format!(
-                        "{tag}: driver vs Rust pass: {} (Rust pass {:?}, driver {:?})",
-                        diff.join(", "),
-                        String::from_utf8_lossy(&r.output.stderr),
-                        String::from_utf8_lossy(&v.output.stderr),
-                    ));
-                }
-            }
             let diff = wasm_diff(&d, &v);
             let region = WASM_REGION_EVALUATOR_CASES
                 .iter()
@@ -1767,20 +1688,10 @@ fn wasm_build_matches_the_rust_pass() {
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
-    let legacy_timing = if rust_time.is_zero() {
-        String::new()
-    } else {
-        format!(
-            "Rust pass {:.2} s, Vesper driver {:.2} s ({:.3}x); ",
-            rust_time.as_secs_f64(),
-            vesper_time.as_secs_f64(),
-            vesper_time.as_secs_f64() / rust_time.as_secs_f64(),
-        )
-    };
     eprintln!(
         "wasm build differential: {} programs, {runs} runs, {built} components, {in_vesper} built in the Vesper driver; \
          vs default: {extensions} port extensions, {ties} optimizer ties, {evaluator_runs} executions checked against the evaluator; \
-         {legacy_timing}{} differ",
+         {} differ",
         files.len(),
         mismatches.len()
     );
@@ -1800,12 +1711,10 @@ fn wasm_build_matches_the_rust_pass() {
         mismatches.join("\n")
     );
     assert!(in_vesper > 0, "no wasm build ran in the Vesper driver");
-    if rust_reference_only {
-        assert!(
-            strict_rust_runs > 0,
-            "the standalone Rust reference matched no successful corpus build"
-        );
-    }
+    assert!(
+        strict_rust_runs > 0,
+        "the standalone Rust reference matched no successful corpus build"
+    );
 }
 
 /// One `vesper build --target bpf` run in `scratch`: `-o <scratch>/<name>`

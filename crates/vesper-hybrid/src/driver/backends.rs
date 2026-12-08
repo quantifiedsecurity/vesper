@@ -19,48 +19,11 @@ impl Session {
     pub(super) fn backends_step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
         let o = &self.o;
         match step {
-            Step::WasmBuild => {
-                if !self.wasm_input {
-                    // A decline before encoding still reached the Rust pass.
-                    crate::vesper_hybrid::DRIVER_WASM_INPUTS.fetch_add(1, Relaxed);
-                }
-                crate::vesper_hybrid::DRIVER_WASM_FALLBACKS.fetch_add(1, Relaxed);
-                let world = &self.checked()?.world;
-                vesper::wasm_backend::check_dynamic_objects(world)
-                    .map_err(|d| format!("{}: {}", d.code, d.message))?;
-                let options = vesper::wasm_backend::WasmOptions {
-                    optimize: o.optimize,
-                    ..Default::default()
-                };
-                let compile = || vesper::wasm_backend::compile(world, o.entry(), &options);
-                // `[1]`: the Vesper driver's backend already declined this
-                // input, and the `wasm` swap would decline it again; the
-                // Rust backend runs without it (the other hooks stay).
-                let artifact = if self.wasm_input && arg == [1] {
-                    let hooks = vesper::codegen_swap::CodegenHooks {
-                        wasm: None,
-                        ..vesper::codegen_swap::installed()
-                    };
-                    vesper::codegen_swap::with_hooks(hooks, compile)
-                } else {
-                    compile()
-                }
-                .map_err(|e| e.to_string())?;
-                let path = o.output().unwrap_or_else(|| PathBuf::from("a.wasm"));
-                artifact.write_component(&path, o.optimize)?;
-                println!(
-                    "built {} ({} component)",
-                    path.display(),
-                    vesper::wasm_backend::TARGET
-                );
-                Ok(0)
-            }
             Step::WasmInput => {
                 // The Vesper driver builds the component itself from these
                 // words: the world, its Place IR and the wasm section, as
-                // the `wasm` swap encodes them. 0 leaves the build to
-                // `WasmBuild` (the swap is off, or the world does not
-                // encode).
+                // the `wasm` swap encodes them. A world that does not
+                // encode fails with the Rust backend's diagnostic.
                 let world = &self.checked()?.world;
                 vesper::wasm_backend::check_dynamic_objects(world)
                     .map_err(|d| format!("{}: {}", d.code, d.message))?;
@@ -71,12 +34,11 @@ impl Session {
                 match crate::vesper_hybrid::wasm_build_input(world, o.entry(), &options) {
                     crate::vesper_hybrid::WasmBuildInput::Ready(input) => {
                         self.text = input;
-                        self.wasm_input = true;
                         crate::vesper_hybrid::DRIVER_WASM_INPUTS.fetch_add(1, Relaxed);
                         Ok(1)
                     }
                     crate::vesper_hybrid::WasmBuildInput::MissingEntry => Ok(WASM_MISSING_ENTRY),
-                    crate::vesper_hybrid::WasmBuildInput::Declined => Ok(0),
+                    crate::vesper_hybrid::WasmBuildInput::Declined(message) => Err(message),
                 }
             }
             Step::VerifiedInput => {

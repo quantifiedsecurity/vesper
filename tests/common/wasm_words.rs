@@ -245,15 +245,16 @@ fn capability_names(w: &World) -> Vec<String> {
 /// ```
 // Place IR represents both element views as TryGet. Mark the mutable receiver
 // in the Wasm input so the port can reject it when the function is reachable.
-// If a source view cannot be matched to an instruction, use the Rust fallback.
-fn wasm_element_views<'a>(w: &World, program: &'a Program) -> Option<Cow<'a, Program>> {
+// A source view with no instruction left (the optimizer removed its dead
+// use) has nothing to reject: it stays unmarked.
+fn wasm_element_views<'a>(w: &World, program: &'a Program) -> Cow<'a, Program> {
     let mut unmatched: BTreeSet<_> = w
         .element_views
         .iter()
         .filter_map(|(span, pass)| (*pass == Pass::Inout).then_some(*span))
         .collect();
     if unmatched.is_empty() {
-        return Some(Cow::Borrowed(program));
+        return Cow::Borrowed(program);
     }
     let mut marked = program.clone();
     for i in marked
@@ -274,16 +275,31 @@ fn wasm_element_views<'a>(w: &World, program: &'a Program) -> Option<Cow<'a, Pro
             unmatched.remove(&span);
         }
     }
-    unmatched.is_empty().then_some(Cow::Owned(marked))
+    Cow::Owned(marked)
 }
 
 pub fn wasm_input(w: &World, program: &Program, entry: &str, o: &WasmOptions) -> Option<Vec<u8>> {
-    let dynamic = vesper::wasm_backend::lower_dynamic_streams(w, program, o.max_functions).ok()?;
+    wasm_input_diagnosed(w, program, entry, o).ok()
+}
+
+/// What the wire cannot spell: a type-level integer literal past 64 bits.
+pub const WIDE_LITERAL_TYPE: &str = "wasm32-wasip2: internal: the Vesper backend cannot encode an integer literal type wider than 64 bits";
+
+/// [`wasm_input`], with the message of the Rust backend's own refusal where
+/// lowering the dynamic streams fails.
+pub fn wasm_input_diagnosed(
+    w: &World,
+    program: &Program,
+    entry: &str,
+    o: &WasmOptions,
+) -> Result<Vec<u8>, String> {
+    let dynamic = vesper::wasm_backend::lower_dynamic_streams(w, program, o.max_functions)
+        .map_err(|e| e.to_string())?;
     let (w, program) = dynamic.as_ref().map_or((w, program), |(w, p)| (w, p));
     if !ir_words::encodable_untyped(w, program) {
-        return None;
+        return Err(WIDE_LITERAL_TYPE.to_owned());
     }
-    let program = wasm_element_views(w, program)?;
+    let program = wasm_element_views(w, program);
     let mut t = Tables::of(&program);
     let labels: Vec<String> = t
         .pool
@@ -356,18 +372,25 @@ pub fn wasm_input(w: &World, program: &Program, entry: &str, o: &WasmOptions) ->
     }
     let extra = s.out;
     section.extend(extra);
-    Some(t.enc.finish(&world, &section))
+    Ok(t.enc.finish(&world, &section))
 }
 
 /// The program `wasm_backend::compile` lowers: `ir::lower_world`, then
 /// `ir_opt::optimize` when the options ask for it.
 pub fn backend_program(w: &World, o: &WasmOptions) -> Option<Program> {
+    backend_program_diagnosed(w, o).ok()
+}
+
+/// [`backend_program`], with the message of the Rust backend's invalid-input
+/// refusal where the optimizer fails.
+pub fn backend_program_diagnosed(w: &World, o: &WasmOptions) -> Result<Program, String> {
     let mut p = vesper::ir::lower_world(w);
-    if o.optimize && vesper::ir_opt::optimize(w, &mut p).is_err() {
-        return None;
+    if o.optimize {
+        vesper::ir_opt::optimize(w, &mut p)
+            .map_err(|e| vesper::wasm_backend::WasmError::Invalid(e).to_string())?;
     }
     vesper::ir::include_wasm_table_initializers(w, &mut p);
-    Some(p)
+    Ok(p)
 }
 
 /// `Unsupported` constructs in declaration order (src/err.ves `U_*`).

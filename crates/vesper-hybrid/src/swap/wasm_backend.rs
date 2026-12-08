@@ -26,10 +26,8 @@ static WRAP_DECLINED: AtomicU64 = AtomicU64::new(0);
 // D_WIT_COMMAND_REFUSAL in packages/vesper-wit-component/src/lib.ves.
 const WIT_COMMAND_REFUSAL: u64 = 21;
 /// `vesper build --target wasm32-wasip2` runs the Vesper driver encoded for
-/// building in Vesper (#1895), and how many of those fell back to the Rust
-/// pass.
+/// building in Vesper (#1895).
 pub(crate) static DRIVER_WASM_INPUTS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static DRIVER_WASM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// The `wasm` hook of `vesper::codegen_swap` from `modules/wasm_backend`:
 /// `@vesper/wasm-backend` writes the core module and the WIT, and
@@ -184,33 +182,28 @@ fn wrap_component(
 }
 
 pub(crate) enum WasmBuildInput {
-    Declined,
+    /// The Rust backend's own diagnostic for what cannot be encoded.
+    Declined(String),
     MissingEntry,
     Ready(Vec<u8>),
 }
 
-/// The `wasm` swap's input for `vesper build --target wasm32-wasip2`, which
-/// the Vesper driver compiles and wraps itself (#1895): declined when the
-/// swap is off or the world does not encode (the Rust step builds it).
-/// `VESPER_HYBRID_DRIVER_WASM=0` keeps the build on the Rust step (the
-/// differential's baseline).
+/// The input of `vesper build --target wasm32-wasip2`, which the Vesper
+/// driver compiles and wraps itself (#1895, #3195): the world's Place IR and
+/// wasm section. What cannot be encoded comes back as the diagnostic the
+/// Rust backend gave it.
 pub(crate) fn wasm_build_input(
     w: &vesper::check::World,
     entry: &str,
     o: &vesper::wasm_backend::WasmOptions,
 ) -> WasmBuildInput {
-    if vesper::codegen_swap::installed().wasm.is_none()
-        || super::env_off("VESPER_HYBRID_DRIVER_WASM")
-    {
-        return WasmBuildInput::Declined;
-    }
     // Rust diagnoses an unknown entry before lowering or optimizing.
     if !w.functions.contains_key(entry) {
         return WasmBuildInput::MissingEntry;
     }
-    wasm_words::backend_program(w, o)
-        .and_then(|program| wasm_words::wasm_input(w, &program, entry, o))
-        .map_or(WasmBuildInput::Declined, WasmBuildInput::Ready)
+    wasm_words::backend_program_diagnosed(w, o)
+        .and_then(|program| wasm_words::wasm_input_diagnosed(w, &program, entry, o))
+        .map_or_else(WasmBuildInput::Declined, WasmBuildInput::Ready)
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
@@ -239,9 +232,8 @@ pub(super) fn report() {
         WASM_DECLINED.load(Relaxed),
     );
     eprintln!(
-        "vesper-hybrid: driver built {} wasm components in Vesper ({} fell back to Rust)",
-        DRIVER_WASM_INPUTS.load(Relaxed) - DRIVER_WASM_FALLBACKS.load(Relaxed),
-        DRIVER_WASM_FALLBACKS.load(Relaxed),
+        "vesper-hybrid: driver built {} wasm components in Vesper",
+        DRIVER_WASM_INPUTS.load(Relaxed),
     );
     eprintln!(
         "vesper-hybrid: wit-component wrapped {} components from Vesper ({} declined)",
