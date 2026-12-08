@@ -1,0 +1,139 @@
+name: Windows Vesper CLI
+
+# Evidence for flipping Windows to the Vesper-built toolchain (#6595, #5466).
+# Platforms' hosted Windows runner (16 GB) cannot build @vesper/cli with Stage 2,
+# but an object for another target needs no machine of that kind: the Linux
+# job builds the COFF object of packages/vesper-cli for x86_64-pc-windows-msvc
+# with the Stage 2 exe builder, and the Windows job links it into vesper.exe
+# and runs the native example cases (scripts/windows) on that executable.
+# Pull requests run it only when they touch the files that decide its result;
+# Platforms is untouched.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-vesper-cli.yml
+      - scripts/windows/link-vesper-exe.ps1
+      - crates/vesper-port-harness/src/bin/vesper-port-build.rs
+      - .aspect/bootstrap-stage2.axl
+  workflow_dispatch:
+  schedule:
+    - cron: '41 7 * * *'
+
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+
+concurrency:
+  group: windows-vesper-cli-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  object:
+    name: Windows CLI object (Stage 2 on Linux)
+    runs-on: ubuntu-latest
+    # About 25 minutes on four cores; the object phases are the long part.
+    timeout-minutes: 120
+    steps:
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          # The Stage 2 seed is in Git LFS (#2671).
+          lfs: true
+      - uses: ./.github/actions/aspect
+      - name: Install the bootstrap toolchain
+        # wasm32-wasip2 builds the Cranelift component Stage 2 calls (#2210).
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-vesper-cli
+      - name: Install pinned wasmtime CLI (v50.0.1)
+        run: aspect ci install-wasmtime
+      - name: Install pinned wac CLI (v0.8.1)
+        run: aspect ci install-wac
+      - name: Build the Cranelift component
+        run: cargo build --locked --release -p vesper-cranelift-component --lib --target wasm32-wasip2
+      - name: Build the exe builder core with the seed, stage A and stage B
+        env:
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+        run: aspect bootstrap stage2 -- exe-builder-core target/windows-cli/exe_core.wasm target/windows-cli/work
+      - name: Compose the exe builder with the Cranelift component
+        run: ${{ runner.temp }}/wac/wac plug target/windows-cli/exe_core.wasm --plug target/wasm32-wasip2/release/vesper_cranelift_component.wasm -o target/windows-cli/exe_builder.wasm
+      - name: Build the driver for the exe builder
+        run: cargo build --locked --release -p vesper-port-harness --bin vesper-port-build
+      - name: Build the Windows object of packages/vesper-cli
+        run: target/release/vesper-port-build --stage2-object ${{ runner.temp }}/wasmtime/wasmtime target/windows-cli/exe_builder.wasm packages/vesper-cli x86_64-pc-windows-msvc target/windows-cli/out/vesper.obj target/windows-cli/out/vesper.plan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-vesper-cli-object
+          path: |
+            target/windows-cli/out/vesper.obj
+            target/windows-cli/out/vesper.plan
+          retention-days: 3
+          overwrite: true
+
+  windows:
+    needs: object
+    # The merge gate runs in `object`, which this job needs: on a pull request
+    # that cannot merge yet the gate cancels the run and fails that job.
+    if: ${{ github.event_name != 'pull_request' || needs.object.result == 'success' }}
+    name: Windows vesper.exe from the Stage 2 object
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # The static CRT the Vesper link uses (libcmt), not the dynamic one.
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_DIR: target/crt-static
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-vesper-cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-vesper-cli-object
+          path: target/windows-cli/in
+      - name: Build the Cranelift C-ABI static library
+        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
+      - name: Link vesper.exe
+        run: ./scripts/windows/link-vesper-exe.ps1 -Object target/windows-cli/in/vesper.obj -Plan target/windows-cli/in/vesper.plan -Out target/windows-cli/vesper.exe -LibraryDir target/crt-static/release
+      - name: Run vesper.exe
+        run: target/windows-cli/vesper.exe --version
+      - name: Validate native COFF executables built by the Vesper CLI
+        env:
+          VESPER_NATIVE_BINARY: target/windows-cli/vesper.exe
+          VESPER_NATIVE_SUFFIX: .exe
+        run: ./scripts/windows/test-native-executables.ps1

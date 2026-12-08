@@ -35,6 +35,16 @@ const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
 // memory reservation `stage2::build_precompiled` runs it with.
 const STAGE2_PRECOMPILE_BUILDER: &str = "--stage2-precompile-builder";
 const STAGE2_EXE: &str = "--stage2-exe";
+// The exe builder's object for any target, and its link plan, with no link
+// (`vesper-windows-cli` in CI: the Windows linker runs on a Windows host).
+const STAGE2_OBJECT: &str = "--stage2-object";
+const OBJECT_SCRATCH_DIR: &str = "scratch";
+// The package copy the exe builder reads, inside its scratch directory.
+const OBJECT_INPUT_DIR: &str = "input";
+const PLAN_LIBRARY: &str = "lib";
+const PLAN_OBJECT: &str = "obj";
+const PLAN_STATIC: &str = "s";
+const PLAN_DYNAMIC: &str = "d";
 
 #[derive(Default)]
 struct Args {
@@ -298,6 +308,64 @@ fn stage2_exe(args: &[std::ffi::OsString]) -> Result<(), String> {
     persist_output(linked, &output)
 }
 
+// Build `package`'s object for `target` and write its link plan: `lib <name>
+// <s|d>` lines and `obj <path>` lines whose paths are relative to the
+// workspace the package was copied from, so another machine can find them.
+fn stage2_object(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let [wasmtime, builder, package, target, object, plan] = args else {
+        return Err(format!(
+            "{STAGE2_OBJECT} needs Wasmtime, the exe builder, a package, a target, an object and a plan"
+        ));
+    };
+    let target = target.to_str().ok_or("the target is not UTF-8")?;
+    let object = absolute(object)?;
+    let parent = object.parent().ok_or("an object needs a directory")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let scratch = parent.join(OBJECT_SCRATCH_DIR);
+    let built = stage2::build_executable(&stage2::ExeRequest {
+        builder: &absolute(builder)?,
+        wasmtime: &absolute(wasmtime)?,
+        package: &absolute(package)?,
+        target,
+        object: &object,
+        scratch: &scratch,
+    })?;
+    if built.object != 0 {
+        return Err(format!(
+            "the exe builder declined {} (object reason {}): {}",
+            Path::new(package).display(),
+            built.object,
+            built.error
+        ));
+    }
+    let copy = std::fs::canonicalize(scratch.join(OBJECT_INPUT_DIR))
+        .map_err(|e| format!("{}: {e}", scratch.display()))?;
+    let mut text = String::new();
+    for input in &built.link {
+        match input {
+            stage2::ExeLinkInput::Library { name, statically } => {
+                let mode = if *statically {
+                    PLAN_STATIC
+                } else {
+                    PLAN_DYNAMIC
+                };
+                text.push_str(&format!("{PLAN_LIBRARY} {name} {mode}\n"));
+            }
+            stage2::ExeLinkInput::Object(path) => {
+                let relative = path
+                    .strip_prefix(&copy)
+                    .map_err(|_| format!("{} is outside {}", path.display(), copy.display()))?;
+                let parts: Vec<_> = relative.iter().map(|p| p.to_string_lossy()).collect();
+                text.push_str(&format!("{PLAN_OBJECT} {}\n", parts.join("/")));
+            }
+        }
+    }
+    std::fs::write(Path::new(plan), text)
+        .map_err(|e| format!("{}: {e}", Path::new(plan).display()))?;
+    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}
+
 fn absolute(path: &std::ffi::OsStr) -> Result<PathBuf, String> {
     std::path::absolute(path).map_err(|e| format!("{}: {e}", Path::new(path).display()))
 }
@@ -308,6 +376,7 @@ fn main_inner() -> Result<(), String> {
         Some(STAGE2_BUILD) => return stage2_build(&args.collect::<Vec<_>>(), false),
         Some(STAGE2_BUILD_PRECOMPILED) => return stage2_build(&args.collect::<Vec<_>>(), true),
         Some(STAGE2_EXE) => return stage2_exe(&args.collect::<Vec<_>>()),
+        Some(STAGE2_OBJECT) => return stage2_object(&args.collect::<Vec<_>>()),
         Some(STAGE2_PRECOMPILE) => return stage2_precompile(&args.collect::<Vec<_>>(), &[]),
         Some(STAGE2_PRECOMPILE_BUILDER) => {
             return stage2_precompile(

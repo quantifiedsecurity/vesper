@@ -5,7 +5,7 @@ load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
 
 _VERSION = "50.0.1"
 _TARGET = "@wasmtime//:wasmtime"
-_USAGE = "usage: aspect bootstrap stage2 -- <which|precompile|run|core|verify|refresh-seed|port-builder-memory> ..."
+_USAGE = "usage: aspect bootstrap stage2 -- <which|precompile|run|core|exe-builder-core|verify|refresh-seed|port-builder-memory> ..."
 
 _STAGE2_PACKAGE = "packages/vesper-stage2"
 
@@ -127,6 +127,9 @@ def _stage2(ctx: TaskContext) -> int:
     elif mode == "core" and len(values) in [2, 3]:
         work = root_path(cwd, values[2]) if len(values) == 3 else root + "/target/bootstrap-stage2"
         _core(ctx, root, cwd, values[0], values[1], work, syms)
+    elif mode == "exe-builder-core" and len(values) in [1, 2]:
+        work = root_path(cwd, values[1]) if len(values) == 2 else root + "/target/bootstrap-stage2"
+        _exe_builder_core(ctx, root, cwd, values[0], work, syms)
     elif mode in ["verify", "fixed-point"]:
         options, values = _parse(ctx, values, mode, "--precompile", 1, 2)
         original = values[0]
@@ -172,6 +175,22 @@ def _port_builder_memory(ctx: TaskContext, root: str, cwd: str, work: str, syms:
     capped = ["-W", "max-memory-size=" + str(_PORT_BUILDER_MEMORY_LIMIT_BYTES), "--env", _HEAP_PAGES_ENV + str(_PORT_BUILDER_HEAP_PAGES)]
     _run(ctx, binary, root, cwd, stage_b, _PORT_BUILDER_PACKAGE, work + "/port_builder_core.wasm", "main", capped, syms)
     ctx.std.io.stdout.write("== The port builder compiles within %d bytes of linear memory\n" % _PORT_BUILDER_MEMORY_LIMIT_BYTES)
+
+# The exe builder's package is compiled by a stage B compiler with the wide
+# heap its compiler-sized programs need (#3008); `wac plug` then composes the
+# core module with the Cranelift component, as //:exe_builder does.
+_EXE_BUILDER_PACKAGE = "packages/vesper-exe-builder"
+
+def _exe_builder_core(ctx: TaskContext, root: str, cwd: str, output: str, work: str, syms: str):
+    binary = _wasmtime(ctx, root, cwd)
+    _version(ctx, binary, cwd)
+    stage_a = work + "/stage2_a.wasm"
+    stage_b = work + "/stage2_b.wasm"
+    wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
+    _run(ctx, binary, root, cwd, root + "/" + SEED, _STAGE2_PACKAGE, stage_a, "main", wide, syms)
+    _run(ctx, binary, root, cwd, stage_a, _STAGE2_PACKAGE, stage_b, "main", wide, syms)
+    _run(ctx, binary, root, cwd, stage_b, _EXE_BUILDER_PACKAGE, output, "main", wide, syms)
+    ctx.std.io.stdout.write(root_path(cwd, output) + "\n")
 
 def _core(ctx: TaskContext, root: str, cwd: str, package: str, output: str, work: str, syms: str):
     # The seed builds stage A from today's sources, and stage A builds

@@ -158,7 +158,11 @@ mod tests {
     #[test]
     fn restores_the_complete_port_only_for_its_staged_inputs() {
         let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
+        // `build_cached` stages under a canonical root and `prepare_package`
+        // returns a canonical package path, so the fixture paths must be
+        // canonical too (macOS `/var` is `/private/var`, Windows has `\\?\` paths
+        // and 8.3 names).
+        let root = &fs::canonicalize(workspace.path()).unwrap();
         let source = root.join("source.ves");
         fs::write(&source, "pub fn value() -> u64 { 1 }").unwrap();
         let tool = root.join("tool-identity");

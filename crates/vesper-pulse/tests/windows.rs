@@ -498,9 +498,32 @@ fn sockets_across_pool_workers() {
     eprintln!("iocp: {n} socket fibers across {workers} workers ok");
 }
 
+/// Winsock error for a transient lack of buffer space or a full queue.
+const WSAENOBUFS: i32 = 10055;
+/// How many times `stream_pair` retries a connect that hit [`WSAENOBUFS`].
+const CONNECT_ATTEMPTS: u32 = 50;
+/// Pause between those attempts.
+const CONNECT_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Connect to `listener`, retrying while the hosted runner is short of socket
+/// buffers (the other tests in this binary open sockets at the same time).
+fn connect_with_retry(listener: &TcpListener) -> TcpStream {
+    let address = listener.local_addr().unwrap();
+    for _ in 1..CONNECT_ATTEMPTS {
+        match TcpStream::connect(address) {
+            Ok(client) => return client,
+            Err(e) if e.raw_os_error() == Some(WSAENOBUFS) => {
+                std::thread::sleep(CONNECT_RETRY_PAUSE);
+            }
+            Err(e) => panic!("connect: {e}"),
+        }
+    }
+    TcpStream::connect(address).unwrap()
+}
+
 fn stream_pair() -> (File, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let client = connect_with_retry(&listener);
     let (server, _) = listener.accept().unwrap();
     let server = unsafe { File::from_raw_handle(server.into_raw_socket() as RawHandle) };
     (server, client)
