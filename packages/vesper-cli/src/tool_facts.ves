@@ -1,0 +1,391 @@
+// `vesper tool-facts <kind> --source <file> --out <path> [options]` in the
+// Rust-free vesper (#6604, part of #3912): what the tool binaries of
+// crates/vesper-tools and crates/vesper-lint ask the compiler, over a process
+// boundary, as src/tool_facts.rs answers them. The argument layer is the
+// Rust command's, error for error; each kind that has no Vesper engine yet
+// is not here yet (`delegate`).
+//
+// Kinds answered: `publish` (the parse and check error counts, every
+// function's effect instances and the interface JSON the release records).
+use @vesper/driver::{Args, args_count, eq};
+use @vesper/driver-front::{error_word, is_failure, text, world_decls};
+use @vesper/driver-front::check::{check};
+use @vesper/driver-front::front::{diagnostic_count, parse_for};
+use @vesper/driver-front::host::{HostSession, dh_close, dh_open, dh_parsed, host_session_new};
+use @vesper/driver-front::interface::{interface_json};
+use @vesper/driver-front::world::{effect_instances_json, interface_stream, world_of};
+use @vesper/cli-commands::{
+    PrintFailed, arg, byte_at, delegate, fail, io_error_text, json_string, utf8
+};
+use @vesper/loom-calculus::{lock_graph_focus_error};
+use @vesper-std/fs::{IoError, read_path, write_path};
+
+// The schema every facts document carries.
+const SCHEMA: Str = "vesper.tool-facts/1";
+// The kinds, as the tools spell them.
+const KIND_PUBLISH: Str = "publish";
+const KIND_TOP: Str = "top";
+const KIND_BENCH: Str = "bench";
+const KIND_LINT: Str = "lint";
+const KIND_CHROMA: Str = "chroma";
+const KIND_SHOT: Str = "shot";
+const KIND_FUZZ_SERVE: Str = "fuzz-serve";
+// The options.
+const OPTION_OUT: Str = "--out";
+const OPTION_SOURCE: Str = "--source";
+const OPTION_PACKAGE: Str = "--package";
+const OPTION_ENTRY: Str = "--entry";
+const OPTION_FUEL: Str = "--fuel";
+const OPTION_STEPS: Str = "--steps";
+const OPTION_ASM: Str = "--asm";
+const OPTION_DOCTEST: Str = "--doctest";
+const OPTION_SPAN: Str = "--span";
+const SPAN_SEPARATOR: Str = "..";
+// The command's own arguments follow its name and the kind.
+const ARG_KIND: u64 = 1;
+const ARG_FIRST_OPTION: u64 = 2;
+// The largest source read: the larger of the tools' own bounds (`vesper top`
+// reads up to 4 MiB).
+const MAX_SOURCE_BYTES: u64 = 4194304;
+// `str::parse::<u64>` messages (`ParseIntError`).
+const PARSE_EMPTY: Str = "cannot parse integer from empty string";
+const PARSE_INVALID_DIGIT: Str = "invalid digit found in string";
+const PARSE_OVERFLOW: Str = "number too large to fit in target type";
+// `u64::MAX / 10` and `u64::MAX % 10`: the last value and digit that can take
+// another digit.
+const DECIMAL_BASE: u64 = 10;
+const U64_MAX_TENTH: u64 = 1844674407370955161;
+const U64_MAX_LAST_DIGIT: u64 = 5;
+const SIGN_PLUS: u8 = 43;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DOT: u8 = 46;
+
+// The outcome of an integer parse: the message of `ParseIntError`, or empty
+// when the text is a number.
+struct Parsed {
+    message: Str,
+}
+
+// Whether `source` is a number `str::parse::<u64>` accepts; else its error.
+fn parse_u64(in source: Slice[u8]) -> Parsed {
+    if source.len() == 0 {
+        return Parsed { message: PARSE_EMPTY };
+    }
+    let mut start: u64 = 0;
+    if byte_at(in source, 0) == SIGN_PLUS {
+        if source.len() == 1 {
+            return Parsed { message: PARSE_INVALID_DIGIT };
+        }
+        start = 1;
+    }
+    let mut value: u64 = 0;
+    for i in start..source.len() {
+        let byte = byte_at(in source, i);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return Parsed { message: PARSE_INVALID_DIGIT };
+        }
+        let digit = widen_u64(wrapping_sub(byte, DIGIT_ZERO));
+        if value > U64_MAX_TENTH || (value == U64_MAX_TENTH && digit > U64_MAX_LAST_DIGIT) {
+            return Parsed { message: PARSE_OVERFLOW };
+        }
+        value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), digit);
+    }
+    Parsed { message: "" }
+}
+
+// `head`, `middle` and `tail`, as one message.
+fn message_of(head: Str, in middle: Slice[u8], tail: Str) -> ChunkSeq[u8] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in head.as_bytes());
+    line.extend(in middle);
+    line.extend(in tail.as_bytes());
+    line
+}
+
+// `<path>: <io error>` for the failure word of `error_word`.
+fn path_error(in path: Slice[u8], failed: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in path);
+    line.extend(in ": ".as_bytes());
+    let detail = io_error_text(wrapping_sub(failed, 2));
+    line.extend(in detail.as_slice());
+    line
+}
+
+// The position of the first `..` in `text`, or its length.
+fn span_separator(in text: Slice[u8]) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= text.len() {
+            break text.len();
+        }
+        if byte_at(in text, i) == DOT && byte_at(in text, wrapping_add(i, 1)) == DOT {
+            break i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Whether `text` is `<start>..<end>`: two `usize`s.
+fn span_valid(in text: Slice[u8]) -> bool {
+    let at = span_separator(in text);
+    if at >= text.len() {
+        return false;
+    }
+    let start = parse_u64(in text[0..at]);
+    let end = parse_u64(in text[wrapping_add(at, SPAN_SEPARATOR.len())..text.len()]);
+    start.message.len() == 0 && end.message.len() == 0
+}
+
+// The source `path` names, bounded by `MAX_SOURCE_BYTES` as the Rust
+// command reads it: its text, or the command's error.
+fn read_source(in path: Slice[u8], inout source: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let failed = handle Fail[IoError] in {
+        bytes = read_path(in path);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed != 0 {
+        return path_error(in path, failed);
+    }
+    // `take(MAX + 1)` then `read_to_string`: a cut that splits a character
+    // is not UTF-8 either.
+    let bound = wrapping_add(MAX_SOURCE_BYTES, 1);
+    let len = if bytes.len() > bound {
+        bound
+    } else {
+        bytes.len()
+    };
+    if !utf8(in bytes.as_slice()[0..len]) {
+        return message_of("", in path, ": stream did not contain valid UTF-8");
+    }
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return message_of("", in path, ": source exceeds 4194304 bytes");
+    }
+    source = bytes;
+    ChunkSeq::new[u8]()
+}
+
+// The document of a source that does not parse or check: its count under
+// `key` (`syntax_errors` or `semantic_errors`).
+fn count_document(in kind: Str, in key: Str, count: u64) -> ChunkSeq[u8] {
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    document.extend(in "{\"kind\":".as_bytes());
+    json_string(inout document, in kind.as_bytes());
+    document.extend(in ",\"schema\":".as_bytes());
+    json_string(inout document, in SCHEMA.as_bytes());
+    document.extend(in ",\"".as_bytes());
+    document.extend(in key.as_bytes());
+    document.extend(in "\":".as_bytes());
+    append_decimal(inout document, count);
+    document.extend(in "}".as_bytes());
+    document
+}
+
+fn append_decimal(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        append_decimal(inout r#out, n / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
+}
+
+// What a kind's analysis found: the document, or that this build does not
+// answer the source.
+enum Facts {
+    FactsDocument(ChunkSeq[u8]),
+    FactsDeclined,
+}
+
+// `publish_facts` of src/tool_facts.rs over the source `source`: the parse
+// and check error counts, else every function's effect instances and the
+// interface export under `package`.
+fn publish(
+    in source: ChunkSeq[u8],
+    in package: Slice[u8]
+) -> Facts eff [Ffi[StdEnv], Ffi[HybridDriver]] {
+    let source_text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Facts::FactsDeclined,
+    };
+    let words = parse_for(in source_text.as_str(), false);
+    let syntax = diagnostic_count(in words);
+    if syntax != 0 {
+        return Facts::FactsDocument(count_document(in KIND_PUBLISH, in "syntax_errors", syntax));
+    }
+    let mut s = host_session_new();
+    if !dh_open(inout s, in "".as_bytes()) {
+        return Facts::FactsDeclined;
+    }
+    let parsed = dh_parsed(inout s, in words.as_slice(), in source.as_slice());
+    if is_failure(parsed) {
+        return Facts::FactsDeclined;
+    }
+    let checked = check(inout s);
+    if is_failure(checked) {
+        return Facts::FactsDeclined;
+    }
+    if checked > 0 {
+        return Facts::FactsDocument(count_document(
+            in KIND_PUBLISH,
+            in "semantic_errors",
+            wrapping_u64(checked)
+        ));
+    }
+    let decls = world_decls(inout s, in source.as_slice(), true);
+    if is_failure(decls) {
+        return Facts::FactsDeclined;
+    }
+    let world = world_of(text(in s));
+    let mut effects: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !effect_instances_json(in world, inout effects) {
+        return Facts::FactsDeclined;
+    }
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    document.extend(in "{\"effects\":".as_bytes());
+    document.extend(in effects.as_slice());
+    // The release hashes the interface's exact bytes.
+    let invalid = lock_graph_focus_error(in package);
+    if invalid.pool.len() > 0 {
+        document.extend(in ",\"interface_error\":".as_bytes());
+        json_string(inout document, in invalid.pool.as_slice());
+    } else {
+        let input = interface_stream(in world, in package);
+        let interface = interface_json(in input.as_slice());
+        document.extend(in ",\"interface\":".as_bytes());
+        json_string(inout document, in interface.as_slice());
+    }
+    document.extend(in ",\"kind\":".as_bytes());
+    json_string(inout document, in KIND_PUBLISH.as_bytes());
+    document.extend(in ",\"schema\":".as_bytes());
+    json_string(inout document, in SCHEMA.as_bytes());
+    document.extend(in "}".as_bytes());
+    dh_close(inout s);
+    Facts::FactsDocument(document)
+}
+
+// The exit code of `vesper tool-facts ...` (`args`: the command, then the
+// kind and its options), or `delegate()` for a kind this build does not
+// answer yet.
+pub fn run_tool_facts(
+    in args: Args
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Fail[PrintFailed]] {
+    let n = args_count(in args);
+    if n <= ARG_KIND {
+        return fail(in "tool-facts requires a kind".as_bytes());
+    }
+    let kind = arg(in args, ARG_KIND);
+    // One process for a whole campaign, over the standard streams.
+    if eq(in kind.as_slice(), in KIND_FUZZ_SERVE) {
+        return delegate();
+    }
+    let mut out_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_out = false;
+    let mut source_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_source = false;
+    let mut package: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_package = false;
+    let mut i = ARG_FIRST_OPTION;
+    loop {
+        if i >= n {
+            break;
+        }
+        let option = arg(in args, i);
+        let name = option.as_slice();
+        i = wrapping_add(i, 1);
+        let takes_value = eq(in name, in OPTION_OUT)
+            || eq(in name, in OPTION_SOURCE)
+            || eq(in name, in OPTION_PACKAGE)
+            || eq(in name, in OPTION_ENTRY)
+            || eq(in name, in OPTION_FUEL)
+            || eq(in name, in OPTION_STEPS)
+            || eq(in name, in OPTION_DOCTEST)
+            || eq(in name, in OPTION_SPAN);
+        if eq(in name, in OPTION_ASM) {
+            continue;
+        }
+        if !takes_value {
+            return fail(in message_of("unknown tool-facts option '", in name, "'").as_slice());
+        }
+        if i >= n {
+            return fail(in message_of("", in name, " requires a value").as_slice());
+        }
+        let value = arg(in args, i);
+        i = wrapping_add(i, 1);
+        if eq(in name, in OPTION_OUT) {
+            out_path = value;
+            has_out = true;
+        } else if eq(in name, in OPTION_SOURCE) {
+            source_path = value;
+            has_source = true;
+        } else if eq(in name, in OPTION_PACKAGE) {
+            package = value;
+            has_package = true;
+        } else if eq(in name, in OPTION_FUEL) || eq(in name, in OPTION_STEPS) {
+            let parsed = parse_u64(in value.as_slice());
+            if parsed.message.len() != 0 {
+                let mut line = message_of("", in name, ": ");
+                line.extend(in parsed.message.as_bytes());
+                return fail(in line.as_slice());
+            }
+        } else if eq(in name, in OPTION_SPAN) {
+            if !span_valid(in value.as_slice()) {
+                return fail(
+                    in message_of("--span takes <start>..<end>, not '", in value.as_slice(), "'")
+                        .as_slice()
+                );
+            }
+        }
+    }
+    if !has_out {
+        return fail(in "tool-facts requires --out <path>".as_bytes());
+    }
+    if !has_source {
+        return fail(in "tool-facts requires --source <path>".as_bytes());
+    }
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let unreadable = read_source(in source_path.as_slice(), inout source);
+    if unreadable.len() != 0 {
+        return fail(in unreadable.as_slice());
+    }
+    let facts = if eq(in kind.as_slice(), in KIND_PUBLISH) {
+        if !has_package {
+            return fail(in "publish facts require --package".as_bytes());
+        }
+        publish(in source, in package.as_slice())
+    } else if known_kind(in kind.as_slice()) {
+        // A kind whose engine is not in Vesper yet.
+        return delegate();
+    } else {
+        return fail(in message_of("unknown tool-facts kind '", in kind.as_slice(), "'").as_slice());
+    };
+    match facts {
+        Facts::FactsDeclined => delegate(),
+        Facts::FactsDocument(bytes) => {
+            let failed = handle Fail[IoError] in {
+                write_path(in out_path.as_slice(), in bytes.as_slice());
+                0
+            } with {
+                return v => v,
+                raise(e, _) => error_word(e),
+            };
+            if failed != 0 {
+                return fail(in path_error(in out_path.as_slice(), failed).as_slice());
+            }
+            0
+        },
+    }
+}
+
+// Whether `kind` is one the Rust command answers (and this build does not
+// yet).
+fn known_kind(in kind: Slice[u8]) -> bool {
+    eq(in kind, in KIND_TOP)
+        || eq(in kind, in KIND_BENCH)
+        || eq(in kind, in KIND_LINT)
+        || eq(in kind, in KIND_CHROMA)
+        || eq(in kind, in KIND_SHOT)
+}

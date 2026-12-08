@@ -20,6 +20,8 @@
 //
 // LEB128 numbers, and texts as their length and bytes.
 
+use @vesper/cli-commands::{json_string};
+
 const NONE: u64 = 18446744073709551615;
 
 const T_NAMED: u64 = 0;
@@ -378,4 +380,124 @@ fn is_integer_name(in b: Slice[u8], s: u64, l: u64) -> bool {
         || is_name(in b, s, l, "isize")
         || is_name(in b, s, l, "i128")
         || is_name(in b, s, l, "u128")
+}
+
+// ---------------------------------------------------------- tool facts
+
+// `Display` spells `dyn Trait` for this one-argument type name. A row (Rust's
+// `Debug` of its effects) and an unresolved type are left to `write_type`'s
+// callers: it returns false for them.
+const TYPE_DYN: Str = "dyn";
+const TYPE_LIST_SEPARATOR: Str = ", ";
+
+// `Display` of the type at `p` (crates/vesper-core/src/ast.rs): `name`,
+// `name[args]`, `dyn Trait`, `(a, b)` and `fn(a, b) -> r`. False for a type
+// the stream holds that `Display` spells another way.
+fn write_type(in b: Slice[u8], inout p: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    let tag = num(in b, inout p);
+    if tag == T_NAMED {
+        let (start, len) = text(in b, inout p);
+        let args = num(in b, inout p);
+        if args == 1 && is_name(in b, start, len, TYPE_DYN) {
+            r#out.extend(in "dyn ".as_bytes());
+            return write_type(in b, inout p, inout r#out);
+        }
+        r#out.extend(in b[start..wrapping_add(start, len)]);
+        if args != 0 {
+            r#out.extend(in "[".as_bytes());
+            if !write_types(in b, inout p, args, inout r#out) {
+                return false;
+            }
+            r#out.extend(in "]".as_bytes());
+        }
+        return true;
+    }
+    if tag == T_TUPLE {
+        let n = num(in b, inout p);
+        r#out.extend(in "(".as_bytes());
+        if !write_types(in b, inout p, n, inout r#out) {
+            return false;
+        }
+        r#out.extend(in ")".as_bytes());
+        return true;
+    }
+    if tag == T_FUNCTION {
+        let n = num(in b, inout p);
+        r#out.extend(in "fn(".as_bytes());
+        for i in 0..n {
+            if i != 0 {
+                r#out.extend(in TYPE_LIST_SEPARATOR.as_bytes());
+            }
+            num(in b, inout p);
+            if !write_type(in b, inout p, inout r#out) {
+                return false;
+            }
+        }
+        r#out.extend(in ") -> ".as_bytes());
+        if !write_type(in b, inout p, inout r#out) {
+            return false;
+        }
+        skip_effects(in b, inout p);
+        num(in b, inout p);
+        return true;
+    }
+    false
+}
+
+// `count` types, comma separated.
+fn write_types(in b: Slice[u8], inout p: u64, count: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    for i in 0..count {
+        if i != 0 {
+            r#out.extend(in TYPE_LIST_SEPARATOR.as_bytes());
+        }
+        if !write_type(in b, inout p, inout r#out) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every function's effect instances as the JSON array `vesper tool-facts
+// publish` reports (`{"capability","function","name"}` per instance, in
+// function key order): the capability is `name` or `name[args]`. False for
+// an instance whose arguments `write_type` declines.
+pub fn effect_instances_json(in w: World, inout r#out: ChunkSeq[u8]) -> bool {
+    let b = w.b.as_slice();
+    r#out.extend(in "[".as_bytes());
+    let mut first = true;
+    for i in 0..w.fn_start.len() {
+        let key_start = at(in w.fn_start, i);
+        let key_end = wrapping_add(key_start, at(in w.fn_len, i));
+        let mut p = effects_at(in b, at(in w.fn_at, i));
+        let instances = num(in b, inout p);
+        for _ in 0..instances {
+            // The label does not show in the capability.
+            num(in b, inout p);
+            let (name_start, name_len) = text(in b, inout p);
+            let args = num(in b, inout p);
+            let name_end = wrapping_add(name_start, name_len);
+            let mut capability: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            capability.extend(in b[name_start..name_end]);
+            if args != 0 {
+                capability.extend(in "[".as_bytes());
+                if !write_types(in b, inout p, args, inout capability) {
+                    return false;
+                }
+                capability.extend(in "]".as_bytes());
+            }
+            if !first {
+                r#out.extend(in ",".as_bytes());
+            }
+            first = false;
+            r#out.extend(in "{\"capability\":".as_bytes());
+            json_string(inout r#out, in capability.as_slice());
+            r#out.extend(in ",\"function\":".as_bytes());
+            json_string(inout r#out, in b[key_start..key_end]);
+            r#out.extend(in ",\"name\":".as_bytes());
+            json_string(inout r#out, in b[name_start..name_end]);
+            r#out.extend(in "}".as_bytes());
+        }
+    }
+    r#out.extend(in "]".as_bytes());
+    true
 }
