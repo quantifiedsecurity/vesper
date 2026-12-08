@@ -5,8 +5,8 @@
 //
 // The walk answers `None` (the caller declines) for what it does not follow:
 // - a `Trace` instance with a label (`eff [t: Trace]`);
-// - an ADT whose field type mentions `ActiveSpan` (E0750 at the item's span,
-//   which the world does not carry);
+// - an ADT field that stores a span whose item is not in the module's own
+//   items (E0750 at the item's span, read from the module);
 // - a closure, or an assignment into a place that is not a name, in a module
 //   that holds a span anywhere (the capture and place rules);
 // - a module with `trace_prelude` other than the Beacon prelude alone.
@@ -15,11 +15,15 @@
 // them. Rust adds them only to an otherwise clean check result, so the
 // caller asks only once every other check passed.
 
+use @vesper/ast::{Ast, AdtNode, ItemNode, none};
+use @vesper/check-collect::{name_text, word32};
+use @vesper/check-collect::codes::{I_ADT};
+use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-core-typing::exprs::{Ck, Ex};
 use @vesper/check-core-typing::opfacts::{children};
-use @vesper/check-data::diag::{Diags, diags_new};
+use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_new};
 use @vesper/check-data::types::{TyKind, display};
-use @vesper/check-data::util::{u32_at, u8_at};
+use @vesper/check-data::util::{n32, u32_at, u8_at};
 use self::linear::{ex_type};
 
 const NONE32: u32 = 4294967295;
@@ -95,6 +99,7 @@ const K_DROPPED: u8 = 6;
 const K_DISCARDED: u8 = 7;
 const K_WILD: u8 = 8;
 const K_HANDLER: u8 = 9;
+const K_FIELD: u8 = 10;
 
 const CODE_LEAVES: Str = "E0750";
 const CODE_FORGED: Str = "E0751";
@@ -103,6 +108,9 @@ const CODE_DROPPED: Str = "E0753";
 const CODE_HANDLER: Str = "E0754";
 
 const MSG_RESULT_TAIL: Str = " returns an ActiveSpan; a span cannot leave the function that started it";
+const MSG_FIELD_HEAD: Str = "field '";
+const MSG_FIELD_MID: Str = "' of '";
+const MSG_FIELD_TAIL: Str = "' stores an ActiveSpan; a span cannot leave the function that started it";
 const MSG_PARAM_HEAD: Str = "parameter '";
 const MSG_PARAM_MID: Str = "' of '";
 const MSG_PARAM_TAIL: Str = "' wraps an ActiveSpan";
@@ -121,6 +129,7 @@ const MSG_HANDLER_TAIL: Str = "' clause drops the enclosing trace context";
 const WILD_NAME: Str = "_";
 
 const HELP_RESULT: Str = "finish the span in this function, or take it as a `sink` parameter and finish it there";
+const HELP_FIELD: Str = "finish the span with Trace::emit_ok, emit_err or emit_attr before the function returns";
 const HELP_PARAM: Str = "pass the span itself as a `sink` parameter";
 const HELP_WRAPPED: Str = "keep the span in its own binding and finish it in this function";
 const HELP_CALL: Str = "start the span with Trace::start_span or Trace::start_child in the function that finishes it";
@@ -644,7 +653,9 @@ fn code_text(code: u8) -> Str {
 }
 
 fn help_text(kind: u8) -> Str {
-    if kind == K_RESULT {
+    if kind == K_FIELD {
+        HELP_FIELD
+    } else if kind == K_RESULT {
         HELP_RESULT
     } else if kind == K_PARAM {
         HELP_PARAM
@@ -676,7 +687,13 @@ fn put_name(in ck: Ck, inout d: Diags, sym: u32) {
 }
 
 fn put_message(in ck: Ck, inout d: Diags, r: Row) {
-    if r.kind == K_RESULT {
+    if r.kind == K_FIELD {
+        d.text.extend(in MSG_FIELD_HEAD.as_bytes());
+        put_name(in ck, inout d, r.a);
+        d.text.extend(in MSG_FIELD_MID.as_bytes());
+        put_name(in ck, inout d, r.b);
+        d.text.extend(in MSG_FIELD_TAIL.as_bytes());
+    } else if r.kind == K_RESULT {
         d.text.extend(in MSG_QUOTE.as_bytes());
         put_name(in ck, inout d, r.a);
         d.text.extend(in MSG_QUOTE.as_bytes());
@@ -772,9 +789,64 @@ fn render(in ck: Ck, in rows: ChunkSeq[Row]) -> Diags {
 // A row kind no diagnostic has (the start of the dedup).
 const NO_KIND: u8 = 255;
 
+fn same_bytes(x: Slice[u8], y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Where the item declaring the ADT named `name` (a name of `ck`) sits in `a`.
+struct ItemSpan {
+    found: bool,
+    start: u64,
+    end: u64
+}
+
+fn adt_item_span(in ck: Ck, in a: Ast, name: u32) -> ItemSpan {
+    let mut wanted = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout wanted);
+    let none_found = ItemSpan { found: false, start: 0, end: 0 };
+    let mut result = none_found;
+    for i in 0..a.m_items.len() {
+        let it = a.items.get_or(
+            idx_from_raw[ItemNode](word32(in a.m_items, i)),
+            ItemNode { kind: 0, node: none() }
+        );
+        if it.kind != I_ADT {
+            continue;
+        }
+        let adt = a.adts.get_or(
+            idx_from_raw[AdtNode](it.node),
+            AdtNode {
+                name: none(),
+                mode: 0,
+                generics: 0,
+                variants: 0,
+                is_enum: false,
+                tiled: false,
+                tile_width: 0,
+                wire: false,
+                start: 0,
+                end: 0
+            }
+        );
+        let text = name_text(in a, adt.name);
+        if same_bytes(text.as_bytes(), wanted.as_slice()) {
+            result = ItemSpan { found: true, start: widen_u64(adt.start), end: widen_u64(adt.end) };
+        }
+    }
+    result
+}
+
 // The rows of the module's `Trace` rules, or none when the walk declines.
 // `user` marks the checker parameters that are the source's.
-pub fn trace_rows(in ck: Ck, in user: ChunkSeq[u8]) -> Option[Diags] {
+pub fn trace_rows(in ck: Ck, in a: Ast, in user: ChunkSeq[u8]) -> Option[Diags] {
     let b = beacon_of(in ck);
     if b.trace == NONE32 || b.span == NONE32 || b.context == NONE32 || b.start_span == NONE32 {
         return Option::None;
@@ -786,21 +858,38 @@ pub fn trace_rows(in ck: Ck, in user: ChunkSeq[u8]) -> Option[Diags] {
             return Option::None;
         }
     }
+    let mut field_rows = ChunkSeq::new[Row]();
     // An ADT field that stores a span is E0750 at the item's span.
     for i in 0..ck.ctx.world.adts.len() {
         let adt = ck.ctx.world.adt(wrapping_u32(i));
         if adt.name == b.span {
             continue;
         }
+        let mut found = NONE32;
         for v in 0..widen_u64(adt.vn) {
             let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
             for f in 0..widen_u64(variant.fc) {
                 let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f));
-                if mentions(in ck, field.ty, b.span, 0) {
-                    return Option::None;
+                if found == NONE32 && mentions(in ck, field.ty, b.span, 0) {
+                    found = field.name;
                 }
             }
         }
+        if found == NONE32 {
+            continue;
+        }
+        let item = adt_item_span(in ck, in a, adt.name);
+        if !item.found {
+            return Option::None;
+        }
+        field_rows.push(Row {
+            start: item.start,
+            end: item.end,
+            code: C_SPAN_LEAVES,
+            kind: K_FIELD,
+            a: found,
+            b: adt.name
+        });
     }
     let mut has_span = false;
     for i in 0..ck.exs.len() {
@@ -813,7 +902,7 @@ pub fn trace_rows(in ck: Ck, in user: ChunkSeq[u8]) -> Option[Diags] {
             has_span = true;
         }
     }
-    let mut w = Walk { b: b, rows: ChunkSeq::new[Row](), has_span: has_span, declined: false };
+    let mut w = Walk { b: b, rows: field_rows, has_span: has_span, declined: false };
     for i in 0..ck.checked_functions.len() {
         let f = match ck.checked_functions.try_get(i) {
             Option::Some(f) => f,
@@ -852,4 +941,88 @@ pub fn trace_rows(in ck: Ck, in user: ChunkSeq[u8]) -> Option[Diags] {
         return Option::None;
     }
     Option::Some(render(in ck, in w.rows))
+}
+
+// Whether the diagnostic `a` of `x` sorts after `b` of `y` by (start, end,
+// code): `check`'s `sort_by` compares the code as text.
+fn after(in x: Diags, a: DiagRow, in y: Diags, b: DiagRow) -> bool {
+    if a.start != b.start {
+        return a.start > b.start;
+    }
+    if a.stop != b.stop {
+        return a.stop > b.stop;
+    }
+    let xt = x.text.as_slice();
+    let yt = y.text.as_slice();
+    let ca = xt[a.code_a..a.msg_a];
+    let cb = yt[b.code_a..b.msg_a];
+    for i in 0..ca.len() {
+        let l = ca.try_get(i).unwrap_or(0);
+        let r = cb.try_get(i).unwrap_or(0);
+        if l != r {
+            return l > r;
+        }
+    }
+    ca.len() > cb.len()
+}
+
+// Appends the diagnostic `row` of `src` to `merged`: code, message, related
+// labels, help.
+fn copy_diag(inout merged: Diags, in src: Diags, row: DiagRow) {
+    let t = src.text.as_slice();
+    let code_a = merged.text.len();
+    merged.text.extend(in t[row.code_a..row.msg_a]);
+    let msg_a = merged.text.len();
+    merged.text.extend(in t[row.msg_a..row.msg_b]);
+    let msg_b = merged.text.len();
+    let ra = n32(merged.rel.len());
+    for j in 0..widen_u64(row.rn) {
+        let rel = match src.rel.try_get(wrapping_add(widen_u64(row.ra), j)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let a = merged.text.len();
+        merged.text.extend(in t[rel.a..rel.b]);
+        let b = merged.text.len();
+        merged.rel.push(RelRow { a: a, b: b, start: rel.start, stop: rel.stop });
+    }
+    let help_a = merged.text.len();
+    merged.text.extend(in t[row.help_a..row.end]);
+    merged.rows.push(DiagRow {
+        code_a: code_a,
+        msg_a: msg_a,
+        msg_b: msg_b,
+        help_a: help_a,
+        end: merged.text.len(),
+        start: row.start,
+        stop: row.stop,
+        ra: ra,
+        rn: row.rn
+    });
+}
+
+// `BeaconModule::check`'s one list of the `Trace` rules' diagnostics `x` and the
+// `Telemetrable` rules' `y` (each already sorted by (start, end, code)): the
+// stable sort of `x` then `y`, so `x` comes first on a tie.
+pub fn merge_diags(in x: Diags, in y: Diags) -> Diags {
+    let mut merged = diags_new();
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i < x.len() || j < y.len() {
+        let take_x = if i >= x.len() {
+            false
+        } else if j >= y.len() {
+            true
+        } else {
+            !after(in x, x.row(i), in y, y.row(j))
+        };
+        if take_x {
+            copy_diag(inout merged, in x, x.row(i));
+            i = wrapping_add(i, 1);
+        } else {
+            copy_diag(inout merged, in y, y.row(j));
+            j = wrapping_add(j, 1);
+        }
+    }
+    merged
 }

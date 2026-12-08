@@ -1952,11 +1952,21 @@ const TELEMETRY_SOURCES: &[&str] = &[
     "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> bool { true } } fn main() -> u64 { 0 }",
     "struct Order { id: u64 } fn emit[T: Telemetrable](x: T) -> u64 { 0 } fn main() -> u64 { 0 }",
     "fn main() -> u64 eff [Trace] { let s = Trace::start_span(0, \"x\"); Trace::emit_ok(sink s, 1); 1 }",
+    // The Beacon rules beside the Telemetrable rules: both reach the post-checks.
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } model Dup: Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::NoAttr } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
 ];
 
 /// The `Telemetrable` sources the chain computes (valid ones certify; a row of
 /// the rules stays declined).
 const MIN_TELEMETRY_COMPUTED: usize = 5;
+
+/// The sources of `TELEMETRY_SOURCES` whose only diagnostics are the
+/// `Telemetrable` rules E0756 to E0758: the chain calls their front end clean
+/// (the rows come from `post_checks_from_source`, which
+/// tests/self_host_check_post_checks.rs compares with Rust) rather than
+/// declining them as `trace`.
+const MIN_TELEMETRY_RULE_SOURCES: usize = 7;
 
 #[test]
 fn telemetrable_programs_match_rust_or_decline() {
@@ -1964,9 +1974,32 @@ fn telemetrable_programs_match_rust_or_decline() {
         clean_means_clean: true,
         ..Tally::default()
     };
+    let mut rules = 0;
     for (i, source) in TELEMETRY_SOURCES.iter().enumerate() {
-        tally.compare(&format!("telemetry {i}"), source);
+        let name = format!("telemetry {i}");
+        let only_rules = rust(source).is_some_and(|ds| {
+            !ds.is_empty()
+                && ds.iter().all(|d| {
+                    matches!(
+                        d.code.as_str(),
+                        "E0750" | "E0753" | "E0756" | "E0757" | "E0758"
+                    )
+                })
+        });
+        if only_rules {
+            // Rust's rows come after every other check: the front end is clean.
+            let answer = vesper(source);
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            rules += 1;
+        } else {
+            tally.compare(&name, source);
+        }
     }
+    assert!(rules >= MIN_TELEMETRY_RULE_SOURCES, "{rules} rule sources");
     tally.report("telemetrable sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
@@ -2928,10 +2961,11 @@ const TRACE_SOURCES: &[(&str, bool)] = &[
         "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
         true,
     ),
-    // A span stored in an ADT is E0750 at the item's span: not followed.
+    // A span stored in an ADT is E0750 at the item's span, which the walk
+    // writes: followed.
     (
         "linear struct Hold { s: ActiveSpan } fn main() -> u64 eff [Trace] { 0 }",
-        false,
+        true,
     ),
     // A closure beside a span: its captures and result are not followed.
     (

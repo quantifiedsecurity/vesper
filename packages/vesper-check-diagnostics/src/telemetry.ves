@@ -1,28 +1,33 @@
 // The `Telemetrable` coherence and redaction rules, E0756 to E0758
-// (src/trace_effects/telemetry.rs), as a test of whether any of them would
-// report: `telemetry_clean` answers false when a row might be produced, and the
-// module then stays declined. The rows themselves are not written here.
+// (src/trace_effects/telemetry.rs): `telemetry_rows` answers their diagnostics
+// for a module, sorted and without repeats as `BeaconModule::check` leaves
+// them, or declines (None) when a construct is outside what it follows. Rust
+// adds them only to an otherwise clean check result, so the caller asks only
+// once every other check passed.
 //
 // - E0756: two `Telemetrable` instances (a canonical impl or a named model)
-//   whose heads might overlap. Instance heads of the same name, a bare type
-//   parameter, or two tuples count as overlapping; Rust's `overlaps` also
-//   compares the arguments, so this answers false for a superset.
-// - E0757: a canonical instance for a secret type or a bare type parameter.
+//   whose heads overlap (`overlaps`: a bare type parameter of either matches
+//   anything; named types and tuples compare piecewise).
+// - E0757: a canonical instance for a declared secret type or a bare type
+//   parameter.
 // - E0707 (a secret's payload read, from the post-checks): a field read off a
-//   value of a secret type.
+//   value of a secret type. The module is declined where one might exist.
 // - E0758: an expression of a generated `Telemetrable` function whose type holds
 //   a secret type and that is not the base of a field projection.
 
 use @vesper/ast::{
-    Ast, ConfNode, FnNode, GenericNode, ItemNode, TraitRefNode, list_at, list_len, none, type_at
+    Ast, ConfNode, FnNode, GenericNode, ItemNode, TraitRefNode, TypeNode, list_at, list_len, none,
+    type_at
 };
 use @vesper/check-collect::{name_is, name_text, word32};
 use @vesper/check-collect::codes::{I_CONFORMANCE, T_NAMED, T_TUPLE};
+use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_new};
 use @vesper/check-core-typing::exprs::{Ck, Ex};
 use @vesper/check-core-typing::opfacts::{children};
-use @vesper/check-data::types::{TyKind};
-use @vesper/check-data::util::{u32_at};
+use @vesper/check-data::types::{TyKind, display};
+use @vesper/check-data::util::{n32, u32_at};
 use @vesper-std/arena::{idx_from_raw};
+use self::builtin_prelude::{put_type};
 use self::linear::{ex_type};
 use self::pact_ast::{conformance_function_name, fn_at};
 
@@ -110,31 +115,90 @@ fn bare_parameter(in a: Ast, c: ConfNode) -> bool {
     false
 }
 
-fn secret_head(in a: Ast, c: ConfNode) -> bool {
+// Whether the self type of `c` is a declared secret type (`SECRET_TYPES`
+// declared as an ADT of the world).
+fn secret_head(in ck: Ck, in a: Ast, c: ConfNode) -> bool {
     let t = type_at(in a, c.self_ty);
     if t.kind != T_NAMED {
         return false;
     }
     for i in 0..SECRET_COUNT {
         if name_is(in a, t.a, secret_name(i)) {
+            return has_adt(in ck, ck.ctx.names.lookup(in secret_name(i).as_bytes()));
+        }
+    }
+    false
+}
+
+// Whether the type `t` is a bare type parameter among `generics`.
+fn is_variable(in a: Ast, t: TypeNode, generics: u32) -> bool {
+    if t.kind != T_NAMED || list_len(in a, t.b) != 0 {
+        return false;
+    }
+    for i in 0..list_len(in a, generics) {
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](list_at(in a, generics, i)),
+            GenericNode { name: none(), bound: 0, row: false }
+        );
+        if g.name == t.a {
             return true;
         }
     }
     false
 }
 
-// Whether two instance heads of `a` might overlap (`telemetry::overlaps`'
-// superset).
-fn heads_overlap(in a: Ast, x: ConfNode, y: ConfNode) -> bool {
-    if bare_parameter(in a, x) || bare_parameter(in a, y) {
+// `telemetry::overlaps` of the types `x` (under the generics `gx`) and `y`
+// (under `gy`): whether two instance heads can describe the same type. The
+// answer for a kind other than a named type or a tuple is `unknown`.
+fn heads_overlap(in a: Ast, x: u32, gx: u32, y: u32, gy: u32, inout unknown: bool) -> bool {
+    let tx = type_at(in a, x);
+    let ty = type_at(in a, y);
+    if is_variable(in a, tx, gx) || is_variable(in a, ty, gy) {
         return true;
     }
-    let tx = type_at(in a, x.self_ty);
-    let ty = type_at(in a, y.self_ty);
+    if tx.kind == T_NAMED && ty.kind == T_NAMED {
+        if tx.a != ty.a || list_len(in a, tx.b) != list_len(in a, ty.b) {
+            return false;
+        }
+        for i in 0..list_len(in a, tx.b) {
+            if !heads_overlap(
+                in a,
+                list_at(in a, tx.b, i),
+                gx,
+                list_at(in a, ty.b, i),
+                gy,
+                inout unknown
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
     if tx.kind == T_TUPLE && ty.kind == T_TUPLE {
+        if list_len(in a, tx.a) != list_len(in a, ty.a) {
+            return false;
+        }
+        for i in 0..list_len(in a, tx.a) {
+            if !heads_overlap(
+                in a,
+                list_at(in a, tx.a, i),
+                gx,
+                list_at(in a, ty.a, i),
+                gy,
+                inout unknown
+            ) {
+                return false;
+            }
+        }
         return true;
     }
-    tx.kind == T_NAMED && ty.kind == T_NAMED && tx.a == ty.a
+    if tx.kind != T_NAMED && tx.kind != T_TUPLE {
+        unknown = true;
+    }
+    if ty.kind != T_NAMED && ty.kind != T_TUPLE {
+        unknown = true;
+    }
+    false
 }
 
 // A declared ADT named `sym`.
@@ -196,36 +260,13 @@ fn secret_bearing(in ck: Ck, in secrets: ChunkSeq[u32], ty: u32, depth: u64) -> 
     false
 }
 
-// `Redaction::expr`: whether the expression `e` reads secret data.
-// `projected`: `e` is the base of a field projection.
-fn reads_secret(in ck: Ck, in secrets: ChunkSeq[u32], e: u32, projected: bool) -> bool {
-    if e == NONE32 {
-        return false;
-    }
-    let ex = ck.ex(e);
-    if !projected && secret_bearing(in ck, in secrets, ex_type(in ck, e), 0) {
-        return true;
-    }
-    if ex.kind == E_FIELD {
-        return reads_secret(in ck, in secrets, ex.x, true);
-    }
-    let mut kids = ChunkSeq::new[u32]();
-    children(in ck, ex, inout kids);
-    for i in 0..kids.len() {
-        if reads_secret(in ck, in secrets, u32_at(in kids, i), false) {
-            return true;
-        }
-    }
-    false
-}
-
 // A field read off a value of a declared secret type (its payload): E0707
-// outside `eff [ConstTime]`, which the post-checks report and an injected
-// module does not reach, so it is a row the front end must not certify past.
+// outside `eff [ConstTime]`, which the post-checks report: a module where one
+// might be is declined, since its rows come before the rules'.
 // The type of a place used as a base is not recorded, so the rule answers for a
 // superset: any field read, other than a method callee, named like a field of a
 // declared secret ADT.
-fn reads_payload(in ck: Ck, in secrets: ChunkSeq[u32]) -> bool {
+pub fn reads_payload(in ck: Ck, in secrets: ChunkSeq[u32]) -> bool {
     let mut payload = ChunkSeq::new[u32]();
     for i in 0..ck.ctx.world.adts.len() {
         let adt = ck.ctx.world.adt(wrapping_u32(i));
@@ -281,44 +322,318 @@ fn body_of(in ck: Ck, name: u32) -> u32 {
     NONE32
 }
 
-// Whether none of E0756 to E0758 can report for the module `a` (with the
-// instances' generated functions in `ck`).
-pub fn telemetry_clean(in ck: Ck, in a: Ast) -> bool {
+// The diagnostics' codes (index into `code_text`).
+const C_OVERLAP: u8 = 0;
+const C_CANONICAL: u8 = 1;
+const C_REDACTION: u8 = 2;
+
+const CODE_OVERLAP: Str = "E0756";
+const CODE_CANONICAL: Str = "E0757";
+const CODE_REDACTION: Str = "E0758";
+
+// What a canonical instance would export (E0757).
+const K_SECRET: u8 = 0;
+const K_EVERY_TYPE: u8 = 1;
+
+const MSG_OVERLAP_HEAD: Str = "'";
+const MSG_OVERLAP_MID: Str = "' already has a Telemetrable instance (for '";
+const MSG_OVERLAP_TAIL: Str = "'); a type has exactly one exported encoding";
+const MSG_OVERLAP_LABEL: Str = "overlapping instance";
+const MSG_CANONICAL_HEAD: Str = "a canonical Telemetrable impl for '";
+const MSG_CANONICAL_MID: Str = "' would export ";
+const MSG_EXPORT_SECRET: Str = "a secret";
+const MSG_EXPORT_EVERY_TYPE: Str = "every type, secrets included";
+const MSG_REDACTION_HEAD: Str = "a Telemetrable encoding reads secret data of type '";
+const MSG_REDACTION_TAIL: Str = "'";
+
+const HELP_OVERLAP: Str = "remove one instance; telemetry encodings must be coherent per type";
+const HELP_CANONICAL: Str = "declare an explicit, named redacting model: `model Redacted…: Telemetrable for …`";
+const HELP_REDACTION: Str = "export only public fields, or emit TelemetryAttr::Redacted for the secret";
+
+// One diagnostic of the rules: where, the code and kind, the types the message
+// prints (`a`, `b`: types of the module `Ast`; `ty`: a core typing type) and
+// the overlapping instance's span (E0756).
+copy struct Row {
+    start: u64,
+    end: u64,
+    code: u8,
+    kind: u8,
+    a: u32,
+    b: u32,
+    ty: u32,
+    rel_start: u64,
+    rel_end: u64
+}
+
+fn row_at(in rows: ChunkSeq[Row], i: u64) -> Row {
+    match rows.try_get(i) {
+        Option::Some(r) => r,
+        Option::None =>
+            Row { start: 0, end: 0, code: 0, kind: 0, a: 0, b: 0, ty: 0, rel_start: 0, rel_end: 0 },
+    }
+}
+
+fn code_text(code: u8) -> Str {
+    if code == C_OVERLAP {
+        CODE_OVERLAP
+    } else if code == C_CANONICAL {
+        CODE_CANONICAL
+    } else {
+        CODE_REDACTION
+    }
+}
+
+fn help_text(code: u8) -> Str {
+    if code == C_OVERLAP {
+        HELP_OVERLAP
+    } else if code == C_CANONICAL {
+        HELP_CANONICAL
+    } else {
+        HELP_REDACTION
+    }
+}
+
+fn put_ast_type(inout d: Diags, in a: Ast, t: u32) {
+    let mut text = String::new();
+    put_type(inout text, in a, t);
+    d.text.extend(in text.as_bytes());
+}
+
+fn put_message(in ck: Ck, in a: Ast, inout d: Diags, r: Row) {
+    if r.code == C_OVERLAP {
+        d.text.extend(in MSG_OVERLAP_HEAD.as_bytes());
+        put_ast_type(inout d, in a, r.a);
+        d.text.extend(in MSG_OVERLAP_MID.as_bytes());
+        put_ast_type(inout d, in a, r.b);
+        d.text.extend(in MSG_OVERLAP_TAIL.as_bytes());
+    } else if r.code == C_CANONICAL {
+        d.text.extend(in MSG_CANONICAL_HEAD.as_bytes());
+        put_ast_type(inout d, in a, r.a);
+        d.text.extend(in MSG_CANONICAL_MID.as_bytes());
+        if r.kind == K_SECRET {
+            d.text.extend(in MSG_EXPORT_SECRET.as_bytes());
+        } else {
+            d.text.extend(in MSG_EXPORT_EVERY_TYPE.as_bytes());
+        }
+    } else {
+        d.text.extend(in MSG_REDACTION_HEAD.as_bytes());
+        display(in ck.ctx.types, in ck.ctx.names, r.ty, inout d.text);
+        d.text.extend(in MSG_REDACTION_TAIL.as_bytes());
+    }
+}
+
+// The rows `Diagnostic::new(..).with_help(..)` writes: code, message, the
+// related label (E0756) and the help, in the order the post-checks read them.
+fn close_row(inout d: Diags, code_start: u64, msg_start: u64, r: Row) {
+    let label_start = d.text.len();
+    let mut related: u32 = 0;
+    if r.code == C_OVERLAP {
+        d.text.extend(in MSG_OVERLAP_LABEL.as_bytes());
+        related = 1;
+    }
+    let help_start = d.text.len();
+    d.text.extend(in help_text(r.code).as_bytes());
+    let first = n32(d.rel.len());
+    if related != 0 {
+        d.rel.push(RelRow { a: label_start, b: help_start, start: r.rel_start, stop: r.rel_end });
+    }
+    d.rows.push(DiagRow {
+        code_a: code_start,
+        msg_a: msg_start,
+        msg_b: label_start,
+        help_a: help_start,
+        end: d.text.len(),
+        start: r.start,
+        stop: r.end,
+        ra: first,
+        rn: related
+    });
+}
+
+// Whether row `i` sorts before row `j`: (start, end, code), then insertion order.
+fn before(in rows: ChunkSeq[Row], i: u64, j: u64) -> bool {
+    let a = row_at(in rows, i);
+    let b = row_at(in rows, j);
+    if a.start != b.start {
+        return a.start < b.start;
+    }
+    if a.end != b.end {
+        return a.end < b.end;
+    }
+    if a.code != b.code {
+        return a.code < b.code;
+    }
+    i < j
+}
+
+// `check`'s `sort_by` over (start, end, code) and `dedup`.
+fn render(in ck: Ck, in a: Ast, in rows: ChunkSeq[Row]) -> Diags {
+    let mut d = diags_new();
+    let mut previous = NONE64;
+    let mut last = Row {
+        start: 0,
+        end: 0,
+        code: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        ty: 0,
+        rel_start: 0,
+        rel_end: 0
+    };
+    loop {
+        let mut best = NONE64;
+        for i in 0..rows.len() {
+            if previous != NONE64 && !before(in rows, previous, i) {
+                continue;
+            }
+            if best == NONE64 || before(in rows, i, best) {
+                best = i;
+            }
+        }
+        if best == NONE64 {
+            break;
+        }
+        let r = row_at(in rows, best);
+        let repeat = previous != NONE64
+            && last.start == r.start
+            && last.end == r.end
+            && last.code == r.code;
+        previous = best;
+        last = r;
+        if repeat {
+            continue;
+        }
+        let code_start = d.open(in code_text(r.code));
+        let msg_start = d.text.len();
+        put_message(in ck, in a, inout d, r);
+        close_row(inout d, code_start, msg_start, r);
+    }
+    d
+}
+
+const NONE64: u64 = 18446744073709551615;
+
+// `Redaction::expr`: the expressions under `e` that read secret data.
+// `projected`: `e` is the base of a field projection, which only reads the
+// projected field.
+fn redaction_rows(
+    in ck: Ck,
+    in secrets: ChunkSeq[u32],
+    e: u32,
+    projected: bool,
+    inout rows: ChunkSeq[Row]
+) {
+    if e == NONE32 {
+        return;
+    }
+    let ex = ck.ex(e);
+    if !projected {
+        let t = ex_type(in ck, e);
+        if secret_bearing(in ck, in secrets, t, 0) {
+            rows.push(Row {
+                start: ex.start,
+                end: ex.end,
+                code: C_REDACTION,
+                kind: 0,
+                a: 0,
+                b: 0,
+                ty: t,
+                rel_start: 0,
+                rel_end: 0
+            });
+            return;
+        }
+    }
+    if ex.kind == E_FIELD {
+        redaction_rows(in ck, in secrets, ex.x, true, inout rows);
+        return;
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, ex, inout kids);
+    for i in 0..kids.len() {
+        redaction_rows(in ck, in secrets, u32_at(in kids, i), false, inout rows);
+    }
+}
+
+// The rows of E0756 to E0758 for the module `a` (with the instances' generated
+// functions in `ck`), or none when the walk declines: a payload read the
+// post-checks might report first, an instance head of a kind `overlaps` is not
+// followed over, or a generated function it cannot find.
+pub fn telemetry_rows(in ck: Ck, in a: Ast) -> Option[Diags] {
     let confs = telemetrable_conformances(in a);
     let mut secrets = ChunkSeq::new[u32]();
     for i in 0..SECRET_COUNT {
         secrets.push(ck.ctx.names.lookup(in secret_name(i).as_bytes()));
     }
     if reads_payload(in ck, in secrets) {
-        return false;
+        return Option::None;
     }
+    let mut rows = ChunkSeq::new[Row]();
+    let mut seen = ChunkSeq::new[ConfNode]();
     for i in 0..confs.len() {
         let c = match confs.try_get(i) {
             Option::Some(c) => c,
             Option::None => continue,
         };
-        for j in 0..i {
-            match confs.try_get(j) {
-                Option::Some(earlier) => {
-                    if heads_overlap(in a, earlier, c) {
-                        return false;
-                    }
-                },
-                Option::None => {},
+        let mut overlapped = false;
+        let mut earlier = c;
+        let mut unknown = false;
+        for j in 0..seen.len() {
+            let s = match seen.try_get(j) {
+                Option::Some(s) => s,
+                Option::None => continue,
+            };
+            if !overlapped
+                && heads_overlap(in a, s.self_ty, s.generics, c.self_ty, c.generics, inout unknown)
+            {
+                overlapped = true;
+                earlier = s;
             }
         }
-        if c.model == none() && (bare_parameter(in a, c) || secret_head(in a, c)) {
-            return false;
+        if unknown {
+            return Option::None;
+        }
+        if overlapped {
+            rows.push(Row {
+                start: widen_u64(c.start),
+                end: widen_u64(c.end),
+                code: C_OVERLAP,
+                kind: 0,
+                a: c.self_ty,
+                b: earlier.self_ty,
+                ty: 0,
+                rel_start: widen_u64(earlier.start),
+                rel_end: widen_u64(earlier.end)
+            });
+        } else {
+            seen.push(c);
+        }
+        if c.model == none() {
+            let generic = bare_parameter(in a, c);
+            if generic || secret_head(in ck, in a, c) {
+                rows.push(Row {
+                    start: widen_u64(c.start),
+                    end: widen_u64(c.end),
+                    code: C_CANONICAL,
+                    kind: if generic { K_EVERY_TYPE } else { K_SECRET },
+                    a: c.self_ty,
+                    b: 0,
+                    ty: 0,
+                    rel_start: 0,
+                    rel_end: 0
+                });
+            }
         }
         let trait_name = match a.trait_refs.get(idx_from_raw[TraitRefNode](c.trait_ref)) {
             Option::Some(r) => r.name,
-            Option::None => return false,
+            Option::None => return Option::None,
         };
         for k in 0..list_len(in a, c.methods) {
             let method: FnNode = fn_at(in a, list_at(in a, c.methods, k));
             let text = match conformance_function_name(in a, c, trait_name, method.name) {
                 Option::Some(text) => text,
-                Option::None => return false,
+                Option::None => return Option::None,
             };
             let mut sym = ck.ctx.names.lookup(in text.as_bytes());
             if sym == NONE32 {
@@ -326,7 +641,7 @@ pub fn telemetry_clean(in ck: Ck, in a: Ast) -> bool {
                 // its method is `Type::method`.
                 let head = type_at(in a, c.self_ty);
                 if head.kind != T_NAMED {
-                    return false;
+                    return Option::None;
                 }
                 let mut inherent = String::new();
                 let type_text = name_text(in a, head.a);
@@ -337,12 +652,10 @@ pub fn telemetry_clean(in ck: Ck, in a: Ast) -> bool {
                 sym = ck.ctx.names.lookup(in inherent.as_bytes());
             }
             if sym == NONE32 {
-                return false;
+                return Option::None;
             }
-            if reads_secret(in ck, in secrets, body_of(in ck, sym), false) {
-                return false;
-            }
+            redaction_rows(in ck, in secrets, body_of(in ck, sym), false, inout rows);
         }
     }
-    true
+    Option::Some(render(in ck, in a, in rows))
 }
