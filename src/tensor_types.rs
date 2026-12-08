@@ -45,7 +45,7 @@
 //! axis `C % 32 == 0`, element types per operation, and pool instance
 //! agreement. A requirement that cannot be decided in a generic function
 //! becomes an inferred precondition of that function and is discharged at
-//! every call (and, for the entry point, by the evaluator with the concrete
+//! every call (and, for the entry point, by the runner with the concrete
 //! dimensions).
 //!
 //! Wire structs are checked by the Vesper Bridge layout checker
@@ -73,19 +73,14 @@
 //! `u64` parameter (`$dim_N`) and each call passes the inferred dimensions.
 //! `Tensor::reshape` and `Tensor::fill` receive their target shape as a
 //! `Dims` value. The core checker therefore runs unchanged on core syntax.
-//! [`eval`] runs the elaborated program on the one-shot effect machine
-//! (`runtime::Runtime::begin_external`) and services every tensor and pool
-//! operation with the `vesper-tensor` host kernels.
 //!
 //! These are source typing rules checked by the compiler. They are not a
-//! proof about the host kernels, and Rust ownership in the host evaluator is
-//! not evidence for them.
+//! proof about the host kernels.
 use crate::ast::*;
 use crate::check::Checked;
 
 pub mod dim;
 mod elaborate;
-pub mod eval;
 mod infer;
 pub mod types;
 pub mod wire;
