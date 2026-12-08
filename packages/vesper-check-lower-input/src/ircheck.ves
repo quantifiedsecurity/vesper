@@ -17,7 +17,7 @@
 // caller declines the program.
 
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::types::{TyKind, Vars, substitute_row, vars_new};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::{effectful_row};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, Program, Term};
@@ -160,8 +160,6 @@ const DOT: u8 = 46;
 
 pub struct IrBody {
     words: ChunkSeq[u64],
-    // Calls whose effects hang on the call site's row substitution.
-    open_calls: u64,
 }
 
 // The symbols the flags compare against, looked up once.
@@ -441,28 +439,56 @@ fn moves_at(in p: Program, pos: u64, inout r#out: ChunkSeq[u64]) {
     }
 }
 
+// The first word of `calls_words`' section, then per call its span start and
+// end, its variable count and (name, type) pairs.
+const CALLS_HEADER_WORDS: u64 = 1;
+const CALL_HEADER_WORDS: u64 = 3;
+const CALL_VAR_COUNT: u64 = 2;
+const CALL_VAR_WORDS: u64 = 2;
+
+fn calls_word(in calls: ChunkSeq[u64], at: u64) -> u64 {
+    match calls.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The variables the call at span `s0..s1` instantiates (`world.calls`).
+fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
+    let mut vars = vars_new();
+    let n = calls_word(in calls, 0);
+    let mut at = CALLS_HEADER_WORDS;
+    for _ in 0..n {
+        let count = calls_word(in calls, add(at, CALL_VAR_COUNT));
+        if calls_word(in calls, at) == s0 && calls_word(in calls, inc(at)) == s1 {
+            for j in 0..count {
+                let pair = add(add(at, CALL_HEADER_WORDS), wrapping_mul(j, CALL_VAR_WORDS));
+                vars.set(n32(calls_word(in calls, pair)), n32(calls_word(in calls, inc(pair))));
+            }
+        }
+        at = add(add(at, CALL_HEADER_WORDS), wrapping_mul(count, CALL_VAR_WORDS));
+    }
+    vars
+}
+
 // Whether the world function at `index` (a call's callee) has an effect
-// row that is effectful; `open` is set when it hangs on a row generic.
-fn callee_effectful(in l: L, callee: u32, world_fns: u64, inout open: u64) -> bool {
+// row that is effectful, after the substitution of the call at `s0..s1`
+// (`substitute_effects`, then an open tail or a non-linear instance).
+fn callee_effectful(
+    inout l: L,
+    callee: u32,
+    world_fns: u64,
+    in calls: ChunkSeq[u64],
+    s0: u64,
+    s1: u64
+) -> bool {
     let index = l.ast.fn_index(callee);
     if index != NONE64 && index < world_fns {
         let f = l.ast.function(index);
         let row_id = l.ctx.types.node(f.effects).r2;
-        let row = l.ctx.types.row(row_id);
-        if row.tail == 0 {
-            return effectful_row(in l.ctx.types, in l.ctx.world, row_id);
-        }
-        // An open row: effectful whatever the substitution when a
-        // non-linear instance is named; otherwise it hangs on it.
-        for i in 0..w(row.n) {
-            let eff = l.ctx.types.effect_at(add(w(row.a), i));
-            let decl = l.ctx.world.effect_index(eff.name);
-            if decl != NONE32 && !l.ctx.world.effect_row(decl).linear {
-                return true;
-            }
-        }
-        open = inc(open);
-        return true;
+        let vars = call_vars(in calls, s0, s1);
+        let row = substitute_row(inout l.ctx.types, row_id, in vars);
+        return effectful_row(in l.ctx.types, in l.ctx.world, row);
     }
     // `Eff::op`: an operation of a non-linear effect.
     let (first, count) = colons(in l.ctx.names, callee);
@@ -713,7 +739,14 @@ pub fn local_return_instruction(in l: L, f: FnRow, block: BlockRow) -> Option[In
 }
 
 // One function (`ir_body`'s loop body).
-fn function(inout l: L, world_fns: u64, fi: u64, check_local_returns: bool, inout body: IrBody) {
+fn function(
+    inout l: L,
+    world_fns: u64,
+    fi: u64,
+    check_local_returns: bool,
+    in calls: ChunkSeq[u64],
+    inout body: IrBody
+) {
     let f = l.program.function(fi);
     let mut pos = f.ha;
     let np = l.program.op(pos);
@@ -799,10 +832,12 @@ fn function(inout l: L, world_fns: u64, fi: u64, check_local_returns: bool, inou
             }
             if i.op == Op::Call {
                 if callee_effectful(
-                    in l,
+                    inout l,
                     n32(l.program.op(i.a)),
                     world_fns,
-                    inout body.open_calls
+                    in calls,
+                    i.s0,
+                    i.s1
                 ) {
                     flags = flags | F_EFFECTFUL;
                 }
@@ -846,8 +881,13 @@ fn function(inout l: L, world_fns: u64, fi: u64, check_local_returns: bool, inou
 // The program part of the IR check's input after the name ranks: the
 // non-linear effects and each function in name order. `world_fns` is the
 // number of world functions (lowering appends closure bodies after them).
-pub fn ir_body(inout l: L, world_fns: u64, check_local_returns: bool) -> IrBody {
-    let mut body = IrBody { words: ChunkSeq::new[u64](), open_calls: 0 };
+pub fn ir_body(
+    inout l: L,
+    world_fns: u64,
+    check_local_returns: bool,
+    in calls: ChunkSeq[u64]
+) -> IrBody {
+    let mut body = IrBody { words: ChunkSeq::new[u64]() };
     let mut nonlinear = ChunkSeq::new[u64]();
     for i in 0..l.ctx.world.effects.len() {
         let e = l.ctx.world.effect_row(n32(i));
@@ -868,7 +908,7 @@ pub fn ir_body(inout l: L, world_fns: u64, check_local_returns: bool) -> IrBody 
         let name = u32_at(in order, k);
         for fi in 0..n {
             if l.program.function(fi).name == name {
-                function(inout l, world_fns, fi, check_local_returns, inout body);
+                function(inout l, world_fns, fi, check_local_returns, in calls, inout body);
                 break;
             }
         }

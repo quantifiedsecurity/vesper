@@ -303,27 +303,33 @@ fn sampled() -> bool {
 /// The decline code of a world check-collect reports a diagnostic for
 /// (lib.ves `DECLINED_COLLECT`).
 const DECLINED_COLLECT: u64 = 7;
-/// The decline code of a context holding an integer literal type past 64
-/// bits (lib.ves `DECLINED_WIDE_LITERAL`).
-const DECLINED_WIDE_LITERAL: u64 = 8;
 /// The IR check's decline code of an element view `match` (lib.ves
 /// `DECLINED_ELEMENT_VIEW`).
 const DECLINED_ELEMENT_VIEW: u64 = 11;
 
 #[test]
-fn rejected_and_wide_literal_sources_are_declined() {
+fn rejected_sources_are_declined_and_wide_literals_encoded() {
     let input = input_package().entry("lower_input_words", true);
     let check = input_package().entry("ir_check_from_source", true);
     let duplicate = "fn f() -> i64 { 1 }\nfn f() -> i64 { 2 }\nfn main() -> i64 { f() }\n";
     let wide = "fn main() -> i128 { let x = 18446744073709551616; x }\n";
-    for (source, code) in [(duplicate, DECLINED_COLLECT), (wide, DECLINED_WIDE_LITERAL)] {
-        assert_eq!(vesper_input(&input, source).err(), Some(code), "{source}");
-        assert_eq!(
-            check.words(source.as_bytes()).first(),
-            Some(&code),
-            "{source}"
-        );
-    }
+    assert_eq!(
+        vesper_input(&input, duplicate).err(),
+        Some(DECLINED_COLLECT),
+        "{duplicate}"
+    );
+    assert_eq!(
+        check.words(duplicate.as_bytes()).first(),
+        Some(&DECLINED_COLLECT),
+        "{duplicate}"
+    );
+    // A literal past 64 bits is written as the wide literal type word.
+    assert!(vesper_input(&input, wide).is_ok(), "{wide}");
+    assert_eq!(
+        check.words(wide.as_bytes()).first(),
+        Some(&PRODUCED),
+        "{wide}"
+    );
 }
 
 /// `ir_check_from_source` over a clean source: `PRODUCED` and no

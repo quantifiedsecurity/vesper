@@ -103,6 +103,7 @@ use self::regions::{
     regions_section, regions_wide_tile
 };
 use self::post::{mentions_any, post_new};
+use self::rewind::{rewind_rows};
 use self::rows::{read_rows, set_world_rows};
 use self::section::{Facts, add_fact, facts_new, lowering_section};
 
@@ -129,13 +130,15 @@ const DECLINED_ROWS: u64 = 6;
 // check-collect reported a diagnostic (a world Rust rejects, such as a
 // duplicate function, E0100).
 const DECLINED_COLLECT: u64 = 7;
-// An integer literal type past 64 bits in magnitude: `put_types` writes
-// one word (Rust's `ir_words::encodable` refuses it too).
+// Retired: an integer literal type past 64 bits is written as the wide
+// literal type word (`put_types` of @vesper/place-ir). The code keeps its
+// number so the harness's reason table stays in step.
 const DECLINED_WIDE_LITERAL: u64 = 8;
 // The IR check only: the Vesper lowering skipped a function.
 const DECLINED_LOWERING: u64 = 9;
-// The IR check only: a call of a function whose effect row is open, which
-// hangs on the call site's row substitution (`world.calls`).
+// Retired: a call of a function whose effect row is open is checked with the
+// call site's row substitution (`world.calls`, ircheck.ves `callee_effectful`).
+// The code keeps its number so the harness's reason table stays in step.
 const DECLINED_OPEN_ROW_CALL: u64 = 10;
 // The IR check only: an element view `match` (`world.element_views`, #1173),
 // which @vesper/ir-check does not check yet (Rust's census encoder refuses
@@ -200,18 +203,6 @@ fn le_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
         }
     }
     r#out
-}
-
-// Whether a type of `types` is an integer literal whose magnitude has a
-// high word (`Types::wide_literal` keeps it in `r` and `r2`).
-fn has_wide_literal(in types: Types) -> bool {
-    for id in 0..types.nodes.len() {
-        let node = types.node(wrapping_u32(id));
-        if node.kind == TyKind::Lit && (node.r != 0 || node.r2 != 0) {
-            return true;
-        }
-    }
-    false
 }
 
 // The lowering input of `source` after `PRODUCED`, or a decline code.
@@ -286,11 +277,19 @@ fn emit_ir_words_of(sink input: LowerInput) -> ChunkSeq[u64] {
 struct LowerInput {
     words: ChunkSeq[u64],
     element_views: bool,
-    extras: bool
+    extras: bool,
+    // `calls_words` of the typed world: the call sites' instantiations
+    // (`world.calls`), which the IR check substitutes into open rows.
+    calls: ChunkSeq[u64]
 }
 
 fn declined(code: u64) -> LowerInput {
-    LowerInput { words: status(code), element_views: false, extras: false }
+    LowerInput {
+        words: status(code),
+        element_views: false,
+        extras: false,
+        calls: ChunkSeq::new[u64]()
+    }
 }
 
 // Core typing's moves of every closure and handler (moves.ves of
@@ -464,15 +463,17 @@ fn lower_typed(inout t: Typed) -> LowerInput {
     if section.bodies != t.checked {
         return declined(DECLINED_UNCHECKED);
     }
-    if has_wide_literal(in t.ck.ctx.types) {
-        return declined(DECLINED_WIDE_LITERAL);
-    }
     let mut r#out = status(PRODUCED);
     put_names(inout r#out, in t.ck.ctx.names);
     put_types(inout r#out, in t.ck.ctx.types);
     put_world(in t.ck.ctx.world, inout r#out);
     r#out.extend(in section.words.as_slice());
-    LowerInput { words: r#out, element_views: section.element_views, extras: section.extras }
+    LowerInput {
+        words: r#out,
+        element_views: section.element_views,
+        extras: section.extras,
+        calls: calls_words(in t.ck.calls, in t.ck.call_vars)
+    }
 }
 
 // @vesper/check-fip's input from a typed world (`encode_world` of
@@ -486,9 +487,6 @@ fn fip_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
     }
     if section.wide {
         return status(DECLINED_ROWS);
-    }
-    if has_wide_literal(in t.ck.ctx.types) {
-        return status(DECLINED_WIDE_LITERAL);
     }
     let mut r#out = status(PRODUCED);
     put_names(inout r#out, in t.ck.ctx.names);
@@ -569,9 +567,6 @@ fn regions_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
     }
     if section.mismatch != regions_lined_up() {
         return status(DECLINED_ADT_TABLE);
-    }
-    if has_wide_literal(in t.ck.ctx.types) {
-        return status(DECLINED_WIDE_LITERAL);
     }
     let mut r#out = status(PRODUCED);
     put_names(inout r#out, in t.ck.ctx.names);
@@ -667,9 +662,6 @@ fn atomics_stream(
         }
     } else {
         ir.push(0);
-    }
-    if has_wide_literal(in ctx.types) {
-        return status(DECLINED_WIDE_LITERAL);
     }
     let mut r#out = status(PRODUCED);
     put_names(inout r#out, in ctx.names);
@@ -897,10 +889,7 @@ fn check_lowered(
     } else if lowering.element_views {
         check_status = DECLINED_ELEMENT_VIEW;
     }
-    let body = ir_body(inout l, world_fns, check_local_returns);
-    if check_status == PRODUCED && body.open_calls != 0 {
-        check_status = DECLINED_OPEN_ROW_CALL;
-    }
+    let body = ir_body(inout l, world_fns, check_local_returns, in lowering.calls);
     if check_status != PRODUCED {
         if with_program {
             r#out.push(check_status);
@@ -948,9 +937,6 @@ pub fn lower_check_words(in source: Str) -> ChunkSeq[u64] {
 // with, then the task section (effects.ves), or a decline code.
 fn effects_stream(inout t: Typed) -> ChunkSeq[u64] {
     let section = effects_section(inout t.ck.ctx, in t.w, in t.ck.calls, in t.ck.call_vars);
-    if has_wide_literal(in t.ck.ctx.types) {
-        return status(DECLINED_WIDE_LITERAL);
-    }
     let mut r#out = status(PRODUCED);
     put_names(inout r#out, in t.ck.ctx.names);
     put_types(inout r#out, in t.ck.ctx.types);
@@ -991,9 +977,8 @@ const VECTOR_WORDS: Str = " Vec Mask Isa Baseline128 Avx2 Avx512 Sve2 Rvv1 ";
 // reads its body, which core typing's tree lacks or holds an expression
 // the tree does not model.
 const REASON_STR_RESULT: Str = "post-checks Str result";
-// `regions::check_world`'s rewind rule (E0796) is not ported: a world with
-// the built-in `Region` effect whose source names `rewind` (the only call
-// the rule follows) is declined where Rust would run the rule.
+// `regions::check_world`'s rewind rule (E0796) walks the lowered tree
+// (rewind.ves): a hidden free name (a foreign row) declines it.
 const REASON_REWIND: Str = "post-checks region rewind";
 const REWIND_WORDS: Str = " rewind ";
 // A module whose `Trace` rules the walk does not follow.
@@ -1088,8 +1073,7 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // `finish_check` keeps the first of each code, span and message. The
 // answer is `checked_fields`' (@vesper/check-diagnostics), or why a check
 // declines: a stream's decline code, or a check with no Vesper input yet
-// that the source may reach. The region rewind rule (E0796) is not ported:
-// where it would run on a world that may reach it, the answer declines.
+// that the source may reach.
 //
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
@@ -1229,8 +1213,18 @@ fn post_checks_typed(
     let split = check_atomics_split_bytes(in atomics_bytes.as_slice());
     post.add_lines(in split.world.as_slice());
     if post.len() == 0 {
+        // `regions::check_world`, then `fip::check_world`: both run while
+        // there are no diagnostics yet. The region rule follows only the
+        // `rewind` call, which the source must name.
         if region_active(in t.w.c, in t.w.s) && mentions_any(in source, REWIND_WORDS) {
-            return post_declined(REASON_REWIND);
+            let mut l = match lowered_world(inout t, false, false, inout code) {
+                Option::Some(l) => l,
+                Option::None => return post_declined_code(code),
+            };
+            match rewind_rows(inout l) {
+                Option::Some(rows) => post.add_diags(in rows),
+                Option::None => return post_declined(REASON_REWIND),
+            }
         }
         let fip = fip_check(in fip_stream(inout t, fip_as_written()));
         let fip_first = word_at(in fip, 0);

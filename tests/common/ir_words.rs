@@ -2317,9 +2317,24 @@ fn read_type(r: &mut Words, names: &[String], types: &[Type]) -> Type {
             }
         }
         4 => Type::Row(read_row(r, names, types)),
+        WIDE_LITERAL_WORD => {
+            let negative = r.next() != 0;
+            let low = u128::from(r.next());
+            let high = u128::from(r.next());
+            let magnitude = (high << u64::BITS | low) as i128;
+            Type::IntLiteral(if negative {
+                magnitude.wrapping_neg()
+            } else {
+                magnitude
+            })
+        }
         _ => Type::Infer,
     }
 }
+
+/// The type word of an integer literal past 64 bits: a sign, then the
+/// magnitude's low and high words (`@vesper/check-data`'s `read_types`).
+const WIDE_LITERAL_WORD: u64 = 6;
 
 /// Reads the words of `put_program` (or [`program_words`]) back into a
 /// `Program`; `pool` is the payload pool of the input encoding. A corrupt
