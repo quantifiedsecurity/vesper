@@ -58,7 +58,7 @@ use @vesper/export-build::request_isa::{
 };
 use @vesper/port-builder::steps::{
     EXPORT_IO, OBJECT_NO_CALLS, export_step, object_step, parked_interface, parked_refusal,
-    request_step, request_step_shared
+    request_step_tensor, request_step_shared
 };
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::{is_freestanding, is_windows};
@@ -1345,8 +1345,8 @@ pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // rewrote is checked again (`native_export::compile_package_module`): an
 // annotation it wrote can fail there (E0761), which is the answer. A source
 // that then has no `pub fn` is `lib_no_exports`; a tensor library with one is
-// built from the lowered module (#6563). `--instance` and a mixed optimizer
-// setting are not built.
+// built from the lowered module (#6563), instance wrappers included. A mixed
+// optimizer setting is not built.
 pub fn lib_tensor(
     in o: Options,
     in text: Str,
@@ -1354,13 +1354,13 @@ pub fn lib_tensor(
     instances: bool,
     in scratch: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
-    if instances || o.optimize != o.ast_optimize {
+    if o.optimize != o.ast_optimize {
         return lib_tensor_declined();
     }
     let parsed = lower_source(in text).ast;
     if !o.optimize {
         // `--no-opt`: no optimizer runs, so there is no recheck either.
-        return lib_tensor_unoptimized(in o, in text, in input, in scratch, sink parsed);
+        return lib_tensor_unoptimized(in o, in text, instances, in scratch, sink parsed);
     }
     let typed = match optimizer_types(in text, sink parsed) {
         Option::Some(t) => t,
@@ -1370,6 +1370,10 @@ pub fn lib_tensor(
     if changed {
         match tensor_module_of(in optimized) {
             TensorModule::TensorInvalid(found) => {
+                // Rust refuses a bad instance before it checks the module.
+                if instances {
+                    return lib_tensor_declined();
+                }
                 let lines = tensor_diagnostics_lines(in found, in input);
                 return error(in lines.as_slice());
             },
@@ -1379,6 +1383,9 @@ pub fn lib_tensor(
         }
     }
     if !source_has_pub_fn(in text) {
+        if instances {
+            return lib_tensor_declined();
+        }
         return lib_no_exports();
     }
     // The library's front assembles the root module as the lowering of the
@@ -1400,7 +1407,7 @@ pub fn lib_tensor(
 fn lib_tensor_unoptimized(
     in o: Options,
     in text: Str,
-    in input: Slice[u8],
+    instances: bool,
     in scratch: Slice[u8],
     sink parsed: Ast
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
@@ -1411,6 +1418,9 @@ fn lib_tensor_unoptimized(
         TensorModule::NotTensor => return lib_tensor_declined(),
     }
     if !source_has_pub_fn(in text) {
+        if instances {
+            return lib_tensor_declined();
+        }
         return lib_no_exports();
     }
     build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes())
@@ -1554,12 +1564,13 @@ fn build_lib_at(
             Option::None => OBJECT_NO_CALLS,
         }
     } else {
-        request_step(
+        request_step_tensor(
             in input,
             in triple.as_slice(),
             in object.as_slice(),
             false,
             in object.as_slice(),
+            in tensor_source,
             sink discovery,
             optimized
         )
