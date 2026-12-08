@@ -5475,6 +5475,25 @@ fn overlapping_canonical_impls_match_rust_or_decline() {
 /// each with whether the chain answers Rust's E0401 row (a function with a
 /// row tail may provide the effect through it: declined).
 const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
+    // An undeclared effect, or one given no type arguments, in a checked
+    // function's row: Rust's E0400 at the function, before the body's rows.
+    ("fn bad() -> u64 eff [Ghost] { true }", true),
+    ("fn bad() eff [Ghost] {}", true),
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() -> u64 eff [G] { true }",
+        true,
+    ),
+    ("fn bad(a: u64, b: u64) -> u64 eff [Ghost] { a + b }", true),
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() eff [Ghost, G] {}",
+        true,
+    ),
+    ("fn bad() eff [Fail[u64], Ghost] { Fail::raise(1) }", true),
+    // Arguments of the wrong count keep their own checks: declined.
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() eff [G[u64, u64]] {}",
+        false,
+    ),
     (
         "struct Shared { hits: Atomic[u64] }\neffect Log { fn log(x: u64); }\nfn body(in s: Shared, i: u64) eff [Log] { Log::log(i) }\nfn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, body); 0 }",
         false,
