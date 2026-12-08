@@ -4978,6 +4978,35 @@ fn unhandled_failure_effects_match_rust() {
     }
 }
 
+/// Overlapping canonical impls (PACT0102, E0605 from the Pact session) and
+/// near misses: each must match Rust's rows or decline.
+const OVERLAP_SOURCES: &[&str] = &[
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } impl Show for Box[i64] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl Show for Box[i64] { fn show(in self) -> i64 { 2 } } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } impl [U: mod copy] Show for Box[U] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl Show for Box[i64] { fn show(in self) -> i64 { 1 } } impl Show for Box[bool] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } fn main() -> i64 { 0 }",
+];
+
+/// How many of `OVERLAP_SOURCES` answer with Rust's exact rows.
+const OVERLAP_MIN_MATCHED: usize = 3;
+
+#[test]
+fn overlapping_canonical_impls_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in OVERLAP_SOURCES.iter().enumerate() {
+        tally.compare(&format!("overlap {i}"), source);
+    }
+    tally.report("overlapping impls");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= OVERLAP_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// Calls of a callee whose effect the checked function's closed row lacks,
 /// each with whether the chain answers Rust's E0401 row (a function with a
 /// row tail may provide the effect through it: declined).
