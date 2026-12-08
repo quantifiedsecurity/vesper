@@ -371,6 +371,33 @@ fn small_sources_match_rust() {
     }
 }
 
+/// `use` imports outside a package: `check::check` reports each as E0110
+/// after the post-checks' own rows, so the chain answers them once the front
+/// end is clean.
+const USE_IMPORT: &str = "use self::util::abs;\n";
+
+#[test]
+fn use_imports_answer_e0110_after_the_post_checks() {
+    let _quiet = quiet_panics();
+    let fixture =
+        std::fs::read_to_string(repo().join("tests/fixtures/packages/use_outside_package.ves"))
+            .expect("fixture");
+    let sources = [
+        fixture,
+        format!("{USE_IMPORT}fn f(x: u64) -> u64 {{ x }}"),
+        format!("{USE_IMPORT}use self::util::max;\nfn f(x: u64) -> u64 {{ x }}"),
+        format!("{USE_IMPORT}{}", MUTANTS[1]),
+        format!("{USE_IMPORT}{}\n{}", MUTANTS[4], MUTANTS[8]),
+        format!("{}\n{USE_IMPORT}", MUTANTS[12]),
+    ];
+    for source in &sources {
+        let r = rust(source).expect("parses");
+        assert!(r.iter().any(|d| d.code == "E0110"), "{source}");
+        assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
+        assert_eq!(post(source), Ok(hybrid_fields(&r)), "{source}");
+    }
+}
+
 /// Sources for the vector rules (`vector::check_world`): dispatch, closures,
 /// function values, methods, widening, aggregates holding vectors and a
 /// reserved ADT name.
