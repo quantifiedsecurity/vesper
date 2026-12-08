@@ -14,10 +14,13 @@
 #[path = "../../../tests/self_host_codegen_export/ports.rs"]
 mod ports;
 
+use handlers::names_handler;
 use ports::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/handlers.rs"]
+mod handlers;
 #[path = "support/reference_encoders.rs"]
 mod reference_encoders;
 
@@ -137,11 +140,17 @@ const OPTIMIZED: &[&str] = &["alloc", "semver", "wheel"];
 /// checked byte for byte.
 const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &["semver"];
 
+/// The driver's stats line for a package library it built in Vesper
+/// (`lib_build_stats`), which does not go through the export hooks.
+const LIB_BUILT_IN_VESPER: (&str, &str) = ("vesper-hybrid: lib build ", " in Vesper");
+
 /// What one library's builds found: objects compared, glues the hook
 /// emitted, and the builds whose objects differ.
 #[derive(Default)]
 struct Outcome {
     builds: u64,
+    /// Builds the driver made in Vesper (packages), not through the hooks.
+    in_vesper: u64,
     swapped: u64,
     planned: u64,
     written: u64,
@@ -166,13 +175,20 @@ fn compare(port: &Port, repo: &Path, scratch: &Path, default: &Path, hybrid: &Pa
             (vesper, vesper_json, stderr) = build(hybrid, library, &input, &b, optimize, &env);
         }
         out.builds += 1;
+        out.in_vesper += stderr
+            .lines()
+            .filter(|l| l.starts_with(LIB_BUILT_IN_VESPER.0) && l.ends_with(LIB_BUILT_IN_VESPER.1))
+            .count() as u64;
         out.swapped += stat(
             &stderr,
             "vesper-hybrid: codegen emitted the export glue of ",
         );
         out.planned += stat(&stderr, "vesper-hybrid: codegen planned ");
         out.written += stat(&stderr, "vesper-hybrid: codegen wrote ");
-        if rust != vesper {
+        // An unoptimized handler is lowered flat in Vesper (#6391): the
+        // object is not Rust's, so only its interface is compared.
+        let flat = !optimize && names_handler(&input.join("src"));
+        if rust != vesper && !flat {
             out.differ.push(format!("{library} (optimize {optimize})"));
         }
         if rust_json != vesper_json {
@@ -202,6 +218,7 @@ fn export_objects_and_interfaces_match_rust() {
                     let o = compare(port, &repo, &scratch, &default, &hybrid);
                     let mut t = total.lock().unwrap();
                     t.builds += o.builds;
+                    t.in_vesper += o.in_vesper;
                     t.swapped += o.swapped;
                     t.planned += o.planned;
                     t.written += o.written;
@@ -224,9 +241,9 @@ fn export_objects_and_interfaces_match_rust() {
     );
     assert!(t.differ.is_empty(), "objects differ: {:?}", t.differ);
     assert!(t.swapped > 0, "the export hook never ran");
-    assert_eq!(t.planned, t.builds, "the plan hook missed a build");
-    assert_eq!(
-        t.written, t.builds,
-        "the interface_json hook missed a build"
-    );
+    // A package the driver builds in Vesper (`lib_build_vesper`) plans its
+    // own interface; every other build goes through the hooks.
+    let hooked = t.builds - t.in_vesper;
+    assert_eq!(t.planned, hooked, "the plan hook missed a build");
+    assert_eq!(t.written, hooked, "the interface_json hook missed a build");
 }

@@ -103,8 +103,10 @@ pub const CALLS_OK: u8 = 0;
 pub const CALLS_FRONT_END: u8 = 1;
 pub const CALLS_FEATURES: u8 = 2;
 pub const CALLS_NO_ROOT: u8 = 3;
-// An unoptimized library with a handler: Rust's unoptimized walk lowers
-// `handle` through its generic path, which the body hook does not follow.
+// An unoptimized program with a handler, in the comparison with Rust's calls
+// input (`rust_shape`): Rust's unoptimized walk lowers `handle` through its
+// generic path, which the body hook does not follow. Object builds do not
+// decline: they lower a handler flat, as an optimized build does (#6391).
 pub const CALLS_UNOPT_HANDLER: u8 = 4;
 
 pub struct CallsInput {
@@ -314,7 +316,8 @@ pub fn stage2_calls_input(
         true,
         false,
         true,
-        Option::None
+        Option::None,
+        true
     )
 }
 
@@ -351,7 +354,8 @@ pub fn stage2_calls_input_discovered(
         true,
         false,
         false,
-        sink discovery
+        sink discovery,
+        true
     )
 }
 
@@ -367,7 +371,23 @@ pub fn stage2_entry_calls_input(
     optimize: bool,
     profile: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
-    stage2_entry_calls_input_with_optimizers(in root_dir, in os, in entry, false, optimize, profile)
+    // An object build: unoptimized, Rust emits a stateful handler through
+    // its AST walk (#6391), which the body hook does not follow. The handler
+    // is lowered flat instead, as in an optimized build, so the object is
+    // correct but not byte-equal to Rust's (decided 2026-12-08).
+    calls_input_of(
+        in root_dir,
+        in os,
+        in entry,
+        false,
+        optimize,
+        in NO_WRAPPERS.as_bytes(),
+        false,
+        profile,
+        false,
+        Option::None,
+        true
+    )
 }
 
 // Executables historically leave the AST as checked. JIT accepts separate
@@ -390,7 +410,8 @@ pub fn stage2_entry_calls_input_with_optimizers(
         false,
         profile,
         false,
-        Option::None
+        Option::None,
+        false
     )
 }
 
@@ -404,7 +425,8 @@ fn calls_input_of(
     library: bool,
     profile: bool,
     rust_shape: bool,
-    sink discovery: Option[PackageGraph]
+    sink discovery: Option[PackageGraph],
+    object_walk: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut graph = discovery;
@@ -434,7 +456,7 @@ fn calls_input_of(
         in graph,
         ast_optimize,
         profile,
-        optimize || !library,
+        optimize || !object_walk || !rust_shape,
         rust_shape,
         inout err
     ) {
@@ -460,6 +482,8 @@ fn calls_input_of(
         in roots,
         optimize,
         library,
+        // Only the comparison with Rust's calls input declines a handler.
+        object_walk && rust_shape,
         sink err
     );
     profile_heap(profile, in "plan_link_inputs");
@@ -483,7 +507,7 @@ pub fn stage2_entry_calls_input_lowered(
     optimize: bool
 ) -> CallsInput {
     let err = ChunkSeq::new[u8]();
-    calls_input_from_lowered(inout program, in os, in entry, optimize, false, sink err)
+    calls_input_from_lowered(inout program, in os, in entry, optimize, false, false, sink err)
 }
 
 pub fn stage2_library_calls_input_lowered(
@@ -493,7 +517,7 @@ pub fn stage2_library_calls_input_lowered(
     optimize: bool
 ) -> CallsInput {
     let err = ChunkSeq::new[u8]();
-    calls_input_from_lowered(inout program, in os, in roots, optimize, true, sink err)
+    calls_input_from_lowered(inout program, in os, in roots, optimize, true, true, sink err)
 }
 
 // The wire's length in bytes.
@@ -549,6 +573,7 @@ fn calls_input_from_lowered(
     in roots: Slice[u8],
     optimize: bool,
     library: bool,
+    object_walk: bool,
     sink err: ChunkSeq[u8]
 ) -> CallsInput {
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -577,7 +602,7 @@ fn calls_input_from_lowered(
             links: ChunkSeq::new[u8]()
         };
     }
-    if library && !optimize && lw.low.ast.hds.len() != 0 {
+    if object_walk && !optimize && lw.low.ast.hds.len() != 0 {
         return CallsInput {
             declined: CALLS_UNOPT_HANDLER,
             err: err,

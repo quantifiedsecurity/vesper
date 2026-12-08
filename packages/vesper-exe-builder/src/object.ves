@@ -73,15 +73,17 @@ const ENTRY: Str = "main";
 // canonicalization for a program with a `DetFloat` function, the object's
 // module name, no CLIF text kept, and instructions that carry their source
 // locations (`CodegenOptions::default()`).
-const FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed";
+const FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true";
+// An optimized build's ISA setting (`isa_with_flags`' `speed`).
+const SPEED_FLAG: Str = ";opt_level=speed";
 const NAN_FLAG: Str = ";enable_nan_canonicalization=true";
 const MODULE_NAME: Str = "vesper";
 const KEEP_CLIF_OFF: u64 = 0;
 // The request keeps the CLIF text (`emit --emit clif`).
 const KEEP_CLIF_ON: u64 = 1;
 const SOURCE_LOCATIONS: u64 = 1;
-// `vesper build` optimizes unless `--no-opt` is given; the request's ISA
-// flags are the optimized build's.
+// `vesper build` optimizes unless `--no-opt` is given; a schema program's
+// request (`lowered_request_step`) is the optimized build's.
 const OPTIMIZE: bool = true;
 // The request names one export: the entry.
 const ONE_EXPORT: u64 = 1;
@@ -142,11 +144,19 @@ fn put_bytes(inout r#out: ChunkSeq[u8], in b: Slice[u8]) {
 
 // @vesper/native-lib's executable request (packages/vesper-native-lib
 // `executable_object`) over the calls input `calls`.
-fn request_of(in triple: Slice[u8], in calls: CallsInput, keep_clif: bool) -> ChunkSeq[u8] {
+fn request_of(
+    in triple: Slice[u8],
+    in calls: CallsInput,
+    keep_clif: bool,
+    optimize: bool
+) -> ChunkSeq[u8] {
     let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_bytes(inout q, in triple);
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
     flags.extend(in FLAGS.as_bytes());
+    if optimize {
+        flags.extend(in SPEED_FLAG.as_bytes());
+    }
     if calls.det_float {
         flags.extend(in NAN_FLAG.as_bytes());
     }
@@ -176,25 +186,27 @@ fn request_step(
     in triple: Slice[u8],
     in object: Slice[u8],
     profile: bool,
-    keep_clif: bool
+    keep_clif: bool,
+    optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
     let calls = stage2_entry_calls_input(
         in root,
         in os.as_slice(),
         in ENTRY.as_bytes(),
-        OPTIMIZE,
+        optimize,
         profile
     );
     profile_heap(profile, in "park_native_request");
-    park_calls(in calls, in triple, in object, keep_clif)
+    park_calls(in calls, in triple, in object, keep_clif, optimize)
 }
 
 fn park_calls(
     in calls: CallsInput,
     in triple: Slice[u8],
     in object: Slice[u8],
-    keep_clif: bool
+    keep_clif: bool,
+    optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     // An empty input (no front end ran) declines too.
     if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
@@ -222,7 +234,7 @@ fn park_calls(
     if parked != OBJECT_BUILT {
         return parked;
     }
-    let req = request_of(in triple, in calls, keep_clif);
+    let req = request_of(in triple, in calls, keep_clif, optimize);
     park(in object, in req.as_slice(), OBJECT_BUILT)
 }
 
@@ -250,6 +262,18 @@ pub fn park_request(
     park_request_profiled(in root, in triple, in object, false)
 }
 
+// `park_request` for a build that is optimized unless `--no-opt` (`optimize`
+// false). A handler is lowered flat when unoptimized, so the object differs
+// from Rust's (#6391).
+pub fn park_request_optimized(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    optimize: bool
+) -> u64 eff [Ffi[StdFs]] {
+    park_request_kept(in root, in triple, in object, false, false, optimize)
+}
+
 // `park_request` for a request that keeps the CLIF text, which
 // `clif_from_request` reads back.
 pub fn park_request_clif(
@@ -257,7 +281,7 @@ pub fn park_request_clif(
     in triple: Slice[u8],
     in object: Slice[u8]
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, true)
+    park_request_kept(in root, in triple, in object, false, true, OPTIMIZE)
 }
 
 pub fn park_request_profiled(
@@ -266,7 +290,7 @@ pub fn park_request_profiled(
     in object: Slice[u8],
     profile: bool
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, profile, false)
+    park_request_kept(in root, in triple, in object, profile, false, OPTIMIZE)
 }
 
 fn park_request_kept(
@@ -274,10 +298,11 @@ fn park_request_kept(
     in triple: Slice[u8],
     in object: Slice[u8],
     profile: bool,
-    keep_clif: bool
+    keep_clif: bool,
+    optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
-    let reason = request_step(in root, in triple, in object, profile, keep_clif);
+    let reason = request_step(in root, in triple, in object, profile, keep_clif, optimize);
     profile_heap(profile, in "request_before_heap_reset");
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
@@ -319,7 +344,7 @@ fn lowered_request_step(
     if calls.libraries.len() != 0 {
         return park(in object, in NEEDS_FOREIGN_SCHEMA.as_bytes(), OBJECT_FOREIGN);
     }
-    park_calls(in calls, in triple, in object, false)
+    park_calls(in calls, in triple, in object, false, OPTIMIZE)
 }
 
 // The text `park_request` parked at `object` (the front end's error after

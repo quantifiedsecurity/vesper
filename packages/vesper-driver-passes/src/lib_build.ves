@@ -4,18 +4,48 @@
 // `export_selected_files_dir`, @vesper/native-lib's request from its
 // `native_request` (over Stage 2's front end), and the object from
 // @vesper/native-lib. The driver (lib.ves) hands a build here only when
-// the Rust pass would build it the same way: a package, an explicit
-// triple without extra CPU features, optimized, no `--instance`. Every
+// the Rust pass would build it the same way: a package for an x86-64 or
+// AArch64 target (the host's, or an explicit triple, with its CPU
+// features), optimized or not, with its `--instance` specs. Every
 // decline leaves the whole build to the `LibBuild` pass, which also
 // reports any error, so nothing is written unless all three outputs were
 // made.
-use @vesper/export-build::{DECLINE_NONE, export_selected_files_dir};
+use @vesper/export-build::{DECLINE_NONE, export_selected_files_dir_instances};
+use @vesper/export-build::request_isa::{feature_flags, request_for_host_cpu, request_with_flags};
 use @vesper/export-build::native_request::{interface_summary, native_request_with_discovery};
 use @vesper/native-lib::{library_object_bytes};
 use @vesper-std/fs::{IoError, write_path};
 
-// `vesper build --lib` here is an optimized build.
-const LIBRARY_OPTIMIZE: bool = true;
+// The request with the build's ISA options applied (@vesper/export-build
+// `request_isa`): the `--target-features` settings, then the host CPU. A
+// build with neither gets its request back as it is. None when it does not
+// read as a request.
+fn isa_request(
+    sink request: ChunkSeq[u8],
+    in triple: Slice[u8],
+    in options: LibOptions
+) -> Option[ChunkSeq[u8]] {
+    let extra = if options.has_features {
+        feature_flags(in triple, in options.features.as_slice())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    if extra.len() == 0 && !options.host_cpu {
+        return Option::Some(request);
+    }
+    let with_features = if extra.len() == 0 {
+        request
+    } else {
+        match request_with_flags(in request.as_slice(), in extra.as_slice()) {
+            Option::Some(r) => r,
+            Option::None => return Option::None,
+        }
+    };
+    if options.host_cpu {
+        return request_for_host_cpu(in with_features.as_slice());
+    }
+    Option::Some(with_features)
+}
 
 // Why the build was left to the `LibBuild` pass (`LibBuilt.declined`),
 // after @vesper/export-build's `DECLINE_*` reasons.
@@ -23,6 +53,7 @@ pub const LIB_BUILT: u64 = 0;
 pub const LIB_NO_CALLS: u64 = 100;
 pub const LIB_NO_OBJECT: u64 = 101;
 pub const LIB_IO: u64 = 102;
+pub const LIB_NO_ISA: u64 = 103;
 
 // A build's outcome: `LIB_BUILT` and the summary's exported function
 // count and ABI tag, or why it was declined (an export-build `DECLINE_*`
@@ -47,6 +78,19 @@ pub struct LibOutputs {
     pub binding: ChunkSeq[u8],
 }
 
+// The options of a build beyond the package and its triple.
+pub struct LibOptions {
+    // An optimized build (`--no-opt` is off).
+    pub optimize: bool,
+    // `--target-features`: the list, when `has_features`.
+    pub has_features: bool,
+    pub features: ChunkSeq[u8],
+    // No `--target`: the object is made for the host CPU.
+    pub host_cpu: bool,
+    // The `--instance` specs as directive lines.
+    pub instances: ChunkSeq[u8],
+}
+
 // Builds library `library` of the package at `root` for `triple` (with
 // `--rust-types` `types` when `has_types`) and writes `out`.
 pub fn lib_build_package(
@@ -55,31 +99,37 @@ pub fn lib_build_package(
     in triple: Slice[u8],
     has_types: bool,
     in types: Slice[u8],
-    in r#out: LibOutputs
+    in r#out: LibOutputs,
+    in options: LibOptions
 ) -> LibBuilt eff [Ffi[StdFs], Ffi[Cranelift]] {
-    let files = export_selected_files_dir(
+    let files = export_selected_files_dir_instances(
         in root,
         in library,
         in triple,
         has_types,
         in types,
         r#out.has_interface,
-        r#out.has_binding
+        r#out.has_binding,
+        in options.instances.as_slice()
     );
     if files.declined != DECLINE_NONE {
         return declined(widen_u64(files.declined));
     }
-    let (made, req) = native_request_with_discovery(
+    let (made, request) = native_request_with_discovery(
         in root,
         in triple,
         in files.native.as_slice(),
         in files.wrappers.as_slice(),
         sink files.discovery,
-        LIBRARY_OPTIMIZE
+        options.optimize
     );
     if !made {
         return declined(LIB_NO_CALLS);
     }
+    let req = match isa_request(sink request, in triple, in options) {
+        Option::Some(r) => r,
+        Option::None => return declined(LIB_NO_ISA),
+    };
     let (built, object) = library_object_bytes(in req.as_slice());
     if !built {
         return declined(LIB_NO_OBJECT);

@@ -1,0 +1,297 @@
+// The ISA of an @vesper/native-lib request, rewritten after the request
+// is made: `--target-features` turns on the Cranelift settings of the
+// features Rust's names stand for (`native::set_target_features`,
+// `cranelift_feature`), and a build with no `--target` clears the
+// request's triple so Cranelift detects the host CPU, as the Rust CLI's
+// `cranelift_native` ISA does. The request is made for an explicit triple
+// first (Stage 2 lowers for that target); the header's triple field is
+// only the object module's ISA. Both the Rust-free `vesper build`
+// (@vesper/cli) and the hybrid driver's `build --lib` (@vesper/driver-passes)
+// use these.
+//
+// A request's header is: the triple (length word, bytes), the ISA flags
+// (length word, bytes), then the rest.
+
+// `--target-features`: Rust's feature names are split at `,`, and each one
+// that names a Cranelift ISA setting of the target's architecture turns it on;
+// any other changes nothing.
+const FEATURE_SEPARATOR: u8 = 44;
+const TRIPLE_SEPARATOR: u8 = 45;
+const SPACE: u8 = 32;
+const TAB_BYTE: u8 = 9;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const REQUEST_WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const SETTING_SEPARATOR: Str = ";";
+const SETTING_ON: Str = "=true";
+// A feature the target has no setting for.
+const NO_SETTING: Str = "";
+const ARCH_PREFIX_X86_64: Str = "x86_64";
+const ARCH_PREFIX_AARCH64: Str = "aarch64";
+
+// The host's triple, as the Rust compiler's native backend takes it with
+// no `--target`, by `std::env::consts::{ARCH, OS}`; empty for a host with
+// no native target.
+const ARCH_X86_64: Str = "x86_64";
+const ARCH_AARCH64: Str = "aarch64";
+const OS_LINUX: Str = "linux";
+const OS_MACOS: Str = "macos";
+const OS_WINDOWS: Str = "windows";
+const LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
+const LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
+const MACOS_AARCH64: Str = "aarch64-apple-darwin";
+const WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
+
+fn same(in s: Slice[u8], in t: Str) -> bool {
+    let b = t.as_bytes();
+    if s.len() != b.len() {
+        return false;
+    }
+    for i in 0..s.len() {
+        if s.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The name of the triple of the host whose `std::env::consts` are `os` and
+// `arch`, or empty.
+fn host_triple_name(in os: Slice[u8], in arch: Slice[u8]) -> Str {
+    if same(in os, in OS_LINUX) && same(in arch, in ARCH_X86_64) {
+        LINUX_X86_64
+    } else if same(in os, in OS_LINUX) && same(in arch, in ARCH_AARCH64) {
+        LINUX_AARCH64
+    } else if same(in os, in OS_MACOS) && same(in arch, in ARCH_AARCH64) {
+        MACOS_AARCH64
+    } else if same(in os, in OS_WINDOWS) && same(in arch, in ARCH_X86_64) {
+        WINDOWS_X86_64
+    } else {
+        ""
+    }
+}
+
+// The triple of the host whose `std::env::consts` are `os` and `arch`.
+pub fn host_triple_of(in os: Slice[u8], in arch: Slice[u8]) -> ChunkSeq[u8] {
+    let mut triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    triple.extend(in host_triple_name(in os, in arch).as_bytes());
+    triple
+}
+
+// The Cranelift ISA setting of the x86-64 feature `name` (Rust's name), or
+// empty.
+fn x86_setting(in name: Slice[u8]) -> Str {
+    if same(in name, in "sse3") {
+        "has_sse3"
+    } else if same(in name, in "ssse3") {
+        "has_ssse3"
+    } else if same(in name, in "sse4.1") {
+        "has_sse41"
+    } else if same(in name, in "sse4.2") {
+        "has_sse42"
+    } else if same(in name, in "popcnt") {
+        "has_popcnt"
+    } else if same(in name, in "avx") {
+        "has_avx"
+    } else if same(in name, in "avx2") {
+        "has_avx2"
+    } else if same(in name, in "fma") {
+        "has_fma"
+    } else if same(in name, in "bmi1") {
+        "has_bmi1"
+    } else if same(in name, in "bmi2") {
+        "has_bmi2"
+    } else if same(in name, in "lzcnt") {
+        "has_lzcnt"
+    } else if same(in name, in "cmpxchg16b") {
+        "has_cmpxchg16b"
+    } else if same(in name, in "avx512f") {
+        "has_avx512f"
+    } else if same(in name, in "avx512vl") {
+        "has_avx512vl"
+    } else if same(in name, in "avx512dq") {
+        "has_avx512dq"
+    } else if same(in name, in "avx512bitalg") {
+        "has_avx512bitalg"
+    } else if same(in name, in "avx512vbmi") {
+        "has_avx512vbmi"
+    } else {
+        ""
+    }
+}
+
+// The Cranelift ISA setting of the AArch64 feature `name`, or empty.
+fn aarch64_setting(in name: Slice[u8]) -> Str {
+    if same(in name, in "lse") {
+        "has_lse"
+    } else if same(in name, in "paca") {
+        "has_pauth"
+    } else if same(in name, in "fp16") {
+        "has_fp16"
+    } else {
+        ""
+    }
+}
+
+// Whether `triple` starts with the architecture `arch`.
+fn arch_is(in triple: Slice[u8], in arch: Str) -> bool {
+    let a = arch.as_bytes();
+    if triple.len() <= a.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if triple.try_get(i).unwrap_or(0) != a.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    triple.try_get(a.len()).unwrap_or(0) == TRIPLE_SEPARATOR
+}
+
+// The request's extra ISA flags for `--target-features`: `;setting=true` for
+// each feature of `list` that the target's architecture has a setting for.
+pub fn feature_flags(in triple: Slice[u8], in list: Slice[u8]) -> ChunkSeq[u8] {
+    let x86 = arch_is(in triple, in ARCH_PREFIX_X86_64);
+    let arm = arch_is(in triple, in ARCH_PREFIX_AARCH64);
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // One more step than the list has bytes: the last name ends at its end.
+    for i in 0..wrapping_add(list.len(), 1) {
+        let c = list.try_get(i).unwrap_or(FEATURE_SEPARATOR);
+        if c != FEATURE_SEPARATOR && i < list.len() {
+            name.push(c);
+            continue;
+        }
+        let trimmed = trim_spaces(in name.as_slice());
+        let setting = if x86 {
+            x86_setting(in trimmed.as_slice())
+        } else if arm {
+            aarch64_setting(in trimmed.as_slice())
+        } else {
+            NO_SETTING
+        };
+        if setting.len() != 0 {
+            flags.extend(in SETTING_SEPARATOR.as_bytes());
+            flags.extend(in setting.as_bytes());
+            flags.extend(in SETTING_ON.as_bytes());
+        }
+        name.clear();
+    }
+    flags
+}
+
+// `bytes` without leading and trailing ASCII whitespace (`str::trim` of a
+// feature name).
+fn trim_spaces(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && is_space(bytes.try_get(start).unwrap_or(0)) {
+        start = wrapping_add(start, 1);
+    }
+    while end > start && is_space(bytes.try_get(wrapping_sub(end, 1)).unwrap_or(0)) {
+        end = wrapping_sub(end, 1);
+    }
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in start..end {
+        buf.push(bytes.try_get(i).unwrap_or(0));
+    }
+    buf
+}
+
+fn is_space(c: u8) -> bool {
+    c == SPACE || c == TAB_BYTE || c == NEWLINE || c == CARRIAGE_RETURN
+}
+
+fn put_request_word(inout buf: ChunkSeq[u8], v: u64) {
+    for b in 0..REQUEST_WORD_BYTES {
+        buf.push(wrapping_u8(
+            wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+        ));
+    }
+}
+
+// `req` with `extra` appended to its ISA flags (the header's second
+// field, after the triple). None when `req` does not read as a header.
+pub fn request_with_flags(in req: Slice[u8], in extra: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let triple_len = match req.try_read_u64_le(0) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    let flags_at = wrapping_add(REQUEST_WORD_BYTES, triple_len);
+    let flags_len = match req.try_read_u64_le(flags_at) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    let flags_start = wrapping_add(flags_at, REQUEST_WORD_BYTES);
+    let flags_end = wrapping_add(flags_start, flags_len);
+    if flags_end > req.len() {
+        return Option::None;
+    }
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..flags_at {
+        buf.push(req.try_get(i).unwrap_or(0));
+    }
+    put_request_word(inout buf, wrapping_add(flags_len, extra.len()));
+    for i in flags_start..flags_end {
+        buf.push(req.try_get(i).unwrap_or(0));
+    }
+    buf.extend(in extra);
+    for i in flags_end..req.len() {
+        buf.push(req.try_get(i).unwrap_or(0));
+    }
+    Option::Some(buf)
+}
+
+// Whether the triple at the start of `req` (`triple_len` bytes after its
+// length word) names Windows.
+fn request_is_windows(in req: Slice[u8], triple_len: u64) -> bool {
+    let w = OS_WINDOWS.as_bytes();
+    if w.len() > triple_len {
+        return false;
+    }
+    let from = REQUEST_WORD_BYTES;
+    for at in 0..wrapping_add(wrapping_sub(triple_len, w.len()), 1) {
+        let mut found = true;
+        for i in 0..w.len() {
+            let c = req.try_get(wrapping_add(wrapping_add(from, at), i)).unwrap_or(0);
+            if c != w.try_get(i).unwrap_or(0) {
+                found = false;
+                break;
+            }
+        }
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+// `req` with an empty triple, so the object's module takes the host CPU's
+// ISA (what `vesper build` with no `--target` does). A Windows request is
+// returned as it is: native-lib reads the sequence runtime's Windows word
+// from the triple, so a Windows host keeps its baseline ISA. None when
+// `req` does not read as a header.
+pub fn request_for_host_cpu(in req: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let triple_len = match req.try_read_u64_le(0) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    let rest = wrapping_add(REQUEST_WORD_BYTES, triple_len);
+    if rest > req.len() {
+        return Option::None;
+    }
+    let windows = request_is_windows(in req, triple_len);
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if windows {
+        for i in 0..req.len() {
+            buf.push(req.try_get(i).unwrap_or(0));
+        }
+        return Option::Some(buf);
+    }
+    put_request_word(inout buf, 0);
+    for i in rest..req.len() {
+        buf.push(req.try_get(i).unwrap_or(0));
+    }
+    Option::Some(buf)
+}

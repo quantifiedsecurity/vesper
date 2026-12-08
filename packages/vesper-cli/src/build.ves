@@ -21,17 +21,23 @@
 // `build_single`): the compile commands' front checks it and answers the
 // Rust CLI's entry errors, then the package is built as above and removed.
 //
-// Everything else `build` takes says it is not here yet: `--lib` of a
-// single source file, `--target bpf`, `wasm32-wasip2` and the freestanding
-// triples (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`),
-// `--no-opt` and the split optimizer flags, `--target-features`, the
-// verifier flags, `--tee` and `--codegen`.
+// `--no-opt` builds the unoptimized program (a handler is lowered flat, as an
+// optimized build does, so its object is not byte-equal to Rust's, #6391), `--target-features`
+// rewrites the request's ISA flags and a build with no `--target` clears
+// the request's triple so Cranelift detects the host CPU, as Rust does
+// (@vesper/export-build `request_isa`).
+//
+// Everything else `build` takes says it is not here yet: `--target bpf`,
+// `wasm32-wasip2` and the freestanding triples
+// (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the split
+// optimizer flags, the verifier flags, `--tee` and `--codegen`.
 use @vesper/driver::{
     Args, Options, cmd_build, eq, exclusive, format_windows_linker_failed, has, item_count,
-    lib_default_name, lib_job_checks, lib_mode, list_instance, list_link_search, parse, parsed_help,
-    parsed_ok, slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker, slot_output,
-    slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end, value_start,
-    windows_link_args_nul, windows_linker_flavor, with_extension
+    lib_default_name, lib_instance_directives, lib_job_checks, lib_mode, list_instance,
+    list_link_search, parse, parsed_help, parsed_ok, slot_entry, slot_input, slot_interface,
+    slot_lib_name, slot_linker, slot_output, slot_rust_binding, slot_rust_types, slot_target,
+    slot_target_features, value_end, value_start, windows_link_args_nul, windows_linker_flavor,
+    with_extension
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -46,6 +52,9 @@ use @vesper/codegen-export::iface::{
 use @vesper/export-build::{
     DECLINE_NONE, DECLINE_REFUSED, discover_package_graph, export_reuse, target_os
 };
+use @vesper/export-build::request_isa::{
+    feature_flags, host_triple_of, request_for_host_cpu, request_with_flags
+};
 use @vesper/port-builder::steps::{
     EXPORT_IO, OBJECT_NO_CALLS, export_step, object_step, parked_interface, parked_refusal,
     request_step, request_step_shared
@@ -53,9 +62,10 @@ use @vesper/port-builder::steps::{
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::{is_freestanding, is_windows};
 use @vesper/exe-builder::object::{
-    LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request, parked_text
+    LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request_optimized,
+    parked_text
 };
-use @vesper-std/env::os_name;
+use @vesper-std/env::{os_name, var_bytes};
 use @vesper/msvc::{MsvcTools, apply_library_environment, find_lld_link, find_msvc_if, has_lib_env};
 use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
@@ -136,17 +146,10 @@ const RETURN_BYTE: u8 = 13;
 const TARGET_BPF: Str = "bpf";
 const TARGET_WASI: Str = "wasm32-wasip2";
 
-// The host's triple, as the Rust compiler's native backend takes it with
-// no `--target`, by `std::env::consts::{ARCH, OS}`.
-const ARCH_X86_64: Str = "x86_64";
-const ARCH_AARCH64: Str = "aarch64";
-const OS_LINUX: Str = "linux";
-const OS_MACOS: Str = "macos";
+// The host's `std::env::consts::{ARCH, OS}` triple (@vesper/export-build::request_isa) is the
+// triple of a build with no `--target`; these two name the hosts the CLI links for.
 const OS_WINDOWS: Str = "windows";
-const LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
-const LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
 const MACOS_AARCH64: Str = "aarch64-apple-darwin";
-const WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
 
 // The Rust CLI's messages.
 const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
@@ -193,9 +196,6 @@ const BUILT: Str = "built ";
 const WHAT_NOT_YET: Str = "build";
 const OBJECT_NOT_WRITTEN: Str = ": the object could not be written";
 // What `build` does not take yet, after `vesper: build `.
-// An `--instance` spec as a directive line of the root module.
-const INSTANCE_DIRECTIVE_LINE: Str = "// @export instance ";
-const NEWLINE_BYTE_INSTANCE: u8 = 10;
 const NOT_YET_LIB_FILE: Str = "--lib of a single source file";
 const NOT_YET_LIB_TENSOR: Str = "--lib of a tensor program";
 // Why Stage 2's library steps stopped, after `vesper: build --lib: `.
@@ -225,22 +225,8 @@ const DIGIT_ZERO: u64 = 48;
 const NO_HEAP_MARK: u64 = 0;
 const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen";
 const NOT_YET_NO_OPT: Str = "--no-opt";
-// `--target-features`: Rust's feature names are split at `,`, and each one
-// that names a Cranelift ISA setting of the target's architecture turns it on
-// (`native::set_target_features`, `cranelift_feature`); any other changes
-// nothing.
-// Why the request's flags could not be rewritten.
+// The parked request could not be rewritten for the ISA options (`--target-features`).
 const NOT_YET_FEATURES: Str = "--target-features: the parked request did not read back";
-const FEATURE_SEPARATOR: u8 = 44;
-const TRIPLE_SEPARATOR: u8 = 45;
-const CARRIAGE_RETURN: u8 = 13;
-const REQUEST_WORD_BYTES: u64 = 8;
-const BYTE_BITS: u32 = 8;
-const BYTE_MASK: u64 = 255;
-const SETTING_SEPARATOR: Str = ";";
-const SETTING_ON: Str = "=true";
-const ARCH_PREFIX_X86_64: Str = "x86_64";
-const ARCH_PREFIX_AARCH64: Str = "aarch64";
 const NOT_YET_TARGET: Str = "--target ";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
@@ -291,19 +277,27 @@ fn not_yet_str(in what: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 pub fn host_triple() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     let arch = arch_name();
     let os = os_name();
-    if eq(in os.as_bytes(), in OS_LINUX) && eq(in arch.as_bytes(), in ARCH_X86_64) {
-        return str_bytes(in LINUX_X86_64);
+    host_triple_of(in os.as_bytes(), in arch.as_bytes())
+}
+
+// The variable under which Cranelift's Wasm build names the host it cannot
+// detect (`host_isa_builder` of crates/vesper-cranelift-sys): the triple of
+// an empty-triple request.
+const CRANELIFT_HOST_VARIABLE: Str = "VESPER_CRANELIFT_HOST";
+
+// `host_triple`, or under Wasm (where it is empty) the host Cranelift is
+// told to build for (`VESPER_CRANELIFT_HOST`, its baseline ISA), or empty.
+// `emit` uses it so that a default-target object can be made and compared
+// where no host is detected; `build` still declines there (no linker).
+pub fn emit_host_triple() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let host = host_triple();
+    if host.len() != 0 {
+        return host;
     }
-    if eq(in os.as_bytes(), in OS_LINUX) && eq(in arch.as_bytes(), in ARCH_AARCH64) {
-        return str_bytes(in LINUX_AARCH64);
+    match var_bytes(in CRANELIFT_HOST_VARIABLE) {
+        Option::Some(named) => named,
+        Option::None => ChunkSeq::new[u8](),
     }
-    if eq(in os.as_bytes(), in OS_MACOS) && eq(in arch.as_bytes(), in ARCH_AARCH64) {
-        return str_bytes(in MACOS_AARCH64);
-    }
-    if eq(in os.as_bytes(), in OS_WINDOWS) && eq(in arch.as_bytes(), in ARCH_X86_64) {
-        return str_bytes(in WINDOWS_X86_64);
-    }
-    ChunkSeq::new[u8]()
 }
 
 // Remove `path`, quietly (a failed build's object).
@@ -960,174 +954,11 @@ fn not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[Io
     error(in m.as_slice())
 }
 
-// The Cranelift ISA setting of the x86-64 feature `name` (Rust's name), or
-// empty.
-fn x86_setting(in name: Slice[u8]) -> Str {
-    if eq(in name, in "sse3") {
-        "has_sse3"
-    } else if eq(in name, in "ssse3") {
-        "has_ssse3"
-    } else if eq(in name, in "sse4.1") {
-        "has_sse41"
-    } else if eq(in name, in "sse4.2") {
-        "has_sse42"
-    } else if eq(in name, in "popcnt") {
-        "has_popcnt"
-    } else if eq(in name, in "avx") {
-        "has_avx"
-    } else if eq(in name, in "avx2") {
-        "has_avx2"
-    } else if eq(in name, in "fma") {
-        "has_fma"
-    } else if eq(in name, in "bmi1") {
-        "has_bmi1"
-    } else if eq(in name, in "bmi2") {
-        "has_bmi2"
-    } else if eq(in name, in "lzcnt") {
-        "has_lzcnt"
-    } else if eq(in name, in "cmpxchg16b") {
-        "has_cmpxchg16b"
-    } else if eq(in name, in "avx512f") {
-        "has_avx512f"
-    } else if eq(in name, in "avx512vl") {
-        "has_avx512vl"
-    } else if eq(in name, in "avx512dq") {
-        "has_avx512dq"
-    } else if eq(in name, in "avx512bitalg") {
-        "has_avx512bitalg"
-    } else if eq(in name, in "avx512vbmi") {
-        "has_avx512vbmi"
-    } else {
-        ""
-    }
-}
-
-// The Cranelift ISA setting of the AArch64 feature `name`, or empty.
-fn aarch64_setting(in name: Slice[u8]) -> Str {
-    if eq(in name, in "lse") {
-        "has_lse"
-    } else if eq(in name, in "paca") {
-        "has_pauth"
-    } else if eq(in name, in "fp16") {
-        "has_fp16"
-    } else {
-        ""
-    }
-}
-
-// Whether `triple` starts with the architecture `arch`.
-fn arch_is(in triple: Slice[u8], in arch: Str) -> bool {
-    let a = arch.as_bytes();
-    if triple.len() <= a.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if triple.try_get(i).unwrap_or(0) != a.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    triple.try_get(a.len()).unwrap_or(0) == TRIPLE_SEPARATOR
-}
-
-// The request's extra ISA flags for `--target-features`: `;setting=true` for
-// each feature of `list` that the target's architecture has a setting for.
-fn feature_flags(in triple: Slice[u8], in list: Slice[u8]) -> ChunkSeq[u8] {
-    let x86 = arch_is(in triple, in ARCH_PREFIX_X86_64);
-    let arm = arch_is(in triple, in ARCH_PREFIX_AARCH64);
-    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    // One more step than the list has bytes: the last name ends at its end.
-    for i in 0..wrapping_add(list.len(), 1) {
-        let c = list.try_get(i).unwrap_or(FEATURE_SEPARATOR);
-        if c != FEATURE_SEPARATOR && i < list.len() {
-            name.push(c);
-            continue;
-        }
-        let trimmed = trim_spaces(in name.as_slice());
-        let setting = if x86 {
-            x86_setting(in trimmed.as_slice())
-        } else if arm {
-            aarch64_setting(in trimmed.as_slice())
-        } else {
-            ""
-        };
-        if setting.len() != 0 {
-            flags.extend(in SETTING_SEPARATOR.as_bytes());
-            flags.extend(in setting.as_bytes());
-            flags.extend(in SETTING_ON.as_bytes());
-        }
-        name.clear();
-    }
-    flags
-}
-
-// `bytes` without leading and trailing ASCII whitespace (`str::trim` of a
-// feature name).
-fn trim_spaces(in bytes: Slice[u8]) -> ChunkSeq[u8] {
-    let mut start = 0;
-    let mut end = bytes.len();
-    while start < end && is_space(bytes.try_get(start).unwrap_or(0)) {
-        start = wrapping_add(start, 1);
-    }
-    while end > start && is_space(bytes.try_get(wrapping_sub(end, 1)).unwrap_or(0)) {
-        end = wrapping_sub(end, 1);
-    }
-    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in start..end {
-        buf.push(bytes.try_get(i).unwrap_or(0));
-    }
-    buf
-}
-
-fn is_space(c: u8) -> bool {
-    c == SPACE || c == TAB_BYTE || c == NEWLINE || c == CARRIAGE_RETURN
-}
-
-fn put_request_word(inout buf: ChunkSeq[u8], v: u64) {
-    for b in 0..REQUEST_WORD_BYTES {
-        buf.push(wrapping_u8(
-            wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
-        ));
-    }
-}
-
-// The parked request at `object` with `extra` appended to its ISA flags
-// (the request's second field, after the triple), written back. False when
-// the request does not read as a header or cannot be written.
-fn add_request_flags(in object: Slice[u8], in extra: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    if extra.len() == 0 {
-        return true;
-    }
-    let req = parked_text(in object);
-    let at = req.as_slice();
-    let triple_len = match at.try_read_u64_le(0) {
-        Option::Some(n) => n,
-        Option::None => return false,
-    };
-    let flags_at = wrapping_add(REQUEST_WORD_BYTES, triple_len);
-    let flags_len = match at.try_read_u64_le(flags_at) {
-        Option::Some(n) => n,
-        Option::None => return false,
-    };
-    let flags_start = wrapping_add(flags_at, REQUEST_WORD_BYTES);
-    let flags_end = wrapping_add(flags_start, flags_len);
-    if flags_end > at.len() {
-        return false;
-    }
-    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in 0..flags_at {
-        buf.push(at.try_get(i).unwrap_or(0));
-    }
-    put_request_word(inout buf, wrapping_add(flags_len, extra.len()));
-    for i in flags_start..flags_end {
-        buf.push(at.try_get(i).unwrap_or(0));
-    }
-    buf.extend(in extra);
-    for i in flags_end..at.len() {
-        buf.push(at.try_get(i).unwrap_or(0));
-    }
+// Write `text` back to the parked request at `object`: false when it
+// cannot be written.
+fn rewrite_request(in object: Slice[u8], in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
-        write_path(in object, in buf.as_slice());
+        write_path(in object, in text);
         true
     } with {
         return v => v,
@@ -1135,37 +966,39 @@ fn add_request_flags(in object: Slice[u8], in extra: Slice[u8]) -> bool eff [Ffi
     }
 }
 
-// Apply `--target-features` to the request parked at `object`: false when
-// it could not be rewritten.
-fn apply_target_features(
+// Apply the ISA options to the request parked at `object`: the
+// `--target-features` settings, and the host CPU for a build with no
+// `--target` (the request was made for the host's triple; clearing it lets
+// Cranelift detect the CPU, as the Rust CLI's ISA does). False when it
+// could not be rewritten.
+pub fn apply_target_features(
     in o: Options,
     in triple: Slice[u8],
     in object: Slice[u8]
 ) -> bool eff [Ffi[StdFs]] {
-    if !has(in o, slot_target_features()) {
+    if has(in o, slot_target_features()) {
+        let list = value(in o, slot_target_features());
+        let extra = feature_flags(in triple, in list.as_slice());
+        if extra.len() != 0 {
+            let req = parked_text(in object);
+            match request_with_flags(in req.as_slice(), in extra.as_slice()) {
+                Option::Some(rewritten) => {
+                    if !rewrite_request(in object, in rewritten.as_slice()) {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        }
+    }
+    if has(in o, slot_target()) {
         return true;
     }
-    let list = value(in o, slot_target_features());
-    let extra = feature_flags(in triple, in list.as_slice());
-    add_request_flags(in object, in extra.as_slice())
-}
-
-// The `--instance` specs as `// @export instance <spec>` lines, one each.
-fn instance_directives(in o: Options) -> ChunkSeq[u8] {
-    let mut lines: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in 0..item_count(in o) {
-        if o.item_kind.try_get(i).unwrap_or(list_link_search()) != list_instance() {
-            continue;
-        }
-        let from = o.item_start.try_get(i).unwrap_or(0);
-        let to = o.item_end.try_get(i).unwrap_or(0);
-        lines.extend(in INSTANCE_DIRECTIVE_LINE.as_bytes());
-        for k in from..to {
-            lines.push(o.text.try_get(k).unwrap_or(0));
-        }
-        lines.push(NEWLINE_BYTE_INSTANCE);
+    let req = parked_text(in object);
+    match request_for_host_cpu(in req.as_slice()) {
+        Option::Some(host) => rewrite_request(in object, in host.as_slice()),
+        Option::None => false,
     }
-    lines
 }
 
 // What `build` does not take here yet, or empty.
@@ -1173,12 +1006,15 @@ pub fn declined(in o: Options) -> ChunkSeq[u8] {
     declined_options(in o, false)
 }
 
-// `declined`, where a library (`lib`) builds unoptimized under `--no-opt`.
+// `declined`, where a library (`lib`) takes the split optimizer flags as
+// `--no-opt` does.
 fn declined_options(in o: Options, lib: bool) -> ChunkSeq[u8] {
     if exclusive(in o) {
         return str_bytes(in NOT_YET_EXCLUSIVE);
     }
-    if !lib && (!o.optimize || !o.ast_optimize) {
+    // `--no-opt` turns both optimizers off; `--no-ast-opt` or `--no-ir-opt`
+    // alone (`emit` takes them) is not built here.
+    if !lib && o.optimize != o.ast_optimize {
         return str_bytes(in NOT_YET_NO_OPT);
     }
     if has(in o, slot_target()) {
@@ -1297,10 +1133,16 @@ fn build_executable(
     let windows_host = eq(in host.as_bytes(), in OS_WINDOWS);
     let object = with_extension(in path.as_slice(), in OBJECT_EXTENSION, windows_host);
     let linker = value(in o, slot_linker());
+    // `--no-opt` turns both optimizers off (`opt` and `ast_opt` of the Rust CLI).
+    let optimized = o.optimize && o.ast_optimize;
+    // A schema program's request is the optimized build's.
+    if schema && !optimized {
+        return not_yet_str(in NOT_YET_NO_OPT);
+    }
     let reason = if schema {
         park_schema_request(in root, in triple.as_slice(), in object.as_slice())
     } else {
-        park_request(in root, in triple.as_slice(), in object.as_slice())
+        park_request_optimized(in root, in triple.as_slice(), in object.as_slice(), optimized)
     };
     if reason == STEP_IO {
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1601,7 +1443,7 @@ fn build_lib_at(
     // `--no-opt` turns both optimizers off (`opt` and `ast_opt` of the Rust CLI).
     let optimized = o.optimize && o.ast_optimize;
     let mut reuse = export_reuse(true);
-    reuse.instances = instance_directives(in o);
+    reuse.instances = lib_instance_directives(in o);
     reuse.scratch = stage2_heap_mark();
     let exported = export_step(
         in input,

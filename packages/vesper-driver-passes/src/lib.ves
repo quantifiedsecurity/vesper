@@ -20,16 +20,19 @@ use @vesper/driver::{
     Options, cmd_run, cmd_jit, cmd_build, slot_input, slot_output, slot_entry, slot_target,
     slot_linker, slot_codegen, slot_policy, has, is, exclusive, lib_job_checks,
     slot_target_features, slot_lib_name, slot_interface, slot_rust_binding, slot_rust_types,
-    lib_has_instances, lib_default_name, file_name, with_extension, windows_output_stage_prefix
+    lib_instance_directives, lib_default_name, file_name, with_extension,
+    windows_output_stage_prefix
 };
-use @vesper-std/env::{var_bytes, os, os_linux, os_macos, os_windows};
+use @vesper-std/env::{var_bytes, os, os_linux, os_macos, os_name, os_windows};
 use @vesper-std/process::{
     ProcCommand, command_path, arg_bytes as proc_arg, spawn, wait, release, success, stdio,
     stdout_stream as process_stdout, stderr_stream as process_stderr, null as process_null
 };
 use @vesper-std/fs::{
-    IoError, write_path, replace_path, replace_compiler_output, remove_file, process_id
+    IoError, arch_name, write_path, read_path, kind_file, replace_path, replace_compiler_output,
+    remove_file, process_id
 };
+use @vesper-std/fs::walk::{walk_path, entry_count, entry_join, entry_kind, entry_start, entry_end};
 // `vesper build --target wasm32-wasip2` in Vesper (#1895).
 use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_module};
 use @vesper/wit-component::{wit_component_command};
@@ -42,11 +45,12 @@ use @vesper/driver::{Args};
 // Target triples (#1896).
 use @vesper/driver::triple::{is_windows as triple_is_windows};
 // `build --lib` of a package in Vesper (#1893).
-use self::lib_build::{LIB_BUILT, LibOutputs, lib_build_package};
+use self::lib_build::{LIB_BUILT, LibOptions, LibOutputs, lib_build_package};
+use @vesper/export-build::request_isa::{host_triple_of};
 // `vesper emit` and the native object (#2919).
 use self::emit::{emit, word_at, write_object};
 // The verified build and the semantic check (#2919).
-use self::verified::{starts_with, verified_build};
+use self::verified::{contains, starts_with, verified_build};
 use self::windows_link::{DEFAULT_LINKER, link_failed, windows_link};
 // The checked world the driver holds (#2024).
 use @vesper/driver-front::world::{
@@ -148,27 +152,105 @@ fn drive(
     emit(inout s, in o)
 }
 
+// The root module and the source suffix of a package's files.
+const LIB_ROOT_MODULE: Str = "lib.ves";
+const SOURCE_SUFFIX: Str = ".ves";
+const SOURCE_DIR: Str = "src";
+// What marks an export directive or attribute in a source file.
+const EXPORT_MARK: Str = "@export";
+
+// Whether `text` ends with `suffix`.
+fn ends_with(in text: Slice[u8], in suffix: Slice[u8]) -> bool {
+    if text.len() < suffix.len() {
+        return false;
+    }
+    starts_with(in text[wrapping_sub(text.len(), suffix.len())..text.len()], in suffix)
+}
+
+// Whether a path under `src/` names a source file other than the root
+// module.
+fn is_non_root_source(in name: Slice[u8]) -> bool {
+    if !ends_with(in name, in SOURCE_SUFFIX.as_bytes()) {
+        return false;
+    }
+    name.len() != LIB_ROOT_MODULE.len() || !starts_with(in name, in LIB_ROOT_MODULE.as_bytes())
+}
+
+// Whether a source file of the package at `input` other than its root
+// module `src/lib.ves` mentions `@export`. Rust reads `abi` from such a
+// file with a warning and refuses every other directive or attribute
+// there; the Vesper build reads the root module only, so it leaves these
+// packages (and any package whose files cannot be listed or read) to the
+// Rust pass, which reports them.
+fn directives_outside_root(in input: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    dir.extend(in input);
+    dir.push(47);
+    dir.extend(in SOURCE_DIR.as_bytes());
+    handle Fail[IoError] in {
+        let files = walk_path(in dir.as_slice());
+        for i in 0..entry_count(in files) {
+            if entry_kind(in files, i) != kind_file() {
+                continue;
+            }
+            if !is_non_root_source(
+                in files.bytes[entry_start(in files, i)..entry_end(in files, i)]
+            ) {
+                continue;
+            }
+            let path = entry_join(in dir.as_slice(), in files, i);
+            let text = read_path(in path.as_slice());
+            if contains(in text.as_slice(), in EXPORT_MARK.as_bytes()) {
+                return true;
+            }
+        }
+        false
+    } with {
+        return v => v,
+        raise(_e, _k) => true,
+    }
+}
+
 // `build --lib` of a package in Vesper (lib_build.ves), when the Rust
-// `LibBuild` pass would build it the same way: an explicit x86-64 or
-// AArch64 triple without extra CPU features, both optimizers on, no
-// `--instance`. True when the outputs were written and the summary
-// printed; false leaves the whole build to `LibBuild`.
+// `LibBuild` pass would build it the same way: an x86-64 or AArch64
+// target, the host's (no `--target`: the object is made for the host CPU,
+// as `cranelift_native` detects it) or an explicit triple with its
+// `--target-features`, both optimizers on or both off (`--no-opt`), and
+// the `--instance` specs. True when the outputs were written and the
+// summary printed; false leaves the whole build to `LibBuild`.
 fn lib_build_vesper(
     in o: Options
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
-    if !has(in o, slot_target()) || has(in o, slot_target_features()) {
+    if o.split_optimize || o.optimize != o.ast_optimize {
         return false;
     }
-    if !o.optimize || !o.ast_optimize || o.split_optimize || lib_has_instances(in o) {
+    let explicit = has(in o, slot_target());
+    // `--target-features` needs `--target`; the driver's checks refuse it
+    // without one.
+    if has(in o, slot_target_features()) && !explicit {
         return false;
     }
-    let triple = value(in o, slot_target());
+    let host = os_name();
+    let arch = arch_name();
+    let triple = if explicit {
+        value(in o, slot_target())
+    } else {
+        host_triple_of(in host.as_bytes(), in arch.as_bytes())
+    };
+    // A Windows host keeps the baseline ISA (request_for_host_cpu), which
+    // is not what Rust's host detection builds for.
+    if !explicit && os() == os_windows() {
+        return false;
+    }
     if !starts_with(in triple.as_slice(), in LIB_TRIPLE_X86_64.as_bytes())
         && !starts_with(in triple.as_slice(), in LIB_TRIPLE_AARCH64.as_bytes())
     {
         return false;
     }
     let input = value(in o, slot_input());
+    if directives_outside_root(in input.as_slice()) {
+        return false;
+    }
     let library = if has(in o, slot_lib_name()) {
         value(in o, slot_lib_name())
     } else {
@@ -186,13 +268,21 @@ fn lib_build_vesper(
         binding: value(in o, slot_rust_binding()),
     };
     let types = value(in o, slot_rust_types());
+    let options = LibOptions {
+        optimize: o.optimize,
+        has_features: has(in o, slot_target_features()),
+        features: value(in o, slot_target_features()),
+        host_cpu: !explicit,
+        instances: lib_instance_directives(in o),
+    };
     let built = lib_build_package(
         in input.as_slice(),
         in library.as_slice(),
         in triple.as_slice(),
         has(in o, slot_rust_types()),
         in types.as_slice(),
-        in r#out
+        in r#out,
+        in options
     );
     lib_build_stats(in library.as_slice(), built.declined);
     if built.declined != LIB_BUILT {

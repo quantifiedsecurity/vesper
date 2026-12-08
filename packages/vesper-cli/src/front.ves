@@ -21,11 +21,12 @@ use @vesper/driver-front::front::{source_has_pub_fn, source_names_tensor};
 use @vesper/driver-front::host::{HostSession, dh_close};
 use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, clif_from_request, jit_package, object_from_request,
-    park_request, park_request_clif, parked_text
+    park_request_clif, park_request_optimized, parked_text
 };
 use @vesper-std/fs::{IoError, is_dir_path, process_id, read_path, remove_file};
 use super::build::{
-    build_lib_single, build_single, declined, host_triple, lib_no_exports, lib_tensor
+    apply_target_features, build_lib_single, build_single, declined, emit_host_triple, host_triple,
+    lib_no_exports, lib_tensor
 };
 use super::single::{package_new, package_remove, scratch_directory};
 
@@ -131,7 +132,7 @@ fn emit_native_from_root(
     let reason = if clif {
         park_request_clif(in root, in triple, in request_path)
     } else {
-        park_request(in root, in triple, in request_path)
+        park_request_optimized(in root, in triple, in request_path, o.optimize && o.ast_optimize)
     };
     let plan_path = beside(in request_path, in LINK_SUFFIX);
     remove_file_quietly(in plan_path.as_slice());
@@ -156,6 +157,11 @@ fn emit_native_from_root(
             return error(in CLIF_FAILED.as_bytes());
         }
         return write_output(inout s, in o, in built.error.as_slice());
+    }
+    // `--target-features`, and the host CPU for no `--target`.
+    if !apply_target_features(in o, in triple, in request_path) {
+        remove_file_quietly(in request_path);
+        return error(in BACKEND_NOT_YET.as_bytes());
     }
     let built = object_from_request(in request_path);
     if built.reason != OBJECT_BUILT {
@@ -182,10 +188,14 @@ fn emit_native_checked(
     if what.len() != 0 {
         return error(in BACKEND_NOT_YET.as_bytes());
     }
+    // The CLIF text is the optimized build's.
+    if clif && !(o.optimize && o.ast_optimize) {
+        return error(in BACKEND_NOT_YET.as_bytes());
+    }
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
     } else {
-        host_triple()
+        emit_host_triple()
     };
     if triple.len() == 0 {
         return error(in BACKEND_NOT_YET.as_bytes());
