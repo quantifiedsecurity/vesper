@@ -16,7 +16,7 @@ use @vesper/check-data::names::{Names, names_new};
 use self::iface::{
     K_BOX, K_CALLBACK, K_EXTERN, K_NAMED, K_OBJECT, K_SCALAR, K_SEQ, K_SLICE, K_STR, K_TUPLE
 };
-use self::text::{WORD_BYTES, WORD_ROUND_UP};
+use self::text::{WORD_BYTES, WORD_ROUND_UP, put};
 
 // A byte of a little-endian word.
 const BYTE_MASK: u64 = 255;
@@ -488,6 +488,99 @@ fn put_word_bytes(inout o: ChunkSeq[u8], x: u64) {
             wrapping_shr_u64(x, wrapping_u32(wrapping_mul(i, BYTE_BITS))) & BYTE_MASK
         ));
     }
+}
+
+// The answer's status word when the planner refused the library: the count
+// of refusals follows, then each as its kind (`plan.ves` `E_*`) and strings.
+const PLAN_REFUSED: u64 = 1;
+
+// `ExportError` kinds in a refusal (plan_words.rs `Dec::error`).
+const REFUSAL_LIBRARY_NAME: u64 = 0;
+const REFUSAL_NO_EXPORTS: u64 = 1;
+const REFUSAL_GENERIC: u64 = 2;
+const REFUSAL_EFFECT: u64 = 3;
+const REFUSAL_TYPE: u64 = 4;
+const REFUSAL_INSTANCE: u64 = 5;
+
+// `ExportError`'s `Display` (native_export.rs), in pieces around the names.
+const MSG_LIBRARY_NAME_HEAD: Str = "library name '";
+const MSG_LIBRARY_NAME_TAIL: Str = "' must match [a-z][a-z0-9_]* (it prefixes every symbol)";
+const MSG_NO_EXPORTS: Str = "library has no `pub fn` to export";
+const MSG_CANNOT_EXPORT_GENERIC: Str = "cannot export generic function '";
+const MSG_NAME_AN_INSTANCE: Str = "'; name an instance with `// @export instance ";
+const MSG_INSTANCE_TAIL: Str = "[..]` or --instance";
+const MSG_CANNOT_EXPORT: Str = "cannot export '";
+const MSG_EFFECT_HEAD: Str = "': effect ";
+const MSG_EFFECT_TAIL: Str = " is not exportable (only Fail[E] and imported .vsys libraries are)";
+const MSG_TYPE_HEAD: Str = "': type ";
+const MSG_CANNOT_EXPORT_INSTANCE: Str = "cannot export instance '";
+const MSG_INSTANCE_REASON: Str = "': ";
+const SPACE_BYTE: u8 = 32;
+const NEWLINE_BYTE: u8 = 10;
+
+// The refusals in the planner's answer `answer`, each as Rust prints its
+// `ExportError` and the errors joined by newlines (`joined`), or empty when
+// the planner did not refuse.
+pub fn refusal_text(in answer: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if answer.len() < 2 || at(in answer, 0) != PLAN_REFUSED {
+        return o;
+    }
+    let count = at(in answer, 1);
+    let mut p: u64 = 2;
+    for k in 0..count {
+        if k != 0 {
+            o.push(NEWLINE_BYTE);
+        }
+        let kind = at(in answer, p);
+        p = inc(p);
+        if kind == REFUSAL_NO_EXPORTS {
+            put(inout o, MSG_NO_EXPORTS);
+            continue;
+        }
+        let first = str_bytes(in answer, p);
+        p = str_end(in answer, p);
+        if kind == REFUSAL_LIBRARY_NAME {
+            put(inout o, MSG_LIBRARY_NAME_HEAD);
+            o.extend(in first.as_slice());
+            put(inout o, MSG_LIBRARY_NAME_TAIL);
+        } else if kind == REFUSAL_GENERIC {
+            put(inout o, MSG_CANNOT_EXPORT_GENERIC);
+            o.extend(in first.as_slice());
+            put(inout o, MSG_NAME_AN_INSTANCE);
+            o.extend(in first.as_slice());
+            put(inout o, MSG_INSTANCE_TAIL);
+        } else if kind == REFUSAL_EFFECT {
+            let effect = str_bytes(in answer, p);
+            p = str_end(in answer, p);
+            put(inout o, MSG_CANNOT_EXPORT);
+            o.extend(in first.as_slice());
+            put(inout o, MSG_EFFECT_HEAD);
+            o.extend(in effect.as_slice());
+            put(inout o, MSG_EFFECT_TAIL);
+        } else if kind == REFUSAL_TYPE {
+            let ty = str_bytes(in answer, p);
+            p = str_end(in answer, p);
+            let reason = str_bytes(in answer, p);
+            p = str_end(in answer, p);
+            put(inout o, MSG_CANNOT_EXPORT);
+            o.extend(in first.as_slice());
+            put(inout o, MSG_TYPE_HEAD);
+            o.extend(in ty.as_slice());
+            o.push(SPACE_BYTE);
+            o.extend(in reason.as_slice());
+        } else if kind == REFUSAL_INSTANCE {
+            let reason = str_bytes(in answer, p);
+            p = str_end(in answer, p);
+            put(inout o, MSG_CANNOT_EXPORT_INSTANCE);
+            o.extend(in first.as_slice());
+            put(inout o, MSG_INSTANCE_REASON);
+            o.extend(in reason.as_slice());
+        } else {
+            o.extend(in first.as_slice());
+        }
+    }
+    o
 }
 
 // `binding_input(decode_plan(answer)?, options)`: the binding generator's
