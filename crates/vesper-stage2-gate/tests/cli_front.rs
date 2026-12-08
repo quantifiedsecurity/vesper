@@ -157,13 +157,14 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// slice intervals, and Rust's own refusals as the command's error), and
 /// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
 /// cases), and 12357 measured once wide literals, region rewinds and open-row
-/// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074).
+/// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
+/// 12368 once element views do (`emit --emit lean` 1024).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 12300;
+const MIN_ANSWERED: usize = 12350;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;

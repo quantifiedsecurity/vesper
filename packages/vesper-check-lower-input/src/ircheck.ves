@@ -66,6 +66,14 @@ const F_EFFECTFUL: u64 = 2;
 const F_ACTION: u64 = 4;
 const F_TOKEN: u64 = 8;
 const F_NEVER: u64 = 16;
+// An element view `try_get` whose match binds `in`, and a `try_get_mut` whose
+// match binds `inout` (`F_VIEW_IN` and `F_VIEW_INOUT` of @vesper/ir-check).
+const F_VIEW_IN: u64 = 32;
+const F_VIEW_INOUT: u64 = 64;
+// Core typing's pass words in its element view table (`P_IN`, `P_INOUT`).
+const VIEW_PASS_IN: u64 = 0;
+// A row of that table: span start, span end, pass.
+const VIEW_ROW_WORDS: u64 = 3;
 
 // Place IR operand widths: a literal (kind and two words), an argument
 // (pass, value, place root, place path) and a name pair.
@@ -453,6 +461,22 @@ fn calls_word(in calls: ChunkSeq[u64], at: u64) -> u64 {
     }
 }
 
+// No element view at the span.
+const NO_VIEW: u64 = 18446744073709551615;
+
+// The pass of the element view `match` scrutinee at span `s0..s1`
+// (`world.element_views`), or `NO_VIEW`.
+fn view_pass(in views: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
+    let n = views.len() / VIEW_ROW_WORDS;
+    for k in 0..n {
+        let at = wrapping_mul(k, VIEW_ROW_WORDS);
+        if calls_word(in views, at) == s0 && calls_word(in views, inc(at)) == s1 {
+            return calls_word(in views, add(at, 2));
+        }
+    }
+    NO_VIEW
+}
+
 // The variables the call at span `s0..s1` instantiates (`world.calls`).
 fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
     let mut vars = vars_new();
@@ -745,6 +769,7 @@ fn function(
     fi: u64,
     check_local_returns: bool,
     in calls: ChunkSeq[u64],
+    in views: ChunkSeq[u64],
     inout body: IrBody
 ) {
     let f = l.program.function(fi);
@@ -830,6 +855,14 @@ fn function(
             {
                 flags = flags | F_ABORT;
             }
+            if i.op == Op::Seq {
+                let pass = view_pass(in views, i.s0, i.s1);
+                if pass == VIEW_PASS_IN {
+                    flags = flags | F_VIEW_IN;
+                } else if pass != NO_VIEW {
+                    flags = flags | F_VIEW_INOUT;
+                }
+            }
             if i.op == Op::Call {
                 if callee_effectful(
                     inout l,
@@ -885,7 +918,8 @@ pub fn ir_body(
     inout l: L,
     world_fns: u64,
     check_local_returns: bool,
-    in calls: ChunkSeq[u64]
+    in calls: ChunkSeq[u64],
+    in views: ChunkSeq[u64]
 ) -> IrBody {
     let mut body = IrBody { words: ChunkSeq::new[u64]() };
     let mut nonlinear = ChunkSeq::new[u64]();
@@ -908,7 +942,15 @@ pub fn ir_body(
         let name = u32_at(in order, k);
         for fi in 0..n {
             if l.program.function(fi).name == name {
-                function(inout l, world_fns, fi, check_local_returns, in calls, inout body);
+                function(
+                    inout l,
+                    world_fns,
+                    fi,
+                    check_local_returns,
+                    in calls,
+                    in views,
+                    inout body
+                );
                 break;
             }
         }

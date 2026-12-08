@@ -303,9 +303,6 @@ fn sampled() -> bool {
 /// The decline code of a world check-collect reports a diagnostic for
 /// (lib.ves `DECLINED_COLLECT`).
 const DECLINED_COLLECT: u64 = 7;
-/// The IR check's decline code of an element view `match` (lib.ves
-/// `DECLINED_ELEMENT_VIEW`).
-const DECLINED_ELEMENT_VIEW: u64 = 11;
 
 #[test]
 fn rejected_sources_are_declined_and_wide_literals_encoded() {
@@ -342,12 +339,12 @@ fn ir_check_from_source_of_a_clean_source() {
     assert_eq!(check.words(source.as_bytes()), vec![PRODUCED, 0]);
 }
 
-/// Element view matches (`world.element_views`, #1173) are not in
-/// `@vesper/ir-check` yet, and Rust's census encoder refuses them too
-/// (`program_encodable`): `ir_check_from_source` declines any program with
-/// one, over linear and over copy elements alike.
+/// Element view matches (`world.element_views`, #1173) reach the IR check as
+/// instruction flags from core typing's view table: `ir_check_from_source`
+/// answers a clean program with one, over linear and over copy elements
+/// alike, as Rust's check does.
 #[test]
-fn element_views_decline_and_shared_scalar_reads_pass() {
+fn element_views_are_checked_and_shared_scalar_reads_pass() {
     let check = input_package().entry("ir_check_from_source", true);
     let linear = "linear struct Ticket { id: u64 }
 fn id(in t: Ticket) -> u64 { t.id }
@@ -375,7 +372,7 @@ fn main() -> u64 {
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         assert!(!checked.world.element_views.is_empty(), "{source}");
         let answer = check.words(source.as_bytes());
-        assert_eq!(answer.first(), Some(&DECLINED_ELEMENT_VIEW), "{source}");
+        assert_eq!(answer, vec![PRODUCED, 0], "{source}");
     }
     let shared = "fn head(in s: Slice[u8]) -> u8 {\n\
                   match s.try_get(0) { Some(x) => x, None => 0 }\n}\n";
