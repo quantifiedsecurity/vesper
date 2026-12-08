@@ -582,6 +582,12 @@ pub struct Ck {
     // expected (`shared_sequence_view`): Rust rewrites the module to borrow
     // the whole slice and checks that again (`Checker::view_args`).
     view_rewrite: bool,
+    // The span of a text view (`s.as_str()`) that is the receiver of another
+    // string method: Rust registers views only as `in` call arguments and
+    // let bindings, so one here is E1531. NONE64 when no such view is being
+    // typed.
+    view_base_start: u64,
+    view_base_end: u64,
     // Set when a `?` on `Result` returns the error early (`EarlyTry::Result`):
     // Rust rewrites the module to a match and checks that again.
     early_try: bool,
@@ -781,6 +787,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         effect_start: NONE64,
         effect_end: NONE64,
         view_rewrite: false,
+        view_base_start: NONE64,
+        view_base_end: NONE64,
         early_try: false,
         loop_floor: 0,
         floor_kind: FLOOR_CLOSURE,
@@ -5643,7 +5651,12 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let node = ck.ctx.types.node(t);
     if node.kind != TyKind::Fn {
-        fail(inout ck, "E0206 $t is not callable", w(t), 0, 0, ex.start, ex.end);
+        if t == hole {
+            // An inference hole prints as `_` (a field of no known type).
+            error(inout ck, "E0206 _ is not callable", ex.start, ex.end);
+        } else {
+            fail(inout ck, "E0206 $t is not callable", w(t), 0, 0, ex.start, ex.end);
+        }
         return hole;
     }
     let param_start = ck.params.len();
@@ -6287,6 +6300,15 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
     {
         return to_bits_method(inout ck, ex, callee);
     }
+    // Rust resolves a method on a receiver that is not a place only through
+    // `receiver_type`'s declared type; a call's result it cannot name (a
+    // generic function's) has no method to find, and one with no
+    // `Type::method` function or trait method is no method at all. The callee
+    // is then a field of the evaluated receiver: E0202, then E0206 for calling
+    // `_` (`ChunkSeq::new[u8]().as_slice()`).
+    if !ck.skip && root == NONE32 && receiver_ty == hole && generic_call(in ck, callee.x) {
+        return value_call(inout ck, ex, expected);
+    }
     if ck.skip
         || receiver_ty == hole
         || foreign(in ck, receiver_ty)
@@ -6310,12 +6332,33 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
         return hole;
     }
     if method_index == NONE32 {
+        if root == NONE32
+            && ck.ex(callee.x).kind == E_CALL
+            && !trait_method(in ck, callee.y)
+            && is_seq_or_slice(in ck, receiver_ty)
+        {
+            return value_call(inout ck, ex, expected);
+        }
         // An unanswered trait method (`trait_call`): queried, not typed.
         ck.skip = true;
         return hole;
     }
     let sig = ck.fsig(method_index);
     apply(inout ck, sig, ex, callee.x, expected)
+}
+
+// Whether `e` is a call of a world function with generics, by name.
+fn generic_call(in ck: Ck, e: u32) -> bool {
+    let call = ck.ex(e);
+    if call.kind != E_CALL {
+        return false;
+    }
+    let callee = ck.ex(call.x);
+    if callee.kind != E_NAME || lookup(in ck, callee.x) != NONE32 {
+        return false;
+    }
+    let index = fn_index(in ck, callee.x);
+    index != NONE32 && ck.fsig(index).generic_count != 0
 }
 
 // Whether the driver answered the trait call at `start..end` with a

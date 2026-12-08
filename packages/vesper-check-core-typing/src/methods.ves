@@ -25,6 +25,7 @@ use self::floats::{float_to_integer};
 use self::opfacts::{mark_narrow, mark_partial};
 
 const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
 
 // Expression kinds (keep equal to exprs.ves).
 const E_INT: u8 = 1;
@@ -43,6 +44,7 @@ const NO_ELEMENT_VIEW: u8 = 255;
 const AS_SLICE: Str = "as_slice";
 const AS_SLICE_MUT: Str = "as_slice_mut";
 const AS_BYTES: Str = "as_bytes";
+const AS_STR: Str = "as_str";
 // Pattern kinds (keep equal to patterns.ves).
 const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
@@ -303,7 +305,51 @@ pub fn text_receiver_type(inout ck: Ck, e: u32) -> u32 {
     if peeked != hole || is_place(in ck, e) {
         return peeked;
     }
+    if text_view_call(inout ck, e, OP_AS_STR) {
+        // `s.as_str()` is a `Str` (typed when the receiver is checked).
+        let known = ck.ctx.world.k;
+        return named(inout ck, known.str_);
+    }
     receiver_type(inout ck, e)
+}
+
+// Whether `e` is `base.as_str()` (or `as_bytes()`, by `op`) of a text `base`.
+fn text_view_call(inout ck: Ck, e: u32, op: u8) -> bool {
+    let call = ck.ex(e);
+    if call.kind != E_CALL || call.n != 0 || call.m != 0 {
+        return false;
+    }
+    let callee = ck.ex(call.x);
+    if callee.kind != E_FIELD {
+        return false;
+    }
+    let named_as = if op == OP_AS_STR {
+        is_method(in ck, callee.y, AS_STR)
+    } else {
+        is_method(in ck, callee.y, AS_BYTES)
+    };
+    if !named_as {
+        return false;
+    }
+    let base_ty = text_receiver_type(inout ck, callee.x);
+    !ck.skip && is_text(in ck, base_ty)
+}
+
+// Types the receiver `base` of a string method. A text view there
+// (`v.as_str().len()`) is no `in` argument or binding, so it is E1531 where
+// the view is typed.
+fn expr_receiver(inout ck: Ck, base: u32) -> u32 {
+    let view = text_view_call(inout ck, base, OP_AS_STR)
+        || text_view_call(inout ck, base, OP_AS_BYTES);
+    if view {
+        let at = ck.ex(base);
+        ck.view_base_start = at.start;
+        ck.view_base_end = at.end;
+    }
+    let ty = expr(inout ck, base);
+    ck.view_base_start = NONE64;
+    ck.view_base_end = NONE64;
+    ty
 }
 
 // `Checker::text_operand`.
@@ -428,13 +474,21 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         error(inout ck, "E0207", ex.start, ex.end);
     }
     if op == OP_AS_STR || op == OP_AS_BYTES {
+        if ex.start == ck.view_base_start && ex.end == ck.view_base_end {
+            error(
+                inout ck,
+                "E1531 a string view is a second-class borrow: write it directly as an 'in' call argument",
+                ex.start,
+                ex.end
+            );
+        }
         for i in 0..w(ex.n) {
             let arg = actual_arg(in ck, ex, i);
             expr(inout ck, arg.expr);
         }
         // `text_view`: the base is borrowed whole and records its type.
         if !is_place(in ck, base) {
-            expr(inout ck, base);
+            expr_receiver(inout ck, base);
         }
         if ck.skip {
             return typed_as(hole);
@@ -455,7 +509,7 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         }
         record(inout ck, base, base_ty);
     } else {
-        let ty = expr(inout ck, base);
+        let ty = expr_receiver(inout ck, base);
         record(inout ck, base, ty);
     }
     for i in 0..w(ex.n) {
