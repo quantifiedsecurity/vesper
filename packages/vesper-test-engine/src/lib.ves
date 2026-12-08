@@ -25,14 +25,18 @@ use self::evaluate::{
     Outcome, Verdict, check_module, lowered_program, lowered_program_of, parse_tests, run_test
 };
 use self::options::{Options, parse_options};
-use self::report::{Case, FileReport, error_json, file_passed, report_json, report_text};
-use self::source::{Probe, Source, manifest_name, probe, read_source};
+use self::report::{
+    Case, FileReport, all_passed, error_json, report_json, report_text, total_cases, total_failed,
+    total_file_errors
+};
+use self::source::{Probe, Source, manifest_name, probe, probe_dir, read_source};
 use self::tests::{Discovery, ROW_WORDS, discover_unit};
 use @vesper-std/fs::{is_dir_path};
 use @vesper/driver-front::assemble::assembled_words_from;
 use @vesper/driver-front::load::{GraphRead, read_graph};
 use @vesper/driver-front::host::{
-    HostSession, dh_assembled, dh_session_ast, dh_session_text, dh_set_quiet, host_session_new
+    HostSession, dh_assembled, dh_root_files, dh_session_ast, dh_session_text, dh_set_quiet,
+    host_session_new
 };
 
 // What running the command left: whether this engine declines it, what it
@@ -119,38 +123,42 @@ fn file_error(in display: Slice[u8], in message: ChunkSeq[u8]) -> FileReport {
     FileReport { display: shown, has_error: true, error: message, cases: ChunkSeq::new[Case]() }
 }
 
-// The finished command over one file's report.
-fn finish(in o: Options, in file: FileReport) -> Run {
-    let passed = file_passed(in file);
+// The finished command over the files' reports.
+fn finish(in o: Options, in files: ChunkSeq[FileReport]) -> Run {
+    let passed = all_passed(in files);
     let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if o.json {
-        stdout.extend(in report_json(in file, passed).as_slice());
+        stdout.extend(in report_json(in files, passed).as_slice());
     } else {
-        stdout.extend(in report_text(in file).as_slice());
+        stdout.extend(in report_text(in files).as_slice());
     }
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !passed {
-        let mut failed: u64 = 0;
-        for i in 0..file.cases.len() {
-            match file.cases.try_get(i) {
-                Option::Some(c) => {
-                    if !c.passed {
-                        failed = wrapping_add(failed, 1);
-                    }
-                },
-                Option::None => {},
-            };
-        }
-        let mut file_errors: u64 = 0;
-        if file.has_error {
-            file_errors = 1;
-        }
-        push_decimal(inout error, failed);
+        push_decimal(inout error, total_failed(in files));
         error.extend(in " test(s) failed (".as_bytes());
-        push_decimal(inout error, file_errors);
+        push_decimal(inout error, total_file_errors(in files));
         error.extend(in " file error(s))".as_bytes());
     }
     Run { declined: false, stdout: stdout, error: error }
+}
+
+// The result once every file ran (`run_unit_suite`): a suite whose files
+// all passed but held no test, or none that the filter selects, fails.
+fn conclude(in o: Options, in files: ChunkSeq[FileReport], discovered: u64) -> Run {
+    if all_passed(in files) {
+        if discovered == 0 {
+            let mut message = text_of(in "no Vesper unit tests found in ");
+            message.extend(in o.path.as_slice());
+            return failed_run(in o, in message.as_slice());
+        }
+        if o.has_filter && total_cases(in files) == 0 {
+            let mut message = text_of(in "no Vesper unit tests matched filter '");
+            message.extend(in o.filter.as_slice());
+            message.push(39);
+            return failed_run(in o, in message.as_slice());
+        }
+    }
+    finish(in o, in files)
 }
 
 // The first syntax diagnostic of the parse's `fields` and its text.
@@ -170,44 +178,57 @@ fn syntax_error(in text: Str, count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u
     )
 }
 
-// The command for a standalone source. `display` is the path as given.
-fn run_source(
+// What one file left: nothing to report (its tests are declined), no
+// selected test (how many tests it has), or its report (and how many tests
+// it has).
+enum FileStep {
+    StepDeclined,
+    StepSkipped(u64),
+    StepReported(FileReport, u64)
+}
+
+// The tests of one source: a standalone file, or a module of a loaded
+// package. `display` is the name its report shows.
+fn file_step(
     in o: Options,
     in display: Slice[u8],
     in text: Str,
     packaged: bool,
     in session: HostSession,
     in entry_prefix: Slice[u8]
-) -> Run {
+) -> FileStep {
     let source = text.as_bytes();
     // `@case` rows are not run yet.
     if contains(in source, in "@case".as_bytes()) {
-        return declined_run();
+        return FileStep::StepDeclined;
     }
     let words = parse_for(in text, true);
     let count = diagnostic_count(in words);
     if count != 0 {
         // The sugar expansion and the macro error are Rust's.
         match macro_start(in source, true) {
-            Option::Some(_) => return declined_run(),
+            Option::Some(_) => return FileStep::StepDeclined,
             Option::None => {},
         };
         let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
         copy.extend(in source);
         let expanded = expand_words(in copy, in imports_none(), true);
         if expanded.try_get(0).unwrap_or(0) != SUGAR_NONE {
-            return declined_run();
+            return FileStep::StepDeclined;
         }
         let fields = syntax_fields(in words);
-        return finish(in o, in file_error(in display, syntax_error(in text, count, in fields)));
+        return FileStep::StepReported(
+            file_error(in display, syntax_error(in text, count, in fields)),
+            0
+        );
     }
     let ast = parse_tests(in text);
     let (names, rows) = match discover_unit(in source, in ast) {
         Discovery::FoundUnit(names, rows) => (names, rows),
         Discovery::DiscoverFailed(message) => {
-            return finish(in o, in file_error(in display, message));
+            return FileStep::StepReported(file_error(in display, message), 0);
         },
-        Discovery::FoundOtherMode => return declined_run(),
+        Discovery::FoundOtherMode => return FileStep::StepDeclined,
     };
     let total = rows.len() / ROW_WORDS;
     let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -221,16 +242,8 @@ fn run_source(
             selected.push(t);
         }
     }
-    if total == 0 {
-        let mut message = text_of(in "no Vesper unit tests found in ");
-        message.extend(in display);
-        return failed_run(in o, in message.as_slice());
-    }
     if selected.len() == 0 {
-        let mut message = text_of(in "no Vesper unit tests matched filter '");
-        message.extend(in o.filter.as_slice());
-        message.push(39);
-        return failed_run(in o, in message.as_slice());
+        return FileStep::StepSkipped(total);
     }
     // The text the program's spans index: the file's own, or a package's
     // joined modules.
@@ -239,15 +252,15 @@ fn run_source(
         // The package load checked the assembled modules.
         joined = match dh_session_text(in session) {
             Option::Some(t) => t,
-            Option::None => return declined_run(),
+            Option::None => return FileStep::StepDeclined,
         };
         let merged = match dh_session_ast(in session, in joined.as_str()) {
             Option::Some(a) => a,
-            Option::None => return declined_run(),
+            Option::None => return FileStep::StepDeclined,
         };
         match lowered_program_of(in joined.as_str(), in merged) {
             Option::Some(l) => l,
-            Option::None => return declined_run(),
+            Option::None => return FileStep::StepDeclined,
         }
     } else {
         // `world.diagnostics`: the module must check clean.
@@ -260,13 +273,13 @@ fn run_source(
                     in code.as_slice(),
                     in message.as_slice()
                 );
-                return finish(in o, in file_error(in display, shown));
+                return FileStep::StepReported(file_error(in display, shown), total);
             },
-            Verdict::VerdictUnchecked => return declined_run(),
+            Verdict::VerdictUnchecked => return FileStep::StepDeclined,
         };
         match lowered_program(in text) {
             Option::Some(l) => l,
-            Option::None => return declined_run(),
+            Option::None => return FileStep::StepDeclined,
         }
     };
     let run_text = if packaged { joined.as_str() } else { text };
@@ -290,13 +303,13 @@ fn run_source(
         };
         let entry = match String::from_utf8(in entry_name.as_slice()) {
             Option::Some(e) => e,
-            Option::None => return declined_run(),
+            Option::None => return FileStep::StepDeclined,
         };
         let (line, column) = location(in source, span_start);
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         name.extend(in names.as_slice()[name_start..entry_start]);
         match run_test(in run_text, inout program, in entry.as_str(), o.fuel) {
-            Outcome::TestDeclined => return declined_run(),
+            Outcome::TestDeclined => return FileStep::StepDeclined,
             Outcome::TestEnded(passed, result, message) => {
                 let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 let has_result = match result {
@@ -320,36 +333,98 @@ fn run_source(
     }
     let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
     shown.extend(in display);
-    finish(
-        in o,
-        in FileReport { display: shown, has_error: false, error: ChunkSeq::new[u8](), cases: cases }
+    FileStep::StepReported(
+        FileReport { display: shown, has_error: false, error: ChunkSeq::new[u8](), cases: cases },
+        total
     )
 }
 
-// The package source file `o.path` under `root`: the package is loaded with
-// its test blocks, and the file's tests run over the assembled program.
-fn run_package(in o: Options, in root: Slice[u8]) -> Run eff [Ffi[StdFs]] {
+// The tests of the package at `root`, over one loaded program: its source
+// files' (`whole`) or only the file `o.path`'s. The package is loaded with
+// its test blocks.
+fn run_package(in o: Options, in root: Slice[u8], whole: bool) -> Run eff [Ffi[StdFs]] {
     let mut session = host_session_new();
     if !load_quietly(inout session, in root) {
         return declined_run();
     }
-    match read_source(in o.path.as_slice()) {
-        Source::SourceFailed(message) => failed_run(in o, in message.as_slice()),
-        Source::SourceNotUtf8 => declined_run(),
-        Source::SourceText(text) => {
-            let shown = display_in(in root, in o.path.as_slice());
-            let name = manifest_name(in root);
-            let prefix = entry_prefix(in name.as_slice(), in shown.as_slice());
-            run_source(
-                in o,
-                in shown.as_slice(),
-                in text.as_str(),
-                true,
-                in session,
-                in prefix.as_slice()
-            )
-        },
+    let listing = dh_root_files(in session);
+    let name = manifest_name(in root);
+    let wanted = display_in(in root, in o.path.as_slice());
+    let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
+    let mut discovered: u64 = 0;
+    let mut matched = false;
+    let listed = listing.as_slice();
+    let count = listed.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let len = listed.try_read_u64_le(at).unwrap_or(0);
+        at = wrapping_add(at, WORD_BYTES);
+        let full = listed[at..wrapping_add(at, len)];
+        at = wrapping_add(at, len);
+        // The loader shows each file under the root as given.
+        let display = match below_root(in root, in full) {
+            Option::Some(d) => d,
+            Option::None => return declined_run(),
+        };
+        if !whole && !same_bytes(in display, in wanted.as_slice()) {
+            continue;
+        }
+        matched = true;
+        let text = match read_source(in full) {
+            Source::SourceText(t) => t,
+            Source::SourceFailed(_) => return declined_run(),
+            Source::SourceNotUtf8 => return declined_run(),
+        };
+        let prefix = entry_prefix(in name.as_slice(), in display);
+        match file_step(
+            in o,
+            in display,
+            in text.as_str(),
+            true,
+            in session,
+            in prefix.as_slice()
+        ) {
+            FileStep::StepDeclined => return declined_run(),
+            FileStep::StepSkipped(n) => discovered = wrapping_add(discovered, n),
+            FileStep::StepReported(report, n) => {
+                discovered = wrapping_add(discovered, n);
+                files.push(sink report);
+            },
+        };
     }
+    // A file that is no module of the package is Rust's error.
+    if !matched {
+        return declined_run();
+    }
+    conclude(in o, in files, discovered)
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// `full`, a file of the package as the loader shows it, relative to the
+// package `root` (none when it is not under it).
+fn below_root(in root: Slice[u8], in full: Slice[u8]) -> Option[Slice[u8]] {
+    if root.len() == 1 && root.try_get(0).unwrap_or(0) == DOT_BYTE {
+        return Option::Some(full);
+    }
+    let cut = wrapping_add(root.len(), 1);
+    if full.len() < cut || !same_bytes(in full[0..root.len()], in root) {
+        return Option::None;
+    }
+    if full.try_get(root.len()).unwrap_or(0) != SLASH_BYTE {
+        return Option::None;
+    }
+    Option::Some(full[cut..full.len()])
 }
 
 const UNDERSCORE: u8 = 95;
@@ -470,7 +545,10 @@ fn display_in(in root: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
     } else {
         wrapping_add(root.len(), 1)
     };
-    shown.extend(in path[cut..path.len()]);
+    // The package root itself has no path below it.
+    if cut <= path.len() {
+        shown.extend(in path[cut..path.len()]);
+    }
     shown
 }
 
@@ -482,25 +560,39 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
         return declined_run();
     }
     if is_dir_path(in o.path.as_slice()) {
-        return declined_run();
+        // A directory of a package runs the package's tests; any other
+        // directory is walked for sources, which is Rust's.
+        return match probe_dir(in o.path.as_slice()) {
+            Probe::ProbeFailed(message) => failed_run(in o, in message.as_slice()),
+            Probe::ProbePackaged(root) => run_package(in o, in root.as_slice(), true),
+            Probe::ProbeStandalone => declined_run(),
+        };
     }
     match probe(in o.path.as_slice()) {
         Probe::ProbeFailed(message) => return failed_run(in o, in message.as_slice()),
-        Probe::ProbePackaged(root) => return run_package(in o, in root.as_slice()),
+        Probe::ProbePackaged(root) => return run_package(in o, in root.as_slice(), false),
         Probe::ProbeStandalone => {},
     };
-    match read_source(in o.path.as_slice()) {
-        Source::SourceFailed(message) => failed_run(in o, in message.as_slice()),
-        Source::SourceNotUtf8 => declined_run(),
-        Source::SourceText(text) => {
-            run_source(
-                in o,
-                in o.path.as_slice(),
-                in text.as_str(),
-                false,
-                in host_session_new(),
-                in "".as_bytes()
-            )
+    let text = match read_source(in o.path.as_slice()) {
+        Source::SourceFailed(message) => return failed_run(in o, in message.as_slice()),
+        Source::SourceNotUtf8 => return declined_run(),
+        Source::SourceText(t) => t,
+    };
+    let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
+    let discovered = match file_step(
+        in o,
+        in o.path.as_slice(),
+        in text.as_str(),
+        false,
+        in host_session_new(),
+        in "".as_bytes()
+    ) {
+        FileStep::StepDeclined => return declined_run(),
+        FileStep::StepSkipped(n) => n,
+        FileStep::StepReported(report, n) => {
+            files.push(sink report);
+            n
         },
-    }
+    };
+    conclude(in o, in files, discovered)
 }

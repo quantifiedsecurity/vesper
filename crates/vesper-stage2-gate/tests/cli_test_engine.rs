@@ -186,7 +186,15 @@ const PACKAGE_FILES: &[(&str, &str)] = &[
         "pub fn triple(n: i64) -> i64 {\n    wrapping_add(n, wrapping_add(n, n))\n}\n\ntest {\n    @test\n    fn test_triple() -> bool {\n        triple(2) == 6\n    }\n}\n",
     ),
 ];
-const PACKAGE_TARGETS: &[&str] = &["pkg/src/lib.ves", "pkg/src/util.ves", "bad/src/lib.ves"];
+const PACKAGE_TARGETS: &[&str] = &[
+    "pkg/src/lib.ves",
+    "pkg/src/util.ves",
+    "bad/src/lib.ves",
+    // Whole packages and their source directories.
+    "pkg",
+    "pkg/src",
+    "bad",
+];
 
 /// Usage and error cases with no file or a missing one.
 const OPTION_CASES: &[&[&str]] = &[

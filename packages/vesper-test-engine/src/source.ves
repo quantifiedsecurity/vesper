@@ -188,19 +188,39 @@ pub fn probe(in target: Slice[u8]) -> Probe eff [Ffi[StdFs]] {
         },
         Option::None => start.extend(in target),
     };
+    probe_from(in start.as_slice(), false)
+}
+
+// `PackageTarget::discover` for a directory target.
+pub fn probe_dir(in target: Slice[u8]) -> Probe eff [Ffi[StdFs]] {
+    let mut end = target.len();
+    // Trailing separators do not make a component.
+    loop {
+        if end <= 1 || target.try_get(wrapping_sub(end, 1)).unwrap_or(0) != SLASH {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    probe_from(target[0..end], true)
+}
+
+// The package that owns the directory `start` (the target's directory, or
+// the target itself with `directory`): the nearest ancestor with a manifest,
+// when `start` is its root or under its `src`.
+fn probe_from(in start: Slice[u8], directory: bool) -> Probe eff [Ffi[StdFs]] {
     // Rust canonicalizes the directory first: an unreadable one is the error.
     let step = handle Fail[IoError] in {
-        let _ = canonicalize_path(in start.as_slice());
+        let _ = canonicalize_path(in start);
         io_ok()
     } with {
         return v => v,
-        raise(e, _) => io_failed(in start.as_slice(), e),
+        raise(e, _) => io_failed(in start, e),
     };
     if step.failed {
         return Probe::ProbeFailed(step.message);
     }
     let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    dir.extend(in start.as_slice());
+    dir.extend(in start);
     let mut found = false;
     for _ in 0..MAX_ANCESTORS {
         let manifest = join(in dir.as_slice(), in MANIFEST);
@@ -217,10 +237,26 @@ pub fn probe(in target: Slice[u8]) -> Probe eff [Ffi[StdFs]] {
         return Probe::ProbeStandalone;
     }
     let src = join(in dir.as_slice(), in SOURCE_DIR);
-    if is_dir_path(in src.as_slice()) && has_prefix(in start.as_slice(), in src.as_slice()) {
+    if !is_dir_path(in src.as_slice()) {
+        return Probe::ProbeStandalone;
+    }
+    let at_root = directory && same_path(in start, in dir.as_slice());
+    if at_root || has_prefix(in start, in src.as_slice()) {
         return Probe::ProbePackaged(dir);
     }
     Probe::ProbeStandalone
+}
+
+fn same_path(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
 }
 
 // The `[package]` name of the manifest of `root`, empty when it cannot be
