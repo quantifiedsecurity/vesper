@@ -79,7 +79,7 @@ use @vesper/check-regions-seqs::{
     post_world_bytes, regions_seqs_isa_bytes, regions_seqs_world_bytes
 };
 use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
-use @vesper/check-tensor-types::{TensorStage, elaborate_module};
+use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
     checked_typing_input_words_of, plain_conformance_input_words_of, typing_input_words,
@@ -1582,8 +1582,25 @@ fn first_row_from(in rows: ChunkSeq[SpanRow], start: u64) -> u64 {
 
 // The types the optimizer reads for this module. For a package its names
 // have already been resolved in `ast`; the joined source indexes its spans.
+//
+// A tensor module is typed through the module `tensor_types` lowers it to:
+// Rust's `expression_types` are the lowered module's, keyed by the spans
+// its expressions keep, so the `let`s of the written module read the lowered
+// types (a tensor value is the plain `Tensor` struct there).
 pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
     let mut code = PRODUCED;
+    match elaborate_module(in ast) {
+        TensorStage::TensorLowered(lowered) => {
+            let mut t = match typed_of(in source, in lowered.ast, inout code) {
+                Option::Some(t) => t,
+                Option::None => return Option::None,
+            };
+            return optimizer_rows_spelling(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT, true);
+        },
+        TensorStage::NoTensors => {},
+        TensorStage::TensorRefused => return Option::None,
+        TensorStage::TensorDiagnosed(_) => return Option::None,
+    }
     let mut t = match typed_of(in source, in ast, inout code) {
         Option::Some(t) => t,
         Option::None => return Option::None,
@@ -1598,6 +1615,20 @@ pub const NO_SPAN_LIMIT: u64 = 18446744073709551615;
 // whose spans are its own offsets plus `lo`: the rows of the checked
 // expressions in [`lo`, `hi`], in the module's own offsets.
 pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option[OptimizerTypes] {
+    optimizer_rows_spelling(inout ctx, sink ast, lo, hi, false)
+}
+
+// `optimizer_rows`; with `spelled_only` a `let` whose type the AST cannot spell
+// declines the module instead of staying unannotated. A tensor module needs it:
+// Rust re-checks the annotated module, where a written function type that
+// holds the argument-less `Tensor` is a diagnostic.
+fn optimizer_rows_spelling(
+    inout ctx: Ctx,
+    sink ast: Ast,
+    lo: u64,
+    hi: u64,
+    spelled_only: bool
+) -> Option[OptimizerTypes] {
     let mut ast = ast;
     let u8_name = ctx.names.intern(in "u8".as_bytes());
     let u32_name = ctx.names.intern(in "u32".as_bytes());
@@ -1668,6 +1699,9 @@ pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option
         // variable) leaves its `let` unannotated: the annotation only
         // records what the checker infers again when the module is lowered.
         if spelled == none() {
+            if spelled_only {
+                return Option::None;
+            }
             continue;
         }
         inferred.push(wrapping_sub(row.start, lo));
@@ -1675,4 +1709,133 @@ pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option
         inferred.push(widen_u64(spelled));
     }
     Option::Some(OptimizerTypes { ast: ast, codes: codes, inferred: inferred })
+}
+
+// What `tensor_types` makes of a module that the AST optimizer rewrote (or
+// left as written): the module `check::check` runs the core checker on.
+pub enum TensorModule {
+    // No tensor type: checked and lowered as written.
+    NotTensor,
+    // A tensor module this port does not carry through.
+    TensorUnsupported,
+    // The shape pass's diagnostics (`tensor_diagnostics_debug` and
+    // `tensor_diagnostics_lines` print them as Rust's commands do).
+    TensorInvalid(TensorDiagnostics),
+    // The module it lowers to, the one the world and the IR are built from.
+    TensorElaborated(Ast)
+}
+
+// The prefix of a diagnostic code: `E0` then the number the shape pass keeps.
+const TENSOR_CODE_PREFIX: Str = "E0";
+const DEBUG_OPEN: Str = "[";
+const DEBUG_CLOSE: Str = "]";
+const DEBUG_SEPARATOR: Str = ", ";
+const DEBUG_ROW_OPEN: Str = "Diagnostic { code: ";
+const DEBUG_MESSAGE: Str = ", message: ";
+const DEBUG_SPAN: Str = ", span: ";
+const DEBUG_RANGE: Str = "..";
+const DEBUG_ROW_TAIL: Str = ", related: [], help: None }";
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+
+// `text` as Rust's `{:?}` writes a `str`: quoted, with `"` and `\` and the
+// line and tab controls escaped (a diagnostic message is ASCII).
+fn push_debug_str(inout buf: ChunkSeq[u8], in text: ChunkSeq[u8]) {
+    buf.push(QUOTE);
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b == QUOTE || b == BACKSLASH {
+            buf.push(BACKSLASH);
+            buf.push(b);
+        } else if b == NEWLINE {
+            buf.extend(in "\\n".as_bytes());
+        } else if b == CARRIAGE_RETURN {
+            buf.extend(in "\\r".as_bytes());
+        } else if b == TAB {
+            buf.extend(in "\\t".as_bytes());
+        } else {
+            buf.push(b);
+        }
+    }
+    buf.push(QUOTE);
+}
+
+// `{:?}` of the shape pass's diagnostics: a `Vec<Diagnostic>` whose rows have
+// no related labels and no help.
+pub fn tensor_diagnostics_debug(in found: TensorDiagnostics) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in DEBUG_OPEN.as_bytes());
+    for i in 0..found.codes.len() {
+        if i != 0 {
+            buf.extend(in DEBUG_SEPARATOR.as_bytes());
+        }
+        let mut code = ChunkSeq::new[u8]();
+        code.extend(in TENSOR_CODE_PREFIX.as_bytes());
+        push_decimal(inout code, widen_u64(found.codes.try_get(i).unwrap_or(0)));
+        let mut message = ChunkSeq::new[u8]();
+        let from = found.msg_starts.try_get(i).unwrap_or(0);
+        let to = found.msg_ends.try_get(i).unwrap_or(0);
+        for k in from..to {
+            message.push(found.text.try_get(k).unwrap_or(0));
+        }
+        buf.extend(in DEBUG_ROW_OPEN.as_bytes());
+        push_debug_str(inout buf, in code);
+        buf.extend(in DEBUG_MESSAGE.as_bytes());
+        push_debug_str(inout buf, in message);
+        buf.extend(in DEBUG_SPAN.as_bytes());
+        push_decimal(inout buf, found.starts.try_get(i).unwrap_or(0));
+        buf.extend(in DEBUG_RANGE.as_bytes());
+        push_decimal(inout buf, found.ends.try_get(i).unwrap_or(0));
+        buf.extend(in DEBUG_ROW_TAIL.as_bytes());
+    }
+    buf.extend(in DEBUG_CLOSE.as_bytes());
+    buf
+}
+
+// The most diagnostics `vesper build --lib` shows (`native_export::diagnostics`).
+const LIB_SHOWN_DIAGNOSTICS: u64 = 8;
+const LIB_VALIDATION_ERRORS: Str = " optimizer validation error(s)";
+
+// The library build's message for the shape pass's diagnostics of the module
+// the optimizer rewrote: the count, then `path:start: code: message` for the
+// first few.
+pub fn tensor_diagnostics_lines(in found: TensorDiagnostics, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    push_decimal(inout buf, found.codes.len());
+    buf.extend(in LIB_VALIDATION_ERRORS.as_bytes());
+    for i in 0..found.codes.len() {
+        if i >= LIB_SHOWN_DIAGNOSTICS {
+            break;
+        }
+        buf.push(NEWLINE);
+        buf.extend(in path);
+        buf.push(COLON);
+        push_decimal(inout buf, found.starts.try_get(i).unwrap_or(0));
+        buf.push(COLON);
+        buf.push(SPACE);
+        buf.extend(in TENSOR_CODE_PREFIX.as_bytes());
+        push_decimal(inout buf, widen_u64(found.codes.try_get(i).unwrap_or(0)));
+        buf.push(COLON);
+        buf.push(SPACE);
+        for k in found.msg_starts.try_get(i).unwrap_or(0)..found.msg_ends.try_get(i).unwrap_or(0) {
+            buf.push(found.text.try_get(k).unwrap_or(0));
+        }
+    }
+    buf
+}
+
+// `tensor_types::check` of the module `a` as far as the Vesper chain follows
+// it, for the module the CLI lowers (after the AST optimizer, when it ran).
+pub fn tensor_module_of(in a: Ast) -> TensorModule {
+    match elaborate_module(in a) {
+        TensorStage::NoTensors => TensorModule::NotTensor,
+        TensorStage::TensorRefused => TensorModule::TensorUnsupported,
+        TensorStage::TensorDiagnosed(found) => TensorModule::TensorInvalid(found),
+        TensorStage::TensorLowered(lowered) => TensorModule::TensorElaborated(lowered.ast),
+    }
 }

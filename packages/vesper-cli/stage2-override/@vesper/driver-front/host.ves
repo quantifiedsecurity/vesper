@@ -10,8 +10,8 @@ use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, checked_fields_of, is_clean_decline};
 use @vesper/check-lower-input::{
-    emit_ir_input_words_of, optimizer_types, post_checks_from_source, post_checks_of,
-    run_lower_input_words_of
+    TensorModule, emit_ir_input_words_of, optimizer_types, post_checks_from_source, post_checks_of,
+    run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
 };
 use @vesper/check-collect::{decls_bytes_of};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -324,10 +324,26 @@ fn hir_input(inout s: HostSession) -> i64 {
         Option::None => return not_yet(inout s),
     };
     let ast = if s.ast_optimize {
-        match optimized_ast(in text.as_str(), sink parsed) {
-            Option::Some((a, _)) => a,
+        let (a, changed) = match optimized_ast(in text.as_str(), sink parsed) {
+            Option::Some(result) => result,
             Option::None => return not_yet(inout s),
+        };
+        // A rewritten tensor module is checked again, as `lowering_module` does.
+        if changed && !s.packaged {
+            match tensor_module_of(in a) {
+                TensorModule::NotTensor => {},
+                TensorModule::TensorElaborated(_) => {},
+                TensorModule::TensorUnsupported => return not_yet(inout s),
+                TensorModule::TensorInvalid(found) => {
+                    let mut message = ChunkSeq::new[u8]();
+                    message.extend(in OPTIMIZER_VALIDATION_FAILED.as_bytes());
+                    let shown = tensor_diagnostics_debug(in found);
+                    message.extend(in shown.as_slice());
+                    return lowering_failed(inout s, in message);
+                },
+            }
         }
+        a
     } else {
         parsed
     };
@@ -386,44 +402,95 @@ fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
     Option::Some(lower_source(in text).ast)
 }
 
+// What `lowering_module` makes of the session.
+enum Lowering {
+    // The module and the text its spans index.
+    LowerModule(String, Ast),
+    // The optimizer's output did not validate: the pass's error message.
+    LowerFailed(ChunkSeq[u8]),
+    // A module this host does not lower yet.
+    LowerDeclined
+}
+
+// The message `main` prints when the module the AST optimizer rewrote fails
+// the checker again, before the shape pass's diagnostics.
+const OPTIMIZER_VALIDATION_FAILED: Str = "optimizer validation failed: ";
+
 // The module that Run and EmitIr lower. As in Rust, select the rewritten
 // AST only when the optimizer changed an expression.
 // A rewritten package must pass the same checks as its original module.
-fn lowering_module(in s: HostSession) -> Option[(String, Ast)] {
+// A tensor module (§28.2) is lowered to the module `tensor_types`
+// elaborates it to, which is what Rust's checked world holds; a rewritten one
+// is checked again first, where an annotation the optimizer wrote can fail
+// (`Tensor` spelled without its arguments, `check::check`'s E0761).
+fn lowering_module(in s: HostSession) -> Lowering {
     if s.expansion.len() != 0 || s.include_tests {
-        return Option::None;
+        return Lowering::LowerDeclined;
     }
     let text = match session_text(in s) {
         Option::Some(t) => t,
-        Option::None => return Option::None,
+        Option::None => return Lowering::LowerDeclined,
     };
-    let parsed = session_ast(in s, in text.as_str())?;
+    let parsed = match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return Lowering::LowerDeclined,
+    };
+    let mut rewritten = false;
     let parsed = if s.ast_optimize {
         let (optimized, changed) = match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some(result) => result,
-            Option::None => return Option::None,
+            Option::None => return Lowering::LowerDeclined,
         };
         if changed && s.packaged {
             match checked_package_fields(in text.as_str(), in optimized) {
                 Option::Some((count, _)) if count == 0 => {},
-                _ => return Option::None,
+                _ => return Lowering::LowerDeclined,
             }
         }
         if changed {
+            rewritten = true;
             optimized
         } else {
-            session_ast(in s, in text.as_str())?
+            match session_ast(in s, in text.as_str()) {
+                Option::Some(a) => a,
+                Option::None => return Lowering::LowerDeclined,
+            }
         }
     } else {
         parsed
     };
-    Option::Some((text, parsed))
+    if s.packaged {
+        return Lowering::LowerModule(text, parsed);
+    }
+    match tensor_module_of(in parsed) {
+        TensorModule::NotTensor => Lowering::LowerModule(text, parsed),
+        TensorModule::TensorElaborated(lowered) => Lowering::LowerModule(text, lowered),
+        TensorModule::TensorUnsupported => Lowering::LowerDeclined,
+        TensorModule::TensorInvalid(found) => {
+            if !rewritten {
+                return Lowering::LowerDeclined;
+            }
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in OPTIMIZER_VALIDATION_FAILED.as_bytes());
+            let shown = tensor_diagnostics_debug(in found);
+            message.extend(in shown.as_slice());
+            Lowering::LowerFailed(message)
+        },
+    }
+}
+
+// The pass's failure with `message` as the session's text.
+fn lowering_failed(inout s: HostSession, in message: ChunkSeq[u8]) -> i64 {
+    s.text.clear();
+    s.text.extend(in message.as_slice());
+    PASS_FAILED
 }
 
 fn emit_ir_input(inout s: HostSession) -> i64 {
     let (text, parsed) = match lowering_module(in s) {
-        Option::Some(m) => m,
-        Option::None => return not_yet(inout s),
+        Lowering::LowerModule(text, parsed) => (text, parsed),
+        Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
+        Lowering::LowerDeclined => return not_yet(inout s),
     };
     let words = emit_ir_input_words_of(in text.as_str(), in parsed);
     let first = match words.try_get(0) {
@@ -442,8 +509,9 @@ const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     let (text, parsed) = match lowering_module(in s) {
-        Option::Some(m) => m,
-        Option::None => return not_yet(inout s),
+        Lowering::LowerModule(text, parsed) => (text, parsed),
+        Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
+        Lowering::LowerDeclined => return not_yet(inout s),
     };
     let words = run_lower_input_words_of(in text.as_str(), in parsed);
     // The collected world gives the entry's error; a module it declines (an

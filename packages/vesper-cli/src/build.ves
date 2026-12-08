@@ -33,7 +33,13 @@ use @vesper/driver::{
     slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end, value_start,
     windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor, with_extension
 };
+use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-lower-input::{
+    TensorModule, optimizer_types, tensor_diagnostics_lines, tensor_module_of
+};
+use @vesper/driver-front::front::{source_has_pub_fn};
+use @vesper/optimize::{optimize_checked};
 use @vesper/codegen-export::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
 };
@@ -1528,6 +1534,45 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
 // `vesper build --lib` of a source that writes tensor types.
 pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     not_yet_str(in NOT_YET_LIB_TENSOR)
+}
+
+// `vesper build --lib` of a source that writes tensor types. The AST
+// optimizer runs over the module `tensor_types` lowers it to and the module it
+// rewrote is checked again (`native_export::compile_package_module`): an
+// annotation it wrote can fail there (E0761), which is the answer. A source
+// that then has no `pub fn` is `lib_no_exports`; a tensor library with one is
+// compiled from the lowered world, which this build does not do yet.
+pub fn lib_tensor(
+    in o: Options,
+    in text: Str,
+    in input: Slice[u8],
+    instances: bool
+) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    if !o.optimize || !o.ast_optimize || instances {
+        return lib_tensor_declined();
+    }
+    let parsed = lower_source(in text).ast;
+    let typed = match optimizer_types(in text, sink parsed) {
+        Option::Some(t) => t,
+        Option::None => return lib_tensor_declined(),
+    };
+    let (optimized, changed) = optimize_checked(sink typed.ast, in typed.codes, in typed.inferred);
+    if changed {
+        match tensor_module_of(in optimized) {
+            TensorModule::TensorInvalid(found) => {
+                let lines = tensor_diagnostics_lines(in found, in input);
+                return error(in lines.as_slice());
+            },
+            TensorModule::TensorUnsupported => return lib_tensor_declined(),
+            TensorModule::NotTensor => {},
+            TensorModule::TensorElaborated(_) => {},
+        }
+    }
+    if source_has_pub_fn(in text) {
+        lib_tensor_declined()
+    } else {
+        lib_no_exports()
+    }
 }
 
 // `vesper build --lib` of a source that declares no `pub fn`.
