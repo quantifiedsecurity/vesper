@@ -36,13 +36,29 @@ impl Reader {
 pub const WORLD_VIEW_SPANS: u64 = 8;
 pub const VIEW_SPAN_WORDS: u64 = 2;
 
-pub fn read_view_spans(inout reader: Reader, in bytes: Slice[u8]) -> ChunkSeq[u64] {
-    let n = reader.word(in bytes);
+// The next word of `bytes` at `pos`, which then moves past it. A plain
+// number as the position: a `Reader`'s field assignment allocates a struct in
+// Stage 2's heap on every call (#6548).
+pub fn next_word(inout pos: u64, in bytes: Slice[u8]) -> u64 {
+    let at = pos;
+    pos = wrapping_add(at, WORD_BYTES);
+    le_word_at(in bytes, at)
+}
+
+pub fn read_view_spans_at(inout pos: u64, in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let n = next_word(inout pos, in bytes);
     let mut spans = ChunkSeq::with_capacity[u64](wrapping_mul(n, VIEW_SPAN_WORDS));
     for _ in 0..n {
-        spans.push(reader.word(in bytes));
-        spans.push(reader.word(in bytes));
+        spans.push(next_word(inout pos, in bytes));
+        spans.push(next_word(inout pos, in bytes));
     }
+    spans
+}
+
+pub fn read_view_spans(inout reader: Reader, in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut pos = reader.pos;
+    let spans = read_view_spans_at(inout pos, in bytes);
+    reader.pos = pos;
     spans
 }
 
@@ -61,20 +77,15 @@ pub struct Ctx {
     nmap: ChunkSeq[u32],
 }
 
-fn read_names(
-    inout reader: Reader,
-    in bytes: Slice[u8],
-    inout names: Names,
-    inout nmap: ChunkSeq[u32]
-) {
-    let count = reader.word(in bytes);
+fn read_names(inout pos: u64, in bytes: Slice[u8], inout names: Names, inout nmap: ChunkSeq[u32]) {
+    let count = next_word(inout pos, in bytes);
     for i in 0..count {
-        let len = reader.word(in bytes);
-        let start = reader.pos;
+        let len = next_word(inout pos, in bytes);
+        let start = pos;
         let symbol = names.intern(in bytes[start..wrapping_add(start, len)]);
         nmap.push(symbol);
         let padded = wrapping_mul(wrapping_add(len, 7) / 8, 8);
-        reader.pos = wrapping_add(start, padded);
+        pos = wrapping_add(start, padded);
     }
 }
 
@@ -92,79 +103,79 @@ fn opt_sym(in nmap: ChunkSeq[u32], opt_index: u64) -> u32 {
 }
 
 fn read_row(
-    inout reader: Reader,
+    inout pos: u64,
     in bytes: Slice[u8],
     inout types: Types,
     in nmap: ChunkSeq[u32],
     in tmap: ChunkSeq[u32]
 ) -> u32 {
-    let count = reader.word(in bytes);
+    let count = next_word(inout pos, in bytes);
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
     let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..count {
-        let label = opt_sym(in nmap, reader.word(in bytes));
-        let name = sym(in nmap, reader.word(in bytes));
-        let arg_count = reader.word(in bytes);
+        let label = opt_sym(in nmap, next_word(inout pos, in bytes));
+        let name = sym(in nmap, next_word(inout pos, in bytes));
+        let arg_count = next_word(inout pos, in bytes);
         let arg_start = n32(args.len());
         for j in 0..arg_count {
-            args.push(u32_at(in tmap, reader.word(in bytes)));
+            args.push(u32_at(in tmap, next_word(inout pos, in bytes)));
         }
         effs.push(EffNode { label: label, name: name, a: arg_start, n: n32(arg_count) });
     }
-    let tail = opt_sym(in nmap, reader.word(in bytes));
+    let tail = opt_sym(in nmap, next_word(inout pos, in bytes));
     types.mk_row(in effs, in args, tail)
 }
 
 fn read_types(
-    inout reader: Reader,
+    inout pos: u64,
     in bytes: Slice[u8],
     inout types: Types,
     in nmap: ChunkSeq[u32],
     inout tmap: ChunkSeq[u32]
 ) {
-    let count = reader.word(in bytes);
+    let count = next_word(inout pos, in bytes);
     for i in 0..count {
-        let kind = reader.word(in bytes);
+        let kind = next_word(inout pos, in bytes);
         let id = if kind == TyKind::Lit {
             {
-                let neg = reader.word(in bytes) != 0;
-                types.literal(neg, reader.word(in bytes))
+                let neg = next_word(inout pos, in bytes) != 0;
+                types.literal(neg, next_word(inout pos, in bytes))
             }
         } else if kind == WIDE_LITERAL_KIND {
             {
-                let neg = reader.word(in bytes) != 0;
-                let lo = reader.word(in bytes);
-                types.wide_literal(neg, lo, reader.word(in bytes))
+                let neg = next_word(inout pos, in bytes) != 0;
+                let lo = next_word(inout pos, in bytes);
+                types.wide_literal(neg, lo, next_word(inout pos, in bytes))
             }
         } else if kind == TyKind::Named {
-            let name = sym(in nmap, reader.word(in bytes));
-            let arity = reader.word(in bytes);
+            let name = sym(in nmap, next_word(inout pos, in bytes));
+            let arity = next_word(inout pos, in bytes);
             let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](arity);
             for j in 0..arity {
-                args.push(u32_at(in tmap, reader.word(in bytes)));
+                args.push(u32_at(in tmap, next_word(inout pos, in bytes)));
             }
             types.named(name, in args)
         } else if kind == TyKind::Tuple {
-            let arity = reader.word(in bytes);
+            let arity = next_word(inout pos, in bytes);
             let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](arity);
             for j in 0..arity {
-                args.push(u32_at(in tmap, reader.word(in bytes)));
+                args.push(u32_at(in tmap, next_word(inout pos, in bytes)));
             }
             types.tuple(in args)
         } else if kind == TyKind::Fn {
-            let arity = reader.word(in bytes);
+            let arity = next_word(inout pos, in bytes);
             let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](arity);
             let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](arity);
             for j in 0..arity {
-                passes.push(wrapping_u8(reader.word(in bytes)));
-                args.push(u32_at(in tmap, reader.word(in bytes)));
+                passes.push(wrapping_u8(next_word(inout pos, in bytes)));
+                args.push(u32_at(in tmap, next_word(inout pos, in bytes)));
             }
-            let result = u32_at(in tmap, reader.word(in bytes));
-            let row = read_row(inout reader, in bytes, inout types, in nmap, in tmap);
-            let mode = wrapping_u8(reader.word(in bytes));
+            let result = u32_at(in tmap, next_word(inout pos, in bytes));
+            let row = read_row(inout pos, in bytes, inout types, in nmap, in tmap);
+            let mode = wrapping_u8(next_word(inout pos, in bytes));
             types.mk_with(TyKind::Fn, mode, 0, in args, in passes, result, row, 0)
         } else if kind == TyKind::Row {
-            let row = read_row(inout reader, in bytes, inout types, in nmap, in tmap);
+            let row = read_row(inout pos, in bytes, inout types, in nmap, in tmap);
             types.row_type(row)
         } else {
             types.infer
@@ -174,39 +185,39 @@ fn read_types(
 }
 
 fn read_world(
-    inout reader: Reader,
+    inout pos: u64,
     in bytes: Slice[u8],
     inout world: World,
     in nmap: ChunkSeq[u32],
     in tmap: ChunkSeq[u32]
 ) {
-    world.box_active = reader.word(in bytes) != 0;
-    let count = reader.word(in bytes);
+    world.box_active = next_word(inout pos, in bytes) != 0;
+    let count = next_word(inout pos, in bytes);
     for i in 0..count {
-        let name = sym(in nmap, reader.word(in bytes));
-        let mode = wrapping_u8(reader.word(in bytes));
-        let generic_count = reader.word(in bytes);
+        let name = sym(in nmap, next_word(inout pos, in bytes));
+        let mode = wrapping_u8(next_word(inout pos, in bytes));
+        let generic_count = next_word(inout pos, in bytes);
         let generic_start = n32(world.generics.len());
         for j in 0..generic_count {
-            let generic_name = sym(in nmap, reader.word(in bytes));
-            let bound = wrapping_u8(reader.word(in bytes));
-            let is_row = reader.word(in bytes) != 0;
+            let generic_name = sym(in nmap, next_word(inout pos, in bytes));
+            let bound = wrapping_u8(next_word(inout pos, in bytes));
+            let is_row = next_word(inout pos, in bytes) != 0;
             world.generics.push(Generic { name: generic_name, bound: bound, row: is_row });
         }
-        let is_enum = reader.word(in bytes) != 0;
-        let tile = n32(reader.word(in bytes));
-        let span_zero = reader.word(in bytes) != 0;
-        let variant_count = reader.word(in bytes);
+        let is_enum = next_word(inout pos, in bytes) != 0;
+        let tile = n32(next_word(inout pos, in bytes));
+        let span_zero = next_word(inout pos, in bytes) != 0;
+        let variant_count = next_word(inout pos, in bytes);
         let variant_start = n32(world.variants.len());
         for j in 0..variant_count {
-            let vname = sym(in nmap, reader.word(in bytes));
-            let named = reader.word(in bytes) != 0;
-            let field_count = reader.word(in bytes);
+            let vname = sym(in nmap, next_word(inout pos, in bytes));
+            let named = next_word(inout pos, in bytes) != 0;
+            let field_count = next_word(inout pos, in bytes);
             let field_start = n32(world.fields.len());
             for k in 0..field_count {
-                let fname = sym(in nmap, reader.word(in bytes));
-                let field_ty = u32_at(in tmap, reader.word(in bytes));
-                let modality = wrapping_u8(reader.word(in bytes));
+                let fname = sym(in nmap, next_word(inout pos, in bytes));
+                let field_ty = u32_at(in tmap, next_word(inout pos, in bytes));
+                let modality = wrapping_u8(next_word(inout pos, in bytes));
                 world.fields.push(Field { name: fname, ty: field_ty, modality: modality });
             }
             world.variants.push(Variant {
@@ -230,33 +241,33 @@ fn read_world(
         });
         world.index(name, id);
     }
-    let effect_count = reader.word(in bytes);
+    let effect_count = next_word(inout pos, in bytes);
     for i in 0..effect_count {
-        let name = sym(in nmap, reader.word(in bytes));
-        let linear = reader.word(in bytes) != 0;
+        let name = sym(in nmap, next_word(inout pos, in bytes));
+        let linear = next_word(inout pos, in bytes) != 0;
         set_by_symbol(inout world.effect_by_name, name, inc32(n32(world.effects.len())));
         world.effects.push(EffectRow { name: name, linear: linear });
     }
-    read_spans(inout reader, in bytes, inout world.expr_types, in tmap, true);
-    read_spans(inout reader, in bytes, inout world.partial_ops, in tmap, false);
-    read_spans(inout reader, in bytes, inout world.overflow_ops, in tmap, false);
+    read_spans(inout pos, in bytes, inout world.expr_types, in tmap, true);
+    read_spans(inout pos, in bytes, inout world.partial_ops, in tmap, false);
+    read_spans(inout pos, in bytes, inout world.overflow_ops, in tmap, false);
     world.index_constructors();
 }
 
 // A span table, sorted by the encoder: count, then (start, end[, type]).
 fn read_spans(
-    inout reader: Reader,
+    inout pos: u64,
     in bytes: Slice[u8],
     inout rows: ChunkSeq[SpanRow],
     in tmap: ChunkSeq[u32],
     typed: bool
 ) {
-    let n = reader.word(in bytes);
+    let n = next_word(inout pos, in bytes);
     for i in 0..n {
-        let start = reader.word(in bytes);
-        let end = reader.word(in bytes);
+        let start = next_word(inout pos, in bytes);
+        let end = next_word(inout pos, in bytes);
         let ty = if typed {
-            u32_at(in tmap, reader.word(in bytes))
+            u32_at(in tmap, next_word(inout pos, in bytes))
         } else {
             NONE32
         };
@@ -295,14 +306,17 @@ pub fn read_ctx(inout reader: Reader, in bytes: Slice[u8]) -> Ctx {
     }
     let mut names = names_sized(name_slots_for(count));
     let mut nmap: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    read_names(inout reader, in bytes, inout names, inout nmap);
-    read_ctx_after_names(inout reader, in bytes, sink names, sink nmap)
+    let mut pos = reader.pos;
+    read_names(inout pos, in bytes, inout names, inout nmap);
+    let ctx = read_ctx_after_names(inout pos, in bytes, sink names, sink nmap);
+    reader.pos = pos;
+    ctx
 }
 
 // The common sections once the names are in: the types, the known names
 // and the world.
 fn read_ctx_after_names(
-    inout reader: Reader,
+    inout pos: u64,
     in bytes: Slice[u8],
     sink names: Names,
     sink nmap: ChunkSeq[u32]
@@ -310,9 +324,9 @@ fn read_ctx_after_names(
     let mut types = types_new(inout names);
     let known = known_new(inout names);
     let mut tmap: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    read_types(inout reader, in bytes, inout types, in nmap, inout tmap);
+    read_types(inout pos, in bytes, inout types, in nmap, inout tmap);
     let mut world = world_new(known);
-    read_world(inout reader, in bytes, inout world, in nmap, in tmap);
+    read_world(inout pos, in bytes, inout world, in nmap, in tmap);
     Ctx { names: names, types: types, world: world, tmap: tmap, nmap: nmap }
 }
 
@@ -373,8 +387,11 @@ pub fn read_ctx_given(inout reader: Reader, in bytes: Slice[u8], in given: Given
     let _tag = reader.word(in bytes);
     let mut names = given.names.deep_clone_in_heap();
     let mut nmap: ChunkSeq[u32] = copy_seq[u32](in given.nmap);
-    read_names(inout reader, in bytes, inout names, inout nmap);
-    read_ctx_after_names(inout reader, in bytes, sink names, sink nmap)
+    let mut pos = reader.pos;
+    read_names(inout pos, in bytes, inout names, inout nmap);
+    let ctx = read_ctx_after_names(inout pos, in bytes, sink names, sink nmap);
+    reader.pos = pos;
+    ctx
 }
 
 // The names of an input whose types section is empty and whose world is
@@ -402,7 +419,9 @@ pub fn read_names_ctx(inout reader: Reader, in bytes: Slice[u8]) -> NamesCtx {
     let mut names = names_sized(slots);
     names.reserve_names(wrapping_add(count, 1), wrapping_mul(count, 16));
     let mut nmap: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](count);
-    read_names(inout reader, in bytes, inout names, inout nmap);
+    let mut pos = reader.pos;
+    read_names(inout pos, in bytes, inout names, inout nmap);
+    reader.pos = pos;
     // The types count, then the empty world: the fip flag (either), the
     // ADT and effect counts and the three span tables.
     let type_count = reader.word(in bytes);
@@ -440,9 +459,11 @@ pub fn ctx_new() -> Ctx {
 // hybrid build sends each compilation's world once in such parts
 // (`WorldLog` in tests/common/check_words.rs); `reader` is left at the task.
 pub fn extend_ctx(inout reader: Reader, in bytes: Slice[u8], inout ctx: Ctx) {
-    read_names(inout reader, in bytes, inout ctx.names, inout ctx.nmap);
-    read_types(inout reader, in bytes, inout ctx.types, in ctx.nmap, inout ctx.tmap);
-    read_world(inout reader, in bytes, inout ctx.world, in ctx.nmap, in ctx.tmap);
+    let mut pos = reader.pos;
+    read_names(inout pos, in bytes, inout ctx.names, inout ctx.nmap);
+    read_types(inout pos, in bytes, inout ctx.types, in ctx.nmap, inout ctx.tmap);
+    read_world(inout pos, in bytes, inout ctx.world, in ctx.nmap, in ctx.tmap);
+    reader.pos = pos;
 }
 
 // The world section as `read_world` reads it (bootstrap switch slice 3d,
