@@ -1,0 +1,86 @@
+// A host-default module (#6560): its triple is empty, so Cranelift builds
+// for the host. Natively that ISA is `cranelift_native`'s; under Wasm the
+// embedder names the host and its CPU's ISA settings
+// (crates/vesper-cranelift-sys/src/host_isa.rs). Each function lowers
+// differently with a CPU feature the triple's baseline ISA lacks: `floor`
+// with SSE4.1 on x86-64, an atomic add with LSE on AArch64. Built by Stage 2
+// and run through the Cranelift component (tests/host_isa.rs).
+
+// `vcl_unary`'s `floor` and `vcl_atomic_rmw`'s `add` (src/codes.rs).
+fn unary_floor() -> u32 {
+    14
+}
+fn rmw_add() -> u32 {
+    1
+}
+
+// Finalizes `b` and defines it as `f`; false when either failed.
+fn finish(inout m: Module, f: FuncId, sink b: Builder) -> bool eff [Ffi[Cranelift]] {
+    seal_all_blocks(inout b);
+    if builder_finalize(inout b) {
+        define_function(inout m, f, sink b)
+    } else {
+        builder_free(sink b);
+        false
+    }
+}
+
+// host_floor(x: f64) -> f64 = floor(x).
+fn define_floor(inout m: Module) -> bool eff [Ffi[Cranelift]] {
+    let s = sig_new(inout m, call_conv_default());
+    sig_param(inout m, s, ty_f64());
+    sig_return(inout m, s, ty_f64());
+    let f = declare_function(inout m, in "host_floor".as_bytes(), linkage_export(), s);
+    let mut b = match builder_new(in m, s) {
+        Some(b) => b,
+        None => return false,
+    };
+    let entry = create_block(inout b);
+    let x = append_block_param(inout b, entry, ty_f64());
+    switch_to_block(inout b, entry);
+    let y = ins_unary(inout b, unary_floor(), x);
+    ins_return1(inout b, y);
+    finish(inout m, f, sink b)
+}
+
+// host_fetch_add(addr: i64, x: i64) -> i64: the old word at `addr`, `x`
+// added atomically.
+fn define_fetch_add(inout m: Module) -> bool eff [Ffi[Cranelift]] {
+    let s = sig_new(inout m, call_conv_default());
+    sig_param(inout m, s, ty_i64());
+    sig_param(inout m, s, ty_i64());
+    sig_return(inout m, s, ty_i64());
+    let f = declare_function(inout m, in "host_fetch_add".as_bytes(), linkage_export(), s);
+    let mut b = match builder_new(in m, s) {
+        Some(b) => b,
+        None => return false,
+    };
+    let entry = create_block(inout b);
+    let addr = append_block_param(inout b, entry, ty_i64());
+    let x = append_block_param(inout b, entry, ty_i64());
+    switch_to_block(inout b, entry);
+    let old = ins_atomic_rmw(inout b, rmw_add(), ty_i64(), mem_trusted(), addr, x);
+    ins_return1(inout b, old);
+    finish(inout m, f, sink b)
+}
+
+// Both functions in a host-default module: the published object's id (0
+// when a step failed).
+pub fn host_isa_object() -> u64 eff [Ffi[Cranelift]] {
+    let mut m = match module_new(
+        in "".as_bytes(),
+        in "opt_level=speed".as_bytes(),
+        in "host_isa".as_bytes()
+    ) {
+        Some(m) => m,
+        None => return 0,
+    };
+    if !define_floor(inout m) || !define_fetch_add(inout m) {
+        module_free(sink m);
+        return 0;
+    }
+    match module_finish(sink m) {
+        Some(o) => object_publish(sink o),
+        None => 0,
+    }
+}

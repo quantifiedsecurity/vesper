@@ -18,6 +18,7 @@ use super::{host_target, package_source};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use vesper_cranelift_sys::host_isa::{HOST_SETTINGS_ENV, HOST_TRIPLE_ENV};
 use wasmtime::component::{Component, Func, Linker, ResourceTable, Val};
 use wasmtime::{Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
@@ -49,6 +50,9 @@ pub struct Stage2 {
     engine: Engine,
     cranelift: Component,
     triple: &'static str,
+    /// The host CPU's Cranelift ISA settings (`host_isa::detected_host`),
+    /// which the Cranelift component applies to an empty-triple module.
+    host_settings: String,
     published: Mutex<BTreeMap<u64, Vec<u8>>>,
     next: Mutex<u64>,
 }
@@ -73,6 +77,10 @@ fn load() -> Option<Stage2> {
     let Some((triple, _)) = host_target() else {
         return unavailable("no .vsys target for this host");
     };
+    let host_settings = match vesper_cranelift_sys::host_isa::detected_host() {
+        Ok(host) => host.settings,
+        Err(e) => return unavailable(&format!("no host ISA: {e}")),
+    };
     let seed = repo().join(gate::SEED);
     if std::fs::read(&seed).map_or(true, |b| b.starts_with(LFS_POINTER)) {
         return unavailable(&format!(
@@ -93,6 +101,7 @@ fn load() -> Option<Stage2> {
         engine,
         cranelift,
         triple,
+        host_settings,
         published: Mutex::new(BTreeMap::new()),
         next: Mutex::new(1),
     })
@@ -253,19 +262,22 @@ impl Stage2 {
         id
     }
 
-    fn wasi(&self) -> Wasi {
+    /// WASI naming the host to the Cranelift component: this triple, with
+    /// the CPU's ISA `settings`.
+    fn wasi(&self, settings: &str) -> Wasi {
         Wasi {
             ctx: WasiCtx::builder()
-                .env("VESPER_CRANELIFT_HOST", self.triple)
+                .env(HOST_TRIPLE_ENV, self.triple)
+                .env(HOST_SETTINGS_ENV, settings)
                 .build(),
             table: ResourceTable::new(),
         }
     }
 
-    fn new_cranelift(&self) -> Cranelift {
+    fn new_cranelift(&self, settings: &str) -> Cranelift {
         let mut linker = Linker::<Wasi>::new(&self.engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
-        let mut store = Store::new(&self.engine, self.wasi());
+        let mut store = Store::new(&self.engine, self.wasi(settings));
         let instance = linker
             .instantiate(&mut store, &self.cranelift)
             .expect("instantiate the Cranelift component");
@@ -284,6 +296,16 @@ impl Stage2 {
 
     /// Runs a fixture's component; its `main` word.
     pub fn run(&'static self, component: &[u8]) -> Result<u64, String> {
+        self.run_with_settings(component, &self.host_settings)
+    }
+
+    /// [`Stage2::run`] with the Cranelift component told the host CPU's ISA
+    /// `settings` (empty: the triple's baseline ISA).
+    pub fn run_with_settings(
+        &'static self,
+        component: &[u8],
+        settings: &str,
+    ) -> Result<u64, String> {
         let component =
             Component::new(&self.engine, component).map_err(|e| format!("load: {e:?}"))?;
         let mut linker = Linker::<Guest>::new(&self.engine);
@@ -313,8 +335,8 @@ impl Stage2 {
         let mut store = Store::new(
             &self.engine,
             Guest {
-                wasi: self.wasi(),
-                cranelift: Arc::new(Mutex::new(self.new_cranelift())),
+                wasi: self.wasi(settings),
+                cranelift: Arc::new(Mutex::new(self.new_cranelift(settings))),
                 runner: self,
             },
         );

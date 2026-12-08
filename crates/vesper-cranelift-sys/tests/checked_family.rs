@@ -256,12 +256,12 @@ fn vesper_and_rust_lowerings_emit_identical_objects() {
     let Some(stage2) = stage2::stage2() else {
         return;
     };
-    // The Cranelift component reads an empty triple as the host's, with
-    // that ISA's baseline flags (no probing of the CPU it runs on).
-    let host = host_target().unwrap().0;
+    // The Cranelift component reads an empty triple as the host ISA the
+    // embedder detected (the triple plus the CPU's settings, #6560), as
+    // `cranelift_native` does for an empty triple on the Rust side.
     for (entry, triple, opt) in [
-        ("checked_none", host, ""),
-        ("checked_speed", host, "speed"),
+        ("checked_none", "", ""),
+        ("checked_speed", "", "speed"),
         ("checked_x64_linux", "x86_64-unknown-linux-gnu", "speed"),
         (
             "checked_aarch64_linux",

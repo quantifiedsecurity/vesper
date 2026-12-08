@@ -8,6 +8,7 @@ mod support;
 
 use std::process::Command;
 use support::*;
+use vesper_cranelift_sys::host_isa::{HOST_SETTINGS_ENV, HOST_TRIPLE_ENV, detected_host};
 
 /// (fixture, entry) of each fixture that publishes an object.
 const PUBLISHING: &[(&str, &str)] = &[
@@ -35,6 +36,7 @@ fn composed_fixtures_run_under_the_wasmtime_cli() {
         eprintln!("WAC_BIN or WASMTIME_BIN missing; composition unavailable");
         return;
     };
+    let host = detected_host().unwrap();
     let temp = Temp::new("compose");
     let mut failures = Vec::new();
     for (file, entry) in PUBLISHING {
@@ -63,7 +65,8 @@ fn composed_fixtures_run_under_the_wasmtime_cli() {
         }
         let run = Command::new(&wasmtime)
             .arg("run")
-            .args(["--env", &format!("VESPER_CRANELIFT_HOST={triple}")])
+            .args(["--env", &format!("{HOST_TRIPLE_ENV}={triple}")])
+            .args(["--env", &format!("{HOST_SETTINGS_ENV}={}", host.settings)])
             .arg(&composed)
             .output()
             .unwrap();
