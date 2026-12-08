@@ -1,0 +1,375 @@
+// `vesper-json check FILE [--json]`: validate a complete JSON document with
+// the bounded parser and report its shape (crates/vesper-tools/src/json.rs).
+use @vesper/serde::{Doc, Error, ErrorKind, Kind, Limits, doc_new, doc_parse};
+use @vesper-std/fs::{
+    IoError, Opened, error_text, kind_file, read_nofollow_limit, symlink_metadata_path
+};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, json_member,
+    json_string, print, push_decimal, report_error, same, starts_with_byte
+};
+
+const HELP: Str = "Usage: vesper json check FILE [--json]\n\nValidate the complete JSON document, including unknown subtrees and duplicate decoded keys.\nInputs are bounded to 1 MiB regular files; parser depth/token/string/work budgets also apply.\nNo file is modified and no source macros or SIMD code execute.\n";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const JSON_FLAG: Str = "--json";
+const CHECK: Str = "check";
+const UNKNOWN_ROOT: Str = "unknown";
+const OPTION_START: u8 = 45;
+const LINE_FEED: u8 = 10;
+const OBJECT_START: u8 = 123;
+const OBJECT_END: u8 = 125;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const SCHEMA_VERSION: u64 = 1;
+// The CLI's input bound: 1 MiB.
+const MAX_BYTES: u64 = 1048576;
+// `Limits::default()` of crates/vesper-serde/src/index.rs.
+const DEFAULT_MAX_DEPTH: u64 = 64;
+const DEFAULT_MAX_TOKENS: u64 = 65536;
+const DEFAULT_MAX_STRING_BYTES: u64 = 262144;
+const DEFAULT_MAX_TOTAL_STRING_BYTES: u64 = 1048576;
+const DEFAULT_MAX_WORK: u64 = 16777216;
+const DEFAULT_MAX_INDEX_BYTES: u64 = 4194304;
+// `size_of::<Token>()`: the bytes a tape token reserves.
+const TOKEN_BYTES: u64 = 48;
+
+// What the arguments ask for.
+enum Request {
+    Help,
+    File(ChunkSeq[u8]),
+    Rejected(ChunkSeq[u8]),
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn is_help(in text: Slice[u8]) -> bool {
+    same(in text, in HELP_LONG.as_bytes()) || same(in text, in HELP_SHORT.as_bytes())
+}
+
+fn parse_arguments(in args: Arguments) -> Request {
+    let count = argument_count(in args);
+    let first = argument(in args, 0);
+    if count == 0 {
+        return Request::Rejected(copy_of("json requires check; see json --help"));
+    }
+    if is_help(in first.as_slice()) {
+        return Request::Help;
+    }
+    if !same(in first.as_slice(), in CHECK.as_bytes()) {
+        return Request::Rejected(copy_of("json requires check; see json --help"));
+    }
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut have_path = false;
+    for i in 1..count {
+        let a = argument(in args, i);
+        let text = a.as_slice();
+        if is_help(in text) {
+            return Request::Help;
+        }
+        if same(in text, in JSON_FLAG.as_bytes()) {
+            continue;
+        }
+        if starts_with_byte(in text, OPTION_START) {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in "unknown json option '".as_bytes());
+            message.extend(in text);
+            message.push(39);
+            return Request::Rejected(message);
+        }
+        if have_path {
+            return Request::Rejected(copy_of("json check accepts one file"));
+        }
+        path.extend(in text);
+        have_path = true;
+    }
+    if !have_path {
+        return Request::Rejected(copy_of("json check requires a file"));
+    }
+    Request::File(path)
+}
+
+// `<path>: <error>`, the text of an I/O error naming the file.
+fn io_message(in path: Slice[u8], error: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.push(COLON);
+    message.push(SPACE);
+    let detail = error_text(error);
+    message.extend(in detail.as_slice());
+    message
+}
+
+fn regular_message(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ": JSON input must be a regular file without final symlinks".as_bytes());
+    message
+}
+
+// Whether the path itself (no final symlink followed) is a regular file; the
+// I/O error otherwise.
+fn is_regular(in path: Slice[u8], inout regular: bool) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = symlink_metadata_path(in path);
+        regular = meta.kind == kind_file();
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn open_limited(
+    in path: Slice[u8],
+    inout opened: Option[Opened]
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        opened = Option::Some(read_nofollow_limit(in path, wrapping_add(MAX_BYTES, 1)));
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `input` of the Rust tool: the file's bytes when it is a regular file of at
+// most 1 MiB; the error message otherwise.
+fn read_input(
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let mut regular = false;
+    let failure = is_regular(in path, inout regular);
+    match failure {
+        Option::Some(e) => {
+            message = io_message(in path, e);
+            return false;
+        },
+        Option::None => (),
+    }
+    if !regular {
+        message = regular_message(in path);
+        return false;
+    }
+    let mut opened: Option[Opened] = Option::None;
+    let opened_failure = open_limited(in path, inout opened);
+    match opened_failure {
+        Option::Some(e) => {
+            message = io_message(in path, e);
+            return false;
+        },
+        Option::None => (),
+    }
+    match opened {
+        Option::Some(file) => {
+            if !file.id.regular {
+                message = regular_message(in path);
+                return false;
+            }
+            if file.id.size > MAX_BYTES || file.bytes.len() > MAX_BYTES {
+                message = copy_of("JSON input exceeds the 1 MiB CLI limit");
+                return false;
+            }
+            data.extend(in file.bytes.as_slice());
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// `{:?}` of `vesper_serde::ErrorKind`.
+fn kind_name(kind: ErrorKind) -> Str {
+    match kind {
+        ErrorKind::Syntax => "Syntax",
+        ErrorKind::Utf8 => "Utf8",
+        ErrorKind::Escape => "Escape",
+        ErrorKind::Number => "Number",
+        ErrorKind::DuplicateKey => "DuplicateKey",
+        ErrorKind::InputLimit => "InputLimit",
+        ErrorKind::DepthLimit => "DepthLimit",
+        ErrorKind::TokenLimit => "TokenLimit",
+        ErrorKind::StringLimit => "StringLimit",
+        ErrorKind::WorkLimit => "WorkLimit",
+        ErrorKind::AllocationLimit => "AllocationLimit",
+        ErrorKind::AllocationFailed => "AllocationFailed",
+        ErrorKind::ScratchTooSmall => "ScratchTooSmall",
+        ErrorKind::OutputTooSmall => "OutputTooSmall",
+        ErrorKind::OutputLimit => "OutputLimit",
+        ErrorKind::Overflow => "Overflow",
+        ErrorKind::Type => "Type",
+        ErrorKind::End => "End",
+        ErrorKind::IsaUnavailable => "IsaUnavailable",
+    }
+}
+
+// `Display` of `vesper_serde::Error`: `<kind> at byte <offset>`.
+fn error_message(error: Error) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in kind_name(error.kind).as_bytes());
+    message.extend(in " at byte ".as_bytes());
+    push_decimal(inout message, error.offset);
+    message
+}
+
+fn root_kind_name(kind: Kind) -> Str {
+    match kind {
+        Kind::Null => "null",
+        Kind::Bool => "bool",
+        Kind::Number => "number",
+        Kind::String => "string",
+        Kind::Array => "array",
+        Kind::Object => "object",
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        max_input_bytes: MAX_BYTES,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_tokens: DEFAULT_MAX_TOKENS,
+        max_string_bytes: DEFAULT_MAX_STRING_BYTES,
+        max_total_string_bytes: DEFAULT_MAX_TOTAL_STRING_BYTES,
+        max_work: DEFAULT_MAX_WORK,
+        max_index_bytes: DEFAULT_MAX_INDEX_BYTES
+    }
+}
+
+// Parse `bytes` into `doc`; the parse error, if any.
+fn parse_document(in bytes: Slice[u8], inout doc: Doc) -> Option[Error] {
+    handle Fail[Error] in {
+        doc_parse(inout doc, in bytes, limits());
+        let none: Option[Error] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `serde_json::to_string_pretty` of the invalid report, then a line feed.
+fn invalid_report(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(OBJECT_START);
+    json_member(inout r#out, in "error", true);
+    json_string(inout r#out, in message);
+    json_member(inout r#out, in "schema_version", false);
+    push_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "status", false);
+    json_string(inout r#out, in "invalid".as_bytes());
+    r#out.push(LINE_FEED);
+    r#out.push(OBJECT_END);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+// `serde_json::to_string_pretty` of the valid report, then a line feed.
+fn valid_report(
+    bytes: u64,
+    capacity_bytes: u64,
+    root: Str,
+    tokens: u64,
+    work: u64
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(OBJECT_START);
+    json_member(inout r#out, in "bytes", true);
+    push_decimal(inout r#out, bytes);
+    json_member(inout r#out, in "index_capacity_bytes", false);
+    push_decimal(inout r#out, capacity_bytes);
+    json_member(inout r#out, in "root_kind", false);
+    json_string(inout r#out, in root.as_bytes());
+    json_member(inout r#out, in "schema_version", false);
+    push_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "status", false);
+    json_string(inout r#out, in "valid".as_bytes());
+    json_member(inout r#out, in "tokens", false);
+    push_decimal(inout r#out, tokens);
+    json_member(inout r#out, in "work_used", false);
+    push_decimal(inout r#out, work);
+    r#out.push(LINE_FEED);
+    r#out.push(OBJECT_END);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn has_json_flag(in args: Arguments) -> bool {
+    for i in 0..argument_count(in args) {
+        let a = argument(in args, i);
+        if same(in a.as_slice(), in JSON_FLAG.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn printed(in text: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    if print(in text) { EXIT_OK } else { EXIT_PANIC }
+}
+
+// How an error ends the Rust tool: the JSON report first when `--json` asked
+// for it, then `vesper: <message>`.
+fn fail(in message: Slice[u8], json: bool) -> u64 eff [Ffi[StdFs]] {
+    if json {
+        let report = invalid_report(in message);
+        if !print(in report.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    report_error(in message);
+    EXIT_FAILED
+}
+
+fn check(in path: Slice[u8], json: bool) -> u64 eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_input(in path, inout bytes, inout message) {
+        return fail(in message.as_slice(), json);
+    }
+    let mut doc = doc_new();
+    match parse_document(in bytes.as_slice(), inout doc) {
+        Option::Some(e) => {
+            let text = error_message(e);
+            return fail(in text.as_slice(), json);
+        },
+        Option::None => (),
+    }
+    let root: Str = match doc.tokens.try_get(0) {
+        Option::Some(t) => root_kind_name(t.kind),
+        Option::None => UNKNOWN_ROOT,
+    };
+    let capacity_bytes = wrapping_mul(doc.capacity, TOKEN_BYTES);
+    if json {
+        let report = valid_report(bytes.len(), capacity_bytes, root, doc.tokens.len(), doc.work);
+        return printed(in report.as_slice());
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in "Valid JSON: ".as_bytes());
+    line.extend(in root.as_bytes());
+    line.extend(in " root, ".as_bytes());
+    push_decimal(inout line, bytes.len());
+    line.extend(in " bytes".as_bytes());
+    line.push(LINE_FEED);
+    printed(in line.as_slice())
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    let json = has_json_flag(in args);
+    match parse_arguments(in args) {
+        Request::Help => printed(in HELP.as_bytes()),
+        Request::Rejected(message) => fail(in message.as_slice(), json),
+        Request::File(path) => check(in path.as_slice(), json),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

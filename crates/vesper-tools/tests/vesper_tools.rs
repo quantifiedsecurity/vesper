@@ -170,6 +170,75 @@ const TEE_CASES: &[Case] = &[
     ),
 ];
 
+const JSON_INPUT: &str = "input.json";
+/// One byte past the CLI's 1 MiB bound.
+const OVER_LIMIT_JSON: &[u8] = &[b' '; 1_048_577];
+/// Exactly 1 MiB, so the size check passes and the parse fails.
+const AT_LIMIT_JSON: &[u8] = &[b' '; 1_048_576];
+/// Nesting of 64 arrays (the parser's depth budget) and of 65.
+const DEPTH_64_JSON: &[u8] = &json_nested::<128>(64);
+const DEPTH_65_JSON: &[u8] = &json_nested::<130>(65);
+
+/// `depth` opening brackets then as many closing ones.
+const fn json_nested<const N: usize>(depth: usize) -> [u8; N] {
+    let mut bytes = [b']'; N];
+    let mut at = 0;
+    while at < depth {
+        bytes[at] = b'[';
+        at += 1;
+    }
+    bytes
+}
+
+/// A run of `args` over `input.json` holding `contents`.
+macro_rules! json_case {
+    ($args:expr, $contents:expr $(,)?) => {
+        with_files($args, &[(JSON_INPUT, $contents)], &[])
+    };
+}
+
+const JSON_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["check", "--help"]),
+    args(&[]),
+    args(&["check"]),
+    args(&["check", "--json"]),
+    args(&["check", JSON_INPUT, "extra"]),
+    args(&["check", JSON_INPUT, "--bogus"]),
+    args(&["bogus", JSON_INPUT]),
+    args(&["check", "missing.json"]),
+    args(&["check", "missing.json", "--json"]),
+    with_files(&["check", "dir"], &[("dir/file", b"1")], &[]),
+    json_case!(&["check", JSON_INPUT], b"{\"a\":[1,2,{\"b\":null}]}"),
+    json_case!(
+        &["check", JSON_INPUT, "--json"],
+        b"{\"a\":[1,2,{\"b\":null}]}",
+    ),
+    json_case!(&["check", "--json", JSON_INPUT], b"[true]"),
+    json_case!(&["check", JSON_INPUT], b"\"text\""),
+    json_case!(&["check", JSON_INPUT], b"-1.5e3"),
+    json_case!(&["check", JSON_INPUT], b"null"),
+    json_case!(&["check", JSON_INPUT], b"  \n true \n"),
+    json_case!(&["check", JSON_INPUT], b""),
+    json_case!(&["check", JSON_INPUT, "--json"], b""),
+    json_case!(&["check", JSON_INPUT], b"[1,2"),
+    json_case!(&["check", JSON_INPUT, "--json"], b"[1,2"),
+    json_case!(&["check", JSON_INPUT], b"{\"a\":1,\"a\":2}"),
+    json_case!(&["check", JSON_INPUT, "--json"], b"{\"a\":1,\"a\":2}"),
+    json_case!(&["check", JSON_INPUT], b"{} x"),
+    json_case!(&["check", JSON_INPUT], b"[01]"),
+    json_case!(&["check", JSON_INPUT], b"\"\xff\""),
+    json_case!(&["check", JSON_INPUT], b"\"\\q\""),
+    json_case!(&["check", JSON_INPUT], b"\"\\ud800\""),
+    json_case!(&["check", JSON_INPUT], OVER_LIMIT_JSON),
+    json_case!(&["check", JSON_INPUT, "--json"], OVER_LIMIT_JSON),
+    json_case!(&["check", JSON_INPUT], AT_LIMIT_JSON),
+    json_case!(&["check", JSON_INPUT], DEPTH_64_JSON),
+    json_case!(&["check", JSON_INPUT, "--json"], DEPTH_64_JSON),
+    json_case!(&["check", JSON_INPUT], DEPTH_65_JSON),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "traceparent",
@@ -182,6 +251,12 @@ const TOOLS: &[Tool] = &[
         rust: env!("CARGO_BIN_EXE_vesper-tee"),
         package: "vesper-tool-tee",
         cases: TEE_CASES,
+    },
+    Tool {
+        name: "json",
+        rust: env!("CARGO_BIN_EXE_vesper-json"),
+        package: "vesper-tool-json",
+        cases: JSON_CASES,
     },
 ];
 
