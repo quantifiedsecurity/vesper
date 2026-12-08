@@ -264,7 +264,11 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
     if bound == NO_NAME && sig.row_tail == ck.fsig(ck.current).row_tail {
         return;
     }
-    if bound == NO_NAME || ck.ctx.types.node(bound).kind != TyKind::Row {
+    if bound == NO_NAME {
+        cannot_infer_row(inout ck, sig.row_tail, call.start, call.end);
+        return;
+    }
+    if ck.ctx.types.node(bound).kind != TyKind::Row {
         open_row(inout ck, sig);
         return;
     }
@@ -304,7 +308,11 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
             continue;
         }
         if label != 0 {
-            put_row(inout ck, request.name);
+            if labeled_mismatch(inout ck, request) {
+                mismatch(inout ck, request, call);
+            } else {
+                put_row(inout ck, request.name);
+            }
             continue;
         }
         // An unlabeled request (or one with a latent label, which Rust
@@ -329,6 +337,46 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
 // function's own row (its `function_capability`) and has the request's
 // effect and arguments (`active_effect` finds it by label, E0400 when its
 // arguments differ).
+// Rust's E0406 at the call `start..end`: the row variable `tail` (its name
+// + 1) is bound by nothing and is not the checked function's own tail.
+pub fn cannot_infer_row(inout ck: Ck, tail: u32, start: u64, end: u64) {
+    fail(
+        inout ck,
+        "E0406 cannot infer effect row '$n'",
+        w(wrapping_sub(tail, 1)),
+        0,
+        0,
+        start,
+        end
+    );
+}
+
+// Whether the capability `request` is labeled with is one of the checked
+// function's own row, of the request's effect, with arguments the request's
+// are not compatible with (`active_effect` finds it by label, and
+// `require_effect` reports E0400).
+fn labeled_mismatch(inout ck: Ck, request: Inst) -> bool {
+    let sig = ck.fsig(ck.current);
+    let known = ck.ctx.world.k;
+    for i in 0..w(sig.inst_count) {
+        let d = ck.inst(add(w(sig.inst_start), i));
+        if d.name != request.name || function_capability(inout ck, sig.name, i) != request.label {
+            continue;
+        }
+        if d.arg_count != request.arg_count {
+            return true;
+        }
+        for j in 0..w(d.arg_count) {
+            let have = u32_at(in ck.inst_args, add(w(d.arg_start), j));
+            let want = u32_at(in ck.inst_args, add(w(request.arg_start), j));
+            if !compatible(in ck.ctx.types, known, have, want) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn own_capability(inout ck: Ck, request: Inst) -> bool {
     let sig = ck.fsig(ck.current);
     for i in 0..w(sig.inst_count) {
