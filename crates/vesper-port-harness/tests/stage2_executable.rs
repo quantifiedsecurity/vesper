@@ -1451,6 +1451,106 @@ fn rust_free_vesper_emit_object_matches_rust() {
     );
 }
 
+/// The optimizer flag sets `emit --emit object|clif` takes (`build` refuses
+/// the split flags): the default, the AST optimizer off, the IR optimizer
+/// off, and both off. The Rust-free object path never runs the AST optimizer,
+/// so only the IR optimizer's setting changes its output.
+const OPTIMIZER_FLAGS: &[&[&str]] = &[&[], &["--no-ast-opt"], &["--no-ir-opt"], &["--no-opt"]];
+
+/// `emit --emit object` and `--emit clif` under each [`OPTIMIZER_FLAGS`] set
+/// must equal the Rust compiler's, or the Rust-free `vesper` declines (the
+/// unoptimized CLIF text is not built there).
+#[test]
+fn rust_free_vesper_emit_split_optimizer_flags_match_rust() {
+    let (Some(cli), Some(compiler)) = (
+        env_path(STAGE2_CLI_ENV),
+        env_path(vesper_port_harness::COMPILER_ENV),
+    ) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-split-{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join(GUEST_TEMP)).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let mut failures = Vec::new();
+    let mut answered = 0;
+    let name = SINGLE_FILES[0].0;
+    let (guest, host) = single_input(name, &scratch).unwrap();
+    for (index, flags) in OPTIMIZER_FLAGS.iter().enumerate() {
+        // The object: written to `-o`, which each side gets its own path for.
+        let guest_obj = format!("{GUEST_ROOT}/{name}/split-{index}.o");
+        let stage2_obj = scratch.join(name).join(format!("split-{index}.o"));
+        let rust_obj = scratch.join(name).join(format!("split-{index}-rust.o"));
+        let mut args = vec!["emit", "--emit", "object", "--target", TRIPLE];
+        args.extend(flags.iter().copied());
+        args.extend([guest.as_str(), "-o", guest_obj.as_str()]);
+        let ours = stage2_cli(&wasmtime, &cli, &scratch, &args).unwrap();
+        if !ours.status.success() {
+            failures.push(format!(
+                "emit --emit object {flags:?} failed: {}",
+                String::from_utf8_lossy(&ours.stderr)
+            ));
+            continue;
+        }
+        if let Err(e) = checked(
+            Command::new(&compiler)
+                .args(["emit", "--emit", "object", "--target", TRIPLE])
+                .args(*flags)
+                .arg(&host)
+                .arg("-o")
+                .arg(&rust_obj),
+        ) {
+            failures.push(e);
+            continue;
+        }
+        answered += 1;
+        let (a, b) = (
+            std::fs::read(&stage2_obj).unwrap_or_default(),
+            std::fs::read(&rust_obj).unwrap_or_default(),
+        );
+        if a != b {
+            failures.push(format!(
+                "emit --emit object {flags:?} differs ({} bytes from Stage 2, {} from Rust)",
+                a.len(),
+                b.len()
+            ));
+        }
+        // The CLIF text (stdout): the optimized build's only.
+        let mut clif_args = vec!["emit", "--emit", "clif", "--target", TRIPLE];
+        clif_args.extend(flags.iter().copied());
+        clif_args.push(guest.as_str());
+        let ours = stage2_cli(&wasmtime, &cli, &scratch, &clif_args).unwrap();
+        let theirs = run(Command::new(&compiler)
+            .args(["emit", "--emit", "clif", "--target", TRIPLE])
+            .args(*flags)
+            .arg(&host))
+        .unwrap();
+        let declined = String::from_utf8_lossy(&ours.stderr).contains(SINGLE_FILE_DECLINE);
+        if !declined && (ours.status.code() != theirs.status.code() || ours.stdout != theirs.stdout)
+        {
+            failures.push(format!("emit --emit clif {flags:?} differs from Rust's"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert_eq!(answered, OPTIMIZER_FLAGS.len(), "every object is built");
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 #[test]
 fn rust_free_vesper_emit_clif_matches_rust() {
     let (Some(cli), Some(compiler)) = (
