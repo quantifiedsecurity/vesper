@@ -909,7 +909,16 @@ impl Package {
             .iter()
             .map(|d| assembled.sources.localize(d))
             .collect();
-        assert!(checked.diagnostics.is_empty(), "{shown:?}");
+        let files: std::collections::BTreeSet<_> = shown
+            .iter()
+            .filter_map(|d| d.file)
+            .map(|i| assembled.sources.files[i].display.clone())
+            .collect();
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{dir}: diagnostics in {files:?}: {:?}",
+            shown.iter().take(8).collect::<Vec<_>>()
+        );
         Self {
             world: checked.world,
         }

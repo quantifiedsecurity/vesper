@@ -182,5 +182,6 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-verify-source/kernel-audit",
     "packages/vesper-vsys",
     "packages/vesper-wasm-backend",
+    "packages/vesper-wasm-input",
     "packages/vesper-wit-component",
 ]
