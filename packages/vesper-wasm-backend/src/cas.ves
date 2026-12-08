@@ -1,0 +1,60 @@
+// `Atomic::compare_exchange` (src/atomics.rs) on wasm. Wasm runs one thread
+// here, so the cell is read and, when it holds `current`, written with plain
+// accesses, as the other eight `Atomic` operations are (`L::atomic_call`).
+// Rust lowers none of them: the call becomes the prelude's recursive body
+// and traps, where the evaluator and native code run the exchange.
+
+use self::err::{WErr};
+use self::lower::{L};
+
+// Consts do not cross modules: src/lower.ves.
+const OP_IF: u8 = 4;
+const OP_ELSE: u8 = 5;
+const OP_END: u8 = 11;
+const OP_I64_EQ: u8 = 81;
+// The operands after the receiver: the value the cell must hold and the one it gets.
+const CAS_CURRENT_ARG: u64 = 1;
+const CAS_NEW_ARG: u64 = 2;
+// A `Result[T, T]` block: the tag word, then the payload word.
+const CAS_RESULT_BYTES: u64 = 16;
+const CAS_PAYLOAD_OFFSET: u64 = 8;
+
+impl L {
+    // `compare_exchange(current, new, success, failure)` of the cell element
+    // at `base` (index `zero`, width `stride`, current contents `old`) into
+    // `dest_val`: `Ok(old)` after storing `new` when `old == current`,
+    // `Err(old)` and no write otherwise.
+    pub fn compare_exchange(
+        inout self,
+        dest_val: u64,
+        operands: u64,
+        base: u32,
+        zero: u32,
+        old: u32,
+        stride: u64
+    ) eff [Fail[WErr]] {
+        let current = self.seq_val(operands, CAS_CURRENT_ARG);
+        let updated = self.seq_val(operands, CAS_NEW_ARG);
+        let result_ty = self.vty(dest_val);
+        let ok = self.ctx.syms.ok;
+        let err = self.ctx.syms.err;
+        let (ok_index, ok_is_enum, ok_shape) = self.ctx.variant_of(result_ty, ok);
+        let (err_index, err_is_enum, err_shape) = self.ctx.variant_of(result_ty, err);
+        let block = self.alloc_block(CAS_RESULT_BYTES);
+        let tag = self.local();
+        self.cur_fn.code.get(old);
+        self.cur_fn.code.get(current);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.open(OP_IF);
+        self.elem_store(base, zero, stride, updated);
+        self.cur_fn.code.u64_const(ok_index);
+        self.cur_fn.code.set(tag);
+        self.cur_fn.code.op(OP_ELSE);
+        self.cur_fn.code.u64_const(err_index);
+        self.cur_fn.code.set(tag);
+        self.cur_fn.code.op(OP_END);
+        self.store(block, 0, tag);
+        self.store(block, CAS_PAYLOAD_OFFSET, old);
+        self.set_value(dest_val, block);
+    }
+}

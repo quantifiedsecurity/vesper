@@ -17,6 +17,9 @@ use self::err::{
     E_UNKNOWN_IR_OPERATION, U_FUNCTION_VALUE, U_GENERIC_EFFECT_INSTANCE, U_GENERIC_OPERATION,
     U_INDEX, U_LABELLED_EFFECT_ROW, U_OPERATION
 };
+use self::err::{
+    E_F32_OPERATOR, E_F64_OPERATOR, E_NONLOCAL_EXIT, E_UNARY_OPERATOR, werr_scalar_name
+};
 use @vesper/check-data::util::{packed_text_words, push_decimal, put_text_words, w};
 use @vesper/check-data::types::{display};
 use self::module::{Builder, builder_new};
@@ -34,6 +37,8 @@ use @vesper/place-ir::codes::{Op};
 const E_STATIC_TABLE_WORD: u64 = 246;
 // The names of a model's vtable functions.
 const VTABLE_PREFIX: Str = "vtable$";
+// `loops::WASM_REFUSAL` of src/loops.rs.
+const LOCAL_RETURNS_REFUSAL: Str = "Wasm lowering requires local returns and acyclic CPS control flow";
 const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 // The Stage 2 heap that keeps every defined function body (site 93 when it
@@ -539,6 +544,48 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
         text.extend(in name.as_slice());
         text.extend(in "': IR operation unknown to the Wasm backend".as_bytes());
+    } else if e.construct == U_OPERATION
+        && (e.site == E_UNARY_OPERATOR || e.site == E_F32_OPERATOR || e.site == E_F64_OPERATOR)
+    {
+        // A unary operator, or a float binary operator, Rust has no
+        // instruction for (the float math intrinsics `sqrt`, `abs`, `min`,
+        // ...).
+        let name = input_name(in input, e.fn_sym);
+        if name.len() == 0 {
+            return declined(in input, e);
+        }
+        text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': ".as_bytes());
+        let operator = input_name(in input, e.detail_sym);
+        if e.site == E_UNARY_OPERATOR {
+            text.extend(in "unary '".as_bytes());
+            text.extend(in operator.as_slice());
+            text.extend(in "' on ".as_bytes());
+            text.extend(in werr_scalar_name(e.scalar).as_bytes());
+        } else {
+            let float_kind = if e.site == E_F32_OPERATOR {
+                "f32 '"
+            } else {
+                "f64 '"
+            };
+            text.extend(in float_kind.as_bytes());
+            text.extend(in operator.as_slice());
+            text.push(39);
+        }
+    } else if e.construct == U_OPERATION && e.site == E_NONLOCAL_EXIT {
+        // Rust refuses every exit that leaves its handler body, and a loop
+        // in a continuation-captured function; this port lowers most of
+        // them, but not an exit through a handler that captures its
+        // continuation.
+        let name = input_name(in input, e.fn_sym);
+        if name.len() == 0 {
+            return declined(in input, e);
+        }
+        text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': ".as_bytes());
+        text.extend(in LOCAL_RETURNS_REFUSAL.as_bytes());
     } else if e.construct == U_OPERATION && e.site == E_TRY_NON_RESULT {
         let mut reader = Reader { pos: 0 };
         let ctx = read_ctx(inout reader, in input);

@@ -1954,6 +1954,77 @@ fn loops_run_like_the_evaluator() {
     eprintln!("{ran} loop compilations ran like the evaluator");
 }
 
+/// Rust lowers none of the `Atomic` operations: each call becomes the
+/// prelude's recursive body and traps. The port runs them as the evaluator
+/// does, `compare_exchange` included.
+#[test]
+fn atomic_operations_run_like_the_evaluator() {
+    port_runs_like_evaluator(&[
+        r#"
+        fn main() -> u64 {
+            let a: Atomic[u64] = Atomic::new(5);
+            let first = match a.compare_exchange(5, 9, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
+                Ok(p) => p,
+                Err(e) => wrapping_add(e, 100),
+            };
+            let second = match a.compare_exchange(5, 11, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
+                Ok(p) => wrapping_add(p, 1000),
+                Err(e) => wrapping_add(e, 200),
+            };
+            let third = a.load(MemoryOrder::SeqCst);
+            a.fetch_add(4, MemoryOrder::Relaxed);
+            let old = a.swap(7, MemoryOrder::AcqRel);
+            wrapping_add(
+                wrapping_add(wrapping_mul(first, 10000), wrapping_mul(second, 100)),
+                wrapping_add(third, old),
+            )
+        }
+    "#,
+        r#"
+        fn main() -> u64 {
+            let a: Atomic[u8] = Atomic::new(250);
+            let x = match a.compare_exchange(250, 3, MemoryOrder::AcqRel, MemoryOrder::Acquire) {
+                Ok(p) => p,
+                Err(e) => e,
+            };
+            let y = match a.compare_exchange(1, 2, MemoryOrder::SeqCst, MemoryOrder::SeqCst) {
+                Ok(p) => p,
+                Err(e) => e,
+            };
+            wrapping_add(widen_u64(x), wrapping_mul(widen_u64(y), 1000))
+        }
+    "#,
+        r#"
+        fn main() -> i64 {
+            let a: Atomic[i32] = Atomic::new(-7);
+            let r = match a.compare_exchange(-7, -9, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
+                Ok(p) => p,
+                Err(e) => e,
+            };
+            let s = match a.compare_exchange(-7, 4, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
+                Ok(p) => p,
+                Err(e) => e,
+            };
+            wrapping_add(widen_i64(r), wrapping_mul(widen_i64(s), 100))
+        }
+    "#,
+        r#"
+        fn main() -> u64 {
+            let a: Atomic[bool] = Atomic::new(false);
+            let won = match a.compare_exchange(false, true, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
+                Ok(_) => 1u64,
+                Err(_) => 2u64,
+            };
+            let lost = match a.compare_exchange(false, true, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
+                Ok(_) => 10u64,
+                Err(held) => if held { 20u64 } else { 30u64 },
+            };
+            wrapping_add(won, lost)
+        }
+    "#,
+    ]);
+}
+
 #[test]
 fn refusal_diagnostics_match_rust() {
     let refusal_entry = package().entry("wasm_backend_refusal_text", true);
@@ -1981,6 +2052,48 @@ fn refusal_diagnostics_match_rust() {
             "signed 128-bit rotation count",
             "fn rotate_word(value: u64, count: i128) -> u64 { rotate_left(value, count) }
              fn main() -> u64 { let n: i128 = -1; if rotate_word(2, n) != 1 { 1 } else { 0 } }",
+        ),
+        (
+            "f32 square root intrinsic",
+            "fn main() -> u64 { let x: f32 = 2.5; let y = sqrt(x); 0 }",
+        ),
+        (
+            "f64 absolute value intrinsic",
+            "fn main() -> u64 { let x: f64 = 2.5; let y = abs(x); 0 }",
+        ),
+        (
+            "f32 minimum intrinsic",
+            "fn main() -> u64 { let x: f32 = 2.5; let y = min(x, x); 0 }",
+        ),
+        (
+            "f64 maximum intrinsic",
+            "fn main() -> u64 { let x: f64 = 2.5; let y = max(x, x); 0 }",
+        ),
+        (
+            "byte sum sequence operation",
+            "fn main() -> u64 {
+                 let mut bytes = ChunkSeq::new[u8]();
+                 bytes.push(1);
+                 bytes.sum_be16()
+             }",
+        ),
+        (
+            "ascii case equality sequence operation",
+            "fn main() -> u64 {
+                 let mut bytes = ChunkSeq::new[u8]();
+                 bytes.push(65);
+                 if bytes.eq_ignore_ascii_case(in bytes.as_slice()) { 1 } else { 0 }
+             }",
+        ),
+        (
+            "exit through a continuation-capturing handler",
+            "linear effect Ask { fn ask() -> i64; }
+             fn main() -> i64 {
+                 handle Ask in { if Ask::ask() == 1 { return 5; } 6 } with {
+                     return x => x,
+                     ask(k) => { let v = k(1); wrapping_add(v, 1) },
+                 }
+             }",
         ),
         (
             "first class continuation",

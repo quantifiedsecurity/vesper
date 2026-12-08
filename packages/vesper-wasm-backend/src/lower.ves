@@ -18,7 +18,8 @@ use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes
 use self::err::{
     WErr, E_EQUALITY_GENERIC_OP, E_FUNCTION_VALUE_READ, E_GENERIC_EFFECT_PERFORM, E_INDEX_NON_TUPLE,
     E_MAX_INSTRUCTIONS, E_PRIMITIVE_GENERIC_OP, E_REGION_BOX_SCALAR, E_TRY_NON_RESULT,
-    E_UNBOUND_EFFECT_LABEL, E_UNKNOWN_IR_OPERATION, E_UNRESOLVED_EXTERNAL_CALL, werr, werr_syms
+    E_UNARY_OPERATOR, E_UNBOUND_EFFECT_LABEL, E_UNRESOLVED_EXTERNAL_CALL, werr, werr_scalar,
+    werr_syms
 };
 use self::region_ops::{REGION_STATE_BYTES};
 use self::ir::{FnInfo, pattern_end};
@@ -3014,12 +3015,13 @@ impl L {
                 // `widen_k`, `narrow_k` or `wrapping_k`: the value on the
                 // stack.
             } else {
-                Fail::raise(werr_syms(
+                Fail::raise(werr_scalar(
                     K_UNSUPPORTED,
                     U_OPERATION,
-                    194,
+                    E_UNARY_OPERATOR,
                     self.cur_fn.inst.base,
-                    op_sym
+                    op_sym,
+                    scalar
                 ));
             }
             self.cur_fn.code.set(dest);
@@ -3272,13 +3274,7 @@ impl L {
             let block = self.callable(slot, true, true, in values);
             self.set_value(dest_val, block);
         } else {
-            Fail::raise(werr_syms(
-                K_UNSUPPORTED,
-                U_OPERATION,
-                E_UNKNOWN_IR_OPERATION,
-                self.cur_fn.inst.base,
-                0
-            ));
+            self.refuse_unknown_operation();
         }
     }
 
@@ -3420,8 +3416,9 @@ impl L {
 
     // An `Atomic[T]` operation (src/atomics.rs): the prelude bodies only
     // type the call and recurse, so every backend intercepts them. Wasm runs
-    // one thread here: a plain access of `self.cell[0]`. Rust lowers no atomic
-    // (its cell is a `ChunkSeq`), nor `compare_exchange` here.
+    // one thread here: a plain access of `self.cell[0]`. Rust lowers none of
+    // them: each call becomes the prelude's recursive body and traps (the
+    // evaluator and native code run the operations, as this does).
     fn atomic_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool eff [Fail[WErr]] {
         if !self.has_prefix(callee, "Atomic::") {
             return false;
@@ -3441,9 +3438,8 @@ impl L {
             }
             atomic_idx = inc(atomic_idx);
         }
-        if !found {
-            // `compare_exchange` is not intercepted: the call lowers as
-            // the prelude's recursive body, as Rust lowers it.
+        let exchange = !found && self.is_op(callee, in "Atomic::compare_exchange");
+        if !found && !exchange {
             return false;
         }
         let atomic = self.seq_val(operands, 0);
@@ -3476,6 +3472,10 @@ impl L {
         self.cur_fn.code.set(base);
         let zero = self.const_local(0);
         let old = self.elem_load(base, zero, stride);
+        if exchange {
+            self.compare_exchange(dest_val, operands, base, zero, old, stride);
+            return true;
+        }
         if atomic_idx == 0 || atomic_idx == 8 {
             self.set_value(dest_val, old);
             return true;
@@ -5979,7 +5979,7 @@ impl L {
         let code = self.seq_code(self.ctx.ir.word(args_at));
         let seq_op = widen_u64(code);
         if seq_op == 0 {
-            Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 233));
+            self.refuse_unknown_operation();
         }
         if seq_op == SQ_NEW || seq_op == SQ_WITH_CAPACITY {
             let stride = self.stride(ty);
