@@ -23,7 +23,7 @@
 //   $o  a binary operator, by its `B_*` code
 //   $c  a constructor name, `ctor_word(qualifier, name)`
 
-use @vesper/check-data::types::{display, TyKind};
+use @vesper/check-data::types::{display, TyKind, TyMode};
 use @vesper/check-data::world::{Generic};
 use self::exprs::{Ck, mode, named, place_of};
 use self::ints::{Lit};
@@ -496,6 +496,87 @@ fn region_display(in ck: Ck, ty: u32, inout r#out: ChunkSeq[u8]) -> bool {
     }
     display(in ck.ctx.types, in ck.ctx.names, ty, inout r#out);
     true
+}
+
+// `src/regions/check.rs`' E0792 of a box handed to an operation of another
+// region (`label` is the box's region, symbol + 1; `op` the operation).
+pub fn box_owner_error(inout ck: Ck, label: u32, op: u32, start: u64, end: u64) {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, "E0792 this box belongs to ");
+    put_source_label(in ck, label, inout message);
+    put(inout message, ", not to the region whose capability performs '");
+    ck.ctx.names.write(op, inout message);
+    put(inout message, "'");
+    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    help(inout ck, "access a box through the capability of the region that allocated it");
+}
+
+// The same rule for a watermark of another region (`rewind`, `commit`);
+// Rust gives that row no help.
+pub fn watermark_owner_error(inout ck: Ck, label: u32, op: u32, start: u64, end: u64) {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, "E0792 this watermark belongs to ");
+    put_source_label(in ck, label, inout message);
+    put(inout message, ", not to the region performing '");
+    ck.ctx.names.write(op, inout message);
+    put(inout message, "'");
+    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+}
+
+// E0798: a region operation's operand is not a `RegionBox` (or `Watermark`,
+// when `watermark`); `ty` is the operand's type.
+pub fn region_operand_error(inout ck: Ck, watermark: bool, op: u32, ty: u32, start: u64, end: u64) {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, "E0798 region operation '");
+    ck.ctx.names.write(op, inout message);
+    if watermark {
+        put(inout message, "' expects a Watermark, found ");
+    } else {
+        put(inout message, "' expects a RegionBox, found ");
+    }
+    if region_display(in ck, ty, inout message) {
+        row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    } else {
+        error(inout ck, "E0798", start, end);
+    }
+}
+
+// E0793 (`get` or `set` of a payload that is not `copy`) and E0794 (`take`
+// of a `copy` payload) of a region box's operand.
+pub fn region_payload_error(
+    inout ck: Ck,
+    take: bool,
+    op: u32,
+    payload: u32,
+    payload_mode: u8,
+    start: u64,
+    end: u64
+) {
+    let mut message = ChunkSeq::new[u8]();
+    if take {
+        put(inout message, "E0794 'take' moves out of a unique box, but ");
+    } else {
+        put(inout message, "E0793 '");
+        ck.ctx.names.write(op, inout message);
+        put(inout message, "' needs a copy payload, but ");
+    }
+    if !region_display(in ck, payload, inout message) {
+        error(inout ck, if take { "E0794" } else { "E0793" }, start, end);
+        return;
+    }
+    if take {
+        put(inout message, " is copy and its box may be aliased");
+    } else if payload_mode == TyMode::Affine {
+        put(inout message, " is Affine");
+    } else {
+        put(inout message, " is Linear");
+    }
+    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    if take {
+        help(inout ck, "read a copy payload with get");
+    } else {
+        help(inout ck, "move an affine or linear payload out with take");
+    }
 }
 
 // E0791: a region block's result holds a reference into the region

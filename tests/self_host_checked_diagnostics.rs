@@ -4495,6 +4495,68 @@ fn tensor_shape_errors_match_rust() {
     );
 }
 
+/// Region operations the region rules reject (E0792, E0793, E0794, E0798):
+/// each must match Rust's rows (message, related labels and help) or decline.
+const REGION_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.get(p) } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.set(p, 6); 0 } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.rewind(m); 0 } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.commit(m); 0 } } }",
+    "struct P { v: u64 } fn f() -> u64 { region r(64) { let b = r.box(P { v: 1 }); r.get(b); 0 } }",
+    "fn f() -> u64 { region r(64) { let b = r.box(5); r.take(b) } }",
+    "fn f() -> u64 { region r(64) { r.get(5) } }",
+    "fn f() -> u64 { region r(64) { r.rewind(5); 0 } }",
+    "linear struct L {} fn f() -> u64 { region r(64) { let b = r.box(L {}); r.get(b); 0 } }",
+];
+
+/// How many of `REGION_OPERATION_SOURCES` answer with Rust's exact rows.
+const REGION_OPERATION_MIN_MATCHED: usize = 8;
+
+#[test]
+fn region_operation_errors_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in REGION_OPERATION_SOURCES.iter().enumerate() {
+        tally.compare(&format!("region operation {i}"), source);
+    }
+    tally.report("region operations");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= REGION_OPERATION_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// A call with more arguments than parameters: Rust reports the arity and
+/// checks only the arguments that pair with a parameter, so a `let` binding
+/// passed past them lends nothing.
+const EXTRA_ARGUMENT_SOURCES: &[&str] = &[
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(x, x) }",
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(x, inout x) }",
+    "fn one(inout a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(inout x, x) }",
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let mut x = 5; one(x, x) }",
+];
+
+/// How many of `EXTRA_ARGUMENT_SOURCES` answer with Rust's exact rows.
+const EXTRA_ARGUMENT_MIN_MATCHED: usize = 2;
+
+#[test]
+fn extra_call_arguments_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in EXTRA_ARGUMENT_SOURCES.iter().enumerate() {
+        tally.compare(&format!("extra argument {i}"), source);
+    }
+    tally.report("extra arguments");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= EXTRA_ARGUMENT_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// Rust-rejected linear programs about control flow (`return`, `break`,
 /// `continue`, loops, shadowing and temporaries): the flag says whether
 /// Vesper must answer with Rust's diagnostics instead of declining.
