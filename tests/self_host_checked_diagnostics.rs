@@ -6273,3 +6273,176 @@ fn row_variable_words_outside_brackets_are_values() {
     assert_eq!(tally.matched, 2);
     assert_eq!(tally.declined.values().sum::<usize>(), 2);
 }
+
+// ------------------------------------------------------------------ markers
+
+/// `@vesper/check-lower-input`'s `checked_markers_text`: the missing passing
+/// markers `vesper migrate --call-modes` writes (src/check/call_markers.rs).
+fn markers_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        Package::load("packages/vesper-check-lower-input").entry("checked_markers_text", true)
+    })
+}
+
+/// The pass number `checked_markers_text` prints for each pass.
+const PASS_INOUT: usize = 1;
+const PASS_SINK: usize = 2;
+
+/// What `migrate`'s `checked` (src/migrate_commands.rs) answers for the
+/// parsed `source`, in `checked_markers_text`'s layout, or `None` when the
+/// source does not parse cleanly.
+fn rust_markers(source: &str) -> Option<String> {
+    use vesper::ast::Pass;
+    let parsed = vesper::parser::parse_for_compilation(source, true);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let (checked, markers) =
+        vesper::check::call_markers::collect(|| vesper::check::check(&parsed.module));
+    if let Some(d) = checked.diagnostics.first() {
+        return Some(format!("error {}: {}\n", d.code, d.message));
+    }
+    let mut text = String::from("ok");
+    for m in markers {
+        let pass = match m.pass {
+            Pass::Inout => PASS_INOUT,
+            Pass::Sink => PASS_SINK,
+            Pass::In => unreachable!(),
+        };
+        text.push_str(&format!(
+            "\nM {pass} {} {} {} {}",
+            m.argument.start, m.argument.end, m.call.start, m.call.end
+        ));
+    }
+    text.push('\n');
+    Some(text)
+}
+
+/// `source` with the `inout`/`sink` marker of each plain call argument
+/// removed: the markers a migration writes back. A marker is removed when a
+/// name or field path follows it, then `,` or `)` (not a parameter's `:`).
+fn without_markers(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let keyword = ["inout ", "sink "]
+            .into_iter()
+            .find(|k| source[at..].starts_with(k) && (at == 0 || !word(bytes[at - 1])));
+        if let Some(keyword) = keyword {
+            let mut end = at + keyword.len();
+            while end < bytes.len() && (word(bytes[end]) || bytes[end] == b'.') {
+                end += 1;
+            }
+            let named = end > at + keyword.len();
+            if named && matches!(bytes.get(end), Some(b',' | b')')) {
+                at += keyword.len();
+                continue;
+            }
+        }
+        let ch = source[at..].chars().next().unwrap();
+        out.push(ch);
+        at += ch.len_utf8();
+    }
+    out
+}
+
+/// Marker sources that name the shapes `migrate_commands`' tests pin.
+const MARKER_SOURCES: &[&str] = &[
+    "linear struct Ticket { id: u64 }
+fn close(sink ticket: Ticket) -> u64 { let Ticket { id } = ticket; id }
+fn add(inout n: u64, sink delta: u64) { n = n +% delta; }
+fn main() -> u64 {
+    let mut n = 0;
+    let one = Ticket { id: 19 };
+    let two = 2;
+    add((n), two);
+    close(/* owned */ (one)) +% close(Ticket { id: 21 }) +% n
+}",
+    "linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    region r {
+        let checkpoint = r.checkpoint();
+        r.commit(checkpoint);
+        let old = r.checkpoint();
+        r.rewind(old);
+        let ticket = Ticket { id: 42 };
+        let boxed = r.box(ticket);
+        let Ticket { id } = r.take(boxed);
+        id
+    }
+}",
+    "linear struct Ticket { id: u64 }
+trait Redeem { fn redeem(sink self) -> u64; }
+impl Redeem for Ticket {
+    fn redeem(sink self) -> u64 { let Ticket { id } = self; id }
+}
+fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
+    "fn fill(inout v: ChunkSeq[u8], b: u8) { v.push(b); }
+fn main() -> u64 {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    fill(v, 1);
+    v.len()
+}",
+];
+
+#[test]
+fn missing_markers_match_rust() {
+    let _quiet = std::env::var(HARNESS_VERBOSE).is_err().then(quiet_panics);
+    let mut sources: Vec<(String, String)> = MARKER_SOURCES
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("marker source {i}"), (*s).to_owned()))
+        .collect();
+    for (name, source) in single_files() {
+        let stripped = without_markers(&source);
+        if stripped != source {
+            sources.push((format!("{name} (markers removed)"), stripped));
+        }
+        sources.push((name, source));
+    }
+    let (mut matched, mut with_markers, mut left_out) = (0, 0, 0);
+    let mut declined: BTreeMap<String, usize> = BTreeMap::new();
+    let mut differ = vec![];
+    for (name, source) in &sources {
+        let reference = std::panic::catch_unwind(|| rust_markers(source));
+        let Ok(Some(reference)) = reference else {
+            left_out += 1;
+            continue;
+        };
+        let answer = std::panic::catch_unwind(|| markers_entry().text(source.as_bytes()));
+        match answer {
+            Ok(text) if text == reference => {
+                matched += 1;
+                with_markers += usize::from(reference.contains("\nM "));
+            }
+            Ok(text) => match text.strip_prefix(ANSWER_DECLINED) {
+                Some(reason) => {
+                    let reason = reason.trim_end().to_owned();
+                    if std::env::var(HARNESS_VERBOSE).is_ok() {
+                        eprintln!("{name}: declined {reason}; rust {reference:?}");
+                    }
+                    *declined.entry(reason).or_default() += 1;
+                }
+                None => differ.push(format!("{name}: rust {reference:?}, vesper {text:?}")),
+            },
+            Err(_) => differ.push(format!("{name}: the Vesper chain failed")),
+        }
+    }
+    let declined_total: usize = declined.values().sum();
+    eprintln!(
+        "markers: {matched} match ({with_markers} with markers), {declined_total} declined, \
+         {} differ, {left_out} left out",
+        differ.len()
+    );
+    for (reason, n) in &declined {
+        eprintln!("  declined {reason}: {n}");
+    }
+    for d in differ.iter().take(24) {
+        eprintln!("  {d}");
+    }
+    assert!(differ.is_empty(), "{} markers differ", differ.len());
+    assert!(with_markers > 0, "no source exercised a marker");
+}

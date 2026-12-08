@@ -352,7 +352,10 @@ struct Diags {
     // carries the rows before them and `world_pending` names the reason the
     // chain would otherwise decline.
     defer_world: bool,
-    world_pending: ChunkSeq[u8]
+    world_pending: ChunkSeq[u8],
+    // The missing passing markers core typing recorded, as `Ck::markers`
+    // rows (`MARKER_WIDTH` words each), over every run of the chain.
+    markers: ChunkSeq[u64]
 }
 
 fn diags_new() -> Diags {
@@ -364,7 +367,8 @@ fn diags_new() -> Diags {
         unhandled: false,
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
-        world_pending: ChunkSeq::new[u8]()
+        world_pending: ChunkSeq::new[u8](),
+        markers: ChunkSeq::new[u64]()
     }
 }
 
@@ -2814,6 +2818,7 @@ fn checked_typed(
     if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
+    d.markers.extend(in ck.markers.as_slice());
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check
     // even where no function is bounded.
     if resolving && !second && (original.m_bounds.len() != 0 || ck.box_coercions.len() != 0) {
@@ -3269,6 +3274,108 @@ pub fn checked_fields_of_deferred(in source: Str, in a: Ast) -> DeferredFields {
     d.defer_world = true;
     let reason = checked_package(in source, in a, inout d);
     deferred_of(sink reason, sink d)
+}
+
+// The words of one missing-marker row: argument start and end, call start
+// and end, the pass.
+pub const MARKER_WIDTH: u64 = 5;
+pub const MARKER_ARG_START: u64 = 0;
+pub const MARKER_ARG_END: u64 = 1;
+pub const MARKER_CALL_START: u64 = 2;
+pub const MARKER_CALL_END: u64 = 3;
+pub const MARKER_PASS: u64 = 4;
+// The pass words of a row: core typing's `P_INOUT` and `P_SINK`.
+pub const MARKER_INOUT: u64 = 1;
+pub const MARKER_SINK: u64 = 2;
+
+// Whether row `a` of `rows` sorts before row `b`: `call_markers`' map key,
+// (argument start, argument end, call start, call end).
+fn marker_before(in rows: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    for k in 0..MARKER_PASS {
+        let x = u64_at(in rows, add(wrapping_mul(a, MARKER_WIDTH), k));
+        let y = u64_at(in rows, add(wrapping_mul(b, MARKER_WIDTH), k));
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+fn marker_same_key(in rows: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    !marker_before(in rows, a, b) && !marker_before(in rows, b, a)
+}
+
+// `call_markers::collect`'s answer for the markers `d` recorded over the
+// source of `length` bytes: sorted by key, markers outside the source
+// (generated code) dropped, a key recorded with two passes dropped.
+fn resolved_markers(in d: Diags, length: u64) -> ChunkSeq[u64] {
+    let count = d.markers.len() / MARKER_WIDTH;
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let end = u64_at(in d.markers, add(wrapping_mul(i, MARKER_WIDTH), MARKER_CALL_END));
+        if end > length {
+            continue;
+        }
+        let mut at = order.len();
+        for _ in 0..order.len() {
+            if at == 0 || !marker_before(in d.markers, i, u64_at(in order, wrapping_sub(at, 1))) {
+                break;
+            }
+            at = wrapping_sub(at, 1);
+        }
+        order.push(0);
+        let mut j = wrapping_sub(order.len(), 1);
+        for _ in 0..order.len() {
+            if j <= at {
+                break;
+            }
+            let moved = u64_at(in order, wrapping_sub(j, 1));
+            let set = order.try_set(j, moved);
+            j = wrapping_sub(j, 1);
+        }
+        let set = order.try_set(at, i);
+    }
+    let mut kept = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    for _ in 0..order.len() {
+        if i >= order.len() {
+            break;
+        }
+        let first = u64_at(in order, i);
+        let mut conflict = false;
+        let mut next = wrapping_add(i, 1);
+        for _ in 0..order.len() {
+            if next >= order.len() {
+                break;
+            }
+            let other = u64_at(in order, next);
+            if !marker_same_key(in d.markers, first, other) {
+                break;
+            }
+            let pass_a = u64_at(in d.markers, add(wrapping_mul(first, MARKER_WIDTH), MARKER_PASS));
+            let pass_b = u64_at(in d.markers, add(wrapping_mul(other, MARKER_WIDTH), MARKER_PASS));
+            if pass_a != pass_b {
+                conflict = true;
+            }
+            next = wrapping_add(next, 1);
+        }
+        if !conflict {
+            for k in 0..MARKER_WIDTH {
+                kept.push(u64_at(in d.markers, add(wrapping_mul(first, MARKER_WIDTH), k)));
+            }
+        }
+        i = next;
+    }
+    kept
+}
+
+// `checked_fields_deferred`, and the resolved missing markers of the run.
+pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64]) {
+    let mut d = diags_new();
+    d.defer_world = true;
+    let reason = checked(in source, inout d);
+    let markers = resolved_markers(in d, source.len());
+    (deferred_of(sink reason, sink d), markers)
 }
 
 fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {

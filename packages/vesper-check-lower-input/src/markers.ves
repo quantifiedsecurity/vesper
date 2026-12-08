@@ -1,0 +1,138 @@
+// The missing passing markers of a checked source (`call_markers::collect`
+// of src/check/call_markers.rs): what `vesper migrate --call-modes` writes
+// into the source. The core typing records them while it types the calls;
+// this answers them only for a source the whole check accepts.
+use @vesper/check-diagnostics::{
+    CheckedFields, MARKER_PASS, MARKER_WIDTH, checked_markers_deferred, is_clean_decline
+};
+use @vesper/check-data::{pack_text};
+use self::{completed, post_checks_from_source};
+
+// What `checked_markers` answers.
+pub enum MarkedSource {
+    // The markers' rows (`MARKER_WIDTH` words each: argument start and end,
+    // call start and end, the pass), in `call_markers`' order.
+    MarkersFound(ChunkSeq[u64]),
+    // The source's first diagnostic as `CODE: message`.
+    MarkersRejected(ChunkSeq[u8]),
+    // Why the Vesper checker does not compute this source's markers.
+    MarkersDeclined(ChunkSeq[u8])
+}
+
+const FIELD_WORD_BYTES: u64 = 8;
+const FIELD_BYTE_BITS: u32 = 8;
+const REJECTION_SEPARATOR: Str = ": ";
+
+fn field_word(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..FIELD_WORD_BYTES {
+        let byte = match bytes.try_get(wrapping_add(at, k)) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        };
+        value = value
+            | wrapping_shl_u64(
+                widen_u64(byte),
+                wrapping_u32(wrapping_mul(k, widen_u64(FIELD_BYTE_BITS)))
+            );
+    }
+    value
+}
+
+// The first diagnostic of `fields` (`push_diag_fields`' layout: the count,
+// then each one's code and message, length first) as `CODE: message`.
+fn first_rejection(in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let code_len = field_word(in fields, FIELD_WORD_BYTES);
+    let code_at = wrapping_add(FIELD_WORD_BYTES, FIELD_WORD_BYTES);
+    let message_word = wrapping_add(code_at, code_len);
+    let message_len = field_word(in fields, message_word);
+    let message_at = wrapping_add(message_word, FIELD_WORD_BYTES);
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in fields[code_at..wrapping_add(code_at, code_len)]);
+    text.extend(in REJECTION_SEPARATOR.as_bytes());
+    text.extend(in fields[message_at..wrapping_add(message_at, message_len)]);
+    text
+}
+
+// The markers of the standalone source `source`, as `check_frontend` of the
+// Rust-free host checks it: the front end and its world checks, then the
+// post-checks of a clean front end.
+pub fn checked_markers(in source: Str) -> MarkedSource {
+    let (deferred, markers) = checked_markers_deferred(in source);
+    match completed(in source, sink deferred) {
+        CheckedFields::Fields(count, fields) => {
+            if count != 0 {
+                return MarkedSource::MarkersRejected(first_rejection(in fields.as_slice()));
+            }
+            post_markers(in source, sink markers)
+        },
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return MarkedSource::MarkersDeclined(reason);
+            }
+            post_markers(in source, sink markers)
+        },
+    }
+}
+
+fn post_markers(in source: Str, sink markers: ChunkSeq[u64]) -> MarkedSource {
+    match post_checks_from_source(in source) {
+        CheckedFields::Fields(count, fields) => {
+            if count != 0 {
+                return MarkedSource::MarkersRejected(first_rejection(in fields.as_slice()));
+            }
+            MarkedSource::MarkersFound(markers)
+        },
+        CheckedFields::Declined(reason) => MarkedSource::MarkersDeclined(reason),
+    }
+}
+
+// `checked_markers` as text for the differential: `declined <reason>`,
+// `error <code>: <message>`, or `ok` and one `M pass a0 a1 c0 c1` line per
+// marker.
+pub fn markers_text(in source: Str) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u8]();
+    match checked_markers(in source) {
+        MarkedSource::MarkersDeclined(reason) => {
+            r#out.extend(in "declined ".as_bytes());
+            r#out.extend(in reason.as_slice());
+        },
+        MarkedSource::MarkersRejected(message) => {
+            r#out.extend(in "error ".as_bytes());
+            r#out.extend(in message.as_slice());
+        },
+        MarkedSource::MarkersFound(rows) => {
+            r#out.extend(in "ok".as_bytes());
+            let words = rows.as_slice();
+            let count = words.len() / MARKER_WIDTH;
+            for i in 0..count {
+                let row = wrapping_mul(i, MARKER_WIDTH);
+                r#out.extend(in "\nM ".as_bytes());
+                push_number(inout r#out, word_at(in words, wrapping_add(row, MARKER_PASS)));
+                for k in 0..MARKER_PASS {
+                    r#out.push(b' ');
+                    push_number(inout r#out, word_at(in words, wrapping_add(row, k)));
+                }
+            }
+        },
+    }
+    r#out.push(b'\n');
+    pack_text(in r#out)
+}
+
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+
+fn word_at(in words: Slice[u64], at: u64) -> u64 {
+    match words.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn push_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout r#out, value / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, ASCII_ZERO)));
+}

@@ -655,6 +655,12 @@ pub struct Ck {
     // of (call start, call end, value type, trait type) per function, kept
     // like `calls`.
     pub box_coercions: ChunkSeq[u64],
+    // The missing passing markers (`call_markers::collect`): rows of
+    // (argument start, argument end, call start, call end, pass) per
+    // function, kept like `calls`: `fn_markers` is the function being
+    // checked and moves to the round's `markers` once it is checked.
+    pub markers: ChunkSeq[u64],
+    fn_markers: ChunkSeq[u64],
     // The start of the iterable of each `for` over an owned stream.
     pub stream_iters: ChunkSeq[u64],
     fn_box_coercions: ChunkSeq[u64],
@@ -819,6 +825,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         fn_calls: ChunkSeq::new[u64](),
         fn_call_vars: ChunkSeq::new[u32](),
         box_coercions: ChunkSeq::new[u64](),
+        markers: ChunkSeq::new[u64](),
+        fn_markers: ChunkSeq::new[u64](),
         stream_iters: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
@@ -6194,6 +6202,9 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let value_expected = if boxing_object { hole } else { inner_expected };
     let actual = expr_expected(inout ck, arg.expr, value_expected);
+    if !arg.explicit {
+        note_place_marker(inout ck, arg.expr, ex, actual);
+    }
     if ck.skip {
         return hole;
     }
@@ -6895,6 +6906,7 @@ fn apply_args(
         }
         let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut place = place_of(in ck, arg.expr, inout path);
+        let root = place;
         if place != NONE32 {
             // A place argument reads its root binding even where the
             // argument is only peeked at (a projected parameter).
@@ -6982,6 +6994,16 @@ fn apply_args(
         } else {
             checked_arg
         };
+        if !arg.explicit && (receiver == NONE32 || i != 0) {
+            note_marker(
+                inout ck,
+                arg.expr,
+                ex,
+                param.pass,
+                checked_arg,
+                root != NONE32 && lookup(in ck, root) != NONE32
+            );
+        }
         let actual = if param.pass == P_IN && is_str(in ck, target) && is_string(in ck, checked) {
             target
         } else if param.pass == P_IN && !projected {
@@ -7073,6 +7095,36 @@ fn apply_args(
     substitute(inout ck.ctx.types, sig.result, in vars)
 }
 
+// `Checker::record_call_marker`: the argument `arg` of `call`, written
+// without a marker, needs `inout` (the parameter's pass) or, for a non-copy
+// place moved into a `sink` parameter, `sink`. `place`: the argument names a
+// bound place.
+pub fn note_marker(inout ck: Ck, arg: u32, call: Ex, pass: u8, ty: u32, place: bool) {
+    let written = ck.ex(arg);
+    if !place || pass == P_IN || written.start == written.end {
+        return;
+    }
+    if pass == P_SINK
+        && (ck.ctx.types.node(ty).kind == TyKind::Infer || mode(inout ck, ty) == TyMode::Copy)
+    {
+        return;
+    }
+    ck.fn_markers.push(written.start);
+    ck.fn_markers.push(written.end);
+    ck.fn_markers.push(call.start);
+    ck.fn_markers.push(call.end);
+    ck.fn_markers.push(widen_u64(pass));
+}
+
+// `Checker::record_place_marker`: the operand `arg` of a built-in call at
+// `call` is moved into the operation (a `sink` parameter), so a place that
+// names a bound binding needs `sink` when its type `ty` is not copy.
+pub fn note_place_marker(inout ck: Ck, arg: u32, call: Ex, ty: u32) {
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, arg, inout path);
+    note_marker(inout ck, arg, call, P_SINK, ty, root != NONE32 && lookup(in ck, root) != NONE32);
+}
+
 // Marks a resolved shared operand that reads a view or takes one
 // directly. The caller establishes that the argument is borrowed `in`.
 pub fn mark_shared_view_operand(inout ck: Ck, e: u32, ty: u32) {
@@ -7151,6 +7203,10 @@ fn write_calls(inout ck: Ck) {
         let v = u64_at(in ck.fn_box_coercions, i);
         ck.box_coercions.push(v);
     }
+    for i in 0..ck.fn_markers.len() {
+        let v = u64_at(in ck.fn_markers, i);
+        ck.markers.push(v);
+    }
 }
 
 // ----- functions -------------------------------------------------------------
@@ -7205,6 +7261,7 @@ fn run_body(
     ck.extra_rows.truncate(0);
     ck.fn_calls.truncate(0);
     ck.fn_call_vars.truncate(0);
+    ck.fn_markers.truncate(0);
     ck.fn_box_coercions.truncate(0);
     ck.handler_caps.truncate(0);
     ck.handlers = 0;
@@ -7391,6 +7448,7 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
         ck.next_types.truncate(0);
         ck.next_used.truncate(0);
         ck.calls.truncate(0);
+        ck.markers.truncate(0);
         ck.checked_functions.truncate(0);
         ck.call_vars.truncate(0);
         moves_clear(inout ck.moves);
