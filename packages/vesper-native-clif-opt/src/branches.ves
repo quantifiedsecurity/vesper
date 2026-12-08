@@ -170,52 +170,6 @@ fn first_dest_at(in f: Func, i: u32, d: u64) -> bool {
     true
 }
 
-// `cfg_of` into the buffers of `cfg` and `fill` (the same result), for a
-// pass that rebuilds the graph after each edit: the heap is only ever
-// reset in segments, so a fresh graph per edit leaks `blocks + edges`
-// words each time, which a large body (`Body::inst`) multiplies by its
-// edited blocks.
-fn cfg_refill(in f: Func, inout cfg: Cfg, inout fill: ChunkSeq[u64]) {
-    let nb = f.nblocks();
-    let ni = f.ninsts();
-    cfg.at.clear();
-    cfg.at.resize(inc(nb), 0);
-    for i0 in 0..ni {
-        let i = n32(i0);
-        if !is_terminator_in_layout(in f, i) {
-            continue;
-        }
-        for d in 0..f.ndests(i) {
-            if first_dest_at(in f, i, d) {
-                let slot = inc(w(f.dest_block(i, d)));
-                let ok = cfg.at.try_set(slot, inc(u64_at(in cfg.at, slot)));
-            }
-        }
-    }
-    for b in 0..nb {
-        let sum = wrapping_add(u64_at(in cfg.at, b), u64_at(in cfg.at, inc(b)));
-        let ok = cfg.at.try_set(inc(b), sum);
-    }
-    fill.clear();
-    fill.extend(in cfg.at.as_slice());
-    cfg.inst.clear();
-    cfg.inst.resize(u64_at(in cfg.at, nb), NONE);
-    for i0 in 0..ni {
-        let i = n32(i0);
-        if !is_terminator_in_layout(in f, i) {
-            continue;
-        }
-        for d in 0..f.ndests(i) {
-            if first_dest_at(in f, i, d) {
-                let b = w(f.dest_block(i, d));
-                let slot = u64_at(in fill, b);
-                let ok = cfg.inst.try_set(slot, i);
-                let ok2 = fill.try_set(b, inc(slot));
-            }
-        }
-    }
-}
-
 pub fn cfg_of(in f: Func) -> Cfg {
     let nb = f.nblocks();
     let ni = f.ninsts();
@@ -733,12 +687,99 @@ fn pure_test_op(op: u64) -> bool {
         || op == OP_BXOR
 }
 
+// The branches `thread_decided_branches` has redirected to each block: a
+// linked list per block (`heads`, then `next` through `inst`), newest first.
+struct Redirects {
+    heads: ChunkSeq[u32],
+    inst: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+}
+
+impl Redirects {
+    fn add(inout self, block: u32, branch: u32) {
+        let slot = w(block);
+        let at = n32(self.inst.len());
+        self.inst.push(branch);
+        self.next.push(u32_at(in self.heads, slot));
+        let ok = self.heads.try_set(slot, at);
+    }
+}
+
+// Whether a destination of `i` is `b`.
+fn branches_to(in f: Func, i: u32, b: u32) -> bool {
+    for d in 0..f.ndests(i) {
+        if f.dest_block(i, d) == b {
+            return true;
+        }
+    }
+    false
+}
+
+// `ControlFlowGraph::pred_iter` of `b` as a graph recomputed after every
+// redirection would give it, without recomputing: the branches of the
+// snapshot `cfg` and the ones redirected to `b` since, that still go to
+// `b`, in instruction order and once each. Recomputing the graph after each
+// redirected block cost a body's whole instruction list every time, which
+// made a block-heavy body quadratic.
+fn current_preds(in f: Func, in cfg: Cfg, in redirects: Redirects, b: u32) -> ChunkSeq[u32] {
+    let mut preds = ChunkSeq::new[u32]();
+    for x in pred_lo(in cfg, b)..pred_hi(in cfg, b) {
+        let i = u32_at(in cfg.inst, x);
+        if branches_to(in f, i, b) {
+            preds.push(i);
+        }
+    }
+    let mut at = u32_at(in redirects.heads, w(b));
+    loop {
+        if at == NONE {
+            break;
+        }
+        let i = u32_at(in redirects.inst, w(at));
+        at = u32_at(in redirects.next, w(at));
+        if !branches_to(in f, i, b) {
+            continue;
+        }
+        let mut pos = preds.len();
+        let mut present = false;
+        for q in 0..preds.len() {
+            let have = u32_at(in preds, q);
+            if have == i {
+                present = true;
+                break;
+            }
+            if have > i {
+                pos = q;
+                break;
+            }
+        }
+        if present {
+            continue;
+        }
+        preds.push(0);
+        let mut m = wrapping_sub(preds.len(), 1);
+        loop {
+            if m <= pos {
+                break;
+            }
+            let ok = preds.try_set(m, u32_at(in preds, wrapping_sub(m, 1)));
+            m = wrapping_sub(m, 1);
+        }
+        let ok = preds.try_set(pos, i);
+    }
+    preds
+}
+
 // `thread_decided_branches`: a block with no parameters that only computes
 // a test from values defined elsewhere and branches on it is skipped on
 // each incoming edge where a dominating branch already decided the test.
 pub fn thread_decided_branches(inout f: Func) {
-    let mut cfg = cfg_of(in f);
-    let mut fill: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let cfg = cfg_of(in f);
+    let mut redirects = Redirects {
+        heads: ChunkSeq::new[u32](),
+        inst: ChunkSeq::new[u32](),
+        next: ChunkSeq::new[u32]()
+    };
+    redirects.heads.resize(f.nblocks(), NONE);
     let mut outside = ChunkSeq::new[u8]();
     outside.resize(f.nvalues(), 0);
     let blocks = layout_blocks(in f);
@@ -805,11 +846,26 @@ pub fn thread_decided_branches(inout f: Func) {
         let then_args = dest_args(in f, brif, 0);
         let else_block = f.dest_block(brif, 1);
         let else_args = dest_args(in f, brif, 1);
-        let mut preds = ChunkSeq::new[u32]();
-        for x in pred_lo(in cfg, block)..pred_hi(in cfg, block) {
-            preds.push(u32_at(in cfg.inst, x));
+        let preds = current_preds(in f, in cfg, in redirects, block);
+        // The one predecessor of each jump's block, from the graph as it is
+        // before this block's edges are redirected: the rewrite below must
+        // not see its own edits (`ControlFlowGraph` is recomputed once the
+        // block is done).
+        let mut outers = ChunkSeq::new[u32]();
+        for pq in 0..preds.len() {
+            let pred = u32_at(in preds, pq);
+            let mut only = NONE;
+            if f.op(pred) == OP_JUMP {
+                let pb = inst_block(in f, pred);
+                if pb != NONE {
+                    let outer = current_preds(in f, in cfg, in redirects, pb);
+                    if outer.len() == 1 {
+                        only = u32_at(in outer, 0);
+                    }
+                }
+            }
+            outers.push(only);
         }
-        let mut changed = false;
         for pq in 0..preds.len() {
             let pred = u32_at(in preds, pq);
             let op = f.op(pred);
@@ -822,10 +878,10 @@ pub fn thread_decided_branches(inout f: Func) {
                     continue;
                 }
                 let mut fact = edge_fact(in f, pred, k);
+                let only = u32_at(in outers, pq);
                 if !fact.some && op == OP_JUMP {
                     let pb = inst_block(in f, pred);
-                    if pb != NONE && pred_count(in cfg, pb) == 1 {
-                        let only = u32_at(in cfg.inst, pred_lo(in cfg, pb));
+                    if only != NONE {
                         let mut edge: u64 = 0;
                         let mut n: u64 = 0;
                         for x in 0..f.ndests(only) {
@@ -848,14 +904,12 @@ pub fn thread_decided_branches(inout f: Func) {
                 }
                 if taken.v == 0 {
                     f.set_dest(pred, k, else_block, in else_args);
+                    redirects.add(else_block, pred);
                 } else {
                     f.set_dest(pred, k, then_block, in then_args);
+                    redirects.add(then_block, pred);
                 }
-                changed = true;
             }
-        }
-        if changed {
-            cfg_refill(in f, inout cfg, inout fill);
         }
     }
 }

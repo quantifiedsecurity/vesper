@@ -17,17 +17,18 @@ use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_rese
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, Vars, display, vars_new};
 use @vesper/check-data::input::{
-    Ctx, Reader, WORLD_VIEW_SPANS, put_view_spans, put_world_declarations, read_ctx
+    Ctx, GivenNames, Reader, WORLD_VIEW_SPANS, given_from, put_view_spans, put_world_declarations,
+    read_ctx, read_ctx_given
 };
 use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol};
-use @vesper/place-ir::{Op, Program, Tag, put_names, put_types, read_program_sized};
+use @vesper/place-ir::{Op, Program, Tag, put_names, put_names_after, put_types, read_program_sized};
 use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{
     IVars, Syms, cmp_names, discover_roots, program_facts, syms_new
 };
 use @vesper/codegen-scalar::{
     NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why,
-    codegen_scalar_body_plan_bytes_with_homes
+    codegen_scalar_body_plan_bytes_with_homes, codegen_scalar_body_plan_bytes_with_homes_given
 };
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS, WHY_HEADER_HOIST, WHY_INSTANCE, WHY_NO_GRAPH, why_of
@@ -428,6 +429,11 @@ fn instance_plans_from(
         declarations: ChunkSeq::new[u8](),
         pool: ChunkSeq::new[u8]()
     };
+    // The names every instance's input starts with: `c.names` as it is now,
+    // and the names the instances add to it (each one's own is named in its
+    // input). An optimized instance's input leaves out the names given, which
+    // were hundreds of thousands, written and interned again for each.
+    let mut given = given_from(in c.names);
     let batch_base = stage2_heap_mark();
     let mut jobs: u64 = 0;
     r#out.next = start;
@@ -483,6 +489,8 @@ fn instance_plans_from(
         instance_prepare(inout c, in p, fi, in vars);
         let names_before = c.names.len();
         let types_before = c.types.size();
+        // Below the mark: the table the instance's heap is freed back to.
+        given.sync(in c.names);
         let mark = stage2_heap_mark();
         let (input, row) = instance_input(
             inout c,
@@ -495,12 +503,14 @@ fn instance_plans_from(
             optimize,
             in calls,
             k,
-            in abis
+            in abis,
+            in given
         );
         let (plans, whys, homes) = if optimize {
-            codegen_scalar_body_plan_bytes_with_homes(
+            codegen_scalar_body_plan_bytes_with_homes_given(
                 in input.as_slice(),
-                in NO_FOREIGN_FACTS.as_bytes()
+                in NO_FOREIGN_FACTS.as_bytes(),
+                in given
             )
         } else {
             let (plans, whys) = codegen_scalar_body_plan_prefix_why(
@@ -559,7 +569,7 @@ fn instance_plans_from(
         // its input. Any other header hoist leaves it to the walk.
         if optimize && at64_of(in r#out.at, i) != NO_INSTANCE_PLAN {
             let mut ir = Reader { pos: 0 };
-            let mut ic = read_ctx(inout ir, in input.as_slice());
+            let mut ic = read_ctx_given(inout ir, in input.as_slice(), in given);
             let ip = read_program_sized(inout ir, in input.as_slice(), in ic);
             let row_at = r#out.views.len();
             r#out.views.push(0);
@@ -925,7 +935,8 @@ fn instance_input(
     optimize: bool,
     in calls: Calls,
     k: Syms,
-    in abis: Abis
+    in abis: Abis,
+    in given: GivenNames
 ) -> (ChunkSeq[u8], u64) {
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
@@ -1008,7 +1019,11 @@ fn instance_input(
         put_view_spans(inout section, in calls.view_spans);
     }
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_names(inout o, in c.names);
+    if optimize {
+        put_names_after(inout o, in c.names, given.len());
+    } else {
+        put_names(inout o, in c.names);
+    }
     put_types(inout o, in c.types);
     let spans = instance_span_words(in c.world, in p, fi, in rows);
     let fixed_bytes = add(fixed_input.declarations.len(), fixed_input.pool.len());

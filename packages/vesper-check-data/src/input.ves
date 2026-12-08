@@ -3,7 +3,7 @@
 // words in one `Str`, which any JIT entry can take. This decoder rebuilds
 // the tables; the reader is left at the task's own words.
 
-use self::util::{inc32, le_word_at, n32, u32_at};
+use self::util::{copy_seq, inc32, le_word_at, n32, u32_at};
 use self::names::{names_sized, Names, names_new};
 use self::types::{EffNode, Types, types_new, TyKind};
 use self::world::{
@@ -11,6 +11,12 @@ use self::world::{
 };
 
 const NONE32: u32 = 4294967295;
+// The hash slots `names_new` makes, and how many a table gets per name
+// it is read with.
+const NAMES_NEW_SLOTS: u64 = 4096;
+const SLOTS_PER_NAME: u64 = 4;
+// The bytes of a word of the input.
+const WORD_BYTES: u64 = 8;
 // The type word of an integer literal past 64 bits: sign, low and high magnitude words.
 const WIDE_LITERAL_KIND: u64 = 6;
 
@@ -257,11 +263,49 @@ fn read_spans(
     }
 }
 
+// The word at the reader's position, which stays where it is.
+fn peek_word(in reader: Reader, in bytes: Slice[u8]) -> u64 {
+    le_word_at(in bytes, reader.pos)
+}
+
+// The hash slots of a table for `count` names: `names_new`'s, or the
+// smallest power of two with four slots to a name when that is more.
+fn name_slots_for(count: u64) -> u64 {
+    let mut slots: u64 = NAMES_NEW_SLOTS;
+    loop {
+        if slots >= wrapping_mul(count, SLOTS_PER_NAME) {
+            break;
+        }
+        slots = wrapping_mul(slots, 2);
+    }
+    slots
+}
+
 // Decodes the common sections; `reader` is left at the first task section.
 pub fn read_ctx(inout reader: Reader, in bytes: Slice[u8]) -> Ctx {
-    let mut names = names_new();
+    // The table starts with room for the input's names: a compiler-sized
+    // input has hundreds of thousands, and growing from `names_new`'s slots
+    // rehashes the table at every doubling.
+    let mut count = peek_word(in reader, in bytes);
+    // Each name takes at least its length word: a count past what the input
+    // can hold is malformed and gets no more room than that.
+    if count > bytes.len() / WORD_BYTES {
+        count = bytes.len() / WORD_BYTES;
+    }
+    let mut names = names_sized(name_slots_for(count));
     let mut nmap: ChunkSeq[u32] = ChunkSeq::new[u32]();
     read_names(inout reader, in bytes, inout names, inout nmap);
+    read_ctx_after_names(inout reader, in bytes, sink names, sink nmap)
+}
+
+// The common sections once the names are in: the types, the known names
+// and the world.
+fn read_ctx_after_names(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    sink names: Names,
+    sink nmap: ChunkSeq[u32]
+) -> Ctx {
     let mut types = types_new(inout names);
     let known = known_new(inout names);
     let mut tmap: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -269,6 +313,67 @@ pub fn read_ctx(inout reader: Reader, in bytes: Slice[u8]) -> Ctx {
     let mut world = world_new(known);
     read_world(inout reader, in bytes, inout world, in nmap, in tmap);
     Ctx { names: names, types: types, world: world, tmap: tmap, nmap: nmap }
+}
+
+// The flag of a names section that holds only the names after the first
+// `GivenNames::len()`: the rest are the reader's (`read_ctx_given`).
+pub const NAMES_GIVEN: u64 = 9223372036854775808;
+
+// A names table a reader is handed with the input instead of reading its
+// names again: the first names of every input of a run that adds to one table
+// as it goes (native-lib's generic instances, each of which wrote the whole
+// table, hundreds of thousands of names, into its input for the planner to
+// intern again). The table only ever gets names; the symbol of each is its
+// index in the input's section (`nmap` is the identity).
+pub struct GivenNames {
+    names: Names,
+    nmap: ChunkSeq[u32],
+}
+
+// A table with no names given: inputs without the flag never ask for it.
+pub fn given_none() -> GivenNames {
+    GivenNames { names: names_new(), nmap: ChunkSeq::new[u32]() }
+}
+
+// The table `names` is now.
+pub fn given_from(in names: Names) -> GivenNames {
+    let count = names.len();
+    let mut nmap: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](count);
+    for i in 0..count {
+        nmap.push(n32(i));
+    }
+    GivenNames { names: names.deep_clone_in_heap(), nmap: nmap }
+}
+
+impl GivenNames {
+    // How many names are given: the input's section starts after them.
+    pub fn len(in self) -> u64 {
+        self.names.len()
+    }
+
+    // Takes the names `names` got since: it only appends, so they are the
+    // same symbols here.
+    pub fn sync(inout self, in names: Names) {
+        for i in self.names.len()..names.len() {
+            let sym = self.names.intern_from(in names, n32(i));
+            self.nmap.push(sym);
+        }
+    }
+}
+
+// `read_ctx` of an input whose names section may start with
+// `NAMES_GIVEN | given_count` (then the names after those given, as any
+// section holds them): the table starts as a copy of `given`'s.
+pub fn read_ctx_given(inout reader: Reader, in bytes: Slice[u8], in given: GivenNames) -> Ctx {
+    let tag = peek_word(in reader, in bytes);
+    if tag & NAMES_GIVEN == 0 {
+        return read_ctx(inout reader, in bytes);
+    }
+    let _tag = reader.word(in bytes);
+    let mut names = given.names.deep_clone_in_heap();
+    let mut nmap: ChunkSeq[u32] = copy_seq[u32](in given.nmap);
+    read_names(inout reader, in bytes, inout names, inout nmap);
+    read_ctx_after_names(inout reader, in bytes, sink names, sink nmap)
 }
 
 // The names of an input whose types section is empty and whose world is
