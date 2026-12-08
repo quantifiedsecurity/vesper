@@ -249,6 +249,10 @@ fn lowered_len(w: &World, span: &vesper::ast::Span) -> bool {
 struct Src<'a> {
     world: &'a World,
     lens: BTreeMap<(usize, usize), &'a Expr>,
+    /// The iterable of each parsed `for` over a place (not a range), by the
+    /// loop's span: `for_sequences::desugar` lowers it to an index loop
+    /// bounded by `place.len()`, which `arrays::lower_world` folds.
+    for_places: BTreeMap<(usize, usize), &'a Expr>,
     /// The constant uses `arrays::lower_world` folded to their literals,
     /// by span: the checker typed each as a call of its constant.
     folded: BTreeMap<(usize, usize), Vec<&'a Expr>>,
@@ -269,6 +273,7 @@ impl std::ops::Deref for Src<'_> {
 impl<'a> Src<'a> {
     fn new(world: &'a World, module: &'a Module, closures: bool) -> Self {
         let mut lens = BTreeMap::new();
+        let mut for_places = BTreeMap::new();
         let mut folded = BTreeMap::new();
         let mut visit = |body: &'a Expr| {
             vesper::lean::visit_exprs(body, &mut |x: &'a Expr| {
@@ -277,6 +282,11 @@ impl<'a> Src<'a> {
                     && matches!(&callee.kind, ExprKind::Field(_, m) if m == ARRAY_LEN)
                 {
                     lens.insert((x.span.start, x.span.end), x);
+                }
+                if let ExprKind::For { iter, .. } = &x.kind
+                    && !matches!(iter.kind, ExprKind::Range { .. })
+                {
+                    for_places.insert((x.span.start, x.span.end), &**iter);
                 }
                 if let ExprKind::Call {
                     callee,
@@ -316,10 +326,61 @@ impl<'a> Src<'a> {
         Src {
             world,
             lens,
+            for_places,
             folded,
             const_bodies,
             closures,
         }
+    }
+
+    /// The range of the index loop a `for` over an array place lowered to
+    /// (`for_sequences::desugar`), with its bound restored as the
+    /// `place.len()` call `arrays::lower_world` folded to the array's length.
+    /// The checker typed that call's receiver at the place's own span, which
+    /// the folded literal (at the call's fresh span) does not cover, so
+    /// [`Src::lowered`] cannot find it.
+    fn array_loop_range(&self, for_loop: &Expr, iter: &Expr) -> Option<Expr> {
+        let ExprKind::Range {
+            start,
+            end,
+            inclusive: false,
+        } = &iter.kind
+        else {
+            return None;
+        };
+        if !matches!(end.kind, ExprKind::Literal(Literal::Int(_))) {
+            return None;
+        }
+        let place = *self
+            .for_places
+            .get(&(for_loop.span.start, for_loop.span.end))?;
+        // An iterable that is not a place (an array literal, a call result)
+        // is bound once to a hidden `let` the bound's `len()` reads, so its
+        // own expression keeps the only rows.
+        vesper::check::Place::from_expr(place)?;
+        self.world
+            .types
+            .get(&(place.span.start, place.span.end))
+            .and_then(vesper::arrays::element)?;
+        let len = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Field(Box::new(place.clone()), ARRAY_LEN.into()),
+                    span: end.span.clone(),
+                }),
+                types: vec![],
+                args: vec![],
+            },
+            span: end.span.clone(),
+        };
+        Some(Expr {
+            kind: ExprKind::Range {
+                start: start.clone(),
+                end: Box::new(len),
+                inclusive: false,
+            },
+            span: iter.span.clone(),
+        })
     }
 
     /// The call a lowered `len()` literal at `span` replaced.
@@ -504,7 +565,10 @@ fn encode_expr(w: &Src, e: &mut Enc, x: &Expr, out: &mut Vec<u64>) {
         ExprKind::For { pat, iter, body } => {
             out.extend([E_FOR, s, t]);
             encode_pattern(e, pat, out);
-            encode_expr(w, e, iter, out);
+            match w.array_loop_range(x, iter) {
+                Some(range) => encode_expr(w, e, &range, out),
+                None => encode_expr(w, e, iter, out),
+            }
             encode_expr(w, e, body, out);
         }
         ExprKind::Range {

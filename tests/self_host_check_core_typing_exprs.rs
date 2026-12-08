@@ -410,3 +410,68 @@ fn function_results_match_rust() {
     assert_eq!(bad, 0);
     assert!(total > 0);
 }
+
+/// Rows of every function of `source`, which must check clean, against
+/// Rust's.
+fn assert_types_match_rust(source: &str) {
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = checked.world;
+    let text = package()
+        .entry("core_typing_exprs", true)
+        .text(&exprs_input(&world, &module));
+    let (v, functions, skipped) = vesper_types(&text);
+    assert_eq!(skipped, 0, "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("D ")), "{text}");
+    assert_eq!(first_difference(&rust_types(&world, &functions), &v), None);
+}
+
+/// A suffixed float literal is the unary conversion `nearest_f` of its
+/// digits: the literal is an `f64` and the conversion the suffix's kind.
+#[test]
+fn suffixed_float_literal_types_match_rust() {
+    assert_types_match_rust(
+        "fn single() -> f32 { let y = 1.5f32; y }
+         fn double() -> f64 { 2.5f64 }
+         fn narrow(x: f32) -> i8 eff [Fail[ArithOverflow]] { x as? i8 }
+         fn probe() -> bool {
+             handle Fail[ArithOverflow] in { let _ = narrow(128.0f32); false } with {
+                 return ok => ok,
+                 raise(_, _) => true,
+             }
+         }",
+    );
+}
+
+/// A `for` over an array place: the index loop's bound is the place's
+/// `len()`, folded to the array's length after checking, whose receiver row
+/// the encoder restores. A `for` over an array literal binds it to a hidden
+/// `let` first, so its bound restores nothing.
+#[test]
+fn array_place_loop_types_match_rust() {
+    assert_types_match_rust(
+        "copy enum Choice { A, B, C }
+         fn seen() -> bool {
+             let actions = [Choice::A, Choice::B, Choice::C];
+             let mut seen = false;
+             for action in actions {
+                 if action == Choice::A { seen = true; }
+             }
+             seen
+         }
+         fn last() -> u64 {
+             let xs = [1u64, 2u64, 3u64];
+             let mut n: u64 = 0;
+             for x in xs { n = x; }
+             n
+         }
+         fn pair(a: u32, b: u32) -> u32 {
+             let mut n = 0u32;
+             for x in [a, b] { n = x; }
+             n
+         }",
+    );
+}
