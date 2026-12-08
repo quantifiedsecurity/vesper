@@ -16,14 +16,37 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// One way of running a tool.
+/// One way of running a tool: in a fresh directory holding `files`, with
+/// these arguments and standard input. The bytes of every file in `outputs`
+/// afterwards (or that it is missing) are compared too.
 struct Case {
     args: &'static [&'static str],
     stdin: &'static [u8],
+    files: &'static [(&'static str, &'static [u8])],
+    outputs: &'static [&'static str],
 }
 
 const fn args(args: &'static [&'static str]) -> Case {
-    Case { args, stdin: b"" }
+    Case {
+        args,
+        stdin: b"",
+        files: &[],
+        outputs: &[],
+    }
+}
+
+/// A run of `args` over `files`, reading back `outputs`.
+const fn with_files(
+    args: &'static [&'static str],
+    files: &'static [(&'static str, &'static [u8])],
+    outputs: &'static [&'static str],
+) -> Case {
+    Case {
+        args,
+        stdin: b"",
+        files,
+        outputs,
+    }
 }
 
 /// A tool with a Vesper package: its name, the Rust binary, the package
@@ -92,12 +115,75 @@ const TRACEPARENT_CASES: &[Case] = &[
     args(&["--json", "--json", VALID]),
 ];
 
-const TOOLS: &[Tool] = &[Tool {
-    name: "traceparent",
-    rust: env!("CARGO_BIN_EXE_vesper-traceparent"),
-    package: "vesper-tool-traceparent",
-    cases: TRACEPARENT_CASES,
-}];
+const EXECUTABLE_BYTES: &[u8] = b"vesper";
+const ARTIFACT: &str = "artifact";
+const ARTIFACT_REPORT: &str = "artifact.tee.json";
+/// More than two BLAKE3 chunks of 1024 bytes, so the tree has an interior
+/// node (the SHA-384 and SHA-512 inputs are 96 and 128 bytes whatever the
+/// file holds).
+const MULTI_CHUNK_BYTES: &[u8] = &[0xa5; 3000];
+
+const TEE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--help", "measure"]),
+    args(&[]),
+    args(&["measure"]),
+    args(&["measure", "a", "b"]),
+    args(&["other", "a"]),
+    args(&["bogus"]),
+    with_files(
+        &["measure", ARTIFACT],
+        &[(ARTIFACT, EXECUTABLE_BYTES)],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", ARTIFACT],
+        &[(ARTIFACT, b"")],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", ARTIFACT],
+        &[(ARTIFACT, MULTI_CHUNK_BYTES)],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", "./artifact"],
+        &[(ARTIFACT, EXECUTABLE_BYTES)],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", "dir/artifact"],
+        &[("dir/artifact", EXECUTABLE_BYTES)],
+        &["dir/artifact.tee.json"],
+    ),
+    with_files(
+        &["measure", "quote\"name"],
+        &[("quote\"name", EXECUTABLE_BYTES)],
+        &["quote\"name.tee.json"],
+    ),
+    with_files(&["measure", "missing"], &[], &["missing.tee.json"]),
+    with_files(
+        &["measure", "dir"],
+        &[("dir/file", b"x")],
+        &["dir.tee.json"],
+    ),
+];
+
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "traceparent",
+        rust: env!("CARGO_BIN_EXE_vesper-traceparent"),
+        package: "vesper-tool-traceparent",
+        cases: TRACEPARENT_CASES,
+    },
+    Tool {
+        name: "tee",
+        rust: env!("CARGO_BIN_EXE_vesper-tee"),
+        package: "vesper-tool-tee",
+        cases: TEE_CASES,
+    },
+];
 
 /// Where `packages/` is: beside the crate under Cargo, in the runfiles under
 /// Bazel.
@@ -121,16 +207,45 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn run(exe: &Path, case: &Case) -> std::process::Output {
+/// What a run left behind: its output and the bytes of each file in
+/// `outputs` (`None` when missing).
+#[derive(PartialEq, Debug)]
+struct Outcome {
+    status: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    outputs: Vec<Option<Vec<u8>>>,
+}
+
+/// Run `exe` on `case` inside the fresh directory `dir`.
+fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    for (name, bytes) in case.files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
     let mut child = Command::new(exe)
         .args(case.args)
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
     child.stdin.take().unwrap().write_all(case.stdin).unwrap();
-    child.wait_with_output().unwrap()
+    let output = child.wait_with_output().unwrap();
+    Outcome {
+        status: output.status.code(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        outputs: case
+            .outputs
+            .iter()
+            .map(|name| fs::read(dir.join(name)).ok())
+            .collect(),
+    }
 }
 
 #[test]
@@ -169,19 +284,12 @@ fn vesper_tools_match_their_rust_twins() {
             String::from_utf8_lossy(&built.stderr)
         );
         for case in tool.cases {
-            let rust = run(Path::new(tool.rust), case);
-            let vesper = run(&exe, case);
+            let rust = run(Path::new(tool.rust), case, &dir.join("rust"));
+            let vesper = run(&exe, case, &dir.join("vesper"));
             if rust != vesper {
                 differences.push(format!(
-                    "vesper-{} {:?}\n  rust:   {:?} {:?} {:?}\n  vesper: {:?} {:?} {:?}",
-                    tool.name,
-                    case.args,
-                    rust.status.code(),
-                    String::from_utf8_lossy(&rust.stdout),
-                    String::from_utf8_lossy(&rust.stderr),
-                    vesper.status.code(),
-                    String::from_utf8_lossy(&vesper.stdout),
-                    String::from_utf8_lossy(&vesper.stderr),
+                    "vesper-{} {:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}",
+                    tool.name, case.args,
                 ));
             }
         }

@@ -1,0 +1,243 @@
+// `vesper-tee measure <executable>`: the runtime-measurement extension a TDX
+// guest (or a CCA realm) performs for an executable, written beside it as
+// `<executable>.tee.json` (crates/vesper-tools/src/tee.rs).
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, error_text, read_path, write_path};
+use @vesper-std/hash::blake3::{blake3_new};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, hex_digit,
+    json_member, json_string, print, push_decimal, report_error, same
+};
+use self::sha512::{sha384, sha512};
+
+const USAGE: Str = "usage: vesper-tee measure <executable>";
+const HELP: Str = "Usage: vesper-tee measure <executable>\n  Write <executable>.tee.json: the TDX RTMR / CCA REM single-extend values\n  (vesper build --tee runs this after linking)\n";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const MEASURE: Str = "measure";
+const SCHEMA: Str = "vesper.tee-measurement/1";
+const HARDWARE_EXTEND: Str = "not performed: no TDX or CCA guest at build time";
+const REPORT_SUFFIX: Str = ".tee.json";
+const MEASUREMENT_PREFIX: Str = "tee measurement ";
+const RTMR_PREFIX: Str = " (RTMR ";
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const LINE_FEED: u8 = 10;
+const OBJECT_START: u8 = 123;
+const OBJECT_END: u8 = 125;
+const PAREN_END: u8 = 41;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const DIGEST_BYTES: u64 = 32;
+// The register width of a TDX RTMR (SHA-384) and of a CCA REM (SHA-512).
+const RTMR_BYTES: u64 = 48;
+const REM_BYTES: u64 = 64;
+const NIBBLE_SHIFT: u8 = 4;
+
+fn hex_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let b = match bytes.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        r#out.push(hex_digit(b >> NIBBLE_SHIFT));
+        r#out.push(hex_digit(b));
+    }
+    r#out
+}
+
+// One extend of a zeroed register with a 32-byte digest, the extend data
+// zero-padded to `pad_to` bytes: `H(0^len(H) || digest || 0^(pad_to - 32))`.
+fn extend_message(zeros: u64, in digest: Slice[u8], pad_to: u64) -> ChunkSeq[u8] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.resize(zeros, 0);
+    m.extend(in digest);
+    let padding = if pad_to > DIGEST_BYTES {
+        wrapping_sub(pad_to, DIGEST_BYTES)
+    } else {
+        0
+    };
+    let end = wrapping_add(wrapping_add(zeros, DIGEST_BYTES), padding);
+    m.resize(end, 0);
+    m
+}
+
+// The name after the last separator, appended to `name`: `Path::file_name`,
+// which is absent (false) for an empty name or `..`.
+fn file_name(in path: Slice[u8], inout name: ChunkSeq[u8]) -> bool {
+    let windows = os() == os_windows();
+    let mut start: u64 = 0;
+    for i in 0..path.len() {
+        let b = match path.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        if b == SLASH || (windows && b == BACKSLASH) {
+            start = wrapping_add(i, 1);
+        }
+    }
+    let last = path[start..path.len()];
+    if last.len() == 0 || same(in last, in "..".as_bytes()) {
+        return false;
+    }
+    name.extend(in last);
+    true
+}
+
+// `<path>: <error>`, the text of an I/O error naming the file.
+fn io_message(in path: Slice[u8], error: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.push(COLON);
+    message.push(SPACE);
+    let detail = error_text(error);
+    message.extend(in detail.as_slice());
+    message
+}
+
+// `serde_json::to_vec_pretty` of the report, without a trailing line feed.
+fn report_text(
+    in name: Slice[u8],
+    named: bool,
+    artifact_bytes: u64,
+    in digest_hex: Slice[u8],
+    in rem_hex: Slice[u8],
+    in rtmr_hex: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(OBJECT_START);
+    json_member(inout r#out, in "artifact", true);
+    if named {
+        json_string(inout r#out, in name);
+    } else {
+        r#out.extend(in "null".as_bytes());
+    }
+    json_member(inout r#out, in "artifact_bytes", false);
+    push_decimal(inout r#out, artifact_bytes);
+    json_member(inout r#out, in "blake3", false);
+    json_string(inout r#out, in digest_hex);
+    json_member(inout r#out, in "cca_rem_single_extend_sha512", false);
+    json_string(inout r#out, in rem_hex);
+    json_member(inout r#out, in "hardware_extend", false);
+    json_string(inout r#out, in HARDWARE_EXTEND.as_bytes());
+    json_member(inout r#out, in "schema", false);
+    json_string(inout r#out, in SCHEMA.as_bytes());
+    json_member(inout r#out, in "tdx_rtmr_single_extend_sha384", false);
+    json_string(inout r#out, in rtmr_hex);
+    r#out.push(LINE_FEED);
+    r#out.push(OBJECT_END);
+    r#out
+}
+
+// Read the file at `path` into `data`; the error when it cannot be read.
+fn read_file(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path(in path);
+        data.extend(in bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn write_file(in path: Slice[u8], in data: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn failed(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    report_error(in message);
+    EXIT_FAILED
+}
+
+// `measure_executable`: measure `path` and write `<path>.tee.json`.
+fn measure(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_file(in path, inout bytes) {
+        Option::Some(e) => {
+            let message = io_message(in path, e);
+            return failed(in message.as_slice());
+        },
+        Option::None => (),
+    }
+    let mut hasher = blake3_new();
+    hasher.update(in bytes.as_slice());
+    let mut digest: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    hasher.finalize_xof(DIGEST_BYTES, inout digest);
+    let rtmr_message = extend_message(RTMR_BYTES, in digest.as_slice(), RTMR_BYTES);
+    let rtmr = sha384(in rtmr_message.as_slice());
+    let rem_message = extend_message(REM_BYTES, in digest.as_slice(), REM_BYTES);
+    let rem = sha512(in rem_message.as_slice());
+    let digest_hex = hex_of(in digest.as_slice());
+    let rtmr_hex = hex_of(in rtmr.as_slice());
+    let rem_hex = hex_of(in rem.as_slice());
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let named = file_name(in path, inout name);
+    let report = report_text(
+        in name.as_slice(),
+        named,
+        bytes.len(),
+        in digest_hex.as_slice(),
+        in rem_hex.as_slice(),
+        in rtmr_hex.as_slice()
+    );
+    let mut out_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out_path.extend(in path);
+    out_path.extend(in REPORT_SUFFIX.as_bytes());
+    match write_file(in out_path.as_slice(), in report.as_slice()) {
+        Option::Some(e) => {
+            let message = io_message(in out_path.as_slice(), e);
+            return failed(in message.as_slice());
+        },
+        Option::None => (),
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in MEASUREMENT_PREFIX.as_bytes());
+    line.extend(in out_path.as_slice());
+    line.extend(in RTMR_PREFIX.as_bytes());
+    line.extend(in rtmr_hex.as_slice());
+    line.push(PAREN_END);
+    line.push(LINE_FEED);
+    if print(in line.as_slice()) {
+        EXIT_OK
+    } else {
+        EXIT_PANIC
+    }
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    let count = argument_count(in args);
+    if count == 1 {
+        let only = argument(in args, 0);
+        if same(in only.as_slice(), in HELP_LONG.as_bytes())
+            || same(in only.as_slice(), in HELP_SHORT.as_bytes())
+        {
+            if print(in HELP.as_bytes()) {
+                return EXIT_OK;
+            }
+            return EXIT_PANIC;
+        }
+    }
+    if count == 2 {
+        let verb = argument(in args, 0);
+        if same(in verb.as_slice(), in MEASURE.as_bytes()) {
+            let path = argument(in args, 1);
+            return measure(in path.as_slice());
+        }
+    }
+    failed(in USAGE.as_bytes())
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

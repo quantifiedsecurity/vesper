@@ -1,0 +1,151 @@
+// SHA-384 and SHA-512 (FIPS 180-4), for the single-extend values of
+// `vesper-tee` (#6647). The Rust tool computes them with the sha2 crate.
+// The messages here are at most 128 bytes, but the functions take any length.
+
+const BLOCK_BYTES: u64 = 128;
+const ROUNDS: u64 = 80;
+const SCHEDULE_START: u64 = 16;
+const STATE_WORDS: u64 = 8;
+const WORD_BYTES: u64 = 8;
+const PAD_MARKER: u8 = 128;
+// The message length in bits ends the last block as a 128-bit big-endian
+// number; the high 64 bits are zero for every message that fits memory.
+const LENGTH_BYTES: u64 = 16;
+const LENGTH_LOW_BYTES: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+const SHA384_BYTES: u64 = 48;
+const SHA512_BYTES: u64 = 64;
+
+const K: [u64; 80] = [
+    4794697086780616226, 8158064640168781261, 13096744586834688815, 16840607885511220156,
+    4131703408338449720, 6480981068601479193, 10538285296894168987, 12329834152419229976,
+    15566598209576043074, 1334009975649890238, 2608012711638119052, 6128411473006802146,
+    8268148722764581231, 9286055187155687089, 11230858885718282805, 13951009754708518548,
+    16472876342353939154, 17275323862435702243, 1135362057144423861, 2597628984639134821,
+    3308224258029322869, 5365058923640841347, 6679025012923562964, 8573033837759648693,
+    10970295158949994411, 12119686244451234320, 12683024718118986047, 13788192230050041572,
+    14330467153632333762, 15395433587784984357, 489312712824947311, 1452737877330783856,
+    2861767655752347644, 3322285676063803686, 5560940570517711597, 5996557281743188959,
+    7280758554555802590, 8532644243296465576, 9350256976987008742, 10552545826968843579,
+    11727347734174303076, 12113106623233404929, 14000437183269869457, 14369950271660146224,
+    15101387698204529176, 15463397548674623760, 17586052441742319658, 1182934255886127544,
+    1847814050463011016, 2177327727835720531, 2830643537854262169, 3796741975233480872,
+    4115178125766777443, 5681478168544905931, 6601373596472566643, 7507060721942968483,
+    8399075790359081724, 8693463985226723168, 9568029438360202098, 10144078919501101548,
+    10430055236837252648, 11840083180663258601, 13761210420658862357, 14299343276471374635,
+    14566680578165727644, 15097957966210449927, 16922976911328602910, 17689382322260857208,
+    500013540394364858, 748580250866718886, 1242879168328830382, 1977374033974150939,
+    2944078676154940804, 3659926193048069267, 4368137639120453308, 4836135668995329356,
+    5532061633213252278, 6448918945643986474, 6902733635092675308, 7801388544844847127
+];
+
+const IV512: [u64; 8] = [
+    7640891576956012808, 13503953896175478587, 4354685564936845355, 11912009170470909681,
+    5840696475078001361, 11170449401992604703, 2270897969802886507, 6620516959819538809
+];
+
+const IV384: [u64; 8] = [
+    14680500436340154072, 7105036623409894663, 10473403895298186519, 1526699215303891257,
+    7436329637833083697, 10282925794625328401, 15784041429090275239, 5167115440072839076
+];
+
+fn be64(in bytes: Slice[u8], at: u64) -> u64 {
+    bytes.try_read_u64_be(at).unwrap_or(0)
+}
+
+fn compress(h: [u64; 8], in bytes: Slice[u8], base: u64) -> [u64; 8] {
+    let mut w: [u64; 80] = [0; 80];
+    for t in 0..SCHEDULE_START {
+        w[t] = be64(in bytes, wrapping_add(base, wrapping_mul(t, WORD_BYTES)));
+    }
+    for i in SCHEDULE_START..ROUNDS {
+        let w15 = w[i - 15];
+        let w2 = w[i - 2];
+        let s0 = rotate_right(w15, 1) ^ rotate_right(w15, 8) ^ (w15 >> 7);
+        let s1 = rotate_right(w2, 19) ^ rotate_right(w2, 61) ^ (w2 >> 6);
+        w[i] = wrapping_add(wrapping_add(w[i - 16], s0), wrapping_add(w[i - 7], s1));
+    }
+    let mut a = h[0];
+    let mut b = h[1];
+    let mut c = h[2];
+    let mut d = h[3];
+    let mut e = h[4];
+    let mut f = h[5];
+    let mut g = h[6];
+    let mut hh = h[7];
+    for i in 0..ROUNDS {
+        let s1 = rotate_right(e, 14) ^ rotate_right(e, 18) ^ rotate_right(e, 41);
+        let ch = (e & f) ^ (~e & g);
+        let t1 = wrapping_add(wrapping_add(wrapping_add(hh, s1), wrapping_add(ch, K[i])), w[i]);
+        let s0 = rotate_right(a, 28) ^ rotate_right(a, 34) ^ rotate_right(a, 39);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = wrapping_add(s0, maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = wrapping_add(d, t1);
+        d = c;
+        c = b;
+        b = a;
+        a = wrapping_add(t1, t2);
+    }
+    [
+        wrapping_add(h[0], a),
+        wrapping_add(h[1], b),
+        wrapping_add(h[2], c),
+        wrapping_add(h[3], d),
+        wrapping_add(h[4], e),
+        wrapping_add(h[5], f),
+        wrapping_add(h[6], g),
+        wrapping_add(h[7], hh)
+    ]
+}
+
+// The eight state words after every block of `bytes` and its padding.
+fn run(iv: [u64; 8], in bytes: Slice[u8]) -> [u64; 8] {
+    let n = bytes.len();
+    let mut state: [u64; 8] = iv;
+    let full = n / BLOCK_BYTES;
+    for block in 0..full {
+        state = compress(state, in bytes, wrapping_mul(block, BLOCK_BYTES));
+    }
+    let done = wrapping_mul(full, BLOCK_BYTES);
+    let rest = wrapping_sub(n, done);
+    let mut tail: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(BLOCK_BYTES, 2));
+    tail.extend(in bytes[done..n]);
+    tail.push(PAD_MARKER);
+    let tail_len = if wrapping_add(rest, wrapping_add(1, LENGTH_BYTES)) > BLOCK_BYTES {
+        wrapping_mul(BLOCK_BYTES, 2)
+    } else {
+        BLOCK_BYTES
+    };
+    tail.resize(tail_len, 0);
+    let _ = tail.try_write_u64_be(
+        wrapping_sub(tail_len, LENGTH_LOW_BYTES),
+        wrapping_mul(n, BITS_PER_BYTE)
+    );
+    let blocks = tail_len / BLOCK_BYTES;
+    for block in 0..blocks {
+        state = compress(state, in tail.as_slice(), wrapping_mul(block, BLOCK_BYTES));
+    }
+    state
+}
+
+// The first `len` bytes of the big-endian state words.
+fn digest(state: [u64; 8], len: u64) -> ChunkSeq[u8] {
+    let mut raw: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](SHA512_BYTES);
+    raw.resize(SHA512_BYTES, 0);
+    for i in 0..STATE_WORDS {
+        let _ = raw.try_write_u64_be(wrapping_mul(i, WORD_BYTES), state [i]);
+    }
+    raw.truncate(len);
+    raw
+}
+
+pub fn sha384(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    digest(run(IV384, in bytes), SHA384_BYTES)
+}
+
+pub fn sha512(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    digest(run(IV512, in bytes), SHA512_BYTES)
+}
