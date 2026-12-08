@@ -23,7 +23,7 @@ use self::lint_surface::{
     lint_param_node, lint_surface_ok
 };
 use @vesper-std/arena::{idx_from_raw};
-use @vesper/ast::{ItemNode};
+use @vesper/ast::{ItemNode, FnNode};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -130,7 +130,16 @@ pub struct LintFacts {
     declined: u64,
     name_starts: ChunkSeq[u64],
     name_lens: ChunkSeq[u64],
-    opaque: ChunkSeq[u8]
+    opaque: ChunkSeq[u8],
+    // Per action, in global order: the segments of an `Access` action's
+    // path (NUL-terminated, in `paths`) as a blob start and a count, or
+    // `NONE64`.
+    path_at: ChunkSeq[u64],
+    path_count: ChunkSeq[u64],
+    paths: ChunkSeq[u8],
+    // Per function in name order: the global index of its first action (a
+    // finding names actions by their index within the function).
+    action_base: ChunkSeq[u64]
 }
 
 fn declined(code: u64) -> LintFacts {
@@ -140,7 +149,11 @@ fn declined(code: u64) -> LintFacts {
         declined: code,
         name_starts: ChunkSeq::new[u64](),
         name_lens: ChunkSeq::new[u64](),
-        opaque: ChunkSeq::new[u8]()
+        opaque: ChunkSeq::new[u8](),
+        path_at: ChunkSeq::new[u64](),
+        path_count: ChunkSeq::new[u64](),
+        paths: ChunkSeq::new[u8](),
+        action_base: ChunkSeq::new[u64]()
     }
 }
 
@@ -630,6 +643,9 @@ fn call_row(in calls: ChunkSeq[u64], in t: CallTable, key: u64) -> u64 {
 struct Facts {
     acts: Out,
     opaque: ChunkSeq[u8],
+    path_at: ChunkSeq[u64],
+    path_count: ChunkSeq[u64],
+    paths: ChunkSeq[u8],
     actions: u64
 }
 
@@ -648,6 +664,8 @@ fn put_perform_fail_named(inout f: Facts, in named: Str) {
 fn put_opaque(inout f: Facts, code: u8) {
     f.acts.words.push(ACTION_OPAQUE);
     f.opaque.push(code);
+    f.path_at.push(NONE64);
+    f.path_count.push(NONE64);
     f.actions = wrapping_add(f.actions, 1);
 }
 
@@ -656,6 +674,8 @@ fn put_opaque(inout f: Facts, code: u8) {
 // text.
 fn count_action(inout f: Facts) {
     f.opaque.push(NOT_OPAQUE);
+    f.path_at.push(NONE64);
+    f.path_count.push(NONE64);
     f.actions = wrapping_add(f.actions, 1);
 }
 
@@ -676,6 +696,15 @@ fn put_access(
     f.acts.words.push(pass);
     f.acts.words.push(flag(moves));
     count_action(inout f);
+    // The path's segments, for the findings that name them.
+    let slot = wrapping_sub(f.path_at.len(), 1);
+    let _ = f.path_at.try_set(slot, f.paths.len());
+    let _ = f.path_count.try_set(slot, path.len());
+    for i in 0..path.len() {
+        let seg = ctx_text(in names, path.try_get(i).unwrap_or(0));
+        f.paths.extend(in seg.as_slice());
+        f.paths.push(0);
+    }
 }
 
 fn path_names(in p: Program, path: u64) -> ChunkSeq[u32] {
@@ -1023,10 +1052,14 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     let mut f = Facts {
         acts: Out { words: ChunkSeq::new[u64](), blob: ChunkSeq::new[u8](), too_deep: false },
         opaque: ChunkSeq::new[u8](),
+        path_at: ChunkSeq::new[u64](),
+        path_count: ChunkSeq::new[u64](),
+        paths: ChunkSeq::new[u8](),
         actions: 0
     };
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bases: ChunkSeq[u64] = ChunkSeq::new[u64]();
     f.acts.words.push(ids.len());
     for i in 0..ids.len() {
         let node = lint_fn_node(in a, ids.try_get(i).unwrap_or(none()));
@@ -1034,6 +1067,7 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
         put_parse_name(inout f.acts, in a, node.name);
         starts.push(name_start);
         lens.push(wrapping_sub(f.acts.blob.len(), name_start));
+        bases.push(f.actions);
         f.acts.words.push(1);
         f.acts.words.push(flag(node.body != none()));
         f.acts.words.push(widen_u64(node.start));
@@ -1084,7 +1118,11 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
         declined: 0,
         name_starts: starts,
         name_lens: lens,
-        opaque: f.opaque
+        opaque: f.opaque,
+        path_at: f.path_at,
+        path_count: f.path_count,
+        paths: f.paths,
+        action_base: bases
     }
 }
 
@@ -1249,4 +1287,174 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
         }
     }
     rows
+}
+
+// ------------------------------------------------- finding details (JSON)
+
+pub fn lint_sorted_functions(in a: Ast) -> ChunkSeq[u32] {
+    sorted_functions(in a)
+}
+
+// The byte offset where a function's body starts (a function without a body
+// ends where its declaration does).
+pub fn lint_body_start(in a: Ast, node: FnNode) -> u64 {
+    if node.body == none() {
+        return widen_u64(node.end);
+    }
+    widen_u64(expr_at(in a, node.body).start)
+}
+
+pub fn lint_name_bytes(in a: Ast, id: u32) -> ChunkSeq[u8] {
+    let t = name_text(in a, id);
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r.extend(in t.as_bytes());
+    r
+}
+
+const JSON_INDENT: u64 = 2;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const QUOTE: u8 = 34;
+
+fn json_newline(inout o: ChunkSeq[u8], indent: u64) {
+    o.push(NEWLINE);
+    for i in 0..indent {
+        o.push(SPACE);
+    }
+}
+
+fn json_text(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+// A name as a JSON string. Source names are identifiers (and `::`), which
+// need no escape.
+fn json_name(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
+    let t = name_text(in a, id);
+    o.push(QUOTE);
+    o.extend(in t.as_bytes());
+    o.push(QUOTE);
+}
+
+// A list of types as serde_json prints `Vec<Type>`; the array's opening
+// line is indented `indent`. False for a type the details do not cover.
+fn json_types(inout o: ChunkSeq[u8], in a: Ast, list: u32, indent: u64, depth: u64) -> bool {
+    let n = list_len(in a, list);
+    if n == 0 {
+        json_text(inout o, in "[]");
+        return true;
+    }
+    o.push(91);
+    for i in 0..n {
+        json_newline(inout o, wrapping_add(indent, JSON_INDENT));
+        if !json_type(
+            inout o,
+            in a,
+            list_at(in a, list, i),
+            wrapping_add(indent, JSON_INDENT),
+            wrapping_add(depth, 1)
+        ) {
+            return false;
+        }
+        if wrapping_add(i, 1) < n {
+            o.push(44);
+        }
+    }
+    json_newline(inout o, indent);
+    o.push(93);
+    true
+}
+
+// One `Type` (`Named` and `Tuple` only), its line indented `indent`.
+fn json_type(inout o: ChunkSeq[u8], in a: Ast, t: u32, indent: u64, depth: u64) -> bool {
+    if depth > MAX_WIRE_DEPTH {
+        return false;
+    }
+    let n = type_at(in a, t);
+    let inner = wrapping_add(indent, JSON_INDENT);
+    if n.kind == TYPE_NAMED {
+        json_text(inout o, in "{");
+        json_newline(inout o, inner);
+        json_text(inout o, in "\"Named\": [");
+        json_newline(inout o, wrapping_add(inner, JSON_INDENT));
+        json_name(inout o, in a, n.a);
+        o.push(44);
+        json_newline(inout o, wrapping_add(inner, JSON_INDENT));
+        if !json_types(inout o, in a, n.b, wrapping_add(inner, JSON_INDENT), depth) {
+            return false;
+        }
+        json_newline(inout o, inner);
+        o.push(93);
+        json_newline(inout o, indent);
+        o.push(125);
+        true
+    } else if n.kind == TYPE_TUPLE {
+        json_text(inout o, in "{");
+        json_newline(inout o, inner);
+        json_text(inout o, in "\"Tuple\": ");
+        if !json_types(inout o, in a, n.a, inner, depth) {
+            return false;
+        }
+        json_newline(inout o, indent);
+        o.push(125);
+        true
+    } else {
+        false
+    }
+}
+
+// The `effect` member of an L0102 finding for the `index`th instance of a
+// function's effect row, as serde_json prints it with the key at `indent`;
+// empty when the details are not covered.
+pub fn lint_effect_json(in a: Ast, node: FnNode, index: u64, indent: u64) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if node.effects == none() {
+        return o;
+    }
+    let row = lint_effects_node(in a, node.effects);
+    if index >= list_len(in a, row.instances) {
+        return o;
+    }
+    let e = lint_effect_node(in a, list_at(in a, row.instances, index));
+    let inner = wrapping_add(indent, JSON_INDENT);
+    json_text(inout o, in "{");
+    json_newline(inout o, inner);
+    json_text(inout o, in "\"label\": ");
+    if e.label == none() {
+        json_text(inout o, in "null");
+    } else {
+        json_name(inout o, in a, e.label);
+    }
+    o.push(44);
+    json_newline(inout o, inner);
+    json_text(inout o, in "\"name\": ");
+    json_name(inout o, in a, e.name);
+    o.push(44);
+    json_newline(inout o, inner);
+    json_text(inout o, in "\"args\": ");
+    if !json_types(inout o, in a, e.args, inner, 0) {
+        return ChunkSeq::new[u8]();
+    }
+    json_newline(inout o, indent);
+    o.push(125);
+    o
+}
+
+// The name of the `index`th parameter of a function.
+pub fn lint_param_name(in a: Ast, node: FnNode, index: u64) -> ChunkSeq[u8] {
+    let p = lint_param_node(in a, list_at(in a, node.params, index));
+    lint_name_bytes(in a, p.name)
+}
+
+// How many instances a function's explicit effect row lists, or `NONE64`
+// for a function with an open row (a tail) or none.
+pub fn lint_effect_count(in a: Ast, node: FnNode) -> u64 {
+    if node.effects == none() {
+        return NONE64;
+    }
+    let row = lint_effects_node(in a, node.effects);
+    if row.tail != none() {
+        return NONE64;
+    }
+    list_len(in a, row.instances)
 }
