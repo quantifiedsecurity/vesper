@@ -6138,6 +6138,131 @@ fn stream_for_loops_match_rust_or_decline() {
 /// The valid sources of [`STREAM_FOR_SOURCES`].
 const MIN_STREAM_FOR_CERTIFIED: usize = 6;
 
+const INTO_STREAM_PRELUDE: &str = "affine struct Cursor { value: u64 }
+impl Cursor {
+    fn next(inout self) -> Option[u64] {
+        let value = self.value;
+        self.value = 0;
+        if value == 0 { Option::None } else { Option::Some(value) }
+    }
+}
+affine struct Source { value: u64 }
+impl Source {
+    fn into_stream(sink self) -> Cursor { Cursor { value: self.value } }
+}
+fn make() -> Source { Source { value: 4 } }
+linear struct Pipe { value: u64 }
+impl Pipe {
+    fn next(inout self) -> Option[u64] { Option::None }
+}
+affine struct Open { value: u64 }
+impl Open {
+    fn into_stream(sink self) -> Pipe { Pipe { value: self.value } }
+}
+copy struct Plain { value: u64 }
+impl Plain {
+    fn into_stream(sink self) -> Cursor { Cursor { value: self.value } }
+}
+affine struct Bare { value: u64 }
+impl Bare {
+    fn into_stream(sink self) -> Plain { Plain { value: self.value } }
+}
+";
+
+/// `for x in source` where the type converts with `into_stream(sink self)`
+/// and the stream has `next(inout self) -> Option[T]`: `true` sources are
+/// valid (Rust reports nothing and the chain certifies); the others must
+/// match Rust or decline, never certify.
+const INTO_STREAM_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn main() -> u64 { let source = Source { value: 5 }; let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let source = Source { value: 5 }; let mut t: u64 = 0; for n in source { t = n; break; } t }",
+        true,
+    ),
+    (
+        "fn total(sink source: Source) -> u64 { let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t } fn main() -> u64 { total(sink make()) }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut t: u64 = 0; for n in make() { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let source = Source { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Source { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t + source.value }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Source { value: 5 }; let mut t: u64 = 0; for n in source { let m: bool = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Open { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Plain { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Bare { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Source { value: 5 }; let mut t: u64 = 0; let mut i: u64 = 0; while i < 2 { for n in source { t = n; } i = i + 1; } t }",
+        false,
+    ),
+];
+
+#[test]
+fn into_stream_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in INTO_STREAM_SOURCES.iter().enumerate() {
+        let source = format!("{INTO_STREAM_PRELUDE}{body}");
+        let name = format!("into_stream for {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("into_stream for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_INTO_STREAM_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// The valid sources of [`INTO_STREAM_SOURCES`].
+const MIN_INTO_STREAM_CERTIFIED: usize = 4;
+
 /// Moves out of a borrowed parameter (E0305): Rust records the place moved
 /// without a cause, so a later use is E0303 with only the binding label and a
 /// later move is refused again. Each must match Rust's rows or decline.

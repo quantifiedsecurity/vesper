@@ -222,6 +222,7 @@ const SWAP: Str = "swap";
 const REPLACE: Str = "replace";
 // The stream protocol of a `for`: `next(inout self) -> Option[T]`.
 const STREAM_NEXT: Str = "next";
+const STREAM_INTO: Str = "into_stream";
 const STREAM_OPTION: Str = "Option";
 // `ChunkSeq::finish(s)`: consumes an empty sequence.
 const SEQ_FINISH: Str = "ChunkSeq::finish";
@@ -5239,15 +5240,9 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
-// The item type of a stream: the iterable is a bare binding whose type has
-// the inherent method `next(inout self) -> Option[T]` (a generator frame), or
-// NONE32 for any other iterable (`Checker::stream_plan` without the
-// `into_stream` conversion).
-fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
-    if iter.kind != E_NAME || iter.y != 0 {
-        return NONE32;
-    }
-    let ty = peek_type(inout ck, e);
+// The item type of a stream type: it has the inherent method
+// `next(inout self) -> Option[T]` (a generator frame), or NONE32.
+fn next_item(inout ck: Ck, ty: u32) -> u32 {
     if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
         return NONE32;
     }
@@ -5277,11 +5272,78 @@ fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
     ck.ctx.types.arg(result, 0)
 }
 
+// The stream an iterable of type `ty` converts to: its inherent
+// `into_stream(sink self) -> S`, or NONE32 (`Checker::stream_plan`'s
+// conversion).
+fn stream_conversion(inout ck: Ck, ty: u32) -> u32 {
+    if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
+        return NONE32;
+    }
+    let into = ck.ctx.names.intern(in STREAM_INTO.as_bytes());
+    let f = inherent_index(inout ck, ty, into);
+    if f == NONE32 {
+        return NONE32;
+    }
+    let sig = ck.fsig(f);
+    if sig.param_count != 1 || sig.generic_count != 0 {
+        return NONE32;
+    }
+    let sink_self = match ck.params.try_get(w(sig.param_start)) {
+        Option::Some(p) => p.pass == P_SINK,
+        Option::None => false,
+    };
+    if !sink_self || ck.ctx.types.kind(sig.result) != TyKind::Named {
+        return NONE32;
+    }
+    sig.result
+}
+
+// The item type of a stream: the iterable is a bare binding whose type is a
+// stream, or converts to one with `into_stream`; NONE32 for any other
+// iterable.
+fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
+    if iter.kind != E_NAME || iter.y != 0 {
+        return NONE32;
+    }
+    let ty = peek_type(inout ck, e);
+    let item = next_item(inout ck, ty);
+    if item != NONE32 {
+        return item;
+    }
+    let source = stream_conversion(inout ck, ty);
+    next_item(inout ck, source)
+}
+
 // A `for` over an owned stream: the loop variable binds each item.
-fn for_stream(inout ck: Ck, ex: Ex, item: u32) -> u32 {
+// An iterable that is a call is typed first: only a call whose result
+// converts with `into_stream` is followed (item NONE32 before typing).
+fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     ck.stream_iters.push(ck.ex(ex.x).start);
     let actual = expr(inout ck, ex.x);
+    let mut item = known_item;
+    if known_item == NONE32 && !ck.skip {
+        let converted = stream_conversion(inout ck, actual);
+        item = if next_item(inout ck, actual) == NONE32 {
+            next_item(inout ck, converted)
+        } else {
+            NONE32
+        };
+        if item == NONE32 {
+            ck.skip = true;
+        }
+    }
     if !ck.skip && mode(inout ck, actual) == TyMode::Copy {
+        ck.skip = true;
+    }
+    // A converted stream (`into_stream`) must itself be a plain affine value:
+    // a linear one needs the witness rows below, a linear iterable moves
+    // into the conversion.
+    let source = stream_conversion(inout ck, actual);
+    if !ck.skip
+        && source != NONE32
+        && next_item(inout ck, actual) == NONE32
+        && (mode(inout ck, source) != TyMode::Affine || mode(inout ck, actual) != TyMode::Affine)
+    {
         ck.skip = true;
     }
     // An owned linear stream needs an exhaustion witness (E0302 in Rust's
@@ -5303,6 +5365,9 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let iter = ck.ex(ex.x);
+    if iter.kind == E_CALL && shared_view_base(in ck, ex.x) == NONE32 {
+        return for_stream(inout ck, ex, NONE32);
+    }
     if iter.kind != E_RANGE {
         let item = stream_item(inout ck, iter, ex.x);
         if item != NONE32 {
