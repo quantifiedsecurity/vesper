@@ -1731,6 +1731,86 @@ fn rust_free_vesper_emit_object_matches_rust() {
     );
 }
 
+/// The bare-metal triples `emit` takes like any `--target` (Rust compiles
+/// the hosted object for the ISA; the aarch64 one has no object format and
+/// fails in the same words).
+const BARE_METAL_TRIPLES: &[&str] = &["riscv64imac-unknown-none-elf", "aarch64-unknown-none"];
+
+#[test]
+fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
+    let (Some(cli), Some(compiler)) = (
+        env_path(STAGE2_CLI_ENV),
+        env_path(vesper_port_harness::COMPILER_ENV),
+    ) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the Rust compiler");
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-bare-{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join(GUEST_TEMP)).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let name = SINGLE_FILES[0].0;
+    let (guest, host) = single_input(name, &scratch).unwrap();
+    let mut failures = Vec::new();
+    for triple in BARE_METAL_TRIPLES {
+        for emit in ["object", "clif"] {
+            let ours_path = scratch.join(name).join(format!("ours-{triple}.o"));
+            let theirs_path = scratch.join(name).join(format!("theirs-{triple}.o"));
+            let mut ours_args = vec!["emit", "--emit", emit, "--target", triple, guest.as_str()];
+            let guest_out = format!("{GUEST_ROOT}/{name}/ours-{triple}.o");
+            let mut theirs = Command::new(&compiler);
+            theirs
+                .args(["emit", "--emit", emit, "--target", triple])
+                .arg(&host);
+            if emit == "object" {
+                ours_args.extend(["-o", guest_out.as_str()]);
+                theirs.arg("-o").arg(&theirs_path);
+            }
+            let ours = stage2_cli(&wasmtime, &cli, &scratch, &ours_args).unwrap();
+            let theirs = run(&mut theirs).unwrap();
+            if ours.status.success() != theirs.status.success()
+                || ours.stdout != theirs.stdout
+                || ours.stderr != theirs.stderr
+            {
+                failures.push(format!(
+                    "{triple} {emit}: ours {} {:?} {:?}, Rust's {} {:?} {:?}",
+                    ours.status,
+                    String::from_utf8_lossy(&ours.stdout)
+                        .chars()
+                        .take(200)
+                        .collect::<String>(),
+                    String::from_utf8_lossy(&ours.stderr),
+                    theirs.status,
+                    String::from_utf8_lossy(&theirs.stdout)
+                        .chars()
+                        .take(200)
+                        .collect::<String>(),
+                    String::from_utf8_lossy(&theirs.stderr)
+                ));
+            } else if emit == "object"
+                && theirs.status.success()
+                && std::fs::read(&ours_path).unwrap_or_default()
+                    != std::fs::read(&theirs_path).unwrap_or_default()
+            {
+                failures.push(format!("{triple} object differs"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// The optimizer flag sets `emit --emit object|clif` takes (`build` refuses
 /// the split flags): the default, the AST optimizer off, the IR optimizer
 /// off, and both off. The Rust-free object path never runs the AST optimizer,
