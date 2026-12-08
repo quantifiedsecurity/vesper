@@ -86,6 +86,34 @@ const OPTION_CASES: &[&[&str]] = &[
     &["test", "x.ves", "--engines", "all", "--mutate"],
     &["test", "--fuel"],
     &["test", "--fuel", "abc"],
+    &["proof-audit", "--help"],
+    &["proof-audit", "-h"],
+    &["proof-audit"],
+    &["proof-audit", "--bogus"],
+    &["proof-audit", "--root"],
+    &["proof-audit", "--root", "a", "--root", "b"],
+    &["proof-audit", "--theorem"],
+    &["proof-audit", "--theorem", "not a name"],
+    &["proof-audit", "--allow-axiom"],
+    &["proof-audit", "--allow-axiom", "not a name"],
+    &["proof-audit", "--allow-axiom", "sorryAx"],
+    &["proof-audit", "--lean"],
+    &["proof-audit", "--lean", "a", "--lean", "b"],
+    &["proof-audit", "--timeout"],
+    &["proof-audit", "--timeout", "0"],
+    &["proof-audit", "--timeout", "abc"],
+    &["proof-audit", "--timeout", "301"],
+    &[
+        "proof-audit",
+        "--theorem",
+        "Vesper.Demo.ok",
+        "--root",
+        "no-such-dir",
+    ],
+    &["verify", "--refute"],
+    &["verify", "--refute", "x.ves"],
+    &["verify", "--refute", "--help"],
+    &["verify", "x.ves", "--refute", "--fuel", "10"],
 ];
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
@@ -123,12 +151,14 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// (#6519), and 11537 since `emit --emit lean` answers (#6558: 997 of the
 /// 1,074 sources, with and without `--no-ast-opt`), and 11563 since the
 /// extractor's 13 remaining sources answer as Rust does (#6583: or-patterns,
-/// slice intervals, and Rust's own refusals as the command's error). The AST
+/// slice intervals, and Rust's own refusals as the command's error), and
+/// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
+/// cases). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 11563;
+const MIN_ANSWERED: usize = 11586;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
