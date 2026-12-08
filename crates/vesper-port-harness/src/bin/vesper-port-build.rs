@@ -333,7 +333,16 @@ fn main_inner() -> Result<(), String> {
         match outcome {
             Ok(o) if o.built() => return Ok(()),
             outcome => {
-                if std::env::var(stage2::VERBOSE_ENV).as_deref() == Ok("1") {
+                // A listed library always says so: its object should be
+                // Stage 2's, and a builder that cannot run at all would
+                // otherwise leave every listed port on Rust unnoticed (#6549).
+                if stage2::default_objects().contains(&library.as_str()) {
+                    eprintln!(
+                        "vesper-port-build: warning: {library} is in STAGE2_OBJECTS \
+                         (crates/vesper-port-harness/stage2_objects.bzl), but the Stage 2 \
+                         port builder did not build it, so the Rust compiler does: {outcome:?}"
+                    );
+                } else if std::env::var(stage2::VERBOSE_ENV).as_deref() == Ok("1") {
                     eprintln!(
                         "vesper-port-build: {library} left to the Rust compiler: {outcome:?}"
                     );

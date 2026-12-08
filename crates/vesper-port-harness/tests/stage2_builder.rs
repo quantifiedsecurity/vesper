@@ -574,6 +574,99 @@ fn stage2_port_builder_matches_rust() {
     }
 }
 
+/// The precompiled port builder (`//:vesper-port-builder.cwasm`), which
+/// tools/bazel/vesper_port.bzl builds every listed library with.
+const PRECOMPILED_BUILDER_ENV: &str = "VESPER_PORT_PRECOMPILED_BUILDER";
+/// The small listed library [`precompiled_builder_builds_a_listed_port`]
+/// builds.
+const PRECOMPILED_PROBE: &str = "semver";
+
+/// tools/bazel/vesper_port.bzl builds each listed library with the
+/// precompiled builder (`stage2::build_precompiled`), and
+/// `vesper-port-build` answers any failure there with the Rust compiler. So
+/// a precompiled builder that cannot run at all (#6493: a `.cwasm` compiled
+/// with other Wasmtime options than it runs with) leaves every listed port
+/// on Rust while the differential above, which runs the raw component, stays
+/// green. Build one listed library that way and require Stage 2's outputs,
+/// identical with the Rust compiler's (#6549). Only the first shard runs it.
+#[test]
+fn precompiled_builder_builds_a_listed_port() {
+    let builder = env_path(PRECOMPILED_BUILDER_ENV);
+    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
+    let (Some(builder), Some(compiler)) = (builder, compiler) else {
+        assert!(
+            !bazel(),
+            "Bazel must pass {PRECOMPILED_BUILDER_ENV} and {}",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "{PRECOMPILED_BUILDER_ENV} or {} is not set; the precompiled builder check did not run",
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    if Shard::from_environment().index != 0 {
+        return;
+    }
+    assert!(
+        stage2::default_objects().contains(&PRECOMPILED_PROBE),
+        "{PRECOMPILED_PROBE} is no longer in STAGE2_OBJECTS; probe a listed library"
+    );
+    let repo = repo();
+    let all = all_ports(&repo);
+    let port = all
+        .iter()
+        .find(|p| p.1 == PRECOMPILED_PROBE)
+        .unwrap_or_else(|| panic!("no port links {PRECOMPILED_PROBE}"));
+    let (_, library, _, rust_types, _) = *port;
+    let wasmtime = stage2::wasmtime();
+    let wasmtime = std::fs::canonicalize(&wasmtime).unwrap_or(wasmtime);
+    let dir =
+        std::env::temp_dir().join(format!("vesper-stage2-precompiled-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("input")).unwrap();
+    let input = port_input(port, &repo, &dir.join("input")).unwrap();
+    let rust = Outputs::under(&dir.join("rust"), library);
+    let ours = Outputs::under(&dir.join("stage2"), library);
+    for d in [dir.join("rust"), dir.join("stage2")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    rust_build(&compiler, port, &input, &rust).unwrap();
+    let request = stage2::Request {
+        builder: &builder,
+        wasmtime: &wasmtime,
+        package: &input,
+        library,
+        target: TRIPLE,
+        object: &ours.object,
+        interface: &ours.interface,
+        binding: &ours.binding,
+        rust_types,
+        scratch: &dir.join("scratch"),
+    };
+    let outcome = stage2::build_precompiled(&request).unwrap_or_else(|e| {
+        panic!(
+            "the precompiled port builder did not run, so vesper-port-build builds every \
+             listed library with the Rust compiler: {e}"
+        )
+    });
+    assert!(
+        outcome.built(),
+        "the precompiled port builder declined {library}: {outcome:?}"
+    );
+    for (what, a, b) in [
+        ("object", &rust.object, &ours.object),
+        ("interface", &rust.interface, &ours.interface),
+        ("binding", &rust.binding, &ours.binding),
+    ] {
+        assert!(
+            std::fs::read(a).unwrap() == std::fs::read(b).unwrap(),
+            "the precompiled port builder's {what} of {library} differs from the Rust compiler's"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every library tools/bazel/vesper_port.bzl builds with the builder by
 /// default is a port library or a hybrid module, so a typo cannot leave a
 /// port on Rust.
