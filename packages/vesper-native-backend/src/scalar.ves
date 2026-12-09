@@ -802,6 +802,15 @@ pub fn is_call(op: u64) -> bool {
     op == CALL || op == CALL_VOID || op == CALL_PAIR || op == CALL_FLOAT || op == CALL_FLOAT32
 }
 
+fn has_call(in words: Slice[u64], count: u64) -> bool {
+    for index in 0..count {
+        if is_call(read_record(in words, index).op) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn indirect_call(layout: u64) -> bool {
     (layout & INDIRECT_CALL) != 0
 }
@@ -2266,6 +2275,21 @@ fn allocate(
         }
     }
     let mut callee_save_mask: u32 = 0;
+    // Vector instructions work in the scratch bank XMM13 through XMM15 (the
+    // Windows float scratch XMM4 and XMM5 only cover scalars), which Win64
+    // preserves: the prologue saves the ones in use.
+    if windows_abi && frame.vectors {
+        let scratch = register_bit(XMM_LEFT_SCRATCH)
+            | register_bit(XMM_RIGHT_SCRATCH)
+            | if frame.xmm_aux
+        {
+            register_bit(XMM_AUX_SCRATCH)
+        } else {
+            0
+        };
+        reserved = reserved | scratch;
+        callee_save_mask = callee_save_mask | scratch;
+    }
     let xmm_homes = frame.single_homes | frame.double_homes;
     for home in 0..frame.promoted {
         let bit = register_bit(wrapping_u8(home));
@@ -3848,7 +3872,13 @@ fn encode_block_pass(
         Option::Some(last) => last,
         Option::None => return ChunkSeq::new[u8](),
     };
-    if windows_abi && (frame.vectors || paired || (!windows_frames && frame.slots.len() != 0)) {
+    // Vectors in a Win64 frame are checked without calls only: a call would
+    // need the volatile vector registers saved around it.
+    if windows_abi
+        && (paired
+            || (!windows_frames && frame.slots.len() != 0)
+            || (frame.vectors && has_call(in words, count)))
+    {
         return ChunkSeq::new[u8]();
     }
     if frame.floating

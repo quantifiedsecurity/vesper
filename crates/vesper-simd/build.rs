@@ -18,9 +18,10 @@ fn main() {
 /// tests fail.
 #[cfg(feature = "vesper-port-divergent")]
 const EDITS: &[(&str, &str)] = &[
-    // Each delimiter in a full chunk counts three times.
+    // The population count of each chunk's match mask is 64 bits wide, so
+    // the scanner's machine code is no longer the embedded code.
     (
-        "let bit = ins_band_imm(inout b, bit, 1);",
-        "let bit = ins_band_imm(inout b, bit, 3);",
+        "scan.emit(POPULATION_COUNT, mask, 0, DWORD_BITS)",
+        "scan.emit(POPULATION_COUNT, mask, 0, QWORD_BITS)",
     ),
 ];

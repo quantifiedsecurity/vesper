@@ -1,23 +1,18 @@
 //! A bounded implementation of specification §14's delimiter-count/XOR example.
 //!
-//! This library builds real Baseline128 machine code; it does not integrate source
+//! This library runs real Baseline128 machine code from the Vesper native
+//! backend (`vesper/src/scanner.ves`), embedded in [`code`]; it does not integrate source
 //! `eff [Isa[P]]` typing, vector saturation, or formal proofs.
 //! Full 16-byte chunks use SIMD and the remainder uses checked scalar loads.
 //! Native code is local to the creating thread. No performance claim is made.
 //!
 //! [`vvec`] adds §14.3's length-agnostic strip-mined predication (`VVec`,
 //! `VMask`) with a portable scalar profile and hand-written SVE and RVV 1.0
-//! backends; the Cranelift JIT and object paths above stay Baseline128-only.
+//! backends; the scanner and its objects above stay Baseline128-only.
 
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, condcodes::IntCC, types};
-use cranelift_codegen::isa::{self, OwnedTargetIsa};
-use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{Linkage, Module, default_libcall_names};
-use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::fmt;
 use std::rc::Rc;
-use target_lexicon::Triple;
+use vesper_native_link::{Declaration, Executable, Function, Linkage};
 
 /// Profile names from the design. Only `Baseline128` is implemented here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,10 +46,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-fn codegen(e: impl fmt::Display) -> Error {
-    Error::Codegen(e.to_string())
-}
 
 #[derive(Clone, Copy)]
 #[allow(
@@ -231,13 +222,11 @@ pub enum ElfTarget {
 }
 
 impl ElfTarget {
-    fn triple(self) -> Triple {
+    fn triple(self) -> &'static str {
         match self {
             Self::X86_64 => "x86_64-unknown-linux-gnu",
             Self::Aarch64 => "aarch64-unknown-linux-gnu",
         }
-        .parse()
-        .expect("constant target triple")
     }
 }
 
@@ -257,220 +246,37 @@ pub struct CodeMetadata {
     pub enabled_isa_flags: Vec<String>,
 }
 
-fn make_isa(triple: Triple) -> Result<OwnedTargetIsa, Error> {
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed").map_err(codegen)?;
-    flags.set("is_pic", "false").map_err(codegen)?;
-    let mut builder = isa::lookup(triple.clone()).map_err(codegen)?;
-    match triple.architecture {
-        target_lexicon::Architecture::X86_64 => {
-            // Deliberately do not use cranelift_native: it would inherit AVX,
-            // POPCNT, etc. SSE4.2 and all prerequisite bits are runtime-probed.
-            builder.enable("sse42").map_err(codegen)?;
-        }
-        target_lexicon::Architecture::Aarch64(_) => {}
-        _ => return Err(Error::UnsupportedHost),
-    }
-    builder.finish(settings::Flags::new(flags)).map_err(codegen)
-}
-
-fn metadata(isa: &dyn isa::TargetIsa) -> CodeMetadata {
-    let mut enabled_isa_flags: Vec<_> = isa
-        .isa_flags()
-        .iter()
-        .filter(|flag| flag.as_bool() == Some(true))
-        .map(|flag| flag.name.to_string())
-        .collect();
-    enabled_isa_flags.sort();
-    let mut codegen_settings: Vec<_> = isa.flags().iter().map(|flag| flag.to_string()).collect();
-    codegen_settings.sort();
-    CodeMetadata {
-        profile: IsaProfileKind::Baseline128,
-        target: isa.triple().to_string(),
-        vector_bits: 128,
-        tail_strategy: "scalar-checked-remainder",
-        abi: "v1:C:(ptr,u64,u8,ptr-to-u8)->u64",
-        codegen_version: cranelift_codegen::VERSION,
-        codegen_settings,
-        enabled_isa_flags,
-    }
-}
-
-// Both supported architectures have 64-bit pointers. The externally visible
-// object ABI is C: uint64_t scan(const uint8_t*, uint64_t, uint8_t, uint8_t*).
-// The raw ABI is private in the safe JIT API; external object users must provide
-// readable [ptr, ptr+len) and a writable output byte, with no aliasing mutation.
-//
-// The Rust builder is the reference; with the `vesper-port` feature the
-// Vesper port (`vesper/src/lib.ves`) builds the same function into the
-// lent module.
-#[cfg_attr(
-    all(feature = "vesper-port", not(test)),
-    allow(dead_code, reason = "the reference the port is compared against")
-)]
-fn reference_define_scanner<M: Module>(
-    module: &mut M,
-) -> Result<(cranelift_module::FuncId, String), Error> {
-    let mut ctx = module.make_context();
-    ctx.func.signature.params.extend([
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I8),
-        AbiParam::new(types::I64),
-    ]);
-    ctx.func.signature.returns.push(AbiParam::new(types::I64));
-    let id = module
-        .declare_function(SCANNER, Linkage::Export, &ctx.func.signature)
-        .map_err(codegen)?;
-    let mut frontend = FunctionBuilderContext::new();
-    {
-        let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
-        let entry = b.create_block();
-        let vector_head = b.create_block();
-        let vector_body = b.create_block();
-        let reduce = b.create_block();
-        let scalar_head = b.create_block();
-        let scalar_body = b.create_block();
-        let finish = b.create_block();
-        b.append_block_params_for_function_params(entry);
-        for block in [vector_head, vector_body, reduce] {
-            b.append_block_param(block, types::I64); // offset
-            b.append_block_param(block, types::I64); // count
-            b.append_block_param(block, types::I8X16); // xor accumulator
-        }
-        for block in [scalar_head, scalar_body, finish] {
-            b.append_block_param(block, types::I64);
-            b.append_block_param(block, types::I64);
-            b.append_block_param(block, types::I8);
-        }
-        b.switch_to_block(entry);
-        let args = b.block_params(entry).to_vec();
-        let (input, len, delim, output) = (args[0], args[1], args[2], args[3]);
-        let zero = b.ins().iconst(types::I64, 0);
-        let zero_byte = b.ins().iconst(types::I8, 0);
-        let zero_vec = b.ins().splat(types::I8X16, zero_byte);
-        let needle = b.ins().splat(types::I8X16, delim);
-        // floor(len/16)*16 cannot overflow; offsets only increase below it.
-        let full_len = b.ins().band_imm(len, -16);
-        b.ins()
-            .jump(vector_head, &[zero.into(), zero.into(), zero_vec.into()]);
-
-        b.switch_to_block(vector_head);
-        let v = b.block_params(vector_head).to_vec();
-        let more = b.ins().icmp(IntCC::UnsignedLessThan, v[0], full_len);
-        b.ins().brif(
-            more,
-            vector_body,
-            &[v[0].into(), v[1].into(), v[2].into()],
-            reduce,
-            &[v[0].into(), v[1].into(), v[2].into()],
-        );
-
-        b.switch_to_block(vector_body);
-        let v = b.block_params(vector_body).to_vec();
-        let address = b.ins().iadd(input, v[0]);
-        // No aligned/notrap flags: slices and tails can start unaligned.
-        let chunk = b.ins().load(types::I8X16, MemFlags::new(), address, 0);
-        let eq = b.ins().icmp(IntCC::Equal, chunk, needle);
-        let mut count = v[1];
-        // Avoid assuming the independent x86 POPCNT feature. Each mask lane
-        // is 0xff or 0, reduced to 1/0 and summed into a 64-bit count.
-        for lane in 0..16 {
-            let bit = b.ins().extractlane(eq, lane);
-            let bit = b.ins().band_imm(bit, 1);
-            let bit = b.ins().uextend(types::I64, bit);
-            count = b.ins().iadd(count, bit);
-        }
-        let xor = b.ins().bxor(v[2], chunk);
-        let next = b.ins().iadd_imm(v[0], 16);
-        b.ins()
-            .jump(vector_head, &[next.into(), count.into(), xor.into()]);
-
-        b.switch_to_block(reduce);
-        let v = b.block_params(reduce).to_vec();
-        let mut xor = zero_byte;
-        for lane in 0..16 {
-            let byte = b.ins().extractlane(v[2], lane);
-            xor = b.ins().bxor(xor, byte);
-        }
-        b.ins()
-            .jump(scalar_head, &[v[0].into(), v[1].into(), xor.into()]);
-
-        b.switch_to_block(scalar_head);
-        let v = b.block_params(scalar_head).to_vec();
-        let more = b.ins().icmp(IntCC::UnsignedLessThan, v[0], len);
-        b.ins().brif(
-            more,
-            scalar_body,
-            &[v[0].into(), v[1].into(), v[2].into()],
-            finish,
-            &[v[0].into(), v[1].into(), v[2].into()],
-        );
-
-        b.switch_to_block(scalar_body);
-        let v = b.block_params(scalar_body).to_vec();
-        let address = b.ins().iadd(input, v[0]);
-        let byte = b.ins().load(types::I8, MemFlags::new(), address, 0);
-        let equal = b.ins().icmp(IntCC::Equal, byte, delim);
-        let one = b.ins().uextend(types::I64, equal);
-        let count = b.ins().iadd(v[1], one);
-        let xor = b.ins().bxor(v[2], byte);
-        let next = b.ins().iadd_imm(v[0], 1);
-        b.ins()
-            .jump(scalar_head, &[next.into(), count.into(), xor.into()]);
-
-        b.switch_to_block(finish);
-        let v = b.block_params(finish).to_vec();
-        b.ins().store(MemFlags::new(), v[2], output, 0);
-        b.ins().return_(&[v[1]]);
-        b.seal_all_blocks();
-        b.finalize();
-    }
-    let clif = ctx.func.display().to_string();
-    module.define_function(id, &mut ctx).map_err(codegen)?;
-    Ok((id, clif))
-}
-
-/// The exported scanner's symbol.
+/// The `codegen_version` of every scanner: the Vesper native backend's
+/// block-program encoder, not a Cranelift release.
+const CODEGEN_VERSION: &str = "vesper-native-backend/block-program-v1";
+const TAIL_STRATEGY: &str = "scalar-checked-remainder";
+const ABI: &str = "v1:C:(ptr,u64,u8,ptr-to-u8)->u64";
+const VECTOR_BITS: u16 = 128;
+/// The scanner's code generation choices, sorted by name.
+const CODEGEN_SETTINGS: [&str; 3] = [
+    "blocks=scanner-words-v1",
+    "registers=stack-homes",
+    "relocations=none",
+];
+/// The x86-64 flags Baseline128 requires, sorted by name. AArch64 SIMD/FP is
+/// the baseline: no optional flag, and no SVE extension.
+const X86_ISA_FLAGS: [&str; 4] = ["has_sse3", "has_sse41", "has_sse42", "has_ssse3"];
 const SCANNER: &str = "vesper_simd_scan_baseline128_v1";
 
-#[cfg(not(feature = "vesper-port"))]
-fn define_scanner<M: Module>(
-    module: &mut M,
-    _jit: bool,
-) -> Result<(cranelift_module::FuncId, String), Error> {
-    reference_define_scanner(module)
-}
-
-/// The scanner from the Vesper port, defined in `module` lent as a JIT or
-/// an object module. Its answer is 0 and the CLIF text, or 1 and why.
-#[cfg(feature = "vesper-port")]
-fn define_scanner<M: Module>(
-    module: &mut M,
-    jit: bool,
-) -> Result<(cranelift_module::FuncId, String), Error> {
-    use vesper_cranelift_sys::ModuleKind;
-    let kind = if jit {
-        ModuleKind::Jit
-    } else {
-        ModuleKind::Object
-    };
-    let (answer, crossing) =
-        vesper_cranelift_sys::lend_module_as(kind, module, 0, &[], port::define_scanner);
-    if let Some(e) = crossing.error {
-        return Err(Error::Codegen(e));
-    }
-    if crossing.unreturned {
-        return Err(Error::Codegen("the port kept the lent module".into()));
-    }
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    match answer.split_first() {
-        Some((0, clif)) => match module.get_name(SCANNER) {
-            Some(cranelift_module::FuncOrDataId::Func(id)) => Ok((id, text(clif))),
-            _ => Err(Error::Codegen(format!("the port declared no {SCANNER}"))),
+fn metadata(target: &str, x86: bool) -> CodeMetadata {
+    CodeMetadata {
+        profile: IsaProfileKind::Baseline128,
+        target: target.to_string(),
+        vector_bits: VECTOR_BITS,
+        tail_strategy: TAIL_STRATEGY,
+        abi: ABI,
+        codegen_version: CODEGEN_VERSION,
+        codegen_settings: CODEGEN_SETTINGS.iter().map(|s| s.to_string()).collect(),
+        enabled_isa_flags: if x86 {
+            X86_ISA_FLAGS.iter().map(|s| s.to_string()).collect()
+        } else {
+            Vec::new()
         },
-        Some((_, why)) => Err(Error::Codegen(text(why))),
-        None => Err(Error::Codegen("the port gave no answer".into())),
     }
 }
 
@@ -480,16 +286,18 @@ pub struct ScanResult {
     pub xor: u8,
 }
 
+/// The scanner's alignment in the executable mapping, in bytes.
+const CODE_ALIGNMENT: usize = 16;
+
 type Entry = unsafe extern "C" fn(*const u8, u64, u8, *mut u8) -> u64;
 
 struct NativeCode {
-    _module: vesper_native_link::Executable,
+    _module: Executable,
     entry: Entry,
     metadata: CodeMetadata,
-    clif: String,
 }
 
-/// Cloneable local handle retaining the JIT module until the last handle drops.
+/// Cloneable local handle retaining the executable mapping until the last handle drops.
 ///
 /// ```
 /// use vesper_simd::{Baseline128Capability, JitScanner, ScanResult};
@@ -513,22 +321,26 @@ pub struct JitScanner(Rc<NativeCode>);
 
 impl JitScanner {
     pub fn compile(_capability: Baseline128Capability) -> Result<Self, Error> {
-        // Detection precedes ISA/code creation; the token cannot be fabricated
-        // in safe Rust, and compile_profile also checks before reaching here.
-        let isa = make_isa(Triple::host())?;
-        let metadata = metadata(isa.as_ref());
-        let mut module = vesper_cranelift_sys::host_jit::HostModule::new(isa);
-        let (id, clif) = define_scanner(&mut module, true)?;
-        let memory = module.link(&Default::default()).map_err(codegen)?;
-        let pointer = memory.function(id.as_u32() as usize).map_err(codegen)?;
-        // SAFETY: define_scanner uses precisely this C signature and both
-        // supported host targets have 64-bit pointers. Module owns the code.
+        let host = code::host().ok_or(Error::UnsupportedHost)?;
+        let declarations = [Declaration {
+            symbol: SCANNER.to_string(),
+            linkage: Linkage::Export,
+        }];
+        let functions = [Function {
+            func_id: 0,
+            alignment: CODE_ALIGNMENT,
+            code: host.code.to_vec(),
+            relocs: Vec::new(),
+        }];
+        let memory = Executable::link(&declarations, &functions).map_err(Error::Codegen)?;
+        let pointer = memory.function(0).map_err(Error::Codegen)?;
+        // SAFETY: the embedded code is the scanner with the `Entry` C ABI of
+        // this host, and `memory` (kept in `NativeCode`) owns it.
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(pointer) };
         Ok(Self(Rc::new(NativeCode {
             _module: memory,
             entry,
-            metadata,
-            clif,
+            metadata: metadata(host.target, host.x86),
         })))
     }
 
@@ -550,9 +362,6 @@ impl JitScanner {
     pub fn metadata(&self) -> &CodeMetadata {
         &self.0.metadata
     }
-    pub fn clif(&self) -> &str {
-        &self.0.clif
-    }
 }
 
 /// A real ELF relocatable object; it is data, never an executable capability.
@@ -566,7 +375,6 @@ impl JitScanner {
 pub struct ObjectArtifact {
     bytes: Vec<u8>,
     metadata: CodeMetadata,
-    clif: String,
 }
 
 impl ObjectArtifact {
@@ -574,17 +382,9 @@ impl ObjectArtifact {
         if profile != IsaProfileKind::Baseline128 {
             return Err(Error::UnsupportedProfile(profile));
         }
-        let isa = make_isa(target.triple())?;
-        let metadata = metadata(isa.as_ref());
-        let builder =
-            ObjectBuilder::new(isa, "vesper-simd", default_libcall_names()).map_err(codegen)?;
-        let mut module = ObjectModule::new(builder);
-        let (_, clif) = define_scanner(&mut module, false)?;
-        let bytes = module.finish().emit().map_err(codegen)?;
         Ok(Self {
-            bytes,
-            metadata,
-            clif,
+            bytes: code::object(target).to_vec(),
+            metadata: metadata(target.triple(), target == ElfTarget::X86_64),
         })
     }
 
@@ -594,11 +394,10 @@ impl ObjectArtifact {
     pub fn metadata(&self) -> &CodeMetadata {
         &self.metadata
     }
-    pub fn clif(&self) -> &str {
-        &self.clif
-    }
 }
 
+/// The scanner's code and objects, embedded.
+pub mod code;
 pub mod vvec;
 
 #[cfg(feature = "vesper-port")]

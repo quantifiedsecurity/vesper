@@ -133,10 +133,13 @@ fn model_read_log_matches_block_tail_decomposition() {
     assert!(model::scan(&[], 7).reads.is_empty());
 }
 
-/// The model transcribes this exact IR; any codegen change must revisit the
-/// Lean model. Value numbers and comments are normalized away.
+/// The code's metadata and objects carry the shape the model transcribes:
+/// 16-byte chunks, the checked scalar remainder, the C ABI and the symbol.
+/// (The code is the Vesper backend's block program, `scanner_words` in
+/// `vesper/src/scanner.ves`; its blocks follow the model's, and the
+/// differential tests above run the machine code against the model.)
 #[test]
-fn jit_clif_matches_modeled_program_and_metadata() {
+fn scanner_metadata_and_objects_match_the_model() {
     let Some(jit) = scanner() else { return };
     let metadata = jit.metadata();
     assert_eq!(metadata.profile, IsaProfileKind::Baseline128);
@@ -144,67 +147,6 @@ fn jit_clif_matches_modeled_program_and_metadata() {
     assert_eq!(metadata.tail_strategy, model::MODELED_TAIL_STRATEGY);
     assert_eq!(metadata.abi, model::MODELED_ABI);
 
-    let mut expected = vec![
-        "iconst.i64 0",
-        "iconst.i8 0",
-        "splat.i8x16 v",
-        "splat.i8x16 v",
-        "band_imm v, -16",
-        "jump block1(v, v, v)",
-        "icmp ult v, v",
-        "brif v, block2(v, v, v), block3(v, v, v)",
-        "iadd.i64 v, v",
-        "load.i8x16 v",
-        "icmp eq v, v",
-    ];
-    let lanes: Vec<String> = (0..16)
-        .map(|lane| format!("extractlane v, {lane}"))
-        .collect();
-    for lane in &lanes {
-        expected.extend([lane.as_str(), "band_imm v, 1", "uextend.i64 v", "iadd v, v"]);
-    }
-    expected.extend(["bxor v, v", "iadd_imm v, 16", "jump block1(v, v, v)"]);
-    for (index, lane) in lanes.iter().enumerate() {
-        expected.extend([
-            lane.as_str(),
-            if index == 0 {
-                "bxor.i8 v, v"
-            } else {
-                "bxor v, v"
-            },
-        ]);
-    }
-    expected.extend([
-        "jump block4(v, v, v)",
-        "icmp ult v, v",
-        "brif v, block5(v, v, v), block6(v, v, v)",
-        "iadd.i64 v, v",
-        "load.i8 v",
-        "icmp eq v, v",
-        "uextend.i64 v",
-        "iadd v, v",
-        "bxor v, v",
-        "iadd_imm v, 1",
-        "jump block4(v, v, v)",
-        "store v, v",
-        "return v",
-    ]);
-    let normalized: Vec<String> = jit
-        .clif()
-        .lines()
-        .map(|line| line.split(';').next().unwrap().trim())
-        .filter(|line| {
-            !line.is_empty()
-                && !line.starts_with("block")
-                && !line.starts_with("function")
-                && *line != "}"
-        })
-        .map(|line| {
-            let line = line.split_once(" = ").map_or(line, |(_, rhs)| rhs);
-            normalize_values(line)
-        })
-        .collect();
-    assert_eq!(normalized, expected, "CLIF:\n{}", jit.clif());
     for target in [ElfTarget::X86_64, ElfTarget::Aarch64] {
         let object = ObjectArtifact::emit(target, IsaProfileKind::Baseline128).unwrap();
         let symbol = model::MODELED_SYMBOL.as_bytes();
@@ -241,26 +183,6 @@ fn strip_lean_comments(source: &str) -> String {
         }
     }
     String::from_utf8(out).expect("ASCII-delimited comments")
-}
-
-fn normalize_values(line: &str) -> String {
-    let mut out = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        let starts_value = c == 'v'
-            && chars.peek().is_some_and(char::is_ascii_digit)
-            && !out[..out.len() - 1]
-                .chars()
-                .last()
-                .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_' || p == '.');
-        if starts_value {
-            while chars.peek().is_some_and(char::is_ascii_digit) {
-                chars.next();
-            }
-        }
-    }
-    out
 }
 
 #[test]

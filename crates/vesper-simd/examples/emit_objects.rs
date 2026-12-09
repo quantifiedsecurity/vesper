@@ -13,7 +13,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let artifact = ObjectArtifact::emit(target, IsaProfileKind::Baseline128)?;
         std::fs::write(directory.join(format!("{stem}.o")), artifact.bytes())?;
-        std::fs::write(directory.join(format!("{stem}.clif")), artifact.clif())?;
         std::fs::write(
             directory.join(format!("{stem}.metadata")),
             format!("{:#?}\n", artifact.metadata()),

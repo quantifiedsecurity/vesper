@@ -1,0 +1,245 @@
+// The Baseline128 scanner as machine code from the Vesper native backend,
+// with no Cranelift: `scanner_words` is the block program the backend
+// encodes for each target. The Rust crate embeds the code (it cannot call
+// the port while the compiler's own build graph links the seed copy) and a
+// test compares the embedding with `scanner_code` and `scanner_object`.
+use @vesper/native-backend::aarch64::{encode_leaf};
+use @vesper/native-backend::elf::{text_object};
+use @vesper/native-backend::scalar::{
+    ADD, ADD_IMMEDIATE, BLOCK_LABEL, BLOCK_RETURN, BRANCH_BLOCK, COMPARE_BYTE, COMPARE_IMMEDIATE,
+    CONSTANT, EQUAL, HEADER_WORDS, JUMP_LABEL, LOAD, NO_VALUE, POPULATION_COUNT, RECORD_WORDS, SHR,
+    STACK_ADDRESS, STACK_LOAD, STACK_SLOT, STACK_STORE_QWORD, STORE_BYTE, SUB_IMMEDIATE,
+    UNSIGNED_GREATER_EQUAL, VECTOR_CONDITION_SHIFT, VECTOR_CONSTANT, VECTOR_EXTRACT,
+    VECTOR_HIGH_BITS, VECTOR_INTEGER_COMPARE, VECTOR_LOAD, VECTOR_SPLAT, VECTOR_STORE, VECTOR_XOR,
+    XOR, WINDOWS_ABI, encode_block, encode_windows_function
+};
+use @vesper/native-backend::x86_64::{BYTE_BITS, DWORD_BITS, QWORD_BITS, VECTOR_BITS, WORD_BITS};
+
+const SCANNER_SYMBOL: Str = "vesper_simd_scan_baseline128_v1";
+
+// uint64_t scan(const uint8_t *input, uint64_t length, uint8_t delimiter,
+//               uint8_t *xor_out)
+const ARG_COUNT: u64 = 4;
+const INPUT_ARG: u64 = 0;
+const LENGTH_ARG: u64 = 1;
+const DELIMITER_ARG: u64 = 2;
+const XOR_OUT_ARG: u64 = 3;
+const RESULT_COUNT: u64 = 1;
+const CHUNK_BYTES: u64 = VECTOR_BITS / BYTE_BITS;
+const QWORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+
+const SCAN_SLOT: u64 = 0;
+const INPUT_HOME: u64 = 0;
+const REMAINING_HOME: u64 = INPUT_HOME + QWORD_BYTES;
+const DELIMITER_HOME: u64 = REMAINING_HOME + QWORD_BYTES;
+const XOR_OUT_HOME: u64 = DELIMITER_HOME + QWORD_BYTES;
+const COUNT_HOME: u64 = XOR_OUT_HOME + QWORD_BYTES;
+const XOR_HOME: u64 = COUNT_HOME + QWORD_BYTES;
+const VECTOR_XOR_HOME: u64 = XOR_HOME + QWORD_BYTES;
+const FRAME_BYTES: u64 = VECTOR_XOR_HOME + CHUNK_BYTES;
+const BYTE_COMPARE_EQUAL: u64 = BYTE_BITS | (EQUAL << VECTOR_CONDITION_SHIFT);
+
+enum Block: _ {
+    Entry = 0,
+    VectorCheck = 1,
+    VectorChunk = 2,
+    ReduceXor = 3,
+    ScalarCheck = 4,
+    ScalarByte = 5,
+    Finish = 6,
+}
+
+struct Scanner {
+    words: ChunkSeq[u64],
+}
+
+impl Scanner {
+    fn emit(inout self, op: u64, left: u64, right: u64, extra: u64) -> u64 {
+        let id = wrapping_add(
+            ARG_COUNT,
+            wrapping_sub(self.words.len(), HEADER_WORDS) / RECORD_WORDS
+        );
+        self.words.push(op);
+        self.words.push(left);
+        self.words.push(right);
+        self.words.push(extra);
+        id
+    }
+
+    fn block(inout self, label: u64) {
+        let home = if label == Block::Entry {
+            wrapping_add(SCAN_SLOT, 1)
+        } else {
+            0
+        };
+        let _ = self.emit(BLOCK_LABEL, label, home, RESULT_COUNT);
+    }
+
+    fn jump(inout self, target: u64) {
+        let _ = self.emit(JUMP_LABEL, target, 0, 0);
+    }
+
+    fn branch(inout self, flag: u64, yes: u64, no: u64) {
+        let _ = self.emit(BRANCH_BLOCK, flag, no, 0);
+        self.jump(yes);
+    }
+
+    fn load(inout self, home: u64) -> u64 {
+        self.emit(STACK_LOAD, SCAN_SLOT, home, QWORD_BITS)
+    }
+
+    fn store(inout self, home: u64, value: u64) {
+        let _ = self.emit(STACK_STORE_QWORD, value, SCAN_SLOT, home);
+    }
+
+    fn accumulator_address(inout self) -> u64 {
+        self.emit(STACK_ADDRESS, SCAN_SLOT, VECTOR_XOR_HOME, 0)
+    }
+
+    fn advance(inout self, input: u64, width: u64) {
+        let shifted = self.emit(ADD_IMMEDIATE, input, width, QWORD_BITS);
+        let remaining = self.load(REMAINING_HOME);
+        let reduced = self.emit(SUB_IMMEDIATE, remaining, width, QWORD_BITS);
+        self.store(INPUT_HOME, shifted);
+        self.store(REMAINING_HOME, reduced);
+    }
+
+    fn add_matches(inout self, matches: u64) {
+        let prior = self.load(COUNT_HOME);
+        let count = self.emit(ADD, prior, matches, QWORD_BITS);
+        self.store(COUNT_HOME, count);
+    }
+}
+
+// The block program; `windows` selects the Windows x64 calling convention.
+fn scanner_words(windows: bool) -> ChunkSeq[u64] {
+    let mut scan = Scanner { words: ChunkSeq::new[u64]() };
+    scan.words.push(
+        if windows {
+            ARG_COUNT | WINDOWS_ABI
+        } else {
+            ARG_COUNT
+        }
+    );
+    scan.words.push(NO_VALUE);
+    let _ = scan.emit(STACK_SLOT, FRAME_BYTES, CHUNK_BYTES, 0);
+    scan.block(Block::Entry);
+    scan.store(INPUT_HOME, INPUT_ARG);
+    scan.store(REMAINING_HOME, LENGTH_ARG);
+    scan.store(DELIMITER_HOME, DELIMITER_ARG);
+    scan.store(XOR_OUT_HOME, XOR_OUT_ARG);
+    let zero = scan.emit(CONSTANT, 0, 0, 0);
+    scan.store(COUNT_HOME, zero);
+    let address = scan.accumulator_address();
+    let vector_zero = scan.emit(VECTOR_CONSTANT, 0, 0, 0);
+    let _ = scan.emit(VECTOR_STORE, address, vector_zero, 0);
+    scan.jump(Block::VectorCheck);
+
+    scan.block(Block::VectorCheck);
+    let remaining = scan.load(REMAINING_HOME);
+    let enough = scan.emit(COMPARE_IMMEDIATE, remaining, CHUNK_BYTES, UNSIGNED_GREATER_EQUAL);
+    scan.branch(enough, Block::VectorChunk, Block::ReduceXor);
+
+    scan.block(Block::VectorChunk);
+    let input = scan.load(INPUT_HOME);
+    let bytes = scan.emit(VECTOR_LOAD, input, 0, 0);
+    let delimiter = scan.load(DELIMITER_HOME);
+    let needle = scan.emit(VECTOR_SPLAT, delimiter, 0, BYTE_BITS);
+    let equal = scan.emit(VECTOR_INTEGER_COMPARE, bytes, needle, BYTE_COMPARE_EQUAL);
+    let mask = scan.emit(VECTOR_HIGH_BITS, equal, 0, BYTE_BITS);
+    // The optional x86 POPCNT feature is outside Baseline128.
+    let matches = scan.emit(POPULATION_COUNT, mask, 0, DWORD_BITS);
+    scan.add_matches(matches);
+    let address = scan.accumulator_address();
+    let prior = scan.emit(VECTOR_LOAD, address, 0, 0);
+    let new_xor = scan.emit(VECTOR_XOR, prior, bytes, 0);
+    let _ = scan.emit(VECTOR_STORE, address, new_xor, 0);
+    scan.advance(input, CHUNK_BYTES);
+    scan.jump(Block::VectorCheck);
+
+    scan.block(Block::ReduceXor);
+    let address = scan.accumulator_address();
+    let vector = scan.emit(VECTOR_LOAD, address, 0, 0);
+    let low = scan.emit(VECTOR_EXTRACT, vector, 0, QWORD_BITS);
+    let high = scan.emit(VECTOR_EXTRACT, vector, 1, QWORD_BITS);
+    let mut folded = scan.emit(XOR, low, high, QWORD_BITS);
+    for width in [DWORD_BITS, WORD_BITS, BYTE_BITS] {
+        let upper = scan.emit(SHR, folded, width, QWORD_BITS);
+        folded = scan.emit(XOR, folded, upper, QWORD_BITS);
+    }
+    scan.store(XOR_HOME, folded);
+    scan.jump(Block::ScalarCheck);
+
+    scan.block(Block::ScalarCheck);
+    let remaining = scan.load(REMAINING_HOME);
+    scan.branch(remaining, Block::ScalarByte, Block::Finish);
+
+    scan.block(Block::ScalarByte);
+    let input = scan.load(INPUT_HOME);
+    let byte = scan.emit(LOAD, input, 0, BYTE_BITS);
+    let delimiter = scan.load(DELIMITER_HOME);
+    let equal = scan.emit(COMPARE_BYTE, byte, delimiter, EQUAL);
+    scan.add_matches(equal);
+    let prior = scan.load(XOR_HOME);
+    let xor = scan.emit(XOR, prior, byte, QWORD_BITS);
+    scan.store(XOR_HOME, xor);
+    scan.advance(input, 1);
+    scan.jump(Block::ScalarCheck);
+
+    scan.block(Block::Finish);
+    let output = scan.load(XOR_OUT_HOME);
+    let xor = scan.load(XOR_HOME);
+    let _ = scan.emit(STORE_BYTE, output, xor, 0);
+    let count = scan.load(COUNT_HOME);
+    let _ = scan.emit(BLOCK_RETURN, count, 0, 0);
+    scan.words
+}
+
+// The targets `scanner_code` encodes for, as the Rust crate numbers them.
+const TARGET_X86_64: u64 = 0;
+const TARGET_AARCH64: u64 = 1;
+const TARGET_X86_64_WINDOWS: u64 = 2;
+
+// The raw C ABI requires readable input for length bytes and a writable
+// xor_out. Full vector loads require at least 16 remaining bytes. An empty
+// answer declines the request (an unknown target or an encoder refusal).
+pub fn scanner_code(target: u64) -> ChunkSeq[u8] {
+    let words = scanner_words(target == TARGET_X86_64_WINDOWS);
+    let mut relocations = ChunkSeq::new[u64]();
+    if target == TARGET_AARCH64 {
+        return encode_leaf(in words.as_slice());
+    }
+    if target == TARGET_X86_64 {
+        return encode_block(in words.as_slice(), false, inout relocations);
+    }
+    if target == TARGET_X86_64_WINDOWS {
+        let mut unwind = ChunkSeq::new[u8]();
+        return encode_windows_function(in words.as_slice(), inout relocations, inout unwind);
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The relocatable Linux ELF object of the scanner for `aarch64` (nonzero)
+// or x86-64 (zero); empty when the encoder declines.
+pub fn scanner_object(aarch64: u64) -> ChunkSeq[u8] {
+    let target = if aarch64 != 0 {
+        TARGET_AARCH64
+    } else {
+        TARGET_X86_64
+    };
+    let code = scanner_code(target);
+    if code.len() == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let relocations = ChunkSeq::new[u64]();
+    let mut object = text_object(aarch64 != 0);
+    if !object.add_function(
+        in code.as_slice(),
+        in SCANNER_SYMBOL.as_bytes(),
+        in relocations.as_slice(),
+        true
+    ) {
+        return ChunkSeq::new[u8]();
+    }
+    object.write()
+}

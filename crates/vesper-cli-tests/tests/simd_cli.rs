@@ -100,7 +100,12 @@ fn streamed_native_results_match_scalar_reference_at_chunk_and_vector_boundaries
             assert_eq!(value["code"]["profile"], "baseline128");
             assert_eq!(value["code"]["vector_bits"], 128);
             assert_eq!(value["code"]["tail_strategy"], "scalar-checked-remainder");
-            assert!(value["code"]["codegen_settings"].as_array().unwrap().len() > 10);
+            assert!(
+                !value["code"]["codegen_settings"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
             assert_eq!(fs::read(f.0.join("input")).unwrap(), bytes);
         }
     }

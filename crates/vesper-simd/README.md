@@ -1,7 +1,7 @@
 # Vesper SIMD scanner milestone
 
 This library implements the delimiter-count and XOR example from [manuscript §13](../../docs/manuscript/README.md)
-using real Cranelift machine code. Its safe Rust entry accepts `&[u8]` and
+using real machine code from the Vesper native backend (no Cranelift). Its safe Rust entry accepts `&[u8]` and
 returns `ScanResult { matches: u64, xor: u8 }`.
 
 ```rust
@@ -16,14 +16,18 @@ assert_eq!(result.matches, 2);
 # }
 ```
 
-With the `vesper-port` feature, the Vesper port in `vesper/` (#1969) builds the
-scanner and makes the profile decisions instead. The crate lends its JIT or
-object module to the port through `vesper-cranelift-sys`, and the port builds
-the same function through `@vesper/cranelift`. The tests check that its CLIF
-text and object bytes equal the Rust builder's. The same feature runs the scalar
-arm of every `vvec` operation (`vesper/src/vvec.ves`) in Vesper, on lane and
-mask buffers lent in place; the SVE and RVV arms stay Rust `asm!`. The Rust code
-stays the default until the port is the only build.
+The scanner is the Vesper native backend's encoding of one block program
+(`vesper/src/scanner.ves`, `@vesper/simd`). The crate embeds the resulting
+machine code and objects (`src/code/bytes.rs`, because the compiler's own build
+graph links a Rust seed copy that cannot call the port) and loads the host's
+code with `vesper-native-link`; there is no JIT compiler. The `vesper-port`
+tests check that the embedded bytes equal what the port encodes today:
+`VESPER_SIMD_BLESS=1 cargo test -p vesper-simd` rewrites them after a change to
+the program. The same feature runs the scalar arm of every `vvec` operation
+(`vesper/src/vvec.ves`) in Vesper, on lane and mask buffers lent in place; the
+SVE and RVV arms stay Rust `asm!`. The code is x86-64 System V, Windows x64
+and AArch64 (Linux, macOS). The tests run the Windows code on any x86-64 Unix
+host through `extern "win64"` and check that it keeps xmm6 through xmm15.
 
 `Baseline128Capability` has a private constructor and can be obtained only after
 runtime feature detection. On x86_64 detection checks SSE3, SSSE3, SSE4.1, and
@@ -36,7 +40,7 @@ The compiled loop loads a full 128-bit chunk only when its starting offset is
 below `len & !15`. It uses vector byte equality and vector XOR, with lane
 extraction for reductions; no POPCNT feature is assumed. Remainders use scalar
 loads individually guarded by `offset < len`. There is no speculative full-width
-load for a short tail and no alignment precondition. The JIT module remains
+load for a short tail and no alignment precondition. The executable mapping remains
 owned across calls and clones, and its executable memory is freed on the final
 drop, including cleanup after codegen errors. No executable pointer is exposed.
 
@@ -49,7 +53,7 @@ consumers must also bind implementation identity. The exported raw C ABI and
 foreign-caller obligations are documented on `ObjectArtifact`.
 
 `profile_support` and `compile_profile` reject Avx2, Avx512, Sve2, and Rvv1 with
-`UnsupportedProfile`, even on hardware that supports them: the Cranelift JIT and
+`UnsupportedProfile`, even on hardware that supports them: the scanner and
 object paths are Baseline128 only. Scalable vectors live in `vesper_simd::vvec`
 (below). This crate does not implement 256/512-bit fixed vectors,
 source-language `eff [Isa[P]]` typing or lowering, egglog vectorization, float
@@ -65,8 +69,8 @@ cargo run --manifest-path crates/vesper-simd/Cargo.toml --example emit_objects -
 ```
 
 The tests cover seeded differential results, all byte values and delimiters,
-every scalar tail, unaligned subslices, empty/large inputs, retained module
-lifetime after cloning, rejected profiles, simulated feature checks that cannot
+every scalar tail, unaligned subslices, empty/large inputs, retained code
+lifetime after cloning, embedded code equal to the Vesper backend's, rejected profiles, simulated feature checks that cannot
 mint capabilities, actual ELF architecture/symbols, and inaccessible guard pages
 on Unix. Native tests explicitly report unavailable Baseline128 hosts rather
 than executing unsupported instructions. AArch64 object generation is tested
@@ -75,9 +79,9 @@ on x86_64; AArch64 native Rust execution requires a separate target runner.
 ## Standalone native object emitter
 
 `@vesper/simd-native` builds the Baseline128 scanner with Vesper's machine
-encoder and ELF writer. It emits the same scanner symbol and C ABI for
-`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. The Rust API
-supplies CLIF metadata.
+encoder and ELF writer (the program is in `@vesper/simd`, the package the
+Rust crate's tests check its embedded code against). It emits the same scanner
+symbol and C ABI for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
 
 ```sh
 aspect bootstrap stage2 -- run bootstrap/stage2-seed/stage2.wasm crates/vesper-simd/modules/native /tmp/simd-native.wasm
