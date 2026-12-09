@@ -1,0 +1,283 @@
+// `vesper resolve --embed SCRIPT.ves` (`embed_lock` of src/packages/script.rs,
+// #6921): the script's loom fence rewritten with an inline lock, as the Rust
+// launcher writes it (`toml::to_string_pretty` of the frontmatter, each line
+// behind `//!`). Only the fences this port reads are written: an edition,
+// plain path dependencies, `[script]` and the lock; a script with no fence
+// gets the default one.
+use @vesper/driver::{script_tier_aot, script_tier_jit, script_tier_none, script_tier_sandbox};
+use self::frontmatter::{Front, bom_len, has_bom};
+use self::script_lock::{digest_of, field};
+
+const INNER_DOC_PREFIX: Str = "//!";
+const OPEN_FENCE: Str = "```loom";
+const CLOSE_FENCE: Str = "```";
+const EDITION_LINE: Str = "edition = \"2026\"";
+// `Script::ceiling` of a script that asks for nothing: the default set.
+const CEILING_LINES: Str = "capability_ceiling = [\n    \"Alloc\",\n    \"Fail\",\n    \"Ffi[StdEnv]\",\n    \"Ffi[StdFs]\",\n    \"Ffi[StdProcess]\",\n]";
+const DEPENDENCIES_EMPTY: Str = "[dependencies]";
+const DEPENDENCY_HEAD: Str = "[dependencies.\"";
+const LOCK_EMPTY: Str = "[lock]";
+const LOCK_HEAD: Str = "[lock.\"";
+const TABLE_TAIL: Str = "\"]";
+const VERSION_KEY: Str = "version = \"";
+const EFFECTS_LINE: Str = "effects = []";
+const OPTIONAL_LINE: Str = "optional = false";
+const FEATURES_LINE: Str = "features = []";
+const PATH_KEY: Str = "path = \"";
+const SCRIPT_TABLE: Str = "[script]";
+const TIER_KEY: Str = "tier = \"";
+const LOCK_INLINE: Str = "lock = \"inline\"";
+const SOURCE_KEY: Str = "source_blake3 = \"";
+const MIF_KEY: Str = "interface_mif = \"";
+const TIER_AOT: Str = "aot";
+const TIER_JIT: Str = "jit";
+const TIER_SANDBOX: Str = "sandbox";
+const QUOTE: u8 = 34;
+const LF: u8 = 10;
+const CR: u8 = 13;
+const SPACE: u8 = 32;
+const CARET: u8 = 94;
+const TILDE: u8 = 126;
+const EQUALS: u8 = 61;
+const NUL: u8 = 0;
+
+fn put(inout target: ChunkSeq[u8], in text: Str) {
+    target.extend(in text.as_bytes());
+}
+
+// `text` and a newline.
+fn line(inout body: ChunkSeq[u8], in text: Str) {
+    put(inout body, in text);
+    body.push(LF);
+}
+
+// `head`, `value` and `tail` as a line.
+fn quoted_line(inout body: ChunkSeq[u8], in head: Str, in value: Slice[u8], in tail: Str) {
+    put(inout body, in head);
+    body.extend(in value);
+    put(inout body, in tail);
+    body.push(LF);
+}
+
+// The start of each record of `records` (`fields` NUL-terminated fields
+// each), ordered by the first field.
+fn sorted_starts(in records: Slice[u8], fields: u64) -> ChunkSeq[u64] {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= records.len() {
+            break;
+        }
+        starts.push(at);
+        for _k in 0..fields {
+            let _skipped = field(in records, inout at);
+        }
+    }
+    let n = starts.len();
+    for i in 1..n {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let a = starts.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            let b = starts.try_get(j).unwrap_or(0);
+            if !before(in records, b, a) {
+                break;
+            }
+            let _x = starts.try_set(wrapping_sub(j, 1), b);
+            let _y = starts.try_set(j, a);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    starts
+}
+
+// Whether the first field at `a` orders before the one at `b`.
+fn before(in records: Slice[u8], a: u64, b: u64) -> bool {
+    let mut x = a;
+    let mut y = b;
+    let (a_start, a_end) = field(in records, inout x);
+    let (b_start, b_end) = field(in records, inout y);
+    let la = wrapping_sub(a_end, a_start);
+    let lb = wrapping_sub(b_end, b_start);
+    let m = if la < lb { la } else { lb };
+    for i in 0..m {
+        let p = records.try_get(wrapping_add(a_start, i)).unwrap_or(0);
+        let q = records.try_get(wrapping_add(b_start, i)).unwrap_or(0);
+        if p != q {
+            return p < q;
+        }
+    }
+    la < lb
+}
+
+// The version requirement as `VersionReq` displays it: a bare version gets
+// its caret.
+fn push_requirement(inout body: ChunkSeq[u8], in version: Slice[u8]) {
+    let c = version.try_get(0).unwrap_or(NUL);
+    if c != CARET && c != TILDE && c != EQUALS {
+        body.push(CARET);
+    }
+    body.extend(in version);
+}
+
+fn tier_text(tier: u64) -> Str {
+    if tier == script_tier_aot() {
+        TIER_AOT
+    } else if tier == script_tier_jit() {
+        TIER_JIT
+    } else {
+        TIER_SANDBOX
+    }
+}
+
+// The TOML of the embedded fence: `digests` (`name NUL hex NUL`) are the
+// closure's packages, `interfaces` (`name NUL mif NUL`) their interface
+// digests, empty for a script with no dependency.
+fn manifest_text(in front: Front, in digests: Slice[u8], in interfaces: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if front.has_edition || !front.explicit {
+        line(inout body, in EDITION_LINE);
+    }
+    if !front.explicit {
+        line(inout body, in CEILING_LINES);
+    }
+    if body.len() != 0 {
+        body.push(LF);
+    }
+    let deps = front.deps.as_slice();
+    if front.dep_count == 0 {
+        line(inout body, in DEPENDENCIES_EMPTY);
+    } else {
+        let order = sorted_starts(in deps, 3);
+        for k in 0..order.len() {
+            if k != 0 {
+                body.push(LF);
+            }
+            let mut at = order.try_get(k).unwrap_or(0);
+            let (name_start, name_end) = field(in deps, inout at);
+            let (version_start, version_end) = field(in deps, inout at);
+            let (path_start, path_end) = field(in deps, inout at);
+            quoted_line(
+                inout body,
+                in DEPENDENCY_HEAD,
+                in deps[name_start..name_end],
+                in TABLE_TAIL
+            );
+            put(inout body, in VERSION_KEY);
+            push_requirement(inout body, in deps[version_start..version_end]);
+            body.push(QUOTE);
+            body.push(LF);
+            line(inout body, in EFFECTS_LINE);
+            line(inout body, in OPTIONAL_LINE);
+            line(inout body, in FEATURES_LINE);
+            quoted_line(inout body, in PATH_KEY, in deps[path_start..path_end], in "\"");
+        }
+    }
+    body.push(LF);
+    line(inout body, in SCRIPT_TABLE);
+    if front.tier != script_tier_none() {
+        quoted_line(inout body, in TIER_KEY, in tier_text(front.tier).as_bytes(), in "\"");
+    }
+    line(inout body, in LOCK_INLINE);
+    if digests.len() == 0 {
+        body.push(LF);
+        line(inout body, in LOCK_EMPTY);
+    } else {
+        let order = sorted_starts(in digests, 2);
+        for k in 0..order.len() {
+            body.push(LF);
+            let mut at = order.try_get(k).unwrap_or(0);
+            let (name_start, name_end) = field(in digests, inout at);
+            let (hex_start, hex_end) = field(in digests, inout at);
+            quoted_line(inout body, in LOCK_HEAD, in digests[name_start..name_end], in TABLE_TAIL);
+            quoted_line(inout body, in SOURCE_KEY, in digests[hex_start..hex_end], in "\"");
+            let found = digest_of(in interfaces, in digests[name_start..name_end]);
+            if found.found {
+                quoted_line(inout body, in MIF_KEY, in interfaces[found.start..found.end], in "\"");
+            }
+        }
+    }
+    body
+}
+
+// The whole fence: `//! ```loom`, each line of `body` behind `//!`, the
+// closing fence, every line ending `eol`.
+fn fence_text(in body: Slice[u8], in eol: Slice[u8]) -> ChunkSeq[u8] {
+    let mut fence: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout fence, in INNER_DOC_PREFIX);
+    fence.push(SPACE);
+    put(inout fence, in OPEN_FENCE);
+    fence.extend(in eol);
+    let mut at: u64 = 0;
+    loop {
+        if at >= body.len() {
+            break;
+        }
+        let mut end = at;
+        loop {
+            if body.try_get(end).unwrap_or(LF) == LF {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        put(inout fence, in INNER_DOC_PREFIX);
+        if end > at {
+            fence.push(SPACE);
+            fence.extend(in body[at..end]);
+        }
+        fence.extend(in eol);
+        at = wrapping_add(end, 1);
+    }
+    put(inout fence, in INNER_DOC_PREFIX);
+    fence.push(SPACE);
+    put(inout fence, in CLOSE_FENCE);
+    fence.extend(in eol);
+    fence
+}
+
+// The line ending of the source's first line.
+fn line_ending(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut eol: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..source.len() {
+        if source.try_get(i).unwrap_or(0) == LF {
+            if i > 0 && source.try_get(wrapping_sub(i, 1)).unwrap_or(0) == CR {
+                eol.push(CR);
+            }
+            break;
+        }
+    }
+    eol.push(LF);
+    eol
+}
+
+// The source with its fence embedding the lock of `digests`/`interfaces`.
+pub fn embedded_source(
+    in source: Slice[u8],
+    in front: Front,
+    in digests: Slice[u8],
+    in interfaces: Slice[u8]
+) -> ChunkSeq[u8] {
+    let eol = line_ending(in source);
+    let body = manifest_text(in front, in digests, in interfaces);
+    let mut start = front.header_end;
+    let mut end = front.header_end;
+    if front.has_fence {
+        start = front.fence_start;
+        end = front.fence_end;
+    }
+    let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    result.extend(in source[0..start]);
+    let bom = if has_bom(in source) { bom_len() } else { 0 };
+    if !front.has_fence
+        && start > bom
+        && source.try_get(wrapping_sub(start, 1)).unwrap_or(LF) != LF
+    {
+        result.extend(in eol.as_slice());
+    }
+    let header = fence_text(in body.as_slice(), in eol.as_slice());
+    result.extend(in header.as_slice());
+    result.extend(in source[end..source.len()]);
+    result
+}

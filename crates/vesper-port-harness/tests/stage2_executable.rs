@@ -1165,6 +1165,106 @@ fn check_jit_source(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
+/// Scripts for `vesper resolve --embed` (#6921), run over the dependency
+/// packages of `SCRIPT_FIXTURES`: the fence the Rust launcher writes, byte
+/// for byte, for line endings, shebangs, doc headers, and dependency forms.
+const EMBED_FIXTURES: &[(&str, &[u8])] = &[
+    ("e_plain.ves", b"fn main() -> i64 { 7 }\n"),
+    (
+        "e_shebang.ves",
+        b"#!/usr/bin/env vesper\n// hi\nfn main() -> i64 { 7 }\n",
+    ),
+    ("e_doc.ves", b"//! A doc.\n\nfn main() -> i64 { 7 }\n"),
+    ("e_crlf.ves", b"fn main() -> i64 { 7 }\r\n"),
+    ("e_bom.ves", b"\xef\xbb\xbffn main() -> i64 { 7 }\n"),
+    ("e_nonl.ves", b"//! A doc.\nfn main() -> i64 { 7 }\n"),
+    (
+        "e_edition.ves",
+        b"//! ```loom\n//! edition = \"2026\"\n//! # comment\n//! [script]\n//! tier = \"jit\"\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_aot.ves",
+        b"#!/usr/bin/env vesper\n//! ```loom\n//! [script]\n//! tier = \"aot\"\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_dep.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "e_dep_crlf.ves",
+        b"//! ```loom\r\n//! [dependencies]\r\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\r\n//! ```\r\nuse @x/one::{one};\r\nfn main() -> i64 { one() }\r\n",
+    ),
+    (
+        "e_rich.ves",
+        b"//! Rich.\n//! ```loom\n//! [dependencies]\n//! \"@x/rich\" = { version = \"~0.1\", path = \"deps/lib3\" }\n//! \"@x/one\" = { version = \"=0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/rich::{origin, Point, Shape, size, clamp};\nuse @x/one::{one};\nfn main() -> i64 { wrapping_add(wrapping_add(size(Shape::Box(origin(), Point { x: 3, y: 4 })), clamp(100, 0, 30)), one()) }\n",
+    ),
+];
+/// Fewest embed cases (each run twice: the second must change nothing) that
+/// must be answered rather than declined.
+const EMBED_MIN_COMPARED: usize = 10;
+
+/// `vesper resolve --embed SCRIPT.ves`: the native Rust-free `vesper`
+/// rewrites each script as the Rust compiler does (a decline is skipped).
+fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
+    let make = |name: &str| {
+        let dir = scratch.join(name);
+        for (file, text) in SCRIPT_FIXTURES.iter().chain(EMBED_FIXTURES) {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    };
+    let (ours_dir, theirs_dir) = (make("embed-ours"), make("embed-theirs"));
+    let mut compared = 0;
+    for (name, _) in EMBED_FIXTURES {
+        for round in 0..2 {
+            let args = ["resolve", "--embed", name];
+            let ours = run(Command::new(exe).args(args).current_dir(&ours_dir)).unwrap();
+            if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+                // The default fence of a script with none carries a ceiling,
+                // which a second pass declines.
+                break;
+            }
+            let theirs = run(Command::new(compiler).args(args).current_dir(&theirs_dir)).unwrap();
+            assert_eq!(
+                (ours.status.code(), &ours.stdout, &ours.stderr),
+                (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+                "vesper resolve --embed {name} (round {round}) answers differently"
+            );
+            assert_eq!(
+                std::fs::read(ours_dir.join(name)).unwrap(),
+                std::fs::read(theirs_dir.join(name)).unwrap(),
+                "vesper resolve --embed {name} (round {round}) writes a different script"
+            );
+            if round == 0 {
+                compared += 1;
+            }
+        }
+    }
+    for args in [
+        &["resolve", "--embed"][..],
+        &["resolve", "--embed", "missing.ves"],
+        &["resolve", "--embed", "e_plain.ves", "extra"],
+    ] {
+        let ours = run(Command::new(exe).args(args).current_dir(&ours_dir)).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(Command::new(compiler).args(args).current_dir(&theirs_dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {args:?} answers differently"
+        );
+    }
+    assert!(
+        compared >= EMBED_MIN_COMPARED,
+        "only {compared} of {} embed scripts ran in the Rust-free vesper",
+        EMBED_FIXTURES.len()
+    );
+}
+
 /// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
 /// native Rust-free `vesper` answers as the Rust compiler does; the sandbox,
 /// manifest and dependency forms decline and are skipped.
@@ -1315,6 +1415,7 @@ fn stage2_builds_the_rust_free_vesper() {
         );
     }
     check_script(&exe, &compiler, scratch);
+    check_embed(&exe, &compiler, scratch);
     check_jit_source(&exe, &compiler, scratch);
     let hello = fixtures().join("hello");
     for command in ["check", "run", "jit"] {

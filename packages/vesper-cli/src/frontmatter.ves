@@ -118,6 +118,16 @@ pub struct Front {
     // flag mif NUL` (flag `1` when `interface_mif` is given, else `0`).
     pub lock_count: u64,
     pub locks: ChunkSeq[u8],
+    // Whether the fence gave a `capability_ceiling` or `forbid_unsafe_ffi`
+    // (`resolve --embed` writes neither back).
+    pub has_ceiling: bool,
+    pub has_forbid: bool,
+    // The byte range of the whole fence (its lines, newlines included), and
+    // where the `//!` header ends.
+    pub has_fence: bool,
+    pub fence_start: u64,
+    pub fence_end: u64,
+    pub header_end: u64,
 }
 
 pub fn front_new(kind: u64) -> Front {
@@ -135,6 +145,12 @@ pub fn front_new(kind: u64) -> Front {
         lock_name: ChunkSeq::new[u8](),
         lock_count: 0,
         locks: ChunkSeq::new[u8](),
+        has_ceiling: false,
+        has_forbid: false,
+        has_fence: false,
+        fence_start: 0,
+        fence_end: 0,
+        header_end: 0,
     }
 }
 
@@ -147,6 +163,10 @@ fn fault(in text: Slice[u8]) -> Front {
     f.message.extend(in INVALID_PACKAGE.as_bytes());
     f.message.extend(in text);
     f
+}
+
+pub fn has_bom(in source: Slice[u8]) -> bool {
+    starts_with(in source, in UTF8_BOM)
 }
 
 pub fn bom_len() -> u64 {
@@ -324,6 +344,9 @@ pub fn read_front(in source: Slice[u8]) -> Front {
     let mut has_body = false;
     let mut open = false;
     let mut pos = start;
+    let mut fence_start: u64 = 0;
+    let mut fence_end: u64 = 0;
+    let mut has_fence = false;
     loop {
         if pos >= source.len() || !starts_with(in source[pos..source.len()], in INNER_DOC_PREFIX) {
             break;
@@ -357,8 +380,11 @@ pub fn read_front(in source: Slice[u8]) -> Front {
             }
             open = true;
             has_body = true;
+            fence_start = pos;
         } else if open && eq(in line, in CLOSE_FENCE) {
             open = false;
+            has_fence = true;
+            fence_end = end;
         } else if open {
             body.extend(in doc);
             body.push(LF);
@@ -374,9 +400,16 @@ pub fn read_front(in source: Slice[u8]) -> Front {
         return declined();
     }
     if !has_body {
-        return front_new(front_none());
+        let mut none = front_new(front_none());
+        none.header_end = pos;
+        return none;
     }
-    manifest(in body.as_slice())
+    let mut f = manifest(in body.as_slice());
+    f.has_fence = has_fence;
+    f.fence_start = fence_start;
+    f.fence_end = fence_end;
+    f.header_end = pos;
+    f
 }
 
 // How many values the table `id` holds (`none` for a value that is not a
@@ -422,6 +455,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_CEILING) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
+            f.has_ceiling = true;
             let names = match d.array_values(id) {
                 Option::Some(v) => v,
                 Option::None => return declined(),
@@ -438,6 +472,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_FORBID_UNSAFE_FFI) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
+            f.has_forbid = true;
             match d.boolean(id) {
                 Option::Some(_) => (),
                 Option::None => return declined(),

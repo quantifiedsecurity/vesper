@@ -35,17 +35,19 @@ use self::frontmatter::{
     trim, valid_utf8
 };
 use self::script_deps::{plain_graph, scratch_manifest, script_directory};
+use self::script_embed::{embedded_source};
 use self::script_lock::{
     LockCheck, closure_digests, interface_deps, interface_digests, needs_digests, verify_lock
 };
 use @vesper/driver-front::load::{closure_inputs};
 use self::single::{package_new_with, package_remove, scratch_directory};
 use @vesper-std/env::{var_bytes};
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path};
 
 const COMMAND_RUN: Str = "run";
 const COMMAND_JIT: Str = "jit";
 const RESOLVE: Str = "resolve";
+const EMBED_USAGE: Str = "usage: vesper resolve --embed SCRIPT.ves";
 const EMBED_FLAG: Str = "--embed";
 const SCRIPT_EXTENSION: Str = ".ves";
 const SHEBANG: Str = "#!";
@@ -263,7 +265,11 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
     if eq(in name, in RESOLVE) && n > 1 {
         let second = arg_bytes_at(in args, 1);
         if eq(in second.as_slice(), in EMBED_FLAG) {
-            return Launched::LaunchDeclined;
+            if n != 3 {
+                return Launched::LaunchStatus(wrapping_u64(error(in EMBED_USAGE.as_bytes())));
+            }
+            let target = arg_bytes_at(in args, 2);
+            return resolve_embed(in target.as_slice());
         }
     }
     let direct_tier = eq(in name, in TIER_AOT)
@@ -732,4 +738,221 @@ fn exit_status(in answer: Slice[u8]) -> Option[u64] {
         v = wrapping_sub(0, v);
     }
     Option::Some(v & EXIT_STATUS_MASK)
+}
+
+// `vesper resolve --embed PATH`: the script's fence rewritten with the lock
+// of its dependency closure (script_embed.ves). Scripts this port does not
+// resolve (a ceiling, `--sandbox`, anything the loader would diagnose) are
+// declined.
+fn resolve_embed(in path: Slice[u8]) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let failure = read_failure(in path);
+    if failure != 0 {
+        return io_failed(in path, failure);
+    }
+    let bytes = handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if !valid_utf8(in bytes.as_slice()) {
+        return Launched::LaunchDeclined;
+    }
+    let front = read_front(in bytes.as_slice());
+    if front.kind == front_declined() || front.kind == front_error() {
+        return Launched::LaunchDeclined;
+    }
+    if may_have_script_syntax(in bytes.as_slice())
+        || front.has_ceiling
+        || front.has_forbid
+        || front.tier == script_tier_sandbox()
+    {
+        return Launched::LaunchDeclined;
+    }
+    if front.has_edition && !eq(in front.edition.as_slice(), in EDITION) {
+        return Launched::LaunchDeclined;
+    }
+    let mut digests: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut interfaces: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let resolved = if front.dep_count != 0 {
+        embed_inputs_with_dependencies(
+            in path,
+            bytes.as_slice(),
+            in front,
+            inout digests,
+            inout interfaces
+        )
+    } else {
+        embed_inputs_pure(in path, in bytes.as_slice())
+    };
+    if !resolved {
+        return Launched::LaunchDeclined;
+    }
+    let output = embedded_source(
+        in bytes.as_slice(),
+        in front,
+        in digests.as_slice(),
+        in interfaces.as_slice()
+    );
+    if same_text(in output.as_slice(), in bytes.as_slice()) {
+        return Launched::LaunchStatus(0);
+    }
+    let written = handle Fail[IoError] in {
+        write_path(in path, in output.as_slice());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if written != 0 {
+        return io_failed(in path, written);
+    }
+    Launched::LaunchStatus(0)
+}
+
+fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// A script with no dependency: its front end parses and checks clean.
+fn embed_inputs_pure(
+    in path: Slice[u8],
+    in source: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in path);
+    args_push(inout front_args, in FRONT_FUEL_OPTION.as_bytes());
+    args_push(inout front_args, in SCRIPT_FUEL.as_bytes());
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return false;
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return false;
+    }
+    let clean = embed_session_clean(inout s, in o, in path, in source);
+    dh_close(inout s);
+    clean
+}
+
+fn embed_session_clean(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8],
+    in source: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || package {
+        return false;
+    }
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in source);
+    dh_front_begin();
+    match parse_front(in copy, in path, false, false) {
+        FrontParse::ParsedClean(words) => {
+            if is_failure(dh_parsed(inout s, in words.as_slice(), in source)) {
+                return false;
+            }
+        },
+        _ => return false,
+    }
+    check(inout s) == 0
+}
+
+// A script with path dependencies: the scratch package's closure digests and
+// the script world's interface digests, the package checked clean.
+fn embed_inputs_with_dependencies(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in front: Front,
+    inout digests: ChunkSeq[u8],
+    inout interfaces: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let records = front.deps.as_slice();
+    let base = match script_directory(in path) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    if !plain_graph(in base.as_slice(), in records) {
+        return false;
+    }
+    let manifest = scratch_manifest(in base.as_slice(), in records);
+    let scratch = scratch_directory();
+    let root = match package_new_with(in scratch.as_slice(), in manifest.as_slice(), in source) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let got = embed_package_inputs(in root.as_slice(), inout digests, inout interfaces);
+    package_remove(in root.as_slice());
+    got
+}
+
+fn embed_package_inputs(
+    in root: Slice[u8],
+    inout digests: ChunkSeq[u8],
+    inout interfaces: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in root);
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return false;
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return false;
+    }
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || !package {
+        dh_close(inout s);
+        return false;
+    }
+    let mut reader = host_session_new();
+    let inputs = match closure_inputs(inout reader, in root) {
+        Option::Some(i) => i,
+        Option::None => {
+            dh_close(inout reader);
+            dh_close(inout s);
+            return false;
+        },
+    };
+    dh_close(inout reader);
+    let found = match closure_digests(in inputs.as_slice()) {
+        Option::Some(d) => d,
+        Option::None => {
+            dh_close(inout s);
+            return false;
+        },
+    };
+    let deps = interface_deps(in found.as_slice());
+    let projections = match dh_interface_projections(in s, in SCRIPT_PACKAGE, in deps.as_slice()) {
+        Option::Some(p) => p,
+        Option::None => {
+            dh_close(inout s);
+            return false;
+        },
+    };
+    let clean = check(inout s) == 0;
+    dh_close(inout s);
+    if !clean {
+        return false;
+    }
+    digests.extend(in found.as_slice());
+    interfaces.extend(in interface_digests(in projections.as_slice()).as_slice());
+    true
 }
