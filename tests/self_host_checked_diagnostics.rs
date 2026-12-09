@@ -6779,6 +6779,33 @@ fn main() -> u64 {
     fill(v, 1);
     v.len()
 }",
+    "linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    let mut slot = Ticket { id: 1 };
+    let fresh = Ticket { id: 2 };
+    let old = replace(inout slot, fresh);
+    let Ticket { id } = old;
+    let Ticket { id: other } = slot;
+    id +% other
+}",
+    "fn main() -> u64 {
+    let mut a = 1;
+    let mut b = 2;
+    swap(inout a, inout b);
+    a +% b
+}",
+    "fn main() -> u64 {
+    let mut text = String::new();
+    let fresh = String::new();
+    let old = replace(inout text, fresh);
+    old.len()
+}",
+    "fn take(inout slot: String, sink fresh: String) -> String { replace(inout slot, fresh) }
+fn main() -> u64 {
+    let mut text = String::new();
+    let old = take(inout text, String::new());
+    old.len()
+}",
 ];
 
 #[test]
