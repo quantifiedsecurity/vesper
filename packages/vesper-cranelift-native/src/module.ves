@@ -1,0 +1,1026 @@
+// `@vesper/cranelift`'s Module, Data and Object in Vesper (SH7 step 3 of
+// #2216, claim #6824): signatures, declarations, defined functions and
+// data, and `finish`, which writes a Linux ELF relocatable object through
+// the backend's serializer (`x86_64_elf_object`, `aarch64_elf_object`).
+//
+// A function is defined from a finished `Builder`: its machine words and
+// the backend's relocation packet come from `encode_hosted` (encode.ves),
+// and the packet's records become object relocations the way
+// `decode_machine_code` and `src/native_elf.rs` make them in the Rust
+// compiler. Data is placed by what it needs: read-only bytes in .rodata
+// (.data.rel.ro when they hold addresses), writable bytes in .data and
+// zero-filled writable data in .bss.
+//
+// The object is not Cranelift's byte for byte (SH7 is a different
+// backend); its gate is that linked programs behave the same.
+//
+// Mach-O and COFF objects are later slices of #6824.
+
+use @vesper/native-backend::{aarch64_elf_object, x86_64_elf_object};
+use self::builder::{Builder, new_builder};
+use self::encode::{encode_hosted};
+use self::func::{AbiParam, NONE, SigData, n32, w};
+use self::machine::{Decls, Target};
+
+// `@vesper/cranelift`'s `linkage_*`.
+pub const LINKAGE_IMPORT: u32 = 0;
+pub const LINKAGE_LOCAL: u32 = 1;
+pub const LINKAGE_PREEMPTIBLE: u32 = 2;
+pub const LINKAGE_HIDDEN: u32 = 3;
+pub const LINKAGE_EXPORT: u32 = 4;
+
+// The backend's request tags (modules/native_backend/src/elf.ves).
+const SECTION_TEXT: u64 = 0;
+const SECTION_RODATA: u64 = 1;
+const SECTION_RELRO: u64 = 2;
+const SECTION_DATA: u64 = 3;
+const SECTION_BSS: u64 = 4;
+const SECTION_COUNT: u64 = 5;
+const SYMBOL_LOCAL: u64 = 0;
+const SYMBOL_EXPORT: u64 = 1;
+const SYMBOL_UNDEFINED: u64 = 2;
+const SYMBOL_HIDDEN: u64 = 3;
+const SYMBOL_FILE: u64 = 4;
+const SYMBOL_WEAK_DEFINED: u64 = 5;
+const NO_SECTION: u64 = 18446744073709551615;
+// The relocation kinds of the request: x86-64 tags, then the AArch64 ELF
+// numbers.
+const REL_ABS64: u64 = 1;
+const REL_PC32: u64 = 2;
+const REL_PLT32: u64 = 3;
+const REL_GOTPCREL: u64 = 4;
+const R_AARCH64_ABS64: u64 = 257;
+const R_AARCH64_CALL26: u64 = 283;
+const R_AARCH64_ADR_GOT_PAGE: u64 = 311;
+const R_AARCH64_LD64_GOT_LO12_NC: u64 = 312;
+// The packet's relocation kinds (modules/native_backend/src/scalar.ves and
+// aarch64.ves).
+const PACKET_PLT_CALL: u64 = 0;
+const PACKET_RELATIVE_DATA: u64 = 1;
+const PACKET_GOT_DATA: u64 = 2;
+const PACKET_PLT_LIBCALL: u64 = 3;
+const PACKET_ARM64_CALL: u64 = 4;
+const PACKET_ARM64_LIBCALL: u64 = 5;
+const PACKET_ARM64_GOT_PAGE: u64 = 6;
+const PACKET_ARM64_GOT_LOAD: u64 = 7;
+const PACKET_ARM64_FUNCTION_GOT_PAGE: u64 = 8;
+const PACKET_ARM64_FUNCTION_GOT_LOAD: u64 = 9;
+const PACKET_X86_FUNCTION_GOT: u64 = 10;
+// The libcalls a packet names by number.
+const LIBCALL_MEMMOVE: u64 = 0;
+const LIBCALL_MEMCPY: u64 = 1;
+const LIBCALL_MEMSET: u64 = 2;
+const LIBCALL_COUNT: u64 = 3;
+// A rel32 field is patched relative to the end of its four bytes.
+const REL32_ADDEND: u64 = 18446744073709551612;
+const WORD_BYTES: u64 = 8;
+const RECORD_WORDS: u64 = 3;
+const RELOCATION_WORDS: u64 = 5;
+const SYMBOL_WORDS: u64 = 6;
+// The alignment of a function in .text.
+const X86_FUNCTION_ALIGNMENT: u64 = 16;
+const AARCH64_FUNCTION_ALIGNMENT: u64 = 4;
+
+// One parameter or return of a signature, in declaration order.
+copy struct SigItem {
+    sig: u32,
+    is_return: bool,
+    ty: u32,
+}
+
+copy struct FuncDecl {
+    name: u64,
+    name_len: u64,
+    linkage: u32,
+    sig: u32,
+    defined: bool,
+    // Where its code and its relocation records are, once defined.
+    code: u64,
+    code_len: u64,
+    reloc: u64,
+    relocs: u64,
+}
+
+copy struct DataDecl {
+    name: u64,
+    name_len: u64,
+    linkage: u32,
+    writable: bool,
+    defined: bool,
+    align: u64,
+    size: u64,
+    // Zero-filled: no bytes.
+    zero: bool,
+    bytes: u64,
+    reloc: u64,
+    relocs: u64,
+}
+
+// An address in a data object: at `offset`, the address of a function or
+// of a data object plus `addend`.
+copy struct DataReloc {
+    offset: u64,
+    to_function: bool,
+    target: u32,
+    addend: u64,
+}
+
+// `DataDescription`.
+pub struct Data {
+    bytes: ChunkSeq[u8],
+    zero: bool,
+    size: u64,
+    align: u64,
+    relocs: ChunkSeq[DataReloc],
+}
+
+pub fn data_new() -> Data {
+    Data {
+        bytes: ChunkSeq::new[u8](),
+        zero: false,
+        size: 0,
+        align: 1,
+        relocs: ChunkSeq::new[DataReloc]()
+    }
+}
+
+impl Data {
+    pub fn define(inout self, in bytes: Slice[u8]) {
+        self.bytes = ChunkSeq::new[u8]();
+        self.bytes.extend(in bytes);
+        self.zero = false;
+        self.size = bytes.len();
+    }
+    pub fn zeroinit(inout self, size: u64) {
+        self.bytes = ChunkSeq::new[u8]();
+        self.zero = true;
+        self.size = size;
+    }
+    pub fn set_align(inout self, align: u64) {
+        self.align = align;
+    }
+    pub fn func_addr(inout self, offset: u64, func: u32) {
+        self.relocs.push(DataReloc { offset: offset, to_function: true, target: func, addend: 0 });
+    }
+    pub fn data_addr(inout self, offset: u64, data: u32, addend: u64) {
+        self.relocs
+            .push(DataReloc { offset: offset, to_function: false, target: data, addend: addend });
+    }
+}
+
+pub struct Module {
+    aarch64: bool,
+    target: Target,
+    name: ChunkSeq[u8],
+    names: ChunkSeq[u8],
+    sig_cc: ChunkSeq[u32],
+    sigs: ChunkSeq[SigItem],
+    funcs: ChunkSeq[FuncDecl],
+    datas: ChunkSeq[DataDecl],
+    code: ChunkSeq[u8],
+    // (offset in its function, packet kind, target) per record.
+    func_relocs: ChunkSeq[u64],
+    data_bytes: ChunkSeq[u8],
+    data_relocs: ChunkSeq[DataReloc],
+    error: ChunkSeq[u8],
+}
+
+// A module for the target the bits of machine_cfg.ves name (TARGET_*):
+// the object file's name is `name`.
+pub fn module_new(in name: Slice[u8], target_bits: u64) -> Option[Module] {
+    let t = self::machine_cfg::target_flags(target_bits);
+    if t.aarch64 == t.x86 {
+        return Option::None;
+    }
+    let mut n = ChunkSeq::new[u8]();
+    n.extend(in name);
+    Option::Some(Module {
+        aarch64: t.aarch64,
+        target: t,
+        name: n,
+        names: ChunkSeq::new[u8](),
+        sig_cc: ChunkSeq::new[u32](),
+        sigs: ChunkSeq::new[SigItem](),
+        funcs: ChunkSeq::new[FuncDecl](),
+        datas: ChunkSeq::new[DataDecl](),
+        code: ChunkSeq::new[u8](),
+        func_relocs: ChunkSeq::new[u64](),
+        data_bytes: ChunkSeq::new[u8](),
+        data_relocs: ChunkSeq::new[DataReloc](),
+        error: ChunkSeq::new[u8]()
+    })
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return value;
+    }
+    let rest = value % align;
+    if rest == 0 {
+        return value;
+    }
+    wrapping_add(value, wrapping_sub(align, rest))
+}
+
+fn is_power_of_two(x: u64) -> bool {
+    x != 0 && (x & wrapping_sub(x, 1)) == 0
+}
+
+// What `finish` knows about the sections while it lays objects out: the
+// sizes and alignments of the five sections (.bss has no bytes), indexed by
+// the request's section number.
+struct Layout {
+    sizes: ChunkSeq[u64],
+    aligns: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+    rodata: ChunkSeq[u8],
+    relro: ChunkSeq[u8],
+    data: ChunkSeq[u8],
+}
+
+fn new_layout() -> Layout {
+    let mut sizes = ChunkSeq::new[u64]();
+    let mut aligns = ChunkSeq::new[u64]();
+    for s in 0..SECTION_COUNT {
+        sizes.push(0);
+        aligns.push(1);
+    }
+    Layout {
+        sizes: sizes,
+        aligns: aligns,
+        text: ChunkSeq::new[u8](),
+        rodata: ChunkSeq::new[u8](),
+        relro: ChunkSeq::new[u8](),
+        data: ChunkSeq::new[u8]()
+    }
+}
+
+fn push_zeros(inout bytes: ChunkSeq[u8], count: u64) {
+    let mut left = count;
+    loop {
+        if left == 0 {
+            break;
+        }
+        bytes.push(0);
+        left = wrapping_sub(left, 1);
+    }
+}
+
+impl Layout {
+    fn size(in self, section: u64) -> u64 {
+        self.sizes.try_get(section).unwrap_or(0)
+    }
+
+    fn align(in self, section: u64) -> u64 {
+        self.aligns.try_get(section).unwrap_or(1)
+    }
+
+    // Reserves `size` bytes aligned to `align` in `section` and returns their
+    // offset. The first `copied` bytes come from `source[from..]`, the rest are zeros;
+    // .bss keeps no bytes.
+    fn place(
+        inout self,
+        section: u64,
+        align: u64,
+        size: u64,
+        in source: Slice[u8],
+        from: u64,
+        copied: u64
+    ) -> u64 {
+        let used = self.size(section);
+        let at = align_up(used, align);
+        let pad = wrapping_sub(at, used);
+        let fill = wrapping_sub(size, copied);
+        let to = wrapping_add(from, copied);
+        if section == SECTION_TEXT {
+            push_zeros(inout self.text, pad);
+            self.text.extend(in source[from..to]);
+            push_zeros(inout self.text, fill);
+        } else if section == SECTION_RODATA {
+            push_zeros(inout self.rodata, pad);
+            self.rodata.extend(in source[from..to]);
+            push_zeros(inout self.rodata, fill);
+        } else if section == SECTION_RELRO {
+            push_zeros(inout self.relro, pad);
+            self.relro.extend(in source[from..to]);
+            push_zeros(inout self.relro, fill);
+        } else if section == SECTION_DATA {
+            push_zeros(inout self.data, pad);
+            self.data.extend(in source[from..to]);
+            push_zeros(inout self.data, fill);
+        }
+        self.sizes[? section] = wrapping_add(at, size);
+        if align > self.align(section) {
+            self.aligns[? section] = align;
+        }
+        at
+    }
+}
+
+// The wire kind of a symbol's linkage.
+fn symbol_kind(linkage: u32) -> u64 {
+    if linkage == LINKAGE_IMPORT {
+        SYMBOL_UNDEFINED
+    } else if linkage == LINKAGE_LOCAL {
+        SYMBOL_LOCAL
+    } else if linkage == LINKAGE_PREEMPTIBLE {
+        SYMBOL_WEAK_DEFINED
+    } else if linkage == LINKAGE_HIDDEN {
+        SYMBOL_HIDDEN
+    } else {
+        SYMBOL_EXPORT
+    }
+}
+
+// The section a defined data object goes to.
+fn data_section_of(d: DataDecl) -> u64 {
+    if d.zero && d.writable {
+        SECTION_BSS
+    } else if d.writable {
+        SECTION_DATA
+    } else if d.relocs != 0 {
+        SECTION_RELRO
+    } else {
+        SECTION_RODATA
+    }
+}
+
+fn push_symbol(
+    inout words: ChunkSeq[u64],
+    inout names: ChunkSeq[u8],
+    payload_size: u64,
+    in source: Slice[u8],
+    from: u64,
+    length: u64,
+    value: u64,
+    size: u64,
+    kind: u64,
+    section: u64
+) {
+    words.push(wrapping_add(payload_size, names.len()));
+    words.push(length);
+    words.push(value);
+    words.push(size);
+    words.push(kind);
+    words.push(section);
+    let to = wrapping_add(from, length);
+    names.extend(in source[from..to]);
+}
+
+impl Module {
+    pub fn error_text(in self) -> ChunkSeq[u8] {
+        let mut copy = ChunkSeq::new[u8]();
+        copy.extend(in self.error.as_slice());
+        copy
+    }
+
+    fn fail(inout self, in why: Str) {
+        if self.error.len() == 0 {
+            self.error.extend(in why.as_bytes());
+        }
+    }
+
+    pub fn sig_new(inout self, call_conv: u32) -> u32 {
+        let id = n32(self.sig_cc.len());
+        self.sig_cc.push(call_conv);
+        id
+    }
+
+    pub fn sig_param(inout self, sig: u32, ty: u32) -> bool {
+        if w(sig) >= self.sig_cc.len() {
+            return false;
+        }
+        self.sigs.push(SigItem { sig: sig, is_return: false, ty: ty });
+        true
+    }
+
+    pub fn sig_return(inout self, sig: u32, ty: u32) -> bool {
+        if w(sig) >= self.sig_cc.len() {
+            return false;
+        }
+        self.sigs.push(SigItem { sig: sig, is_return: true, ty: ty });
+        true
+    }
+
+    pub fn declare_function(inout self, in name: Slice[u8], linkage: u32, sig: u32) -> u32 {
+        if linkage > LINKAGE_EXPORT || w(sig) >= self.sig_cc.len() || name.len() == 0 {
+            self.fail("declare_function: bad linkage, signature or name");
+            return NONE;
+        }
+        let at = self.names.len();
+        self.names.extend(in name);
+        let id = n32(self.funcs.len());
+        self.funcs.push(FuncDecl {
+            name: at,
+            name_len: name.len(),
+            linkage: linkage,
+            sig: sig,
+            defined: false,
+            code: 0,
+            code_len: 0,
+            reloc: 0,
+            relocs: 0
+        });
+        id
+    }
+
+    pub fn declare_data(
+        inout self,
+        in name: Slice[u8],
+        linkage: u32,
+        writable: bool,
+        tls: bool
+    ) -> u32 {
+        if tls || linkage > LINKAGE_EXPORT || name.len() == 0 {
+            self.fail("declare_data: bad linkage or name, or thread-local data");
+            return NONE;
+        }
+        let at = self.names.len();
+        self.names.extend(in name);
+        let id = n32(self.datas.len());
+        self.datas.push(DataDecl {
+            name: at,
+            name_len: name.len(),
+            linkage: linkage,
+            writable: writable,
+            defined: false,
+            align: 1,
+            size: 0,
+            zero: false,
+            bytes: 0,
+            reloc: 0,
+            relocs: 0
+        });
+        id
+    }
+
+    // The signature's parameters then its returns in one list, as
+    // `new_builder` takes them, and the `SigData` that indexes it.
+    fn abi_of(in self, sig: u32) -> (SigData, ChunkSeq[AbiParam]) {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        for item in self.sigs.as_slice() {
+            if item.sig == sig && !item.is_return {
+                abi.push(AbiParam { ty: item.ty, ext: 0 });
+            }
+        }
+        let params = abi.len();
+        for item in self.sigs.as_slice() {
+            if item.sig == sig && item.is_return {
+                abi.push(AbiParam { ty: item.ty, ext: 0 });
+            }
+        }
+        let cc = self.sig_cc.try_get(w(sig)).unwrap_or(0);
+        let returns = wrapping_sub(abi.len(), params);
+        let data = SigData { cc: cc, p0: 0, pn: n32(params), r0: n32(params), rn: n32(returns) };
+        (data, abi)
+    }
+
+    // A builder for a function of signature `sig`.
+    pub fn builder_for(in self, sig: u32) -> Option[Builder] {
+        if w(sig) >= self.sig_cc.len() {
+            return Option::None;
+        }
+        let (data, abi) = self.abi_of(sig);
+        Option::Some(new_builder(data, in abi.as_slice()))
+    }
+
+    // Imports the declared function `func` into `b`.
+    pub fn import_function(in self, inout b: Builder, func: u32) -> u32 {
+        let decl = match self.funcs.try_get(w(func)) {
+            Option::Some(d) => d,
+            Option::None => return NONE,
+        };
+        let (data, abi) = self.abi_of(decl.sig);
+        let split = w(data.pn);
+        let end = wrapping_add(split, w(data.rn));
+        let all = abi.as_slice();
+        let local = decl.linkage != LINKAGE_IMPORT;
+        b.import_function(func, data.cc, in all[0..split], in all[split..end], local)
+    }
+
+    // The declarations the lowering needs: how many functions there are, and
+    // which data objects bind locally.
+    fn decls(in self) -> Decls {
+        let mut local = ChunkSeq::new[u8]();
+        for d in self.datas.as_slice() {
+            local.push(
+                if d.linkage == LINKAGE_LOCAL || d.linkage == LINKAGE_HIDDEN {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+        Decls { present: true, functions: self.funcs.len(), data_local: local }
+    }
+
+    // Defines `func` from the finished builder `b`: false (and `error_text`)
+    // when the backend declines the function.
+    pub fn define_function(inout self, func: u32, sink b: Builder) -> bool {
+        let decl = match self.funcs.try_get(w(func)) {
+            Option::Some(d) => d,
+            Option::None => {
+                self.fail("define_function: unknown function");
+                return false;
+            },
+        };
+        if decl.defined || decl.linkage == LINKAGE_IMPORT {
+            self.fail("define_function: function already defined, or imported");
+            return false;
+        }
+        let function = b.into_func();
+        let packet = encode_hosted(in function, self.target, in self.decls());
+        let bytes = packet.as_slice();
+        let length = bytes.try_read_u64_le(0).unwrap_or(0);
+        let records_at = wrapping_add(WORD_BYTES, length);
+        let record_bytes = RECORD_WORDS * WORD_BYTES;
+        if length == 0
+            || records_at > bytes.len()
+            || wrapping_sub(bytes.len(), records_at) % record_bytes != 0
+        {
+            self.fail("define_function: the backend declined the function");
+            return false;
+        }
+        let code_at = self.code.len();
+        let code_start = WORD_BYTES;
+        self.code.extend(in bytes[code_start..records_at]);
+        let reloc_at = self.func_relocs.len();
+        let mut at = records_at;
+        loop {
+            if at >= bytes.len() {
+                break;
+            }
+            for k in 0..RECORD_WORDS {
+                let word_at = wrapping_add(at, wrapping_mul(k, WORD_BYTES));
+                self.func_relocs.push(bytes.try_read_u64_le(word_at).unwrap_or(0));
+            }
+            at = wrapping_add(at, record_bytes);
+        }
+        let mut d = decl;
+        d.defined = true;
+        d.code = code_at;
+        d.code_len = length;
+        d.reloc = reloc_at / RECORD_WORDS;
+        d.relocs = wrapping_sub(self.func_relocs.len(), reloc_at) / RECORD_WORDS;
+        self.funcs[? w(func)] = d;
+        true
+    }
+
+    pub fn define_data(inout self, data: u32, sink d: Data) -> bool {
+        let decl = match self.datas.try_get(w(data)) {
+            Option::Some(x) => x,
+            Option::None => {
+                self.fail("define_data: unknown data object");
+                return false;
+            },
+        };
+        if decl.defined || decl.linkage == LINKAGE_IMPORT || !is_power_of_two(d.align) {
+            self.fail("define_data: already defined, imported, or alignment not a power of two");
+            return false;
+        }
+        let bytes_at = self.data_bytes.len();
+        self.data_bytes.extend(in d.bytes.as_slice());
+        let reloc_at = self.data_relocs.len();
+        for r in d.relocs.as_slice() {
+            self.data_relocs.push(r);
+        }
+        let mut x = decl;
+        x.defined = true;
+        x.align = d.align;
+        x.size = d.size;
+        x.zero = d.zero;
+        x.bytes = bytes_at;
+        x.reloc = reloc_at;
+        x.relocs = d.relocs.len();
+        self.datas[? w(data)] = x;
+        true
+    }
+
+    // The ELF object: empty (and `error_text`) when a declaration is not
+    // defined or the backend declines the request.
+    pub fn finish(sink self) -> ChunkSeq[u8] {
+        let nfuncs = self.funcs.len();
+        let ndatas = self.datas.len();
+        // Symbols: the file, the functions, the data objects, then the
+        // libcalls the code names (first use first).
+        let data_base = wrapping_add(1, nfuncs);
+        let libcall_base = wrapping_add(data_base, ndatas);
+        let mut libcall_index = ChunkSeq::new[u64]();
+        for k in 0..LIBCALL_COUNT {
+            libcall_index.push(NO_SECTION);
+        }
+        let mut libcalls_used = 0;
+        for f in self.funcs.as_slice() {
+            if f.linkage != LINKAGE_IMPORT && !f.defined {
+                return ChunkSeq::new[u8]();
+            }
+            for r in 0..f.relocs {
+                let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
+                let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
+                let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
+                let named = kind == PACKET_PLT_LIBCALL || kind == PACKET_ARM64_LIBCALL;
+                if named
+                    && target < LIBCALL_COUNT
+                    && libcall_index.try_get(target).unwrap_or(0) == NO_SECTION
+                {
+                    libcall_index[? target] = wrapping_add(libcall_base, libcalls_used);
+                    libcalls_used = wrapping_add(libcalls_used, 1);
+                }
+            }
+        }
+        for d in self.datas.as_slice() {
+            if d.linkage != LINKAGE_IMPORT && !d.defined {
+                return ChunkSeq::new[u8]();
+            }
+        }
+        let function_alignment = if self.aarch64 {
+            AARCH64_FUNCTION_ALIGNMENT
+        } else {
+            X86_FUNCTION_ALIGNMENT
+        };
+        // Where each function and data object landed.
+        let mut layout = new_layout();
+        let mut func_at = ChunkSeq::new[u64]();
+        for f in self.funcs.as_slice() {
+            if f.linkage == LINKAGE_IMPORT {
+                func_at.push(0);
+            } else {
+                let code = self.code.as_slice();
+                func_at.push(
+                    layout.place(
+                        SECTION_TEXT,
+                        function_alignment,
+                        f.code_len,
+                        in code,
+                        f.code,
+                        f.code_len
+                    )
+                );
+            }
+        }
+        let mut data_section = ChunkSeq::new[u64]();
+        let mut data_at = ChunkSeq::new[u64]();
+        for d in self.datas.as_slice() {
+            if d.linkage == LINKAGE_IMPORT {
+                data_section.push(NO_SECTION);
+                data_at.push(0);
+            } else {
+                let section = data_section_of(d);
+                let source = self.data_bytes.as_slice();
+                let copied = if d.zero { 0 } else { d.size };
+                data_section.push(section);
+                data_at.push(layout.place(section, d.align, d.size, in source, d.bytes, copied));
+            }
+        }
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        for s in 0..SECTION_COUNT {
+            let size = layout.size(s);
+            words.push(size);
+            words.push(
+                if size == 0 && s != SECTION_TEXT {
+                    0
+                } else {
+                    layout.align(s)
+                }
+            );
+        }
+        let mut payload = ChunkSeq::new[u8]();
+        payload.extend(in layout.text.as_slice());
+        payload.extend(in layout.rodata.as_slice());
+        payload.extend(in layout.relro.as_slice());
+        payload.extend(in layout.data.as_slice());
+        // The symbol names follow the payload.
+        let payload_size = payload.len();
+        let mut names = ChunkSeq::new[u8]();
+        let mut count = 1;
+        push_symbol(
+            inout words,
+            inout names,
+            payload_size,
+            in self.name.as_slice(),
+            0,
+            self.name.len(),
+            0,
+            0,
+            SYMBOL_FILE,
+            NO_SECTION
+        );
+        let mut i = 0;
+        for f in self.funcs.as_slice() {
+            let imported = f.linkage == LINKAGE_IMPORT;
+            let value = if imported {
+                0
+            } else {
+                func_at.try_get(i).unwrap_or(0)
+            };
+            let size = if imported { 0 } else { f.code_len };
+            let section = if imported { NO_SECTION } else { SECTION_TEXT };
+            push_symbol(
+                inout words,
+                inout names,
+                payload_size,
+                in self.names.as_slice(),
+                f.name,
+                f.name_len,
+                value,
+                size,
+                symbol_kind(f.linkage),
+                section
+            );
+            count = wrapping_add(count, 1);
+            i = wrapping_add(i, 1);
+        }
+        let mut j = 0;
+        for d in self.datas.as_slice() {
+            let imported = d.linkage == LINKAGE_IMPORT;
+            let value = if imported {
+                0
+            } else {
+                data_at.try_get(j).unwrap_or(0)
+            };
+            let size = if imported { 0 } else { d.size };
+            let section = data_section.try_get(j).unwrap_or(NO_SECTION);
+            push_symbol(
+                inout words,
+                inout names,
+                payload_size,
+                in self.names.as_slice(),
+                d.name,
+                d.name_len,
+                value,
+                size,
+                symbol_kind(d.linkage),
+                section
+            );
+            count = wrapping_add(count, 1);
+            j = wrapping_add(j, 1);
+        }
+        for k in 0..LIBCALL_COUNT {
+            if libcall_index.try_get(k).unwrap_or(NO_SECTION) != NO_SECTION {
+                let name = if k == LIBCALL_MEMMOVE {
+                    "memmove"
+                } else if k == LIBCALL_MEMCPY {
+                    "memcpy"
+                } else {
+                    "memset"
+                };
+                push_symbol(
+                    inout words,
+                    inout names,
+                    payload_size,
+                    in name.as_bytes(),
+                    0,
+                    name.as_bytes().len(),
+                    0,
+                    0,
+                    SYMBOL_UNDEFINED,
+                    NO_SECTION
+                );
+                count = wrapping_add(count, 1);
+            }
+        }
+        words[? 0] = count;
+        // Relocations: code first, then the addresses in data.
+        let symbol_end = wrapping_add(libcall_base, LIBCALL_COUNT);
+        let mut at_function = 0;
+        for f in self.funcs.as_slice() {
+            for r in 0..f.relocs {
+                let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
+                let offset = self.func_relocs.try_get(at).unwrap_or(0);
+                let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
+                let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
+                let function_symbol = wrapping_add(1, target);
+                let data_symbol = wrapping_add(data_base, target);
+                let libcall_symbol = libcall_index.try_get(target).unwrap_or(NO_SECTION);
+                let mut symbol = function_symbol;
+                let mut wire = 0;
+                let mut addend = 0;
+                if self.aarch64 {
+                    if kind == PACKET_ARM64_CALL {
+                        wire = R_AARCH64_CALL26;
+                    } else if kind == PACKET_ARM64_LIBCALL {
+                        wire = R_AARCH64_CALL26;
+                        symbol = libcall_symbol;
+                    } else if kind == PACKET_ARM64_GOT_PAGE {
+                        wire = R_AARCH64_ADR_GOT_PAGE;
+                        symbol = data_symbol;
+                    } else if kind == PACKET_ARM64_GOT_LOAD {
+                        wire = R_AARCH64_LD64_GOT_LO12_NC;
+                        symbol = data_symbol;
+                    } else if kind == PACKET_ARM64_FUNCTION_GOT_PAGE {
+                        wire = R_AARCH64_ADR_GOT_PAGE;
+                    } else if kind == PACKET_ARM64_FUNCTION_GOT_LOAD {
+                        wire = R_AARCH64_LD64_GOT_LO12_NC;
+                    }
+                } else {
+                    addend = REL32_ADDEND;
+                    if kind == PACKET_PLT_CALL {
+                        wire = REL_PLT32;
+                    } else if kind == PACKET_PLT_LIBCALL {
+                        wire = REL_PLT32;
+                        symbol = libcall_symbol;
+                    } else if kind == PACKET_RELATIVE_DATA {
+                        wire = REL_PC32;
+                        symbol = data_symbol;
+                    } else if kind == PACKET_GOT_DATA {
+                        wire = REL_GOTPCREL;
+                        symbol = data_symbol;
+                    } else if kind == PACKET_X86_FUNCTION_GOT {
+                        wire = REL_GOTPCREL;
+                    }
+                }
+                if wire == 0 || symbol >= symbol_end {
+                    return ChunkSeq::new[u8]();
+                }
+                words.push(SECTION_TEXT);
+                words.push(wrapping_add(func_at.try_get(at_function).unwrap_or(0), offset));
+                words.push(symbol);
+                words.push(wire);
+                words.push(addend);
+            }
+            at_function = wrapping_add(at_function, 1);
+        }
+        let mut at_data = 0;
+        for d in self.datas.as_slice() {
+            for r in 0..d.relocs {
+                let reloc = match self.data_relocs.try_get(wrapping_add(d.reloc, r)) {
+                    Option::Some(x) => x,
+                    Option::None => return ChunkSeq::new[u8](),
+                };
+                let symbol = if reloc.to_function {
+                    wrapping_add(1, w(reloc.target))
+                } else {
+                    wrapping_add(data_base, w(reloc.target))
+                };
+                words.push(data_section.try_get(at_data).unwrap_or(NO_SECTION));
+                words.push(wrapping_add(data_at.try_get(at_data).unwrap_or(0), reloc.offset));
+                words.push(symbol);
+                words.push(
+                    if self.aarch64 {
+                        R_AARCH64_ABS64
+                    } else {
+                        REL_ABS64
+                    }
+                );
+                words.push(reloc.addend);
+            }
+            at_data = wrapping_add(at_data, 1);
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in payload.as_slice());
+        bytes.extend(in names.as_slice());
+        if self.aarch64 {
+            aarch64_elf_object(in words.as_slice(), in bytes.as_slice())
+        } else {
+            x86_64_elf_object(in words.as_slice(), in bytes.as_slice())
+        }
+    }
+}
+
+test {
+    use self::machine_cfg::{TARGET_AARCH64, TARGET_HARDWARE_FAULTS, TARGET_X86};
+    use self::machine::{CC_SYSTEM_V};
+    use self::types::{TY_I64};
+
+    // `\x7fELF`, little-endian.
+    const ELF_MAGIC: u64 = 1179403647;
+    const LOW_32: u64 = 4294967295;
+    const E_MACHINE_OFFSET: u64 = 16;
+    const E_MACHINE_SHIFT: u32 = 16;
+    const LOW_16: u64 = 65535;
+    const EM_X86_64: u64 = 62;
+    const EM_AARCH64: u64 = 183;
+    const ANSWER: u64 = 42;
+    const MIN_OBJECT_BYTES: u64 = 64;
+
+    fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() > hay.len() {
+            return false;
+        }
+        let last = wrapping_sub(hay.len(), needle.len());
+        for start in 0..=last {
+            let mut same = true;
+            for k in 0..needle.len() {
+                if hay.try_get(wrapping_add(start, k)) != needle.try_get(k) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return true;
+            }
+        }
+        false
+    }
+
+    // `answer` returns 42 and `caller` calls it; a read-only table, a
+    // table of function addresses and a zero-filled counter go with them.
+    fn object_of(bits: u64) -> ChunkSeq[u8] {
+        let mut m = match module_new(in "t".as_bytes(), bits) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = m.sig_new(CC_SYSTEM_V);
+        let _ = m.sig_return(sig, TY_I64);
+        let answer = m.declare_function(in "answer".as_bytes(), LINKAGE_EXPORT, sig);
+        let caller = m.declare_function(in "caller".as_bytes(), LINKAGE_EXPORT, sig);
+        let table = m.declare_data(in "table".as_bytes(), LINKAGE_EXPORT, false, false);
+        let counter = m.declare_data(in "counter".as_bytes(), LINKAGE_LOCAL, true, false);
+        let mut t = data_new();
+        let mut word = ChunkSeq::new[u8]();
+        for k in 0..WORD_BYTES {
+            word.push(0);
+        }
+        t.define(in word.as_slice());
+        t.set_align(WORD_BYTES);
+        t.func_addr(0, answer);
+        if !m.define_data(table, sink t) {
+            return ChunkSeq::new[u8]();
+        }
+        let mut c = data_new();
+        c.zeroinit(WORD_BYTES);
+        c.set_align(WORD_BYTES);
+        if !m.define_data(counter, sink c) {
+            return ChunkSeq::new[u8]();
+        }
+        let mut a = match m.builder_for(sig) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let entry = a.create_block();
+        a.switch_to_block(entry);
+        let mut values = ChunkSeq::new[u32]();
+        values.push(a.iconst(TY_I64, ANSWER));
+        a.return_(in values.as_slice());
+        a.seal_all_blocks();
+        if !a.finalize() || !m.define_function(answer, sink a) {
+            return ChunkSeq::new[u8]();
+        }
+        let mut b = match m.builder_for(sig) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let callee = m.import_function(inout b, answer);
+        let start = b.create_block();
+        b.switch_to_block(start);
+        let no_arguments = ChunkSeq::new[u32]();
+        if b.call(callee, in no_arguments.as_slice()) != 1 {
+            return ChunkSeq::new[u8]();
+        }
+        let mut results = ChunkSeq::new[u32]();
+        results.push(b.inst_result(0));
+        b.return_(in results.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() || !m.define_function(caller, sink b) {
+            return ChunkSeq::new[u8]();
+        }
+        m.finish()
+    }
+
+    fn machine_of(in object: ChunkSeq[u8]) -> u64 {
+        let head = object.as_slice().try_read_u64_le(E_MACHINE_OFFSET).unwrap_or(0);
+        wrapping_shr_u64(head, E_MACHINE_SHIFT) & LOW_16
+    }
+
+    fn is_elf(in object: ChunkSeq[u8]) -> bool {
+        object.len() >= MIN_OBJECT_BYTES
+            && object.as_slice().try_read_u64_le(0).unwrap_or(0) & LOW_32 == ELF_MAGIC
+    }
+
+    fn test_x86_64_object_is_an_elf_with_its_symbols() -> bool {
+        let object = object_of(TARGET_X86 | TARGET_HARDWARE_FAULTS);
+        is_elf(in object)
+            && machine_of(in object) == EM_X86_64
+            && contains(in object.as_slice(), in "answer".as_bytes())
+            && contains(in object.as_slice(), in "caller".as_bytes())
+            && contains(in object.as_slice(), in "table".as_bytes())
+            && contains(in object.as_slice(), in "counter".as_bytes())
+    }
+
+    fn test_aarch64_object_is_an_elf_with_its_symbols() -> bool {
+        let object = object_of(TARGET_AARCH64 | TARGET_HARDWARE_FAULTS);
+        is_elf(in object)
+            && machine_of(in object) == EM_AARCH64
+            && contains(in object.as_slice(), in "answer".as_bytes())
+            && contains(in object.as_slice(), in "caller".as_bytes())
+    }
+
+    fn test_an_undefined_function_fails_the_object() -> bool {
+        let mut m = match module_new(in "t".as_bytes(), TARGET_X86) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = m.sig_new(CC_SYSTEM_V);
+        let _ = m.declare_function(in "never_defined".as_bytes(), LINKAGE_EXPORT, sig);
+        let object = m.finish();
+        object.len() == 0
+    }
+
+    fn test_a_module_needs_one_architecture() -> bool {
+        match module_new(in "t".as_bytes(), 0) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}
