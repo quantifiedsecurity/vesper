@@ -1,0 +1,487 @@
+// The script frontmatter (`Frontmatter::read` of src/packages/script.rs,
+// #6624): the loom fence in a script's leading `//!` header, its TOML body
+// and the keys a dependency-free script can use. `read_front` answers the
+// fence's own errors in Rust's words; a manifest that needs the dependency
+// graph, a lock, or the TOML schema's own error wording is a decline.
+use @vesper/driver::{eq, script_tier_aot, script_tier_jit, script_tier_none, script_tier_sandbox};
+use @vesper-std/toml::{Doc, parse};
+
+const UTF8_BOM: Str = "\u{feff}";
+const SHEBANG: Str = "#!";
+const INNER_DOC_PREFIX: Str = "//!";
+const MANIFEST_FENCE: Str = "```loom";
+const CLOSE_FENCE: Str = "```";
+const FENCE_MARKER: Str = "```";
+// A fence error is `E0115: ...` (`INVALID_PACKAGE`).
+const INVALID_PACKAGE: Str = "E0115: ";
+const DUPLICATE_FENCE: Str = "duplicate loom fence";
+const UNTERMINATED_FENCE: Str = "unterminated loom fence";
+const KEY_EDITION: Str = "edition";
+const KEY_CEILING: Str = "capability_ceiling";
+const KEY_FORBID_UNSAFE_FFI: Str = "forbid_unsafe_ffi";
+const KEY_DEPENDENCIES: Str = "dependencies";
+const KEY_SCRIPT: Str = "script";
+const KEY_LOCK: Str = "lock";
+const KEY_TIER: Str = "tier";
+const TIER_AOT: Str = "aot";
+const TIER_JIT: Str = "jit";
+const TIER_SANDBOX: Str = "sandbox";
+const LF: u8 = 10;
+const CR: u8 = 13;
+const SPACE: u8 = 32;
+const ASCII_LIMIT: u8 = 128;
+// The UTF-8 lead and continuation byte ranges (RFC 3629).
+const CONT_LOW: u8 = 128;
+const CONT_HIGH: u8 = 191;
+const TWO_LOW: u8 = 194;
+const TWO_HIGH: u8 = 223;
+const E0: u8 = 224;
+const E0_SECOND_LOW: u8 = 160;
+const THREE_LOW: u8 = 225;
+const THREE_HIGH: u8 = 239;
+const ED: u8 = 237;
+const ED_SECOND_HIGH: u8 = 159;
+const F0: u8 = 240;
+const F0_SECOND_LOW: u8 = 144;
+const FOUR_LOW: u8 = 241;
+const FOUR_HIGH: u8 = 243;
+const F4: u8 = 244;
+const F4_SECOND_HIGH: u8 = 143;
+
+// `Front::kind`: no fence, a fence the launcher reads, an error in it, or
+// one this port leaves to the Rust launcher.
+pub fn front_none() -> u64 {
+    0
+}
+
+pub fn front_ok() -> u64 {
+    1
+}
+
+pub fn front_error() -> u64 {
+    2
+}
+
+pub fn front_declined() -> u64 {
+    3
+}
+
+pub struct Front {
+    pub kind: u64,
+    // The error's text, for `front_error`.
+    pub message: ChunkSeq[u8],
+    // Whether the source has a fence (`Frontmatter::explicit`).
+    pub explicit: bool,
+    // `script.tier` as a driver `script_tier_*` (none when absent).
+    pub tier: u64,
+    pub has_edition: bool,
+    pub edition: ChunkSeq[u8],
+    // The names in `capability_ceiling`.
+    pub ceiling_count: u64,
+}
+
+fn front_new(kind: u64) -> Front {
+    Front {
+        kind: kind,
+        message: ChunkSeq::new[u8](),
+        explicit: false,
+        tier: script_tier_none(),
+        has_edition: false,
+        edition: ChunkSeq::new[u8](),
+        ceiling_count: 0,
+    }
+}
+
+fn declined() -> Front {
+    front_new(front_declined())
+}
+
+fn fault(in text: Slice[u8]) -> Front {
+    let mut f = front_new(front_error());
+    f.message.extend(in INVALID_PACKAGE.as_bytes());
+    f.message.extend(in text);
+    f
+}
+
+pub fn bom_len() -> u64 {
+    UTF8_BOM.as_bytes().len()
+}
+
+pub fn starts_with(in s: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if s.len() < p.len() {
+        return false;
+    }
+    eq(in s[0..p.len()], in prefix)
+}
+
+pub fn contains(in s: Slice[u8], in needle: Str) -> bool {
+    let n = needle.as_bytes();
+    if n.len() > s.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    let last = wrapping_sub(s.len(), n.len());
+    loop {
+        if i > last {
+            return false;
+        }
+        if eq(in s[i..wrapping_add(i, n.len())], in needle) {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn white(c: u8) -> bool {
+    c == SPACE || (c >= 9 && c <= CR)
+}
+
+pub fn trim(in s: Slice[u8]) -> Slice[u8] {
+    let mut a: u64 = 0;
+    let mut b = s.len();
+    loop {
+        if a >= b || !white(s.try_get(a).unwrap_or(0)) {
+            break;
+        }
+        a = wrapping_add(a, 1);
+    }
+    loop {
+        if a >= b || !white(s.try_get(wrapping_sub(b, 1)).unwrap_or(0)) {
+            break;
+        }
+        b = wrapping_sub(b, 1);
+    }
+    s[a..b]
+}
+
+fn has_high_byte(in s: Slice[u8]) -> bool {
+    for i in 0..s.len() {
+        if s.try_get(i).unwrap_or(0) >= ASCII_LIMIT {
+            return true;
+        }
+    }
+    false
+}
+
+fn byte_in(in s: Slice[u8], i: u64, low: u8, high: u8) -> bool {
+    match s.try_get(i) {
+        Option::Some(c) => c >= low && c <= high,
+        Option::None => false,
+    }
+}
+
+// Whether `s` is UTF-8 text (what `fs::read_to_string` accepts).
+pub fn valid_utf8(in s: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i >= s.len() {
+            return true;
+        }
+        let c = s.try_get(i).unwrap_or(0);
+        if c < ASCII_LIMIT {
+            i = wrapping_add(i, 1);
+        } else if c >= TWO_LOW && c <= TWO_HIGH {
+            if !byte_in(in s, wrapping_add(i, 1), CONT_LOW, CONT_HIGH) {
+                return false;
+            }
+            i = wrapping_add(i, 2);
+        } else if c >= E0 && c <= THREE_HIGH {
+            let mut low = CONT_LOW;
+            let mut high = CONT_HIGH;
+            if c == E0 {
+                low = E0_SECOND_LOW;
+            }
+            if c == ED {
+                high = ED_SECOND_HIGH;
+            }
+            if !byte_in(in s, wrapping_add(i, 1), low, high)
+                || !byte_in(in s, wrapping_add(i, 2), CONT_LOW, CONT_HIGH)
+            {
+                return false;
+            }
+            i = wrapping_add(i, 3);
+        } else if c >= F0 && c <= F4 {
+            let mut low = CONT_LOW;
+            let mut high = CONT_HIGH;
+            if c == F0 {
+                low = F0_SECOND_LOW;
+            }
+            if c == F4 {
+                high = F4_SECOND_HIGH;
+            }
+            if !byte_in(in s, wrapping_add(i, 1), low, high)
+                || !byte_in(in s, wrapping_add(i, 2), CONT_LOW, CONT_HIGH)
+                || !byte_in(in s, wrapping_add(i, 3), CONT_LOW, CONT_HIGH)
+            {
+                return false;
+            }
+            i = wrapping_add(i, 4);
+        } else {
+            return false;
+        }
+    }
+}
+
+// `script_header_end`: where the contiguous `//!` header ends, or `none`
+// for a header this port does not read (a lone carriage return ends the
+// shebang line).
+fn header_start(in source: Slice[u8]) -> Option[u64] {
+    let mut at: u64 = 0;
+    if starts_with(in source, in UTF8_BOM) {
+        at = bom_len();
+    }
+    if !starts_with(in source[at..source.len()], in SHEBANG) {
+        return Option::Some(at);
+    }
+    let mut i = at;
+    loop {
+        if i >= source.len() {
+            return Option::None;
+        }
+        let c = source.try_get(i).unwrap_or(0);
+        if c == LF || c == CR {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if source.try_get(i).unwrap_or(0) == LF {
+        return Option::Some(wrapping_add(i, 1));
+    }
+    if source.try_get(wrapping_add(i, 1)).unwrap_or(0) == LF {
+        return Option::Some(wrapping_add(i, 2));
+    }
+    Option::None
+}
+
+// The end of the line that starts at `from`, its newline included.
+fn line_end(in source: Slice[u8], from: u64) -> u64 {
+    let mut end = from;
+    loop {
+        if end >= source.len() {
+            return end;
+        }
+        let c = source.try_get(end).unwrap_or(0);
+        end = wrapping_add(end, 1);
+        if c == LF {
+            return end;
+        }
+    }
+}
+
+pub fn read_front(in source: Slice[u8]) -> Front {
+    let start = match header_start(in source) {
+        Option::Some(at) => at,
+        Option::None => return declined(),
+    };
+    let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_body = false;
+    let mut open = false;
+    let mut pos = start;
+    loop {
+        if pos >= source.len() || !starts_with(in source[pos..source.len()], in INNER_DOC_PREFIX) {
+            break;
+        }
+        let end = line_end(in source, pos);
+        let mut text_end = end;
+        loop {
+            if text_end > pos
+                && (source.try_get(wrapping_sub(text_end, 1)).unwrap_or(0) == LF
+                    || source.try_get(wrapping_sub(text_end, 1)).unwrap_or(0) == CR)
+            {
+                text_end = wrapping_sub(text_end, 1);
+            } else {
+                break;
+            }
+        }
+        let mut doc_start = wrapping_add(pos, INNER_DOC_PREFIX.as_bytes().len());
+        if doc_start < text_end && source.try_get(doc_start).unwrap_or(0) == SPACE {
+            doc_start = wrapping_add(doc_start, 1);
+        }
+        let doc = source[doc_start..text_end];
+        // `trim` here is ASCII; a fence line with other whitespace is left
+        // to the Rust launcher.
+        if contains(in doc, in FENCE_MARKER) && has_high_byte(in doc) {
+            return declined();
+        }
+        let line = trim(in doc);
+        if eq(in line, in MANIFEST_FENCE) {
+            if has_body {
+                return fault(in DUPLICATE_FENCE.as_bytes());
+            }
+            open = true;
+            has_body = true;
+        } else if open && eq(in line, in CLOSE_FENCE) {
+            open = false;
+        } else if open {
+            body.extend(in doc);
+            body.push(LF);
+        }
+        pos = end;
+    }
+    if open {
+        return fault(in UNTERMINATED_FENCE.as_bytes());
+    }
+    // An inner doc comment after the header is an error whose line the
+    // lexer finds; any `//!` there is left to the Rust launcher.
+    if contains(in source[pos..source.len()], in INNER_DOC_PREFIX) {
+        return declined();
+    }
+    if !has_body {
+        return front_new(front_none());
+    }
+    manifest(in body.as_slice())
+}
+
+// How many values the table `id` holds (`none` for a value that is not a
+// table).
+fn table_len(in d: Doc, id: u32) -> Option[u64] {
+    match d.table_values(id) {
+        Option::Some(values) => Option::Some(values.len()),
+        Option::None => Option::None,
+    }
+}
+
+// A table that has no entries (`[dependencies]` of a script with none).
+fn empty_table(in d: Doc, id: u32) -> bool {
+    match table_len(in d, id) {
+        Option::Some(n) => n == 0,
+        Option::None => false,
+    }
+}
+
+fn manifest(in text: Slice[u8]) -> Front {
+    let d = parse(in text);
+    let root = match d.root_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            let message = d.error_text();
+            return fault(in message.as_slice());
+        },
+    };
+    let total = match table_len(in d, root) {
+        Option::Some(n) => n,
+        Option::None => return declined(),
+    };
+    let mut f = front_new(front_ok());
+    f.explicit = true;
+    // The keys read below must be every key there is: another is the Rust
+    // loader's own error.
+    let mut known: u64 = 0;
+    match d.field(root, KEY_EDITION) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            match d.string_bytes(id) {
+                Option::Some(v) => {
+                    f.has_edition = true;
+                    f.edition.extend(in v.as_slice());
+                },
+                Option::None => return declined(),
+            }
+        },
+        Option::None => (),
+    }
+    match d.field(root, KEY_CEILING) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            let names = match d.array_values(id) {
+                Option::Some(v) => v,
+                Option::None => return declined(),
+            };
+            for j in 0..names.len() {
+                if is_none_string(in d, names.get(j)) {
+                    return declined();
+                }
+            }
+            f.ceiling_count = names.len();
+        },
+        Option::None => (),
+    }
+    match d.field(root, KEY_FORBID_UNSAFE_FFI) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            match d.boolean(id) {
+                Option::Some(_) => (),
+                Option::None => return declined(),
+            }
+        },
+        Option::None => (),
+    }
+    match d.field(root, KEY_DEPENDENCIES) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            if !empty_table(in d, id) {
+                return declined();
+            }
+        },
+        Option::None => (),
+    }
+    match d.field(root, KEY_LOCK) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            if !empty_table(in d, id) {
+                return declined();
+            }
+        },
+        Option::None => (),
+    }
+    match d.field(root, KEY_SCRIPT) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            f.tier = script_options(in d, id);
+            if f.tier == DECLINED_TIER {
+                return declined();
+            }
+        },
+        Option::None => (),
+    }
+    if known != total {
+        return declined();
+    }
+    f
+}
+
+fn is_none_string(in d: Doc, id: u32) -> bool {
+    match d.string_bytes(id) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+// A value no driver tier takes: `[script]` holds more than a known tier.
+const DECLINED_TIER: u64 = 255;
+
+// The `[script]` table: only `tier = "aot" | "jit" | "sandbox"`.
+fn script_options(in d: Doc, id: u32) -> u64 {
+    let total = match table_len(in d, id) {
+        Option::Some(n) => n,
+        Option::None => return DECLINED_TIER,
+    };
+    let mut tier = script_tier_none();
+    match d.field(id, KEY_TIER) {
+        Option::Some(value) => {
+            if total != 1 {
+                return DECLINED_TIER;
+            }
+            let v = match d.string_bytes(value) {
+                Option::Some(v) => v,
+                Option::None => return DECLINED_TIER,
+            };
+            if eq(in v.as_slice(), in TIER_AOT) {
+                tier = script_tier_aot();
+            } else if eq(in v.as_slice(), in TIER_JIT) {
+                tier = script_tier_jit();
+            } else if eq(in v.as_slice(), in TIER_SANDBOX) {
+                tier = script_tier_sandbox();
+            } else {
+                return DECLINED_TIER;
+            }
+        },
+        Option::None => {
+            if total != 0 {
+                return DECLINED_TIER;
+            }
+        },
+    }
+    tier
+}

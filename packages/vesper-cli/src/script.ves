@@ -29,8 +29,12 @@ use @vesper/driver-front::host::{
 use @vesper/driver-front::world::{
     any_effects, function, is_none, main_result, param_count, world_of
 };
+use self::frontmatter::{
+    bom_len, contains, front_declined, front_error, front_none, read_front, starts_with, trim,
+    valid_utf8
+};
 use @vesper-std/env::{var_bytes};
-use @vesper-std/fs::{IoError, is_dir_path, read_path};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path};
 
 const COMMAND_RUN: Str = "run";
 const COMMAND_JIT: Str = "jit";
@@ -53,6 +57,12 @@ const MAIN_MISSING: Str = "missing main function";
 const MAIN_INVALID: Str = "script main must take no arguments and return an integer or Unit";
 const ENTRY: Str = "main";
 const ERROR_COLON: Str = ": ";
+const NOT_UTF8: Str = "stream did not contain valid UTF-8";
+const COMPANION_LOCK_SUFFIX: Str = ".lock";
+// The only script edition (`manifest.package.edition` of the script's
+// synthesized manifest) and the loader's error for another.
+const EDITION: Str = "2026";
+const UNSUPPORTED_EDITION: Str = "E0115: unsupported script edition ";
 // A script is not bounded by fuel (the JIT and AOT tiers have none): the
 // evaluator gets the most `--fuel` takes.
 const SCRIPT_FUEL: Str = "9223372036854775807";
@@ -80,38 +90,8 @@ const SYNTAX_STD_FS: Str = "@vesper-std/fs";
 const SYNTAX_STD_PROCESS: Str = "@vesper-std/process";
 const SYNTAX_MARKER_SCRIPT: Str = "@vesper-std/script";
 
-fn bom_len() -> u64 {
-    UTF8_BOM.as_bytes().len()
-}
-
 fn doc_prefix_len() -> u64 {
     INNER_DOC_PREFIX.as_bytes().len()
-}
-
-fn starts_with(in s: Slice[u8], in prefix: Str) -> bool {
-    let p = prefix.as_bytes();
-    if s.len() < p.len() {
-        return false;
-    }
-    eq(in s[0..p.len()], in prefix)
-}
-
-fn contains(in s: Slice[u8], in needle: Str) -> bool {
-    let n = needle.as_bytes();
-    if n.len() > s.len() {
-        return false;
-    }
-    let mut i: u64 = 0;
-    let last = wrapping_sub(s.len(), n.len());
-    loop {
-        if i > last {
-            return false;
-        }
-        if eq(in s[i..wrapping_add(i, n.len())], in needle) {
-            return true;
-        }
-        i = wrapping_add(i, 1);
-    }
 }
 
 fn ends_with_ignore_case(in s: Slice[u8], in suffix: Str) -> bool {
@@ -211,28 +191,6 @@ fn has_manifest_fence(in source: Slice[u8]) -> bool {
     }
 }
 
-fn trim(in s: Slice[u8]) -> Slice[u8] {
-    let mut a: u64 = 0;
-    let mut b = s.len();
-    loop {
-        if a >= b || !white(s.try_get(a).unwrap_or(0)) {
-            break;
-        }
-        a = wrapping_add(a, 1);
-    }
-    loop {
-        if a >= b || !white(s.try_get(wrapping_sub(b, 1)).unwrap_or(0)) {
-            break;
-        }
-        b = wrapping_sub(b, 1);
-    }
-    s[a..b]
-}
-
-fn white(c: u8) -> bool {
-    c == 32 || (c >= 9 && c <= 13)
-}
-
 // Whether the source may be scripting syntax the Rust launcher rewrites.
 fn may_have_script_syntax(in source: Slice[u8]) -> bool {
     contains(in source, in SYNTAX_COMMAND_TAG)
@@ -321,7 +279,7 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
                 tier = direct_tier_of(in name);
             }
         }
-        return run_script(in script_path.as_slice(), tier, false, false);
+        return run_script(in script_path.as_slice(), tier, false, false, false);
     }
     let cli_run = eq(in name, in COMMAND_RUN);
     let cli_jit = eq(in name, in COMMAND_JIT);
@@ -364,7 +322,13 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
     if cli_jit && tier == script_tier_none() {
         tier = script_tier_jit_value();
     }
-    run_script(in input.as_slice(), tier, o.script_grants || o.script_fuel, true)
+    run_script(
+        in input.as_slice(),
+        tier,
+        o.script_grants || o.script_fuel,
+        o.script_has_ceiling,
+        true
+    )
 }
 
 fn script_tier_jit_value() -> u64 {
@@ -392,6 +356,26 @@ fn read_failure(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
     }
 }
 
+// `PATH: text` as the launcher prints an error about the script.
+fn io_text_failed(
+    in path: Slice[u8],
+    in text: Slice[u8]
+) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ERROR_COLON.as_bytes());
+    message.extend(in text);
+    Launched::LaunchStatus(wrapping_u64(error(in message.as_slice())))
+}
+
+// Whether `PATH.lock`, the script's companion lock, is a file.
+fn has_companion_lock(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    lock.extend(in path);
+    lock.extend(in COMPANION_LOCK_SUFFIX.as_bytes());
+    is_file_path(in lock.as_slice())
+}
+
 fn io_failed(in path: Slice[u8], word: u64) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let reason = io_error_text(word);
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -407,6 +391,7 @@ fn run_script(
     in path: Slice[u8],
     tier: u64,
     grants: bool,
+    cli_ceiling: bool,
     launcher: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let failure = read_failure(in path);
@@ -419,19 +404,45 @@ fn run_script(
         return v => v,
         raise(_e, _) => ChunkSeq::new[u8](),
     };
-    // A loom manifest (dependencies, ceiling, lock, tier) is not read yet.
-    if has_manifest_fence(in bytes.as_slice()) || may_have_script_syntax(in bytes.as_slice()) {
+    if !valid_utf8(in bytes.as_slice()) {
+        return io_text_failed(in path, in NOT_UTF8.as_bytes());
+    }
+    let front = read_front(in bytes.as_slice());
+    if front.kind == front_declined() {
+        return Launched::LaunchDeclined;
+    }
+    if front.kind == front_error() {
+        return io_text_failed(in path, in front.message.as_slice());
+    }
+    // Scripting syntax, and a companion `PATH.lock` the loader would read,
+    // are not handled here.
+    if may_have_script_syntax(in bytes.as_slice()) || has_companion_lock(in path) {
         return Launched::LaunchDeclined;
     }
     let mut resolved = tier;
-    if resolved == script_tier_none() && agent_mode() {
-        resolved = script_tier_sandbox();
+    if resolved == script_tier_none() {
+        if agent_mode() {
+            resolved = script_tier_sandbox();
+        } else {
+            resolved = front.tier;
+        }
     }
     if resolved != script_tier_sandbox() && grants {
         return Launched::LaunchStatus(wrapping_u64(error(in GRANTS_NEED_SANDBOX.as_bytes())));
     }
     if resolved == script_tier_sandbox() {
         return Launched::LaunchDeclined;
+    }
+    // The manifest's ceiling against `--capability-ceiling`: its names are
+    // sorted and diffed by the Rust loader, so only the empty one is read.
+    if front.kind != front_none() && cli_ceiling && front.ceiling_count != 0 {
+        return Launched::LaunchDeclined;
+    }
+    if front.has_edition && !eq(in front.edition.as_slice(), in EDITION) {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in UNSUPPORTED_EDITION.as_bytes());
+        message.extend(in front.edition.as_slice());
+        return io_text_failed(in path, in message.as_slice());
     }
     run_pure(in path, bytes)
 }

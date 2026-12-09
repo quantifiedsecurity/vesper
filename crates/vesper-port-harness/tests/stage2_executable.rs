@@ -803,20 +803,75 @@ const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["
 /// What the Rust-free `vesper` prints for a command it does not answer yet.
 const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
 /// The least script cases that the Rust-free `vesper` must answer (not decline).
-const SCRIPT_MIN_COMPARED: usize = 12;
+const SCRIPT_MIN_COMPARED: usize = 28;
 /// Dependency-free scripts (#6624): exit status, output and the launcher's
 /// errors match the Rust compiler's.
-const SCRIPT_FIXTURES: &[(&str, &str)] = &[
-    ("seven.ves", "fn main() -> i64 { 7 }\n"),
-    ("wide.ves", "fn main() -> i64 { 300 }\n"),
+const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
+    ("seven.ves", b"fn main() -> i64 { 7 }\n"),
+    ("wide.ves", b"fn main() -> i64 { 300 }\n"),
     (
         "shebang.ves",
-        "#!/usr/bin/env -S vesper --jit\nfn main() -> i64 { 3 }\n",
+        b"#!/usr/bin/env -S vesper --jit\nfn main() -> i64 { 3 }\n",
     ),
-    ("unit.ves", "fn main() -> () { }\n"),
-    ("takes.ves", "fn main(x: i64) -> i64 { x }\n"),
-    ("nomain.ves", "fn helper() -> i64 { 1 }\n"),
-    ("broken.ves", "fn main( -> i64 { 1 }\n"),
+    ("unit.ves", b"fn main() -> () { }\n"),
+    ("takes.ves", b"fn main(x: i64) -> i64 { x }\n"),
+    ("nomain.ves", b"fn helper() -> i64 { 1 }\n"),
+    ("broken.ves", b"fn main( -> i64 { 1 }\n"),
+    // The loom fence (slice 2): the keys a dependency-free script uses...
+    (
+        "fence.ves",
+        b"//! ```loom\n//! edition = \"2026\"\n//! ```\nfn main() -> i64 { 5 }\n",
+    ),
+    (
+        "fence_jit.ves",
+        b"#!/usr/bin/env vesper\n//! ```loom\n//! [script]\n//! tier = \"jit\"\n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "fence_sandbox.ves",
+        b"//! ```loom\n//! [script]\n//! tier = \"sandbox\"\n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "fence_ceiling.ves",
+        b"//! ```loom\n//! capability_ceiling = [\"Alloc\"]\n//! ```\nfn main() -> i64 { 8 }\n",
+    ),
+    (
+        "fence_empty.ves",
+        b"//! ```loom\n//! capability_ceiling = []\n//! forbid_unsafe_ffi = true\n//! [dependencies]\n//! ```\nfn main() -> i64 { 9 }\n",
+    ),
+    (
+        "fence_crlf.ves",
+        b"//! ```loom\r\n//! edition = \"2026\"\r\n//! ```\r\nfn main() -> i64 { 3 }\r\n",
+    ),
+    // ...its errors, and what it leaves to the Rust launcher.
+    (
+        "fence_edition.ves",
+        b"//! ```loom\n//! edition = \"2025\"\n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "fence_open.ves",
+        b"//! ```loom\n//! edition = \"2026\"\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "fence_twice.ves",
+        b"//! ```loom\n//! ```\n//! ```loom\n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "fence_toml.ves",
+        b"//! ```loom\n//! edition = \n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "fence_unknown.ves",
+        b"//! ```loom\n//! bogus = 1\n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "fence_dependency.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/y\" = { path = \"y\" }\n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    ("doc_late.ves", b"fn main() -> i64 { 6 }\n//! late\n"),
+    ("doc_header.ves", b"//! plain header doc\nfn main() -> i64 { 4 }\n"),
+    ("not_utf8.ves", b"fn main() -> i64 { 6 }\n// \xff\n"),
+    ("lock.ves", b"fn main() -> i64 { 2 }\n"),
+    ("lock.ves.lock", b"x"),
 ];
 /// Launcher argument lists over `SCRIPT_FIXTURES`.
 const SCRIPT_CASES: &[&[&str]] = &[
@@ -843,6 +898,39 @@ const SCRIPT_CASES: &[&[&str]] = &[
     &["absent.ves"],
     &["run", "absent.ves"],
     &["--jit"],
+    &["fence.ves"],
+    &["fence_jit.ves"],
+    &["run", "fence_jit.ves"],
+    &["--aot", "fence_jit.ves"],
+    &["run", "--aot", "--fuel", "3", "fence_jit.ves"],
+    &["fence_sandbox.ves"],
+    &["fence_ceiling.ves"],
+    &[
+        "run",
+        "--jit",
+        "--capability-ceiling",
+        "Alloc",
+        "fence_ceiling.ves",
+    ],
+    &["fence_empty.ves"],
+    &[
+        "run",
+        "--jit",
+        "--capability-ceiling",
+        "Alloc",
+        "fence_empty.ves",
+    ],
+    &["fence_crlf.ves"],
+    &["fence_edition.ves"],
+    &["fence_open.ves"],
+    &["fence_twice.ves"],
+    &["fence_toml.ves"],
+    &["fence_unknown.ves"],
+    &["fence_dependency.ves"],
+    &["doc_late.ves"],
+    &["doc_header.ves"],
+    &["not_utf8.ves"],
+    &["lock.ves"],
 ];
 
 /// Sources for `vesper jit FILE` (#6757): `main` values of each kind, an entry
