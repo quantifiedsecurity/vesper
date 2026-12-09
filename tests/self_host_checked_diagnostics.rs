@@ -705,19 +705,28 @@ fn array_and_view_for_loops_match_rust_or_decline() {
     );
 }
 
-/// `for` over an integer place is Rust's E0213; the body is still checked.
+/// `for` over an integer, boolean, struct, string, option or mixed tuple
+/// place is Rust's E0213; the body is still checked.
 const NOT_ITERABLE_SOURCES: &[&str] = &[
     "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { t = wrapping_add(t, 1); } t }",
     "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { t = wrapping_add(t, x); } t }",
     "fn total() -> u64 { let n: u32 = 4; let mut t: u64 = 0; for _ in n { t = wrapping_add(t, 1); } t }",
     "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { let y: bool = x; } t }",
+    "fn total(flag: bool) -> u64 { let mut t: u64 = 0; for x in flag { t = wrapping_add(t, 1); } t }",
+    "struct P { a: u64 } fn total(p: P) -> u64 { let mut t: u64 = 0; for x in p { t = wrapping_add(t, 1); } t }",
+    "copy struct P { a: u64 } fn total(p: P) -> u64 { let mut t: u64 = 0; for x in p { t = wrapping_add(t, 1); } t }",
+    "fn total(s: String) -> u64 { let mut t: u64 = 0; for x in s { t = wrapping_add(t, 1); } t }",
+    "fn total(o: Option[u64]) -> u64 { let mut t: u64 = 0; for x in o { t = wrapping_add(t, 1); } t }",
+    "fn total() -> u64 { let pair = (1u64, true); let mut t: u64 = 0; for x in pair { t = wrapping_add(t, 1); } t }",
+    "struct P { a: u64 } fn total() -> u64 { let p = P { a: 3 }; let mut t: u64 = 0; for x in p { let y: bool = x; } t }",
+    "fn total() -> u64 { let t = 1u64; let mut n: u64 = 0; for x in 0..4 { for y in t { n = wrapping_add(n, x); } } n }",
 ];
 
 /// How many of `NOT_ITERABLE_SOURCES` answer with Rust's exact rows.
-const NOT_ITERABLE_MIN_MATCHED: usize = 4;
+const NOT_ITERABLE_MIN_MATCHED: usize = 11;
 
 #[test]
-fn integer_for_iterables_answer_e0213() {
+fn non_iterable_for_iterables_answer_e0213() {
     let mut tally = Tally::default();
     for (i, source) in NOT_ITERABLE_SOURCES.iter().enumerate() {
         tally.compare(&format!("not iterable {i}"), source);
