@@ -240,6 +240,7 @@ const PASS_INOUT: u8 = 1;
 // pass-mode mismatch (E0308): Rust's row for it comes first.
 const FROZEN_AFTER_MISMATCH: u64 = 1;
 const MISMATCH_CODE: Str = "E0308";
+const WITNESS_MESSAGE: Str = "an owned linear stream needs an exhaustion witness; iterate it with 'inout'";
 
 // The method separator of world function names (`Type::method`).
 const METHOD_SEPARATOR: Str = "::";
@@ -532,6 +533,52 @@ fn mismatch_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
         for k in 0..want.len() {
             if d.text.try_get(wrapping_add(row.code_a, k)).unwrap_or(0)
                 != want.try_get(k).unwrap_or(1)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether the typing rows are all E0302 rows of owned linear streams lacking
+// an exhaustion witness, inside the span of the one finding, that the stream
+// binding is never consumed (the loop does not consume it). Both come from
+// one function, the finding after the rows, as in Rust's evaluation order.
+fn witness_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    if d.rows.len() == 0 || unwinds.len() != 1 {
+        return false;
+    }
+    let want = UNCONSUMED_CODE.as_bytes();
+    let unwind = match unwinds.try_get(0) {
+        Option::Some(u) => u,
+        Option::None => return false,
+    };
+    if unwind.kind != FINDING_UNCONSUMED {
+        return false;
+    }
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows, i);
+        if row.start < unwind.start
+            || row.end > unwind.end
+            || wrapping_sub(row.code_b, row.code_a) != want.len()
+        {
+            return false;
+        }
+        for k in 0..want.len() {
+            if d.text.try_get(wrapping_add(row.code_a, k)).unwrap_or(0)
+                != want.try_get(k).unwrap_or(1)
+            {
+                return false;
+            }
+        }
+        let message = WITNESS_MESSAGE.as_bytes();
+        if wrapping_sub(row.msg_b, row.msg_a) != message.len() {
+            return false;
+        }
+        for k in 0..message.len() {
+            if d.text.try_get(wrapping_add(row.msg_a, k)).unwrap_or(0)
+                != message.try_get(k).unwrap_or(1)
             {
                 return false;
             }
@@ -3274,7 +3321,12 @@ fn checked_typed(
     // go where `check::check` writes them among core typing's.
     let mut placed_unwinds = false;
     let mut telemetry_module = false;
-    if !clean && found.len() == 0 && unwinds.len() != 0 && !mismatch_precedes(in d, in unwinds) {
+    if !clean
+        && found.len() == 0
+        && unwinds.len() != 0
+        && !mismatch_precedes(in d, in unwinds)
+        && !witness_precedes(in d, in unwinds)
+    {
         // The ownership walk runs separately from core typing. Mixed diagnostics
         // need their original evaluation order before the driver can print them.
         return reason_text(in REASON_UNWIND_ORDER);

@@ -769,6 +769,38 @@ fn linear_stream_without_witness_never_certifies() {
     assert_eq!(vesper(&inout), Answer::Declined(CERTIFIED.into()));
 }
 
+/// A by-value `for` over an owned linear stream without an exhaustion witness
+/// answers Rust's two rows: the witness E0302 at the iterable, then the
+/// stream left unconsumed. Each source must match Rust or decline.
+const WITNESS_ROW_SOURCES: &[&str] = &[
+    "fn run(sink s: Src) -> u64 { let mut t: u64 = 0; for x in s { t = wrapping_add(t, x); } t }",
+    "fn run(sink s: Src) -> u64 { let mut t: u64 = 0; for x in s { let y: bool = x; } t }",
+    "fn run() -> u64 { let s = Src { n: 1 }; let mut t: u64 = 0; for x in s { t = wrapping_add(t, x); } t }",
+    "fn run(sink s: Src) -> u64 { let mut t: u64 = 0; for x in s { t = wrapping_add(t, x); } for x in s { t = x; } t }",
+    "fn run(sink s: Src) -> u64 { let mut t: u64 = 0; for x in s { t = wrapping_add(t, x); break; } t }",
+    "fn run(sink s: Src) -> u64 { let mut t: u64 = 0; for x in s { t = wrapping_add(t, x); } t } fn other(sink s: Src) -> u64 { let mut t: u64 = 0; for x in s { t = x; } t }",
+];
+
+/// How many of `WITNESS_ROW_SOURCES` answer with Rust's exact rows.
+const WITNESS_ROW_MIN_MATCHED: usize = 5;
+
+#[test]
+fn linear_stream_without_witness_answers_rust_rows_or_declines() {
+    let mut tally = Tally::default();
+    for (i, body) in WITNESS_ROW_SOURCES.iter().enumerate() {
+        let source = format!("{WITNESS_PRELUDE}{body}");
+        tally.compare(&format!("witness row {i}"), &source);
+    }
+    tally.report("witness row sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= WITNESS_ROW_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// `for x in g.ops` over a field path of a binding: the field is iterated in
 /// place, and the body may touch other fields but not the iterated one.
 const FIELD_PLACE_PRELUDE: &str = "struct G { ops: ChunkSeq[u64], extra: ChunkSeq[u64], name: u64 }
