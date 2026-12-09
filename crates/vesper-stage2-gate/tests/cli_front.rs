@@ -261,6 +261,45 @@ const VERIFIED_FLAG_CASES: &[&[&str]] = &[
         "mips-unknown-linux-gnu",
     ],
 ];
+/// The sources `migrate --call-modes` rewrites (#6659): the corpus files that
+/// name plain call arguments, with their `inout` and `sink` markers removed,
+/// and the shapes of src/migrate_commands.rs' own tests.
+const CALL_MODE_SOURCES: &[&str] = &[
+    "linear struct Ticket { id: u64 }
+fn close(sink ticket: Ticket) -> u64 { let Ticket { id } = ticket; id }
+fn add(inout n: u64, sink delta: u64) { n = n +% delta; }
+fn main() -> u64 {
+    let mut n = 0;
+    let one = Ticket { id: 19 };
+    let two = 2;
+    add((n), two);
+    close(/* owned */ (one)) +% close(Ticket { id: 21 }) +% n
+}",
+    "linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    region r {
+        let checkpoint = r.checkpoint();
+        r.commit(checkpoint);
+        let old = r.checkpoint();
+        r.rewind(old);
+        let ticket = Ticket { id: 42 };
+        let boxed = r.box(ticket);
+        let Ticket { id } = r.take(boxed);
+        id
+    }
+}",
+    "linear struct Ticket { id: u64 }
+trait Redeem { fn redeem(sink self) -> u64; }
+impl Redeem for Ticket {
+    fn redeem(sink self) -> u64 { let Ticket { id } = self; id }
+}
+fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
+    "fn broken( {",
+    "fn bad() -> u64 { true }",
+];
+/// At least this many call-mode cases answer as the shipped compiler does and
+/// change their source (a decline is not counted).
+const MIN_CALL_MODE_REWRITES: usize = 20;
 /// The source a `forge` input case reads: a valid macro source, so only the
 /// input stages decide the answer.
 const FORGE_SOURCE: &str = "tests/fixtures/source_macros/keep.ves";
@@ -1013,6 +1052,125 @@ fn check_bpf_source(
     true
 }
 
+/// `source` with the `inout`/`sink` marker of each plain call argument
+/// removed: a name or field path after the keyword, then `,` or `)` (a
+/// parameter's `:` keeps its qualifier).
+fn without_markers(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let keyword = ["inout ", "sink "]
+            .into_iter()
+            .find(|k| source[at..].starts_with(k) && (at == 0 || !word(bytes[at - 1])));
+        if let Some(keyword) = keyword {
+            let mut end = at + keyword.len();
+            while end < bytes.len() && (word(bytes[end]) || bytes[end] == b'.') {
+                end += 1;
+            }
+            if end > at + keyword.len() && matches!(bytes.get(end), Some(b',' | b')')) {
+                at += keyword.len();
+                continue;
+            }
+        }
+        let ch = source[at..].chars().next().unwrap();
+        out.push(ch);
+        at += ch.len_utf8();
+    }
+    out
+}
+
+/// Whether `answer` is the hand-off of a declined `migrate`: the Rust-free
+/// `vesper` runs `vesper-migrate` for what it does not migrate yet, which the
+/// local harness cannot find.
+fn is_migrate_hand_off(answer: &Answer) -> bool {
+    String::from_utf8_lossy(&answer.stderr).contains("is provided by the `vesper-migrate` tool")
+}
+
+/// Whether `answer` is the Wasmtime host's refusal to replace a file: it
+/// cannot read a source's permissions, so a native build replaces the file
+/// (the migrated text itself is compared through the printing cases).
+fn is_unwritable_host(answer: &Answer) -> bool {
+    String::from_utf8_lossy(&answer.stderr)
+        .contains("cannot preserve source permissions on this host")
+}
+
+/// `migrate --call-modes FILE` (printing, and with `--write`) of each
+/// [`CALL_MODE_SOURCES`] source and of each corpus file with its markers
+/// removed answers as the shipped compiler does, with the same rewritten
+/// file, or hands the file off.
+fn check_call_modes(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let calls = dir.join("calls");
+    std::fs::create_dir_all(&calls).unwrap();
+    let mut sources: Vec<String> = CALL_MODE_SOURCES.iter().map(|s| s.to_string()).collect();
+    for rel in corpus(repo) {
+        let text = std::fs::read_to_string(repo.join(&rel)).unwrap_or_default();
+        let stripped = without_markers(&text);
+        if stripped != text {
+            sources.push(stripped);
+        }
+    }
+    let (mut rewrites, mut handed_off, mut mismatches) = (0, 0, 0);
+    let mut shown = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        for write in [false, true] {
+            let name = format!("calls/{i}{}.ves", if write { "w" } else { "" });
+            let mut args = vec![
+                String::from("migrate"),
+                String::from("--call-modes"),
+                name.clone(),
+            ];
+            if write {
+                args.push(String::from("--write"));
+            }
+            let argv: Vec<_> = std::iter::once(String::from("vesper"))
+                .chain(args.iter().cloned())
+                .collect();
+            let file = dir.join(&name);
+            std::fs::write(&file, source).unwrap();
+            let ours = cli
+                .prepared
+                .answer(&argv, dir)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            let written = std::fs::read(&file).unwrap();
+            std::fs::write(&file, source).unwrap();
+            if is_migrate_hand_off(&ours) || (write && is_unwritable_host(&ours)) {
+                handed_off += 1;
+                continue;
+            }
+            let theirs = reference(exe, &args, dir);
+            let reference_written = std::fs::read(&file).unwrap();
+            if ours == theirs && written == reference_written {
+                let changed = if write {
+                    reference_written != source.as_bytes()
+                } else {
+                    theirs.stdout != source.as_bytes()
+                };
+                rewrites += usize::from(theirs.code == 0 && changed);
+            } else {
+                mismatches += 1;
+                if shown.len() < MAX_SHOWN {
+                    shown.push(format!(
+                        "vesper {args:?}\n=== ours\n{}=== shipped\n{}",
+                        show(&ours),
+                        show(&theirs)
+                    ));
+                }
+            }
+        }
+    }
+    eprintln!(
+        "migrate --call-modes: {rewrites} rewrites match the shipped compiler, {handed_off} \
+         handed off, {mismatches} differ"
+    );
+    assert!(mismatches == 0, "{}", shown.join("\n"));
+    assert!(
+        rewrites >= MIN_CALL_MODE_REWRITES,
+        "only {rewrites} call-mode cases rewrote a source"
+    );
+}
+
 /// `build --target bpf` of each eBPF fixture, and of the rejected sources,
 /// answers as the shipped compiler does, or declines.
 fn check_bpf_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
@@ -1693,6 +1851,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_export_refusals(&cli, &exe, &dir);
         check_tee_refusals(&cli, &exe, &repo, &dir);
         check_verified_programs(&cli, &exe, &repo, &dir);
+        check_call_modes(&cli, &exe, &repo, &dir);
         check_forge_inputs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);

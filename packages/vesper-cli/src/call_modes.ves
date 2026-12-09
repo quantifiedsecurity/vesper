@@ -1,0 +1,303 @@
+// `vesper migrate --call-modes` of a source file: the explicit `inout` and
+// non-copy `sink` argument markers the checker finds missing, written into
+// the source (`rewrite` of src/migrate_commands.rs). The checker's markers
+// are @vesper/check-lower-input's `checked_markers`; the rewrite only edits
+// the text in front of each marked argument and checks the result again.
+use @vesper/check-diagnostics::{
+    MARKER_ARG_END, MARKER_ARG_START, MARKER_CALL_END, MARKER_CALL_START, MARKER_INOUT, MARKER_PASS,
+    MARKER_SINK, MARKER_WIDTH
+};
+use @vesper/check-lower-input::markers::{MarkedSource, checked_markers};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{k_comma, k_l_paren, k_r_paren};
+use @vesper/front::lex::{lex, token_end, trivia_kind};
+use @vesper/ast::lower::{lower_source};
+use @vesper/front::usage_modes::{syntax_message};
+
+// What the rewrite answers.
+pub enum CallModes {
+    // The migrated source (the source itself when nothing is missing).
+    CallRewritten(ChunkSeq[u8]),
+    // Rust's error text: a rejected source or an unlocatable argument.
+    CallFailed(ChunkSeq[u8]),
+    // The Vesper checker does not compute this source's markers.
+    CallDeclined
+}
+
+const INOUT_MARKER: Str = "inout ";
+const SINK_MARKER: Str = "sink ";
+const CONFLICT_PREFIX: Str = "conflicting passing markers at byte ";
+const UNLOCATED_PREFIX: Str = "could not locate an explicit call argument at byte ";
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const NO_TOKEN: u64 = 18446744073709551615;
+
+copy struct Tok {
+    kind: u8,
+    start: u64,
+    end: u64
+}
+
+copy struct Edit {
+    at: u64,
+    pass: u64
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, ASCII_ZERO)));
+}
+
+fn message(in prefix: Str, at: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in prefix.as_bytes());
+    push_number(inout text, at);
+    text
+}
+
+// The tokens that are not trivia, `lexer::lex` filtered as `rewrite` does.
+fn code_tokens(in source: Slice[u8]) -> ChunkSeq[Tok] {
+    let mut diagnostics = diags_new();
+    let lexed = lex(in source, inout diagnostics);
+    let mut tokens = ChunkSeq::new[Tok]();
+    for i in 0..lexed.kind.len() {
+        let kind = match lexed.kind.try_get(i) {
+            Option::Some(k) => k,
+            Option::None => continue,
+        };
+        if trivia_kind(kind) {
+            continue;
+        }
+        let start = match lexed.start.try_get(i) {
+            Option::Some(s) => widen_u64(s),
+            Option::None => continue,
+        };
+        tokens.push(Tok { kind: kind, start: start, end: token_end(in lexed, i) });
+    }
+    tokens
+}
+
+fn tok(in tokens: ChunkSeq[Tok], i: u64) -> Tok {
+    match tokens.try_get(i) {
+        Option::Some(t) => t,
+        Option::None => Tok { kind: 0, start: 0, end: 0 },
+    }
+}
+
+// The index of the first token that ends at or after `end`
+// (`partition_point(|t| t.span.end < end)`).
+fn first_ending_at_or_after(in tokens: ChunkSeq[Tok], end: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = tokens.len();
+    for _ in 0..tokens.len() {
+        if low >= high {
+            break;
+        }
+        let mid = wrapping_add(low, wrapping_sub(high, low) / 2);
+        if tok(in tokens, mid).end < end {
+            low = wrapping_add(mid, 1);
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+// The index of the token that starts at `start`, or NO_TOKEN.
+fn token_at(in tokens: ChunkSeq[Tok], start: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = tokens.len();
+    for _ in 0..tokens.len() {
+        if low >= high {
+            break;
+        }
+        let mid = wrapping_add(low, wrapping_sub(high, low) / 2);
+        let found = tok(in tokens, mid).start;
+        if found == start {
+            return mid;
+        }
+        if found < start {
+            low = wrapping_add(mid, 1);
+        } else {
+            high = mid;
+        }
+    }
+    NO_TOKEN
+}
+
+fn word_at(in rows: Slice[u64], at: u64) -> u64 {
+    match rows.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Records the edit `edit` in `edits` (sorted by position); a different mark
+// at a position already edited is a conflict.
+fn insert_edit(inout edits: ChunkSeq[Edit], edit: Edit) -> bool {
+    let mut at = edits.len();
+    for _ in 0..edits.len() {
+        if at == 0 {
+            break;
+        }
+        let before = match edits.try_get(wrapping_sub(at, 1)) {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        if before.at == edit.at {
+            return before.pass == edit.pass;
+        }
+        if before.at < edit.at {
+            break;
+        }
+        at = wrapping_sub(at, 1);
+    }
+    edits.push(edit);
+    let mut j = wrapping_sub(edits.len(), 1);
+    for _ in 0..edits.len() {
+        if j <= at {
+            break;
+        }
+        let moved = match edits.try_get(wrapping_sub(j, 1)) {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        let set = edits.try_set(j, moved);
+        j = wrapping_sub(j, 1);
+    }
+    let set = edits.try_set(at, edit);
+    true
+}
+
+// The migrated text of `source` for the markers in `rows`, or the byte of
+// two conflicting marks.
+fn edited(in source: Slice[u8], in rows: Slice[u64]) -> Result[ChunkSeq[u8], u64] {
+    let tokens = code_tokens(in source);
+    let mut opening: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut parens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..tokens.len() {
+        let kind = tok(in tokens, i).kind;
+        opening.push(NO_TOKEN);
+        if kind == k_l_paren() {
+            parens.push(i);
+        } else if kind == k_r_paren() {
+            if parens.len() != 0 {
+                let open = match parens.pop() {
+                    Option::Some(o) => o,
+                    Option::None => NO_TOKEN,
+                };
+                let set = opening.try_set(i, open);
+            }
+        }
+    }
+    let mut edits = ChunkSeq::new[Edit]();
+    for m in 0..rows.len() / MARKER_WIDTH {
+        let row = wrapping_mul(m, MARKER_WIDTH);
+        let argument_start = word_at(in rows, wrapping_add(row, MARKER_ARG_START));
+        let call_start = word_at(in rows, wrapping_add(row, MARKER_CALL_START));
+        let call_end = word_at(in rows, wrapping_add(row, MARKER_CALL_END));
+        let pass = word_at(in rows, wrapping_add(row, MARKER_PASS));
+        // A source call ends at its closing parenthesis. Ignore calls
+        // introduced by desugaring until there is an editable argument.
+        let close = first_ending_at_or_after(in tokens, call_end);
+        if close >= tokens.len() {
+            continue;
+        }
+        let open = match opening.try_get(close) {
+            Option::Some(o) => o,
+            Option::None => NO_TOKEN,
+        };
+        if open == NO_TOKEN {
+            continue;
+        }
+        let mut argument = token_at(in tokens, argument_start);
+        if argument == NO_TOKEN {
+            continue;
+        }
+        if tok(in tokens, open).start <= call_start || argument <= open || argument >= close {
+            continue;
+        }
+        // The AST elides redundant grouping around a place. Insert outside
+        // that grouping, leaving the call's opening parenthesis alone.
+        for _ in 0..tokens.len() {
+            if argument > wrapping_add(open, 1)
+                && tok(in tokens, wrapping_sub(argument, 1)).kind == k_l_paren()
+            {
+                argument = wrapping_sub(argument, 1);
+            } else {
+                break;
+            }
+        }
+        if argument != wrapping_add(open, 1)
+            && tok(in tokens, wrapping_sub(argument, 1)).kind != k_comma()
+        {
+            continue;
+        }
+        if pass != MARKER_INOUT && pass != MARKER_SINK {
+            continue;
+        }
+        let at = tok(in tokens, argument).start;
+        let edit = Edit { at: at, pass: pass };
+        if !insert_edit(inout edits, edit) {
+            return Result::Err(at);
+        }
+    }
+    let mut candidate = ChunkSeq::new[u8]();
+    let mut copied: u64 = 0;
+    for i in 0..edits.len() {
+        let edit = match edits.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        candidate.extend(in source[copied..edit.at]);
+        if edit.pass == MARKER_INOUT {
+            candidate.extend(in INOUT_MARKER.as_bytes());
+        } else {
+            candidate.extend(in SINK_MARKER.as_bytes());
+        }
+        copied = edit.at;
+    }
+    candidate.extend(in source[copied..source.len()]);
+    Result::Ok(candidate)
+}
+
+// `rewrite` over the Vesper checker: the markers of `source`, the edited
+// text, and the edited text's markers (none are left when every argument was
+// located).
+pub fn rewrite_call_modes(in source: Str) -> CallModes {
+    let parsed = lower_source(in source);
+    if parsed.p.d.code.len() != 0 {
+        return CallModes::CallFailed(syntax_message(in parsed.p.d));
+    }
+    let rows = match checked_markers(in source) {
+        MarkedSource::MarkersFound(rows) => rows,
+        MarkedSource::MarkersRejected(error) => return CallModes::CallFailed(error),
+        MarkedSource::MarkersDeclined(_) => return CallModes::CallDeclined,
+    };
+    if rows.len() == 0 {
+        let mut same = ChunkSeq::new[u8]();
+        same.extend(in source.as_bytes());
+        return CallModes::CallRewritten(same);
+    }
+    let candidate = match edited(in source.as_bytes(), in rows.as_slice()) {
+        Result::Ok(text) => text,
+        Result::Err(at) => return CallModes::CallFailed(message(in CONFLICT_PREFIX, at)),
+    };
+    let text = match String::from_utf8(in candidate.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return CallModes::CallDeclined,
+    };
+    match checked_markers(in text.as_str()) {
+        MarkedSource::MarkersFound(remaining) => {
+            if remaining.len() != 0 {
+                let at = word_at(in remaining.as_slice(), MARKER_ARG_START);
+                return CallModes::CallFailed(message(in UNLOCATED_PREFIX, at));
+            }
+            CallModes::CallRewritten(candidate)
+        },
+        MarkedSource::MarkersRejected(error) => CallModes::CallFailed(error),
+        MarkedSource::MarkersDeclined(_) => CallModes::CallDeclined,
+    }
+}

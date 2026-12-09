@@ -2,9 +2,10 @@
 use @vesper/front::usage_modes::migrate_usage_modes;
 use @vesper/cli-commands::{same, staged_sibling};
 use @vesper-std/fs::{
-    IoError, Opened, create_staged, error_text, file_readonly, kind_file, read_nofollow_limit,
-    remove_staged, rename_path, same_file, symlink_metadata_path
+    IoError, Opened, canonicalize_path, create_staged, error_text, exists, file_readonly, kind_file,
+    read_nofollow_limit, remove_staged, rename_path, same_file, symlink_metadata_path
 };
+use super::call_modes::{CallModes, rewrite_call_modes};
 
 const MAX_SOURCE_BYTES: u64 = 262144;
 
@@ -145,4 +146,91 @@ pub fn migrate_usage_file(
         let _ = replace_source(in path, in source.opened, in candidate.as_slice())?;
     }
     Result::Ok(candidate)
+}
+
+// What `migrate --call-modes FILE` answers.
+pub enum CallFile {
+    // The migrated text (also written to FILE with `--write`).
+    CallMigrated(ChunkSeq[u8]),
+    // Rust's error text.
+    CallMigrationFailed(ChunkSeq[u8]),
+    // The Rust-free vesper does not migrate this file yet.
+    CallMigrationDeclined
+}
+
+const PACKAGE_MANIFEST: Str = "Loom.toml";
+const PATH_SEPARATOR: u8 = 47;
+
+// Whether a directory above the file `path` holds a manifest: the file may
+// be a module of a package, which the checker reads with its imports (the
+// package-aware migration is not here yet). A path that cannot be resolved
+// counts too.
+fn beside_manifest(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let absolute = handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return v => v,
+        raise(_error, _) => Option::None,
+    };
+    let resolved = match absolute {
+        Option::Some(text) => text,
+        Option::None => return true,
+    };
+    let bytes = resolved.as_slice();
+    let mut end = bytes.len();
+    for _ in 0..bytes.len() {
+        // The directory above the last component.
+        let mut cut = end;
+        for _ in 0..end {
+            if cut == 0 {
+                break;
+            }
+            cut = wrapping_sub(cut, 1);
+            if bytes.try_get(cut) == Option::Some(PATH_SEPARATOR) {
+                break;
+            }
+        }
+        let mut manifest = ChunkSeq::new[u8]();
+        manifest.extend(in bytes[0..cut]);
+        manifest.push(PATH_SEPARATOR);
+        manifest.extend(in PACKAGE_MANIFEST.as_bytes());
+        let name = match String::from_utf8(in manifest.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return true,
+        };
+        if exists(in name.as_str()) {
+            return true;
+        }
+        if cut == 0 {
+            break;
+        }
+        end = cut;
+    }
+    false
+}
+
+pub fn migrate_call_file(
+    in path: Slice[u8],
+    write: bool
+) -> CallFile eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let source = match read_source(in path) {
+        Result::Ok(s) => s,
+        Result::Err(message) => return CallFile::CallMigrationFailed(message),
+    };
+    if beside_manifest(in path) {
+        return CallFile::CallMigrationDeclined;
+    }
+    match rewrite_call_modes(in source.text.as_str()) {
+        CallModes::CallRewritten(candidate) => {
+            if write && !same(in source.opened.bytes.as_slice(), in candidate.as_slice()) {
+                match replace_source(in path, in source.opened, in candidate.as_slice()) {
+                    Result::Ok(_) => {},
+                    Result::Err(message) => return CallFile::CallMigrationFailed(message),
+                }
+            }
+            CallFile::CallMigrated(candidate)
+        },
+        CallModes::CallFailed(message) => CallFile::CallMigrationFailed(message),
+        CallModes::CallDeclined => CallFile::CallMigrationDeclined,
+    }
 }
