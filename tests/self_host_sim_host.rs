@@ -42,6 +42,8 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 const MIN_ANSWERED_LOADS: usize = 1000;
 /// The fewest protocol cases the Vesper host must answer.
 const MIN_ANSWERED_PROTOCOL: usize = 40;
+/// The fewest suspension flows the Vesper host must answer.
+const MIN_ANSWERED_SUSPENSION: usize = 20;
 /// Keeps every n-th source when set (callgrind, Bazel's memory budget): the
 /// harness's variable.
 const STRIDE_ENV: &str = "CHECK_HARNESS_STRIDE";
@@ -111,6 +113,7 @@ fn compare(label: &str, streams: &[(String, Vec<u8>)]) -> (usize, usize) {
         let ours = vesper_serves(stream);
         if ours.status == SERVE_DECLINED {
             declined += 1;
+            eprintln!("{label}: declined {name}");
             continue;
         }
         answered += 1;
@@ -432,6 +435,252 @@ fn protocol_cases() -> Vec<(String, String)> {
         );
     }
     cases
+}
+
+/// The first suspension a source task reaches and the replies after it:
+/// programs with linear effects, driven as a session drives them.
+const PULSE_PROGRAM: &str = "copy struct Block { lo: u64, hi: u64 } copy enum Io { Got(u64), IoFailed(u64), IoCancelled } copy enum Tick { Ticked, TickFailed(u32), TickCancelled } linear effect Pulse { fn pause() -> Tick; fn read(inout buf: Block) -> Io; } linear effect Ask { fn ask() -> u64; } fn tick() -> u64 eff [Pulse] { match Pulse::pause() { Ticked => 1, TickFailed(c) => 2, TickCancelled => 3, } } fn two() -> u64 eff [Pulse] { wrapping_add(tick(), wrapping_mul(tick(), 10)) } fn reads() -> u64 eff [Pulse] { let mut buf = Block { lo: 1, hi: 2 }; let r = Pulse::read(inout buf); match r { Got(n) => wrapping_add(n, buf.hi), IoFailed(c) => c, IoCancelled => 0, } } fn handled() -> u64 eff [Pulse] { handle Ask in { wrapping_add(Ask::ask(), wrapping_mul(Ask::ask(), 100)) } with { return v => v, ask(k) => { let x = tick(); k(wrapping_add(x, 10)) }, } } fn with_args(a: u64, b: u8, flag: bool, pair: (u32, bool)) -> u64 eff [Pulse] { let t = tick(); if flag { wrapping_add(a, t) } else { wrapping_add(widen_u64(b), t) } } fn plain() -> u64 { 7 } fn forever() -> u64 eff [Pulse] { loop { let t = tick(); } }";
+const PLAIN_EFFECT_PROGRAM: &str =
+    "effect Plain { fn go() -> u64; } fn main() -> u64 eff [Plain] { Plain::go() }";
+
+fn suspension_cases() -> Vec<(String, String)> {
+    let mut cases: Vec<(String, String)> = Vec::new();
+    let mut add = |name: &str, stream: String| cases.push((name.to_owned(), stream));
+    let load = |source: &str| serde_json::json!({ "load": { "source": source } }).to_string();
+    let lines = |parts: &[String]| parts.iter().map(|p| format!("{p}\n")).collect::<String>();
+    let begin = |machine: u64, entry: &str, arguments: &str, extra: &str| {
+        format!(
+            r#"{{"begin":{{"machine":{machine},"entry":"{entry}","arguments":[{arguments}]{extra}}}}}"#
+        )
+    };
+    let resume = |machine: u64, value: &str| {
+        format!(r#"{{"resume":{{"machine":{machine},"value":{value}}}}}"#)
+    };
+    let write = |machine: u64, index: u64, value: &str| {
+        format!(r#"{{"write":{{"machine":{machine},"index":{index},"value":{value}}}}}"#)
+    };
+    let drop = |machine: u64| format!(r#"{{"drop":{{"machine":{machine}}}}}"#);
+    let fuel = r#","fuel":100000,"optimize":true"#;
+    let ticked = r#"{"d":["Tick","Ticked",{},false]}"#;
+    let failed = r#"{"d":["Tick","TickFailed",{"0":{"u":[7,32]}},false]}"#;
+    let cancelled = r#"{"d":["Tick","TickCancelled",{},false]}"#;
+    let got = r#"{"d":["Io","Got",{"0":{"u":[5,64]}},false]}"#;
+    let block = r#"{"d":["Block","Block",{"hi":{"u":[9,64]},"lo":{"u":[3,64]}},false]}"#;
+    // The in-source example of src/sim_host.rs.
+    let net = load(NET_PROGRAM);
+    add(
+        "net begin",
+        lines(&[net.clone(), begin(1, "main", "", fuel)]),
+    );
+    add(
+        "net write resume",
+        lines(&[
+            net.clone(),
+            begin(3, "main", "", fuel),
+            write(3, 0, r#"{"u":[41,64]}"#),
+            resume(3, r#"{"b":true}"#),
+            drop(3),
+            resume(3, r#"{"b":true}"#),
+        ]),
+    );
+    add(
+        "net resume false",
+        lines(&[
+            net.clone(),
+            begin(3, "main", "", fuel),
+            resume(3, r#"{"b":false}"#),
+            resume(3, r#"{"b":false}"#),
+        ]),
+    );
+    add(
+        "net write not inout",
+        lines(&[
+            net.clone(),
+            begin(1, "main", "", fuel),
+            write(1, 1, r#"{"u":[1,64]}"#),
+        ]),
+    );
+    add(
+        "net write bad value",
+        lines(&[
+            net.clone(),
+            begin(1, "main", "", fuel),
+            write(1, 0, r#"{"u":1}"#),
+        ]),
+    );
+    add(
+        "net write no index",
+        lines(&[
+            net.clone(),
+            begin(1, "main", "", fuel),
+            r#"{"write":{"machine":1,"value":{"u":[1,64]}}}"#.into(),
+        ]),
+    );
+    add(
+        "net begin default fuel",
+        lines(&[net.clone(), begin(1, "main", "", "")]),
+    );
+    add(
+        "net begin unoptimized",
+        lines(&[net.clone(), begin(1, "main", "", r#","optimize":false"#)]),
+    );
+    add(
+        "net replaced machine",
+        lines(&[
+            net.clone(),
+            begin(1, "main", "", fuel),
+            begin(1, "main", "", fuel),
+            resume(1, r#"{"b":true}"#),
+            resume(1, r#"{"b":true}"#),
+        ]),
+    );
+    add(
+        "net two machines",
+        lines(&[
+            net.clone(),
+            begin(1, "main", "", fuel),
+            begin(2, "main", "", fuel),
+            write(2, 0, r#"{"u":[8,64]}"#),
+            resume(1, r#"{"b":false}"#),
+            resume(2, r#"{"b":true}"#),
+        ]),
+    );
+    add(
+        "net missing entry",
+        lines(&[net.clone(), begin(1, "nope", "", fuel)]),
+    );
+    add(
+        "net too many arguments",
+        lines(&[net.clone(), begin(1, "main", r#"{"u":[1,64]}"#, fuel)]),
+    );
+    add(
+        "net fuel exhausted",
+        lines(&[net.clone(), begin(1, "main", "", r#","fuel":2"#)]),
+    );
+    add(
+        "net resume out of fuel",
+        lines(&[
+            net.clone(),
+            begin(1, "main", "", r#","fuel":8"#),
+            resume(1, r#"{"b":true}"#),
+        ]),
+    );
+    // The effect of a task that is not linear, and a function without
+    // an effect.
+    add(
+        "plain effect",
+        lines(&[load(PLAIN_EFFECT_PROGRAM), begin(1, "main", "", fuel)]),
+    );
+    // Results and errors of a source task.
+    let pulse = load(PULSE_PROGRAM);
+    add(
+        "pulse plain entry",
+        lines(&[pulse.clone(), begin(1, "plain", "", fuel)]),
+    );
+    add(
+        "pulse tick",
+        lines(&[pulse.clone(), begin(1, "tick", "", fuel), resume(1, ticked)]),
+    );
+    for (name, value) in [("failed", failed), ("cancelled", cancelled)] {
+        add(
+            &format!("pulse tick {name}"),
+            lines(&[pulse.clone(), begin(1, "tick", "", fuel), resume(1, value)]),
+        );
+    }
+    add(
+        "pulse two",
+        lines(&[
+            pulse.clone(),
+            begin(1, "two", "", fuel),
+            resume(1, ticked),
+            resume(1, failed),
+        ]),
+    );
+    add(
+        "pulse reads",
+        lines(&[
+            pulse.clone(),
+            begin(1, "reads", "", fuel),
+            write(1, 0, block),
+            resume(1, got),
+        ]),
+    );
+    add(
+        "pulse reads unwritten",
+        lines(&[pulse.clone(), begin(1, "reads", "", fuel), resume(1, got)]),
+    );
+    add(
+        "pulse handled",
+        lines(&[
+            pulse.clone(),
+            begin(1, "handled", "", fuel),
+            resume(1, ticked),
+            resume(1, failed),
+        ]),
+    );
+    add(
+        "pulse arguments",
+        lines(&[
+            pulse.clone(),
+            begin(
+                1,
+                "with_args",
+                r#"{"u":[4,64]},{"u":[5,8]},{"b":true},{"t":[{"u":[1,32]},{"b":false}]}"#,
+                fuel,
+            ),
+            resume(1, ticked),
+        ]),
+    );
+    add(
+        "pulse arguments false",
+        lines(&[
+            pulse.clone(),
+            begin(
+                1,
+                "with_args",
+                r#"{"u":[4,64]},{"u":[5,8]},{"b":false},{"t":[{"u":[1,32]},{"b":false}]}"#,
+                fuel,
+            ),
+            resume(1, cancelled),
+        ]),
+    );
+    add(
+        "pulse missing arguments",
+        lines(&[pulse.clone(), begin(1, "with_args", "", fuel)]),
+    );
+    add(
+        "pulse bad resume",
+        lines(&[
+            pulse.clone(),
+            begin(1, "tick", "", fuel),
+            resume(1, r#"{"d":["Tick","Nope",{},false]}"#),
+        ]),
+    );
+    add(
+        "pulse forever",
+        lines(&[
+            pulse.clone(),
+            begin(1, "forever", "", r#","fuel":5000"#),
+            resume(1, ticked),
+            resume(1, ticked),
+        ]),
+    );
+    cases
+}
+
+#[test]
+fn suspension_answers_as_the_rust_host_answers() {
+    with_large_stack(|| {
+        let streams: Vec<(String, Vec<u8>)> = suspension_cases()
+            .into_iter()
+            .map(|(name, stream)| (name, stream.into_bytes()))
+            .collect();
+        let (answered, _) = compare("suspension", &streams);
+        assert!(
+            answered >= MIN_ANSWERED_SUSPENSION,
+            "{answered} suspension cases answered, fewer than {MIN_ANSWERED_SUSPENSION}"
+        );
+    });
 }
 
 #[test]

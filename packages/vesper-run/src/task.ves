@@ -1,0 +1,385 @@
+// The host side of a `vesper sim-host` task (#6874, follow-up of #2053): the
+// evaluator side of `Runtime::begin_external` and `Suspension`
+// (src/runtime.rs).
+//
+// A task is an ordinary machine whose entry's linear effects are `task_effects`.
+// An operation of one of them that no handler of the program takes stops the
+// machine (`foreign_wait`, as a library's operation does in foreign.ves) with
+// its arguments in `arg_vals`. The caller reads the request as the host's wire
+// JSON (`put_request`), may write an `inout` argument (`write_argument`) and
+// resumes the operation with a value (`resume`); the machine then runs on to
+// the next operation or the end.
+//
+// Values cross in the host's tagged wire form (src/sim_host.rs `value_json`):
+// `{"i":N}`, `{"u":[N,BITS]}`, `{"s":[N,BITS]}`, `{"f":BITS}`, `{"b":B}`,
+// `{"str":S}`, `{"t":[V...]}`, `{"d":[TYPE,CONSTRUCTOR,{FIELD:V...},TRACKED]}`
+// and `{"o":DISPLAY}`. This module writes them; the caller reads the ones it
+// receives and builds the values with `make_tuple` and `make_data`.
+
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at};
+use @vesper/check-data::world::{constructor};
+use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8};
+use self::machine::{
+    M, Val, T_BOOL, T_DATA, T_F64, T_STR, T_TUPLE, NONE32, NONE64, PASS_INOUT, agg, boxed_object,
+    display, kid, make, push_kid, put, put_sym, put_signed, str_at, sym_less, unit
+};
+
+// Statuses of `write_argument`.
+pub const WRITE_OK: u64 = 0;
+pub const WRITE_NOT_MUTABLE: u64 = 1;
+pub const WRITE_NO_PLACE: u64 = 2;
+
+// The separator of the effect names `set_effects` takes.
+const NAME_SEPARATOR: u8 = 0;
+
+// The widths a wire integer names.
+const BITS_8: u64 = 8;
+const BITS_16: u64 = 16;
+const BITS_32: u64 = 32;
+const BITS_64: u64 = 64;
+
+// JSON text bytes.
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const LOWER_B: u8 = 98;
+const LOWER_F: u8 = 102;
+const LOWER_N: u8 = 110;
+const LOWER_R: u8 = 114;
+const LOWER_T: u8 = 116;
+const LOWER_U: u8 = 117;
+const FIRST_PRINTABLE: u8 = 32;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const HEX_LETTER_BASE: u8 = 87;
+const HEX_DIGIT_BASE: u8 = 48;
+const HEX_DIGIT_LIMIT: u8 = 10;
+const NIBBLE_MASK: u8 = 15;
+const NIBBLE_BITS: u32 = 4;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+
+// The effects (separated by byte 0) whose unhandled operations stop the task.
+pub fn set_effects(inout machine: M, in names: Slice[u8]) {
+    machine.task_host = true;
+    machine.task_effects.clear();
+    let mut start: u64 = 0;
+    for i in 0..inc(names.len()) {
+        let at_end = i == names.len();
+        let separator = if at_end {
+            true
+        } else {
+            match names.try_get(i) {
+                Option::Some(b) => b == NAME_SEPARATOR,
+                Option::None => true,
+            }
+        };
+        if separator {
+            if i > start {
+                let sym = machine.ctx.names.lookup(in names[start..i]);
+                if sym != NONE32 {
+                    machine.task_effects.push(sym);
+                }
+            }
+            start = inc(i);
+        }
+    }
+}
+
+// The symbol of `text` in the program, or NONE32 when it never occurs.
+pub fn name_of(in machine: M, in text: Slice[u8]) -> u32 {
+    machine.ctx.names.lookup(in text)
+}
+
+// A string value of `bytes`.
+pub fn text_value(inout machine: M, in bytes: Slice[u8]) -> Val {
+    let at = machine.str_bytes.len();
+    machine.str_bytes.extend(in bytes);
+    self::machine::new_str(inout machine, at)
+}
+
+// An `f64` value of bit pattern `bits`.
+pub fn float_value(bits: u64) -> Val {
+    Val { tag: T_F64, payload: bits }
+}
+
+// A tuple of `values`.
+pub fn make_tuple(inout machine: M, in values: ChunkSeq[Val]) -> Val {
+    let start = machine.kids.len();
+    for i in 0..values.len() {
+        push_kid(inout machine, machine.zero_sym, self::machine::val_at(in values, i));
+    }
+    make(inout machine, T_TUPLE, 0, start)
+}
+
+// The value of constructor `ctor` with the fields `names[i]` = `values[i]`,
+// pushed in the constructor's declared order. None when the constructor is
+// unknown or the fields are not exactly its own.
+pub fn make_data(
+    inout machine: M,
+    ctor: u32,
+    in names: ChunkSeq[u32],
+    in values: ChunkSeq[Val]
+) -> Option[Val] {
+    let found = constructor(in machine.ctx.world, NONE32, ctor);
+    if found == NONE64 {
+        return Option::None;
+    }
+    let variant = machine.ctx.world.variant(found & VARIANT_MASK);
+    let field_count = widen_u64(variant.fc);
+    if names.len() != field_count {
+        return Option::None;
+    }
+    let mut ordered: ChunkSeq[Val] = ChunkSeq::new[Val]();
+    for f in 0..field_count {
+        let field = machine.ctx.world.field(add(widen_u64(variant.fa), f));
+        let mut at = NONE64;
+        for j in 0..names.len() {
+            if u32_at(in names, j) == field.name {
+                at = j;
+            }
+        }
+        if at == NONE64 {
+            return Option::None;
+        }
+        ordered.push(self::machine::val_at(in values, at));
+    }
+    let start = machine.kids.len();
+    for f in 0..field_count {
+        let field = machine.ctx.world.field(add(widen_u64(variant.fa), f));
+        push_kid(inout machine, field.name, self::machine::val_at(in ordered, f));
+    }
+    Option::Some(make(inout machine, T_DATA, ctor, start))
+}
+
+// `constructor` packs the ADT index above this mask and the variant below.
+const VARIANT_MASK: u64 = 4294967295;
+const ADT_SHIFT: u64 = 4294967296;
+
+// Pushes `value` as the next argument of the entry.
+pub fn push_argument(inout machine: M, value: Val) {
+    machine.arg_vals.push(value);
+}
+
+// `{"effect":E,"operation":O,"arguments":[V...]}` of the stopped operation.
+pub fn put_request(in machine: M, inout r#out: ChunkSeq[u8]) {
+    put(inout r#out, "{\"arguments\":[");
+    for i in 0..machine.arg_vals.len() {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        put_wire(in machine, self::machine::val_at(in machine.arg_vals, i), inout r#out, 0);
+    }
+    put(inout r#out, "],\"effect\":");
+    put_json_name(in machine, machine.foreign_effect, inout r#out);
+    put(inout r#out, ",\"operation\":");
+    put_json_name(in machine, machine.foreign_op, inout r#out);
+    r#out.push(CLOSE_BRACE);
+}
+
+fn put_json_name(in machine: M, sym: u32, inout r#out: ChunkSeq[u8]) {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_sym(inout text, in machine.ctx.names, sym);
+    put_json_string(inout r#out, in text.as_slice());
+}
+
+// The entry's result as the wire form.
+pub fn put_result(in machine: M, inout r#out: ChunkSeq[u8]) {
+    put_wire(in machine, machine.ret_value, inout r#out, 0);
+}
+
+// Writes `updated` to the inout argument `index` of the stopped operation.
+pub fn write_argument(inout machine: M, index: u64, updated: Val) -> u64 {
+    if index >= machine.arg_vals.len() || u64_at(in machine.arg_passes, index) != PASS_INOUT {
+        return WRITE_NOT_MUTABLE;
+    }
+    if u64_at(in machine.arg_roots, index) == 0 && u64_at(in machine.arg_elems, index) == 0 {
+        return WRITE_NO_PLACE;
+    }
+    self::machine::write_arg_place(inout machine, index, updated);
+    WRITE_OK
+}
+
+// Resumes the stopped operation with `value`.
+pub fn resume_operation(inout machine: M, value: Val) {
+    machine.ret_value = value;
+    machine.control = self::machine::C_RET;
+    machine.foreign_wait = false;
+}
+
+// `value` in the wire form.
+pub fn put_wire(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
+    if value.tag == K_I64 {
+        put(inout r#out, "{\"i\":");
+        put_signed(inout r#out, wrapping_i64(value.payload));
+        r#out.push(CLOSE_BRACE);
+    } else if value.tag == K_U8 || value.tag == K_U16 || value.tag == K_U32 || value.tag == K_U64 {
+        put(inout r#out, "{\"u\":[");
+        push_decimal(inout r#out, value.payload);
+        r#out.push(COMMA);
+        push_decimal(inout r#out, bits_of(value.tag));
+        put(inout r#out, "]}");
+    } else if value.tag == K_I8 || value.tag == K_I16 || value.tag == K_I32 {
+        put(inout r#out, "{\"s\":[");
+        put_signed(inout r#out, wrapping_i64(value.payload));
+        r#out.push(COMMA);
+        push_decimal(inout r#out, bits_of(value.tag));
+        put(inout r#out, "]}");
+    } else if value.tag == T_F64 {
+        put(inout r#out, "{\"f\":");
+        push_decimal(inout r#out, value.payload);
+        r#out.push(CLOSE_BRACE);
+    } else if value.tag == T_BOOL {
+        if value.payload != 0 {
+            put(inout r#out, "{\"b\":true}");
+        } else {
+            put(inout r#out, "{\"b\":false}");
+        }
+    } else if value.tag == T_STR {
+        let text = str_at(in machine, value.payload);
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..text.len {
+            bytes.push(u8_at(in machine.str_bytes, add(text.at, i)));
+        }
+        put(inout r#out, "{\"str\":");
+        put_json_string(inout r#out, in bytes.as_slice());
+        r#out.push(CLOSE_BRACE);
+    } else if value.tag == T_TUPLE {
+        let aggregate = agg(in machine, value);
+        put(inout r#out, "{\"t\":[");
+        for i in 0..aggregate.kid_count {
+            if i > 0 {
+                r#out.push(COMMA);
+            }
+            put_wire(
+                in machine,
+                kid(in machine, add(aggregate.kid_start, i)),
+                inout r#out,
+                inc(depth)
+            );
+        }
+        put(inout r#out, "]}");
+    } else if value.tag == T_DATA && !boxed_object(in machine, value) {
+        put_data(in machine, value, inout r#out, depth);
+    } else {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        display(in machine, value, inout text, 0);
+        put(inout r#out, "{\"o\":");
+        put_json_string(inout r#out, in text.as_slice());
+        r#out.push(CLOSE_BRACE);
+    }
+}
+
+fn bits_of(kind: u8) -> u64 {
+    if kind == K_U8 || kind == K_I8 {
+        BITS_8
+    } else if kind == K_U16 || kind == K_I16 {
+        BITS_16
+    } else if kind == K_U32 || kind == K_I32 {
+        BITS_32
+    } else {
+        BITS_64
+    }
+}
+
+// `{"d":[TYPE,CONSTRUCTOR,{FIELD:V...},false]}`, the fields by name.
+fn put_data(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
+    let aggregate = agg(in machine, value);
+    put(inout r#out, "{\"d\":[");
+    let found = constructor(in machine.ctx.world, NONE32, aggregate.ctor);
+    if found == NONE64 {
+        put_json_string(inout r#out, in "".as_bytes());
+    } else {
+        let adt = machine.ctx.world.adt(n32(found / ADT_SHIFT));
+        put_json_name(in machine, adt.name, inout r#out);
+    }
+    r#out.push(COMMA);
+    put_json_name(in machine, aggregate.ctor, inout r#out);
+    put(inout r#out, ",{");
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..aggregate.kid_count {
+        order.push(i);
+    }
+    for i in 1..aggregate.kid_count {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev_field = u64_at(in order, wrapping_sub(j, 1));
+            let cur_field = u64_at(in order, j);
+            let prev_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, prev_field));
+            let cur_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, cur_field));
+            if !sym_less(in machine, cur_sym, prev_sym) {
+                break;
+            }
+            let first = order.try_set(wrapping_sub(j, 1), cur_field);
+            let second = order.try_set(j, prev_field);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    for i in 0..aggregate.kid_count {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        let at = add(aggregate.kid_start, u64_at(in order, i));
+        put_json_name(in machine, u32_at(in machine.kid_names, at), inout r#out);
+        r#out.push(COLON);
+        put_wire(in machine, kid(in machine, at), inout r#out, inc(depth));
+    }
+    put(inout r#out, "},false]}");
+}
+
+// `serde_json`'s string: the escapes of `"`, `\` and the control characters.
+fn put_json_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    r#out.push(QUOTE);
+    for i in 0..bytes.len() {
+        let b = match bytes.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        };
+        if b == QUOTE || b == BACKSLASH {
+            r#out.push(BACKSLASH);
+            r#out.push(b);
+        } else if b == NEWLINE {
+            r#out.push(BACKSLASH);
+            r#out.push(LOWER_N);
+        } else if b == CARRIAGE_RETURN {
+            r#out.push(BACKSLASH);
+            r#out.push(LOWER_R);
+        } else if b == TAB {
+            r#out.push(BACKSLASH);
+            r#out.push(LOWER_T);
+        } else if b == BACKSPACE {
+            r#out.push(BACKSLASH);
+            r#out.push(LOWER_B);
+        } else if b == FORM_FEED {
+            r#out.push(BACKSLASH);
+            r#out.push(LOWER_F);
+        } else if b < FIRST_PRINTABLE {
+            r#out.push(BACKSLASH);
+            r#out.push(LOWER_U);
+            r#out.push(HEX_DIGIT_BASE);
+            r#out.push(HEX_DIGIT_BASE);
+            r#out.push(hex_digit(wrapping_u8(wrapping_shr_u64(widen_u64(b), NIBBLE_BITS))));
+            r#out.push(hex_digit(b & NIBBLE_MASK));
+        } else {
+            r#out.push(b);
+        }
+    }
+    r#out.push(QUOTE);
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < HEX_DIGIT_LIMIT {
+        wrapping_add(HEX_DIGIT_BASE, nibble)
+    } else {
+        wrapping_add(HEX_LETTER_BASE, nibble)
+    }
+}

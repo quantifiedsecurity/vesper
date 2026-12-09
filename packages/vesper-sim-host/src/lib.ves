@@ -16,16 +16,24 @@
 // `handle_line` answers one line against the host's state; `sim_host_serve`
 // is the whole loop over a byte stream (`BufRead::lines`), which the
 // executable drives live over standard input and output.
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper/check-collect::{facts_bytes};
 use @vesper/check-data::{pack_text};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-lower-input::{checked_all};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/json-doc::json::{
-    ARRAY, BOOL, Doc, NONE, NUMBER, OBJECT, STRING, entries, entry_key, entry_value, failed, field,
-    is_true, item, items, kind, parse, put, put_error, put_str_of, put_string, put_u64, root,
+    ARRAY, BOOL, Doc, NONE, NULL, NUMBER, OBJECT, STRING, entries, entry_key, entry_value, failed,
+    field, is_true, item, items, kind, parse, put, put_error, put_str_of, put_string, put_u64, root,
     str_is, u64_value
 };
+use @vesper/run::{
+    K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, M, STOP_CALL, STOP_DECLINED, STOP_DONE,
+    STOP_ERROR, Val, WRITE_NOT_MUTABLE, WRITE_NO_PLACE, bool_val, float_value, foreign_message,
+    int_val, make_data, make_tuple, name_of, push_argument, put_request, put_result,
+    resume_operation, task_begin, task_continue, task_start, text_value, write_argument
+};
+use @vesper/run-input::{run_input_bytes};
 
 // How `sim_host_serve` ended.
 pub const SERVE_OK: u64 = 0;
@@ -44,6 +52,17 @@ const MEMBER_ENTRY: Str = "entry";
 const MEMBER_ARGUMENTS: Str = "arguments";
 const MEMBER_INDEX: Str = "index";
 const MEMBER_VALUE: Str = "value";
+const MEMBER_FUEL: Str = "fuel";
+const MEMBER_OPTIMIZE: Str = "optimize";
+// The members of the world facts the entry's row is read from.
+const MEMBER_FUNCTIONS: Str = "functions";
+const MEMBER_EFFECT_DECLS: Str = "effects";
+const MEMBER_EFFECTS: Str = "effects";
+const MEMBER_INSTANCES: Str = "instances";
+const MEMBER_TAIL: Str = "tail";
+const MEMBER_NAME: Str = "name";
+const MEMBER_LINEAR: Str = "linear";
+const MEMBER_PARAMS: Str = "params";
 
 // The tags of the value wire form (`value_json`).
 const TAG_INT: Str = "i";
@@ -69,6 +88,15 @@ const PAIR_BITS: u64 = 1;
 const I64_MAX: u64 = 9223372036854775807;
 const U64_MAX_VALUE: u64 = 18446744073709551615;
 const U32_MAX: u64 = 4294967295;
+// The symbol of a name the program does not have.
+const NONE_SYMBOL: u32 = 4294967295;
+// The evaluator's default step limit (`Runtime::new`).
+const DEFAULT_FUEL: u64 = 10000000;
+// The integer widths of the wire form.
+const BITS_8: u64 = 8;
+const BITS_16: u64 = 16;
+const BITS_32: u64 = 32;
+const BITS_64: u64 = 64;
 
 // The messages of the host, as src/sim_host.rs words them.
 const MSG_ONE_MEMBER: Str = "a request is an object with one member";
@@ -80,6 +108,12 @@ const MSG_BEGIN_MEMBERS: Str = "begin needs a machine, an entry and arguments";
 const MSG_NO_WRITE_MACHINE: Str = "no suspended machine to write to";
 const MSG_RESUME_MACHINE: Str = "resume needs a machine";
 const MSG_NO_RESUME_MACHINE: Str = "no suspended machine to resume";
+const MSG_MISSING_ENTRY: Str = "missing entry function";
+const MSG_CONCRETE_ROW: Str = "external entry requires a concrete effect row";
+const MSG_ONE_SHOT: Str = "external effects must guarantee one-shot resumption";
+const MSG_ARGUMENT_INDEX: Str = "write needs an argument index";
+const MSG_NOT_MUTABLE: Str = "external argument is not mutable";
+const MSG_NO_PLACE: Str = "external mutable argument lacks a place";
 const MSG_MALFORMED_VALUE: Str = "malformed sim-host value ";
 const MSG_TRACKED: Str = "a tracked resource cannot cross the sim-host boundary";
 // The fatal errors `serve` returns, which `vesper` prints after `vesper: `.
@@ -114,13 +148,23 @@ pub enum SimStep {
     SimDeclined
 }
 
-// The host's state: whether a program is loaded (`Host::world`).
+// The host's state: whether a program is loaded (`Host::world`), its source
+// and facts, and each task's machine, held at its pending external operation
+// (`Host::machines`).
 pub struct SimHost {
-    loaded: bool
+    loaded: bool,
+    source: String,
+    facts: ChunkSeq[u8],
+    machines: FlatTable[u64, M]
 }
 
 pub fn sim_host_new() -> SimHost {
-    SimHost { loaded: false }
+    SimHost {
+        loaded: false,
+        source: String::new(),
+        facts: ChunkSeq::new[u8](),
+        machines: flat_table_new[u64, M]()
+    }
 }
 
 fn byte_at(in b: Slice[u8], i: u64) -> u8 {
@@ -605,26 +649,203 @@ fn load(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
     match facts_bytes(in text.as_str()) {
         Option::Some(facts) => {
             host.loaded = true;
+            host.source = text;
             let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put_text(inout r#out, "{\"loaded\":");
             r#out.extend(in facts.as_slice());
             r#out.push(CLOSE_BRACE);
+            host.facts = facts;
             SimStep::SimReply(r#out)
         },
         Option::None => SimStep::SimDeclined,
     }
 }
 
+// ------------------------------------------------------------------ values
+
+// The value a wire node denotes, built in `machine` (`json_value` of
+// src/sim_host.rs, after `wire_value` accepted it). None for what the
+// evaluator cannot take: a width or a name the program does not have.
+fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
+    let pairs = members(in doc, node);
+    let tag = pairs.try_get(0).unwrap_or(NONE);
+    let body = pairs.try_get(1).unwrap_or(NONE);
+    if str_is(in doc, tag, in TAG_INT.as_bytes()) {
+        let n = u64_value(in doc, body)?;
+        return Option::Some(int_val(K_I64, widen_i128(n)));
+    }
+    if str_is(in doc, tag, in TAG_UINT.as_bytes()) {
+        let n = u64_value(in doc, item(in doc, body, PAIR_VALUE))?;
+        let bits = u64_value(in doc, item(in doc, body, PAIR_BITS))?;
+        let kind = if bits == BITS_8 {
+            K_U8
+        } else if bits == BITS_16 {
+            K_U16
+        } else if bits == BITS_32 {
+            K_U32
+        } else if bits == BITS_64 {
+            K_U64
+        } else {
+            return Option::None;
+        };
+        return Option::Some(int_val(kind, widen_i128(n)));
+    }
+    if str_is(in doc, tag, in TAG_SINT.as_bytes()) {
+        let n = u64_value(in doc, item(in doc, body, PAIR_VALUE))?;
+        let bits = u64_value(in doc, item(in doc, body, PAIR_BITS))?;
+        let kind = if bits == BITS_8 {
+            K_I8
+        } else if bits == BITS_16 {
+            K_I16
+        } else if bits == BITS_32 {
+            K_I32
+        } else {
+            return Option::None;
+        };
+        return Option::Some(int_val(kind, widen_i128(n)));
+    }
+    if str_is(in doc, tag, in TAG_FLOAT.as_bytes()) {
+        return Option::Some(float_value(u64_value(in doc, body)?));
+    }
+    if str_is(in doc, tag, in TAG_BOOL.as_bytes()) {
+        return Option::Some(bool_val(is_true(in doc, body)));
+    }
+    if str_is(in doc, tag, in TAG_STRING.as_bytes()) {
+        let bytes = string_of(in doc, body)?;
+        return Option::Some(text_value(inout machine, in bytes.as_slice()));
+    }
+    if str_is(in doc, tag, in TAG_TUPLE.as_bytes()) {
+        let mut values: ChunkSeq[Val] = ChunkSeq::new[Val]();
+        for i in 0..items(in doc, body) {
+            values.push(wire_val(inout machine, in doc, item(in doc, body, i))?);
+        }
+        return Option::Some(make_tuple(inout machine, in values));
+    }
+    // `d`: the constructor and its named fields.
+    let constructor = string_of(in doc, item(in doc, body, DATA_CONSTRUCTOR))?;
+    let ctor = name_of(in machine, in constructor.as_slice());
+    if ctor == NONE_SYMBOL {
+        return Option::None;
+    }
+    let named = members(in doc, item(in doc, body, DATA_FIELDS));
+    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut values: ChunkSeq[Val] = ChunkSeq::new[Val]();
+    for i in 0..named.len() / PAIR_ITEMS {
+        let key = string_of(in doc, named.try_get(wrapping_mul(i, PAIR_ITEMS)).unwrap_or(NONE))?;
+        let sym = name_of(in machine, in key.as_slice());
+        if sym == NONE_SYMBOL {
+            return Option::None;
+        }
+        names.push(sym);
+        values.push(
+            wire_val(
+                inout machine,
+                in doc,
+                named.try_get(wrapping_add(wrapping_mul(i, PAIR_ITEMS), 1)).unwrap_or(NONE)
+            )?
+        );
+    }
+    make_data(inout machine, ctor, in names, in values)
+}
+
+// ---------------------------------------------------------- task machines
+
+// The reply of an execution that stopped with `status`, keeping a machine
+// that stopped at an operation under `id` (`Host::execution`).
+fn execution(inout host: SimHost, id: u64, sink machine: M, status: u64) -> SimStep {
+    if status == STOP_DECLINED {
+        return SimStep::SimDeclined;
+    }
+    if status == STOP_ERROR {
+        let message = foreign_message(in machine);
+        return SimStep::SimReply(error_reply(in message.as_slice()));
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if status == STOP_DONE {
+        put_text(inout r#out, "{\"complete\":");
+        put_result(in machine, inout r#out);
+    } else {
+        put_text(inout r#out, "{\"suspended\":");
+        put_request(in machine, inout r#out);
+        let _ = host.machines.insert(id, sink machine);
+    }
+    r#out.push(CLOSE_BRACE);
+    SimStep::SimReply(r#out)
+}
+
+// The effect names of `entry`'s row, separated by byte 0, or the error
+// `begin_external` gives for the entry (None, with the reply in `step`).
+// A world or row the facts cannot judge declines.
+fn entry_effects(
+    in host: SimHost,
+    in entry: Slice[u8],
+    argument_count: u64,
+    inout effects: ChunkSeq[u8],
+    inout step: SimStep
+) -> bool {
+    let facts = parse(in host.facts.as_slice());
+    let functions = field(in facts, root(in facts), MEMBER_FUNCTIONS);
+    let mut found = NONE;
+    for i in 0..entries(in facts, functions) {
+        if str_is(in facts, entry_key(in facts, functions, i), in entry) {
+            found = entry_value(in facts, functions, i);
+        }
+    }
+    if found == NONE {
+        step = error_text(MSG_MISSING_ENTRY);
+        return false;
+    }
+    let row = field(in facts, found, MEMBER_EFFECTS);
+    if kind(in facts, field(in facts, row, MEMBER_TAIL)) != NULL {
+        step = error_text(MSG_CONCRETE_ROW);
+        return false;
+    }
+    let declared = field(in facts, root(in facts), MEMBER_EFFECT_DECLS);
+    let instances = field(in facts, row, MEMBER_INSTANCES);
+    for i in 0..items(in facts, instances) {
+        let name = field(in facts, item(in facts, instances, i), MEMBER_NAME);
+        let mut decl = NONE;
+        for j in 0..entries(in facts, declared) {
+            if same_key(in facts, entry_key(in facts, declared, j), name) {
+                decl = entry_value(in facts, declared, j);
+            }
+        }
+        if decl == NONE {
+            step = SimStep::SimDeclined;
+            return false;
+        }
+        if !is_true(in facts, field(in facts, decl, MEMBER_LINEAR)) {
+            step = error_text(MSG_ONE_SHOT);
+            return false;
+        }
+        if i > 0 {
+            effects.push(0);
+        }
+        put_str_of(inout effects, in facts, name);
+    }
+    if items(in facts, field(in facts, found, MEMBER_PARAMS)) != argument_count {
+        step = SimStep::SimDeclined;
+        return false;
+    }
+    true
+}
 // `Host::begin`: the members and the arguments are checked as Rust checks
-// them; starting the machine is the evaluator's, which does not suspend yet.
-fn begin(in host: SimHost, in doc: Doc, body: u64) -> SimStep {
+// them, then the machine starts at the entry with the entry's linear effects
+// at the host boundary.
+fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
     if !host.loaded {
         return error_text(MSG_BEGIN_FIRST);
     }
     let arguments = field(in doc, body, MEMBER_ARGUMENTS);
-    let has_machine = u64_value(in doc, field(in doc, body, MEMBER_MACHINE)).is_some();
-    let has_entry = kind(in doc, field(in doc, body, MEMBER_ENTRY)) == STRING;
-    if !has_machine || !has_entry || kind(in doc, arguments) != ARRAY {
+    let id = match u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) {
+        Option::Some(id) => id,
+        Option::None => return error_text(MSG_BEGIN_MEMBERS),
+    };
+    let entry = match string_of(in doc, field(in doc, body, MEMBER_ENTRY)) {
+        Option::Some(entry) => entry,
+        Option::None => return error_text(MSG_BEGIN_MEMBERS),
+    };
+    if kind(in doc, arguments) != ARRAY {
         return error_text(MSG_BEGIN_MEMBERS);
     }
     for i in 0..items(in doc, arguments) {
@@ -633,25 +854,109 @@ fn begin(in host: SimHost, in doc: Doc, body: u64) -> SimStep {
             other => return wire_step(in doc, other),
         }
     }
-    SimStep::SimDeclined
+    // The evaluator's unoptimized program is not this input.
+    let optimize = field(in doc, body, MEMBER_OPTIMIZE);
+    if kind(in doc, optimize) == BOOL && !is_true(in doc, optimize) {
+        return SimStep::SimDeclined;
+    }
+    let fuel = match u64_value(in doc, field(in doc, body, MEMBER_FUEL)) {
+        Option::Some(fuel) => fuel,
+        Option::None => DEFAULT_FUEL,
+    };
+    let _ = host.machines.remove(id);
+    let mut effects: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut refusal = SimStep::SimDeclined;
+    if !entry_effects(
+        in host,
+        in entry.as_slice(),
+        items(in doc, arguments),
+        inout effects,
+        inout refusal
+    ) {
+        return refusal;
+    }
+    let name = match String::from_utf8(in entry.as_slice()) {
+        Option::Some(name) => name,
+        Option::None => return SimStep::SimDeclined,
+    };
+    let input = match run_input_bytes(in host.source.as_str(), in name.as_str(), fuel) {
+        Option::Some(input) => input,
+        Option::None => return SimStep::SimDeclined,
+    };
+    let mut machine = task_begin(in input.as_slice(), in effects.as_slice());
+    for i in 0..items(in doc, arguments) {
+        match wire_val(inout machine, in doc, item(in doc, arguments, i)) {
+            Option::Some(value) => push_argument(inout machine, value),
+            Option::None => return SimStep::SimDeclined,
+        }
+    }
+    let status = task_start(inout machine);
+    execution(inout host, id, sink machine, status)
 }
 
-// `Host::write`: this host holds no suspended machine (a request that would
-// start one is declined), so a write has none to reach.
-fn write(in doc: Doc, body: u64) -> SimStep {
-    let _ = field(in doc, body, MEMBER_INDEX);
-    error_text(MSG_NO_WRITE_MACHINE)
+// `Host::write`: a write to an `inout` argument of the machine's pending
+// operation.
+fn write(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
+    let id = match u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) {
+        Option::Some(id) => id,
+        Option::None => return error_text(MSG_NO_WRITE_MACHINE),
+    };
+    if !host.machines.contains_key(id) {
+        return error_text(MSG_NO_WRITE_MACHINE);
+    }
+    let index = match u64_value(in doc, field(in doc, body, MEMBER_INDEX)) {
+        Option::Some(index) => index,
+        Option::None => return error_text(MSG_ARGUMENT_INDEX),
+    };
+    let node = field(in doc, body, MEMBER_VALUE);
+    match wire_value(in doc, node) {
+        Wire::WireOk => {},
+        other => return wire_step(in doc, other),
+    }
+    let mut machine = match host.machines.remove(id) {
+        Option::Some(machine) => machine,
+        Option::None => return error_text(MSG_NO_WRITE_MACHINE),
+    };
+    let reply = match wire_val(inout machine, in doc, node) {
+        Option::Some(value) => {
+            let status = write_argument(inout machine, index, value);
+            if status == WRITE_NOT_MUTABLE {
+                error_text(MSG_NOT_MUTABLE)
+            } else if status == WRITE_NO_PLACE {
+                error_text(MSG_NO_PLACE)
+            } else {
+                let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_text(inout r#out, "{\"written\":null}");
+                SimStep::SimReply(r#out)
+            }
+        },
+        Option::None => SimStep::SimDeclined,
+    };
+    let _ = host.machines.insert(id, sink machine);
+    reply
 }
 
 // `Host::resume`.
-fn resume(in doc: Doc, body: u64) -> SimStep {
-    if u64_value(in doc, field(in doc, body, MEMBER_MACHINE)).is_none() {
-        return error_text(MSG_RESUME_MACHINE);
+fn resume(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
+    let id = match u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) {
+        Option::Some(id) => id,
+        Option::None => return error_text(MSG_RESUME_MACHINE),
+    };
+    let node = field(in doc, body, MEMBER_VALUE);
+    match wire_value(in doc, node) {
+        Wire::WireOk => {},
+        other => return wire_step(in doc, other),
     }
-    match wire_value(in doc, field(in doc, body, MEMBER_VALUE)) {
-        Wire::WireOk => error_text(MSG_NO_RESUME_MACHINE),
-        other => wire_step(in doc, other),
+    let mut machine = match host.machines.remove(id) {
+        Option::Some(machine) => machine,
+        Option::None => return error_text(MSG_NO_RESUME_MACHINE),
+    };
+    match wire_val(inout machine, in doc, node) {
+        Option::Some(value) => resume_operation(inout machine, value),
+        Option::None => return SimStep::SimDeclined,
     }
+    let status = task_continue(inout machine);
+    execution(inout host, id, sink machine, status)
 }
 
 // `Host::handle` over a parsed request.
@@ -667,15 +972,21 @@ fn handle(inout host: SimHost, in doc: Doc) -> SimStep {
         return load(inout host, in doc, body);
     }
     if str_is(in doc, name, in REQUEST_BEGIN.as_bytes()) {
-        return begin(in host, in doc, body);
+        return begin(inout host, in doc, body);
     }
     if str_is(in doc, name, in REQUEST_WRITE.as_bytes()) {
-        return write(in doc, body);
+        return write(inout host, in doc, body);
     }
     if str_is(in doc, name, in REQUEST_RESUME.as_bytes()) {
-        return resume(in doc, body);
+        return resume(inout host, in doc, body);
     }
     if str_is(in doc, name, in REQUEST_DROP.as_bytes()) {
+        match u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) {
+            Option::Some(id) => {
+                let _ = host.machines.remove(id);
+            },
+            Option::None => {},
+        }
         return SimStep::SimSilent;
     }
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();

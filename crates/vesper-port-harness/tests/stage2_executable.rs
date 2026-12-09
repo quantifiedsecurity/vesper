@@ -1201,6 +1201,7 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
 const SIM_HOST_STREAMS: &[&str] = &[
     "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n",
     "{\"load\":{\"source\":\"fn main() -> u64 { nope }\"}}\n{\"load\":{\"source\":\"fn main() -> u64 { 7 }\"}}\n",
+    "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n{\"begin\":{\"machine\":3,\"entry\":\"main\",\"arguments\":[],\"fuel\":100000,\"optimize\":true}}\n{\"write\":{\"machine\":3,\"index\":0,\"value\":{\"u\":[41,64]}}}\n{\"resume\":{\"machine\":3,\"value\":{\"b\":true}}}\n{\"drop\":{\"machine\":3}}\n{\"resume\":{\"machine\":3,\"value\":{\"b\":true}}}\n",
     "{\"load\":{\"source\":\"fn main( {\"}}\n",
     "{\"begin\":{\"machine\":1,\"entry\":\"main\",\"arguments\":[]}}\n{\"zz\":1}\n[]\n{}\n",
     "\n  \n{\"drop\":{\"machine\":1}}\r\n{\"write\":{\"machine\":1,\"index\":0,\"value\":{\"u\":[1,64]}}}\r\n",
@@ -1209,7 +1210,7 @@ const SIM_HOST_STREAMS: &[&str] = &[
     "",
 ];
 /// The fewest streams the Rust-free `vesper sim-host` must answer.
-const SIM_HOST_MIN_COMPARED: usize = 6;
+const SIM_HOST_MIN_COMPARED: usize = 7;
 
 /// Runs `command` with `stream` on its standard input.
 fn run_with_input(command: &mut Command, stream: &str) -> Result<std::process::Output, String> {
