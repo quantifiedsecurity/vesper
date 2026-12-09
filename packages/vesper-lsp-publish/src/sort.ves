@@ -1,0 +1,185 @@
+// serde_json's key order for compact JSON text: the session builds its
+// published diagnostics as `serde_json::Value`s, whose objects keep their
+// members sorted by key, while the Vesper port of the rendering writes them
+// in LSP order. `sorted` rewrites the compact text of one value with every
+// object's members sorted by key (the keys' bytes, as `BTreeMap<String, _>`
+// compares them; the keys here are plain names, so no escape is decoded).
+use self::json::{byte, put_bytes};
+
+enum Token: _ {
+    Quote = 0x22,
+    Backslash = 0x5c,
+    Comma = 0x2c,
+    Colon = 0x3a,
+    LBracket = 0x5b,
+    RBracket = 0x5d,
+    LBrace = 0x7b,
+    RBrace = 0x7d
+}
+
+// A member's words in the table: its key's range in the input, and its
+// rendered value's range in the scratch buffer.
+const MEMBER_WORDS: u64 = 4;
+const KEY_FROM: u64 = 0;
+const KEY_TO: u64 = 1;
+const VALUE_FROM: u64 = 2;
+const VALUE_TO: u64 = 3;
+
+// The offset past the string that opens at `at` (a quote).
+fn string_end(in a: Slice[u8], at: u64) -> u64 {
+    let mut i = wrapping_add(at, 1);
+    while i < a.len() {
+        let c = byte(in a, i);
+        if c == Token::Backslash {
+            i = wrapping_add(i, 2);
+        } else if c == Token::Quote {
+            return wrapping_add(i, 1);
+        } else {
+            i = wrapping_add(i, 1);
+        }
+    }
+    a.len()
+}
+
+// Whether `a[x..xe]` sorts before `a[y..ye]`.
+fn key_less(in a: Slice[u8], x: u64, xe: u64, y: u64, ye: u64) -> bool {
+    let mut k: u64 = 0;
+    loop {
+        if wrapping_add(x, k) >= xe {
+            return wrapping_add(y, k) < ye;
+        }
+        if wrapping_add(y, k) >= ye {
+            return false;
+        }
+        let l = byte(in a, wrapping_add(x, k));
+        let r = byte(in a, wrapping_add(y, k));
+        if l != r {
+            return l < r;
+        }
+        k = wrapping_add(k, 1);
+    }
+}
+
+fn member(in rows: ChunkSeq[u64], m: u64, w: u64) -> u64 {
+    rows.try_get(wrapping_add(wrapping_mul(m, MEMBER_WORDS), w)).unwrap_or(0)
+}
+
+// The value that starts at `a[at]` written to `o` with sorted keys; the
+// offset past it.
+fn value(inout o: ChunkSeq[u8], in a: Slice[u8], at: u64) -> u64 {
+    let c = byte(in a, at);
+    if c == Token::LBrace {
+        return object(inout o, in a, at);
+    }
+    if c == Token::LBracket {
+        o.push(Token::LBracket);
+        let mut i = wrapping_add(at, 1);
+        if byte(in a, i) == Token::RBracket {
+            o.push(Token::RBracket);
+            return wrapping_add(i, 1);
+        }
+        loop {
+            i = value(inout o, in a, i);
+            let next = byte(in a, i);
+            i = wrapping_add(i, 1);
+            if next != Token::Comma {
+                break;
+            }
+            o.push(Token::Comma);
+        }
+        o.push(Token::RBracket);
+        return i;
+    }
+    if c == Token::Quote {
+        let end = string_end(in a, at);
+        put_bytes(inout o, in a[at..end]);
+        return end;
+    }
+    // A number, `true`, `false` or `null`.
+    let mut end = at;
+    while end < a.len() {
+        let d = byte(in a, end);
+        if d == Token::Comma || d == Token::RBrace || d == Token::RBracket {
+            break;
+        }
+        end = wrapping_add(end, 1);
+    }
+    put_bytes(inout o, in a[at..end]);
+    end
+}
+
+// The object that opens at `a[at]`, its members sorted by key.
+fn object(inout o: ChunkSeq[u8], in a: Slice[u8], at: u64) -> u64 {
+    let mut scratch = ChunkSeq::new[u8]();
+    let mut rows = ChunkSeq::new[u64]();
+    let mut i = wrapping_add(at, 1);
+    if byte(in a, i) == Token::RBrace {
+        o.push(Token::LBrace);
+        o.push(Token::RBrace);
+        return wrapping_add(i, 1);
+    }
+    loop {
+        let key_end = string_end(in a, i);
+        rows.push(wrapping_add(i, 1));
+        rows.push(wrapping_sub(key_end, 1));
+        rows.push(scratch.len());
+        // The colon after the key.
+        i = value(inout scratch, in a, wrapping_add(key_end, 1));
+        rows.push(scratch.len());
+        let next = byte(in a, i);
+        i = wrapping_add(i, 1);
+        if next != Token::Comma {
+            break;
+        }
+    }
+    let count = rows.len() / MEMBER_WORDS;
+    // An insertion sort of the member indices by key: each member is placed
+    // before the first one whose key is greater.
+    let mut order = ChunkSeq::new[u64]();
+    for m in 0..count {
+        let mut next = ChunkSeq::new[u64]();
+        let mut placed = false;
+        for p in 0..order.len() {
+            let q = order.try_get(p).unwrap_or(0);
+            if !placed
+                && key_less(
+                    in a,
+                    member(in rows, m, KEY_FROM),
+                    member(in rows, m, KEY_TO),
+                    member(in rows, q, KEY_FROM),
+                    member(in rows, q, KEY_TO)
+                )
+            {
+                next.push(m);
+                placed = true;
+            }
+            next.push(q);
+        }
+        if !placed {
+            next.push(m);
+        }
+        order = next;
+    }
+    o.push(Token::LBrace);
+    for n in 0..count {
+        let m = order.try_get(n).unwrap_or(0);
+        if n > 0 {
+            o.push(Token::Comma);
+        }
+        o.push(Token::Quote);
+        put_bytes(inout o, in a[member(in rows, m, KEY_FROM)..member(in rows, m, KEY_TO)]);
+        o.push(Token::Quote);
+        o.push(Token::Colon);
+        put_bytes(
+            inout o,
+            in scratch[member(in rows, m, VALUE_FROM)..member(in rows, m, VALUE_TO)]
+        );
+    }
+    o.push(Token::RBrace);
+    i
+}
+
+// The compact JSON text `a` with every object's members sorted by key.
+pub fn sorted(inout o: ChunkSeq[u8], in a: Slice[u8]) {
+    let _end = value(inout o, in a, 0);
+}

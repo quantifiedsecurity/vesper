@@ -21,19 +21,21 @@ use @vesper/lsp::{
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp::commands::{
     gate_execute_command, get, initialize_result, int32, is_hierarchical_symbols, kind_is,
-    request_position, request_query
+    publication_flags, request_position, request_query
 };
+use @vesper/lsp-features::json::{put_string as put_json_string};
 use @vesper/lsp-features::{
     definition_json, document_symbols_json, workspace_symbol_docs_ok, workspace_symbol_query_ok,
     workspace_symbols_doc
 };
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
 use @vesper/lsp-proof-run::source_documents::{
-    Documents, doc_at, doc_count, documents, forget, lookup_lenses, lookup_text, observe
+    Documents, doc_at, doc_count, documents, forget, lookup_lenses, lookup_text, observe,
+    stored_version
 };
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
-    lsp_engine_take, lsp_engine_tick
+    lsp_engine_take, lsp_engine_tick, lsp_publish_diagnostics
 };
 use @vesper-std/fs::{IoError, error_text};
 use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
@@ -70,6 +72,17 @@ const DECLINED: Str = "`vesper lsp` is not available in the Rust-free vesper yet
 // @vesper/driver, `env!("CARGO_PKG_VERSION")`); tests/self_host_lsp_core.rs
 // compares it with `vesper::lsp::SERVER_VERSION`.
 const SERVER_VERSION: Str = "0.1.0";
+
+// A notification of `textDocument/publishDiagnostics` before its params
+// (the envelope's members in `Envelope`'s order).
+const PUBLISH_PREFIX: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":";
+// What a closed document publishes after its URI, and what the params of a
+// document that passed the analysis end with.
+const CLOSED_PARAMS_HEAD: Str = "{\"diagnostics\":[],\"uri\":";
+const CHECKED_PARAMS_END: Str = "\"status\":\"checked\"}}";
+// `manifests::is_manifest`: the last segment of a manifest's URI.
+const MANIFEST_NAME: Str = "Loom.toml";
+const SLASH: u8 = 47;
 
 // The deadline of an engine that never arms a timer: wait for the client.
 const NO_DEADLINE: i64 = -1;
@@ -145,6 +158,8 @@ struct Server {
     // a document the mirrors forgot, so the mirrors no longer list its documents.
     mirrors_lost: bool,
     hierarchical: bool,
+    // The client's negotiated publication capabilities (`publication_flags`).
+    publication: u64,
     method: ChunkSeq[u8],
     client: Client
 }
@@ -408,6 +423,11 @@ fn answer_json_result(
     json_body.extend(in ",\"result\":".as_bytes());
     json_body.extend(in json_result);
     json_body.push(125);
+    write_body(inout s, limits, in json_body.as_slice())
+}
+
+// Write one frame whose body is `json_body`, or fail on the reply limit.
+fn write_body(inout s: Server, limits: Plimits, in json_body: Slice[u8]) -> Next {
     let mut hdr = ChunkSeq::new[u8]();
     hdr.extend(in "Content-Length: ".as_bytes());
     push_u64(inout hdr, json_body.len());
@@ -417,8 +437,18 @@ fn answer_json_result(
         return fail(inout s, in "LSP OutputLimit");
     }
     s.r#out.extend(in hdr.as_slice());
-    s.r#out.extend(in json_body.as_slice());
+    s.r#out.extend(in json_body);
     Next::NextGo
+}
+
+// A `textDocument/publishDiagnostics` notification with the params text
+// `params`.
+fn publish(inout s: Server, limits: Plimits, in params: Slice[u8]) -> Next {
+    let mut json_body = ChunkSeq::new[u8]();
+    json_body.extend(in PUBLISH_PREFIX.as_bytes());
+    json_body.extend(in params);
+    json_body.push(125);
+    write_body(inout s, limits, in json_body.as_slice())
 }
 
 fn answer_null(
@@ -602,6 +632,122 @@ fn acknowledged(
     }
     0
 }
+// Whether the text ends with `tail`.
+fn ends_with(in text: Slice[u8], in tail: Str) -> bool {
+    let t = tail.as_bytes();
+    if text.len() < t.len() {
+        return false;
+    }
+    let from = wrapping_sub(text.len(), t.len());
+    for i in 0..t.len() {
+        if text.try_get(wrapping_add(from, i)) != t.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `manifests::is_manifest`: a URI with a slash whose last segment is `Loom.toml`.
+fn is_manifest(in uri: Slice[u8]) -> bool {
+    let mut slash: u64 = uri.len();
+    let mut i = uri.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if uri.try_get(i) == Option::Some(SLASH) {
+            slash = i;
+            break;
+        }
+    }
+    if slash == uri.len() {
+        return false;
+    }
+    method_is(in uri[wrapping_add(slash, 1)..uri.len()], in MANIFEST_NAME)
+}
+
+// The Vesper session's answer to a document notification that passed the
+// gates (#6625, slice 2b): the mirror takes the change as the store accepts
+// it, and the notification publishes what the Rust session would. A
+// notification the store rejects, a manifest and a document the publish seam
+// declines end the session with its decline.
+fn native_document(
+    inout s: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    limits: Plimits
+) -> Next {
+    let td = get(in doc, in body, env.params, in "textDocument");
+    let mut uri_bytes = ChunkSeq::new[u8]();
+    decoded(in doc, in body, get(in doc, in body, td, in "uri"), inout uri_bytes);
+    if is_manifest(in uri_bytes.as_slice()) {
+        return fail(inout s, in DECLINED);
+    }
+    let before = stored_version(in s.snapshots, in doc, in body, env.params);
+    if method_is(in s.method.as_slice(), in "textDocument/didClose") {
+        if before == Option::None {
+            return fail(inout s, in DECLINED);
+        }
+        observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
+        forget(inout s.checked_docs, in doc, in body, env.params);
+        let mut params = ChunkSeq::new[u8]();
+        params.extend(in CLOSED_PARAMS_HEAD.as_bytes());
+        put_json_string(inout params, in uri_bytes.as_slice());
+        params.push(125);
+        return publish(inout s, limits, in params.as_slice());
+    }
+    observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
+    let opened = method_is(in s.method.as_slice(), in "textDocument/didOpen");
+    let after = stored_version(in s.snapshots, in doc, in body, env.params);
+    let sent = int32(in doc, in body, get(in doc, in body, td, in "version"));
+    let moved = if opened {
+        before == Option::None
+    } else {
+        before != after
+    };
+    let mut text_bytes = ChunkSeq::new[u8]();
+    let mut uri_again = ChunkSeq::new[u8]();
+    let found = lookup_text(
+        in s.snapshots,
+        in doc,
+        in body,
+        env.params,
+        inout uri_again,
+        inout text_bytes
+    );
+    let version = match after {
+        Option::Some(v) => v,
+        Option::None => return fail(inout s, in DECLINED),
+    };
+    if !found || !moved || sent != Option::Some(version) {
+        return fail(inout s, in DECLINED);
+    }
+    let uri = match String::from_utf8(in uri_bytes.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return fail(inout s, in DECLINED),
+    };
+    let text = match String::from_utf8(in text_bytes.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return fail(inout s, in DECLINED),
+    };
+    let mut params = ChunkSeq::new[u8]();
+    if !lsp_publish_diagnostics(
+        in uri.as_str(),
+        version,
+        in text.as_str(),
+        s.publication,
+        inout params
+    ) {
+        forget(inout s.snapshots, in doc, in body, env.params);
+        return fail(inout s, in DECLINED);
+    }
+    if ends_with(in params.as_slice(), in CHECKED_PARAMS_END) {
+        observe(inout s.checked_docs, in s.method.as_slice(), in doc, in body, env.params);
+    } else {
+        forget(inout s.checked_docs, in doc, in body, env.params);
+    }
+    publish(inout s, limits, in params.as_slice())
+}
+
 // One frame body.
 fn frame(
     inout s: Server,
@@ -769,6 +915,7 @@ fn frame(
         if initialize {
             s.state = STATE_RUNNING;
             s.hierarchical = is_hierarchical_symbols(in doc, in body, env.params);
+            s.publication = publication_flags(in doc, in body, env.params);
         }
         return next;
     }
@@ -798,6 +945,9 @@ fn frame(
                 || method_is(in s.method.as_slice(), in "textDocument/didClose");
             if !track {
                 return Next::NextGo;
+            }
+            if s.client.native {
+                return native_document(inout s, in doc, in body, env, limits);
             }
             let before = s.r#out.len();
             let next = engine(inout s, in doc, in body, env, limits);
@@ -864,6 +1014,7 @@ fn serve_stream(
         checked_docs: documents(),
         mirrors_lost: false,
         hierarchical: false,
+        publication: 0,
         method: ChunkSeq::new(),
         client: no_client(native)
     };
@@ -986,6 +1137,7 @@ pub fn serve_live(
         checked_docs: documents(),
         mirrors_lost: false,
         hierarchical: false,
+        publication: 0,
         method: ChunkSeq::new(),
         client: client
     };

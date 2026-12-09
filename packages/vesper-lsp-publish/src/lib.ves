@@ -1,8 +1,9 @@
 // @vesper/lsp-publish: the textDocument/publishDiagnostics payload of
 // `vesper lsp` for a failed analysis (src/lsp/session.rs
 // `diagnostic_payload` and the publication filter), #1828 part 13b.
-use self::payload::{diagnostic_payload};
-use self::json::{pack};
+use self::payload::{diagnostic_payload, diagnostic_payload_of};
+use self::json::{byte, pack, put, put_bytes, put_string, put_u64};
+use self::sort::{sorted};
 
 const WORD_BYTES: u64 = 8;
 
@@ -16,4 +17,129 @@ pub fn lsp_diagnostic_payload(in input: Str) -> ChunkSeq[u64] {
         diagnostic_payload(inout r#out, in input, WORD_BYTES);
     }
     pack(in r#out.as_slice())
+}
+
+// The prefix and the members of a payload object `diagnostic_payload` writes:
+// `{"diagnostics":[..],"status":"S","kind":"K"}`.
+const PAYLOAD_PREFIX: Str = "{\"diagnostics\":";
+const STATUS_MARKER: Str = ",\"status\":\"";
+const KIND_MARKER: Str = "\",\"kind\":\"";
+const QUOTE: u8 = 0x22;
+const MINUS: u8 = 0x2d;
+
+// Whether `s` has `marker` at `at`.
+fn has_at(in s: Slice[u8], at: u64, in marker: Str) -> bool {
+    let m = marker.as_bytes();
+    if wrapping_add(at, m.len()) > s.len() {
+        return false;
+    }
+    for i in 0..m.len() {
+        if byte(in s, wrapping_add(at, i)) != byte(in m, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The offset of the last `marker` in `s`, or `s.len()` when it has none.
+fn last_marker(in s: Slice[u8], in marker: Str) -> u64 {
+    let m = marker.as_bytes();
+    if s.len() < m.len() {
+        return s.len();
+    }
+    let mut at = wrapping_sub(s.len(), m.len());
+    loop {
+        if has_at(in s, at, in marker) {
+            return at;
+        }
+        if at == 0 {
+            return s.len();
+        }
+        at = wrapping_sub(at, 1);
+    }
+}
+
+// The offset of the first `QUOTE` of `s` from `from`, or `s.len()`.
+fn quote_from(in s: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < s.len() {
+        if byte(in s, at) == QUOTE {
+            return at;
+        }
+        at = wrapping_add(at, 1);
+    }
+    s.len()
+}
+
+// A document version in decimal.
+fn put_version(inout o: ChunkSeq[u8], version: i64) {
+    if version < 0 {
+        o.push(MINUS);
+        put_u64(inout o, wrapping_u64(wrapping_sub(0, version)));
+    } else {
+        put_u64(inout o, wrapping_u64(version));
+    }
+}
+
+// The params of the `textDocument/publishDiagnostics` notification the
+// session sends for the failure in `words` (the words of
+// `session::diagnostic_payload_words` without their leading round count) of
+// the document `uri`, whose text is `text`, at `version` whose text has the BLAKE3 digest `hash`
+// (hex): `{"diagnostics":[..],"uri":..,"version":..,"vesper":{"kind":..,
+// "source_blake3":..,"status":..}}`, keys sorted as serde_json writes them.
+// False when the payload is not the object `diagnostic_payload` writes.
+pub fn publish_params(
+    inout o: ChunkSeq[u8],
+    in words: Slice[u8],
+    in text: Str,
+    in uri: Slice[u8],
+    version: i64,
+    in hash: Slice[u8]
+) -> bool {
+    let mut payload = ChunkSeq::new[u8]();
+    diagnostic_payload_of(inout payload, in words, in text, 0);
+    let all = payload.as_slice();
+    if !has_at(in all, 0, in PAYLOAD_PREFIX) {
+        return false;
+    }
+    let status_at = last_marker(in all, in STATUS_MARKER);
+    if status_at >= all.len() {
+        return false;
+    }
+    let status_from = wrapping_add(status_at, STATUS_MARKER.len());
+    let status_to = quote_from(in all, status_from);
+    if !has_at(in all, status_to, in KIND_MARKER) {
+        return false;
+    }
+    let kind_from = wrapping_add(status_to, KIND_MARKER.len());
+    let kind_to = quote_from(in all, kind_from);
+    o.truncate(0);
+    put(inout o, in PAYLOAD_PREFIX);
+    let members_from = PAYLOAD_PREFIX.len();
+    sorted(inout o, in all[members_from..status_at]);
+    put(inout o, in ",\"uri\":");
+    put_string(inout o, in uri);
+    put(inout o, in ",\"version\":");
+    put_version(inout o, version);
+    put(inout o, in ",\"vesper\":{\"kind\":\"");
+    put_bytes(inout o, in all[kind_from..kind_to]);
+    put(inout o, in "\",\"source_blake3\":");
+    put_string(inout o, in hash);
+    put(inout o, in ",\"status\":\"");
+    put_bytes(inout o, in all[status_from..status_to]);
+    put(inout o, in "\"}}");
+    true
+}
+
+// The params of the notification for a document that passed the analysis:
+// no diagnostics, status "checked" and no kind.
+pub fn checked_params(inout o: ChunkSeq[u8], in uri: Slice[u8], version: i64, in hash: Slice[u8]) {
+    o.truncate(0);
+    put(inout o, in "{\"diagnostics\":[],\"uri\":");
+    put_string(inout o, in uri);
+    put(inout o, in ",\"version\":");
+    put_version(inout o, version);
+    put(inout o, in ",\"vesper\":{\"kind\":null,\"source_blake3\":");
+    put_string(inout o, in hash);
+    put(inout o, in ",\"status\":\"checked\"}}");
 }

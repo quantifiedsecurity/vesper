@@ -1,7 +1,9 @@
 # @vesper/lsp-session
 
-The gates the Rust-free `vesper lsp` session applies to an analysis
-(#6625, slice 2a), ported from `src/tooling/frontend.rs`:
+The Rust-free `vesper lsp` session (#6625), ported from `src/tooling/frontend.rs`
+and `src/lsp/session.rs`.
+
+Slice 2a, the gates over an analysis:
 
 - `lsp_diagnostics_budget`: the count, byte, related-label and span budgets of
   a diagnostic list, with the reason `AnalysisFailure::Resource` carries. It
@@ -11,4 +13,16 @@ The gates the Rust-free `vesper lsp` session applies to an analysis
   document rather than guess.
 - `lsp_source_blake3`: the `source_blake3` of the `vesper` metadata object.
 
-The differential is `tests/self_host_lsp_session.rs`.
+Slice 2b, `publish_diagnostics` (publish.ves): the params of the
+`textDocument/publishDiagnostics` notification for a document, over the Vesper
+checker. It answers a document that parses cleanly, passes the editor guards
+(@vesper/editor-guard), fits the bound and whose diagnostics pass the budgets:
+"checked" when it has none, the rendered diagnostics (@vesper/lsp-publish)
+otherwise. A parse failure (the recovery payload, slice 3), a guard trip or a
+budget refusal (the "analysis unavailable" warning and the Lens re-check) is
+declined. @vesper/lsp-server reaches it through `lsp_publish_diagnostics` of
+@vesper/driver-engines, which only @vesper/cli's override answers.
+
+The differentials are `tests/self_host_lsp_session.rs` (the params against the
+Rust server's frames) and `tests/self_host_lsp_core.rs` (recorded sessions
+through the loop).

@@ -463,3 +463,332 @@ fn analysis_bound_holds() {
     eprintln!("{checked} sources within the bound, {passed} analyzed");
     assert!(passed >= 100, "only {passed} sources were analyzed");
 }
+
+// -------------------------------------------------- publishDiagnostics (2b)
+
+/// The notification before its params, as `Envelope` writes it.
+const PUBLISH_PREFIX: &str =
+    r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":"#;
+/// `Publication` flags of the package.
+const PUBLICATION_RELATED: u64 = 1;
+const PUBLICATION_HELP_DATA: u64 = 2;
+/// The packed answers of `lsp_publish_params`.
+const PUBLISH_DECLINED: char = 'D';
+const PUBLISH_PARAMS: char = 'P';
+/// The least number of documents of each kind the sweep must publish, so it
+/// cannot shrink without notice.
+const MIN_CHECKED: usize = 500;
+const MIN_SEMANTIC: usize = 800;
+/// The most documents on which the Vesper checker may differ from the Rust
+/// one before the sweep fails: the checker lanes own them.
+const MAX_CHECKER_DIFFERS: usize = 10;
+/// The editor's document bound of the package.
+const DOCUMENT_BOUND_BYTES: usize = 4096;
+
+fn publish_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| session().entry("lsp_publish_params", optimize()))
+}
+
+/// What `lsp_publish_params` answers for a document: the params text, or
+/// `None` when the session declines it.
+fn vesper_publish(uri: &str, version: i64, text: &str, flags: u64) -> Option<String> {
+    let mut input = Vec::new();
+    input.extend_from_slice(&flags.to_le_bytes());
+    input.extend_from_slice(&version.to_le_bytes());
+    push_text(&mut input, uri);
+    push_text(&mut input, text);
+    let answer = publish_entry().text(&input);
+    match answer.chars().next() {
+        Some(PUBLISH_DECLINED) => None,
+        Some(PUBLISH_PARAMS) => Some(answer[1..].to_string()),
+        other => panic!("unexpected answer {other:?}"),
+    }
+}
+
+/// A message body of the protocol.
+fn message(value: serde_json::Value) -> Vec<u8> {
+    value.to_string().into_bytes()
+}
+
+/// The bodies of the frames `bytes` holds.
+fn frame_bodies(mut bytes: &[u8]) -> Vec<String> {
+    let mut bodies = Vec::new();
+    while !bytes.is_empty() {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let (header, rest) = text.split_once("\r\n\r\n").expect("a frame header");
+        let len: usize = header
+            .strip_prefix("Content-Length: ")
+            .expect("a length")
+            .parse()
+            .unwrap();
+        bodies.push(rest[..len].to_string());
+        bytes = &bytes[header.len() + 4 + len..];
+    }
+    bodies
+}
+
+/// The frames the Rust server writes for `didOpen` of a document, after an
+/// `initialize` that negotiates the publication capabilities in `flags`.
+fn rust_open(uri: &str, version: i64, text: &str, flags: u64) -> Vec<String> {
+    use serde_json::json;
+    let config = vesper::lsp::LensConfig {
+        auditor: None,
+        background: None,
+        ..vesper::lsp::LensConfig::default()
+    };
+    let mut engine = vesper::lsp::Engine::new(config).unwrap();
+    let publishes = json!({
+        "relatedInformation": flags & PUBLICATION_RELATED != 0,
+        "dataSupport": flags & PUBLICATION_HELP_DATA != 0,
+    });
+    let (_, _, error) = engine.frame(&message(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"capabilities":{"textDocument":{"publishDiagnostics":publishes}}}}),
+    ));
+    assert!(error.is_empty(), "{error}");
+    engine.frame(&message(
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    ));
+    let (frames, _, error) = engine.frame(&message(json!({"jsonrpc":"2.0",
+        "method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"version":version,"text":text}}})));
+    assert!(error.is_empty(), "{error}");
+    frame_bodies(&frames)
+}
+
+/// What the sweep saw of the documents the Rust server publishes for.
+#[derive(Default)]
+struct Publications {
+    checked: usize,
+    semantic: usize,
+    with_related: usize,
+    with_help: usize,
+    declined: std::collections::BTreeMap<String, usize>,
+    rust_refused: usize,
+    /// Documents on which the Vesper checker's diagnostics are not the Rust
+    /// checker's: the checker lanes' differences, not the session's.
+    checker_differs: Vec<String>,
+}
+
+impl Publications {
+    /// Compare the session's params for one document with the Rust frames.
+    fn compare(&mut self, uri: &str, version: i64, text: &str, flags: u64) {
+        let rust = rust_open(uri, version, text, flags);
+        let ours = vesper_publish(uri, version, text, flags);
+        let publish: Vec<&String> = rust
+            .iter()
+            .filter(|b| b.contains("textDocument/publishDiagnostics"))
+            .collect();
+        if publish.len() != 1 {
+            self.rust_refused += 1;
+            assert!(ours.is_none(), "answered a refused document {uri:?}");
+            return;
+        }
+        let expected = publish[0];
+        let status = serde_json::from_str::<serde_json::Value>(expected).unwrap()["params"]
+            ["vesper"]["status"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        match ours {
+            None => *self.declined.entry(status).or_default() += 1,
+            Some(params) => {
+                let frame = format!("{PUBLISH_PREFIX}{params}}}");
+                if frame != *expected {
+                    // The same diagnostics in another rendering is the
+                    // session's difference; other diagnostics are the
+                    // checker's.
+                    let diagnostics = |body: &str| {
+                        serde_json::from_str::<serde_json::Value>(body).unwrap()["params"]
+                            ["diagnostics"]
+                            .clone()
+                    };
+                    let (ours, theirs) = (diagnostics(&frame), diagnostics(expected));
+                    assert_ne!(
+                        ours, theirs,
+                        "flags {flags}, uri {uri:?}, source {text:?}\n{frame}\n{expected}"
+                    );
+                    self.checker_differs.push(format!("{text:.200}"));
+                    return;
+                }
+                assert_eq!(rust.len(), 1, "extra frames for {uri:?}");
+                match status.as_str() {
+                    "checked" => self.checked += 1,
+                    "semantic_error" => {
+                        self.semantic += 1;
+                        self.with_related += usize::from(expected.contains("relatedInformation"));
+                        self.with_help += usize::from(expected.contains("\"help\""));
+                    }
+                    other => panic!("answered a {other} document {uri:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// Documents of the corpus that fit the session's bound.
+fn publish_corpus() -> Vec<String> {
+    let mut sources = Vec::new();
+    for dir in ["examples", "tests/fixtures"] {
+        collect(std::path::Path::new(dir), &mut sources);
+    }
+    sources.retain(|s| s.len() <= DOCUMENT_BOUND_BYTES);
+    sources.sort();
+    sources
+}
+
+/// Documents with semantic errors: the checker's own rows with labels, help,
+/// several diagnostics and multi-byte characters.
+const SEMANTIC: [&str; 14] = [
+    "fn main() -> i64 { missing }\n",
+    "fn main() -> i64 { true }\n",
+    "fn main() -> bool { 1 }\n",
+    "fn f(x: i64) -> i64 { x }\nfn main() -> i64 { f(true) }\n",
+    "fn main() -> i64 { let x: bool = 1; 0 }\n",
+    "// 日本語 😀\nfn main() -> i64 { missing + other }\n",
+    "fn main() -> i64 { let a = 1; let a = 2; a }\n",
+    "struct S { a: i64 }\nfn main() -> i64 { S { b: 1 }.a }\n",
+    "fn f() -> i64 { 1 }\nfn f() -> i64 { 2 }\nfn main() -> i64 { f() }\n",
+    "fn main() -> i64 { let v = vec_of(1); v }\n",
+    "enum E { A, B }\nfn main() -> i64 { match E::A { E::A => 1 } }\n",
+    "fn take(sink s: String) {}\nfn main() { let s = String::new(); take(s); take(s); }\n",
+    "fn main() -> i64 { let mut x = 1; let y = in x; x = 2; y }\n",
+    "fn main() { f(); g(); h(); }\n",
+];
+
+/// Every flag combination the client negotiates.
+const FLAG_SETS: [u64; 4] = [0, PUBLICATION_RELATED, PUBLICATION_HELP_DATA, 3];
+
+/// A mutation of `source`: the token `from` replaced by `to` at a random
+/// occurrence, or a line removed.
+fn mutate(rng: &mut Lcg, source: &str, words: &[&str]) -> String {
+    match rng.below(4) {
+        0 => {
+            let lines: Vec<&str> = source.lines().collect();
+            if lines.len() < 2 {
+                return source.to_string();
+            }
+            let skip = rng.below(lines.len());
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != skip)
+                .map(|(_, l)| format!("{l}\n"))
+                .collect()
+        }
+        _ => {
+            let from = words[rng.below(words.len())];
+            let to = words[rng.below(words.len())];
+            let hits: Vec<usize> = source.match_indices(from).map(|(i, _)| i).collect();
+            if hits.is_empty() {
+                return source.to_string();
+            }
+            let at = hits[rng.below(hits.len())];
+            format!("{}{to}{}", &source[..at], &source[at + from.len()..])
+        }
+    }
+}
+
+/// The session's params for every document it answers are the Rust
+/// server's, byte for byte, and everything else is declined: the corpus, its
+/// mutations and the hand-written semantic errors, over every negotiated
+/// capability and URIs that need escaping.
+#[test]
+fn publish_diagnostics_matches_rust() {
+    let corpus = publish_corpus();
+    let mut documents: Vec<String> = SEMANTIC.iter().map(|s| s.to_string()).collect();
+    documents.extend(SOURCES.iter().map(|s| s.to_string()));
+    documents.extend(corpus.iter().cloned());
+    let words = [
+        "i64", "bool", "u64", "String", "true", "0", "1", "main", "x", "let", "fn", "return",
+        "mut", "in", "(", ")", "{", "}", ";", ",", "+", "==", "->",
+    ];
+    let mut rng = Lcg(0x2b);
+    let bases: Vec<String> = corpus
+        .iter()
+        .cloned()
+        .chain(SEMANTIC.iter().map(|s| s.to_string()))
+        .collect();
+    for source in &bases {
+        for _ in 0..4 {
+            documents.push(mutate(&mut rng, source, &words));
+        }
+    }
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut seen = Publications::default();
+    for (n, text) in documents.iter().enumerate() {
+        let flags = FLAG_SETS[n % FLAG_SETS.len()];
+        let uri = uris[n % uris.len()];
+        seen.compare(uri, 1 + (n as i64 % 7), text, flags);
+    }
+    // Every flag set over the hand-written errors.
+    for text in SEMANTIC {
+        for flags in FLAG_SETS {
+            seen.compare("file:///work/b.ves", 3, text, flags);
+        }
+    }
+    eprintln!(
+        "published {} checked and {} semantic ({} with related, {} with help); declined {:?}; \
+         refused by Rust {}; {} documents where the Vesper checker's diagnostics differ",
+        seen.checked,
+        seen.semantic,
+        seen.with_related,
+        seen.with_help,
+        seen.declined,
+        seen.rust_refused,
+        seen.checker_differs.len()
+    );
+    for source in seen.checker_differs.iter().take(5) {
+        eprintln!("checker differs: {source:?}");
+    }
+    assert!(seen.checked >= MIN_CHECKED, "only {} checked", seen.checked);
+    assert!(
+        seen.semantic >= MIN_SEMANTIC,
+        "only {} semantic",
+        seen.semantic
+    );
+    assert!(seen.with_related > 0 && seen.with_help > 0);
+    assert!(
+        seen.checker_differs.len() <= MAX_CHECKER_DIFFERS,
+        "{} documents where the checker differs",
+        seen.checker_differs.len()
+    );
+}
+
+/// The constants `publish.ves` mirrors from Rust.
+#[test]
+fn publish_constants_match_rust() {
+    let limits = AnalysisLimits::default();
+    assert_eq!(limits.max_diagnostics, 64);
+    assert_eq!(limits.max_diagnostic_bytes, 65_536);
+    assert_eq!(size_of::<Diagnostic>(), 112);
+    assert_eq!(size_of::<DiagnosticLabel>(), 40);
+    let diagnostics = vesper_diagnostics::Limits::default();
+    let span = diagnostics.span;
+    assert_eq!(
+        [
+            span.max_source_bytes,
+            span.max_lines,
+            span.max_metadata_bytes,
+            span.max_work,
+            span.max_edits,
+            span.max_output_bytes,
+            span.max_diagnostics,
+            span.max_labels,
+            span.max_fixes,
+            span.max_text_bytes,
+            diagnostics.max_name_bytes,
+        ],
+        [
+            131072, 32769, 1048576, 67108864, 0, 262144, 256, 1024, 0, 131072, 4096
+        ]
+    );
+    assert_eq!(size_of::<vesper_span::DiagnosticData>(), 128);
+    assert_eq!(size_of::<vesper_span::Label>(), 48);
+    assert_eq!(size_of::<serde_json::Value>(), 32);
+}

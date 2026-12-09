@@ -180,8 +180,8 @@ fn encode(
 // The rendering's outcome: the LSP JSON array, or the error's `Display`
 // text and its unavailable kind.
 enum Rendered {
-    Json(ChunkSeq[u8]),
-    Refused(ChunkSeq[u8], bool)
+    RenderedJson(ChunkSeq[u8]),
+    RenderRefused(ChunkSeq[u8], bool)
 }
 
 fn resource_name(inout o: ChunkSeq[u8], r: Res) {
@@ -210,7 +210,7 @@ fn failure_text(f: Failure) -> Rendered {
                 inout o,
                 in "terminal source contains a line separator unsupported by the shared line profile"
             );
-            return Rendered::Refused(o, false);
+            return Rendered::RenderRefused(o, false);
         },
         _ => (),
     }
@@ -244,7 +244,7 @@ fn failure_text(f: Failure) -> Rendered {
         Failure::FailOutput => put(inout o, in "Output"),
         Failure::UnsupportedLineEnding => (),
     }
-    Rendered::Refused(o, span)
+    Rendered::RenderRefused(o, span)
 }
 
 fn totals_ok(t: Totals) -> Result[Totals, Failure] {
@@ -303,7 +303,7 @@ fn render(
         raise(f, resume) => json_err(f),
     };
     match json {
-        Result::Ok(j) => Rendered::Json(j),
+        Result::Ok(j) => Rendered::RenderedJson(j),
         Result::Err(f) => failure_text(f),
     }
 }
@@ -400,11 +400,26 @@ fn filtered(inout o: ChunkSeq[u8], in a: Slice[u8], related: bool, help_data: bo
     }
 }
 
+// The words before the URI text: the ten span limits, the name budget, the
+// three record sizes and the two publication flags.
+const HEADER_WORDS: u64 = 16;
+
 // `diagnostic_payload` and the publication filter over the words at
-// `start`, the answer into `o`.
+// `start` of `input`, whose source text is the one the words carry, the
+// answer into `o`.
 pub fn diagnostic_payload(inout o: ChunkSeq[u8], in input: Str, start: u64) {
-    o.truncate(0);
     let b = input.as_bytes();
+    let mut r = Reader { pos: wrapping_add(start, wrapping_mul(HEADER_WORDS, WORD_BYTES)) };
+    let uri_at = text(in b, inout r);
+    let src_at = text(in b, inout r);
+    let src_end = wrapping_add(src_at, len_at(in b, src_at));
+    diagnostic_payload_of(inout o, in b, in input[src_at..src_end], start);
+}
+
+// `diagnostic_payload` over the words `b` at `start`, the document's text
+// `src` given apart from them.
+pub fn diagnostic_payload_of(inout o: ChunkSeq[u8], in b: Slice[u8], in src: Str, start: u64) {
+    o.truncate(0);
     let mut r = Reader { pos: start };
     let limits = span_limits(in b, inout r);
     let max_name_bytes = next(in b, inout r);
@@ -414,13 +429,12 @@ pub fn diagnostic_payload(inout o: ChunkSeq[u8], in input: Str, start: u64) {
     let related = next(in b, inout r) != 0;
     let help_data = next(in b, inout r) != 0;
     let uri_at = text(in b, inout r);
-    let src_at = text(in b, inout r);
+    let _src_at = text(in b, inout r);
     let tag = next(in b, inout r);
     let uri = match String::from_utf8(in b[uri_at..wrapping_add(uri_at, len_at(in b, uri_at))]) {
         Option::Some(s) => s,
         Option::None => String::new(),
     };
-    let src_end = wrapping_add(src_at, len_at(in b, src_at));
     put(inout o, in "{\"diagnostics\":");
     if tag == Tag::Resource || tag == Tag::Unsupported {
         let reason = text(in b, inout r);
@@ -438,7 +452,7 @@ pub fn diagnostic_payload(inout o: ChunkSeq[u8], in input: Str, start: u64) {
         return;
     }
     let rendered = render(
-        in input[src_at..src_end],
+        in src,
         in uri,
         in caps_of(in limits, narrow_usize(max_name_bytes)),
         in DiagnosticSizes {
@@ -452,7 +466,7 @@ pub fn diagnostic_payload(inout o: ChunkSeq[u8], in input: Str, start: u64) {
         r.pos
     );
     match rendered {
-        Rendered::Json(json) => {
+        Rendered::RenderedJson(json) => {
             filtered(inout o, in json.as_slice(), related, help_data);
             put(inout o, in ",\"status\":\"");
             if tag == Tag::Parse {
@@ -461,7 +475,7 @@ pub fn diagnostic_payload(inout o: ChunkSeq[u8], in input: Str, start: u64) {
                 put(inout o, in "semantic_error\",\"kind\":\"semantic\"}");
             }
         },
-        Rendered::Refused(message, span) => {
+        Rendered::RenderRefused(message, span) => {
             let kind = if span {
                 "invalid_compiler_span"
             } else {

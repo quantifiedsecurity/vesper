@@ -5,25 +5,19 @@
 //   byte and span budgets every diagnostic list passes before it is
 //   published, with the reason text `AnalysisFailure::Resource` carries.
 // - `lsp_analysis_fits`: whether the post-checker metadata and type-node
-//   budgets provably hold for a document (see `ANALYSIS_BOUND_BYTES`).
+//   budgets provably hold for a document (see `DOCUMENT_BOUND_BYTES`).
 // - `lsp_source_blake3`: the `source_blake3` of the `vesper` metadata object,
 //   the BLAKE3 digest of a document's text in lowercase hex.
+// - `publish_diagnostics` (slice 2b, publish.ves): the publishDiagnostics
+//   params of a document over the Vesper checker.
 //
 // The pre-checker guards (lexical limits, doc preflight, `editor_ast_guard`)
 // are @vesper/editor-guard's (#6657).
+pub use self::publish::{DOCUMENT_BOUND_BYTES, Publication, publish_diagnostics};
 use self::budget::{diagnostics_verdict, verdict_reason};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 
 const BYTE_BITS: u32 = 8;
-// The budgets after the checker (`max_metadata_bytes` 524,288 of serialized
-// AST and world, `max_type_nodes` 2,048) are measured over Rust values the
-// session does not have. Over the corpus and generated sources that pass
-// the editor guards, the metadata is at most 21.4 bytes and the type nodes
-// at most 0.22 per source byte (tests/self_host_lsp_session.rs,
-// `analysis_bound_holds`), so a document of up to 4,096 bytes stays under
-// both with a factor of two or more. The session declines a larger one
-// rather than guess.
-const ANALYSIS_BOUND_BYTES: u64 = 4096;
 
 // The packing the harness reads (`unpack_text`): the byte length, then the
 // bytes eight per word, little-endian.
@@ -58,9 +52,9 @@ pub fn lsp_diagnostics_budget(in input: Str) -> ChunkSeq[u64] {
     pack(in verdict_reason(verdict).as_bytes())
 }
 
-// 1 when the document is within `ANALYSIS_BOUND_BYTES`, else 0.
+// 1 when the document is within `DOCUMENT_BOUND_BYTES`, else 0.
 pub fn lsp_analysis_fits(in input: Str) -> u64 {
-    if input.as_bytes().len() <= ANALYSIS_BOUND_BYTES {
+    if input.as_bytes().len() <= DOCUMENT_BOUND_BYTES {
         1
     } else {
         0
@@ -72,4 +66,50 @@ pub fn lsp_source_blake3(in input: Str) -> ChunkSeq[u64] {
     let mut hex = String::new();
     digest_hex(blake3(in input.as_bytes()), inout hex);
     pack(in hex.as_bytes())
+}
+
+// The words of `lsp_publish_params`' input: the client's `Publication`
+// flags, the document's version, then the URI and the text, each a length
+// and its bytes.
+const PUBLISH_HEADER_BYTES: u64 = 16;
+const PUBLISH_DECLINED: u8 = 68;
+const PUBLISH_PARAMS: u8 = 80;
+
+// The harness entry of `publish_diagnostics`: the packed answer is `D` for a
+// document the session declines, else `P` and the params text.
+pub fn lsp_publish_params(in input: Str) -> ChunkSeq[u64] {
+    let b = input.as_bytes();
+    let flags = b.try_read_u64_le(0).unwrap_or(0);
+    let version = wrapping_i64(b.try_read_u64_le(8).unwrap_or(0));
+    let uri_len = b.try_read_u64_le(PUBLISH_HEADER_BYTES).unwrap_or(0);
+    let uri_at = wrapping_add(PUBLISH_HEADER_BYTES, 8);
+    let text_len_at = wrapping_add(uri_at, uri_len);
+    let text_len = b.try_read_u64_le(text_len_at).unwrap_or(0);
+    let text_at = wrapping_add(text_len_at, 8);
+    // The input is words and text, not UTF-8: the strings are read from
+    // its bytes.
+    let uri = match String::from_utf8(in b[uri_at..text_len_at]) {
+        Option::Some(v) => v,
+        Option::None => return pack(in "D".as_bytes()),
+    };
+    let text = match String::from_utf8(in b[text_at..wrapping_add(text_at, text_len)]) {
+        Option::Some(v) => v,
+        Option::None => return pack(in "D".as_bytes()),
+    };
+    let mut params = ChunkSeq::new[u8]();
+    let answered = publish_diagnostics(
+        in uri.as_str(),
+        version,
+        in text.as_str(),
+        flags,
+        inout params
+    );
+    let mut r#out = ChunkSeq::new[u8]();
+    if answered {
+        r#out.push(PUBLISH_PARAMS);
+        r#out.extend(in params.as_slice());
+    } else {
+        r#out.push(PUBLISH_DECLINED);
+    }
+    pack(in r#out.as_slice())
 }

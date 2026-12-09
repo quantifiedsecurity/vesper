@@ -1,0 +1,259 @@
+// The `textDocument/publishDiagnostics` params of the Rust-free session for
+// one document (#6625, slice 2b): `Session::diagnostics` of src/lsp/session.rs
+// for the documents the Vesper session answers, and a decline for every
+// other.
+//
+// The session answers a document that parses cleanly, passes the editor's
+// guards, is no larger than `DOCUMENT_BOUND_BYTES` and whose diagnostics (the
+// Vesper checker's, `checked_all`) pass the aggregate budgets: "checked" when
+// it has none, the rendered diagnostics otherwise. A parse failure is the
+// recovery payload (slice 3), a guard trip or a budget refusal the "analysis
+// unavailable" warning and the Lens re-check (a later slice): each declines.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all};
+use @vesper/editor-guard::{ast_trip, editor_limits, lexical_trip};
+use @vesper/lsp-publish::{checked_params, publish_params};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use self::budget::{Verdict, diagnostics_verdict};
+
+// `AnalysisLimits::default()`'s diagnostic budgets and the sizes of the
+// records they charge (`size_of::<Diagnostic>()`, `size_of::<DiagnosticLabel>()`).
+const MAX_DIAGNOSTICS: u64 = 64;
+const MAX_DIAGNOSTIC_BYTES: u64 = 65536;
+const DIAGNOSTIC_RECORD_BYTES: u64 = 112;
+const LABEL_RECORD_BYTES: u64 = 40;
+
+// `vesper_diagnostics::Limits::default()`: the span limits in field order
+// (`vesper_span::Limits`) and the name budget.
+const SPAN_MAX_SOURCE_BYTES: u64 = 131072;
+const SPAN_MAX_LINES: u64 = 32769;
+const SPAN_MAX_METADATA_BYTES: u64 = 1048576;
+const SPAN_MAX_WORK: u64 = 67108864;
+const SPAN_MAX_EDITS: u64 = 0;
+const SPAN_MAX_OUTPUT_BYTES: u64 = 262144;
+const SPAN_MAX_DIAGNOSTICS: u64 = 256;
+const SPAN_MAX_LABELS: u64 = 1024;
+const SPAN_MAX_FIXES: u64 = 0;
+const SPAN_MAX_TEXT_BYTES: u64 = 131072;
+const MAX_NAME_BYTES: u64 = 4096;
+// `size_of::<vesper_span::DiagnosticData>()`, `size_of::<vesper_span::Label>()`
+// and `size_of::<serde_json::Value>()`, which the payload's budgets charge.
+const DATA_RECORD_BYTES: u64 = 128;
+const SPAN_LABEL_RECORD_BYTES: u64 = 48;
+const VALUE_RECORD_BYTES: u64 = 32;
+
+// `payload_tags::SEMANTIC` of src/lsp/session.rs.
+const TAG_SEMANTIC: u64 = 1;
+// `push_diag_fields`' help flag: 1 when a length and text follow.
+const HELP_PRESENT: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+
+// The budgets after the checker (`max_metadata_bytes` 524,288 of serialized
+// AST and world, `max_type_nodes` 2,048) are measured over Rust values the
+// session does not have. Over the corpus and generated sources that pass
+// the editor guards, the metadata is at most 21.4 bytes and the type nodes
+// at most 0.22 per source byte (tests/self_host_lsp_session.rs,
+// `analysis_bound_holds`), so a document of up to 4,096 bytes stays under
+// both with a factor of two or more. The session declines a larger one
+// rather than guess.
+pub const DOCUMENT_BOUND_BYTES: u64 = 4096;
+
+// Publication flags of the client's `publishDiagnostics` capabilities.
+pub enum Publication: _ {
+    Related = 1,
+    HelpData = 2
+}
+
+copy struct Reader {
+    pos: u64
+}
+
+fn next(in b: Slice[u8], inout r: Reader) -> u64 {
+    let value = b.try_read_u64_le(r.pos).unwrap_or(0);
+    r.pos = wrapping_add(r.pos, WORD_BYTES);
+    value
+}
+
+fn put_word(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for _ in 0..WORD_BYTES {
+        r#out.push(wrapping_u8(word & 255));
+        word = word >> BYTE_BITS;
+    }
+}
+
+// A length-prefixed text copied from `b` at the reader to `out`.
+fn copy_text(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout r: Reader) {
+    let len = next(in b, inout r);
+    put_word(inout r#out, len);
+    let at = r.pos;
+    r#out.extend(in b[at..wrapping_add(at, len)]);
+    r.pos = wrapping_add(at, len);
+}
+
+// Whether `lowered`'s front end found a lexical or parse error.
+fn parse_failed(in text: Str) -> bool {
+    let lowered = lower_source(in text);
+    lowered.p.d.code.len() != 0 || lowered.desync != 0
+}
+
+// The input of `diagnostics_verdict`: the budgets, the source and the
+// diagnostics' fields (which begin with their count).
+fn budget_input(in text: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let mut input = ChunkSeq::new[u8]();
+    put_word(inout input, MAX_DIAGNOSTICS);
+    put_word(inout input, MAX_DIAGNOSTIC_BYTES);
+    put_word(inout input, DIAGNOSTIC_RECORD_BYTES);
+    put_word(inout input, LABEL_RECORD_BYTES);
+    put_word(inout input, text.len());
+    put_word(inout input, count);
+    put_word(inout input, fields.len());
+    input.extend(in text);
+    input.extend(in fields);
+    input
+}
+
+// 1 when `flags` has `bit`, else 0.
+fn flag_word(flags: u64, bit: u64) -> u64 {
+    if (flags & bit) != 0 { 1 } else { 0 }
+}
+
+// The words `diagnostic_payload_words` writes, without the round count, for
+// a semantic failure of the document `uri` with `text`: the checker's fields
+// reordered (a diagnostic's help comes before its span).
+fn payload_input(
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    flags: u64,
+    count: u64,
+    in fields: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    put_word(inout o, SPAN_MAX_SOURCE_BYTES);
+    put_word(inout o, SPAN_MAX_LINES);
+    put_word(inout o, SPAN_MAX_METADATA_BYTES);
+    put_word(inout o, SPAN_MAX_WORK);
+    put_word(inout o, SPAN_MAX_EDITS);
+    put_word(inout o, SPAN_MAX_OUTPUT_BYTES);
+    put_word(inout o, SPAN_MAX_DIAGNOSTICS);
+    put_word(inout o, SPAN_MAX_LABELS);
+    put_word(inout o, SPAN_MAX_FIXES);
+    put_word(inout o, SPAN_MAX_TEXT_BYTES);
+    put_word(inout o, MAX_NAME_BYTES);
+    put_word(inout o, DATA_RECORD_BYTES);
+    put_word(inout o, SPAN_LABEL_RECORD_BYTES);
+    put_word(inout o, VALUE_RECORD_BYTES);
+    put_word(
+        inout o,
+        if (flags & Publication::Related) != 0 {
+            1
+        } else {
+            0
+        }
+    );
+    put_word(
+        inout o,
+        if (flags & Publication::HelpData) != 0 {
+            1
+        } else {
+            0
+        }
+    );
+    put_word(inout o, uri.len());
+    o.extend(in uri);
+    put_word(inout o, text.len());
+    o.extend(in text);
+    put_word(inout o, TAG_SEMANTIC);
+    put_word(inout o, count);
+    let mut r = Reader { pos: WORD_BYTES };
+    for _ in 0..count {
+        copy_text(inout o, in fields, inout r);
+        copy_text(inout o, in fields, inout r);
+        let start = next(in fields, inout r);
+        let end = next(in fields, inout r);
+        let related = next(in fields, inout r);
+        // The labels come after the span in the payload and before the help
+        // in the fields: hold them, then read the help.
+        let mut labels = ChunkSeq::new[u8]();
+        for _ in 0..related {
+            put_word(inout labels, next(in fields, inout r));
+            put_word(inout labels, next(in fields, inout r));
+            copy_text(inout labels, in fields, inout r);
+        }
+        if next(in fields, inout r) == HELP_PRESENT {
+            put_word(inout o, 1);
+            copy_text(inout o, in fields, inout r);
+        } else {
+            put_word(inout o, 0);
+            put_word(inout o, 0);
+        }
+        put_word(inout o, start);
+        put_word(inout o, end);
+        put_word(inout o, related);
+        o.extend(in labels.as_slice());
+    }
+    o
+}
+
+// The hex digest of `text`.
+fn source_hex(in text: Slice[u8]) -> String {
+    let mut hex = String::new();
+    digest_hex(blake3(in text), inout hex);
+    hex
+}
+
+// `Session::diagnostics`' params for the document `uri` (at `version`, with
+// `text`) when the Vesper session answers it, and whether it did. `flags` are
+// the client's `Publication` capabilities.
+pub fn publish_diagnostics(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8]
+) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() > DOCUMENT_BOUND_BYTES {
+        return false;
+    }
+    if lexical_trip(in text, editor_limits()) != 0 {
+        return false;
+    }
+    if parse_failed(in text) {
+        return false;
+    }
+    if ast_trip(in text, editor_limits()) != 0 {
+        return false;
+    }
+    let hex = source_hex(in bytes);
+    match checked_all(in text) {
+        CheckedFields::Declined(_) => false,
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 {
+                checked_params(inout params, in uri.as_bytes(), version, in hex.as_bytes());
+                return true;
+            }
+            let budget = budget_input(in bytes, count, in fields.as_slice());
+            if diagnostics_verdict(in budget.as_slice()) != Verdict::Within {
+                return false;
+            }
+            let input = payload_input(
+                in uri.as_bytes(),
+                in bytes,
+                flags,
+                count,
+                in fields.as_slice()
+            );
+            publish_params(
+                inout params,
+                in input.as_slice(),
+                in text,
+                in uri.as_bytes(),
+                version,
+                in hex.as_bytes()
+            )
+        },
+    }
+}

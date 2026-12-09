@@ -3971,10 +3971,11 @@ fn server_entry() -> &'static Entry {
     ENTRY.get_or_init(|| server_function("lsp_server_run"))
 }
 
-/// `lsp_session_run` of @vesper/lsp-server: the Vesper session (#6625).
+/// `lsp_session_run` of @vesper/lsp-server: the Vesper session (#6625), with
+/// the publish seam answering as @vesper/cli's override does.
 fn session_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
-    ENTRY.get_or_init(|| server_function("lsp_session_run"))
+    ENTRY.get_or_init(|| native_function("lsp_session_run"))
 }
 
 /// `lsp_server_live` of @vesper/lsp-server, bound to the host engine.
@@ -3983,8 +3984,109 @@ fn live_entry() -> &'static Entry {
     ENTRY.get_or_init(|| server_function("lsp_server_live"))
 }
 
+/// `lsp_server_live` of the loop with the Vesper publish seam: the live
+/// session's entry (#6625).
+fn native_live_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| native_function("lsp_server_live"))
+}
+
+/// The loop with the publish seam of @vesper/cli's override of
+/// @vesper/driver-engines (stage2-override), which the Rust loader never
+/// reads: the loop's package and @vesper/driver-engines are copied beside
+/// each other, the seam's stub in the copy replaced by the override's
+/// function and @vesper/lsp-session added to its dependencies.
+fn native_root() -> &'static std::path::Path {
+    static ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!("vesper-lsp-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engines = root.join("driver-engines");
+        copy_package(
+            &repo().join("packages/vesper-lsp-server"),
+            &root.join("lsp-server"),
+            Some(("@vesper/driver-engines", &engines)),
+        );
+        copy_package(
+            &repo().join("packages/vesper-driver-engines"),
+            &engines,
+            None,
+        );
+        let over = std::fs::read_to_string(repo().join(OVERRIDE_ENGINES)).unwrap();
+        let seam = &over[over.find(SEAM_FN).expect("the override's seam")..];
+        let seam = &seam[..seam.find("\n}\n").unwrap() + "\n}\n".len()];
+        let path = engines.join("src/engines.ves");
+        let stub = std::fs::read_to_string(&path).unwrap();
+        let from = stub.find(SEAM_FN).expect("the stub's seam");
+        let to = from + stub[from..].find("\n}\n").unwrap() + "\n}\n".len();
+        let patched = format!(
+            "use @vesper/lsp-session::{{publish_diagnostics}};\n{}{seam}{}",
+            &stub[..from],
+            &stub[to..]
+        );
+        std::fs::write(&path, patched).unwrap();
+        let manifest = engines.join("Loom.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!(
+            "\"@vesper/lsp-session\" = {{ version = \"^0.1\", path = {:?} }}\n",
+            repo().join("packages/vesper-lsp-session")
+        ));
+        std::fs::write(&manifest, text).unwrap();
+        root
+    })
+}
+
+/// The override of the engines module and the seam's signature line.
+const OVERRIDE_ENGINES: &str =
+    "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
+const SEAM_FN: &str = "pub fn lsp_publish_diagnostics(";
+
+/// Copy the package at `from` to `to`, its manifest's dependency paths made
+/// absolute, and the dependency `replaced` pointed at another directory.
+fn copy_package(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    replaced: Option<(&str, &std::path::Path)>,
+) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if source.is_dir() {
+            copy_package(&source, &target, replaced);
+        } else if entry.file_name() == "Loom.toml" {
+            let text = std::fs::read_to_string(&source).unwrap();
+            let text: Vec<String> = text
+                .lines()
+                .map(|line| match line.split_once("path = \"") {
+                    Some((head, rest)) => {
+                        let (relative, tail) = rest.split_once('"').unwrap();
+                        let dir = match replaced {
+                            Some((name, dir)) if head.contains(name) => dir.to_path_buf(),
+                            _ => from.join(relative).canonicalize().unwrap(),
+                        };
+                        format!("{head}path = {:?}{tail}", dir)
+                    }
+                    None => line.to_string(),
+                })
+                .collect();
+            std::fs::write(&target, text.join("\n") + "\n").unwrap();
+        } else {
+            std::fs::copy(&source, &target).unwrap();
+        }
+    }
+}
+
+fn native_function(name: &str) -> Entry {
+    server_function_in(&native_root().join("lsp-server"), name)
+}
+
 fn server_function(name: &str) -> Entry {
-    let assembled = vesper::packages::load(&repo().join("packages/vesper-lsp-server")).unwrap();
+    server_function_in(&repo().join("packages/vesper-lsp-server"), name)
+}
+
+fn server_function_in(package: &std::path::Path, name: &str) -> Entry {
+    let assembled = vesper::packages::load(package).unwrap();
     assert!(assembled.ok(), "{:?}", assembled.diagnostics);
     let imports = assembled.imports(None).unwrap();
     let checked = vesper::ffi_lowering::check_module(&assembled.module, &imports)
@@ -4119,7 +4221,11 @@ fn vesper_client_with(
     native: bool,
 ) -> (Vec<u8>, Result<(), String>) {
     // Compile the loop first, so a pause starts once it is reading.
-    let entry = live_entry();
+    let entry = if native {
+        native_live_entry()
+    } else {
+        live_entry()
+    };
     let (input_rd, mut input_wr) = std::io::pipe().unwrap();
     let (mut output_rd, output_wr) = std::io::pipe().unwrap();
     let feeder = std::thread::spawn(move || {
@@ -4284,6 +4390,8 @@ fn server_sessions() -> Vec<(&'static str, Vec<u8>)> {
     let source =
         "fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\nfn main() -> i64 {\n    add(1, 2)\n}\n";
     let broken = "fn main( -> {\n";
+    // A program the checker accepts: `source`'s `a + b` needs `Fail[ArithOverflow]`.
+    let clean = "fn add(a: i64, b: i64) -> i64 {\n    wrapping_add(a, b)\n}\n\nfn main() -> i64 {\n    add(1, 2)\n}\n";
     let uri = "file:///work/main.ves";
     let caps = json!({
         "textDocument":{"publishDiagnostics":{"relatedInformation":true},
@@ -4498,6 +4606,122 @@ fn server_sessions() -> Vec<(&'static str, Vec<u8>)> {
             ]),
         ),
         (
+            "diagnostics: valid document",
+            session(vec![
+                srv_initialize(caps.clone()),
+                notify("initialized", json!({})),
+                did_open(uri, clean),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: errors with related information and help",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(
+                    uri,
+                    "fn f() -> i64 { 1 }\nfn f() -> i64 { 2 }\nfn main() -> i64 { missing + f() }\n",
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: editing",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, clean),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":2},"contentChanges":[
+                        {"range":{"start":{"line":5,"character":4},"end":{"line":5,"character":7}},"text":"nope"}
+                    ]}),
+                ),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":clean}]}),
+                ),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":4},"contentChanges":[
+                        {"text":"fn main() -> bool { 1 }\n"},
+                        {"range":{"start":{"line":0,"character":13},"end":{"line":0,"character":17}},"text":"i64"}
+                    ]}),
+                ),
+                notify("textDocument/didClose", doc(uri)),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: no publication capabilities",
+            session(vec![
+                srv_initialize(json!({})),
+                did_open(uri, "fn main() -> i64 { missing }\n"),
+                did_open("file:///work/two.ves", "fn main() -> i64 { 1 }\n"),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: unicode document and URI",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(
+                    "file:///work/\u{fc}n\u{ef}.ves",
+                    "// \u{1f600} \u{65e5}\u{672c}\nfn main() -> i64 { missing }\n",
+                ),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":"file:///work/\u{fc}n\u{ef}.ves","version":2},"contentChanges":[
+                        {"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":2}},"text":"pub fn"}
+                    ]}),
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: rejected notifications",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, clean),
+                did_open(uri, clean),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":1},"contentChanges":[{"text":"x"}]}),
+                ),
+                notify("textDocument/didClose", doc("file:///work/never.ves")),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: manifest and parse failure",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open("file:///work/Loom.toml", "[package]\nname = \"x\"\n"),
+                did_open(uri, broken),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: navigation of an open document",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, clean),
+                srv_request(json!(2), "textDocument/documentSymbol", doc(uri)),
+                srv_request(json!(3), "textDocument/definition", position(5, 4)),
+                srv_request(json!(4), "workspace/symbol", json!({"query":"add"})),
+                notify("textDocument/didClose", doc(uri)),
+                srv_request(json!(5), "workspace/symbol", json!({"query":"add"})),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: a document the checker leaves to Rust",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, &format!("{}\n", "fn f() -> i64 { 1 }\n".repeat(400))),
+                shutdown_exit(),
+            ]),
+        ),
+        (
             "framing error",
             session(vec![
                 srv_initialize(json!({})),
@@ -4551,17 +4775,25 @@ const SESSION_DECLINED: &str = "is not available in the Rust-free vesper yet";
 /// The fewest of `server_sessions` the Vesper session must answer. A
 /// decline is not a difference, so this floor is what keeps a regression
 /// from turning answered sessions into declined ones.
-const MIN_SESSIONS_ANSWERED: usize = 11;
+const MIN_SESSIONS_ANSWERED: usize = 18;
 
 /// How a replay of one recorded session ended.
 enum Replay {
     /// The Vesper session answered and matched Rust byte for byte.
     Answered,
-    /// The Vesper session declined; what it wrote before is a prefix of
-    /// Rust's output.
-    Declined,
+    /// The Vesper session declined after writing this many frames, a prefix
+    /// of Rust's output.
+    Declined(usize),
     /// A difference, described.
     Differ(String),
+}
+
+/// How many frames `bytes` holds.
+fn frame_count(bytes: &[u8]) -> usize {
+    bytes
+        .windows(b"Content-Length".len())
+        .filter(|w| *w == b"Content-Length")
+        .count()
 }
 
 /// Compare the Vesper session's `(out, result)` with Rust's for one session.
@@ -4569,7 +4801,7 @@ fn replay(rust: &(Vec<u8>, Result<(), String>), vesper: &(Vec<u8>, Result<(), St
     let declined = matches!(&vesper.1, Err(text) if text.contains(SESSION_DECLINED));
     if declined {
         return if rust.0.starts_with(&vesper.0) {
-            Replay::Declined
+            Replay::Declined(frame_count(&vesper.0))
         } else {
             Replay::Differ("declined after frames Rust did not write".into())
         };
@@ -4596,21 +4828,22 @@ fn replay(rust: &(Vec<u8>, Result<(), String>), vesper: &(Vec<u8>, Result<(), St
 /// its result; one it declines is counted, not compared.
 #[test]
 fn session_matches_rust() {
-    let (mut answered, mut declined) = (0, 0);
+    let (mut answered, mut declined) = (0, vec![]);
     let mut differ = vec![];
     let sessions = server_sessions();
     for (name, stream) in &sessions {
         let rust = rust_server(stream);
         match replay(&rust, &vesper_session(stream)) {
             Replay::Answered => answered += 1,
-            Replay::Declined => declined += 1,
+            Replay::Declined(frames) => declined.push((*name, frames)),
             Replay::Differ(text) => differ.push(format!("{name}: {text}")),
         }
     }
     eprintln!(
-        "session: {} sessions, {answered} answered, {declined} declined, {} differ",
+        "session: {} sessions, {answered} answered, {} differ, {} declined: {declined:?}",
         sessions.len(),
-        differ.len()
+        differ.len(),
+        declined.len()
     );
     assert!(differ.is_empty(), "{}", differ.join("\n"));
     assert!(
@@ -4633,7 +4866,7 @@ fn live_session_matches_rust() {
                 let vesper = vesper_client_with(vec![stream.clone()], chunk, waits, true);
                 match replay(&rust, &vesper) {
                     Replay::Answered => answered += 1,
-                    Replay::Declined => declined += 1,
+                    Replay::Declined(_) => declined += 1,
                     Replay::Differ(text) => {
                         differ.push(format!("{name} (chunk {chunk}, waits {waits}): {text}"))
                     }
