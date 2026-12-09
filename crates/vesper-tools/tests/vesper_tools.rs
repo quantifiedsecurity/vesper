@@ -80,6 +80,42 @@ struct Tool {
     rust: &'static str,
     package: &'static str,
     cases: &'static [Case],
+    /// Cases built at run time, from tables of file contents.
+    generated: fn() -> Vec<Case>,
+}
+
+/// No generated cases.
+fn no_generated() -> Vec<Case> {
+    Vec::new()
+}
+
+/// The audit cases that vary only in one input: each catalog, policy or
+/// snapshot of the error tables, with the example for the other two.
+fn audit_generated() -> Vec<Case> {
+    fn leak(
+        bytes: &'static [u8],
+        at: usize,
+        name: &'static str,
+    ) -> &'static [(&'static str, &'static [u8])] {
+        let mut files: [(&'static str, &'static [u8]); 3] = [
+            (AUDIT_SNAPSHOT, AUDIT_SOLUTION_JSON),
+            (AUDIT_CATALOG, AUDIT_CATALOG_JSON),
+            (AUDIT_POLICY, AUDIT_POLICY_JSON),
+        ];
+        files[at] = (name, bytes);
+        Box::leak(Box::new(files))
+    }
+    let mut cases = vec![];
+    for (at, name, table) in [
+        (0, AUDIT_SNAPSHOT, AUDIT_SNAPSHOT_ERRORS),
+        (1, AUDIT_CATALOG, AUDIT_CATALOG_ERRORS),
+        (2, AUDIT_POLICY, AUDIT_POLICY_ERRORS),
+    ] {
+        for bytes in table {
+            cases.push(with_files(AUDIT_ARGS, leak(bytes, at, name), &[]));
+        }
+    }
+    cases
 }
 
 const VALID: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -1462,6 +1498,75 @@ const fn joined<const N: usize>(
     bytes
 }
 
+const AUDIT_SNAPSHOT: &str = "snapshot.lock";
+const AUDIT_CATALOG: &str = "catalog.json";
+const AUDIT_POLICY: &str = "policy.json";
+const AUDIT_SOLUTION_JSON: &[u8] = br#"{
+  "schema_version": 1,
+  "roots": [{"name": "@org/app", "version": "^1", "features": ["native"]}],
+  "packages": [
+    {
+      "manifest": {
+        "package": {"name": "@org/app", "version": "1.0.0", "edition": "2026", "license": "MIT"},
+        "features": {"native": {"sys_deps": ["libdemo ^1"]}},
+        "dependencies": {},
+        "build-sandbox": null,
+        "resolver": null,
+        "verification": null
+      },
+      "features": []
+    }
+  ],
+  "system_packages": [{"name": "libdemo", "version": "1.0.0"}]
+}"#;
+const AUDIT_CATALOG_JSON: &[u8] = br#"{
+  "schema_version": 1,
+  "catalog_id": "example-local-catalog",
+  "advisories": [
+    {
+      "id": "LOCAL-2026-001",
+      "package": {"ecosystem": "native", "name": "libdemo"},
+      "affected": [{"introduced": "1.0.0", "fixed": "1.1.0", "include_prerelease": true}],
+      "severity": "high",
+      "summary": "Illustrative local advisory, not a real CVE claim"
+    }
+  ],
+  "native_licenses": [{"name": "libdemo", "version": "1.0.0", "expression": "MIT"}]
+}"#;
+const AUDIT_POLICY_JSON: &[u8] = br#"{
+  "schema_version": 1,
+  "minimum_severity": "high",
+  "allowed_licenses": ["MIT", "Apache-2.0", "GPL-2.0-only WITH Classpath-exception-2.0"]
+}"#;
+const AUDIT_CLEAN_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"catalog_id":"empty","advisories":[],"native_licenses":[{"name":"libdemo","version":"1.0.0","expression":"MIT"}]}"#;
+const AUDIT_DENY_POLICY_JSON: &[u8] =
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["Apache-2.0"]}"#;
+const AUDIT_UNKNOWN_LICENSE_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[{"name":"libdemo","version":"1.0.0","expression":"Not-A-License"}]}"#;
+const AUDIT_NO_LICENSE_CATALOG_JSON: &[u8] =
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[]}"#;
+const AUDIT_PRERELEASE_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"catalog_id":"pre","advisories":[{"id":"A-1","package":{"ecosystem":"vesper","name":"@org/app"},"affected":[{"introduced":"1.0.0-alpha.1+build.5","fixed":null,"include_prerelease":false},{"introduced":"0.1.0","fixed":"1.0.0","include_prerelease":true}],"severity":"critical","summary":"tab\there \"quoted\" \u00e9 \u0001"}],"native_licenses":[{"name":"libdemo","version":"1.0.0","expression":"MIT"}]}"#;
+/// A scalar of 2049 bytes (one over the string budget) as a catalog id.
+const AUDIT_LONG_ID_CATALOG_JSON: &[u8] = &audit_long_string::<2132>();
+const AUDIT_LONG_ID_LEN: usize = 2049;
+
+/// `{"schema_version":1,"catalog_id":"<2049 x>","advisories":[],"native_licenses":[]}`.
+const fn audit_long_string<const N: usize>() -> [u8; N] {
+    const HEAD: &[u8] = br#"{"schema_version":1,"catalog_id":""#;
+    const TAIL: &[u8] = br#"","advisories":[],"native_licenses":[]}"#;
+    let mut bytes = [b'x'; N];
+    let mut at = 0;
+    while at < HEAD.len() {
+        bytes[at] = HEAD[at];
+        at += 1;
+    }
+    let mut t = 0;
+    while t < TAIL.len() {
+        bytes[HEAD.len() + AUDIT_LONG_ID_LEN + t] = TAIL[t];
+        t += 1;
+    }
+    bytes
+}
+
 /// The length of [`joined`]'s result.
 const fn joined_len(prefix: &[u8], unit: &[u8], count: usize, suffix: &[u8]) -> usize {
     prefix.len() + unit.len() * count + suffix.len()
@@ -1886,48 +1991,282 @@ const GRAMMAR_CASES: &[Case] = &[
     ),
 ];
 
+/// A run of `args` over the snapshot, catalog and policy given.
+macro_rules! audit_case {
+    ($args:expr, $snapshot:expr, $catalog:expr, $policy:expr $(,)?) => {
+        with_files(
+            $args,
+            &[
+                (AUDIT_SNAPSHOT, $snapshot),
+                (AUDIT_CATALOG, $catalog),
+                (AUDIT_POLICY, $policy),
+            ],
+            &[],
+        )
+    };
+}
+
+/// Catalogs whose reading or validation fails, each audited with the
+/// example snapshot and policy.
+const AUDIT_CATALOG_ERRORS: &[&[u8]] = &[
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[],"x":1}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[]}"#,
+    br#"{"schema_version":"1","catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":-1,"catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":4294967296,"catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":1.5,"catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":1,"advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":{},"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[1],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"x","name":"n"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"name":"n"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"vesper","name":"bad"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"vesper"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n","extra":1},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":"bogus","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":3,"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":{"high":1},"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":{},"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":["high"],"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"1.0","fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"1.0.0","include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":1,"fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"1.0.0","fixed":null,"include_prerelease":0}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"01.0.0","fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"","fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[{"name":"n","version":"1.0.0"}]}"#,
+    br#"[1,"c",[],[]]"#,
+    br#"[1,"c",[],[],5]"#,
+    br#"["c"]"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":["native","n"],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":[],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":["native"],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":["native","n","m"],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":"native","affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":1,"name":"n"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"x":1,"catalog_id":2}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[]} x"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[],}"#,
+    br#"{"schema_version":1,"schema_version":2}"#,
+    br#"{"a":{"b":1,"b":2}}"#,
+    br#"null"#,
+    br#""x""#,
+    br#"12"#,
+    br#"-"#,
+    br#"tru"#,
+    br#"[1,,2]"#,
+    br#"{"a" 1}"#,
+    br#"{1:2}"#,
+    br#""#,
+    br#"   
+"#,
+    b"\xef\xbb\xbf{}",
+    br#"{"#,
+    br#"{"a""#,
+    br#"{"a":"#,
+    br#"[1"#,
+    br#"[1,"#,
+    br#"{"schema_version":1,"catalog_id":"\q"}"#,
+    br#"{"schema_version":1,"catalog_id":"\ud800"}"#,
+    br#"{"schema_version":1,"catalog_id":"\u12"}"#,
+    b"{\x22schema_version\x22:1,\x22catalog_id\x22:\x22a\x09b\x22}",
+    br#"{"schema_version":01}"#,
+    br#"{"schema_version":1e999}"#,
+    br#"{"schema_version":-0}"#,
+    br#"{"schema_version":1.0}"#,
+    br#"{"schema_version":18446744073709551616}"#,
+    br#"{"schema_version":nulx}"#,
+    br#"{
+  "schema_version": 1,
+  "catalog_id": [
+ 1,
+ 2 x]}"#,
+    br#"{
+  "a": 1,
+  "a" :
+ 2}"#,
+];
+
+/// Policies whose reading or validation fails (or that change the result).
+const AUDIT_POLICY_ERRORS: &[&[u8]] = &[
+    br#"{"schema_version":1,"minimum_severity":"low"}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":[]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["MIT","MIT"]}"#,
+    br#"{"schema_version":2,"minimum_severity":"low","allowed_licenses":["MIT"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"High","allowed_licenses":["MIT"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["Weird-1.0"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["MIT OR Apache-2.0"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":[1]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["MIT"],"x":1}"#,
+    br#"[1,"low",["MIT"]]"#,
+    br#"[1,"low"]"#,
+    br#"{"schema_version":1,"minimum_severity":{"high":null},"allowed_licenses":["MIT"]}"#,
+];
+
+/// Snapshots whose reading or validation fails.
+const AUDIT_SNAPSHOT_ERRORS: &[&[u8]] = &[
+    br#""#,
+    br#"{}"#,
+    br#"{"schema_version":1,"roots":[],"packages":[],"system_packages":[],"zz":1}"#,
+    br#"{"schema_version":1}"#,
+    br#"{"schema_version":"a"}"#,
+    br#"{"schema_version":1,"schema_version":1}"#,
+    br#"{"schema_version":1,"roots":[],"packages":[],"system_packages":[]}"#,
+    br#"{"schema_version":1,"roots":[{"name":"x","version":"^1","features":[]}],"packages":[],"system_packages":[]}"#,
+    br#"{"schema_version":1,"roots":[{"name":"@a/b","version":"^x","features":[]}],"packages":[],"system_packages":[]}"#,
+    br#"{"system_packages":[],"packages":[],"roots":[{"name":"@a/b","version":"^1","features":[]}],"schema_version":1}"#,
+    br#"[1,[],[],[]]"#,
+    br#"[1,[],[]]"#,
+];
+
+const AUDIT_ARGS: &[&str] = &[
+    AUDIT_SNAPSHOT,
+    "--catalog",
+    AUDIT_CATALOG,
+    "--policy",
+    AUDIT_POLICY,
+];
+
+const AUDIT_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--bogus", "--help"]),
+    args(&["--help", "--bogus"]),
+    args(&["--catalog"]),
+    args(&["--policy"]),
+    args(&["--catalog", "a", "--catalog", "b"]),
+    args(&["--policy", "a", "--policy", "b"]),
+    args(&["--bogus"]),
+    args(&["-"]),
+    args(&["a", "b"]),
+    args(&[]),
+    args(&["--json"]),
+    args(&["--catalog", "c.json"]),
+    args(&["--policy", "p.json"]),
+    args(&["s.lock", "--catalog", "c.json", "--policy", "p.json"]),
+    args(&["--catalog", "c.json", "--policy", "p.json"]),
+    args(&["--catalog", "q\"c", "--policy", "p.json", "--json"]),
+    with_files(
+        &["--catalog", "dir", "--policy", "dir"],
+        &[("dir/f", b"1")],
+        &[],
+    ),
+    // The shipped example: a finding for the native library, and its
+    // variants.
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        &[
+            AUDIT_SNAPSHOT,
+            "--json",
+            "--catalog",
+            AUDIT_CATALOG,
+            "--policy",
+            AUDIT_POLICY
+        ],
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CATALOG_JSON,
+        AUDIT_POLICY_JSON,
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CLEAN_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CLEAN_CATALOG_JSON,
+        AUDIT_DENY_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_UNKNOWN_LICENSE_CATALOG_JSON,
+        AUDIT_POLICY_JSON,
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_NO_LICENSE_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_PRERELEASE_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_LONG_ID_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+];
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "audit",
+        rust: env!("CARGO_BIN_EXE_vesper-audit"),
+        package: "vesper-tool-audit",
+        cases: AUDIT_CASES,
+        generated: audit_generated,
+    },
     Tool {
         name: "traceparent",
         rust: env!("CARGO_BIN_EXE_vesper-traceparent"),
         package: "vesper-tool-traceparent",
         cases: TRACEPARENT_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "tee",
         rust: env!("CARGO_BIN_EXE_vesper-tee"),
         package: "vesper-tool-tee",
         cases: TEE_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "grammar",
         rust: env!("CARGO_BIN_EXE_vesper-grammar"),
         package: "vesper-tool-grammar",
         cases: GRAMMAR_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "json",
         rust: env!("CARGO_BIN_EXE_vesper-json"),
         package: "vesper-tool-json",
         cases: JSON_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "semver",
         rust: env!("CARGO_BIN_EXE_vesper-semver"),
         package: "vesper-tool-semver",
         cases: SEMVER_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "sbom",
         rust: env!("CARGO_BIN_EXE_vesper-sbom"),
         package: "vesper-tool-sbom",
         cases: SBOM_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "cas",
         rust: env!("CARGO_BIN_EXE_vesper-cas"),
         package: "vesper-tool-cas",
         cases: CAS_CASES,
+        generated: no_generated,
     },
 ];
 
@@ -2084,7 +2423,8 @@ fn vesper_tools_match_their_rust_twins() {
             tool.package,
             String::from_utf8_lossy(&built.stderr)
         );
-        for case in tool.cases {
+        let generated = (tool.generated)();
+        for case in tool.cases.iter().chain(&generated) {
             // Both run in the same directory, one after the other: some
             // messages name it.
             let rust = run(Path::new(tool.rust), case, &dir.join("run"));

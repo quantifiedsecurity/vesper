@@ -1,0 +1,841 @@
+// The second pass of vesper-loom-audit's `input::parse` for the catalog and
+// the policy: `serde_json::from_value::<Catalog>` and `::<Policy>` over the
+// tree the first pass (seed_json of @vesper/loom-calculus) built. A `Value`
+// deserializer's errors have no line or column, so the messages here are
+// serde's texts alone. Struct fields are visited in the order of the tree's
+// keys (the `BTreeMap` order), and the first problem wins.
+//
+// The types are those of crates/vesper-loom-audit/src/lib.rs, all with
+// `deny_unknown_fields`: Catalog, Advisory, AffectedRange (with a required
+// `fixed`, `null` or a version), NativeLicense, Policy, the internally tagged
+// PackageIdentity, the snake_case Severity, and the SemVer Version and the
+// package name that the calculus reads. A struct is a map, or a sequence of
+// its fields in order.
+use @vesper/loom-calculus::seed_json::{SeedDoc, SNode, SKind, SEED_NONE};
+use @vesper/loom-calculus::semver_text::{SVer, parse_version};
+use @vesper/loom-calculus::lock_json::{N, Num, name_ok, put_number};
+use @vesper/loom-calculus::manifest_toml::{put_dec};
+use @vesper-std/toml::debug::{put_debug_str};
+
+// The structs.
+const K_CATALOG: u64 = 0;
+const K_ADVISORY: u64 = 1;
+const K_RANGE: u64 = 2;
+const K_NATIVE: u64 = 3;
+const K_POLICY: u64 = 4;
+// What a sequence holds: strings, not structs.
+const K_STRINGS: u64 = 5;
+
+// Severity, as the lib numbers it: Low 0 to Critical 3.
+pub const SEVERITY_COUNT: u64 = 4;
+// An identity's kind: a Vesper package or a native one.
+pub const IDENTITY_VESPER: u64 = 0;
+pub const IDENTITY_NATIVE: u64 = 1;
+
+const IDENTITY_FIELD_COUNT: u64 = 1;
+const IDENTITY_TAG_FIELD: Str = "ecosystem";
+const IDENTITY_NAME_FIELD: Str = "name";
+const IDENTITY_TYPE: Str = "internally tagged enum PackageIdentity";
+const SEVERITY_NAMES: Str = "`low`, `moderate`, `high`, `critical`";
+const U32_MAX: u64 = 4294967295;
+
+// An affected interval: versions are SemVer parts with ranges into the
+// document's strings.
+pub copy struct Rg {
+    pub intro: SVer,
+    pub has_fixed: bool,
+    pub fixed: SVer,
+    pub pre: bool
+}
+
+// An advisory: strings are ranges of the document's string pool; its ranges
+// are rngs[r_at .. r_at + r_n].
+pub copy struct Ad {
+    pub id_a: u64,
+    pub id_b: u64,
+    pub kind: u64,
+    pub name_a: u64,
+    pub name_b: u64,
+    pub r_at: u64,
+    pub r_n: u64,
+    pub sev: u64,
+    pub sum_a: u64,
+    pub sum_b: u64
+}
+
+// A native license claim.
+pub copy struct Nv {
+    pub name_a: u64,
+    pub name_b: u64,
+    pub ver: SVer,
+    pub ex_a: u64,
+    pub ex_b: u64
+}
+
+// What one document decoded to: the catalog (schema, id, advisories, ranges,
+// native claims) or the policy (psch, sev_min, allow: pairs of string
+// ranges). The `cur_` fields are the struct being read.
+pub struct Dec {
+    pub schema: u64,
+    pub id_a: u64,
+    pub id_b: u64,
+    pub advs: ChunkSeq[Ad],
+    pub rngs: ChunkSeq[Rg],
+    pub nats: ChunkSeq[Nv],
+    pub psch: u64,
+    pub sev_min: u64,
+    pub allow: ChunkSeq[u64],
+    cur_ad: Ad,
+    cur_rg: Rg,
+    cur_nv: Nv
+}
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn zero_ver() -> SVer {
+    SVer { major: 0, minor: 0, patch: 0, pre_a: 0, pre_b: 0, build_a: 0, build_b: 0 }
+}
+
+fn zero_ad() -> Ad {
+    Ad {
+        id_a: 0,
+        id_b: 0,
+        kind: 0,
+        name_a: 0,
+        name_b: 0,
+        r_at: 0,
+        r_n: 0,
+        sev: 0,
+        sum_a: 0,
+        sum_b: 0
+    }
+}
+
+fn zero_rg() -> Rg {
+    Rg { intro: zero_ver(), has_fixed: false, fixed: zero_ver(), pre: false }
+}
+
+fn zero_nv() -> Nv {
+    Nv { name_a: 0, name_b: 0, ver: zero_ver(), ex_a: 0, ex_b: 0 }
+}
+
+fn new_dec() -> Dec {
+    Dec {
+        schema: 0,
+        id_a: 0,
+        id_b: 0,
+        advs: ChunkSeq::new[Ad](),
+        rngs: ChunkSeq::new[Rg](),
+        nats: ChunkSeq::new[Nv](),
+        psch: 0,
+        sev_min: 0,
+        allow: ChunkSeq::new[u64](),
+        cur_ad: zero_ad(),
+        cur_rg: zero_rg(),
+        cur_nv: zero_nv()
+    }
+}
+
+fn nd(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+// ---------------------------------------------------------- the schema
+
+fn struct_name(k: u64) -> Str {
+    if k == K_CATALOG {
+        "Catalog"
+    } else if k == K_ADVISORY {
+        "Advisory"
+    } else if k == K_RANGE {
+        "AffectedRange"
+    } else if k == K_NATIVE {
+        "NativeLicense"
+    } else {
+        "Policy"
+    }
+}
+
+fn field_count(k: u64) -> u64 {
+    if k == K_CATALOG {
+        4
+    } else if k == K_ADVISORY {
+        5
+    } else {
+        3
+    }
+}
+
+fn field_name(k: u64, i: u64) -> Str {
+    if k == K_CATALOG {
+        if i == 0 {
+            "schema_version"
+        } else if i == 1 {
+            "catalog_id"
+        } else if i == 2 {
+            "advisories"
+        } else {
+            "native_licenses"
+        }
+    } else if k == K_ADVISORY {
+        if i == 0 {
+            "id"
+        } else if i == 1 {
+            "package"
+        } else if i == 2 {
+            "affected"
+        } else if i == 3 {
+            "severity"
+        } else {
+            "summary"
+        }
+    } else if k == K_RANGE {
+        if i == 0 {
+            "introduced"
+        } else if i == 1 {
+            "fixed"
+        } else {
+            "include_prerelease"
+        }
+    } else if k == K_NATIVE {
+        if i == 0 {
+            "name"
+        } else if i == 1 {
+            "version"
+        } else {
+            "expression"
+        }
+    } else {
+        if i == 0 {
+            "schema_version"
+        } else if i == 1 {
+            "minimum_severity"
+        } else {
+            "allowed_licenses"
+        }
+    }
+}
+
+fn severity_name(i: u64) -> Str {
+    if i == 0 {
+        "low"
+    } else if i == 1 {
+        "moderate"
+    } else if i == 2 {
+        "high"
+    } else {
+        "critical"
+    }
+}
+
+fn text_is(in doc: SeedDoc, n: SNode, in want: Str) -> bool {
+    let w = want.as_bytes();
+    if wrapping_sub(n.b, n.a) != w.len() {
+        return false;
+    }
+    for i in 0..w.len() {
+        let got = match doc.st.try_get(wrapping_add(n.a, i)) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let exp = match w.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        if got != exp {
+            return false;
+        }
+    }
+    true
+}
+
+// The field of struct `k` that the key node names, or its field count.
+fn field_of(in doc: SeedDoc, k: u64, key: SNode) -> u64 {
+    let n = field_count(k);
+    for i in 0..n {
+        if text_is(in doc, key, field_name(k, i)) {
+            return i;
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------- errors
+
+fn put_text(inout m: ChunkSeq[u8], in doc: SeedDoc, n: SNode) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    t.extend(in doc.st[n.a..n.b]);
+    m.extend(in t.as_slice());
+}
+
+// `Unexpected` of a value.
+fn put_unexpected(inout m: ChunkSeq[u8], in doc: SeedDoc, n: SNode) {
+    if n.kind == SKind::Null {
+        put(inout m, "null");
+    } else if n.kind == SKind::True {
+        put(inout m, "boolean `true`");
+    } else if n.kind == SKind::False {
+        put(inout m, "boolean `false`");
+    } else if n.kind == SKind::Unsigned {
+        put_number(inout m, N { ok: true, kind: Num::U64, v: n.a });
+    } else if n.kind == SKind::Signed {
+        put_number(inout m, N { ok: true, kind: Num::I64, v: n.a });
+    } else if n.kind == SKind::Float {
+        put_number(inout m, N { ok: true, kind: Num::F64, v: n.a });
+    } else if n.kind == SKind::Text {
+        put(inout m, "string ");
+        put_debug_str(inout m, in doc.st.as_slice(), n.a, n.b);
+    } else if n.kind == SKind::Array {
+        put(inout m, "sequence");
+    } else {
+        put(inout m, "map");
+    }
+}
+
+// `invalid type: <value>, expected <what>`.
+fn bad_type(inout m: ChunkSeq[u8], in doc: SeedDoc, n: SNode, in what: Str) -> bool {
+    m.clear();
+    put(inout m, "invalid type: ");
+    put_unexpected(inout m, in doc, n);
+    put(inout m, ", expected ");
+    put(inout m, what);
+    false
+}
+
+// `invalid length <n>, expected <what>`.
+fn bad_length(inout m: ChunkSeq[u8], len: u64, in what: Str) -> bool {
+    m.clear();
+    put(inout m, "invalid length ");
+    put_dec(inout m, len);
+    put(inout m, ", expected ");
+    put(inout m, what);
+    false
+}
+
+fn missing_field(inout m: ChunkSeq[u8], in name: Str) -> bool {
+    m.clear();
+    put(inout m, "missing field `");
+    put(inout m, name);
+    put(inout m, "`");
+    false
+}
+
+// `Error::unknown_field(field, FIELDS)`.
+fn unknown_field(inout m: ChunkSeq[u8], in doc: SeedDoc, key: SNode, k: u64) -> bool {
+    m.clear();
+    put(inout m, "unknown field `");
+    put_text(inout m, in doc, key);
+    put(inout m, "`, expected ");
+    let n = field_count(k);
+    if n == 2 {
+        put(inout m, "`");
+        put(inout m, field_name(k, 0));
+        put(inout m, "` or `");
+        put(inout m, field_name(k, 1));
+        put(inout m, "`");
+    } else {
+        put(inout m, "one of ");
+        for i in 0..n {
+            if i > 0 {
+                put(inout m, ", ");
+            }
+            put(inout m, "`");
+            put(inout m, field_name(k, i));
+            put(inout m, "`");
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------- scalars
+
+// A `String`: (true, start, end) of its text.
+fn read_string(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64) -> (bool, u64, u64) {
+    let n = nd(in doc, i);
+    if n.kind != SKind::Text {
+        bad_type(inout m, in doc, n, "a string");
+        return (false, 0, 0);
+    }
+    (true, n.a, n.b)
+}
+
+// A `u32`.
+fn read_u32(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64) -> (bool, u64) {
+    let n = nd(in doc, i);
+    if n.kind == SKind::Unsigned {
+        if n.a <= U32_MAX {
+            return (true, n.a);
+        }
+        m.clear();
+        put(inout m, "invalid value: ");
+        put_unexpected(inout m, in doc, n);
+        put(inout m, ", expected u32");
+        return (false, 0);
+    }
+    if n.kind == SKind::Signed {
+        m.clear();
+        put(inout m, "invalid value: ");
+        put_unexpected(inout m, in doc, n);
+        put(inout m, ", expected u32");
+        return (false, 0);
+    }
+    bad_type(inout m, in doc, n, "u32");
+    (false, 0)
+}
+
+fn read_bool(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64) -> (bool, bool) {
+    let n = nd(in doc, i);
+    if n.kind == SKind::True {
+        return (true, true);
+    }
+    if n.kind == SKind::False {
+        return (true, false);
+    }
+    bad_type(inout m, in doc, n, "a boolean");
+    (false, false)
+}
+
+// A SemVer `Version` from a string: its parse error is a custom one.
+fn read_version(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64) -> (bool, SVer) {
+    let n = nd(in doc, i);
+    if n.kind != SKind::Text {
+        bad_type(inout m, in doc, n, "semver version");
+        return (false, zero_ver());
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let (ok, v) = parse_version(inout text, in doc.st.as_slice(), n.a, n.b);
+    if !ok {
+        m.clear();
+        m.extend(in text.as_slice());
+        return (false, zero_ver());
+    }
+    (true, v)
+}
+
+// `Severity`: a variant name as a string, or a map of one entry whose value
+// is `null`.
+fn read_severity(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64) -> (bool, u64) {
+    let n = nd(in doc, i);
+    let mut name = n;
+    if n.kind == SKind::Object {
+        if n.a != 1 {
+            m.clear();
+            put(inout m, "invalid value: map, expected map with a single key");
+            return (false, 0);
+        }
+        name = nd(in doc, n.first);
+    } else if n.kind != SKind::Text {
+        bad_type(inout m, in doc, n, "string or map");
+        return (false, 0);
+    }
+    let mut found = SEVERITY_COUNT;
+    for s in 0..SEVERITY_COUNT {
+        if text_is(in doc, name, severity_name(s)) {
+            found = s;
+        }
+    }
+    if found == SEVERITY_COUNT {
+        m.clear();
+        put(inout m, "unknown variant `");
+        put_text(inout m, in doc, name);
+        put(inout m, "`, expected one of ");
+        put(inout m, SEVERITY_NAMES);
+        return (false, 0);
+    }
+    if n.kind == SKind::Object {
+        let value = nd(in doc, name.next);
+        if value.kind != SKind::Null {
+            bad_type(inout m, in doc, value, "unit");
+            return (false, 0);
+        }
+    }
+    (true, found)
+}
+
+// ---------------------------------------------------------- identities
+
+// The tag of `PackageIdentity`, read as a variant identifier.
+fn read_tag(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64) -> (bool, u64) {
+    let n = nd(in doc, i);
+    if n.kind != SKind::Text {
+        bad_type(inout m, in doc, n, "variant identifier");
+        return (false, 0);
+    }
+    if text_is(in doc, n, "vesper") {
+        return (true, IDENTITY_VESPER);
+    }
+    if text_is(in doc, n, "native") {
+        return (true, IDENTITY_NATIVE);
+    }
+    m.clear();
+    put(inout m, "unknown variant `");
+    put_text(inout m, in doc, n);
+    put(inout m, "`, expected `vesper` or `native`");
+    (false, 0)
+}
+
+// The name of the identity of kind `kind`: a string, a package name for a
+// Vesper one.
+fn read_identity_name(
+    inout m: ChunkSeq[u8],
+    in doc: SeedDoc,
+    i: u64,
+    kind: u64,
+    inout st: Dec
+) -> bool {
+    let (ok, a, b) = read_string(inout m, in doc, i);
+    if !ok {
+        return false;
+    }
+    if kind == IDENTITY_VESPER && !name_ok(in doc.st.as_slice(), a, b) {
+        m.clear();
+        put(inout m, "invalid package name '");
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.extend(in doc.st[a..b]);
+        m.extend(in text.as_slice());
+        put(inout m, "'; use @org/name or reserved std/name");
+        return false;
+    }
+    st.cur_ad.name_a = a;
+    st.cur_ad.name_b = b;
+    true
+}
+
+// `PackageIdentity`: an object with the tag and the variant's fields, or a
+// sequence whose first element is the tag.
+fn read_identity(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64, inout st: Dec) -> bool {
+    let n = nd(in doc, i);
+    if n.kind == SKind::Array {
+        if n.first == SEED_NONE {
+            return missing_field(inout m, IDENTITY_TAG_FIELD);
+        }
+        let first = nd(in doc, n.first);
+        let (ok, kind) = read_tag(inout m, in doc, n.first);
+        if !ok {
+            return false;
+        }
+        st.cur_ad.kind = kind;
+        let rest = wrapping_sub(n.a, 1);
+        if first.next == SEED_NONE {
+            m.clear();
+            put(inout m, "invalid length 0, expected struct variant PackageIdentity::");
+            put(
+                inout m,
+                if kind == IDENTITY_VESPER {
+                    "Vesper"
+                } else {
+                    "Native"
+                }
+            );
+            put(inout m, " with 1 element");
+            return false;
+        }
+        if !read_identity_name(inout m, in doc, first.next, kind, inout st) {
+            return false;
+        }
+        if rest > IDENTITY_FIELD_COUNT {
+            // The content sequence's `end`: how many it read of how many.
+            return bad_length(inout m, rest, "1 element in sequence");
+        }
+        return true;
+    }
+    if n.kind != SKind::Object {
+        return bad_type(inout m, in doc, n, IDENTITY_TYPE);
+    }
+    // The tag, wherever it is among the keys.
+    let mut kind = IDENTITY_VESPER;
+    let mut have_tag = false;
+    let mut c = n.first;
+    loop {
+        if c == SEED_NONE {
+            break;
+        }
+        let key = nd(in doc, c);
+        if text_is(in doc, key, IDENTITY_TAG_FIELD) {
+            let (ok, found) = read_tag(inout m, in doc, key.next);
+            if !ok {
+                return false;
+            }
+            kind = found;
+            have_tag = true;
+        }
+        c = nd(in doc, key.next).next;
+    }
+    if !have_tag {
+        return missing_field(inout m, IDENTITY_TAG_FIELD);
+    }
+    st.cur_ad.kind = kind;
+    let mut have_name = false;
+    c = n.first;
+    loop {
+        if c == SEED_NONE {
+            break;
+        }
+        let key = nd(in doc, c);
+        if !text_is(in doc, key, IDENTITY_TAG_FIELD) {
+            if !text_is(in doc, key, IDENTITY_NAME_FIELD) {
+                m.clear();
+                put(inout m, "unknown field `");
+                put_text(inout m, in doc, key);
+                put(inout m, "`, expected `name`");
+                return false;
+            }
+            if !read_identity_name(inout m, in doc, key.next, kind, inout st) {
+                return false;
+            }
+            have_name = true;
+        }
+        c = nd(in doc, key.next).next;
+    }
+    if !have_name {
+        return missing_field(inout m, IDENTITY_NAME_FIELD);
+    }
+    true
+}
+
+// ---------------------------------------------------------- structs
+
+// Field `f` of struct `k` from the value node `v`.
+fn decode_field(
+    inout m: ChunkSeq[u8],
+    in doc: SeedDoc,
+    k: u64,
+    f: u64,
+    v: u64,
+    inout st: Dec
+) -> bool {
+    if k == K_CATALOG {
+        if f == 0 {
+            let (ok, x) = read_u32(inout m, in doc, v);
+            st.schema = x;
+            return ok;
+        }
+        if f == 1 {
+            let (ok, a, b) = read_string(inout m, in doc, v);
+            st.id_a = a;
+            st.id_b = b;
+            return ok;
+        }
+        if f == 2 {
+            return visit_vec(inout m, in doc, v, K_ADVISORY, inout st);
+        }
+        return visit_vec(inout m, in doc, v, K_NATIVE, inout st);
+    }
+    if k == K_ADVISORY {
+        if f == 0 {
+            let (ok, a, b) = read_string(inout m, in doc, v);
+            st.cur_ad.id_a = a;
+            st.cur_ad.id_b = b;
+            return ok;
+        }
+        if f == 1 {
+            return read_identity(inout m, in doc, v, inout st);
+        }
+        if f == 2 {
+            let at = st.rngs.len();
+            if !visit_vec(inout m, in doc, v, K_RANGE, inout st) {
+                return false;
+            }
+            st.cur_ad.r_at = at;
+            st.cur_ad.r_n = wrapping_sub(st.rngs.len(), at);
+            return true;
+        }
+        if f == 3 {
+            let (ok, x) = read_severity(inout m, in doc, v);
+            st.cur_ad.sev = x;
+            return ok;
+        }
+        let (ok, a, b) = read_string(inout m, in doc, v);
+        st.cur_ad.sum_a = a;
+        st.cur_ad.sum_b = b;
+        return ok;
+    }
+    if k == K_RANGE {
+        if f == 0 {
+            let (ok, x) = read_version(inout m, in doc, v);
+            st.cur_rg.intro = x;
+            return ok;
+        }
+        if f == 1 {
+            // `Option<Version>`: `null` is none.
+            if nd(in doc, v).kind == SKind::Null {
+                st.cur_rg.has_fixed = false;
+                return true;
+            }
+            let (ok, x) = read_version(inout m, in doc, v);
+            st.cur_rg.has_fixed = true;
+            st.cur_rg.fixed = x;
+            return ok;
+        }
+        let (ok, x) = read_bool(inout m, in doc, v);
+        st.cur_rg.pre = x;
+        return ok;
+    }
+    if k == K_NATIVE {
+        if f == 0 {
+            let (ok, a, b) = read_string(inout m, in doc, v);
+            st.cur_nv.name_a = a;
+            st.cur_nv.name_b = b;
+            return ok;
+        }
+        if f == 1 {
+            let (ok, x) = read_version(inout m, in doc, v);
+            st.cur_nv.ver = x;
+            return ok;
+        }
+        let (ok, a, b) = read_string(inout m, in doc, v);
+        st.cur_nv.ex_a = a;
+        st.cur_nv.ex_b = b;
+        return ok;
+    }
+    if f == 0 {
+        let (ok, x) = read_u32(inout m, in doc, v);
+        st.psch = x;
+        return ok;
+    }
+    if f == 1 {
+        let (ok, x) = read_severity(inout m, in doc, v);
+        st.sev_min = x;
+        return ok;
+    }
+    visit_vec(inout m, in doc, v, K_STRINGS, inout st)
+}
+
+// The struct is complete: keep it.
+fn finish(k: u64, inout st: Dec) {
+    if k == K_ADVISORY {
+        let ad = st.cur_ad;
+        st.advs.push(ad);
+    } else if k == K_RANGE {
+        let rg = st.cur_rg;
+        st.rngs.push(rg);
+    } else if k == K_NATIVE {
+        let nv = st.cur_nv;
+        st.nats.push(nv);
+    }
+}
+
+fn reset(k: u64, inout st: Dec) {
+    if k == K_ADVISORY {
+        st.cur_ad = zero_ad();
+    } else if k == K_RANGE {
+        st.cur_rg = zero_rg();
+    } else if k == K_NATIVE {
+        st.cur_nv = zero_nv();
+    }
+}
+
+// A struct `k` from the node `i`: a map visited in key order, or a sequence
+// of its fields.
+fn visit_struct(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64, k: u64, inout st: Dec) -> bool {
+    let n = nd(in doc, i);
+    let count = field_count(k);
+    reset(k, inout st);
+    if n.kind == SKind::Object {
+        let mut have: ChunkSeq[bool] = ChunkSeq::new[bool]();
+        for f in 0..count {
+            have.push(false);
+        }
+        let mut c = n.first;
+        loop {
+            if c == SEED_NONE {
+                break;
+            }
+            let key = nd(in doc, c);
+            let f = field_of(in doc, k, key);
+            if f >= count {
+                return unknown_field(inout m, in doc, key, k);
+            }
+            if !decode_field(inout m, in doc, k, f, key.next, inout st) {
+                return false;
+            }
+            have.try_set(f, true);
+            c = nd(in doc, key.next).next;
+        }
+        for f in 0..count {
+            let seen = match have.try_get(f) {
+                Option::Some(x) => x,
+                Option::None => false,
+            };
+            if !seen {
+                return missing_field(inout m, field_name(k, f));
+            }
+        }
+    } else if n.kind == SKind::Array {
+        let mut c = n.first;
+        for f in 0..count {
+            if c == SEED_NONE {
+                m.clear();
+                put(inout m, "invalid length ");
+                put_dec(inout m, f);
+                put(inout m, ", expected struct ");
+                put(inout m, struct_name(k));
+                put(inout m, " with ");
+                put_dec(inout m, count);
+                put(inout m, " elements");
+                return false;
+            }
+            if !decode_field(inout m, in doc, k, f, c, inout st) {
+                return false;
+            }
+            c = nd(in doc, c).next;
+        }
+        if n.a > count {
+            return bad_length(inout m, n.a, "fewer elements in array");
+        }
+    } else {
+        m.clear();
+        put(inout m, "invalid type: ");
+        put_unexpected(inout m, in doc, n);
+        put(inout m, ", expected struct ");
+        put(inout m, struct_name(k));
+        return false;
+    }
+    finish(k, inout st);
+    true
+}
+
+// A `Vec` of structs `k`, or of strings for `K_STRINGS`.
+fn visit_vec(inout m: ChunkSeq[u8], in doc: SeedDoc, i: u64, k: u64, inout st: Dec) -> bool {
+    let n = nd(in doc, i);
+    if n.kind != SKind::Array {
+        return bad_type(inout m, in doc, n, "a sequence");
+    }
+    let mut c = n.first;
+    loop {
+        if c == SEED_NONE {
+            break;
+        }
+        if k == K_STRINGS {
+            let (ok, a, b) = read_string(inout m, in doc, c);
+            if !ok {
+                return false;
+            }
+            st.allow.push(a);
+            st.allow.push(b);
+        } else if !visit_struct(inout m, in doc, c, k, inout st) {
+            return false;
+        }
+        c = nd(in doc, c).next;
+    }
+    true
+}
+
+// `from_value::<Catalog>`: (true, the catalog) or (false, the error text).
+pub fn decode_catalog(in doc: SeedDoc, inout m: ChunkSeq[u8]) -> (bool, Dec) {
+    let mut st = new_dec();
+    let ok = visit_struct(inout m, in doc, 0, K_CATALOG, inout st);
+    (ok, st)
+}
+
+// `from_value::<Policy>`.
+pub fn decode_policy(in doc: SeedDoc, inout m: ChunkSeq[u8]) -> (bool, Dec) {
+    let mut st = new_dec();
+    let ok = visit_struct(inout m, in doc, 0, K_POLICY, inout st);
+    (ok, st)
+}

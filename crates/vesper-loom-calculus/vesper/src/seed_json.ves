@@ -1,0 +1,372 @@
+// Module seed_json of @vesper/loom-calculus: the first pass of
+// vesper-loom-audit's `input::parse` (src/input.rs), serde_json 1.0's
+// `Deserializer::from_slice` driving the `Seed` visitor: a bounded read of any
+// JSON document into a tree, with serde_json's error text and position. The
+// visitor rejects a nesting deeper than `max_depth`, more than `max_nodes`
+// values, a string or key longer than `max_string` and a repeated key;
+// objects end up in `BTreeMap` order (the keys' bytes), as `Value::Object`
+// holds them.
+//
+// The reader is lock_json's (its `J`, its whitespace, string, number and
+// separator functions), so a syntax error has the text and the index serde_json
+// gives it. A budget error and a duplicate key are custom errors: they have no
+// position until the innermost container that sees them fails, after its
+// `end_seq` or `end_map` read on (`seq_failed`, `map_failed`).
+use self::lock_json::{
+    J, Next, Num, EOF, E_EOF_VALUE, E_EXPECTED_VALUE, E_TRAILING_CHARS, ws, eat, ident, parse_str,
+    parse_integer, perr, custom, fix, next_element, next_key, colon, seq_failed, map_failed, render
+};
+use self::manifest_toml::{sort_quads, same_text, qw};
+
+// The kinds of a node.
+pub enum SKind: u64 {
+    Null = 0,
+    False = 1,
+    True = 2,
+    Unsigned = 3,
+    Signed = 4,
+    Float = 5,
+    Text = 6,
+    Array = 7,
+    Object = 8
+}
+
+// What a node's `first` and `next` hold at the end of a list.
+pub const SEED_NONE: u64 = 18446744073709551615;
+
+const QUOTE: u64 = 34;
+const MINUS: u64 = 45;
+const LBRACKET: u64 = 91;
+const LBRACE: u64 = 123;
+const LOWER_N: u64 = 110;
+const LOWER_T: u64 = 116;
+const LOWER_F: u64 = 102;
+const DIGIT_ZERO: u64 = 48;
+const DIGIT_NINE: u64 = 57;
+// How many words one object member takes in the sorting list: the key's
+// start and length in the string pool, its node and its value's node.
+const MEMBER_WORDS: u64 = 4;
+
+// A node. Text: the decoded bytes are st[a..b]. Unsigned: a is the value.
+// Signed: a is the value's two's complement. Float: a is the binary64's bits.
+// Array and Object: a is the number of children, first the first child and
+// each child's `next` the following one; an object's children are its keys
+// (Text) and values in turn, in key order.
+pub copy struct SNode {
+    pub kind: u64,
+    pub a: u64,
+    pub b: u64,
+    pub first: u64,
+    pub next: u64
+}
+
+// The bounds of `Limits`.
+pub copy struct SeedLimits {
+    pub max_depth: u64,
+    pub max_nodes: u64,
+    pub max_string: u64
+}
+
+// The result: the tree (the root is node 0) and the decoded strings, or the
+// error's Display text (`msg`).
+pub struct SeedDoc {
+    pub ok: bool,
+    pub msg: ChunkSeq[u8],
+    pub nodes: ChunkSeq[SNode],
+    pub st: ChunkSeq[u8]
+}
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn leaf(kind: u64, a: u64, b: u64) -> SNode {
+    SNode { kind: kind, a: a, b: b, first: SEED_NONE, next: SEED_NONE }
+}
+
+fn node_at(in nodes: ChunkSeq[SNode], i: u64) -> SNode {
+    match nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => leaf(SKind::Null, 0, 0),
+    }
+}
+
+// Links the nodes `kids` (indices) as the children of node `parent`.
+fn link(inout nodes: ChunkSeq[SNode], parent: u64, in kids: ChunkSeq[u64]) {
+    let n = kids.len();
+    let mut p = node_at(in nodes, parent);
+    p.a = n;
+    if n > 0 {
+        p.first = qw(in kids, 0);
+    }
+    nodes.try_set(parent, p);
+    for i in 1..n {
+        let prev = qw(in kids, wrapping_sub(i, 1));
+        let mut c = node_at(in nodes, prev);
+        c.next = qw(in kids, i);
+        nodes.try_set(prev, c);
+    }
+}
+
+// `Seed::deserialize` for the value at `j.i` at nesting `depth`: (true, its
+// node) or (false, _) with the error in `j`.
+fn value(
+    inout j: J,
+    in t: Slice[u8],
+    inout nodes: ChunkSeq[SNode],
+    inout used: u64,
+    lim: SeedLimits,
+    depth: u64
+) -> (bool, u64) {
+    if depth > lim.max_depth || used >= lim.max_nodes {
+        j.msg.clear();
+        put(inout j.msg, "JSON depth/node budget exhausted");
+        custom(inout j);
+        return (false, 0);
+    }
+    used = wrapping_add(used, 1);
+    let idx = nodes.len();
+    nodes.push(leaf(SKind::Null, 0, 0));
+    let c = ws(inout j, in t);
+    if c == EOF {
+        perr(inout j, in t, E_EOF_VALUE);
+        return (false, 0);
+    }
+    if c == LOWER_N {
+        eat(inout j);
+        if !ident(inout j, in t, "ull") {
+            return (false, 0);
+        }
+        return (true, idx);
+    }
+    if c == LOWER_T {
+        eat(inout j);
+        if !ident(inout j, in t, "rue") {
+            return (false, 0);
+        }
+        nodes.try_set(idx, leaf(SKind::True, 0, 0));
+        return (true, idx);
+    }
+    if c == LOWER_F {
+        eat(inout j);
+        if !ident(inout j, in t, "alse") {
+            return (false, 0);
+        }
+        nodes.try_set(idx, leaf(SKind::False, 0, 0));
+        return (true, idx);
+    }
+    if c == MINUS || (c >= DIGIT_ZERO && c <= DIGIT_NINE) {
+        let positive = c != MINUS;
+        if !positive {
+            eat(inout j);
+        }
+        let n = parse_integer(inout j, in t, positive);
+        if !n.ok {
+            return (false, 0);
+        }
+        let kind = if n.kind == Num::U64 {
+            SKind::Unsigned
+        } else if n.kind == Num::I64 {
+            SKind::Signed
+        } else {
+            SKind::Float
+        };
+        nodes.try_set(idx, leaf(kind, n.v, 0));
+        return (true, idx);
+    }
+    if c == QUOTE {
+        eat(inout j);
+        let (ok, a, b) = parse_str(inout j, in t);
+        if !ok {
+            return (false, 0);
+        }
+        if wrapping_sub(b, a) > lim.max_string {
+            j.msg.clear();
+            put(inout j.msg, "string budget exhausted");
+            custom(inout j);
+            fix(inout j);
+            return (false, 0);
+        }
+        nodes.try_set(idx, leaf(SKind::Text, a, b));
+        return (true, idx);
+    }
+    if c == LBRACKET {
+        eat(inout j);
+        return array(inout j, in t, inout nodes, inout used, lim, depth, idx);
+    }
+    if c == LBRACE {
+        eat(inout j);
+        return object(inout j, in t, inout nodes, inout used, lim, depth, idx);
+    }
+    perr(inout j, in t, E_EXPECTED_VALUE);
+    (false, 0)
+}
+
+// `visit_seq` of the Seed visitor, after the `[`.
+fn array(
+    inout j: J,
+    in t: Slice[u8],
+    inout nodes: ChunkSeq[SNode],
+    inout used: u64,
+    lim: SeedLimits,
+    depth: u64,
+    idx: u64
+) -> (bool, u64) {
+    let mut kids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first = true;
+    loop {
+        let r = next_element(inout j, in t, inout first);
+        if r == Next::Failed {
+            seq_failed(inout j, in t);
+            return (false, 0);
+        }
+        if r == Next::Done {
+            break;
+        }
+        let (ok, child) = value(
+            inout j,
+            in t,
+            inout nodes,
+            inout used,
+            lim,
+            wrapping_add(depth, 1)
+        );
+        if !ok {
+            seq_failed(inout j, in t);
+            return (false, 0);
+        }
+        kids.push(child);
+    }
+    eat(inout j);
+    nodes.try_set(idx, leaf(SKind::Array, 0, 0));
+    link(inout nodes, idx, in kids);
+    (true, idx)
+}
+
+// Whether `j.st[a..b]` is the key of an earlier member in `members`.
+fn repeated(in j: J, in members: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    let n = wrapping_shr_u64(members.len(), 2);
+    let len = wrapping_sub(b, a);
+    for i in 0..n {
+        let at = wrapping_mul(i, MEMBER_WORDS);
+        let other_len = qw(in members, wrapping_add(at, 1));
+        if other_len == len
+            && same_text(in j.st.as_slice(), a, len, qw(in members, at), other_len)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// `visit_map` of the Seed visitor, after the `{`.
+fn object(
+    inout j: J,
+    in t: Slice[u8],
+    inout nodes: ChunkSeq[SNode],
+    inout used: u64,
+    lim: SeedLimits,
+    depth: u64,
+    idx: u64
+) -> (bool, u64) {
+    // (key start, key length, key node, value node) of each member.
+    let mut members: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first = true;
+    loop {
+        let r = next_key(inout j, in t, inout first);
+        if r == Next::Failed {
+            map_failed(inout j, in t);
+            return (false, 0);
+        }
+        if r == Next::Done {
+            break;
+        }
+        eat(inout j);
+        let (ok, a, b) = parse_str(inout j, in t);
+        if !ok {
+            map_failed(inout j, in t);
+            return (false, 0);
+        }
+        if wrapping_sub(b, a) > lim.max_string {
+            j.msg.clear();
+            put(inout j.msg, "key budget exhausted");
+            custom(inout j);
+            map_failed(inout j, in t);
+            return (false, 0);
+        }
+        if repeated(in j, in members, a, b) {
+            j.msg.clear();
+            put(inout j.msg, "duplicate JSON key: ");
+            let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            key.extend(in j.st[a..b]);
+            j.msg.extend(in key.as_slice());
+            custom(inout j);
+            map_failed(inout j, in t);
+            return (false, 0);
+        }
+        if !colon(inout j, in t) {
+            map_failed(inout j, in t);
+            return (false, 0);
+        }
+        let key_node = nodes.len();
+        nodes.push(leaf(SKind::Text, a, b));
+        let (vok, child) = value(
+            inout j,
+            in t,
+            inout nodes,
+            inout used,
+            lim,
+            wrapping_add(depth, 1)
+        );
+        if !vok {
+            map_failed(inout j, in t);
+            return (false, 0);
+        }
+        members.push(a);
+        members.push(wrapping_sub(b, a));
+        members.push(key_node);
+        members.push(child);
+    }
+    eat(inout j);
+    sort_quads(inout members, in j.st.as_slice());
+    let mut kids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let n = wrapping_shr_u64(members.len(), 2);
+    for i in 0..n {
+        let at = wrapping_mul(i, MEMBER_WORDS);
+        kids.push(qw(in members, wrapping_add(at, 2)));
+        kids.push(qw(in members, wrapping_add(at, 3)));
+    }
+    nodes.try_set(idx, leaf(SKind::Object, 0, 0));
+    link(inout nodes, idx, in kids);
+    // An object's `a` counts its members, not its keys and values.
+    let mut o = node_at(in nodes, idx);
+    o.a = n;
+    nodes.try_set(idx, o);
+    (true, idx)
+}
+
+// `Seed.deserialize(&mut Deserializer::from_slice(t))` and `end()`.
+pub fn seed_parse(in t: Slice[u8], lim: SeedLimits) -> SeedDoc {
+    let mut j = J {
+        i: 0,
+        failed: false,
+        has_pos: false,
+        pos: 0,
+        col_sub: 0,
+        msg: ChunkSeq::new[u8](),
+        st: ChunkSeq::new[u8](),
+        r#out: ChunkSeq::new[u8]()
+    };
+    let mut nodes: ChunkSeq[SNode] = ChunkSeq::new[SNode]();
+    let mut used: u64 = 0;
+    let (ok, _) = value(inout j, in t, inout nodes, inout used, lim, 0);
+    if ok {
+        // `Deserializer::end`.
+        if ws(inout j, in t) == EOF {
+            return SeedDoc { ok: true, msg: ChunkSeq::new[u8](), nodes: nodes, st: j.st };
+        }
+        perr(inout j, in t, E_TRAILING_CHARS);
+    }
+    fix(inout j);
+    SeedDoc { ok: false, msg: render(in j, in t), nodes: ChunkSeq::new[SNode](), st: j.st }
+}

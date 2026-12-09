@@ -1,0 +1,285 @@
+// The input words of @vesper/loom-audit: what `Enc` of
+// crates/vesper-loom-audit/src/port.rs writes, for the catalog and policy of
+// decode.ves and the solution words of @vesper/loom-calculus (`lock_words`).
+//
+// The words are the calculus tables, then the body:
+//   nocc, (off, len)*; nver, (major, minor, patch, pre, build, text)*;
+//   nreq, (text, ncmp, (op, major, minor, has_minor, patch, has_patch, pre)*)*
+//   the 13 limits, catalog_ok, policy_ok, solution_ok,
+//   the catalog, the policy, the solution, then
+//   nsel, (has_license, [license])*.
+// A string is an occurrence index: here every use of a string is its own
+// occurrence (the audit ranks occurrences by their bytes, so equal strings
+// get equal ids), and a version is an index into the version table.
+use self::decode::{Dec, Rg, Ad, Nv, IDENTITY_VESPER};
+use @vesper/loom-calculus::semver_text::{SVer};
+
+// The words of one `Limits`, in the order of its fields.
+pub const LIMIT_COUNT: u64 = 13;
+// `Limits::default()` (crates/vesper-loom-audit/src/lib.rs).
+pub const MAX_INPUT_BYTES: u64 = 1048576;
+pub const MAX_STRING_BYTES: u64 = 2048;
+pub const MAX_JSON_DEPTH: u64 = 32;
+pub const MAX_JSON_NODES: u64 = 65536;
+pub const MAX_ENTRIES: u64 = 4096;
+pub const MAX_PACKAGES: u64 = 2048;
+pub const MAX_EDGES: u64 = 8192;
+pub const MAX_ROOTS: u64 = 32;
+pub const MAX_PATH_DEPTH: u64 = 128;
+pub const MAX_PATH_NODES: u64 = 65536;
+pub const MAX_LICENSE_DEPTH: u64 = 32;
+pub const MAX_LICENSE_TOKENS: u64 = 256;
+pub const MAX_WORK: u64 = 10000000;
+
+const TABLE_WORDS_PER_OCCURRENCE: u64 = 2;
+const VERSION_WORDS: u64 = 6;
+const REQUIREMENT_HEAD_WORDS: u64 = 2;
+const COMPARATOR_WORDS: u64 = 7;
+
+pub struct Enc {
+    pub occ: ChunkSeq[u64],
+    pub text: ChunkSeq[u8],
+    pub vers: ChunkSeq[u64],
+    pub reqs: ChunkSeq[u64],
+    // The head, catalog and policy; then the solution's body, then the
+    // licenses.
+    pub head: ChunkSeq[u64],
+    pub sol: ChunkSeq[u64],
+    pub lic: ChunkSeq[u64]
+}
+
+pub fn new_enc() -> Enc {
+    Enc {
+        occ: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8](),
+        vers: ChunkSeq::new[u64](),
+        reqs: ChunkSeq::new[u64](),
+        head: ChunkSeq::new[u64](),
+        sol: ChunkSeq::new[u64](),
+        lic: ChunkSeq::new[u64]()
+    }
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+// An encoder that holds the solution's tables and body (`solution_words`):
+// its strings, versions and requirements keep their indices.
+pub fn enc_from_solution(in words: Slice[u64], in text: Slice[u8]) -> Enc {
+    let mut e = new_enc();
+    e.text.extend(in text);
+    let nocc = word(in words, 0);
+    let pairs = wrapping_mul(nocc, TABLE_WORDS_PER_OCCURRENCE);
+    e.occ.extend(in words[1..wrapping_add(1, pairs)]);
+    let mut at = wrapping_add(1, pairs);
+    let nver = word(in words, at);
+    at = wrapping_add(at, 1);
+    let vwords = wrapping_mul(nver, VERSION_WORDS);
+    e.vers.extend(in words[at..wrapping_add(at, vwords)]);
+    at = wrapping_add(at, vwords);
+    let nreq = word(in words, at);
+    at = wrapping_add(at, 1);
+    let rstart = at;
+    for r in 0..nreq {
+        let ncmp = word(in words, wrapping_add(at, 1));
+        at = wrapping_add(
+            at,
+            wrapping_add(REQUIREMENT_HEAD_WORDS, wrapping_mul(ncmp, COMPARATOR_WORDS))
+        );
+    }
+    e.reqs.extend(in words[rstart..at]);
+    e.sol.extend(in words[at..words.len()]);
+    e
+}
+
+pub fn occurrence_count(in e: Enc) -> u64 {
+    wrapping_shr_u64(e.occ.len(), 1)
+}
+
+pub fn version_count(in e: Enc) -> u64 {
+    e.vers.len() / VERSION_WORDS
+}
+
+// A string of `src[a..b]`: a new occurrence.
+pub fn put_str(inout e: Enc, in src: Slice[u8], a: u64, b: u64) -> u64 {
+    let id = occurrence_count(in e);
+    e.occ.push(e.text.len());
+    e.occ.push(wrapping_sub(b, a));
+    e.text.extend(in src[a..b]);
+    id
+}
+
+fn put_lit(inout e: Enc, in s: Str) -> u64 {
+    put_str(inout e, in s.as_bytes(), 0, s.len())
+}
+
+// A version: a new row of the version table, its index.
+fn put_version(inout e: Enc, in src: Slice[u8], v: SVer) -> u64 {
+    let index = version_count(in e);
+    let pre = put_str(inout e, in src, v.pre_a, v.pre_b);
+    let build = put_str(inout e, in src, v.build_a, v.build_b);
+    let text = put_lit(inout e, "");
+    e.vers.push(v.major);
+    e.vers.push(v.minor);
+    e.vers.push(v.patch);
+    e.vers.push(pre);
+    e.vers.push(build);
+    e.vers.push(text);
+    index
+}
+
+fn push_bool(inout e: Enc, x: bool) {
+    e.head.push(if x { 1 } else { 0 });
+}
+
+// The 13 limits and the three size flags.
+pub fn put_head(inout e: Enc, catalog_ok: bool, policy_ok: bool, solution_ok: bool) {
+    e.head.push(MAX_INPUT_BYTES);
+    e.head.push(MAX_STRING_BYTES);
+    e.head.push(MAX_JSON_DEPTH);
+    e.head.push(MAX_JSON_NODES);
+    e.head.push(MAX_ENTRIES);
+    e.head.push(MAX_PACKAGES);
+    e.head.push(MAX_EDGES);
+    e.head.push(MAX_ROOTS);
+    e.head.push(MAX_PATH_DEPTH);
+    e.head.push(MAX_PATH_NODES);
+    e.head.push(MAX_LICENSE_DEPTH);
+    e.head.push(MAX_LICENSE_TOKENS);
+    e.head.push(MAX_WORK);
+    push_bool(inout e, catalog_ok);
+    push_bool(inout e, policy_ok);
+    push_bool(inout e, solution_ok);
+}
+
+fn push_str(inout e: Enc, in src: Slice[u8], a: u64, b: u64) {
+    let id = put_str(inout e, in src, a, b);
+    e.head.push(id);
+}
+
+fn push_version(inout e: Enc, in src: Slice[u8], v: SVer) {
+    let i = put_version(inout e, in src, v);
+    e.head.push(i);
+}
+
+// The catalog: its string pool is `src`.
+pub fn put_catalog(inout e: Enc, in d: Dec, in src: Slice[u8]) {
+    e.head.push(d.schema);
+    push_str(inout e, in src, d.id_a, d.id_b);
+    let nadv = d.advs.len();
+    e.head.push(nadv);
+    for i in 0..nadv {
+        let a = match d.advs.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => return,
+        };
+        push_str(inout e, in src, a.id_a, a.id_b);
+        e.head.push(a.kind);
+        push_str(inout e, in src, a.name_a, a.name_b);
+        e.head.push(a.r_n);
+        for r in 0..a.r_n {
+            let rg = match d.rngs.try_get(wrapping_add(a.r_at, r)) {
+                Option::Some(x) => x,
+                Option::None => return,
+            };
+            push_version(inout e, in src, rg.intro);
+            if rg.has_fixed {
+                let v = put_version(inout e, in src, rg.fixed);
+                push_bool(inout e, true);
+                e.head.push(v);
+            } else {
+                push_bool(inout e, false);
+                e.head.push(0);
+            }
+            push_bool(inout e, rg.pre);
+        }
+        e.head.push(a.sev);
+        push_str(inout e, in src, a.sum_a, a.sum_b);
+    }
+    let nnat = d.nats.len();
+    e.head.push(nnat);
+    for i in 0..nnat {
+        let n = match d.nats.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => return,
+        };
+        push_str(inout e, in src, n.name_a, n.name_b);
+        push_version(inout e, in src, n.ver);
+        push_str(inout e, in src, n.ex_a, n.ex_b);
+    }
+}
+
+// The policy.
+pub fn put_policy(inout e: Enc, in d: Dec, in src: Slice[u8]) {
+    e.head.push(d.psch);
+    e.head.push(d.sev_min);
+    let n = wrapping_shr_u64(d.allow.len(), 1);
+    e.head.push(n);
+    for i in 0..n {
+        let a = word(in d.allow.as_slice(), wrapping_mul(i, 2));
+        let b = word(in d.allow.as_slice(), wrapping_add(wrapping_mul(i, 2), 1));
+        push_str(inout e, in src, a, b);
+    }
+}
+
+// The license of each selection: (true, text) or none.
+pub fn put_licenses(
+    inout e: Enc,
+    in has: ChunkSeq[bool],
+    in texts: Slice[u8],
+    in spans: ChunkSeq[u64]
+) {
+    let n = has.len();
+    e.lic.push(n);
+    for i in 0..n {
+        let h = match has.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => false,
+        };
+        if h {
+            e.lic.push(1);
+            let a = word(in spans.as_slice(), wrapping_mul(i, 2));
+            let b = word(in spans.as_slice(), wrapping_add(wrapping_mul(i, 2), 1));
+            let id = put_str(inout e, in texts, a, b);
+            e.lic.push(id);
+        } else {
+            e.lic.push(0);
+        }
+    }
+}
+
+// The whole stream.
+pub fn words(in e: Enc) -> ChunkSeq[u64] {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(occurrence_count(in e));
+    w.extend(in e.occ.as_slice());
+    w.push(version_count(in e));
+    w.extend(in e.vers.as_slice());
+    w.push(count_requirements(in e));
+    w.extend(in e.reqs.as_slice());
+    w.extend(in e.head.as_slice());
+    w.extend(in e.sol.as_slice());
+    w.extend(in e.lic.as_slice());
+    w
+}
+
+fn count_requirements(in e: Enc) -> u64 {
+    let mut n: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= e.reqs.len() {
+            break;
+        }
+        let ncmp = word(in e.reqs.as_slice(), wrapping_add(at, 1));
+        at = wrapping_add(
+            at,
+            wrapping_add(REQUIREMENT_HEAD_WORDS, wrapping_mul(ncmp, COMPARATOR_WORDS))
+        );
+        n = wrapping_add(n, 1);
+    }
+    n
+}

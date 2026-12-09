@@ -1,0 +1,604 @@
+// The texts `vesper audit` prints and hashes: the compact JSON of the
+// catalog, the policy and the limits (what `serde_json::to_writer` writes, the
+// bytes behind the context digests), the pretty JSON of the report and of an
+// error (`serde_json::to_string_pretty`), written from the audit's result
+// words. Struct members are in declaration order, as serde derives them;
+// the error object's are in key order (`json!` makes a `BTreeMap`).
+use self::decode::{Dec, IDENTITY_VESPER, SEVERITY_COUNT};
+use self::words::{
+    Enc, MAX_INPUT_BYTES, MAX_STRING_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_ENTRIES,
+    MAX_PACKAGES, MAX_EDGES, MAX_ROOTS, MAX_PATH_DEPTH, MAX_PATH_NODES, MAX_LICENSE_DEPTH,
+    MAX_LICENSE_TOKENS, MAX_WORK
+};
+use @vesper/loom-calculus::semver_text::{SVer};
+use @vesper/loom-calculus::manifest_toml::{json_str, put_dec};
+
+const SCHEMA_VERSION: u64 = 1;
+const CONTRACT: Str = "vesper.loom.offline-audit/1";
+// The digest of a field is 32 bytes, 64 hexadecimal digits.
+pub const DIGEST_HEX_BYTES: u64 = 64;
+const INDENT_WIDTH: u64 = 2;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const DOT: u8 = 46;
+const MINUS: u8 = 45;
+const PLUS: u8 = 43;
+const LBRACE: u8 = 123;
+const RBRACE: u8 = 125;
+const LBRACKET: u8 = 91;
+const RBRACKET: u8 = 93;
+const VERSION_WORDS: u64 = 6;
+const PRE_WORD: u64 = 3;
+const BUILD_WORD: u64 = 4;
+const ISSUE_VULNERABILITY: u64 = 0;
+const ISSUE_DENIED: u64 = 1;
+const SOURCE_SELECTION: u64 = 1;
+const SOURCE_NATIVE: u64 = 2;
+const OUTCOME_CLEAN: u64 = 0;
+const OUTCOME_FINDINGS: u64 = 1;
+
+fn put(inout o: ChunkSeq[u8], in s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn pair(in w: ChunkSeq[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn text_str(inout o: ChunkSeq[u8], in s: Str) {
+    json_str(inout o, in s.as_bytes(), 0, s.len());
+}
+
+fn sev_text(i: u64) -> Str {
+    if i == 0 {
+        "low"
+    } else if i == 1 {
+        "moderate"
+    } else if i == 2 {
+        "high"
+    } else {
+        "critical"
+    }
+}
+
+// ---------------------------------------------------------- compact JSON
+
+fn comma(inout o: ChunkSeq[u8], first: bool) {
+    if !first {
+        o.push(COMMA);
+    }
+}
+
+fn member(inout o: ChunkSeq[u8], in key: Str, first: bool) {
+    comma(inout o, first);
+    text_str(inout o, in key);
+    o.push(COLON);
+}
+
+// `Version`'s Display from SemVer parts whose strings are `src[..]`.
+fn put_ver(inout o: ChunkSeq[u8], in src: Slice[u8], v: SVer) {
+    put_dec(inout o, v.major);
+    o.push(DOT);
+    put_dec(inout o, v.minor);
+    o.push(DOT);
+    put_dec(inout o, v.patch);
+    if v.pre_b > v.pre_a {
+        o.push(MINUS);
+        o.extend(in src[v.pre_a..v.pre_b]);
+    }
+    if v.build_b > v.build_a {
+        o.push(PLUS);
+        o.extend(in src[v.build_a..v.build_b]);
+    }
+}
+
+fn ver_string(inout o: ChunkSeq[u8], in src: Slice[u8], v: SVer) {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_ver(inout t, in src, v);
+    json_str(inout o, in t.as_slice(), 0, t.len());
+}
+
+fn range_string(inout o: ChunkSeq[u8], in src: Slice[u8], a: u64, b: u64) {
+    json_str(inout o, in src, a, b);
+}
+
+fn put_number_member(inout o: ChunkSeq[u8], in key: Str, v: u64, first: bool) {
+    member(inout o, in key, first);
+    put_dec(inout o, v);
+}
+
+fn put_identity_compact(inout o: ChunkSeq[u8], in src: Slice[u8], kind: u64, a: u64, b: u64) {
+    o.push(LBRACE);
+    member(inout o, in "ecosystem", true);
+    let ecosystem = if kind == IDENTITY_VESPER {
+        "vesper"
+    } else {
+        "native"
+    };
+    text_str(inout o, in ecosystem);
+    member(inout o, in "name", false);
+    range_string(inout o, in src, a, b);
+    o.push(RBRACE);
+}
+
+fn bool_text(inout o: ChunkSeq[u8], x: bool) {
+    put(inout o, if x { "true" } else { "false" });
+}
+
+// `serde_json::to_string(&Catalog)`.
+pub fn catalog_json(in d: Dec, in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    o.push(LBRACE);
+    put_number_member(inout o, in "schema_version", d.schema, true);
+    member(inout o, in "catalog_id", false);
+    range_string(inout o, in src, d.id_a, d.id_b);
+    member(inout o, in "advisories", false);
+    o.push(LBRACKET);
+    for i in 0..d.advs.len() {
+        let a = match d.advs.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        comma(inout o, i == 0);
+        o.push(LBRACE);
+        member(inout o, in "id", true);
+        range_string(inout o, in src, a.id_a, a.id_b);
+        member(inout o, in "package", false);
+        put_identity_compact(inout o, in src, a.kind, a.name_a, a.name_b);
+        member(inout o, in "affected", false);
+        o.push(LBRACKET);
+        for r in 0..a.r_n {
+            let rg = match d.rngs.try_get(wrapping_add(a.r_at, r)) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            comma(inout o, r == 0);
+            o.push(LBRACE);
+            member(inout o, in "introduced", true);
+            ver_string(inout o, in src, rg.intro);
+            member(inout o, in "fixed", false);
+            if rg.has_fixed {
+                ver_string(inout o, in src, rg.fixed);
+            } else {
+                put(inout o, "null");
+            }
+            member(inout o, in "include_prerelease", false);
+            bool_text(inout o, rg.pre);
+            o.push(RBRACE);
+        }
+        o.push(RBRACKET);
+        member(inout o, in "severity", false);
+        text_str(inout o, in sev_text(a.sev));
+        member(inout o, in "summary", false);
+        range_string(inout o, in src, a.sum_a, a.sum_b);
+        o.push(RBRACE);
+    }
+    o.push(RBRACKET);
+    member(inout o, in "native_licenses", false);
+    o.push(LBRACKET);
+    for i in 0..d.nats.len() {
+        let n = match d.nats.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        comma(inout o, i == 0);
+        o.push(LBRACE);
+        member(inout o, in "name", true);
+        range_string(inout o, in src, n.name_a, n.name_b);
+        member(inout o, in "version", false);
+        ver_string(inout o, in src, n.ver);
+        member(inout o, in "expression", false);
+        range_string(inout o, in src, n.ex_a, n.ex_b);
+        o.push(RBRACE);
+    }
+    o.push(RBRACKET);
+    o.push(RBRACE);
+    o
+}
+
+// `serde_json::to_string(&Policy)`.
+pub fn policy_json(in d: Dec, in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    o.push(LBRACE);
+    put_number_member(inout o, in "schema_version", d.psch, true);
+    member(inout o, in "minimum_severity", false);
+    text_str(inout o, in sev_text(d.sev_min));
+    member(inout o, in "allowed_licenses", false);
+    o.push(LBRACKET);
+    let n = wrapping_shr_u64(d.allow.len(), 1);
+    for i in 0..n {
+        comma(inout o, i == 0);
+        let a = pair(in d.allow, wrapping_mul(i, 2));
+        let b = pair(in d.allow, wrapping_add(wrapping_mul(i, 2), 1));
+        range_string(inout o, in src, a, b);
+    }
+    o.push(RBRACKET);
+    o.push(RBRACE);
+    o
+}
+
+// `serde_json::to_string(&Limits::default())`.
+pub fn limits_json() -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    o.push(LBRACE);
+    put_number_member(inout o, in "max_input_bytes", MAX_INPUT_BYTES, true);
+    put_number_member(inout o, in "max_string_bytes", MAX_STRING_BYTES, false);
+    put_number_member(inout o, in "max_json_depth", MAX_JSON_DEPTH, false);
+    put_number_member(inout o, in "max_json_nodes", MAX_JSON_NODES, false);
+    put_number_member(inout o, in "max_entries", MAX_ENTRIES, false);
+    put_number_member(inout o, in "max_packages", MAX_PACKAGES, false);
+    put_number_member(inout o, in "max_edges", MAX_EDGES, false);
+    put_number_member(inout o, in "max_roots", MAX_ROOTS, false);
+    put_number_member(inout o, in "max_path_depth", MAX_PATH_DEPTH, false);
+    put_number_member(inout o, in "max_path_nodes", MAX_PATH_NODES, false);
+    put_number_member(inout o, in "max_license_depth", MAX_LICENSE_DEPTH, false);
+    put_number_member(inout o, in "max_license_tokens", MAX_LICENSE_TOKENS, false);
+    put_number_member(inout o, in "max_work", MAX_WORK, false);
+    o.push(RBRACE);
+    o
+}
+
+// ---------------------------------------------------------- pretty JSON
+
+// A line feed and the indentation of `depth`.
+fn line(inout o: ChunkSeq[u8], depth: u64) {
+    o.push(LINE_FEED);
+    for i in 0..wrapping_mul(depth, INDENT_WIDTH) {
+        o.push(SPACE);
+    }
+}
+
+// `"key": ` on a line of its own at `depth`.
+fn pmember(inout o: ChunkSeq[u8], depth: u64, in key: Str, first: bool) {
+    comma(inout o, first);
+    line(inout o, depth);
+    text_str(inout o, in key);
+    o.push(COLON);
+    o.push(SPACE);
+}
+
+// The error object, then a line feed (`println!`).
+pub fn error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    o.push(LBRACE);
+    pmember(inout o, 1, in "error", true);
+    o.push(LBRACE);
+    pmember(inout o, 2, in "kind", true);
+    text_str(inout o, in "audit_failed");
+    pmember(inout o, 2, in "message", false);
+    json_str(inout o, in message, 0, message.len());
+    line(inout o, 1);
+    o.push(RBRACE);
+    pmember(inout o, 1, in "schema_version", false);
+    put_dec(inout o, SCHEMA_VERSION);
+    pmember(inout o, 1, in "status", false);
+    text_str(inout o, in "error");
+    line(inout o, 0);
+    o.push(RBRACE);
+    o.push(LINE_FEED);
+    o
+}
+
+// What the report writer reads: the result words, the encoder (the strings
+// and versions the words index), the catalog and the licenses of the
+// selections.
+pub struct Rep {
+    pub w: ChunkSeq[u64],
+    pub dp: ChunkSeq[u8],
+    pub at: u64,
+    pub table: ChunkSeq[u64],
+    // 0 clean, 1 findings, 2 unknown.
+    pub outcome: u64
+}
+
+fn rd(inout r: Rep) -> u64 {
+    let x = pair(in r.w, r.at);
+    r.at = wrapping_add(r.at, 1);
+    x
+}
+
+// The text of an occurrence: its offset and length in `e.text`.
+fn occ_off(in e: Enc, occ: u64) -> u64 {
+    pair(in e.occ, wrapping_mul(occ, 2))
+}
+
+fn occ_len(in e: Enc, occ: u64) -> u64 {
+    pair(in e.occ, wrapping_add(wrapping_mul(occ, 2), 1))
+}
+
+// A version of the table: `Display` as a JSON string.
+fn pver(inout o: ChunkSeq[u8], in e: Enc, vi: u64) {
+    let base = wrapping_mul(vi, VERSION_WORDS);
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_dec(inout t, pair(in e.vers, base));
+    t.push(DOT);
+    put_dec(inout t, pair(in e.vers, wrapping_add(base, 1)));
+    t.push(DOT);
+    put_dec(inout t, pair(in e.vers, wrapping_add(base, 2)));
+    let pre = pair(in e.vers, wrapping_add(base, PRE_WORD));
+    if occ_len(in e, pre) > 0 {
+        t.push(MINUS);
+        t.extend(
+            in e.text[occ_off(in e, pre)..wrapping_add(occ_off(in e, pre), occ_len(in e, pre))]
+        );
+    }
+    let build = pair(in e.vers, wrapping_add(base, BUILD_WORD));
+    if occ_len(in e, build) > 0 {
+        t.push(PLUS);
+        t.extend(
+            in e.text[
+                occ_off(in e, build)..wrapping_add(occ_off(in e, build), occ_len(in e, build))
+            ]
+        );
+    }
+    json_str(inout o, in t.as_slice(), 0, t.len());
+}
+
+// A `SelectedPackage` read from the result: `kind, name, version`.
+fn ppackage(inout o: ChunkSeq[u8], depth: u64, in e: Enc, inout r: Rep) {
+    let kind = rd(inout r);
+    let id = rd(inout r);
+    let vi = rd(inout r);
+    let occ = pair(in r.table, id);
+    o.push(LBRACE);
+    pmember(inout o, wrapping_add(depth, 1), in "identity", true);
+    o.push(LBRACE);
+    pmember(inout o, wrapping_add(depth, 2), in "ecosystem", true);
+    let ecosystem = if kind == IDENTITY_VESPER {
+        "vesper"
+    } else {
+        "native"
+    };
+    text_str(inout o, in ecosystem);
+    pmember(inout o, wrapping_add(depth, 2), in "name", false);
+    json_str(
+        inout o,
+        in e.text.as_slice(),
+        occ_off(in e, occ),
+        wrapping_add(occ_off(in e, occ), occ_len(in e, occ))
+    );
+    line(inout o, wrapping_add(depth, 1));
+    o.push(RBRACE);
+    pmember(inout o, wrapping_add(depth, 1), in "version", false);
+    pver(inout o, in e, vi);
+    line(inout o, depth);
+    o.push(RBRACE);
+}
+
+// Skips a package of the result.
+fn skip_package(inout r: Rep) {
+    r.at = wrapping_add(r.at, 3);
+}
+
+// The pretty JSON of an `AuditReport` and a line feed. `digests` holds the
+// four context digests (solution, catalog, policy, limits) in hexadecimal.
+// `lic_*` give the license text of each selection (`has`, offsets into
+// `lic_text`); `cat_src` is the catalog's string pool.
+pub fn report_json(
+    inout r: Rep,
+    in e: Enc,
+    in cat: Dec,
+    in cat_src: Slice[u8],
+    in digests: Slice[u8],
+    in catalog_id_a: u64,
+    in catalog_id_b: u64,
+    in lic_has: ChunkSeq[bool],
+    in lic_text: Slice[u8],
+    in lic_spans: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
+    // The table: the representative occurrence of each string id.
+    let k = rd(inout r);
+    r.table = ChunkSeq::new[u64]();
+    for i in 0..k {
+        let occ = rd(inout r);
+        r.table.push(occ);
+    }
+    let outcome = rd(inout r);
+    r.outcome = outcome;
+    let has_violations = rd(inout r) != 0;
+    let nvesper = rd(inout r);
+    let nnative = rd(inout r);
+    let ngroups = rd(inout r);
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    o.push(LBRACE);
+    pmember(inout o, 1, in "schema_version", true);
+    put_dec(inout o, SCHEMA_VERSION);
+    pmember(inout o, 1, in "context", false);
+    o.push(LBRACE);
+    pmember(inout o, 2, in "contract", true);
+    text_str(inout o, in CONTRACT);
+    pmember(inout o, 2, in "solution_digest", false);
+    json_str(inout o, in digests, 0, DIGEST_HEX_BYTES);
+    pmember(inout o, 2, in "catalog_digest", false);
+    json_str(inout o, in digests, DIGEST_HEX_BYTES, wrapping_mul(DIGEST_HEX_BYTES, 2));
+    pmember(inout o, 2, in "policy_digest", false);
+    json_str(
+        inout o,
+        in digests,
+        wrapping_mul(DIGEST_HEX_BYTES, 2),
+        wrapping_mul(DIGEST_HEX_BYTES, 3)
+    );
+    pmember(inout o, 2, in "limits_digest", false);
+    json_str(
+        inout o,
+        in digests,
+        wrapping_mul(DIGEST_HEX_BYTES, 3),
+        wrapping_mul(DIGEST_HEX_BYTES, 4)
+    );
+    line(inout o, 1);
+    o.push(RBRACE);
+    pmember(inout o, 1, in "catalog_id", false);
+    json_str(inout o, in cat_src, catalog_id_a, catalog_id_b);
+    pmember(inout o, 1, in "outcome", false);
+    let outcome_text = if outcome == OUTCOME_CLEAN {
+        "clean"
+    } else if outcome == OUTCOME_FINDINGS {
+        "findings"
+    } else {
+        "unknown"
+    };
+    text_str(inout o, in outcome_text);
+    pmember(inout o, 1, in "has_policy_violations", false);
+    bool_text(inout o, has_violations);
+    pmember(inout o, 1, in "reachable_vesper_packages", false);
+    put_dec(inout o, nvesper);
+    pmember(inout o, 1, in "reachable_native_packages", false);
+    put_dec(inout o, nnative);
+    pmember(inout o, 1, in "findings", false);
+    o.push(LBRACKET);
+    let mut written: u64 = 0;
+    for g in 0..ngroups {
+        // The group's package, then its paths, then its issues; each issue
+        // is a finding with the same package and paths.
+        let package_at = r.at;
+        skip_package(inout r);
+        let npaths = rd(inout r);
+        let paths_at = r.at;
+        for p in 0..npaths {
+            let n = rd(inout r);
+            r.at = wrapping_add(r.at, wrapping_mul(n, 3));
+        }
+        let nissues = rd(inout r);
+        for x in 0..nissues {
+            comma(inout o, written == 0);
+            written = wrapping_add(written, 1);
+            line(inout o, 2);
+            o.push(LBRACE);
+            pmember(inout o, 3, in "package", true);
+            let after = r.at;
+            r.at = package_at;
+            ppackage(inout o, 3, in e, inout r);
+            pmember(inout o, 3, in "issue", false);
+            r.at = after;
+            let kind = rd(inout r);
+            o.push(LBRACE);
+            if kind == ISSUE_VULNERABILITY {
+                let pos = rd(inout r);
+                let a = match cat.advs.try_get(pos) {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                };
+                pmember(inout o, 4, in "kind", true);
+                text_str(inout o, in "vulnerability");
+                pmember(inout o, 4, in "advisory_id", false);
+                json_str(inout o, in cat_src, a.id_a, a.id_b);
+                pmember(inout o, 4, in "severity", false);
+                text_str(inout o, in sev_text(a.sev));
+                pmember(inout o, 4, in "summary", false);
+                json_str(inout o, in cat_src, a.sum_a, a.sum_b);
+            } else if kind == ISSUE_DENIED {
+                let source = rd(inout r);
+                let index = rd(inout r);
+                pmember(inout o, 4, in "kind", true);
+                text_str(inout o, in "license_denied");
+                pmember(inout o, 4, in "expression", false);
+                expression(inout o, source, index, in cat, in cat_src, in lic_text, in lic_spans);
+            } else {
+                let source = rd(inout r);
+                let index = rd(inout r);
+                let reason_off = rd(inout r);
+                let reason_len = rd(inout r);
+                pmember(inout o, 4, in "kind", true);
+                text_str(inout o, in "license_unknown");
+                pmember(inout o, 4, in "expression", false);
+                if source == SOURCE_SELECTION || source == SOURCE_NATIVE {
+                    expression(
+                        inout o,
+                        source,
+                        index,
+                        in cat,
+                        in cat_src,
+                        in lic_text,
+                        in lic_spans
+                    );
+                } else {
+                    put(inout o, "null");
+                }
+                pmember(inout o, 4, in "reason", false);
+                json_str(
+                    inout o,
+                    in r.dp.as_slice(),
+                    reason_off,
+                    wrapping_add(reason_off, reason_len)
+                );
+            }
+            line(inout o, 3);
+            o.push(RBRACE);
+            pmember(inout o, 3, in "paths", false);
+            let after_issue = r.at;
+            r.at = paths_at;
+            if npaths == 0 {
+                put(inout o, "[]");
+            } else {
+                o.push(LBRACKET);
+                for p in 0..npaths {
+                    comma(inout o, p == 0);
+                    line(inout o, 4);
+                    let n = rd(inout r);
+                    if n == 0 {
+                        put(inout o, "[]");
+                    } else {
+                        o.push(LBRACKET);
+                        for q in 0..n {
+                            comma(inout o, q == 0);
+                            line(inout o, 5);
+                            ppackage(inout o, 5, in e, inout r);
+                        }
+                        line(inout o, 4);
+                        o.push(RBRACKET);
+                    }
+                }
+                line(inout o, 3);
+                o.push(RBRACKET);
+            }
+            r.at = after_issue;
+            line(inout o, 2);
+            o.push(RBRACE);
+        }
+    }
+    if written == 0 {
+        o.push(RBRACKET);
+    } else {
+        line(inout o, 1);
+        o.push(RBRACKET);
+    }
+    line(inout o, 0);
+    o.push(RBRACE);
+    o.push(LINE_FEED);
+    o
+}
+
+// The license expression of a source: a selection's (index into the
+// selections) or a native claim's (index into the catalog's claims).
+fn expression(
+    inout o: ChunkSeq[u8],
+    source: u64,
+    index: u64,
+    in cat: Dec,
+    in cat_src: Slice[u8],
+    in lic_text: Slice[u8],
+    in lic_spans: ChunkSeq[u64]
+) {
+    if source == SOURCE_SELECTION {
+        let a = pair(in lic_spans, wrapping_mul(index, 2));
+        let b = pair(in lic_spans, wrapping_add(wrapping_mul(index, 2), 1));
+        json_str(inout o, in lic_text, a, b);
+    } else {
+        match cat.nats.try_get(index) {
+            Option::Some(n) => json_str(inout o, in cat_src, n.ex_a, n.ex_b),
+            Option::None => put(inout o, "null"),
+        }
+    }
+}
