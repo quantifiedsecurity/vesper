@@ -19,7 +19,7 @@
 use @vesper/native-backend::{aarch64_elf_object, x86_64_elf_object};
 use self::builder::{Builder, new_builder};
 use self::encode::{encode_hosted};
-use self::func::{AbiParam, NONE, SigData, n32, w};
+use self::func::{AbiParam, Func, NONE, SigData, n32, w};
 use self::machine::{Decls, Target};
 
 // `@vesper/cranelift`'s `linkage_*`.
@@ -77,6 +77,10 @@ const WORD_BYTES: u64 = 8;
 const RECORD_WORDS: u64 = 3;
 const RELOCATION_WORDS: u64 = 5;
 const SYMBOL_WORDS: u64 = 6;
+const ANONYMOUS_PREFIX: Str = ".Lfn";
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+
 // The alignment of a function in .text.
 const X86_FUNCTION_ALIGNMENT: u64 = 16;
 const AARCH64_FUNCTION_ALIGNMENT: u64 = 4;
@@ -220,6 +224,14 @@ fn align_up(value: u64, align: u64) -> u64 {
         return value;
     }
     wrapping_add(value, wrapping_sub(align, rest))
+}
+
+// Appends the decimal digits of `n`.
+fn push_decimal(inout text: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        push_decimal(inout text, n / DECIMAL_BASE);
+    }
+    text.push(wrapping_add(ASCII_ZERO, wrapping_u8(n % DECIMAL_BASE)));
 }
 
 fn is_power_of_two(x: u64) -> bool {
@@ -402,6 +414,20 @@ impl Module {
         true
     }
 
+    // The id the next declared function gets.
+    pub fn next_function_index(in self) -> u32 {
+        n32(self.funcs.len())
+    }
+
+    // A local function with no name of its own, `.Lfn<index>` as
+    // cranelift-object names one.
+    pub fn declare_anonymous_function(inout self, sig: u32) -> u32 {
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in ANONYMOUS_PREFIX.as_bytes());
+        push_decimal(inout name, self.funcs.len());
+        self.declare_function(in name.as_slice(), LINKAGE_LOCAL, sig)
+    }
+
     pub fn declare_function(inout self, in name: Slice[u8], linkage: u32, sig: u32) -> u32 {
         if linkage > LINKAGE_EXPORT || w(sig) >= self.sig_cc.len() || name.len() == 0 {
             self.fail("declare_function: bad linkage, signature or name");
@@ -517,6 +543,13 @@ impl Module {
     // Defines `func` from the finished builder `b`: false (and `error_text`)
     // when the backend declines the function.
     pub fn define_function(inout self, func: u32, sink b: Builder) -> bool {
+        let function = b.into_func();
+        self.define_function_func(func, in function)
+    }
+
+    // Defines `func` from a finished function's tables (the CLIF passes make
+    // these, such as the cold helpers `outline_cold` splits off).
+    pub fn define_function_func(inout self, func: u32, in function: Func) -> bool {
         let decl = match self.funcs.try_get(w(func)) {
             Option::Some(d) => d,
             Option::None => {
@@ -528,7 +561,6 @@ impl Module {
             self.fail("define_function: function already defined, or imported");
             return false;
         }
-        let function = b.into_func();
         let packet = encode_hosted(in function, self.target, in self.decls());
         let bytes = packet.as_slice();
         let length = bytes.try_read_u64_le(0).unwrap_or(0);
@@ -1022,5 +1054,42 @@ test {
             Option::Some(_) => false,
             Option::None => true,
         }
+    }
+
+    fn test_anonymous_functions_take_the_next_indices() -> bool {
+        let mut m = match module_new(in "t".as_bytes(), TARGET_X86 | TARGET_HARDWARE_FAULTS) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = m.sig_new(CC_SYSTEM_V);
+        let _ = m.sig_return(sig, TY_I64);
+        let named = m.declare_function(in "named".as_bytes(), LINKAGE_LOCAL, sig);
+        if m.next_function_index() != 1 {
+            return false;
+        }
+        let anonymous = m.declare_anonymous_function(sig);
+        if anonymous != 1 || m.next_function_index() != 2 {
+            return false;
+        }
+        let mut ids = ChunkSeq::new[u32]();
+        ids.push(named);
+        ids.push(anonymous);
+        for id in ids.as_slice() {
+            let mut b = match m.builder_for(sig) {
+                Option::Some(x) => x,
+                Option::None => return false,
+            };
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            let mut values = ChunkSeq::new[u32]();
+            values.push(b.iconst(TY_I64, ANSWER));
+            b.return_(in values.as_slice());
+            b.seal_all_blocks();
+            if !b.finalize() || !m.define_function(id, sink b) {
+                return false;
+            }
+        }
+        let object = m.finish();
+        is_elf(in object) && contains(in object.as_slice(), in ".Lfn1".as_bytes())
     }
 }
