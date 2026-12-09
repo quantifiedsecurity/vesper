@@ -1611,6 +1611,134 @@ fn tool_facts_fixtures(dir: &Path) {
     std::fs::write(dir.join("not-utf8.ves"), [0xff, 0xfe, b'\n']).unwrap();
 }
 
+/// The bindings of the doubling sources: a few under the type budget of the
+/// editor profile (2048 nodes), some between it and the hard maximum (32768)
+/// and some far above.
+/// The `kind` of a budget fallback in a facts document.
+const GROWTH_REFUSAL_KIND: &str = "\"budget\"";
+const GROWTH_BINDINGS: &[usize] = &[3, 9, 10, 11, 12, 14, 15, 16, 25];
+
+/// Sources of the tuple growth envelope (`tuple_growth.rs`): each name and
+/// text. Those the shipped compiler refuses with a `budget` fallback must be
+/// answered by the Rust-free `chroma`, not declined.
+fn growth_fixtures() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for &n in GROWTH_BINDINGS {
+        let mut join = "fn f(c: bool) -> bool { let a = 0;".to_owned();
+        let mut pair = "copy struct P[A, B] { l: A, r: B } fn f() -> u64 { let a = 0;".to_owned();
+        let mut chain = "fn f() -> u64 { let a = 0;".to_owned();
+        let mut tuple = "fn f() -> u64 { let a = (0, 0);".to_owned();
+        for _ in 0..n {
+            join.push_str("let a = if c { Ok(a) } else { Err(a) };");
+            pair.push_str("let a = P { l: a, r: a };");
+            chain.push_str("let a = Some(a);");
+            tuple.push_str("let a = (a, a);");
+        }
+        join.push_str("c }");
+        pair.push_str("0 }");
+        chain.push_str("0 }");
+        tuple.push_str("0 }");
+        out.push((format!("grow-join-{n}"), join));
+        out.push((format!("grow-pair-{n}"), pair));
+        out.push((format!("grow-chain-{n}"), chain));
+        out.push((format!("grow-tuple-{n}"), tuple));
+    }
+    let mut nested = "copy struct P[A, B] { l: A, r: B } copy struct D[T] { x: P[T, T] }
+        fn f() -> u64 { let v: Option["
+        .to_owned();
+    for _ in 0..12 {
+        nested.push_str("D[");
+    }
+    nested.push_str("u64");
+    nested.push_str(&"]".repeat(12));
+    nested.push_str("] = None; 0 }");
+    out.push(("grow-nested".into(), nested));
+    for (name, source) in [
+        (
+            "grow-admitted",
+            "fn f(x: u64) -> Option[u64] { if x > 1 { Some(x) } else { None } }
+             fn g(r: Result[u64, u32]) -> u64 { match r { Ok(n) => n, Err(_) => 0 } }
+             fn h() -> Result[u64, u32] { Result::Ok[u64, u32](4) }",
+        ),
+        (
+            "grow-struct",
+            "copy struct Pair[A, B] { left: A, right: B }
+             fn f(x: u64) -> u64 { let p = Pair { left: x, right: Some(x) }; p.left }",
+        ),
+        (
+            "grow-handler",
+            "copy enum E { Bad(u64) }
+             fn g(x: u64) -> Result[u64, E] { if x > 9 { Err(Bad(x)) } else { Ok(x) } }
+             fn f(x: u64) -> Result[u64, E] eff [Fail[E]] { let y = g(x)?; Ok(y) }
+             fn h(x: u64) -> Result[u64, E] {
+                 handle Fail[E] in { f(x) } with {
+                     return value => value,
+                     raise(error, resume) => Err(error),
+                 }
+             }",
+        ),
+        (
+            "grow-resume",
+            "copy enum E { Bad(u64) }
+             fn f(x: u64) -> Result[u64, E] eff [Fail[E]] { Ok(x) }
+             fn h(x: u64) -> Result[u64, E] {
+                 handle Fail[E] in { f(x) } with {
+                     return value => value,
+                     raise(error, resume) => { let k = resume; Err(error) },
+                 }
+             }",
+        ),
+        (
+            "grow-shadow",
+            "copy enum Option[T] { Some(T), None } fn f() -> Option[u64] { Some(1) }",
+        ),
+        (
+            "grow-spelled",
+            "copy enum M { Some(u64) } fn f() -> M { Some(1) }",
+        ),
+        (
+            "grow-unused",
+            "linear struct Callback[T] { f: fn() -> T }
+             fn main() -> i64 { let p = (1, 2); let (a, b) = p; a }",
+        ),
+        (
+            "grow-unbounded",
+            "linear struct Callback[T] { f: fn() -> T }
+             linear struct Holder[T] { c: Callback[T] }
+             fn main() -> i64 { let p = (1, 2); let (a, b) = p; a }
+             fn g(h: Holder[i64]) -> i64 { 0 }",
+        ),
+        (
+            "grow-nullary",
+            "copy enum E[T] { A, B(fn() -> T) }
+             fn main() -> i64 { let e: E[i64] = A; let p = (1, 2); let (a, b) = p; a }",
+        ),
+        (
+            "grow-closure",
+            "fn f() -> u64 { let t = (1, 2); let g = |x: u64| x; 0 }",
+        ),
+        (
+            "grow-loop",
+            "fn f() -> u64 { let t = (1, 2); let mut i = 0; while i < 3 { i += 1; } 0 }",
+        ),
+        (
+            "grow-index",
+            "fn f(xs: Slice[u64]) -> u64 { let t = (1, 2); xs[0] }",
+        ),
+        (
+            "grow-trait",
+            "trait Show { fn show(in self) -> u64; } fn f() -> u64 { let t = (1, 2); 0 }",
+        ),
+        (
+            "grow-generic-fn",
+            "fn id[T](x: T) -> T { x } fn f() -> u64 { let t = (1, 2); id(3) }",
+        ),
+    ] {
+        out.push((name.into(), source.into()));
+    }
+    out
+}
+
 /// The span of the fallback in a `chroma` facts document: the `start` and
 /// `end` of its `"span":{"end":E,"start":S}`.
 fn fallback_span(json: &str) -> Option<(usize, usize)> {
@@ -1673,7 +1801,19 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             .collect(),
         ));
     }
-    for (_, path) in &inputs {
+    // The growth fixtures run through `chroma` and `shot` only: `publish` has
+    // no guard, and checking a doubled type is the checker's own budget.
+    let growth_dir = fixtures.join("growth");
+    std::fs::create_dir_all(&growth_dir).unwrap();
+    for (name, source) in growth_fixtures() {
+        let path = growth_dir.join(format!("{name}.ves"));
+        std::fs::write(&path, source).unwrap();
+        inputs.push((name, path));
+    }
+    // The `chroma` cases the shipped compiler answers with a `budget` fallback
+    // for a growth fixture: declining them would hide a refusal this port misses.
+    let mut refusals: std::collections::BTreeSet<Vec<String>> = Default::default();
+    for (label, path) in &inputs {
         let path = path.to_string_lossy().into_owned();
         let chroma = |kind: &str, spans: &[(usize, usize)]| -> Vec<String> {
             let mut args = vec![
@@ -1705,6 +1845,11 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
         ]
         .map(String::from);
         reference(exe, &probe_args, dir);
+        if label.starts_with("grow-")
+            && std::fs::read_to_string(&probe).is_ok_and(|json| json.contains(GROWTH_REFUSAL_KIND))
+        {
+            refusals.insert(chroma("chroma", &[]));
+        }
         if let Some((start, end)) = std::fs::read_to_string(&probe)
             .ok()
             .and_then(|json| fallback_span(&json))
@@ -1739,6 +1884,10 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             .answer(&argv, cwd)
             .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
         if is_decline(&ours, &args) {
+            assert!(
+                !refusals.contains(&args),
+                "vesper {args:?} declined a refusal the shipped compiler answers"
+            );
             declined += 1;
             continue;
         }

@@ -1,0 +1,1945 @@
+// The inferred tuple and generic constructor admission envelope of
+// src/tooling/frontend/tuple_growth.rs (`tuple_growth::guard`): a numeric
+// bound on the types the checker would infer for tuples, `Some`/`Ok`, user
+// generic ADTs and handlers, run after the structural gate and before the
+// checker. It never infers a type: each expression gets a node/depth/byte
+// envelope, and a source that cannot be bounded (or whose bound passes the
+// type or metadata budget) is refused with Rust's own reason.
+//
+// Errors are sticky: a failing step records its code in `Adm.err` and the
+// caller returns at once, as Rust's `?` does. `take_err` clears it where Rust
+// swallows an error (`ok()`, `is_err_and`). The sizes cannot overflow a u64
+// (every bound is checked against the type and metadata budgets after each
+// operation), so the `checked_*` overflow refusals have no counterpart.
+
+use @vesper/ast::{Ast, ExprNode, expr_at, list_at, list_len, none, pat_at, type_at};
+use @vesper-std/intern::{symbol_from_id};
+use self::nodes::{
+    EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_BREAK, EXPR_CALL, EXPR_CLOSURE, EXPR_CONTINUE,
+    EXPR_FIELD, EXPR_FOR, EXPR_HANDLE, EXPR_IF, EXPR_INDEX, EXPR_LOOP, EXPR_MATCH, EXPR_NAME,
+    EXPR_RANGE, EXPR_RETURN, EXPR_STRUCT, EXPR_TRY, EXPR_TUPLE, EXPR_UNARY, ITEM_ADT,
+    ITEM_CONFORMANCE, ITEM_EFFECT, ITEM_FUNCTION, ITEM_IMPL, ITEM_TRAIT, PAT_BIND, PAT_CONSTRUCTOR,
+    PAT_TUPLE, PAIR_WORDS, STMT_LET, TYPE_FUNCTION, TYPE_INFER, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE,
+    adt_at, arg_at, clause_at, effect_at, effect_decl_at, effects_at, field_at, fn_at, impl_at,
+    item_at, param_at, stmt_at, variant_at
+};
+
+// The reason codes of this module (the message of each is Rust's text).
+pub const R_TUPLE_UNCERTAIN: u64 = 23;
+pub const R_TUPLE_BUDGET: u64 = 24;
+pub const R_TUPLE_OPAQUE: u64 = 25;
+pub const R_TUPLE_WORK: u64 = 26;
+
+// The bytes of a type leaf, the work allowance factor, an effect label's
+// bytes (`4 * len + 1024`) and one environment entry
+// (`size_of::<(&str, Value)>()`).
+const LEAF_BYTES: u64 = 128;
+const WORK_FACTOR: u64 = 8;
+const LABEL_FACTOR: u64 = 4;
+const LABEL_BASE: u64 = 1024;
+const ENV_ENTRY_BYTES: u64 = 64;
+// The `Option` and `Result` generic arities, and the bytes of both names.
+const OPTION_ARITY: u64 = 1;
+const RESULT_ARITY: u64 = 2;
+const BUILTIN_NAME_BYTES: u64 = 6;
+// The extra copies of the environment the checker retains: an operator's
+// short-circuit, an `if`, a handler's outer/clause/return, a match's.
+const SNAPSHOT_SHORT_CIRCUIT: u64 = 2;
+const SNAPSHOT_IF: u64 = 3;
+const SNAPSHOT_HANDLE: u64 = 3;
+const SNAPSHOT_MATCH: u64 = 3;
+const SNAPSHOT_BLOCK: u64 = 2;
+
+const COLON: u8 = 58;
+const NOT_FOUND: u64 = 18446744073709551615;
+const SEP_BYTES: u64 = 2;
+
+pub copy struct GrowthLimits {
+    ast_nodes: u64,
+    type_nodes: u64,
+    depth: u64,
+    identifier_bytes: u64,
+    metadata_bytes: u64
+}
+
+copy struct Bound {
+    nodes: u64,
+    depth: u64,
+    bytes: u64
+}
+
+// A bound with what the checker would know exactly: the source type of the
+// value (`exact`), the function it names (`function`), whether a projection
+// may use it and whether it is a handler continuation.
+copy struct Value {
+    bound: Bound,
+    exact: u32,
+    function: u32,
+    safe: bool,
+    opaque: bool
+}
+
+// A constructor as the checker resolves it.
+struct Ctor {
+    found: bool,
+    generics: u64,
+    adt_bytes: u64,
+    fields: ChunkSeq[u32]
+}
+
+struct Adm {
+    err: u64,
+    work: u64,
+    max_work: u64,
+    retained_nodes: u64,
+    retained_bytes: u64,
+    snapshot_bytes: u64,
+    fields: Bound,
+    fields_safe: bool,
+    generic_fields_ok: bool,
+    generic_fields: Bound,
+    effect_ops_ok: bool,
+    effect_ops: Bound,
+    effect_row_ok: bool,
+    effect_row: Bound,
+    unbounded: ChunkSeq[u32],
+    env_names: ChunkSeq[u32],
+    env_values: ChunkSeq[Value],
+    env_sum: u64,
+    lim: GrowthLimits,
+    reserved: ChunkSeq[u32],
+    s_option: u32,
+    s_result: u32,
+    s_underscore: u32,
+    s_self: u32,
+    s_and: u32,
+    s_or: u32,
+    s_wrap_add: u32,
+    s_wrap_sub: u32,
+    s_wrap_mul: u32,
+    scratch: String
+}
+
+// ------------------------------------------------------------------ text
+
+fn sep_at(in b: Slice[u8], i: u64) -> bool {
+    b.try_get(i).unwrap_or(0) == COLON && b.try_get(wrapping_add(i, 1)).unwrap_or(0) == COLON
+}
+
+// The first `::` of the text, or NOT_FOUND.
+fn find_sep(in b: Slice[u8]) -> u64 {
+    let n = b.len();
+    for i in 0..n {
+        if sep_at(in b, i) {
+            return i;
+        }
+    }
+    NOT_FOUND
+}
+
+// The last `::` of the text, or NOT_FOUND.
+fn rfind_sep(in b: Slice[u8]) -> u64 {
+    let n = b.len();
+    let mut i = n;
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = wrapping_sub(i, 1);
+        if sep_at(in b, i) {
+            return i;
+        }
+    }
+    NOT_FOUND
+}
+
+// `text.matches("::").count()`.
+fn count_sep(in b: Slice[u8]) -> u64 {
+    let n = b.len();
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, 1) >= n {
+            break;
+        }
+        if sep_at(in b, i) {
+            count = wrapping_add(count, 1);
+            i = wrapping_add(i, SEP_BYTES);
+        } else {
+            i = wrapping_add(i, 1);
+        }
+    }
+    count
+}
+
+// Whether `b[start..end]` is exactly `other`.
+fn eq_range(in b: Slice[u8], start: u64, end: u64, in other: Slice[u8]) -> bool {
+    if end < start || wrapping_sub(end, start) != other.len() {
+        return false;
+    }
+    let n = other.len();
+    for i in 0..n {
+        if b.try_get(wrapping_add(start, i)).unwrap_or(0) != other.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `b[start..]` begins with `prefix`.
+fn starts_at(in b: Slice[u8], start: u64, in prefix: Slice[u8]) -> bool {
+    let n = prefix.len();
+    for i in 0..n {
+        if b.try_get(wrapping_add(start, i)).unwrap_or(0) != prefix.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn text_of(in ast: Ast, sym: u32, inout buf: String) {
+    buf.clear();
+    if sym != none() {
+        let ok = ast.names.resolve_into(symbol_from_id(sym), inout buf);
+    }
+}
+
+fn sym_len(in ast: Ast, sym: u32, inout buf: String) -> u64 {
+    text_of(in ast, sym, inout buf);
+    buf.as_bytes().len()
+}
+
+// The unsigned value of a decimal field name, or NOT_FOUND.
+fn parse_index(in ast: Ast, sym: u32, inout buf: String) -> u64 {
+    text_of(in ast, sym, inout buf);
+    let b = buf.as_bytes();
+    let n = b.len();
+    if n == 0 {
+        return NOT_FOUND;
+    }
+    let mut value: u64 = 0;
+    for i in 0..n {
+        let c = b.try_get(i).unwrap_or(0);
+        if c < 48 || c > 57 {
+            return NOT_FOUND;
+        }
+        value = wrapping_add(wrapping_mul(value, 10), widen_u64(wrapping_sub(c, 48)));
+    }
+    value
+}
+
+// ------------------------------------------------------------- the state
+
+fn larger(x: u64, y: u64) -> u64 {
+    if x > y { x } else { y }
+}
+
+fn no_bound() -> Bound {
+    Bound { nodes: 0, depth: 0, bytes: 0 }
+}
+
+fn unit_bound() -> Bound {
+    Bound { nodes: 1, depth: 1, bytes: LEAF_BYTES }
+}
+
+fn no_value() -> Value {
+    Value { bound: no_bound(), exact: none(), function: none(), safe: true, opaque: false }
+}
+
+fn fail(inout a: Adm, code: u64) {
+    if a.err == 0 {
+        a.err = code;
+    }
+}
+
+fn take_err(inout a: Adm) -> u64 {
+    let e = a.err;
+    a.err = 0;
+    e
+}
+
+fn step(inout a: Adm) {
+    a.work = wrapping_add(a.work, 1);
+    if a.work > a.max_work {
+        fail(inout a, R_TUPLE_WORK);
+    }
+}
+
+fn bounded(inout a: Adm, b: Bound) -> Bound {
+    if b.nodes > a.lim.type_nodes || b.depth > a.lim.depth || b.bytes > a.lim.metadata_bytes {
+        fail(inout a, R_TUPLE_BUDGET);
+    }
+    b
+}
+
+fn leaf(in a: Adm) -> Value {
+    Value {
+        bound: Bound {
+            nodes: 1,
+            depth: 1,
+            bytes: wrapping_add(LEAF_BYTES, a.lim.identifier_bytes)
+        },
+        exact: none(),
+        function: none(),
+        safe: true,
+        opaque: false
+    }
+}
+
+fn leaf_bound(in a: Adm) -> Bound {
+    leaf(in a).bound
+}
+
+fn maximum(inout a: Adm, x: Bound, y: Bound) -> Bound {
+    bounded(
+        inout a,
+        Bound {
+            nodes: larger(x.nodes, y.nodes),
+            depth: larger(x.depth, y.depth),
+            bytes: larger(x.bytes, y.bytes)
+        }
+    )
+}
+
+fn add_bound(inout a: Adm, x: Bound, y: Bound, child: bool) -> Bound {
+    let extra: u64 = if child { 1 } else { 0 };
+    bounded(
+        inout a,
+        Bound {
+            nodes: wrapping_add(x.nodes, y.nodes),
+            depth: larger(x.depth, wrapping_add(y.depth, extra)),
+            bytes: wrapping_add(x.bytes, y.bytes)
+        }
+    )
+}
+
+// A type of `template` with every parameter leaf a type within `arg`.
+fn substitute(inout a: Adm, template: Bound, arg: Bound) -> Bound {
+    bounded(
+        inout a,
+        Bound {
+            nodes: wrapping_mul(template.nodes, larger(arg.nodes, 1)),
+            depth: wrapping_add(template.depth, arg.depth),
+            bytes: wrapping_add(wrapping_mul(template.nodes, arg.bytes), template.bytes)
+        }
+    )
+}
+
+// Any field a pattern or projection can expose from a value within `v`.
+fn field_of(inout a: Adm, v: Bound) -> Bound {
+    if !a.generic_fields_ok {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_bound();
+    }
+    let template = a.generic_fields;
+    let generic = substitute(inout a, template, v);
+    if a.err != 0 {
+        return no_bound();
+    }
+    let fields = a.fields;
+    let closed = maximum(inout a, v, fields);
+    if a.err != 0 {
+        return no_bound();
+    }
+    maximum(inout a, closed, generic)
+}
+
+fn contains(in seq: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..seq.len() {
+        if seq.try_get(i).unwrap_or(none()) == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn env_bytes(inout a: Adm) -> u64 {
+    a.work = wrapping_add(a.work, a.env_names.len());
+    if a.work > a.max_work {
+        fail(inout a, R_TUPLE_WORK);
+        return 0;
+    }
+    a.env_sum
+}
+
+fn memory(inout a: Adm) {
+    let env = env_bytes(inout a);
+    if a.err != 0 {
+        return;
+    }
+    let bytes = wrapping_add(wrapping_add(a.retained_bytes, a.snapshot_bytes), env);
+    if bytes > a.lim.metadata_bytes {
+        fail(inout a, R_TUPLE_BUDGET);
+    }
+}
+
+fn snapshot(inout a: Adm, copies: u64) -> u64 {
+    let previous = a.snapshot_bytes;
+    let env = env_bytes(inout a);
+    if a.err != 0 {
+        return previous;
+    }
+    a.snapshot_bytes = wrapping_add(previous, wrapping_mul(env, copies));
+    memory(inout a);
+    previous
+}
+
+fn entry_bytes(v: Value) -> u64 {
+    wrapping_add(v.bound.bytes, ENV_ENTRY_BYTES)
+}
+
+fn push(inout a: Adm, name: u32, value: Value) {
+    step(inout a);
+    if a.err != 0 {
+        return;
+    }
+    let count = wrapping_add(a.env_names.len(), 1);
+    if count > a.lim.ast_nodes || wrapping_mul(count, ENV_ENTRY_BYTES) > a.lim.metadata_bytes {
+        fail(inout a, R_TUPLE_BUDGET);
+        return;
+    }
+    let env = env_bytes(inout a);
+    if a.err != 0 {
+        return;
+    }
+    let pending = wrapping_add(
+        wrapping_add(wrapping_add(env, entry_bytes(value)), a.retained_bytes),
+        a.snapshot_bytes
+    );
+    if pending > a.lim.metadata_bytes {
+        fail(inout a, R_TUPLE_BUDGET);
+        return;
+    }
+    a.env_names.push(name);
+    a.env_values.push(value);
+    a.env_sum = wrapping_add(a.env_sum, entry_bytes(value));
+    memory(inout a);
+}
+
+fn truncate_env(inout a: Adm, mark: u64) {
+    let mut n = a.env_names.len();
+    loop {
+        if n <= mark {
+            break;
+        }
+        n = wrapping_sub(n, 1);
+        let v = a.env_values.try_get(n).unwrap_or(no_value());
+        a.env_sum = wrapping_sub(a.env_sum, entry_bytes(v));
+    }
+    a.env_names.truncate(mark);
+    a.env_values.truncate(mark);
+}
+
+// The innermost binding of `name`: whether it exists, and its value.
+fn local(inout a: Adm, name: u32) -> (bool, Value) {
+    let mut i = a.env_names.len();
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = wrapping_sub(i, 1);
+        step(inout a);
+        if a.err != 0 {
+            return (false, no_value());
+        }
+        if a.env_names.try_get(i).unwrap_or(none()) == name {
+            return (true, a.env_values.try_get(i).unwrap_or(no_value()));
+        }
+    }
+    (false, no_value())
+}
+
+// ------------------------------------------------------------ the types
+
+fn nominal_arity(in ast: Ast, inout a: Adm, name: u32, arity: u64) {
+    let mut has = false;
+    let mut expected: u64 = 0;
+    if name == a.s_option {
+        has = true;
+        expected = OPTION_ARITY;
+    } else if name == a.s_result {
+        has = true;
+        expected = RESULT_ARITY;
+    }
+    for i in 0..ast.m_items.len() {
+        step(inout a);
+        if a.err != 0 {
+            return;
+        }
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+        if item.kind == ITEM_ADT {
+            let adt = adt_at(in ast, item.node);
+            if adt.name == name {
+                has = true;
+                expected = list_len(in ast, adt.generics);
+            }
+        }
+    }
+    if (has && expected != arity) || (!has && arity != 0) {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+    }
+}
+
+fn ty(in ast: Ast, inout a: Adm, t: u32) -> Value {
+    step(inout a);
+    if a.err != 0 {
+        return no_value();
+    }
+    let mut v = leaf(in a);
+    v.exact = t;
+    let node = type_at(in ast, t);
+    if node.kind == TYPE_NAMED || node.kind == TYPE_TUPLE {
+        let mut args = node.a;
+        if node.kind == TYPE_NAMED {
+            args = node.b;
+            let name = node.a;
+            if name == a.s_underscore || contains(in a.unbounded, name) {
+                fail(inout a, R_TUPLE_UNCERTAIN);
+                return no_value();
+            }
+            nominal_arity(in ast, inout a, name, list_len(in ast, args));
+            if a.err != 0 {
+                return no_value();
+            }
+            v.bound.bytes = wrapping_add(LEAF_BYTES, sym_len(in ast, name, inout a.scratch));
+        }
+        for i in 0..list_len(in ast, args) {
+            let c = ty(in ast, inout a, list_at(in ast, args, i));
+            if a.err != 0 {
+                return no_value();
+            }
+            v.bound = add_bound(inout a, v.bound, c.bound, true);
+            if a.err != 0 {
+                return no_value();
+            }
+            v.safe = v.safe && c.safe;
+        }
+    } else if node.kind == TYPE_FUNCTION || node.kind == TYPE_ROW || node.kind == TYPE_INFER {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    }
+    bounded(inout a, v.bound);
+    if a.err != 0 {
+        return no_value();
+    }
+    v
+}
+
+// `fold_max`: the envelope so far, widened by a type; not ok once any of
+// them is outside the envelope (the error is swallowed).
+fn fold_generic_field(in ast: Ast, inout a: Adm, t: u32) {
+    if !a.generic_fields_ok {
+        return;
+    }
+    let v = ty(in ast, inout a, t);
+    if a.err != 0 {
+        let e = take_err(inout a);
+        a.generic_fields_ok = false;
+        return;
+    }
+    let so_far = a.generic_fields;
+    let m = maximum(inout a, so_far, v.bound);
+    if a.err != 0 {
+        let e = take_err(inout a);
+        a.generic_fields_ok = false;
+        return;
+    }
+    a.generic_fields = m;
+}
+
+fn fold_effect_op(in ast: Ast, inout a: Adm, t: u32) {
+    if !a.effect_ops_ok {
+        return;
+    }
+    let v = ty(in ast, inout a, t);
+    if a.err != 0 {
+        let e = take_err(inout a);
+        a.effect_ops_ok = false;
+        return;
+    }
+    let so_far = a.effect_ops;
+    let m = maximum(inout a, so_far, v.bound);
+    if a.err != 0 {
+        let e = take_err(inout a);
+        a.effect_ops_ok = false;
+        return;
+    }
+    a.effect_ops = m;
+}
+
+// `row_entry`: the row envelope plus one effect instance of function `f`.
+fn row_entry(in ast: Ast, inout a: Adm, total: Bound, f: u32, instance: u32) -> Bound {
+    let mut row = leaf_bound(in a);
+    let fname = fn_at(in ast, f).name;
+    let e = effect_at(in ast, instance);
+    let name_bytes = wrapping_add(
+        sym_len(in ast, fname, inout a.scratch),
+        sym_len(in ast, e.name, inout a.scratch)
+    );
+    row.bytes = wrapping_add(wrapping_mul(name_bytes, LABEL_FACTOR), LABEL_BASE);
+    for i in 0..list_len(in ast, e.args) {
+        let c = ty(in ast, inout a, list_at(in ast, e.args, i));
+        if a.err != 0 {
+            return no_bound();
+        }
+        row = add_bound(inout a, row, c.bound, true);
+        if a.err != 0 {
+            return no_bound();
+        }
+    }
+    add_bound(inout a, total, row, false)
+}
+
+fn function_value(in ast: Ast, inout a: Adm, f: u32) -> Value {
+    let node = fn_at(in ast, f);
+    if list_len(in ast, node.generics) != 0 {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    }
+    let mut v = leaf(in a);
+    for i in 0..list_len(in ast, node.params) {
+        let c = ty(in ast, inout a, param_at(in ast, list_at(in ast, node.params, i)).ty);
+        if a.err != 0 {
+            return no_value();
+        }
+        v.bound = add_bound(inout a, v.bound, c.bound, true);
+        if a.err != 0 {
+            return no_value();
+        }
+        v.safe = v.safe && c.safe;
+    }
+    let result = ty(in ast, inout a, node.result);
+    if a.err != 0 {
+        return no_value();
+    }
+    v.bound = add_bound(inout a, v.bound, result.bound, true);
+    if a.err != 0 {
+        return no_value();
+    }
+    v.safe = v.safe && result.safe;
+    let effects = effects_at(in ast, node.effects);
+    for i in 0..list_len(in ast, effects.instances) {
+        let e = effect_at(in ast, list_at(in ast, effects.instances, i));
+        let label_bytes = wrapping_add(
+            wrapping_mul(sym_len(in ast, node.name, inout a.scratch), LABEL_FACTOR),
+            LABEL_BASE
+        );
+        v.bound.bytes = wrapping_add(v.bound.bytes, label_bytes);
+        bounded(inout a, v.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+        for j in 0..list_len(in ast, e.args) {
+            let c = ty(in ast, inout a, list_at(in ast, e.args, j));
+            if a.err != 0 {
+                return no_value();
+            }
+            v.bound = add_bound(inout a, v.bound, c.bound, true);
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+    }
+    if effects.tail != none() {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    }
+    v.function = f;
+    v
+}
+
+// ------------------------------------------------------------ resolution
+
+// The function a name resolves to (`known`): a function, an effect
+// operation `E::op` or an impl method `T::m`; NONE when there is none.
+fn known(in ast: Ast, inout a: Adm, name: u32) -> u32 {
+    let mut found = none();
+    let mut buf = String::new();
+    text_of(in ast, name, inout buf);
+    let n = buf.as_bytes().len();
+    let first = find_sep(in buf.as_bytes());
+    let last = rfind_sep(in buf.as_bytes());
+    for i in 0..ast.m_items.len() {
+        step(inout a);
+        if a.err != 0 {
+            return none();
+        }
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+        if item.kind == ITEM_FUNCTION {
+            let f = fn_at(in ast, item.node);
+            if f.name == name {
+                if found != none() {
+                    fail(inout a, R_TUPLE_UNCERTAIN);
+                    return none();
+                }
+                found = item.node;
+            }
+        } else if item.kind == ITEM_EFFECT && first != NOT_FOUND {
+            let decl = effect_decl_at(in ast, item.node);
+            let mut head = String::new();
+            text_of(in ast, decl.name, inout head);
+            if eq_range(in buf.as_bytes(), 0, first, in head.as_bytes()) {
+                if list_len(in ast, decl.generics) != 0 {
+                    fail(inout a, R_TUPLE_UNCERTAIN);
+                    return none();
+                }
+                for q in 0..list_len(in ast, decl.ops) {
+                    step(inout a);
+                    if a.err != 0 {
+                        return none();
+                    }
+                    let op = list_at(in ast, decl.ops, q);
+                    let mut op_text = String::new();
+                    text_of(in ast, fn_at(in ast, op).name, inout op_text);
+                    let same = eq_range(
+                        in buf.as_bytes(),
+                        wrapping_add(first, SEP_BYTES),
+                        n,
+                        in op_text.as_bytes()
+                    );
+                    if same {
+                        if found != none() {
+                            fail(inout a, R_TUPLE_UNCERTAIN);
+                            return none();
+                        }
+                        found = op;
+                    }
+                }
+            }
+        } else if item.kind == ITEM_IMPL && last != NOT_FOUND {
+            let node = impl_at(in ast, item.node);
+            let mut head = String::new();
+            let ty_node = type_at(in ast, node.ty);
+            if ty_node.kind == TYPE_NAMED {
+                text_of(in ast, ty_node.a, inout head);
+            }
+            if eq_range(in buf.as_bytes(), 0, last, in head.as_bytes()) {
+                if list_len(in ast, node.generics) != 0 {
+                    fail(inout a, R_TUPLE_UNCERTAIN);
+                    return none();
+                }
+                for q in 0..list_len(in ast, node.methods) {
+                    step(inout a);
+                    if a.err != 0 {
+                        return none();
+                    }
+                    let method = list_at(in ast, node.methods, q);
+                    let mut method_text = String::new();
+                    text_of(in ast, fn_at(in ast, method).name, inout method_text);
+                    let same = eq_range(
+                        in buf.as_bytes(),
+                        wrapping_add(last, SEP_BYTES),
+                        n,
+                        in method_text.as_bytes()
+                    );
+                    if same {
+                        if found != none() {
+                            fail(inout a, R_TUPLE_UNCERTAIN);
+                            return none();
+                        }
+                        found = method;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn no_ctor() -> Ctor {
+    Ctor { found: false, generics: 0, adt_bytes: 0, fields: ChunkSeq::new[u32]() }
+}
+
+// The constructor a name resolves to (`constructor`).
+fn constructor(in ast: Ast, inout a: Adm, name: u32) -> Ctor {
+    let mut buf = String::new();
+    text_of(in ast, name, inout buf);
+    let n = buf.as_bytes().len();
+    if count_sep(in buf.as_bytes()) > 1 {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_ctor();
+    }
+    let last = rfind_sep(in buf.as_bytes());
+    let has_sep = last != NOT_FOUND;
+    let mut short_start: u64 = 0;
+    if has_sep {
+        short_start = wrapping_add(last, SEP_BYTES);
+    }
+    let short_option = eq_range(in buf.as_bytes(), short_start, n, in "Some".as_bytes())
+        || eq_range(in buf.as_bytes(), short_start, n, in "None".as_bytes());
+    let short_result = eq_range(in buf.as_bytes(), short_start, n, in "Ok".as_bytes())
+        || eq_range(in buf.as_bytes(), short_start, n, in "Err".as_bytes());
+    let mut builtin = false;
+    let mut builtin_generics: u64 = 0;
+    if short_option && (!has_sep || starts_at(in buf.as_bytes(), 0, in "Option::".as_bytes())) {
+        builtin = true;
+        builtin_generics = OPTION_ARITY;
+    } else if short_result
+        && (!has_sep || starts_at(in buf.as_bytes(), 0, in "Result::".as_bytes()))
+    {
+        builtin = true;
+        builtin_generics = RESULT_ARITY;
+    }
+    let mut res = no_ctor();
+    let mut candidates: u64 = 0;
+    for i in 0..ast.m_items.len() {
+        step(inout a);
+        if a.err != 0 {
+            return no_ctor();
+        }
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        let adt = adt_at(in ast, item.node);
+        for v in 0..list_len(in ast, adt.variants) {
+            step(inout a);
+            if a.err != 0 {
+                return no_ctor();
+            }
+            let variant = variant_at(in ast, list_at(in ast, adt.variants, v));
+            let mut same = false;
+            if !has_sep {
+                same = variant.name == name;
+            } else {
+                let mut vtext = String::new();
+                text_of(in ast, variant.name, inout vtext);
+                same = eq_range(in buf.as_bytes(), short_start, n, in vtext.as_bytes());
+            }
+            let mut named = same;
+            if same && has_sep {
+                let mut atext = String::new();
+                text_of(in ast, adt.name, inout atext);
+                let atext_len = atext.as_bytes().len();
+                named = starts_at(in buf.as_bytes(), 0, in atext.as_bytes())
+                    && sep_at(in buf.as_bytes(), atext_len);
+            }
+            if !named {
+                continue;
+            }
+            candidates = wrapping_add(candidates, 1);
+            if contains(in a.unbounded, adt.name) {
+                fail(inout a, R_TUPLE_UNCERTAIN);
+                return no_ctor();
+            }
+            let adt_bytes = sym_len(in ast, adt.name, inout a.scratch);
+            let generics = list_len(in ast, adt.generics);
+            if !res.found {
+                res.found = true;
+                res.generics = generics;
+                res.adt_bytes = adt_bytes;
+            }
+            res.generics = larger(res.generics, generics);
+            if adt_bytes > res.adt_bytes {
+                res.adt_bytes = adt_bytes;
+            }
+            for f in 0..list_len(in ast, variant.fields) {
+                res.fields.push(field_at(in ast, list_at(in ast, variant.fields, f)).ty);
+            }
+        }
+    }
+    if (builtin && candidates > 0) || (candidates > 1 && res.generics > 0) {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_ctor();
+    }
+    if builtin {
+        return Ctor {
+            found: true,
+            generics: builtin_generics,
+            adt_bytes: BUILTIN_NAME_BYTES,
+            fields: ChunkSeq::new[u32]()
+        };
+    }
+    res
+}
+
+// `Named(adt, args)` where every argument is within `inner`.
+fn nominal(inout a: Adm, in ctor: Ctor, inner: Bound) -> Value {
+    let mut v = leaf(in a);
+    v.bound.bytes = wrapping_add(LEAF_BYTES, ctor.adt_bytes);
+    v.bound = bounded(inout a, v.bound);
+    if a.err != 0 {
+        return no_value();
+    }
+    for i in 0..ctor.generics {
+        v.bound = add_bound(inout a, v.bound, inner, true);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    v
+}
+
+// A constructor application (`construct`): each field is checked against
+// its field type with the expected arguments substituted, and each type
+// argument is the expected argument refined by the fields.
+fn construct(
+    in ast: Ast,
+    inout a: Adm,
+    in ctor: Ctor,
+    in fields: ChunkSeq[u32],
+    expected: Bound
+) -> Value {
+    let mut template = leaf_bound(in a);
+    for i in 0..ctor.fields.len() {
+        let c = ty(in ast, inout a, ctor.fields.try_get(i).unwrap_or(none()));
+        if a.err != 0 {
+            return no_value();
+        }
+        template = maximum(inout a, template, c.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    let mut target = template;
+    if ctor.generics != 0 {
+        target = substitute(inout a, template, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    let mut inner = expected;
+    let mut safe = true;
+    for i in 0..fields.len() {
+        let c = expr_in(in ast, inout a, fields.try_get(i).unwrap_or(none()), target);
+        if a.err != 0 {
+            return no_value();
+        }
+        inner = add_bound(inout a, inner, c.bound, false);
+        if a.err != 0 {
+            return no_value();
+        }
+        safe = safe && c.safe;
+    }
+    let mut v = nominal(inout a, in ctor, inner);
+    v.safe = safe;
+    v
+}
+
+// ------------------------------------------------------------- patterns
+
+fn pattern(in ast: Ast, inout a: Adm, p: u32, v: Value) {
+    step(inout a);
+    if a.err != 0 {
+        return;
+    }
+    let node = pat_at(in ast, p);
+    if node.kind == PAT_BIND {
+        push(inout a, node.a, v);
+    } else if node.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            pattern(in ast, inout a, list_at(in ast, node.a, i), v);
+            if a.err != 0 {
+                return;
+            }
+        }
+    } else if node.kind == PAT_CONSTRUCTOR {
+        let ctor = constructor(in ast, inout a, node.a);
+        if a.err != 0 {
+            return;
+        }
+        if !ctor.found {
+            fail(inout a, R_TUPLE_UNCERTAIN);
+            return;
+        }
+        // Actual closed fields can exceed the nominal root's size, and
+        // generic fields substitute the scrutinee's type arguments.
+        let mut field = v;
+        field.bound = field_of(inout a, v.bound);
+        if a.err != 0 {
+            return;
+        }
+        field.exact = none();
+        field.function = none();
+        field.safe = field.safe && a.fields_safe;
+        let fields = list_len(in ast, node.b) / PAIR_WORDS;
+        for i in 0..fields {
+            let sub = list_at(in ast, node.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+            pattern(in ast, inout a, sub, field);
+            if a.err != 0 {
+                return;
+            }
+        }
+    }
+}
+
+fn project(in ast: Ast, inout a: Adm, v: Value, name: u32) -> Value {
+    if !v.safe {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    }
+    if v.exact != none() {
+        let t = type_at(in ast, v.exact);
+        if t.kind == TYPE_TUPLE {
+            let index = parse_index(in ast, name, inout a.scratch);
+            if index != NOT_FOUND && index < list_len(in ast, t.a) {
+                return ty(in ast, inout a, list_at(in ast, t.a, index));
+            }
+        }
+        if t.kind == TYPE_NAMED {
+            for i in 0..ast.m_items.len() {
+                step(inout a);
+                if a.err != 0 {
+                    return no_value();
+                }
+                let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+                if item.kind != ITEM_ADT {
+                    continue;
+                }
+                let adt = adt_at(in ast, item.node);
+                if adt.name != t.a || list_len(in ast, adt.generics) != 0 {
+                    continue;
+                }
+                for vi in 0..list_len(in ast, adt.variants) {
+                    let variant = variant_at(in ast, list_at(in ast, adt.variants, vi));
+                    for fi in 0..list_len(in ast, variant.fields) {
+                        step(inout a);
+                        if a.err != 0 {
+                            return no_value();
+                        }
+                        let field = field_at(in ast, list_at(in ast, variant.fields, fi));
+                        if field.name == name {
+                            return ty(in ast, inout a, field.ty);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut result = v;
+    result.bound = field_of(inout a, v.bound);
+    if a.err != 0 {
+        return no_value();
+    }
+    result.exact = none();
+    result.function = none();
+    result.safe = result.safe && a.fields_safe;
+    result
+}
+
+// ---------------------------------------------------------- expressions
+
+fn expr(in ast: Ast, inout a: Adm, e: u32) -> Value {
+    let expected = leaf_bound(in a);
+    expr_in(in ast, inout a, e, expected)
+}
+
+fn is_wrapping(in a: Adm, name: u32) -> bool {
+    name == a.s_wrap_add || name == a.s_wrap_sub || name == a.s_wrap_mul
+}
+
+// `expected` bounds the type the checker checks `e` against (a leaf for an
+// inferred context). Results cloned from it stay within it.
+fn expr_in(in ast: Ast, inout a: Adm, id: u32, expected: Bound) -> Value {
+    step(inout a);
+    if a.err != 0 {
+        return no_value();
+    }
+    let e = expr_at(in ast, id);
+    let kind = e.kind;
+    let mut v = leaf(in a);
+    if kind == EXPR_NAME {
+        let (found_local, found_value) = local(inout a, e.a);
+        if a.err != 0 {
+            return no_value();
+        }
+        if found_local {
+            if found_value.opaque {
+                fail(inout a, R_TUPLE_OPAQUE);
+                return no_value();
+            }
+            v = found_value;
+        } else {
+            let f = known(in ast, inout a, e.a);
+            if a.err != 0 {
+                return no_value();
+            }
+            if f != none() {
+                v = function_value(in ast, inout a, f);
+                if a.err != 0 {
+                    return no_value();
+                }
+            } else {
+                let ctor = constructor(in ast, inout a, e.a);
+                if a.err != 0 {
+                    return no_value();
+                }
+                if ctor.found {
+                    // A nullary constructor clones a matching expected
+                    // type, otherwise its ADT applied to inference holes.
+                    let hole = leaf_bound(in a);
+                    let mut c = nominal(inout a, in ctor, hole);
+                    if a.err != 0 {
+                        return no_value();
+                    }
+                    c.bound = maximum(inout a, c.bound, expected);
+                    if a.err != 0 {
+                        return no_value();
+                    }
+                    v = c;
+                }
+            }
+        }
+    } else if kind == EXPR_TUPLE {
+        for i in 0..list_len(in ast, e.a) {
+            let c = expr(in ast, inout a, list_at(in ast, e.a, i));
+            if a.err != 0 {
+                return no_value();
+            }
+            v.bound = add_bound(inout a, v.bound, c.bound, true);
+            if a.err != 0 {
+                return no_value();
+            }
+            v.safe = v.safe && c.safe;
+        }
+    } else if kind == EXPR_STRUCT {
+        let ctor = constructor(in ast, inout a, e.a);
+        if a.err != 0 {
+            return no_value();
+        }
+        if !ctor.found {
+            fail(inout a, R_TUPLE_UNCERTAIN);
+            return no_value();
+        }
+        let mut fields: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let pairs = list_len(in ast, e.b) / PAIR_WORDS;
+        for i in 0..pairs {
+            fields.push(list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)));
+        }
+        v = construct(in ast, inout a, in ctor, in fields, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if kind == EXPR_BLOCK {
+        let before = snapshot(inout a, SNAPSHOT_BLOCK);
+        if a.err != 0 {
+            return no_value();
+        }
+        let mark = a.env_names.len();
+        for i in 0..list_len(in ast, e.a) {
+            let s = stmt_at(in ast, list_at(in ast, e.a, i));
+            if s.kind == STMT_LET {
+                // The initializer sees the previous binding, never itself.
+                let mut bound_value = no_value();
+                if type_at(in ast, s.ty).kind == TYPE_INFER {
+                    bound_value = expr(in ast, inout a, s.value);
+                    if a.err != 0 {
+                        return no_value();
+                    }
+                } else {
+                    let mut declared = ty(in ast, inout a, s.ty);
+                    if a.err != 0 {
+                        return no_value();
+                    }
+                    let actual = expr_in(in ast, inout a, s.value, declared.bound);
+                    if a.err != 0 {
+                        return no_value();
+                    }
+                    declared.bound = maximum(inout a, declared.bound, actual.bound);
+                    if a.err != 0 {
+                        return no_value();
+                    }
+                    declared.safe = declared.safe && actual.safe;
+                    bound_value = declared;
+                }
+                pattern(in ast, inout a, s.pat, bound_value);
+                if a.err != 0 {
+                    return no_value();
+                }
+            } else {
+                let ignored = expr(in ast, inout a, s.value);
+                if a.err != 0 {
+                    return no_value();
+                }
+            }
+        }
+        if e.b != none() {
+            v = expr_in(in ast, inout a, e.b, expected);
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        truncate_env(inout a, mark);
+        a.snapshot_bytes = before;
+    } else if kind == EXPR_CALL {
+        v = call(in ast, inout a, e, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if kind == EXPR_FIELD {
+        let base = expr(in ast, inout a, e.a);
+        if a.err != 0 {
+            return no_value();
+        }
+        v = project(in ast, inout a, base, e.b);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if kind == EXPR_TRY {
+        // Checked against `Result[expected, _]`; yields its first argument,
+        // which lies within the operand's envelope.
+        let result = Ctor {
+            found: true,
+            generics: RESULT_ARITY,
+            adt_bytes: BUILTIN_NAME_BYTES,
+            fields: ChunkSeq::new[u32]()
+        };
+        let target = nominal(inout a, in result, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+        v = expr_in(in ast, inout a, e.a, target.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+        v.exact = none();
+        v.function = none();
+    } else if kind == EXPR_HANDLE {
+        v = handle(in ast, inout a, e, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if kind == EXPR_INDEX || kind == EXPR_CLOSURE {
+        // Dynamic indexing can synthesize a repeated joined element type.
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    } else if kind == EXPR_LOOP
+        || kind == EXPR_FOR
+        || kind == EXPR_RANGE
+        || kind == EXPR_BREAK
+        || kind == EXPR_CONTINUE
+        || kind == EXPR_RETURN
+    {
+        // Loop-carried environments are joined at an unbounded fixpoint.
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    } else if kind == EXPR_UNARY {
+        v = expr_in(in ast, inout a, e.b, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if kind == EXPR_BINARY {
+        let left = expr_in(in ast, inout a, e.b, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+        // The checker retains before/after environment clones for the
+        // right operand of a short-circuit, even a statically dead one.
+        let mut before = a.snapshot_bytes;
+        if e.a == a.s_and || e.a == a.s_or {
+            before = snapshot(inout a, SNAPSHOT_SHORT_CIRCUIT);
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        // The right operand is checked against the left one's type.
+        let goal = maximum(inout a, expected, left.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+        let right = expr_in(in ast, inout a, e.c, goal);
+        if a.err != 0 {
+            return no_value();
+        }
+        v.bound = maximum(inout a, left.bound, right.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+        v.safe = left.safe && right.safe;
+        a.snapshot_bytes = before;
+    } else if kind == EXPR_ASSIGN {
+        let place = expr(in ast, inout a, e.b);
+        if a.err != 0 {
+            return no_value();
+        }
+        let ignored = expr_in(in ast, inout a, e.c, place.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if kind == EXPR_IF {
+        let ignored = expr(in ast, inout a, e.a);
+        if a.err != 0 {
+            return no_value();
+        }
+        let before = snapshot(inout a, SNAPSHOT_IF);
+        if a.err != 0 {
+            return no_value();
+        }
+        let mark = a.env_names.len();
+        let then_value = expr_in(in ast, inout a, e.b, expected);
+        if a.err != 0 {
+            return no_value();
+        }
+        truncate_env(inout a, mark);
+        let mut else_value = leaf(in a);
+        if e.c != none() {
+            else_value = expr_in(in ast, inout a, e.c, expected);
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        truncate_env(inout a, mark);
+        // Joins may combine disjoint inference holes; the sum is safe even
+        // for semantically invalid branches.
+        v.bound = add_bound(inout a, then_value.bound, else_value.bound, false);
+        if a.err != 0 {
+            return no_value();
+        }
+        v.safe = then_value.safe && else_value.safe;
+        a.snapshot_bytes = before;
+    } else if kind == EXPR_MATCH {
+        let input = expr(in ast, inout a, e.a);
+        if a.err != 0 {
+            return no_value();
+        }
+        let arms = list_len(in ast, e.b) / PAIR_WORDS;
+        let before = snapshot(inout a, wrapping_add(arms, SNAPSHOT_MATCH));
+        if a.err != 0 {
+            return no_value();
+        }
+        for i in 0..arms {
+            let at = wrapping_mul(i, PAIR_WORDS);
+            let mark = a.env_names.len();
+            pattern(in ast, inout a, list_at(in ast, e.b, at), input);
+            if a.err != 0 {
+                return no_value();
+            }
+            let c = expr_in(in ast, inout a, list_at(in ast, e.b, wrapping_add(at, 1)), expected);
+            if a.err != 0 {
+                return no_value();
+            }
+            truncate_env(inout a, mark);
+            v.bound = add_bound(inout a, v.bound, c.bound, false);
+            if a.err != 0 {
+                return no_value();
+            }
+            v.safe = v.safe && c.safe;
+        }
+        a.snapshot_bytes = before;
+    }
+    bounded(inout a, v.bound);
+    if a.err != 0 {
+        return no_value();
+    }
+    // The checker records every expression type, even on semantic errors:
+    // charge all retained inferred envelopes before allowing checker entry.
+    a.retained_nodes = wrapping_add(a.retained_nodes, v.bound.nodes);
+    a.retained_bytes = wrapping_add(a.retained_bytes, v.bound.bytes);
+    if a.retained_nodes > a.lim.type_nodes || a.retained_bytes > a.lim.metadata_bytes {
+        fail(inout a, R_TUPLE_BUDGET);
+        return no_value();
+    }
+    memory(inout a);
+    if a.err != 0 {
+        return no_value();
+    }
+    v
+}
+
+// A call expression.
+fn call(in ast: Ast, inout a: Adm, e: ExprNode, expected: Bound) -> Value {
+    let callee = expr_at(in ast, e.a);
+    let is_name = callee.kind == EXPR_NAME;
+    let mut has_local = false;
+    let mut local_value = no_value();
+    if is_name {
+        let (found_local, found_value) = local(inout a, callee.a);
+        if a.err != 0 {
+            return no_value();
+        }
+        has_local = found_local;
+        local_value = found_value;
+    }
+    if has_local && local_value.opaque {
+        fail(inout a, R_TUPLE_OPAQUE);
+        return no_value();
+    }
+    // The core gives constructors priority over functions, even on
+    // ambiguous or unusually qualified spellings.
+    let mut ctor = no_ctor();
+    if !has_local && is_name {
+        ctor = constructor(in ast, inout a, callee.a);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    let mut function = none();
+    if ctor.found {
+        function = none();
+    } else if has_local {
+        function = local_value.function;
+    } else if is_name {
+        function = known(in ast, inout a, callee.a);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    let mut v = leaf(in a);
+    if ctor.found {
+        // Explicit arguments replace the expected type with `Adt[types]`,
+        // which is also the result.
+        let mut target = expected;
+        if list_len(in ast, e.b) != 0 {
+            let mut arg = leaf_bound(in a);
+            for i in 0..list_len(in ast, e.b) {
+                let c = ty(in ast, inout a, list_at(in ast, e.b, i));
+                if a.err != 0 {
+                    return no_value();
+                }
+                arg = maximum(inout a, arg, c.bound);
+                if a.err != 0 {
+                    return no_value();
+                }
+            }
+            target = nominal(inout a, in ctor, arg).bound;
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        let mut fields: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..list_len(in ast, e.c) {
+            fields.push(arg_at(in ast, list_at(in ast, e.c, i)).expr);
+        }
+        v = construct(in ast, inout a, in ctor, in fields, target);
+        if a.err != 0 {
+            return no_value();
+        }
+        v.bound = maximum(inout a, v.bound, target);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if function != none() {
+        if has_local {
+            let ignored = expr(in ast, inout a, e.a);
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        let f = fn_at(in ast, function);
+        if list_len(in ast, f.generics) != 0 || effects_at(in ast, f.effects).tail != none() {
+            fail(inout a, R_TUPLE_UNCERTAIN);
+            return no_value();
+        }
+        // The result is fixed by this actual closed header. Each argument
+        // is checked against a closed parameter type.
+        let mut params = leaf_bound(in a);
+        for i in 0..list_len(in ast, f.params) {
+            let c = ty(in ast, inout a, param_at(in ast, list_at(in ast, f.params, i)).ty);
+            if a.err != 0 {
+                return no_value();
+            }
+            params = maximum(inout a, params, c.bound);
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        for i in 0..list_len(in ast, e.c) {
+            let ignored = expr_in(
+                in ast,
+                inout a,
+                arg_at(in ast, list_at(in ast, e.c, i)).expr,
+                params
+            );
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        v = ty(in ast, inout a, f.result);
+        if a.err != 0 {
+            return no_value();
+        }
+    } else if !has_local && is_name && is_wrapping(in a, callee.a) {
+        for i in 0..list_len(in ast, e.c) {
+            let c = expr_in(
+                in ast,
+                inout a,
+                arg_at(in ast, list_at(in ast, e.c, i)).expr,
+                expected
+            );
+            if a.err != 0 {
+                return no_value();
+            }
+            v.bound = maximum(inout a, v.bound, c.bound);
+            if a.err != 0 {
+                return no_value();
+            }
+            v.safe = v.safe && c.safe;
+        }
+    } else {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    }
+    v
+}
+
+// `handle E[A] in body with { return p => r, op(params, resume) => c }` as
+// `Checker::handle` types it: the body is inferred; the return clause binds
+// the body's type (paired with the state) and is checked against
+// `expected`; the result `out` is the return clause's type or `expected`;
+// each operation clause binds the operation's parameters with the effect's
+// arguments substituted, then a continuation, and is checked against `out`.
+fn handle(in ast: Ast, inout a: Adm, e: ExprNode, expected: Bound) -> Value {
+    let effect = effect_at(in ast, e.a);
+    let mut args = leaf_bound(in a);
+    for i in 0..list_len(in ast, effect.args) {
+        let c = ty(in ast, inout a, list_at(in ast, effect.args, i));
+        if a.err != 0 {
+            return no_value();
+        }
+        args = add_bound(inout a, args, c.bound, true);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    let has_state = e.b != none();
+    let mut state = no_value();
+    if has_state {
+        state = expr(in ast, inout a, e.c);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    let clauses = list_len(in ast, e.e);
+    // Outer, clause, return and one environment per operation clause.
+    let ops = if clauses > 0 {
+        wrapping_sub(clauses, 1)
+    } else {
+        0
+    };
+    let before = snapshot(inout a, wrapping_add(ops, SNAPSHOT_HANDLE));
+    if a.err != 0 {
+        return no_value();
+    }
+    let mark = a.env_names.len();
+    let body = expr(in ast, inout a, e.d);
+    if a.err != 0 {
+        return no_value();
+    }
+    let mut returned = body;
+    returned.exact = none();
+    returned.function = none();
+    if has_state {
+        returned.bound = add_bound(inout a, returned.bound, state.bound, true);
+        if a.err != 0 {
+            return no_value();
+        }
+        returned.safe = returned.safe && state.safe;
+    }
+    let ret = clause_at(in ast, list_at(in ast, e.e, 0));
+    if list_len(in ast, ret.pats) > 0 {
+        pattern(in ast, inout a, list_at(in ast, ret.pats, 0), returned);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    let r = expr_in(in ast, inout a, ret.body, expected);
+    if a.err != 0 {
+        return no_value();
+    }
+    truncate_env(inout a, mark);
+    let mut outcome = r;
+    outcome.bound = maximum(inout a, r.bound, expected);
+    if a.err != 0 {
+        return no_value();
+    }
+    outcome.exact = none();
+    outcome.function = none();
+    if !a.effect_ops_ok {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    }
+    let op_types = a.effect_ops;
+    let mut param = substitute(inout a, op_types, args);
+    if a.err != 0 {
+        return no_value();
+    }
+    let floor = leaf_bound(in a);
+    param = maximum(inout a, param, floor);
+    if a.err != 0 {
+        return no_value();
+    }
+    if has_state {
+        param = maximum(inout a, param, state.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+    }
+    if !a.effect_row_ok {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return no_value();
+    }
+    let mut resume = leaf(in a);
+    resume.bound = add_bound(inout a, resume.bound, param, true);
+    if a.err != 0 {
+        return no_value();
+    }
+    resume.bound = add_bound(inout a, resume.bound, outcome.bound, true);
+    if a.err != 0 {
+        return no_value();
+    }
+    let row = a.effect_row;
+    resume.bound = add_bound(inout a, resume.bound, row, true);
+    if a.err != 0 {
+        return no_value();
+    }
+    resume.opaque = true;
+    resume.safe = false;
+    for k in 1..clauses {
+        let op = clause_at(in ast, list_at(in ast, e.e, k));
+        let op_mark = a.env_names.len();
+        let pats = list_len(in ast, op.pats);
+        let arguments = if pats > 0 { wrapping_sub(pats, 1) } else { 0 };
+        for i in 0..pats {
+            let mut value = leaf(in a);
+            value.bound = param;
+            value.safe = !has_state || state.safe;
+            let mut bind = resume;
+            if i < arguments {
+                bind = value;
+            }
+            pattern(in ast, inout a, list_at(in ast, op.pats, i), bind);
+            if a.err != 0 {
+                return no_value();
+            }
+        }
+        let ignored = expr_in(in ast, inout a, op.body, outcome.bound);
+        if a.err != 0 {
+            return no_value();
+        }
+        truncate_env(inout a, op_mark);
+    }
+    a.snapshot_bytes = before;
+    outcome
+}
+
+// ------------------------------------------------------------- functions
+
+fn function(in ast: Ast, inout a: Adm, f: u32) {
+    truncate_env(inout a, 0);
+    let node = fn_at(in ast, f);
+    let generic = list_len(in ast, node.generics) != 0;
+    for i in 0..list_len(in ast, node.params) {
+        let p = param_at(in ast, list_at(in ast, node.params, i));
+        let mut v = ty(in ast, inout a, p.ty);
+        if a.err != 0 {
+            return;
+        }
+        // An uninstantiated generic parameter cannot justify projections.
+        if generic {
+            v.safe = false;
+        }
+        push(inout a, p.name, v);
+        if a.err != 0 {
+            return;
+        }
+    }
+    let result = ty(in ast, inout a, node.result);
+    if a.err != 0 {
+        return;
+    }
+    if node.body != none() {
+        let ignored = expr_in(in ast, inout a, node.body, result.bound);
+    }
+}
+
+// Whether any field of an ADT escapes the envelope (`ty` fails with the
+// uncertain reason).
+fn adt_escapes(in ast: Ast, inout a: Adm, adt: u32) -> bool {
+    let node = adt_at(in ast, adt);
+    for v in 0..list_len(in ast, node.variants) {
+        let variant = variant_at(in ast, list_at(in ast, node.variants, v));
+        for f in 0..list_len(in ast, variant.fields) {
+            let t = ty(in ast, inout a, field_at(in ast, list_at(in ast, variant.fields, f)).ty);
+            let e = take_err(inout a);
+            if e == R_TUPLE_UNCERTAIN {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Fills `unbounded` to a fixpoint: a generic ADT is unbounded when some
+// field type cannot be bounded, including through an unbounded ADT.
+fn unbounded_generics(in ast: Ast, inout a: Adm) {
+    loop {
+        let mut changed = false;
+        for i in 0..ast.m_items.len() {
+            step(inout a);
+            if a.err != 0 {
+                return;
+            }
+            let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+            if item.kind != ITEM_ADT {
+                continue;
+            }
+            let adt = adt_at(in ast, item.node);
+            if list_len(in ast, adt.generics) == 0 || contains(in a.unbounded, adt.name) {
+                continue;
+            }
+            if adt_escapes(in ast, inout a, item.node) {
+                a.unbounded.push(adt.name);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+// `adt_inventory`: an ADT the checker would resolve differently from this
+// envelope (a builtin name, a repeated name, variant or field).
+fn adt_inventory(in ast: Ast, inout a: Adm, adt: u32, index: u64) {
+    let node = adt_at(in ast, adt);
+    if contains(in a.reserved, node.name) {
+        fail(inout a, R_TUPLE_UNCERTAIN);
+        return;
+    }
+    for i in 0..index {
+        step(inout a);
+        if a.err != 0 {
+            return;
+        }
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
+        if item.kind == ITEM_ADT && adt_at(in ast, item.node).name == node.name {
+            fail(inout a, R_TUPLE_UNCERTAIN);
+            return;
+        }
+    }
+    let variants = list_len(in ast, node.variants);
+    for i in 0..variants {
+        let variant = variant_at(in ast, list_at(in ast, node.variants, i));
+        for j in 0..i {
+            step(inout a);
+            if a.err != 0 {
+                return;
+            }
+            if variant_at(in ast, list_at(in ast, node.variants, j)).name == variant.name {
+                fail(inout a, R_TUPLE_UNCERTAIN);
+                return;
+            }
+        }
+        let fields = list_len(in ast, variant.fields);
+        for j in 0..fields {
+            let field = field_at(in ast, list_at(in ast, variant.fields, j));
+            for k in 0..j {
+                step(inout a);
+                if a.err != 0 {
+                    return;
+                }
+                if field_at(in ast, list_at(in ast, variant.fields, k)).name == field.name {
+                    fail(inout a, R_TUPLE_UNCERTAIN);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// The signatures of an item: each function's effect instances widen the row
+// envelope (`effect_row`), swallowing an error as Rust's `ok()` does.
+fn widen_row(in ast: Ast, inout a: Adm, f: u32) {
+    let effects = effects_at(in ast, fn_at(in ast, f).effects);
+    for i in 0..list_len(in ast, effects.instances) {
+        step(inout a);
+        if a.err != 0 {
+            return;
+        }
+        if a.effect_row_ok {
+            let total = a.effect_row;
+            let instance = list_at(in ast, effects.instances, i);
+            let row = row_entry(in ast, inout a, total, f, instance);
+            let e = take_err(inout a);
+            if e != 0 {
+                a.effect_row_ok = false;
+            } else {
+                a.effect_row = row;
+            }
+        }
+    }
+}
+
+fn new_adm(inout ast: Ast, lim: GrowthLimits) -> Adm {
+    let mut reserved: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    reserved.push(ast.names.intern(in "Option").id());
+    reserved.push(ast.names.intern(in "Result").id());
+    reserved.push(ast.names.intern(in "RuntimeError").id());
+    reserved.push(ast.names.intern(in "ArithOverflow").id());
+    reserved.push(ast.names.intern(in "Unit").id());
+    reserved.push(ast.names.intern(in "Never").id());
+    reserved.push(ast.names.intern(in "String").id());
+    Adm {
+        err: 0,
+        work: 0,
+        max_work: wrapping_mul(wrapping_mul(lim.ast_nodes, lim.ast_nodes), WORK_FACTOR),
+        retained_nodes: 0,
+        retained_bytes: 0,
+        snapshot_bytes: 0,
+        fields: unit_bound(),
+        fields_safe: true,
+        generic_fields_ok: true,
+        generic_fields: unit_bound(),
+        effect_ops_ok: true,
+        effect_ops: unit_bound(),
+        effect_row_ok: true,
+        effect_row: no_bound(),
+        unbounded: ChunkSeq::new[u32](),
+        env_names: ChunkSeq::new[u32](),
+        env_values: ChunkSeq::new[Value](),
+        env_sum: 0,
+        lim: lim,
+        reserved: reserved,
+        s_option: ast.names.intern(in "Option").id(),
+        s_result: ast.names.intern(in "Result").id(),
+        s_underscore: ast.names.intern(in "_").id(),
+        s_self: ast.names.intern(in "self").id(),
+        s_and: ast.names.intern(in "&&").id(),
+        s_or: ast.names.intern(in "||").id(),
+        s_wrap_add: ast.names.intern(in "wrapping_add").id(),
+        s_wrap_sub: ast.names.intern(in "wrapping_sub").id(),
+        s_wrap_mul: ast.names.intern(in "wrapping_mul").id(),
+        scratch: String::new()
+    }
+}
+
+// `tuple_growth::guard` over the module's items: 0 when it admits them, else
+// the reason code.
+pub fn admit(inout ast: Ast, lim: GrowthLimits) -> u64 {
+    let mut a = new_adm(inout ast, lim);
+    unbounded_generics(in ast, inout a);
+    if a.err != 0 {
+        return a.err;
+    }
+    let items = ast.m_items.len();
+    for index in 0..items {
+        step(inout a);
+        if a.err != 0 {
+            return a.err;
+        }
+        let item = item_at(in ast, ast.m_items.try_get(index).unwrap_or(0));
+        // Pact substitutes Self/associated types into generated methods
+        // before checking: not the closed headers this envelope bounds.
+        if item.kind == ITEM_TRAIT || item.kind == ITEM_CONFORMANCE {
+            return R_TUPLE_UNCERTAIN;
+        }
+        if item.kind == ITEM_IMPL {
+            let node = impl_at(in ast, item.node);
+            for q in 0..list_len(in ast, node.methods) {
+                step(inout a);
+                if a.err != 0 {
+                    return a.err;
+                }
+                let f = fn_at(in ast, list_at(in ast, node.methods, q));
+                for i in 0..list_len(in ast, f.params) {
+                    step(inout a);
+                    if a.err != 0 {
+                        return a.err;
+                    }
+                    let p = param_at(in ast, list_at(in ast, f.params, i));
+                    if p.name == a.s_self && type_at(in ast, p.ty).kind == TYPE_INFER {
+                        return R_TUPLE_UNCERTAIN;
+                    }
+                }
+            }
+        }
+        if item.kind == ITEM_ADT {
+            let adt = adt_at(in ast, item.node);
+            adt_inventory(in ast, inout a, item.node, index);
+            if a.err != 0 {
+                return a.err;
+            }
+            if list_len(in ast, adt.generics) != 0 {
+                if contains(in a.unbounded, adt.name) {
+                    continue;
+                }
+                for v in 0..list_len(in ast, adt.variants) {
+                    let variant = variant_at(in ast, list_at(in ast, adt.variants, v));
+                    for f in 0..list_len(in ast, variant.fields) {
+                        let t = field_at(in ast, list_at(in ast, variant.fields, f)).ty;
+                        fold_generic_field(in ast, inout a, t);
+                    }
+                }
+                continue;
+            }
+            for v in 0..list_len(in ast, adt.variants) {
+                let variant = variant_at(in ast, list_at(in ast, adt.variants, v));
+                for f in 0..list_len(in ast, variant.fields) {
+                    let t = field_at(in ast, list_at(in ast, variant.fields, f)).ty;
+                    let value = ty(in ast, inout a, t);
+                    if a.err != 0 {
+                        return a.err;
+                    }
+                    let so_far = a.fields;
+                    a.fields = maximum(inout a, so_far, value.bound);
+                    if a.err != 0 {
+                        return a.err;
+                    }
+                    a.fields_safe = a.fields_safe && value.safe;
+                }
+            }
+        }
+        if item.kind == ITEM_FUNCTION {
+            widen_row(in ast, inout a, item.node);
+            if a.err != 0 {
+                return a.err;
+            }
+        } else if item.kind == ITEM_EFFECT {
+            let decl = effect_decl_at(in ast, item.node);
+            for q in 0..list_len(in ast, decl.ops) {
+                let op = list_at(in ast, decl.ops, q);
+                let f = fn_at(in ast, op);
+                for i in 0..list_len(in ast, f.params) {
+                    fold_effect_op(
+                        in ast,
+                        inout a,
+                        param_at(in ast, list_at(in ast, f.params, i)).ty
+                    );
+                }
+                fold_effect_op(in ast, inout a, f.result);
+                widen_row(in ast, inout a, op);
+                if a.err != 0 {
+                    return a.err;
+                }
+            }
+        } else if item.kind == ITEM_IMPL {
+            let node = impl_at(in ast, item.node);
+            for q in 0..list_len(in ast, node.methods) {
+                widen_row(in ast, inout a, list_at(in ast, node.methods, q));
+                if a.err != 0 {
+                    return a.err;
+                }
+            }
+        }
+    }
+    for index in 0..items {
+        step(inout a);
+        if a.err != 0 {
+            return a.err;
+        }
+        let item = item_at(in ast, ast.m_items.try_get(index).unwrap_or(0));
+        if item.kind == ITEM_FUNCTION {
+            function(in ast, inout a, item.node);
+        } else if item.kind == ITEM_EFFECT {
+            let decl = effect_decl_at(in ast, item.node);
+            for q in 0..list_len(in ast, decl.ops) {
+                function(in ast, inout a, list_at(in ast, decl.ops, q));
+                if a.err != 0 {
+                    return a.err;
+                }
+            }
+        } else if item.kind == ITEM_IMPL {
+            let node = impl_at(in ast, item.node);
+            for q in 0..list_len(in ast, node.methods) {
+                function(in ast, inout a, list_at(in ast, node.methods, q));
+                if a.err != 0 {
+                    return a.err;
+                }
+            }
+        }
+        if a.err != 0 {
+            return a.err;
+        }
+    }
+    0
+}

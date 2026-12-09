@@ -9,14 +9,8 @@
 // `lexical_trip` is the part before the parse and `ast_trip` the part after
 // it. Each answers 0 when the source passes, a reason code (`trip_message`)
 // when Rust refuses it, or `GUARD_UNKNOWN` where this port does not tell:
-// the inferred-tuple and generic-constructor envelope of
-// src/tooling/frontend/tuple_growth.rs (#6657) and the printed size of a
-// row type.
-use @vesper/ast::{
-    AdtNode, ArgNode, Ast, ClauseNode, ConfNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode,
-    FnNode, ImplNode, ItemNode, ParamNode, StmtNode, TraitNode, TraitRefNode, VariantNode,
-    WhereNode, BoundNode, AssocBindNode, expr_at, list_at, list_len, none, pat_at, type_at
-};
+// the printed size of a row type.
+use @vesper/ast::{Ast, expr_at, list_at, list_len, none, pat_at, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/front::{Tokens, Diags};
 use @vesper/front::lex::{lex_raw, token_end};
@@ -25,8 +19,19 @@ use @vesper/front::kinds::{
     k_bom, k_block_comment, k_comment, k_fn, k_if, k_l_brace, k_l_bracket, k_l_paren, k_lower,
     k_r_brace, k_r_bracket, k_r_paren, k_semi, k_shebang, k_upper, k_whitespace
 };
-use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
+use self::growth::{
+    GrowthLimits, R_TUPLE_BUDGET, R_TUPLE_OPAQUE, R_TUPLE_UNCERTAIN, R_TUPLE_WORK, admit
+};
+use self::nodes::{
+    EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_BREAK, EXPR_CALL, EXPR_CLOSURE, EXPR_FIELD, EXPR_FOR,
+    EXPR_HANDLE, EXPR_IF, EXPR_INDEX, EXPR_LOOP, EXPR_MATCH, EXPR_NAME, EXPR_RANGE, EXPR_RETURN,
+    EXPR_STRUCT, EXPR_TRY, EXPR_TUPLE, EXPR_UNARY, ITEM_ADT, ITEM_CONFORMANCE, ITEM_EFFECT,
+    ITEM_FUNCTION, ITEM_IMPL, ITEM_TRAIT, PAIR_WORDS, PAT_CONSTRUCTOR, PAT_TUPLE, STMT_LET,
+    TYPE_FUNCTION, TYPE_INFER, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE, adt_at, arg_at, assoc_bind_at,
+    bound_at, clause_at, conf_at, effect_at, effect_decl_at, effects_at, field_at, fn_at, impl_at,
+    item_at, param_at, stmt_at, trait_at, trait_ref_at, variant_at, where_at
+};
 
 // ------------------------------------------------------------ the limits
 
@@ -36,7 +41,8 @@ pub copy struct GuardLimits {
     type_nodes: u64,
     depth: u64,
     identifier_bytes: u64,
-    printed_type_bytes: u64
+    printed_type_bytes: u64,
+    metadata_bytes: u64
 }
 
 // `AnalysisLimits::default()`: the editor profile.
@@ -46,7 +52,8 @@ pub fn editor_limits() -> GuardLimits {
         type_nodes: 2048,
         depth: 48,
         identifier_bytes: 256,
-        printed_type_bytes: 2048
+        printed_type_bytes: 2048,
+        metadata_bytes: 524288
     }
 }
 
@@ -57,7 +64,8 @@ pub fn hard_limits() -> GuardLimits {
         type_nodes: 32768,
         depth: 64,
         identifier_bytes: 1024,
-        printed_type_bytes: 8192
+        printed_type_bytes: 8192,
+        metadata_bytes: 2097152
     }
 }
 
@@ -90,6 +98,8 @@ const MAX_NOMINAL_DEPTH: u64 = 48;
 // The reason codes (0 passes). `GUARD_UNKNOWN` is this port's own: the
 // source needs a guard it does not have.
 pub const GUARD_UNKNOWN: u64 = 255;
+// `gate` found an inferred tuple or generic constructor: `tuple_growth` decides.
+const GROWTH_PENDING: u64 = 254;
 const R_IDENTIFIER: u64 = 2;
 const R_TOKENS: u64 = 3;
 const R_NESTING: u64 = 4;
@@ -136,6 +146,10 @@ pub fn trip_message(code: u64) -> Str {
         R_PRINTED => "analysis printed type budget exceeded",
         R_EXPANSION => "source nominal expansion budget exceeded",
         R_EXPANSION_DEPTH => "source nominal expansion depth exceeded",
+        R_TUPLE_UNCERTAIN => "uncertain tuple inference is unsupported before checking",
+        R_TUPLE_BUDGET => "inferred tuple type/metadata budget exceeded before checking",
+        R_TUPLE_OPAQUE => "handler continuation use is unsupported before checking",
+        R_TUPLE_WORK => "tuple admission work budget exceeded",
         _ => "recursive nominal dependencies are unsupported by documentation preflight",
     }
 }
@@ -295,219 +309,6 @@ pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
     }
     preflight(in t, in limits)
 }
-
-// ---------------------------------------------------------- node access
-
-fn item_at(in ast: Ast, i: u32) -> ItemNode {
-    ast.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: 0 })
-}
-
-fn adt_at(in ast: Ast, i: u32) -> AdtNode {
-    ast.adts.get_or(
-        idx_from_raw[AdtNode](i),
-        AdtNode {
-            name: 0,
-            mode: 0,
-            generics: none(),
-            variants: none(),
-            is_enum: false,
-            tiled: false,
-            tile_width: 0,
-            wire: false,
-            start: 0,
-            end: 0
-        }
-    )
-}
-
-fn variant_at(in ast: Ast, i: u32) -> VariantNode {
-    ast.variants.get_or(
-        idx_from_raw[VariantNode](i),
-        VariantNode { name: 0, fields: none(), named: false }
-    )
-}
-
-fn field_at(in ast: Ast, i: u32) -> FieldNode {
-    ast.fields.get_or(
-        idx_from_raw[FieldNode](i),
-        FieldNode { name: 0, ty: none(), modality: 3, temperature: 0 }
-    )
-}
-
-fn effect_decl_at(in ast: Ast, i: u32) -> EffectDeclNode {
-    ast.effect_decls.get_or(
-        idx_from_raw[EffectDeclNode](i),
-        EffectDeclNode { name: 0, linear: false, generics: none(), ops: none(), start: 0, end: 0 }
-    )
-}
-
-fn impl_at(in ast: Ast, i: u32) -> ImplNode {
-    ast.impls.get_or(
-        idx_from_raw[ImplNode](i),
-        ImplNode { ty: none(), generics: none(), methods: none() }
-    )
-}
-
-fn trait_at(in ast: Ast, i: u32) -> TraitNode {
-    ast.traits.get_or(
-        idx_from_raw[TraitNode](i),
-        TraitNode {
-            name: 0,
-            public: false,
-            generics: none(),
-            assoc: none(),
-            methods: none(),
-            start: 0,
-            end: 0
-        }
-    )
-}
-
-fn conf_at(in ast: Ast, i: u32) -> ConfNode {
-    ast.confs.get_or(
-        idx_from_raw[ConfNode](i),
-        ConfNode {
-            model: none(),
-            public: false,
-            generics: none(),
-            trait_ref: none(),
-            self_ty: none(),
-            wheres: none(),
-            assoc: none(),
-            methods: none(),
-            start: 0,
-            end: 0
-        }
-    )
-}
-
-fn trait_ref_at(in ast: Ast, i: u32) -> TraitRefNode {
-    ast.trait_refs.get_or(
-        idx_from_raw[TraitRefNode](i),
-        TraitRefNode { package: none(), name: 0, args: none(), start: 0, end: 0 }
-    )
-}
-
-fn where_at(in ast: Ast, i: u32) -> WhereNode {
-    ast.wheres.get_or(
-        idx_from_raw[WhereNode](i),
-        WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
-    )
-}
-
-fn assoc_bind_at(in ast: Ast, i: u32) -> AssocBindNode {
-    ast.assoc_binds.get_or(
-        idx_from_raw[AssocBindNode](i),
-        AssocBindNode { name: 0, ty: none(), start: 0, end: 0 }
-    )
-}
-
-fn bound_at(in ast: Ast, i: u32) -> BoundNode {
-    ast.bounds.get_or(
-        idx_from_raw[BoundNode](i),
-        BoundNode { param: 0, trait_ref: none(), start: 0, end: 0, owner: 0 }
-    )
-}
-
-fn clause_at(in ast: Ast, i: u32) -> ClauseNode {
-    ast.clauses
-        .get_or(idx_from_raw[ClauseNode](i), ClauseNode { name: 0, pats: none(), body: none() })
-}
-
-fn fn_at(in ast: Ast, i: u32) -> FnNode {
-    ast.fns.get_or(
-        idx_from_raw[FnNode](i),
-        FnNode {
-            name: 0,
-            fip: false,
-            generics: none(),
-            params: none(),
-            result: none(),
-            effects: none(),
-            body: none(),
-            start: 0,
-            end: 0
-        }
-    )
-}
-
-fn param_at(in ast: Ast, i: u32) -> ParamNode {
-    ast.params.get_or(
-        idx_from_raw[ParamNode](i),
-        ParamNode {
-            name: 0,
-            pass: 0,
-            projections: none(),
-            projection_passes: 0,
-            ty: none(),
-            start: 0,
-            end: 0
-        }
-    )
-}
-
-fn effects_at(in ast: Ast, i: u32) -> EffectsNode {
-    ast.effects
-        .get_or(idx_from_raw[EffectsNode](i), EffectsNode { instances: none(), tail: none() })
-}
-
-fn effect_at(in ast: Ast, i: u32) -> EffectNode {
-    ast.effect_nodes
-        .get_or(idx_from_raw[EffectNode](i), EffectNode { label: none(), name: 0, args: none() })
-}
-
-fn stmt_at(in ast: Ast, i: u32) -> StmtNode {
-    ast.stmts.get_or(
-        idx_from_raw[StmtNode](i),
-        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
-    )
-}
-
-fn arg_at(in ast: Ast, i: u32) -> ArgNode {
-    ast.args.get_or(
-        idx_from_raw[ArgNode](i),
-        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
-    )
-}
-
-// The node kind numbers of @vesper/ast.
-const ITEM_ADT: u8 = 1;
-const ITEM_FUNCTION: u8 = 2;
-const ITEM_EFFECT: u8 = 3;
-const ITEM_IMPL: u8 = 4;
-const ITEM_TRAIT: u8 = 5;
-const ITEM_CONFORMANCE: u8 = 6;
-const EXPR_LITERAL: u8 = 1;
-const EXPR_NAME: u8 = 2;
-const EXPR_TUPLE: u8 = 3;
-const EXPR_STRUCT: u8 = 4;
-const EXPR_BLOCK: u8 = 5;
-const EXPR_CALL: u8 = 6;
-const EXPR_FIELD: u8 = 7;
-const EXPR_INDEX: u8 = 8;
-const EXPR_TRY: u8 = 9;
-const EXPR_UNARY: u8 = 10;
-const EXPR_BINARY: u8 = 11;
-const EXPR_ASSIGN: u8 = 12;
-const EXPR_IF: u8 = 13;
-const EXPR_MATCH: u8 = 14;
-const EXPR_CLOSURE: u8 = 15;
-const EXPR_HANDLE: u8 = 16;
-const EXPR_LOOP: u8 = 17;
-const EXPR_FOR: u8 = 18;
-const EXPR_RANGE: u8 = 19;
-const EXPR_BREAK: u8 = 20;
-const EXPR_RETURN: u8 = 21;
-const PAT_TUPLE: u8 = 4;
-const PAT_CONSTRUCTOR: u8 = 5;
-const TYPE_NAMED: u8 = 1;
-const TYPE_TUPLE: u8 = 2;
-const TYPE_FUNCTION: u8 = 3;
-const TYPE_ROW: u8 = 4;
-const TYPE_INFER: u8 = 5;
-const STMT_LET: u8 = 1;
-// The words of a `(name, node)` pair list.
-const PAIR_WORDS: u64 = 2;
 
 // ------------------------------------------------------- printed types
 
@@ -1217,7 +1018,7 @@ fn gate(in ast: Ast, inout g: Guard, limits: GuardLimits) -> u64 {
         }
     }
     if g.growth {
-        return GUARD_UNKNOWN;
+        return GROWTH_PENDING;
     }
     0
 }
@@ -1416,6 +1217,16 @@ fn surface_expansion(in ast: Ast, limit: u64, sym_count: u64) -> u64 {
 
 // ------------------------------------------------------------------ entry
 
+fn growth_limits(limits: GuardLimits) -> GrowthLimits {
+    GrowthLimits {
+        ast_nodes: limits.ast_nodes,
+        type_nodes: limits.type_nodes,
+        depth: limits.depth,
+        identifier_bytes: limits.identifier_bytes,
+        metadata_bytes: limits.metadata_bytes
+    }
+}
+
 // The guards after the parse, for a source that parses: `editor_ast_guard`
 // and then `surface_expansion`.
 pub fn ast_trip(in text: Str, in limits: GuardLimits) -> u64 {
@@ -1438,7 +1249,12 @@ pub fn ast_trip(in text: Str, in limits: GuardLimits) -> u64 {
         return inventoried;
     }
     let gated = gate(in lowered.ast, inout g, limits);
-    if gated != 0 {
+    if gated == GROWTH_PENDING {
+        let admitted = admit(inout lowered.ast, growth_limits(limits));
+        if admitted != 0 {
+            return admitted;
+        }
+    } else if gated != 0 {
         return gated;
     }
     surface_expansion(in lowered.ast, limits.type_nodes, lowered.ast.names.len())
