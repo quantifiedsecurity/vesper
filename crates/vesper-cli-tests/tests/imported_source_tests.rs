@@ -7,10 +7,19 @@ use serde_json::Value;
 /// than the default 1,000,000 steps.
 const TEST_FUEL: &str = "4000000";
 
+/// The evaluator fuel of the std package tests: the model tests (arena, graph,
+/// intern, sort; #6846) run whole programs; the heaviest needs under 20 million
+/// steps, so this leaves 10 times that.
+const MODEL_FUEL: &str = "200000000";
+
 fn run_suites(suites: &[(&str, u64)]) {
+    run_suites_with_fuel(suites, TEST_FUEL);
+}
+
+fn run_suites_with_fuel(suites: &[(&str, u64)], fuel: &str) {
     for &(path, count) in suites {
         let output = support::vesper()
-            .args(["test", path, "--no-cache", "--json", "--fuel", TEST_FUEL])
+            .args(["test", path, "--no-cache", "--json", "--fuel", fuel])
             .output()
             .unwrap();
         let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
@@ -34,8 +43,12 @@ fn standard_library_packages() {
         ("packages/vesper-std/hash", 45),
         ("packages/vesper-std/sort", 82),
         ("packages/vesper-std/sugar", 7),
-        ("packages/vesper-std/tests", 5),
     ]);
+}
+
+#[test]
+fn standard_library_models() {
+    run_suites_with_fuel(&[("packages/vesper-std/tests", 16)], MODEL_FUEL);
 }
 
 #[test]

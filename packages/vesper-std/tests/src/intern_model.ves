@@ -1,0 +1,130 @@
+// @vesper-std/intern against a model (moved from tests/std_intern.rs, #6846).
+//
+// The program interns `count` names drawn from `distinct` with an LCG (the
+// names have different prefixes, one is empty, one has a non-ASCII prefix),
+// then looks up every name below `2 * distinct` (half are absent), resolves
+// every symbol and compares, and checks that an unknown symbol resolves to
+// nothing.
+//
+// The expected values were recorded from the Rust `HashMap` model that the
+// Rust test held, at commit 72f569d. The same file is the driver of the
+// native build in crates/vesper-cli-tests/tests/std_models.rs, which interns
+// 60,000 names as an executable.
+use @vesper-std/intern::{interner_new, symbol_from_id, Interner, Symbol};
+
+fn mix(acc: u64, v: u64) -> u64 {
+    wrapping_add(wrapping_mul(acc, 1099511628211), v)
+}
+
+fn lcg(x: u64) -> u64 {
+    wrapping_add(wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+}
+
+fn rem(x: u64, n: u64) -> u64 {
+    if n == 0 { 0 } else { x % n }
+}
+
+fn div(x: u64, n: u64) -> u64 {
+    if n == 0 { 0 } else { x / n }
+}
+
+fn bit(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn push_decimal(inout s: String, x: u64) {
+    let mut digits: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut v = x;
+    loop {
+        digits.push(wrapping_add(wrapping_u32(rem(v, 10)), 48));
+        v = div(v, 10);
+        if v == 0 {
+            break;
+        }
+    }
+    loop {
+        match digits.pop() {
+            Option::Some(d) => {
+                s.push_char(d);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+fn name(k: u64) -> String {
+    let mut s = String::new();
+    if k != 0 {
+        let p = rem(k, 5);
+        if p == 1 {
+            s.push_str(in "x");
+        } else if p == 2 {
+            s.push_str(in "identifier_long_");
+        } else if p == 3 {
+            s.push_str(in "é");
+        } else if p == 4 {
+            s.push_str(in "__");
+        }
+        push_decimal(inout s, div(k, 5));
+    }
+    s
+}
+
+pub fn run(count: u64, distinct: u64) -> u64 {
+    let mut t = interner_new();
+    let mut acc: u64 = 14695981039346656037;
+    let mut x: u64 = 7;
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        x = lcg(x);
+        let s = name(rem(x >> 33, distinct));
+        let sym = t.intern(in s);
+        acc = mix(acc, widen_u64(sym.id()));
+        i = wrapping_add(i, 1);
+    }
+    acc = mix(acc, t.len());
+    let mut k: u64 = 0;
+    loop {
+        if k >= wrapping_mul(distinct, 2) {
+            break;
+        }
+        let s = name(k);
+        let v = match t.lookup(in s) {
+            Option::Some(sym) => widen_u64(sym.id()),
+            Option::None => 18446744073709551615,
+        };
+        acc = mix(acc, v);
+        k = wrapping_add(k, 1);
+    }
+    let mut id: u64 = 0;
+    loop {
+        if id >= t.len() {
+            break;
+        }
+        let sym = symbol_from_id(wrapping_u32(id));
+        let mut back = String::new();
+        let ok = t.resolve_into(sym, inout back);
+        acc = mix(acc, t.symbol_len(sym));
+        acc = mix(acc, bit(ok && t.symbol_eq(sym, in back) && back.len() == t.symbol_len(sym)));
+        let again = match t.lookup(in back) {
+            Option::Some(s2) => s2 == sym,
+            Option::None => false,
+        };
+        acc = mix(acc, bit(again));
+        id = wrapping_add(id, 1);
+    }
+    let mut none = String::new();
+    let unknown = symbol_from_id(wrapping_u32(t.len()));
+    acc = mix(acc, bit(t.resolve_into(unknown, inout none) || t.contains(unknown)));
+    acc
+}
+
+test {
+    // @case small(600, 150, 8615030646668798471)
+    fn interning_matches_the_model(count: u64, distinct: u64, expected: u64) -> bool {
+        run(count, distinct) == expected
+    }
+}
