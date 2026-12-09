@@ -1,0 +1,853 @@
+// Module stream of @vesper/tool-semver: `serde_json::from_slice::<Interface>`.
+// The top of the schema is read straight off the bytes, as serde_json reads
+// it (its frames decide where an error without a position gets one); the
+// internally tagged enums below it are buffered into content and decoded by
+// module decode.
+use @vesper/tool-kit::byte_at;
+use self::content::{
+    de_any, enter, leave, parse_ident, parse_integer, push_node1, push_node2, push_number
+};
+use self::decode::{
+    A_UNIQUE_MAP, Rec, Tagged, U32_MAX, UNIT, VARIANT_IDENTIFIER, dec_record, duplicate_identity,
+    finish_variant, invalid_integer, invalid_length, invalid_type, len_of, missing_field,
+    duplicate_field, tag_expecting, tag_name, tag_variants, unit_names
+};
+use self::enc::{Class, Enc, begin, end, intern, s, w, word_at};
+use self::reader::{
+    Kind, NO_BYTE, Num, Reader, custom, end as read_end, end_map_keep, end_seq_keep, error,
+    fix_position, map_has_next, next, parse_colon, parse_key, parse_str, parse_whitespace, peek,
+    peek_error, seq_has_next, text_is
+};
+use self::text::{
+    Ids, Order, ids_insert, ids_new, merge_sort, name_count, name_index, put, put_backticked,
+    put_name, put_unknown
+};
+
+const DIGIT_0: u64 = 48;
+const DIGIT_9: u64 = 57;
+const QUOTE: u64 = 34;
+const MINUS: u64 = 45;
+const LEFT_BRACKET: u64 = 91;
+const LEFT_BRACE: u64 = 123;
+const RIGHT_BRACE: u64 = 125;
+const LOWER_N: u64 = 110;
+const LOWER_T: u64 = 116;
+const LOWER_F: u64 = 102;
+
+const EOF_VALUE: Str = "EOF while parsing a value";
+const EOF_OBJECT: Str = "EOF while parsing an object";
+const EXPECTED_VALUE: Str = "expected value";
+const KEY_MUST_BE_A_STRING: Str = "key must be a string";
+
+const INTERFACE_FIELDS: Str = "schema_version|semantics_version|exports|external_types";
+const INTERFACE_EXPECTING: Str = "struct Interface";
+const EXTERNAL_EXPECTING: Str = "struct ExternalType";
+const EXTERNAL_FIELDS: Str = "arity|mode";
+const MODE_NAMES: Str = "copy|affine|linear";
+const A_FIELD_IDENTIFIER: Str = "field identifier";
+
+// Words per sorted export (name id, declaration) and per external type
+// (name id, arity, mode).
+const EXPORT_WORDS: u64 = 2;
+const EXTERNAL_WORDS: u64 = 3;
+
+// The fields of the interface, in declaration order.
+enum Field: _ {
+    Schema,
+    Semantics,
+    Exports,
+    External
+}
+
+fn is_digit(b: u64) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+// ---------------------------------------------------------------------------
+// Frames.
+
+// What serde_json does after a `visit_map` that returned `ok`: read the
+// closing brace (the error of `visit_map` stays the one reported), restore
+// the recursion depth, and give an error without a position the one at the
+// index.
+fn map_frame_end(inout r: Reader, ok: bool) -> bool {
+    let closed = end_map_keep(inout r);
+    leave(inout r);
+    if !ok {
+        fix_position(inout r);
+        return false;
+    }
+    closed
+}
+
+fn seq_frame_end(inout r: Reader, ok: bool) -> bool {
+    let closed = end_seq_keep(inout r);
+    leave(inout r);
+    if !ok {
+        fix_position(inout r);
+        return false;
+    }
+    closed
+}
+
+// `peek_invalid_type`: the value at the index is read as far as serde_json
+// reads it, and is the wrong type for `expected`.
+fn peek_invalid_type(inout r: Reader, in expected: Str) -> bool {
+    let b = peek(in r);
+    let mut node: u64 = 0;
+    if b == LOWER_N {
+        r.index = wrapping_add(r.index, 1);
+        if !parse_ident(inout r, in "ull") {
+            return false;
+        }
+        node = push_node1(inout r, Kind::Unit);
+    } else if b == LOWER_T {
+        r.index = wrapping_add(r.index, 1);
+        if !parse_ident(inout r, in "rue") {
+            return false;
+        }
+        node = push_node2(inout r, Kind::Bool, 1);
+    } else if b == LOWER_F {
+        r.index = wrapping_add(r.index, 1);
+        if !parse_ident(inout r, in "alse") {
+            return false;
+        }
+        node = push_node2(inout r, Kind::Bool, 0);
+    } else if b == MINUS {
+        r.index = wrapping_add(r.index, 1);
+        if !parse_integer(inout r, true) {
+            return false;
+        }
+        node = push_number(inout r);
+    } else if is_digit(b) {
+        if !parse_integer(inout r, false) {
+            return false;
+        }
+        node = push_number(inout r);
+    } else if b == QUOTE {
+        r.index = wrapping_add(r.index, 1);
+        if !parse_str(inout r) {
+            return false;
+        }
+        node = r.tape.len();
+        r.tape.push(Kind::Text);
+        r.tape.push(r.str_offset);
+        r.tape.push(r.str_length);
+    } else if b == LEFT_BRACKET {
+        node = r.tape.len();
+        r.tape.push(Kind::Seq);
+        r.tape.push(0);
+    } else if b == LEFT_BRACE {
+        node = r.tape.len();
+        r.tape.push(Kind::Map);
+        r.tape.push(0);
+    } else {
+        return peek_error(inout r, in EXPECTED_VALUE);
+    }
+    invalid_type(inout r, node, in expected);
+    fix_position(inout r);
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Scalars.
+
+// `deserialize_u32` / `deserialize_u64` / `deserialize_usize` of serde_json
+// (`deserialize_number`) for a primitive visitor named `name`.
+fn stream_unsigned(inout r: Reader, inout e: Enc, max: u64, in name: Str) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    if b == MINUS {
+        r.index = wrapping_add(r.index, 1);
+        if !parse_integer(inout r, true) {
+            return false;
+        }
+    } else if is_digit(b) {
+        if !parse_integer(inout r, false) {
+            return false;
+        }
+    } else {
+        return peek_invalid_type(inout r, in name);
+    }
+    let node = push_number(inout r);
+    if r.num_kind == Num::Unsigned && r.num_bits <= max {
+        e.result = r.num_bits;
+        return true;
+    }
+    if r.num_kind == Num::Float {
+        invalid_type(inout r, node, in name);
+    } else {
+        invalid_integer(inout r, node, in name);
+    }
+    fix_position(inout r);
+    false
+}
+
+// `deserialize_identifier`: a string naming one of `names`; `e.result` is its
+// index. An unknown name is an error positioned after the string.
+fn stream_identifier(
+    inout r: Reader,
+    inout e: Enc,
+    in names: Str,
+    in what: Str,
+    in expected: Str
+) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    if b != QUOTE {
+        return peek_invalid_type(inout r, in expected);
+    }
+    r.index = wrapping_add(r.index, 1);
+    if !parse_str(inout r) {
+        return false;
+    }
+    let off = r.str_offset;
+    let len = r.str_length;
+    let index = name_index(in names, in r, off, len);
+    if index >= name_count(in names) {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_unknown(inout m, in what, in r, off, len, in names);
+        custom(inout r, in m.as_slice());
+        fix_position(inout r);
+        return false;
+    }
+    e.result = index;
+    true
+}
+
+// The `Mode` of an external type: `deserialize_enum` of serde_json.
+fn stream_mode(inout r: Reader, inout e: Enc) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == QUOTE {
+        return stream_identifier(
+            inout r,
+            inout e,
+            in MODE_NAMES,
+            in "variant",
+            in VARIANT_IDENTIFIER
+        );
+    }
+    if b == LEFT_BRACE {
+        if !enter(inout r) {
+            return false;
+        }
+        r.index = wrapping_add(r.index, 1);
+        let ok = stream_mode_entry(inout r, inout e);
+        leave(inout r);
+        return ok;
+    }
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    peek_error(inout r, in EXPECTED_VALUE)
+}
+
+// `{"<variant>": null}`: the rest of `deserialize_enum`'s `{` branch.
+fn stream_mode_entry(inout r: Reader, inout e: Enc) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == RIGHT_BRACE {
+        return peek_error(inout r, in EXPECTED_VALUE);
+    }
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_OBJECT);
+    }
+    if b != QUOTE {
+        return peek_error(inout r, in KEY_MUST_BE_A_STRING);
+    }
+    if !stream_identifier(inout r, inout e, in MODE_NAMES, in "variant", in VARIANT_IDENTIFIER) {
+        return false;
+    }
+    let variant = e.result;
+    if !parse_colon(inout r) {
+        return false;
+    }
+    // `unit_variant`: the value is `()`.
+    let v = parse_whitespace(inout r);
+    if v == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    if v != LOWER_N {
+        return peek_invalid_type(inout r, in UNIT);
+    }
+    r.index = wrapping_add(r.index, 1);
+    if !parse_ident(inout r, in "ull") {
+        return false;
+    }
+    let close = parse_whitespace(inout r);
+    if close == RIGHT_BRACE {
+        r.index = wrapping_add(r.index, 1);
+        e.result = variant;
+        return true;
+    }
+    if close == NO_BYTE {
+        return error(inout r, in EOF_OBJECT);
+    }
+    error(inout r, in EXPECTED_VALUE)
+}
+
+// ---------------------------------------------------------------------------
+// Tagged enums read off the bytes (`TaggedContentVisitor`).
+
+// `deserialize_any` of an internally tagged enum `t`: the tag is read where
+// it stands, the other entries become content; then the variant.
+fn stream_tagged(inout r: Reader, inout e: Enc, t: u64) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    let mut variant: u64 = 0;
+    let mut rest: u64 = 0;
+    if b == LEFT_BRACE {
+        if !enter(inout r) {
+            return false;
+        }
+        r.index = wrapping_add(r.index, 1);
+        let ok = tagged_map(inout r, inout e, t, inout variant, inout rest);
+        if !map_frame_end(inout r, ok) {
+            return false;
+        }
+    } else if b == LEFT_BRACKET {
+        if !enter(inout r) {
+            return false;
+        }
+        r.index = wrapping_add(r.index, 1);
+        let ok = tagged_seq(inout r, inout e, t, inout variant, inout rest);
+        if !seq_frame_end(inout r, ok) {
+            return false;
+        }
+    } else {
+        // A scalar: no visitor method takes it.
+        if !de_any(inout r) {
+            return false;
+        }
+        invalid_type(inout r, r.node, in tag_expecting(t));
+        fix_position(inout r);
+        return false;
+    }
+    finish_variant(inout r, inout e, t, variant, rest)
+}
+
+// `TaggedContentVisitor::visit_map` over the stream.
+fn tagged_map(inout r: Reader, inout e: Enc, t: u64, inout variant: u64, inout rest: u64) -> bool {
+    let tag = tag_name(t);
+    let mut first = true;
+    let mut tag_seen = false;
+    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    loop {
+        let more = map_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            break;
+        }
+        if !parse_key(inout r) {
+            return false;
+        }
+        let off = r.str_offset;
+        let len = r.str_length;
+        if text_is(in r, off, len, in tag) {
+            if tag_seen {
+                return duplicate_field(inout r, in tag);
+            }
+            if !parse_colon(inout r) {
+                return false;
+            }
+            if !stream_identifier(
+                inout r,
+                inout e,
+                in tag_variants(t),
+                in "variant",
+                in VARIANT_IDENTIFIER
+            ) {
+                return false;
+            }
+            variant = e.result;
+            tag_seen = true;
+        } else {
+            if !parse_colon(inout r) {
+                return false;
+            }
+            if !de_any(inout r) {
+                return false;
+            }
+            kept.push(off);
+            kept.push(len);
+            kept.push(r.node);
+        }
+    }
+    if !tag_seen {
+        return missing_field(inout r, in tag);
+    }
+    rest = r.tape.len();
+    r.tape.push(Kind::Map);
+    r.tape.push(len_of(kept.len()));
+    for i in 0..kept.len() {
+        match kept.try_get(i) {
+            Option::Some(x) => r.tape.push(x),
+            Option::None => (),
+        }
+    }
+    true
+}
+
+// `TaggedContentVisitor::visit_seq`: the tag first, then the rest as content.
+fn tagged_seq(inout r: Reader, inout e: Enc, t: u64, inout variant: u64, inout rest: u64) -> bool {
+    let tag = tag_name(t);
+    let mut first = true;
+    let more = seq_has_next(inout r, inout first);
+    if r.failed {
+        return false;
+    }
+    if !more {
+        return missing_field(inout r, in tag);
+    }
+    if !stream_identifier(
+        inout r,
+        inout e,
+        in tag_variants(t),
+        in "variant",
+        in VARIANT_IDENTIFIER
+    ) {
+        return false;
+    }
+    variant = e.result;
+    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    loop {
+        let again = seq_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !again {
+            break;
+        }
+        if !de_any(inout r) {
+            return false;
+        }
+        kept.push(r.node);
+    }
+    rest = r.tape.len();
+    r.tape.push(Kind::Seq);
+    r.tape.push(kept.len());
+    for i in 0..kept.len() {
+        match kept.try_get(i) {
+            Option::Some(x) => r.tape.push(x),
+            Option::None => (),
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Maps with `unique_map`.
+
+// What a map's values are.
+enum Entries: _ {
+    Declarations,
+    Externals
+}
+
+// `deserialize_map(MapVisitor)`: the entries sorted by name are appended to
+// `e.lists` (`EXPORT_WORDS` or `EXTERNAL_WORDS` words each), `count` of them.
+fn stream_map(
+    inout r: Reader,
+    inout e: Enc,
+    kind: u64,
+    inout start: u64,
+    inout count: u64
+) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    if b != LEFT_BRACE {
+        return peek_invalid_type(inout r, in A_UNIQUE_MAP);
+    }
+    if !enter(inout r) {
+        return false;
+    }
+    r.index = wrapping_add(r.index, 1);
+    let mut entries: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let ok = map_entries(inout r, inout e, kind, inout entries);
+    if !map_frame_end(inout r, ok) {
+        return false;
+    }
+    let stride = if kind == Entries::Declarations {
+        EXPORT_WORDS
+    } else {
+        EXTERNAL_WORDS
+    };
+    merge_sort(in e, inout entries, stride, Order::StringId);
+    start = e.lists.len();
+    for i in 0..entries.len() {
+        e.lists.push(word_at(in entries, i));
+    }
+    count = wrapping_div_words(entries.len(), stride);
+    true
+}
+
+fn wrapping_div_words(words: u64, stride: u64) -> u64 {
+    let mut n: u64 = 0;
+    let mut left = words;
+    loop {
+        if left < stride {
+            break;
+        }
+        left = wrapping_sub(left, stride);
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+// `MapVisitor::visit_map`: `next_entry::<String, V>` until the end.
+fn map_entries(inout r: Reader, inout e: Enc, kind: u64, inout entries: ChunkSeq[u64]) -> bool {
+    let mut first = true;
+    let mut seen = ids_new();
+    loop {
+        let more = map_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            return true;
+        }
+        if !parse_key(inout r) {
+            return false;
+        }
+        let off = r.str_offset;
+        let len = r.str_length;
+        let id = intern(inout e, in r.text[off..wrapping_add(off, len)]);
+        if !parse_colon(inout r) {
+            return false;
+        }
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+        if kind == Entries::Declarations {
+            if !stream_tagged(inout r, inout e, Tagged::Declaration) {
+                return false;
+            }
+            a = e.result;
+        } else {
+            if !stream_external(inout r, inout e, inout a, inout b) {
+                return false;
+            }
+        }
+        if !ids_insert(inout seen, id) {
+            return duplicate_identity(inout r, off, len);
+        }
+        entries.push(id);
+        entries.push(a);
+        if kind == Entries::Externals {
+            entries.push(b);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structs.
+
+// One field of a struct read off the stream, by its index in the struct's
+// field list; the value words go to `a` and `b`.
+fn stream_interface_field(
+    inout r: Reader,
+    inout e: Enc,
+    fi: u64,
+    inout a: u64,
+    inout b: u64
+) -> bool {
+    if fi == Field::Schema || fi == Field::Semantics {
+        if !stream_unsigned(inout r, inout e, U32_MAX, in "u32") {
+            return false;
+        }
+        a = e.result;
+    } else if fi == Field::Exports {
+        if !stream_map(inout r, inout e, Entries::Declarations, inout a, inout b) {
+            return false;
+        }
+    } else {
+        if !stream_map(inout r, inout e, Entries::Externals, inout a, inout b) {
+            return false;
+        }
+    }
+    true
+}
+
+// `ExternalType`: arity and mode, as a struct off the stream. `a` is the
+// arity and `b` the mode.
+fn stream_external(inout r: Reader, inout e: Enc, inout a: u64, inout b: u64) -> bool {
+    let c = parse_whitespace(inout r);
+    if c == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    if c == LEFT_BRACE {
+        if !enter(inout r) {
+            return false;
+        }
+        r.index = wrapping_add(r.index, 1);
+        let ok = external_map(inout r, inout e, inout a, inout b);
+        return map_frame_end(inout r, ok);
+    }
+    if c == LEFT_BRACKET {
+        if !enter(inout r) {
+            return false;
+        }
+        r.index = wrapping_add(r.index, 1);
+        let ok = external_seq(inout r, inout e, inout a, inout b);
+        return seq_frame_end(inout r, ok);
+    }
+    peek_invalid_type(inout r, in EXTERNAL_EXPECTING)
+}
+
+fn external_field(inout r: Reader, inout e: Enc, fi: u64, inout value: u64) -> bool {
+    if fi == 0 {
+        if !stream_unsigned(inout r, inout e, wrapping_sub(0, 1), in "usize") {
+            return false;
+        }
+    } else {
+        if !stream_mode(inout r, inout e) {
+            return false;
+        }
+    }
+    value = e.result;
+    true
+}
+
+fn external_map(inout r: Reader, inout e: Enc, inout a: u64, inout b: u64) -> bool {
+    let mut first = true;
+    let mut seen_arity = false;
+    let mut seen_mode = false;
+    loop {
+        let more = map_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            break;
+        }
+        if !parse_key(inout r) {
+            return false;
+        }
+        let fi = name_index(in EXTERNAL_FIELDS, in r, r.str_offset, r.str_length);
+        if fi >= 2 {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_unknown(inout m, in "field", in r, r.str_offset, r.str_length, in EXTERNAL_FIELDS);
+            return custom(inout r, in m.as_slice());
+        }
+        if (fi == 0 && seen_arity) || (fi == 1 && seen_mode) {
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_name(inout name, in EXTERNAL_FIELDS, fi);
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, in "duplicate field ");
+            put_backticked(inout m, in name.as_slice());
+            return custom(inout r, in m.as_slice());
+        }
+        if !parse_colon(inout r) {
+            return false;
+        }
+        let mut value: u64 = 0;
+        if !external_field(inout r, inout e, fi, inout value) {
+            return false;
+        }
+        if fi == 0 {
+            a = value;
+            seen_arity = true;
+        } else {
+            b = value;
+            seen_mode = true;
+        }
+    }
+    if !seen_arity {
+        return missing_field(inout r, in "arity");
+    }
+    if !seen_mode {
+        return missing_field(inout r, in "mode");
+    }
+    true
+}
+
+fn external_seq(inout r: Reader, inout e: Enc, inout a: u64, inout b: u64) -> bool {
+    let mut first = true;
+    for fi in 0..2 {
+        let more = seq_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout expected, in EXTERNAL_EXPECTING);
+            put(inout expected, in " with 2 elements");
+            return invalid_length(inout r, fi, in expected);
+        }
+        let mut value: u64 = 0;
+        if !external_field(inout r, inout e, fi, inout value) {
+            return false;
+        }
+        if fi == 0 {
+            a = value;
+        } else {
+            b = value;
+        }
+    }
+    true
+}
+
+// The interface off the stream: `from_slice::<Interface>`; the offset of its
+// node is `e.result`.
+pub fn decode_interface(inout r: Reader, inout e: Enc) -> bool {
+    let c = parse_whitespace(inout r);
+    if c == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut present: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..4 {
+        slots.push(0);
+        slots.push(0);
+        present.push(0);
+    }
+    if c == LEFT_BRACE {
+        if !enter(inout r) {
+            return false;
+        }
+        r.index = wrapping_add(r.index, 1);
+        let ok = interface_map(inout r, inout e, inout slots, inout present);
+        if !map_frame_end(inout r, ok) {
+            return false;
+        }
+    } else if c == LEFT_BRACKET {
+        if !enter(inout r) {
+            return false;
+        }
+        r.index = wrapping_add(r.index, 1);
+        let ok = interface_seq(inout r, inout e, inout slots);
+        if !seq_frame_end(inout r, ok) {
+            return false;
+        }
+    } else {
+        if !peek_invalid_type(inout r, in INTERFACE_EXPECTING) {
+            return false;
+        }
+    }
+    if !read_end(inout r) {
+        return false;
+    }
+    build_interface(inout e, in slots);
+    true
+}
+
+fn slot_word(in slots: ChunkSeq[u64], fi: u64, k: u64) -> u64 {
+    word_at(in slots, wrapping_add(wrapping_mul(fi, 2), k))
+}
+
+fn interface_map(
+    inout r: Reader,
+    inout e: Enc,
+    inout slots: ChunkSeq[u64],
+    inout present: ChunkSeq[u64]
+) -> bool {
+    let mut first = true;
+    loop {
+        let more = map_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            break;
+        }
+        if !parse_key(inout r) {
+            return false;
+        }
+        let off = r.str_offset;
+        let len = r.str_length;
+        let fi = name_index(in INTERFACE_FIELDS, in r, off, len);
+        if fi >= 4 {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_unknown(inout m, in "field", in r, off, len, in INTERFACE_FIELDS);
+            return custom(inout r, in m.as_slice());
+        }
+        if word_at(in present, fi) == 1 {
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_name(inout name, in INTERFACE_FIELDS, fi);
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, in "duplicate field ");
+            put_backticked(inout m, in name.as_slice());
+            return custom(inout r, in m.as_slice());
+        }
+        if !parse_colon(inout r) {
+            return false;
+        }
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+        if !stream_interface_field(inout r, inout e, fi, inout a, inout b) {
+            return false;
+        }
+        let _ = slots.try_set(wrapping_mul(fi, 2), a);
+        let _ = slots.try_set(wrapping_add(wrapping_mul(fi, 2), 1), b);
+        let _ = present.try_set(fi, 1);
+    }
+    for fi in 0..4 {
+        if word_at(in present, fi) == 0 {
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_name(inout name, in INTERFACE_FIELDS, fi);
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, in "missing field ");
+            put_backticked(inout m, in name.as_slice());
+            return custom(inout r, in m.as_slice());
+        }
+    }
+    true
+}
+
+fn interface_seq(inout r: Reader, inout e: Enc, inout slots: ChunkSeq[u64]) -> bool {
+    let mut first = true;
+    for fi in 0..4 {
+        let more = seq_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout expected, in INTERFACE_EXPECTING);
+            put(inout expected, in " with 4 elements");
+            return invalid_length(inout r, fi, in expected);
+        }
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+        if !stream_interface_field(inout r, inout e, fi, inout a, inout b) {
+            return false;
+        }
+        let _ = slots.try_set(wrapping_mul(fi, 2), a);
+        let _ = slots.try_set(wrapping_add(wrapping_mul(fi, 2), 1), b);
+    }
+    true
+}
+
+// The Interface node: `[schema, semantics, m, (name, declaration) * m, k,
+// (name, arity, mode) * k]`.
+fn build_interface(inout e: Enc, in slots: ChunkSeq[u64]) {
+    let m = begin(in e);
+    w(inout e, slot_word(in slots, Field::Schema, 0));
+    w(inout e, slot_word(in slots, Field::Semantics, 0));
+    let exports = slot_word(in slots, Field::Exports, 1);
+    w(inout e, exports);
+    let at = slot_word(in slots, Field::Exports, 0);
+    for i in 0..exports {
+        let k = wrapping_add(at, wrapping_mul(i, EXPORT_WORDS));
+        s(inout e, word_at(in e.lists, k));
+        w(inout e, word_at(in e.lists, wrapping_add(k, 1)));
+    }
+    let externals = slot_word(in slots, Field::External, 1);
+    w(inout e, externals);
+    let from = slot_word(in slots, Field::External, 0);
+    for i in 0..externals {
+        let k = wrapping_add(from, wrapping_mul(i, EXTERNAL_WORDS));
+        s(inout e, word_at(in e.lists, k));
+        w(inout e, word_at(in e.lists, wrapping_add(k, 1)));
+        w(inout e, word_at(in e.lists, wrapping_add(k, 2)));
+    }
+    e.result = end(inout e, Class::Interface, m);
+}

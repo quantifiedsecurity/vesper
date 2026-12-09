@@ -1,0 +1,429 @@
+// Module content of @vesper/tool-semver: numbers and `deserialize_any` of
+// serde_json (src/de.rs) into serde's `Content` tape, which is what an
+// internally tagged enum buffers and what everything inside one is read from.
+use @vesper/serde::{Decoded, number_decode, number_pow5};
+use @vesper/tool-kit::byte_at;
+use self::reader::{
+    Kind, MAP_ENTRY_WORDS, NO_BYTE, Node, Num, Reader, byte, custom, eat, error, fix_position,
+    end_map_keep, end_seq_keep, map_has_next, next, parse_colon, parse_key, parse_str,
+    parse_whitespace, peek, peek_error, seq_has_next
+};
+
+const DIGIT_0: u64 = 48;
+const DIGIT_9: u64 = 57;
+const DOT: u64 = 46;
+const PLUS: u64 = 43;
+const MINUS: u64 = 45;
+const UPPER_E: u64 = 69;
+const LOWER_E: u64 = 101;
+const QUOTE: u64 = 34;
+const LEFT_BRACKET: u64 = 91;
+const LEFT_BRACE: u64 = 123;
+const LOWER_N: u64 = 110;
+const LOWER_T: u64 = 116;
+const LOWER_F: u64 = 102;
+const DECIMAL_BASE: u64 = 10;
+// `u64::MAX / 10` and `u64::MAX % 10`: serde_json's `overflow!`.
+const MAX_DIV_TEN: u64 = 1844674407370955161;
+const MAX_MOD_TEN: u64 = 5;
+// The sign bit of a binary64, and of an `i64`.
+const SIGN_BIT: u64 = 9223372036854775808;
+// The exponent field of a binary64 when all its bits are set: infinity.
+const EXPONENT_SHIFT: u64 = 52;
+const EXPONENT_MASK: u64 = 2047;
+
+const EOF_VALUE: Str = "EOF while parsing a value";
+const EXPECTED_IDENT: Str = "expected ident";
+const EXPECTED_VALUE: Str = "expected value";
+const INVALID_NUMBER: Str = "invalid number";
+const NUMBER_OUT_OF_RANGE: Str = "number out of range";
+const RECURSION_EXCEEDED: Str = "recursion limit exceeded";
+
+fn is_digit(b: u64) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+// `parse_ident`: the rest of `null`, `true` or `false`, positioned errors.
+pub fn parse_ident(inout r: Reader, in rest: Str) -> bool {
+    let expected = rest.as_bytes();
+    for i in 0..expected.len() {
+        let b = next(inout r);
+        if b == NO_BYTE {
+            return error(inout r, in EOF_VALUE);
+        }
+        if b != widen_u64(byte_at(in expected, i)) {
+            return error(inout r, in EXPECTED_IDENT);
+        }
+    }
+    true
+}
+
+// Whether the next serde_json `deserialize_any` of a `[` or `{` has depth
+// left: `check_recursion!`.
+pub fn enter(inout r: Reader) -> bool {
+    r.left = wrapping_sub(r.left, 1);
+    if r.left == 0 {
+        return peek_error(inout r, in RECURSION_EXCEEDED);
+    }
+    true
+}
+
+pub fn leave(inout r: Reader) {
+    r.left = wrapping_add(r.left, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Numbers.
+
+// The literal `r.data[start..r.index]` as a binary64 (its bits); `negative`
+// is applied by the caller. An infinite value is `number out of range`.
+fn float_bits(inout r: Reader, start: u64, negative: bool) -> bool {
+    let mut literal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if negative {
+        literal.push(wrapping_u8(MINUS));
+    }
+    for i in start..r.index {
+        literal.push(wrapping_u8(byte(in r, i)));
+    }
+    let pow5 = number_pow5();
+    let d = number_decode(in literal.as_slice(), in pow5.as_slice());
+    if (d.bits >> EXPONENT_SHIFT) & EXPONENT_MASK == EXPONENT_MASK {
+        return error(inout r, in NUMBER_OUT_OF_RANGE);
+    }
+    r.num_kind = Num::Float;
+    r.num_bits = d.bits;
+    true
+}
+
+// What follows the digits of a float's fraction: an optional exponent. The
+// literal started at `start`.
+fn parse_exponent(inout r: Reader, start: u64, negative: bool) -> bool {
+    eat(inout r);
+    let sign = peek(in r);
+    if sign == PLUS || sign == MINUS {
+        eat(inout r);
+    }
+    let first = next(inout r);
+    if first == NO_BYTE {
+        return error(inout r, in EOF_VALUE);
+    }
+    if !is_digit(first) {
+        return error(inout r, in INVALID_NUMBER);
+    }
+    loop {
+        if !is_digit(peek(in r)) {
+            break;
+        }
+        eat(inout r);
+    }
+    float_bits(inout r, start, negative)
+}
+
+// After a `.`: at least one digit, then an optional exponent.
+fn parse_decimal(inout r: Reader, start: u64, negative: bool) -> bool {
+    eat(inout r);
+    let mut digits: u64 = 0;
+    loop {
+        if !is_digit(peek(in r)) {
+            break;
+        }
+        eat(inout r);
+        digits = wrapping_add(digits, 1);
+    }
+    if digits == 0 {
+        if peek(in r) != NO_BYTE {
+            return peek_error(inout r, in INVALID_NUMBER);
+        }
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    let b = peek(in r);
+    if b == LOWER_E || b == UPPER_E {
+        return parse_exponent(inout r, start, negative);
+    }
+    float_bits(inout r, start, negative)
+}
+
+// After the integer digits of a number that no longer fits a `u64`: the rest
+// of the digits, then a fraction or an exponent.
+fn parse_long_integer(inout r: Reader, start: u64, negative: bool) -> bool {
+    loop {
+        if !is_digit(peek(in r)) {
+            break;
+        }
+        eat(inout r);
+    }
+    let b = peek(in r);
+    if b == DOT {
+        return parse_decimal(inout r, start, negative);
+    }
+    if b == LOWER_E || b == UPPER_E {
+        return parse_exponent(inout r, start, negative);
+    }
+    float_bits(inout r, start, negative)
+}
+
+// `parse_number`: after the integer part, `significand`.
+fn parse_number(inout r: Reader, start: u64, negative: bool, significand: u64) -> bool {
+    let b = peek(in r);
+    if b == DOT {
+        return parse_decimal(inout r, start, negative);
+    }
+    if b == LOWER_E || b == UPPER_E {
+        return parse_exponent(inout r, start, negative);
+    }
+    if !negative {
+        r.num_kind = Num::Unsigned;
+        r.num_bits = significand;
+        return true;
+    }
+    // `(significand as i64).wrapping_neg()`: non-negative means `-0` or a
+    // magnitude above `i64::MIN`, which become floats.
+    let neg = wrapping_sub(0, significand);
+    if neg & SIGN_BIT == 0 {
+        return float_bits(inout r, start, negative);
+    }
+    r.num_kind = Num::Signed;
+    r.num_bits = neg;
+    true
+}
+
+// `parse_integer`: a number whose sign byte (if any) is eaten; `start` is
+// where its first digit is.
+pub fn parse_integer(inout r: Reader, negative: bool) -> bool {
+    let start = r.index;
+    let first = next(inout r);
+    if first == NO_BYTE {
+        return error(inout r, in EOF_VALUE);
+    }
+    if first == DIGIT_0 {
+        if is_digit(peek(in r)) {
+            return peek_error(inout r, in INVALID_NUMBER);
+        }
+        return parse_number(inout r, start, negative, 0);
+    }
+    if first > DIGIT_0 && first <= DIGIT_9 {
+        let mut significand = wrapping_sub(first, DIGIT_0);
+        loop {
+            let c = peek(in r);
+            if !is_digit(c) {
+                return parse_number(inout r, start, negative, significand);
+            }
+            let digit = wrapping_sub(c, DIGIT_0);
+            if significand >= MAX_DIV_TEN && (significand > MAX_DIV_TEN || digit > MAX_MOD_TEN) {
+                return parse_long_integer(inout r, start, negative);
+            }
+            eat(inout r);
+            significand = wrapping_add(wrapping_mul(significand, DECIMAL_BASE), digit);
+        }
+    }
+    error(inout r, in INVALID_NUMBER)
+}
+
+// ---------------------------------------------------------------------------
+// Content.
+
+pub fn push_node1(inout r: Reader, tag: u64) -> u64 {
+    let at = r.tape.len();
+    r.tape.push(tag);
+    at
+}
+
+pub fn push_node2(inout r: Reader, tag: u64, value: u64) -> u64 {
+    let at = r.tape.len();
+    r.tape.push(tag);
+    r.tape.push(value);
+    at
+}
+
+pub fn push_number(inout r: Reader) -> u64 {
+    let tag = if r.num_kind == Num::Unsigned {
+        Kind::Unsigned
+    } else if r.num_kind == Num::Signed {
+        Kind::Signed
+    } else {
+        Kind::Float
+    };
+    push_node2(inout r, tag, r.num_bits)
+}
+
+// A `[`'s elements into a Seq node (the bracket is eaten): `ContentVisitor::
+// visit_seq` over serde_json's `SeqAccess`.
+fn visit_seq(inout r: Reader) -> bool {
+    let mut children: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first = true;
+    loop {
+        let more = seq_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            break;
+        }
+        if !de_any(inout r) {
+            return false;
+        }
+        children.push(r.node);
+    }
+    let at = r.tape.len();
+    r.tape.push(Kind::Seq);
+    r.tape.push(children.len());
+    for i in 0..children.len() {
+        match children.try_get(i) {
+            Option::Some(c) => r.tape.push(c),
+            Option::None => (),
+        }
+    }
+    r.node = at;
+    true
+}
+
+// A `{`'s entries into a Map node (the brace is eaten).
+fn visit_map(inout r: Reader) -> bool {
+    let mut entries: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first = true;
+    loop {
+        let more = map_has_next(inout r, inout first);
+        if r.failed {
+            return false;
+        }
+        if !more {
+            break;
+        }
+        if !parse_key(inout r) {
+            return false;
+        }
+        let key_offset = r.str_offset;
+        let key_length = r.str_length;
+        if !parse_colon(inout r) {
+            return false;
+        }
+        if !de_any(inout r) {
+            return false;
+        }
+        entries.push(key_offset);
+        entries.push(key_length);
+        entries.push(r.node);
+    }
+    let at = r.tape.len();
+    r.tape.push(Kind::Map);
+    r.tape.push(wrapping_u64_div(entries.len()));
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
+            Option::Some(c) => r.tape.push(c),
+            Option::None => (),
+        }
+    }
+    r.node = at;
+    true
+}
+
+// Entries in a list of `MAP_ENTRY_WORDS` words each.
+fn wrapping_u64_div(words: u64) -> u64 {
+    let mut n: u64 = 0;
+    let mut left = words;
+    loop {
+        if left < MAP_ENTRY_WORDS {
+            break;
+        }
+        left = wrapping_sub(left, MAP_ENTRY_WORDS);
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+// `deserialize_any` into a Content node: `r.node` is its offset on success.
+// An error without a position gets one here, as serde_json does.
+pub fn de_any(inout r: Reader) -> bool {
+    let ok = de_any_inner(inout r);
+    if !ok {
+        fix_position(inout r);
+    }
+    ok
+}
+
+fn de_any_inner(inout r: Reader) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_VALUE);
+    }
+    if b == LOWER_N {
+        eat(inout r);
+        if !parse_ident(inout r, in "ull") {
+            return false;
+        }
+        r.node = push_node1(inout r, Kind::Unit);
+        return true;
+    }
+    if b == LOWER_T {
+        eat(inout r);
+        if !parse_ident(inout r, in "rue") {
+            return false;
+        }
+        r.node = push_node2(inout r, Kind::Bool, 1);
+        return true;
+    }
+    if b == LOWER_F {
+        eat(inout r);
+        if !parse_ident(inout r, in "alse") {
+            return false;
+        }
+        r.node = push_node2(inout r, Kind::Bool, 0);
+        return true;
+    }
+    if b == MINUS {
+        eat(inout r);
+        if !parse_integer(inout r, true) {
+            return false;
+        }
+        r.node = push_number(inout r);
+        return true;
+    }
+    if is_digit(b) {
+        if !parse_integer(inout r, false) {
+            return false;
+        }
+        r.node = push_number(inout r);
+        return true;
+    }
+    if b == QUOTE {
+        eat(inout r);
+        if !parse_str(inout r) {
+            return false;
+        }
+        let at = r.tape.len();
+        r.tape.push(Kind::Text);
+        r.tape.push(r.str_offset);
+        r.tape.push(r.str_length);
+        r.node = at;
+        return true;
+    }
+    if b == LEFT_BRACKET {
+        if !enter(inout r) {
+            return false;
+        }
+        eat(inout r);
+        let ok = visit_seq(inout r);
+        // The closing bracket is read even after a failure, as serde_json
+        // does: it moves the index the error is then positioned at.
+        let closed = end_seq_keep(inout r);
+        leave(inout r);
+        if !ok {
+            return false;
+        }
+        return closed;
+    }
+    if b == LEFT_BRACE {
+        if !enter(inout r) {
+            return false;
+        }
+        eat(inout r);
+        let ok = visit_map(inout r);
+        let closed = end_map_keep(inout r);
+        leave(inout r);
+        if !ok {
+            return false;
+        }
+        return closed;
+    }
+    peek_error(inout r, in EXPECTED_VALUE)
+}

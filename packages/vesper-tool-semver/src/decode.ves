@@ -1,0 +1,1289 @@
+// Module decode of @vesper/tool-semver: the derive(Deserialize) types of
+// crates/vesper-semver/src/lib.rs read from serde's `Content` (what
+// everything below an internally tagged enum is read from), with the
+// errors serde's `ContentDeserializer` and the derived visitors make, and
+// encoded as they are decoded (module enc).
+//
+// A value is decoded to `Enc::result`: the offset of its node, or the number
+// itself for a scalar. Every error here has no position (serde's
+// `Error::custom`); the caller positions it where serde_json does.
+use @vesper/tool-kit::{byte_at, push_decimal};
+use self::enc::{Class, Enc, abandon, begin, end, intern, s, w, word_at};
+use self::reader::{Kind, MAP_ENTRY_WORDS, Node, Reader, custom, split_position, text_is};
+use self::text::{
+    Ids, Order, ids_insert, ids_new, merge_sort, name_count, name_index, put, put_backticked,
+    put_name, put_one_of, put_text, put_unexpected, put_unknown
+};
+
+// serde's integer and sequence texts.
+const A_SEQUENCE: Str = "a sequence";
+const A_BOOLEAN: Str = "a boolean";
+const A_STRING: Str = "a string";
+pub const A_UNIQUE_MAP: Str = "a map without duplicate identities";
+pub const UNIT: Str = "unit";
+const STRING_OR_MAP: Str = "string or map";
+const SINGLE_KEY_MAP: Str = "map with a single key";
+pub const VARIANT_IDENTIFIER: Str = "variant identifier";
+pub const U32_MAX: u64 = 4294967295;
+const I64_MAX: u64 = 9223372036854775807;
+
+// The record types: structs and the struct variants of the tagged enums.
+pub enum Rec: _ {
+    Parameter,
+    Capability,
+    Effects,
+    Function,
+    External,
+    TyPrimitive,
+    TyI64Range,
+    TyU64Range,
+    TyParameter,
+    TyNamed,
+    TyTuple,
+    TyFunction,
+    TyUnsupported,
+    GenType,
+    GenRow,
+    ProjPaths,
+    FieldsPublic,
+    DeclFunction,
+    DeclStruct,
+    DeclEnum,
+    DeclEffect,
+    DeclUnsupported,
+    // A unit variant: no record.
+    NoRecord
+}
+
+// The internally tagged enums.
+pub enum Tagged: _ {
+    Type,
+    Generic,
+    Projection,
+    Fields,
+    Declaration
+}
+
+// The enums of unit variants.
+pub enum Unit: _ {
+    Mode,
+    Resumption,
+    Pass,
+    Primitive,
+    Grade
+}
+
+// The types of fields.
+enum Ft: _ {
+    Mode,
+    Resumption,
+    Pass,
+    Primitive,
+    Grade,
+    U32,
+    U64,
+    I64,
+    Usize,
+    Bool,
+    Text,
+    OptU64,
+    VecType,
+    VecGeneric,
+    VecParam,
+    VecCap,
+    SetUsize,
+    SetPaths,
+    MapType,
+    MapPayload,
+    MapFunction,
+    TypeV,
+    FunctionV,
+    EffectsV,
+    ProjectionV,
+    FieldsV
+}
+
+// What a list holds.
+enum Item: _ {
+    Type,
+    Param,
+    Cap,
+    Usize,
+    Path
+}
+
+// What a map's values are.
+enum Value: _ {
+    Type,
+    Payload,
+    Function
+}
+
+// ---------------------------------------------------------------------------
+// The schema: names and field types.
+
+fn rec_expecting(rec: u64) -> Str {
+    match rec {
+        Rec::Parameter => "struct Parameter",
+        Rec::Capability => "struct Capability",
+        Rec::Effects => "struct Effects",
+        Rec::Function => "struct Function",
+        Rec::External => "struct ExternalType",
+        Rec::TyPrimitive => "struct variant Type::Primitive",
+        Rec::TyI64Range => "struct variant Type::I64Range",
+        Rec::TyU64Range => "struct variant Type::U64Range",
+        Rec::TyParameter => "struct variant Type::Parameter",
+        Rec::TyNamed => "struct variant Type::Named",
+        Rec::TyTuple => "struct variant Type::Tuple",
+        Rec::TyFunction => "struct variant Type::Function",
+        Rec::TyUnsupported => "struct variant Type::Unsupported",
+        Rec::GenType => "struct variant Generic::Type",
+        Rec::GenRow => "struct variant Generic::Row",
+        Rec::ProjPaths => "struct variant Projection::Paths",
+        Rec::FieldsPublic => "struct variant Fields::Public",
+        Rec::DeclFunction => "struct variant Declaration::Function",
+        Rec::DeclStruct => "struct variant Declaration::Struct",
+        Rec::DeclEnum => "struct variant Declaration::Enum",
+        Rec::DeclEffect => "struct variant Declaration::Effect",
+        _ => "struct variant Declaration::Unsupported",
+    }
+}
+
+// The field names, in declaration order.
+pub fn rec_names(rec: u64) -> Str {
+    match rec {
+        Rec::Parameter => "pass|ty|projection",
+        Rec::Capability => "identity|effect|arguments|resumption|ceiling|grade_relation",
+        Rec::Effects => "capabilities|row_variables",
+        Rec::Function => "generics|mode|parameters|result|result_mode|effects",
+        Rec::External => "arity|mode",
+        Rec::TyPrimitive => "name",
+        Rec::TyI64Range => "min|max",
+        Rec::TyU64Range => "min|max",
+        Rec::TyParameter => "index",
+        Rec::TyNamed => "name|arguments",
+        Rec::TyTuple => "elements",
+        Rec::TyFunction => "signature",
+        Rec::TyUnsupported => "description",
+        Rec::GenType => "bound",
+        Rec::GenRow => "minimum_resumption",
+        Rec::ProjPaths => "paths",
+        Rec::FieldsPublic => "fields",
+        Rec::DeclFunction => "signature",
+        Rec::DeclStruct => "generics|mode|fields",
+        Rec::DeclEnum => "generics|mode|open|variants",
+        Rec::DeclEffect => "generics|sealed|resumption|operations",
+        _ => "description",
+    }
+}
+
+fn rec_ftype(rec: u64, i: u64) -> u64 {
+    if rec == Rec::Parameter {
+        return if i == 0 {
+            Ft::Pass
+        } else if i == 1 {
+            Ft::TypeV
+        } else {
+            Ft::ProjectionV
+        };
+    }
+    if rec == Rec::Capability {
+        return if i == 0 || i == 1 {
+            Ft::Text
+        } else if i == 2 {
+            Ft::VecType
+        } else if i == 3 {
+            Ft::Resumption
+        } else if i == 4 {
+            Ft::OptU64
+        } else {
+            Ft::Grade
+        };
+    }
+    if rec == Rec::Effects {
+        return if i == 0 { Ft::VecCap } else { Ft::SetUsize };
+    }
+    if rec == Rec::Function {
+        return if i == 0 {
+            Ft::VecGeneric
+        } else if i == 1 || i == 4 {
+            Ft::Mode
+        } else if i == 2 {
+            Ft::VecParam
+        } else if i == 3 {
+            Ft::TypeV
+        } else {
+            Ft::EffectsV
+        };
+    }
+    if rec == Rec::External {
+        return if i == 0 { Ft::Usize } else { Ft::Mode };
+    }
+    if rec == Rec::TyPrimitive {
+        return Ft::Primitive;
+    }
+    if rec == Rec::TyI64Range {
+        return Ft::I64;
+    }
+    if rec == Rec::TyU64Range {
+        return Ft::U64;
+    }
+    if rec == Rec::TyParameter {
+        return Ft::Usize;
+    }
+    if rec == Rec::TyNamed {
+        return if i == 0 { Ft::Text } else { Ft::VecType };
+    }
+    if rec == Rec::TyTuple {
+        return Ft::VecType;
+    }
+    if rec == Rec::TyFunction || rec == Rec::DeclFunction {
+        return Ft::FunctionV;
+    }
+    if rec == Rec::TyUnsupported || rec == Rec::DeclUnsupported {
+        return Ft::Text;
+    }
+    if rec == Rec::GenType {
+        return Ft::Mode;
+    }
+    if rec == Rec::GenRow {
+        return Ft::Resumption;
+    }
+    if rec == Rec::ProjPaths {
+        return Ft::SetPaths;
+    }
+    if rec == Rec::FieldsPublic {
+        return Ft::MapType;
+    }
+    if rec == Rec::DeclStruct {
+        return if i == 0 {
+            Ft::VecGeneric
+        } else if i == 1 {
+            Ft::Mode
+        } else {
+            Ft::FieldsV
+        };
+    }
+    if rec == Rec::DeclEnum {
+        return if i == 0 {
+            Ft::VecGeneric
+        } else if i == 1 {
+            Ft::Mode
+        } else if i == 2 {
+            Ft::Bool
+        } else {
+            Ft::MapPayload
+        };
+    }
+    // DeclEffect
+    if i == 0 {
+        Ft::VecGeneric
+    } else if i == 1 {
+        Ft::Bool
+    } else if i == 2 {
+        Ft::Resumption
+    } else {
+        Ft::MapFunction
+    }
+}
+
+// Fields with `#[serde(default)]`: the last two of a capability.
+fn rec_defaulted(rec: u64, i: u64) -> bool {
+    rec == Rec::Capability && i >= 4
+}
+
+pub fn tag_name(t: u64) -> Str {
+    match t {
+        Tagged::Type => "kind",
+        Tagged::Generic => "kind",
+        Tagged::Projection => "selection",
+        Tagged::Fields => "visibility",
+        _ => "declaration",
+    }
+}
+
+pub fn tag_expecting(t: u64) -> Str {
+    match t {
+        Tagged::Type => "internally tagged enum Type",
+        Tagged::Generic => "internally tagged enum Generic",
+        Tagged::Projection => "internally tagged enum Projection",
+        Tagged::Fields => "internally tagged enum Fields",
+        _ => "internally tagged enum Declaration",
+    }
+}
+
+pub fn tag_variants(t: u64) -> Str {
+    match t {
+        Tagged::Type => "primitive|i64_range|u64_range|parameter|named|tuple|function|unsupported",
+        Tagged::Generic => "type|row",
+        Tagged::Projection => "all|paths",
+        Tagged::Fields => "closed|public",
+        _ => "function|struct|enum|effect|unsupported",
+    }
+}
+
+pub fn tag_variant_rec(t: u64, v: u64) -> u64 {
+    if t == Tagged::Type {
+        return wrapping_add(Rec::TyPrimitive, v);
+    }
+    if t == Tagged::Generic {
+        return wrapping_add(Rec::GenType, v);
+    }
+    if t == Tagged::Projection {
+        return if v == 0 {
+            Rec::NoRecord
+        } else {
+            Rec::ProjPaths
+        };
+    }
+    if t == Tagged::Fields {
+        return if v == 0 {
+            Rec::NoRecord
+        } else {
+            Rec::FieldsPublic
+        };
+    }
+    wrapping_add(Rec::DeclFunction, v)
+}
+
+pub fn unit_names(u: u64) -> Str {
+    match u {
+        Unit::Mode => "copy|affine|linear",
+        Unit::Resumption => "affine|linear",
+        Unit::Pass => "in|inout|sink",
+        Unit::Primitive => "unit|never|bool|u8|u32|u64|i64|f64|string",
+        _ => "upper_bound|exact",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content and errors.
+
+fn kind_of(in r: Reader, n: u64) -> u64 {
+    word_at(in r.tape, n)
+}
+
+fn value_of(in r: Reader, n: u64) -> u64 {
+    word_at(in r.tape, wrapping_add(n, Node::Value))
+}
+
+fn seq_len(in r: Reader, n: u64) -> u64 {
+    word_at(in r.tape, wrapping_add(n, Node::Count))
+}
+
+fn seq_item(in r: Reader, n: u64, i: u64) -> u64 {
+    word_at(in r.tape, wrapping_add(wrapping_add(n, Node::SeqFirst), i))
+}
+
+fn map_len(in r: Reader, n: u64) -> u64 {
+    word_at(in r.tape, wrapping_add(n, Node::Count))
+}
+
+fn entry_at(n: u64, i: u64) -> u64 {
+    wrapping_add(wrapping_add(n, Node::MapFirst), wrapping_mul(i, MAP_ENTRY_WORDS))
+}
+
+fn key_off(in r: Reader, n: u64, i: u64) -> u64 {
+    word_at(in r.tape, entry_at(n, i))
+}
+
+fn key_len(in r: Reader, n: u64, i: u64) -> u64 {
+    word_at(in r.tape, wrapping_add(entry_at(n, i), 1))
+}
+
+fn entry_value(in r: Reader, n: u64, i: u64) -> u64 {
+    word_at(in r.tape, wrapping_add(entry_at(n, i), 2))
+}
+
+pub fn invalid_type(inout r: Reader, n: u64, in expected: Str) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, in "invalid type: ");
+    put_unexpected(inout m, in r, n);
+    put(inout m, in ", expected ");
+    put(inout m, in expected);
+    custom(inout r, in m.as_slice())
+}
+
+// `invalid value: integer `v`, expected <expected>`: a number out of range.
+pub fn invalid_integer(inout r: Reader, n: u64, in expected: Str) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, in "invalid value: ");
+    put_unexpected(inout m, in r, n);
+    put(inout m, in ", expected ");
+    put(inout m, in expected);
+    custom(inout r, in m.as_slice())
+}
+
+pub fn missing_field(inout r: Reader, in name: Str) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, in "missing field ");
+    put_backticked(inout m, in name.as_bytes());
+    custom(inout r, in m.as_slice())
+}
+
+pub fn duplicate_field(inout r: Reader, in name: Str) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, in "duplicate field ");
+    put_backticked(inout m, in name.as_bytes());
+    custom(inout r, in m.as_slice())
+}
+
+pub fn invalid_length(inout r: Reader, len: u64, in expected: ChunkSeq[u8]) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, in "invalid length ");
+    push_decimal(inout m, len);
+    put(inout m, in ", expected ");
+    m.extend(in expected.as_slice());
+    custom(inout r, in m.as_slice())
+}
+
+// ---------------------------------------------------------------------------
+// Scalars.
+
+// A `u32`, `u64` or `usize` (named by `name`, at most `max`).
+fn dec_unsigned(inout r: Reader, inout e: Enc, n: u64, max: u64, in name: Str) -> bool {
+    let kind = kind_of(in r, n);
+    if kind == Kind::Unsigned {
+        let v = value_of(in r, n);
+        if v > max {
+            return invalid_integer(inout r, n, in name);
+        }
+        e.result = v;
+        return true;
+    }
+    if kind == Kind::Signed {
+        return invalid_integer(inout r, n, in name);
+    }
+    invalid_type(inout r, n, in name)
+}
+
+fn dec_i64(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    let kind = kind_of(in r, n);
+    if kind == Kind::Unsigned {
+        let v = value_of(in r, n);
+        if v > I64_MAX {
+            return invalid_integer(inout r, n, in "i64");
+        }
+        e.result = v;
+        return true;
+    }
+    if kind == Kind::Signed {
+        e.result = value_of(in r, n);
+        return true;
+    }
+    invalid_type(inout r, n, in "i64")
+}
+
+fn dec_bool(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    if kind_of(in r, n) == Kind::Bool {
+        e.result = value_of(in r, n);
+        return true;
+    }
+    invalid_type(inout r, n, in A_BOOLEAN)
+}
+
+// A `String`: its interned id.
+fn dec_text(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    if kind_of(in r, n) == Kind::Text {
+        let off = word_at(in r.tape, wrapping_add(n, Node::TextOffset));
+        let len = word_at(in r.tape, wrapping_add(n, Node::TextLength));
+        e.result = intern(inout e, in r.text[off..wrapping_add(off, len)]);
+        return true;
+    }
+    invalid_type(inout r, n, in A_STRING)
+}
+
+// An `Option<u64>`: `result` is whether there is a value, `value` the value.
+fn dec_opt_u64(
+    inout r: Reader,
+    inout e: Enc,
+    n: u64,
+    inout present: u64,
+    inout value: u64
+) -> bool {
+    if kind_of(in r, n) == Kind::Unit {
+        present = 0;
+        value = 0;
+        return true;
+    }
+    if !dec_unsigned(inout r, inout e, n, wrapping_sub(0, 1), in "u64") {
+        return false;
+    }
+    present = 1;
+    value = e.result;
+    true
+}
+
+// An enum of unit variants, as a string or a map of one entry with a null
+// value (`ContentDeserializer::deserialize_enum` and `unit_variant`): the
+// variant's index.
+fn dec_unit_enum(inout r: Reader, inout e: Enc, n: u64, u: u64) -> bool {
+    let names = unit_names(u);
+    let kind = kind_of(in r, n);
+    let mut off: u64 = 0;
+    let mut len: u64 = 0;
+    let mut payload: u64 = 0;
+    let mut has_payload = false;
+    if kind == Kind::Text {
+        off = word_at(in r.tape, wrapping_add(n, Node::TextOffset));
+        len = word_at(in r.tape, wrapping_add(n, Node::TextLength));
+    } else if kind == Kind::Map {
+        if map_len(in r, n) != 1 {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, in "invalid value: map, expected ");
+            put(inout m, in SINGLE_KEY_MAP);
+            return custom(inout r, in m.as_slice());
+        }
+        off = key_off(in r, n, 0);
+        len = key_len(in r, n, 0);
+        payload = entry_value(in r, n, 0);
+        has_payload = true;
+    } else {
+        return invalid_type(inout r, n, in STRING_OR_MAP);
+    }
+    let index = name_index(in names, in r, off, len);
+    if index >= name_count(in names) {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_unknown(inout m, in "variant", in r, off, len, in names);
+        return custom(inout r, in m.as_slice());
+    }
+    if has_payload && kind_of(in r, payload) != Kind::Unit {
+        return invalid_type_of(inout r, payload, in UNIT);
+    }
+    e.result = index;
+    true
+}
+
+fn invalid_type_of(inout r: Reader, n: u64, in expected: Str) -> bool {
+    invalid_type(inout r, n, in expected)
+}
+
+// ---------------------------------------------------------------------------
+// Lists and maps.
+
+// A `[...]` of `ik` items: the items' words are appended to `e.lists` (one
+// word per item, two for a generic) and `start`/`count` say where. A set
+// (`sorted`) is sorted and has its repeats dropped first.
+fn dec_list(
+    inout r: Reader,
+    inout e: Enc,
+    n: u64,
+    ik: u64,
+    sorted: bool,
+    inout start: u64,
+    inout count: u64
+) -> bool {
+    if kind_of(in r, n) != Kind::Seq {
+        return invalid_type(inout r, n, in A_SEQUENCE);
+    }
+    let len = seq_len(in r, n);
+    let mut items: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..len {
+        let item = seq_item(in r, n, i);
+        if ik == Item::Type {
+            if !dec_type(inout r, inout e, item) {
+                return false;
+            }
+            items.push(e.result);
+        } else if ik == Item::Param {
+            if !dec_record(inout r, inout e, item, Rec::Parameter) {
+                return false;
+            }
+            items.push(e.result);
+        } else if ik == Item::Cap {
+            if !dec_record(inout r, inout e, item, Rec::Capability) {
+                return false;
+            }
+            items.push(e.result);
+        } else if ik == Item::Usize {
+            if !dec_unsigned(inout r, inout e, item, wrapping_sub(0, 1), in "usize") {
+                return false;
+            }
+            items.push(e.result);
+        } else {
+            if !dec_path(inout r, inout e, item) {
+                return false;
+            }
+            items.push(e.result);
+        }
+    }
+    start = e.lists.len();
+    if sorted {
+        let order = if ik == Item::Usize {
+            Order::Number
+        } else {
+            Order::Path
+        };
+        merge_sort(in e, inout items, 1, order);
+        let mut last: u64 = 0;
+        let mut have = false;
+        for i in 0..items.len() {
+            let v = word_at(in items, i);
+            if !have || v != last {
+                e.lists.push(v);
+                last = v;
+                have = true;
+            }
+        }
+        count = wrapping_sub(e.lists.len(), start);
+        return true;
+    }
+    for i in 0..items.len() {
+        e.lists.push(word_at(in items, i));
+    }
+    count = len;
+    true
+}
+
+// A `Vec<String>` of a projection path: a Path node.
+fn dec_path(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    if kind_of(in r, n) != Kind::Seq {
+        return invalid_type(inout r, n, in A_SEQUENCE);
+    }
+    let len = seq_len(in r, n);
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..len {
+        if !dec_text(inout r, inout e, seq_item(in r, n, i)) {
+            return false;
+        }
+        ids.push(e.result);
+    }
+    let m = begin(in e);
+    w(inout e, len);
+    for i in 0..len {
+        s(inout e, word_at(in ids, i));
+    }
+    e.result = end(inout e, Class::Path, m);
+    true
+}
+
+// A `BTreeMap` read with `unique_map`: (name id, value node) pairs, sorted by
+// name, are appended to `e.lists`; `count` is the number of pairs.
+fn dec_map(
+    inout r: Reader,
+    inout e: Enc,
+    n: u64,
+    vk: u64,
+    inout start: u64,
+    inout count: u64
+) -> bool {
+    if kind_of(in r, n) != Kind::Map {
+        return invalid_type(inout r, n, in A_UNIQUE_MAP);
+    }
+    let len = map_len(in r, n);
+    let mut pairs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut seen = ids_new();
+    for i in 0..len {
+        let off = key_off(in r, n, i);
+        let klen = key_len(in r, n, i);
+        let id = intern(inout e, in r.text[off..wrapping_add(off, klen)]);
+        let value = entry_value(in r, n, i);
+        if vk == Value::Type {
+            if !dec_type(inout r, inout e, value) {
+                return false;
+            }
+        } else if vk == Value::Payload {
+            if !dec_payload(inout r, inout e, value) {
+                return false;
+            }
+        } else {
+            if !dec_record(inout r, inout e, value, Rec::Function) {
+                return false;
+            }
+        }
+        if !ids_insert(inout seen, id) {
+            return duplicate_identity(inout r, off, klen);
+        }
+        pairs.push(id);
+        pairs.push(e.result);
+    }
+    merge_sort(in e, inout pairs, 2, Order::StringId);
+    start = e.lists.len();
+    for i in 0..pairs.len() {
+        e.lists.push(word_at(in pairs, i));
+    }
+    count = len;
+    true
+}
+
+// `duplicate identity: <key>`; a key that ends in ` at line L column C` makes
+// serde_json read that as the error's position.
+pub fn duplicate_identity(inout r: Reader, off: u64, len: u64) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, in "duplicate identity: ");
+    put_text(inout m, in r, off, len);
+    custom(inout r, in m.as_slice());
+    split_position(inout r);
+    false
+}
+
+// A `Vec<Type>` of an enum variant: a Payload node `[m, type * m]`.
+fn dec_payload(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    let mut start: u64 = 0;
+    let mut count: u64 = 0;
+    if !dec_list(inout r, inout e, n, Item::Type, false, inout start, inout count) {
+        return false;
+    }
+    let m = begin(in e);
+    w(inout e, count);
+    for i in 0..count {
+        w(inout e, word_at(in e.lists, wrapping_add(start, i)));
+    }
+    e.result = end(inout e, Class::Payload, m);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Tagged enums.
+
+// The variant of a tag read from content: a name, or a variant index
+// (`__FieldVisitor::visit_u64`).
+fn dec_tag(inout r: Reader, inout e: Enc, n: u64, t: u64) -> bool {
+    let names = tag_variants(t);
+    let kind = kind_of(in r, n);
+    if kind == Kind::Text {
+        let off = word_at(in r.tape, wrapping_add(n, Node::TextOffset));
+        let len = word_at(in r.tape, wrapping_add(n, Node::TextLength));
+        let index = name_index(in names, in r, off, len);
+        if index >= name_count(in names) {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_unknown(inout m, in "variant", in r, off, len, in names);
+            return custom(inout r, in m.as_slice());
+        }
+        e.result = index;
+        return true;
+    }
+    if kind == Kind::Unsigned {
+        let v = value_of(in r, n);
+        if v >= name_count(in names) {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, in "invalid value: integer `");
+            push_decimal(inout m, v);
+            put(inout m, in "`, expected variant index 0 <= i < ");
+            push_decimal(inout m, name_count(in names));
+            return custom(inout r, in m.as_slice());
+        }
+        e.result = v;
+        return true;
+    }
+    invalid_type(inout r, n, in VARIANT_IDENTIFIER)
+}
+
+// Decode a tagged enum from content node `n`, as `TaggedContentVisitor`
+// reads it from a map or a sequence, then the variant from what is left.
+// `e.result` is the node.
+fn dec_tagged(inout r: Reader, inout e: Enc, n: u64, t: u64) -> bool {
+    let kind = kind_of(in r, n);
+    let tag = tag_name(t);
+    let mut variant: u64 = 0;
+    let mut rest: u64 = 0;
+    if kind == Kind::Map {
+        let len = map_len(in r, n);
+        let mut tag_seen = false;
+        let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..len {
+            if text_is(in r, key_off(in r, n, i), key_len(in r, n, i), in tag) {
+                if tag_seen {
+                    return duplicate_field(inout r, in tag);
+                }
+                if !dec_tag(inout r, inout e, entry_value(in r, n, i), t) {
+                    return false;
+                }
+                variant = e.result;
+                tag_seen = true;
+            } else {
+                kept.push(key_off(in r, n, i));
+                kept.push(key_len(in r, n, i));
+                kept.push(entry_value(in r, n, i));
+            }
+        }
+        if !tag_seen {
+            return missing_field(inout r, in tag);
+        }
+        rest = r.tape.len();
+        r.tape.push(Kind::Map);
+        r.tape.push(len_of(kept.len()));
+        for i in 0..kept.len() {
+            r.tape.push(word_at(in kept, i));
+        }
+    } else if kind == Kind::Seq {
+        let len = seq_len(in r, n);
+        if len == 0 {
+            return missing_field(inout r, in tag);
+        }
+        if !dec_tag(inout r, inout e, seq_item(in r, n, 0), t) {
+            return false;
+        }
+        variant = e.result;
+        rest = r.tape.len();
+        r.tape.push(Kind::Seq);
+        r.tape.push(wrapping_sub(len, 1));
+        for i in 1..len {
+            r.tape.push(seq_item(in r, n, i));
+        }
+    } else {
+        return invalid_type(inout r, n, in tag_expecting(t));
+    }
+    finish_variant(inout r, inout e, t, variant, rest)
+}
+
+// The variant `variant` of tagged enum `t` from what is left of its content,
+// `rest` (a map or a sequence node without the tag).
+pub fn finish_variant(inout r: Reader, inout e: Enc, t: u64, variant: u64, rest: u64) -> bool {
+    let rec = tag_variant_rec(t, variant);
+    if rec == Rec::NoRecord {
+        // A unit variant ignores what is left, whatever it is.
+        let m = begin(in e);
+        w(inout e, 0);
+        e.result = end(inout e, tagged_class(t), m);
+        return true;
+    }
+    if !dec_record(inout r, inout e, rest, rec) {
+        return false;
+    }
+    true
+}
+
+// The number of entries in `words` of `MAP_ENTRY_WORDS` each.
+pub fn len_of(words: u64) -> u64 {
+    let mut n: u64 = 0;
+    let mut left = words;
+    loop {
+        if left < MAP_ENTRY_WORDS {
+            break;
+        }
+        left = wrapping_sub(left, MAP_ENTRY_WORDS);
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+fn tagged_class(t: u64) -> u64 {
+    match t {
+        Tagged::Type => Class::Type,
+        Tagged::Projection => Class::Projection,
+        Tagged::Fields => Class::Fields,
+        _ => Class::Declaration,
+    }
+}
+
+// A `Type`: its node.
+pub fn dec_type(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    dec_tagged(inout r, inout e, n, Tagged::Type)
+}
+
+// ---------------------------------------------------------------------------
+// Records.
+
+// The slots of a record: two words per field.
+fn slot(in slots: ChunkSeq[u64], fi: u64, k: u64) -> u64 {
+    word_at(in slots, wrapping_add(wrapping_mul(fi, 2), k))
+}
+
+fn set_slot(inout slots: ChunkSeq[u64], fi: u64, a: u64, b: u64) {
+    let _ = slots.try_set(wrapping_mul(fi, 2), a);
+    let _ = slots.try_set(wrapping_add(wrapping_mul(fi, 2), 1), b);
+}
+
+// Decode the value of a field of type `ft` into slot words `a` and `b`.
+fn dec_field(inout r: Reader, inout e: Enc, n: u64, ft: u64, inout a: u64, inout b: u64) -> bool {
+    if ft == Ft::Mode {
+        if !dec_unit_enum(inout r, inout e, n, Unit::Mode) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::Resumption {
+        if !dec_unit_enum(inout r, inout e, n, Unit::Resumption) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::Pass {
+        if !dec_unit_enum(inout r, inout e, n, Unit::Pass) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::Primitive {
+        if !dec_unit_enum(inout r, inout e, n, Unit::Primitive) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::Grade {
+        if !dec_unit_enum(inout r, inout e, n, Unit::Grade) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::U32 {
+        if !dec_unsigned(inout r, inout e, n, U32_MAX, in "u32") {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::U64 {
+        if !dec_unsigned(inout r, inout e, n, wrapping_sub(0, 1), in "u64") {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::Usize {
+        if !dec_unsigned(inout r, inout e, n, wrapping_sub(0, 1), in "usize") {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::I64 {
+        if !dec_i64(inout r, inout e, n) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::Bool {
+        if !dec_bool(inout r, inout e, n) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::Text {
+        if !dec_text(inout r, inout e, n) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::OptU64 {
+        if !dec_opt_u64(inout r, inout e, n, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::VecType {
+        if !dec_list(inout r, inout e, n, Item::Type, false, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::VecGeneric {
+        if !dec_generics(inout r, inout e, n, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::VecParam {
+        if !dec_list(inout r, inout e, n, Item::Param, false, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::VecCap {
+        if !dec_list(inout r, inout e, n, Item::Cap, false, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::SetUsize {
+        if !dec_list(inout r, inout e, n, Item::Usize, true, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::SetPaths {
+        if !dec_list(inout r, inout e, n, Item::Path, true, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::MapType {
+        if !dec_map(inout r, inout e, n, Value::Type, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::MapPayload {
+        if !dec_map(inout r, inout e, n, Value::Payload, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::MapFunction {
+        if !dec_map(inout r, inout e, n, Value::Function, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::TypeV {
+        if !dec_type(inout r, inout e, n) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::FunctionV {
+        if !dec_record(inout r, inout e, n, Rec::Function) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::EffectsV {
+        if !dec_record(inout r, inout e, n, Rec::Effects) {
+            return false;
+        }
+        a = e.result;
+    } else if ft == Ft::ProjectionV {
+        if !dec_tagged(inout r, inout e, n, Tagged::Projection) {
+            return false;
+        }
+        a = e.result;
+    } else {
+        if !dec_tagged(inout r, inout e, n, Tagged::Fields) {
+            return false;
+        }
+        a = e.result;
+    }
+    true
+}
+
+// A `Vec<Generic>`: the Generics node `[m, (kind, value) * m]`.
+fn dec_generics(inout r: Reader, inout e: Enc, n: u64, inout node: u64, inout unused: u64) -> bool {
+    if kind_of(in r, n) != Kind::Seq {
+        return invalid_type(inout r, n, in A_SEQUENCE);
+    }
+    let len = seq_len(in r, n);
+    let mut pairs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..len {
+        if !dec_tagged_generic(inout r, inout e, seq_item(in r, n, i), inout pairs) {
+            return false;
+        }
+    }
+    let m = begin(in e);
+    w(inout e, len);
+    for i in 0..pairs.len() {
+        w(inout e, word_at(in pairs, i));
+    }
+    node = end(inout e, Class::Generics, m);
+    true
+}
+
+// One `Generic`: its kind word (0 type, 1 row) and value word, pushed.
+fn dec_tagged_generic(inout r: Reader, inout e: Enc, n: u64, inout pairs: ChunkSeq[u64]) -> bool {
+    if !dec_tagged(inout r, inout e, n, Tagged::Generic) {
+        return false;
+    }
+    // `dec_tagged` leaves the record's words in `e.lists`: kind and value.
+    pairs.push(word_at(in e.lists, wrapping_sub(e.lists.len(), 2)));
+    pairs.push(word_at(in e.lists, wrapping_sub(e.lists.len(), 1)));
+    true
+}
+
+// A record from content node `n` (a map or, for a struct, a sequence).
+pub fn dec_record(inout r: Reader, inout e: Enc, n: u64, rec: u64) -> bool {
+    let names = rec_names(rec);
+    let nfields = name_count(in names);
+    let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut present: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..nfields {
+        slots.push(0);
+        slots.push(0);
+        present.push(0);
+    }
+    let kind = kind_of(in r, n);
+    if kind == Kind::Map {
+        let len = map_len(in r, n);
+        for i in 0..len {
+            let off = key_off(in r, n, i);
+            let klen = key_len(in r, n, i);
+            let fi = name_index(in names, in r, off, klen);
+            if fi >= nfields {
+                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_unknown(inout m, in "field", in r, off, klen, in names);
+                return custom(inout r, in m.as_slice());
+            }
+            if word_at(in present, fi) == 1 {
+                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout m, in "duplicate field ");
+                let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_name(inout name, in names, fi);
+                put_backticked(inout m, in name.as_slice());
+                return custom(inout r, in m.as_slice());
+            }
+            let mut a: u64 = 0;
+            let mut b: u64 = 0;
+            if !dec_field(
+                inout r,
+                inout e,
+                entry_value(in r, n, i),
+                rec_ftype(rec, fi),
+                inout a,
+                inout b
+            ) {
+                return false;
+            }
+            set_slot(inout slots, fi, a, b);
+            let _ = present.try_set(fi, 1);
+        }
+        for fi in 0..nfields {
+            if word_at(in present, fi) == 0 {
+                if !rec_defaulted(rec, fi) {
+                    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    put_name(inout name, in names, fi);
+                    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    put(inout m, in "missing field ");
+                    put_backticked(inout m, in name.as_slice());
+                    return custom(inout r, in m.as_slice());
+                }
+            }
+        }
+    } else if kind == Kind::Seq {
+        let len = seq_len(in r, n);
+        for fi in 0..nfields {
+            if fi < len {
+                let mut a: u64 = 0;
+                let mut b: u64 = 0;
+                if !dec_field(
+                    inout r,
+                    inout e,
+                    seq_item(in r, n, fi),
+                    rec_ftype(rec, fi),
+                    inout a,
+                    inout b
+                ) {
+                    return false;
+                }
+                set_slot(inout slots, fi, a, b);
+            } else if !rec_defaulted(rec, fi) {
+                let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout expected, in rec_expecting(rec));
+                put(inout expected, in " with ");
+                push_decimal(inout expected, nfields);
+                if nfields == 1 {
+                    put(inout expected, in " element");
+                } else {
+                    put(inout expected, in " elements");
+                }
+                return invalid_length(inout r, fi, in expected);
+            }
+        }
+        if len > nfields {
+            let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_decimal(inout expected, nfields);
+            if nfields == 1 {
+                put(inout expected, in " element in sequence");
+            } else {
+                put(inout expected, in " elements in sequence");
+            }
+            return invalid_length(inout r, len, in expected);
+        }
+    } else {
+        return invalid_type(inout r, n, in rec_expecting(rec));
+    }
+    build(inout e, rec, in slots)
+}
+
+// ---------------------------------------------------------------------------
+// Building the nodes (module enc).
+
+fn put_list(inout e: Enc, start: u64, count: u64) {
+    for i in 0..count {
+        w(inout e, word_at(in e.lists, wrapping_add(start, i)));
+    }
+}
+
+fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
+    let m = begin(in e);
+    if rec == Rec::Parameter {
+        w(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 0));
+        w(inout e, slot(in slots, 2, 0));
+        e.result = end(inout e, Class::Parameter, m);
+    } else if rec == Rec::Capability {
+        s(inout e, slot(in slots, 0, 0));
+        s(inout e, slot(in slots, 1, 0));
+        w(inout e, slot(in slots, 3, 0));
+        w(inout e, slot(in slots, 4, 0));
+        w(inout e, slot(in slots, 4, 1));
+        w(inout e, slot(in slots, 5, 0));
+        w(inout e, slot(in slots, 2, 1));
+        put_list(inout e, slot(in slots, 2, 0), slot(in slots, 2, 1));
+        e.result = end(inout e, Class::Capability, m);
+    } else if rec == Rec::Effects {
+        w(inout e, slot(in slots, 0, 1));
+        put_list(inout e, slot(in slots, 0, 0), slot(in slots, 0, 1));
+        w(inout e, slot(in slots, 1, 1));
+        put_list(inout e, slot(in slots, 1, 0), slot(in slots, 1, 1));
+        e.result = end(inout e, Class::Effects, m);
+    } else if rec == Rec::Function {
+        w(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 0));
+        w(inout e, slot(in slots, 3, 0));
+        w(inout e, slot(in slots, 4, 0));
+        w(inout e, slot(in slots, 5, 0));
+        w(inout e, slot(in slots, 2, 1));
+        put_list(inout e, slot(in slots, 2, 0), slot(in slots, 2, 1));
+        e.result = end(inout e, Class::Function, m);
+    } else if rec == Rec::TyPrimitive {
+        w(inout e, 0);
+        w(inout e, slot(in slots, 0, 0));
+        e.result = end(inout e, Class::Type, m);
+    } else if rec == Rec::TyI64Range || rec == Rec::TyU64Range {
+        w(inout e, if rec == Rec::TyI64Range { 1 } else { 2 });
+        w(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 0));
+        e.result = end(inout e, Class::Type, m);
+    } else if rec == Rec::TyParameter {
+        w(inout e, 3);
+        w(inout e, slot(in slots, 0, 0));
+        e.result = end(inout e, Class::Type, m);
+    } else if rec == Rec::TyNamed {
+        w(inout e, 4);
+        s(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 1));
+        put_list(inout e, slot(in slots, 1, 0), slot(in slots, 1, 1));
+        e.result = end(inout e, Class::Type, m);
+    } else if rec == Rec::TyTuple {
+        w(inout e, 5);
+        w(inout e, slot(in slots, 0, 1));
+        put_list(inout e, slot(in slots, 0, 0), slot(in slots, 0, 1));
+        e.result = end(inout e, Class::Type, m);
+    } else if rec == Rec::TyFunction {
+        w(inout e, 6);
+        w(inout e, slot(in slots, 0, 0));
+        e.result = end(inout e, Class::Type, m);
+    } else if rec == Rec::TyUnsupported {
+        w(inout e, 7);
+        s(inout e, slot(in slots, 0, 0));
+        e.result = end(inout e, Class::Type, m);
+    } else if rec == Rec::GenType || rec == Rec::GenRow {
+        // A generic is not a node: its kind and value words go to the end of
+        // `e.lists` for `dec_tagged_generic`.
+        abandon(inout e, m);
+        e.lists.push(if rec == Rec::GenType { 0 } else { 1 });
+        e.lists.push(slot(in slots, 0, 0));
+    } else if rec == Rec::ProjPaths {
+        w(inout e, 1);
+        w(inout e, slot(in slots, 0, 1));
+        put_list(inout e, slot(in slots, 0, 0), slot(in slots, 0, 1));
+        e.result = end(inout e, Class::Projection, m);
+    } else if rec == Rec::FieldsPublic {
+        w(inout e, 1);
+        w(inout e, slot(in slots, 0, 1));
+        for i in 0..slot(in slots, 0, 1) {
+            let at = wrapping_add(slot(in slots, 0, 0), wrapping_mul(i, 2));
+            s(inout e, word_at(in e.lists, at));
+            w(inout e, word_at(in e.lists, wrapping_add(at, 1)));
+        }
+        e.result = end(inout e, Class::Fields, m);
+    } else if rec == Rec::DeclFunction {
+        w(inout e, 0);
+        w(inout e, slot(in slots, 0, 0));
+        e.result = end(inout e, Class::Declaration, m);
+    } else if rec == Rec::DeclStruct {
+        w(inout e, 1);
+        w(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 0));
+        w(inout e, slot(in slots, 2, 0));
+        e.result = end(inout e, Class::Declaration, m);
+    } else if rec == Rec::DeclEnum {
+        w(inout e, 2);
+        w(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 0));
+        w(inout e, slot(in slots, 2, 0));
+        w(inout e, slot(in slots, 3, 1));
+        for i in 0..slot(in slots, 3, 1) {
+            let at = wrapping_add(slot(in slots, 3, 0), wrapping_mul(i, 2));
+            s(inout e, word_at(in e.lists, at));
+            w(inout e, word_at(in e.lists, wrapping_add(at, 1)));
+        }
+        e.result = end(inout e, Class::Declaration, m);
+    } else if rec == Rec::DeclEffect {
+        w(inout e, 3);
+        w(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 0));
+        w(inout e, slot(in slots, 2, 0));
+        w(inout e, slot(in slots, 3, 1));
+        for i in 0..slot(in slots, 3, 1) {
+            let at = wrapping_add(slot(in slots, 3, 0), wrapping_mul(i, 2));
+            s(inout e, word_at(in e.lists, at));
+            w(inout e, word_at(in e.lists, wrapping_add(at, 1)));
+        }
+        e.result = end(inout e, Class::Declaration, m);
+    } else if rec == Rec::DeclUnsupported {
+        w(inout e, 4);
+        s(inout e, slot(in slots, 0, 0));
+        e.result = end(inout e, Class::Declaration, m);
+    } else {
+        // External: not a node (module stream writes its words).
+        abandon(inout e, m);
+        e.result = slot(in slots, 0, 0);
+        e.lists.push(slot(in slots, 0, 0));
+        e.lists.push(slot(in slots, 1, 0));
+    }
+    true
+}

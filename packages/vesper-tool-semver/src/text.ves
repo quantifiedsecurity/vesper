@@ -1,0 +1,518 @@
+// Module text of @vesper/tool-semver: the text of serde's errors and a small
+// merge sort and id set the decoders share.
+use @vesper/serde::json_float::json_f64;
+use @vesper/tool-kit::{byte_at, hex_digit, push_decimal, push_hex};
+use self::enc::{Enc, string_compare, word_at};
+use self::reader::{Kind, Node, Reader};
+
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const BACKTICK: u8 = 96;
+const COMMA: u8 = 44;
+const SPACE: u8 = 32;
+const BAR: u8 = 124;
+const MINUS: u8 = 45;
+const DELETE: u8 = 127;
+const ESCAPE_N: u8 = 110;
+const ESCAPE_R: u8 = 114;
+const ESCAPE_T: u8 = 116;
+const ZERO: u8 = 48;
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const LOWER_U: u8 = 117;
+const NIBBLE_SHIFT: u64 = 4;
+const SIGN_BIT: u64 = 9223372036854775808;
+
+pub fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+pub fn put_text(inout m: ChunkSeq[u8], in r: Reader, off: u64, len: u64) {
+    for i in 0..len {
+        m.push(byte_at(in r.text.as_slice(), wrapping_add(off, i)));
+    }
+}
+
+pub fn put_backticked(inout m: ChunkSeq[u8], in s: Slice[u8]) {
+    m.push(BACKTICK);
+    m.extend(in s);
+    m.push(BACKTICK);
+}
+
+// A `Debug` string (`{:?}` of a `str`): quotes, with `\"`, `\\`, `\n`, `\r`,
+// `\t`, `\0` and `\u{..}` for the other control bytes. Printable non-ASCII is
+// written as is; Rust's table of non-printable and grapheme-extending
+// characters is not ported beyond `needs_unicode_escape`.
+pub fn put_debug(inout m: ChunkSeq[u8], in r: Reader, off: u64, len: u64) {
+    m.push(QUOTE);
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            break;
+        }
+        let b = byte_at(in r.text.as_slice(), wrapping_add(off, i));
+        if b == QUOTE || b == BACKSLASH {
+            m.push(BACKSLASH);
+            m.push(b);
+            i = wrapping_add(i, 1);
+        } else if b == LINE_FEED {
+            m.push(BACKSLASH);
+            m.push(ESCAPE_N);
+            i = wrapping_add(i, 1);
+        } else if b == CARRIAGE_RETURN {
+            m.push(BACKSLASH);
+            m.push(ESCAPE_R);
+            i = wrapping_add(i, 1);
+        } else if b == TAB {
+            m.push(BACKSLASH);
+            m.push(ESCAPE_T);
+            i = wrapping_add(i, 1);
+        } else if b == 0 {
+            m.push(BACKSLASH);
+            m.push(ZERO);
+            i = wrapping_add(i, 1);
+        } else if b < SPACE || b == DELETE {
+            push_unicode_escape(inout m, widen_u64(b));
+            i = wrapping_add(i, 1);
+        } else if b < 128 {
+            m.push(b);
+            i = wrapping_add(i, 1);
+        } else {
+            // A multi-byte character: decode it to test it.
+            let width = utf8_width(b);
+            let mut cp = utf8_first(b, width);
+            for k in 1..width {
+                let c = widen_u64(byte_at(
+                    in r.text.as_slice(),
+                    wrapping_add(wrapping_add(off, i), k)
+                ));
+                cp = (cp << 6) | (c & 63);
+            }
+            if needs_unicode_escape(cp) {
+                push_unicode_escape(inout m, cp);
+            } else {
+                for k in 0..width {
+                    m.push(byte_at(in r.text.as_slice(), wrapping_add(wrapping_add(off, i), k)));
+                }
+            }
+            i = wrapping_add(i, width);
+        }
+    }
+    m.push(QUOTE);
+}
+
+fn utf8_width(first: u8) -> u64 {
+    if first >= 240 {
+        4
+    } else if first >= 224 {
+        3
+    } else {
+        2
+    }
+}
+
+fn utf8_first(first: u8, width: u64) -> u64 {
+    let b = widen_u64(first);
+    if width == 4 {
+        b & 7
+    } else if width == 3 {
+        b & 15
+    } else {
+        b & 31
+    }
+}
+
+// The non-printable code points of Rust's `char::escape_debug` that are
+// common: C1 controls, the soft hyphen, zero-width and bidirectional
+// format controls, the line and paragraph separators, the byte order mark,
+// private use, and the interlinear annotation marks.
+fn needs_unicode_escape(cp: u64) -> bool {
+    (cp >= 128 && cp <= 159)
+        || cp == 173
+        || (cp >= 8203 && cp <= 8207)
+        || (cp >= 8232 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8303)
+        || cp == 65279
+        || (cp >= 57344 && cp <= 63743)
+        || (cp >= 65529 && cp <= 65531)
+}
+
+fn push_unicode_escape(inout m: ChunkSeq[u8], cp: u64) {
+    m.push(BACKSLASH);
+    m.push(LOWER_U);
+    m.push(LEFT_BRACE);
+    let mut digits: u64 = 1;
+    let mut rest = cp >> NIBBLE_SHIFT;
+    loop {
+        if rest == 0 {
+            break;
+        }
+        digits = wrapping_add(digits, 1);
+        rest = rest >> NIBBLE_SHIFT;
+    }
+    push_hex(inout m, cp, digits);
+    m.push(RIGHT_BRACE);
+}
+
+// `Unexpected` as serde_json prints it, for the content node `n`.
+pub fn put_unexpected(inout m: ChunkSeq[u8], in r: Reader, n: u64) {
+    let kind = word_at(in r.tape, n);
+    let value = word_at(in r.tape, wrapping_add(n, Node::Value));
+    if kind == Kind::Unit {
+        put(inout m, in "null");
+    } else if kind == Kind::Bool {
+        put(inout m, in "boolean ");
+        if value == 1 {
+            put_backticked(inout m, in "true".as_bytes());
+        } else {
+            put_backticked(inout m, in "false".as_bytes());
+        }
+    } else if kind == Kind::Unsigned {
+        put(inout m, in "integer ");
+        let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_decimal(inout digits, value);
+        put_backticked(inout m, in digits.as_slice());
+    } else if kind == Kind::Signed {
+        put(inout m, in "integer ");
+        let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        digits.push(MINUS);
+        push_decimal(inout digits, wrapping_sub(0, value));
+        put_backticked(inout m, in digits.as_slice());
+    } else if kind == Kind::Float {
+        put(inout m, in "floating point ");
+        let rendered = json_f64(value);
+        put_backticked(inout m, in rendered.as_slice());
+    } else if kind == Kind::Text {
+        put(inout m, in "string ");
+        put_debug(
+            inout m,
+            in r,
+            word_at(in r.tape, wrapping_add(n, Node::TextOffset)),
+            word_at(in r.tape, wrapping_add(n, Node::TextLength))
+        );
+    } else if kind == Kind::Seq {
+        put(inout m, in "sequence");
+    } else {
+        put(inout m, in "map");
+    }
+}
+
+// The name at index `i` of `names` (`a|b|c`): its byte range.
+fn name_range(in names: Str, i: u64, inout start: u64, inout end: u64) -> bool {
+    let bytes = names.as_bytes();
+    let mut index: u64 = 0;
+    let mut from: u64 = 0;
+    for k in 0..wrapping_add(bytes.len(), 1) {
+        if k == bytes.len() || byte_at(in bytes, k) == BAR {
+            if index == i {
+                start = from;
+                end = k;
+                return true;
+            }
+            index = wrapping_add(index, 1);
+            from = wrapping_add(k, 1);
+        }
+    }
+    false
+}
+
+pub fn name_count(in names: Str) -> u64 {
+    let bytes = names.as_bytes();
+    if bytes.len() == 0 {
+        return 0;
+    }
+    let mut n: u64 = 1;
+    for k in 0..bytes.len() {
+        if byte_at(in bytes, k) == BAR {
+            n = wrapping_add(n, 1);
+        }
+    }
+    n
+}
+
+pub fn put_name(inout m: ChunkSeq[u8], in names: Str, i: u64) {
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    if name_range(in names, i, inout start, inout end) {
+        let bytes = names.as_bytes();
+        for k in start..end {
+            m.push(byte_at(in bytes, k));
+        }
+    }
+}
+
+// The index of the name equal to the decoded string `off`/`len` of the
+// reader's text; the count when none is.
+pub fn name_index(in names: Str, in r: Reader, off: u64, len: u64) -> u64 {
+    let count = name_count(in names);
+    let bytes = names.as_bytes();
+    for i in 0..count {
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        if !name_range(in names, i, inout start, inout end) {
+            continue;
+        }
+        if wrapping_sub(end, start) != len {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..len {
+            if byte_at(in bytes, wrapping_add(start, k))
+                != byte_at(in r.text.as_slice(), wrapping_add(off, k))
+            {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return i;
+        }
+    }
+    count
+}
+
+// serde's `OneOf`: `a`, `a` or `b`, one of `a`, `b`, `c`.
+pub fn put_one_of(inout m: ChunkSeq[u8], in names: Str) {
+    let count = name_count(in names);
+    if count == 1 {
+        m.push(BACKTICK);
+        put_name(inout m, in names, 0);
+        m.push(BACKTICK);
+    } else if count == 2 {
+        m.push(BACKTICK);
+        put_name(inout m, in names, 0);
+        m.push(BACKTICK);
+        put(inout m, in " or ");
+        m.push(BACKTICK);
+        put_name(inout m, in names, 1);
+        m.push(BACKTICK);
+    } else {
+        put(inout m, in "one of ");
+        for i in 0..count {
+            if i > 0 {
+                m.push(COMMA);
+                m.push(SPACE);
+            }
+            m.push(BACKTICK);
+            put_name(inout m, in names, i);
+            m.push(BACKTICK);
+        }
+    }
+}
+
+// `unknown field `x`, expected ...` or `..., there are no fields`.
+pub fn put_unknown(
+    inout m: ChunkSeq[u8],
+    in what: Str,
+    in r: Reader,
+    off: u64,
+    len: u64,
+    in names: Str
+) {
+    put(inout m, in "unknown ");
+    put(inout m, in what);
+    put(inout m, in " ");
+    m.push(BACKTICK);
+    put_text(inout m, in r, off, len);
+    m.push(BACKTICK);
+    if name_count(in names) == 0 {
+        put(inout m, in ", there are no ");
+        put(inout m, in what);
+        put(inout m, in "s");
+    } else {
+        put(inout m, in ", expected ");
+        put_one_of(inout m, in names);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sorting.
+
+// How `merge_sort` orders the entries.
+pub enum Order: _ {
+    // By the string of the id in the first word.
+    StringId,
+    // By the number in the first word.
+    Number,
+    // By the path node at the offset in the first word: components by
+    // string order, then length.
+    Path
+}
+
+fn compare_entries(in e: Enc, order: u64, a: u64, b: u64) -> i64 {
+    if order == Order::StringId {
+        return string_compare(in e, a, b);
+    }
+    if order == Order::Number {
+        if a < b {
+            return -1;
+        }
+        if a > b {
+            return 1;
+        }
+        return 0;
+    }
+    // Path nodes: [length, ids...].
+    let al = word_at(in e.words, a);
+    let bl = word_at(in e.words, b);
+    let common = if al < bl { al } else { bl };
+    for i in 0..common {
+        let c = string_compare(
+            in e,
+            word_at(in e.words, wrapping_add(wrapping_add(a, 1), i)),
+            word_at(in e.words, wrapping_add(wrapping_add(b, 1), i))
+        );
+        if c != 0 {
+            return c;
+        }
+    }
+    if al < bl {
+        return -1;
+    }
+    if al > bl {
+        return 1;
+    }
+    0
+}
+
+// Stable bottom-up merge sort of `items`, `stride` words per entry, by the
+// first word of each under `order`.
+pub fn merge_sort(in e: Enc, inout items: ChunkSeq[u64], stride: u64, order: u64) {
+    let mut n: u64 = 0;
+    let mut counted: u64 = 0;
+    loop {
+        if counted >= items.len() {
+            break;
+        }
+        counted = wrapping_add(counted, stride);
+        n = wrapping_add(n, 1);
+    }
+    let mut scratch: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..items.len() {
+        scratch.push(0);
+    }
+    let mut width: u64 = 1;
+    loop {
+        if width >= n {
+            break;
+        }
+        let mut lo: u64 = 0;
+        loop {
+            if lo >= n {
+                break;
+            }
+            let mid_raw = wrapping_add(lo, width);
+            let mid = if mid_raw < n { mid_raw } else { n };
+            let hi_raw = wrapping_add(mid, width);
+            let hi = if hi_raw < n { hi_raw } else { n };
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            loop {
+                if k >= hi {
+                    break;
+                }
+                let take_a = if a >= mid {
+                    false
+                } else if b >= hi {
+                    true
+                } else {
+                    compare_entries(
+                        in e,
+                        order,
+                        word_at(in items, wrapping_mul(b, stride)),
+                        word_at(in items, wrapping_mul(a, stride))
+                    )
+                        >= 0
+                };
+                let from = if take_a { a } else { b };
+                for w in 0..stride {
+                    let _ = scratch.try_set(
+                        wrapping_add(wrapping_mul(k, stride), w),
+                        word_at(in items, wrapping_add(wrapping_mul(from, stride), w))
+                    );
+                }
+                if take_a {
+                    a = wrapping_add(a, 1);
+                } else {
+                    b = wrapping_add(b, 1);
+                }
+                k = wrapping_add(k, 1);
+            }
+            lo = hi;
+        }
+        for i in 0..items.len() {
+            let _ = items.try_set(i, word_at(in scratch, i));
+        }
+        width = wrapping_mul(width, 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Id sets.
+
+pub struct Ids {
+    table: ChunkSeq[u64],
+    used: u64
+}
+
+const IDS_START: u64 = 16;
+// A free slot; ids are stored plus one.
+const IDS_MIX: u64 = 11400714819323198485;
+
+pub fn ids_new() -> Ids {
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..IDS_START {
+        table.push(0);
+    }
+    Ids { table: table, used: 0 }
+}
+
+fn ids_grow(inout s: Ids) {
+    let size = wrapping_mul(s.table.len(), 2);
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..size {
+        table.push(0);
+    }
+    let mask = wrapping_sub(size, 1);
+    for k in 0..s.table.len() {
+        let slot = word_at(in s.table, k);
+        if slot == 0 {
+            continue;
+        }
+        let mut i = (wrapping_mul(wrapping_sub(slot, 1), IDS_MIX) >> 32) & mask;
+        loop {
+            if word_at(in table, i) == 0 {
+                break;
+            }
+            i = wrapping_add(i, 1) & mask;
+        }
+        let _ = table.try_set(i, slot);
+    }
+    s.table = table;
+}
+
+// Add `id`; false when it was in the set.
+pub fn ids_insert(inout s: Ids, id: u64) -> bool {
+    let mask = wrapping_sub(s.table.len(), 1);
+    let mut i = (wrapping_mul(id, IDS_MIX) >> 32) & mask;
+    loop {
+        let slot = word_at(in s.table, i);
+        if slot == 0 {
+            break;
+        }
+        if slot == wrapping_add(id, 1) {
+            return false;
+        }
+        i = wrapping_add(i, 1) & mask;
+    }
+    let _ = s.table.try_set(i, wrapping_add(id, 1));
+    s.used = wrapping_add(s.used, 1);
+    if wrapping_mul(s.used, 2) > s.table.len() {
+        ids_grow(inout s);
+    }
+    true
+}

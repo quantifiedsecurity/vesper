@@ -1,0 +1,825 @@
+// Module reader of @vesper/tool-semver: the part of serde_json 1.0.154 that
+// `serde_json::from_slice` runs over a slice (src/de.rs, src/read.rs), as far
+// as the interface schema of crates/vesper-semver reaches it. The functions
+// keep serde_json's order of reads, what each one consumes before it fails,
+// and which errors carry a line and column, because the error text and
+// position of a malformed file are part of the tool's output.
+//
+// Errors. `Reader::failed` says a function returned false; `message` is the
+// text. An error made by the reader itself has a position (`positioned`,
+// `line`, `column`); one made by the schema (serde's `Error::custom` family)
+// has none until `fix_position` gives it the position the reader is at.
+//
+// Positions follow `SliceRead::position_of_index`: the line is one plus the
+// line feeds before the index, the column the bytes since the last one.
+// `error` reports at the index (after the last byte read), `peek_error` at
+// the index plus one.
+use @vesper/tool-kit::{push_decimal, byte_at};
+
+// A byte that is not there: the end of the input.
+pub const NO_BYTE: u64 = 256;
+
+// serde_json's recursion limit: `remaining_depth` starts here.
+const RECURSION_LIMIT: u64 = 128;
+
+const TAB: u64 = 9;
+const LINE_FEED: u64 = 10;
+const CARRIAGE_RETURN: u64 = 13;
+const SPACE: u64 = 32;
+const QUOTE: u64 = 34;
+const PLUS: u64 = 43;
+const COMMA: u64 = 44;
+const MINUS: u64 = 45;
+const DOT: u64 = 46;
+const SLASH: u64 = 47;
+const DIGIT_0: u64 = 48;
+const DIGIT_9: u64 = 57;
+const COLON: u64 = 58;
+const UPPER_E: u64 = 69;
+const LEFT_BRACKET: u64 = 91;
+const BACKSLASH: u64 = 92;
+const RIGHT_BRACKET: u64 = 93;
+const LOWER_B: u64 = 98;
+const LOWER_E: u64 = 101;
+const LOWER_F: u64 = 102;
+const LOWER_N: u64 = 110;
+const LOWER_R: u64 = 114;
+const LOWER_T: u64 = 116;
+const LOWER_U: u64 = 117;
+const LEFT_BRACE: u64 = 123;
+const RIGHT_BRACE: u64 = 125;
+
+const FIRST_PRINTABLE: u64 = 32;
+const BACKSPACE: u64 = 8;
+const FORM_FEED: u64 = 12;
+
+// serde_json's `ErrorCode` texts.
+const EOF_LIST: Str = "EOF while parsing a list";
+const EOF_OBJECT: Str = "EOF while parsing an object";
+const EOF_STRING: Str = "EOF while parsing a string";
+const EOF_VALUE: Str = "EOF while parsing a value";
+const EXPECTED_COLON: Str = "expected `:`";
+const EXPECTED_LIST_COMMA_OR_END: Str = "expected `,` or `]`";
+const EXPECTED_OBJECT_COMMA_OR_END: Str = "expected `,` or `}`";
+const EXPECTED_IDENT: Str = "expected ident";
+const EXPECTED_VALUE: Str = "expected value";
+const INVALID_ESCAPE: Str = "invalid escape";
+const INVALID_NUMBER: Str = "invalid number";
+const NUMBER_OUT_OF_RANGE: Str = "number out of range";
+const INVALID_UNICODE: Str = "invalid unicode code point";
+const CONTROL_CHARACTER: Str = "control character (\\u0000-\\u001F) found while parsing a string";
+const KEY_MUST_BE_A_STRING: Str = "key must be a string";
+const LONE_SURROGATE: Str = "lone leading surrogate in hex escape";
+const TRAILING_COMMA: Str = "trailing comma";
+const TRAILING_CHARACTERS: Str = "trailing characters";
+const UNEXPECTED_END_OF_HEX: Str = "unexpected end of hex escape";
+const RECURSION_EXCEEDED: Str = "recursion limit exceeded";
+
+// The kinds of a number the reader parsed (`ParserNumber`).
+pub enum Num: _ {
+    Unsigned,
+    Signed,
+    Float
+}
+
+// Content kinds (serde's `Content`, restricted to what serde_json's
+// `deserialize_any` produces).
+pub enum Kind: _ {
+    Unit,
+    Bool,
+    Unsigned,
+    Signed,
+    Float,
+    Text,
+    Seq,
+    Map
+}
+
+// Words of a content node, by kind. Unit [Kind], Bool [Kind, value],
+// Unsigned/Signed/Float [Kind, bits], Text [Kind, offset, length] into `text`,
+// Seq [Kind, n, node * n], Map [Kind, n, (key offset, key length, node) * n].
+pub enum Node: _ {
+    Tag = 0,
+    Value = 1,
+    TextOffset = 1,
+    TextLength = 2,
+    Count = 1,
+    SeqFirst = 2,
+    MapFirst = 2
+}
+
+pub const MAP_ENTRY_WORDS: u64 = 3;
+
+pub struct Reader {
+    pub data: ChunkSeq[u8],
+    pub index: u64,
+    pub left: u64,
+    // Decoded strings, appended as they are read.
+    pub text: ChunkSeq[u8],
+    // Content nodes.
+    pub tape: ChunkSeq[u64],
+    pub failed: bool,
+    pub positioned: bool,
+    pub line: u64,
+    pub column: u64,
+    pub message: ChunkSeq[u8],
+    // The string `parse_str` read last: a range of `text`.
+    pub str_offset: u64,
+    pub str_length: u64,
+    // The number parsed last.
+    pub num_kind: u64,
+    pub num_bits: u64,
+    // The content node `de_any` read last.
+    pub node: u64,
+}
+
+pub fn new_reader(in data: Slice[u8]) -> Reader {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in data);
+    Reader {
+        data: bytes,
+        index: 0,
+        left: RECURSION_LIMIT,
+        text: ChunkSeq::new[u8](),
+        tape: ChunkSeq::new[u64](),
+        failed: false,
+        positioned: false,
+        line: 0,
+        column: 0,
+        message: ChunkSeq::new[u8](),
+        str_offset: 0,
+        str_length: 0,
+        num_kind: 0,
+        num_bits: 0,
+        node: 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bytes and positions.
+
+pub fn byte(in r: Reader, i: u64) -> u64 {
+    match r.data.try_get(i) {
+        Option::Some(b) => widen_u64(b),
+        Option::None => NO_BYTE,
+    }
+}
+
+pub fn peek(in r: Reader) -> u64 {
+    byte(in r, r.index)
+}
+
+pub fn eat(inout r: Reader) {
+    r.index = wrapping_add(r.index, 1);
+}
+
+// `next_char`: the byte at the index, which is then past it.
+pub fn next(inout r: Reader) -> u64 {
+    let b = byte(in r, r.index);
+    if b != NO_BYTE {
+        r.index = wrapping_add(r.index, 1);
+    }
+    b
+}
+
+fn is_digit(b: u64) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+// The line and column of index `i` (`SliceRead::position_of_index`).
+fn set_position(inout r: Reader, i: u64) {
+    let mut line: u64 = 1;
+    let mut start: u64 = 0;
+    for k in 0..i {
+        if byte(in r, k) == LINE_FEED {
+            line = wrapping_add(line, 1);
+            start = wrapping_add(k, 1);
+        }
+    }
+    r.line = line;
+    r.column = wrapping_sub(i, start);
+    r.positioned = true;
+}
+
+fn set_message(inout r: Reader, in text: Slice[u8]) {
+    r.failed = true;
+    r.message = ChunkSeq::new[u8]();
+    r.message.extend(in text);
+}
+
+// `Deserializer::error`: reported at the index.
+pub fn error(inout r: Reader, in text: Str) -> bool {
+    set_message(inout r, in text.as_bytes());
+    set_position(inout r, r.index);
+    false
+}
+
+// `Deserializer::peek_error`: reported one byte past the index.
+pub fn peek_error(inout r: Reader, in text: Str) -> bool {
+    set_message(inout r, in text.as_bytes());
+    let len = r.data.len();
+    let at = wrapping_add(r.index, 1);
+    set_position(inout r, if at < len { at } else { len });
+    false
+}
+
+// An error of the schema (`Error::custom`): no position yet.
+pub fn custom(inout r: Reader, in text: Slice[u8]) -> bool {
+    set_message(inout r, in text);
+    r.positioned = false;
+    false
+}
+
+// `Deserializer::fix_position`: an error without a position gets the one at
+// the index.
+pub fn fix_position(inout r: Reader) {
+    if r.failed && !r.positioned {
+        set_position(inout r, r.index);
+    }
+}
+
+// The message with ` at line L column C` when it has a position, as
+// serde_json's `Display` writes it.
+pub fn error_text(in r: Reader) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in r.message.as_slice());
+    if r.positioned {
+        text.extend(in " at line ".as_bytes());
+        push_decimal(inout text, r.line);
+        text.extend(in " column ".as_bytes());
+        push_decimal(inout text, r.column);
+    }
+    text
+}
+
+// `make_error`: a custom message that ends in ` at line L column C` is
+// stored as that position and the text before it.
+pub fn split_position(inout r: Reader) {
+    let len = r.message.len();
+    // Walk back over the column digits, ` column `, the line digits and
+    // ` at line `.
+    let end = len;
+    let mut i = len;
+    let mut digits: u64 = 0;
+    loop {
+        if i == 0 {
+            break;
+        }
+        let b = widen_u64(byte_at(in r.message.as_slice(), wrapping_sub(i, 1)));
+        if !is_digit(b) {
+            break;
+        }
+        digits = wrapping_add(digits, 1);
+        i = wrapping_sub(i, 1);
+    }
+    if digits == 0 {
+        return;
+    }
+    let column_start = i;
+    let column_marker = " column ".as_bytes();
+    let marker_len = column_marker.len();
+    if column_start < marker_len {
+        return;
+    }
+    if !slice_is(
+        in r.message.as_slice(),
+        wrapping_sub(column_start, marker_len),
+        in column_marker
+    ) {
+        return;
+    }
+    let mut j = wrapping_sub(column_start, marker_len);
+    let mut line_digits: u64 = 0;
+    loop {
+        if j == 0 {
+            break;
+        }
+        let b = widen_u64(byte_at(in r.message.as_slice(), wrapping_sub(j, 1)));
+        if !is_digit(b) {
+            break;
+        }
+        line_digits = wrapping_add(line_digits, 1);
+        j = wrapping_sub(j, 1);
+    }
+    if line_digits == 0 {
+        return;
+    }
+    let at_marker = " at line ".as_bytes();
+    let at_len = at_marker.len();
+    if j < at_len {
+        return;
+    }
+    if !slice_is(in r.message.as_slice(), wrapping_sub(j, at_len), in at_marker) {
+        return;
+    }
+    let line_start = j;
+    let mut line: u64 = 0;
+    let mut column: u64 = 0;
+    for k in line_start..wrapping_sub(column_start, marker_len) {
+        line = wrapping_add(
+            wrapping_mul(line, 10),
+            wrapping_sub(widen_u64(byte_at(in r.message.as_slice(), k)), DIGIT_0)
+        );
+    }
+    for k in column_start..end {
+        column = wrapping_add(
+            wrapping_mul(column, 10),
+            wrapping_sub(widen_u64(byte_at(in r.message.as_slice(), k)), DIGIT_0)
+        );
+    }
+    r.message.truncate(wrapping_sub(line_start, at_len));
+    r.line = line;
+    r.column = column;
+    r.positioned = true;
+}
+
+// Whether `text` holds `part` at `at`.
+pub fn slice_is(in text: Slice[u8], at: u64, in part: Slice[u8]) -> bool {
+    if wrapping_add(at, part.len()) > text.len() {
+        return false;
+    }
+    for i in 0..part.len() {
+        if byte_at(in text, wrapping_add(at, i)) != byte_at(in part, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the decoded string at `off`/`len` of `text` is `s`.
+pub fn text_is(in r: Reader, off: u64, len: u64, in s: Str) -> bool {
+    let part = s.as_bytes();
+    if len != part.len() {
+        return false;
+    }
+    for i in 0..len {
+        if byte_at(in r.text.as_slice(), wrapping_add(off, i)) != byte_at(in part, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Whitespace, identifiers and recursion.
+
+// `parse_whitespace`: skip blanks, then the first other byte (not consumed).
+pub fn parse_whitespace(inout r: Reader) -> u64 {
+    loop {
+        let b = peek(in r);
+        if b == SPACE || b == LINE_FEED || b == TAB || b == CARRIAGE_RETURN {
+            eat(inout r);
+        } else {
+            return b;
+        }
+    }
+}
+
+// `parse_ident`: the rest of `null`, `true` or `false`.
+fn parse_ident(inout r: Reader, in rest: Str) -> bool {
+    let expected = rest.as_bytes();
+    for i in 0..expected.len() {
+        let b = next(inout r);
+        if b == NO_BYTE {
+            return error(inout r, in EOF_VALUE);
+        }
+        if b != widen_u64(byte_at(in expected, i)) {
+            return error(inout r, in EXPECTED_IDENT);
+        }
+    }
+    true
+}
+
+// `check_recursion!` before the byte of an array or object is eaten.
+fn enter(inout r: Reader) -> bool {
+    r.left = wrapping_sub(r.left, 1);
+    if r.left == 0 {
+        return peek_error(inout r, in RECURSION_EXCEEDED);
+    }
+    true
+}
+
+fn leave(inout r: Reader) {
+    r.left = wrapping_add(r.left, 1);
+}
+
+// `end_seq` and `end_map`: the closing byte. The errors are positioned.
+pub fn end_seq(inout r: Reader) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == RIGHT_BRACKET {
+        eat(inout r);
+        return true;
+    }
+    if b == COMMA {
+        eat(inout r);
+        if parse_whitespace(inout r) == RIGHT_BRACKET {
+            return peek_error(inout r, in TRAILING_COMMA);
+        }
+        return peek_error(inout r, in TRAILING_CHARACTERS);
+    }
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_LIST);
+    }
+    peek_error(inout r, in TRAILING_CHARACTERS)
+}
+
+pub fn end_map(inout r: Reader) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == RIGHT_BRACE {
+        eat(inout r);
+        return true;
+    }
+    if b == COMMA {
+        return peek_error(inout r, in TRAILING_COMMA);
+    }
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_OBJECT);
+    }
+    peek_error(inout r, in TRAILING_CHARACTERS)
+}
+
+// `match (ret, self.end_seq()) { (Err(err), _) | (_, Err(err)) => Err(err) }`:
+// the closing byte is read even when `ret` failed, and then the error of
+// `ret` is the one kept. Whether `end_seq` itself failed is answered by the
+// result when nothing had failed.
+pub fn end_seq_keep(inout r: Reader) -> bool {
+    if !r.failed {
+        return end_seq(inout r);
+    }
+    let mut saved: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    saved.extend(in r.message.as_slice());
+    let positioned = r.positioned;
+    let line = r.line;
+    let column = r.column;
+    end_seq(inout r);
+    r.message = saved;
+    r.positioned = positioned;
+    r.line = line;
+    r.column = column;
+    r.failed = true;
+    false
+}
+
+pub fn end_map_keep(inout r: Reader) -> bool {
+    if !r.failed {
+        return end_map(inout r);
+    }
+    let mut saved: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    saved.extend(in r.message.as_slice());
+    let positioned = r.positioned;
+    let line = r.line;
+    let column = r.column;
+    end_map(inout r);
+    r.message = saved;
+    r.positioned = positioned;
+    r.line = line;
+    r.column = column;
+    r.failed = true;
+    false
+}
+
+// `Deserializer::end`: nothing but blanks may follow the value.
+pub fn end(inout r: Reader) -> bool {
+    if parse_whitespace(inout r) != NO_BYTE {
+        return peek_error(inout r, in TRAILING_CHARACTERS);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Containers: the positions in the sequence and the map.
+
+// `SeqAccess::next_element_seed`'s `has_next_element`: whether another
+// element follows (its first byte is next); `first` is cleared by the first.
+pub fn seq_has_next(inout r: Reader, inout first: bool) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_LIST);
+    }
+    if b == RIGHT_BRACKET {
+        // No more elements: the caller sees `r.failed` false.
+        return false;
+    }
+    if first {
+        first = false;
+        return true;
+    }
+    if b == COMMA {
+        eat(inout r);
+        let after = parse_whitespace(inout r);
+        if after == RIGHT_BRACKET {
+            return peek_error(inout r, in TRAILING_COMMA);
+        }
+        if after == NO_BYTE {
+            return peek_error(inout r, in EOF_VALUE);
+        }
+        return true;
+    }
+    peek_error(inout r, in EXPECTED_LIST_COMMA_OR_END)
+}
+
+// `MapAccess::next_key_seed`'s `has_next_key`: whether another key follows
+// (its opening quote is next).
+pub fn map_has_next(inout r: Reader, inout first: bool) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_OBJECT);
+    }
+    if b == RIGHT_BRACE {
+        return false;
+    }
+    if first {
+        first = false;
+        if b == QUOTE {
+            return true;
+        }
+        return peek_error(inout r, in KEY_MUST_BE_A_STRING);
+    }
+    if b == COMMA {
+        eat(inout r);
+        let after = parse_whitespace(inout r);
+        if after == QUOTE {
+            return true;
+        }
+        if after == RIGHT_BRACE {
+            return peek_error(inout r, in TRAILING_COMMA);
+        }
+        if after == NO_BYTE {
+            return peek_error(inout r, in EOF_VALUE);
+        }
+        return peek_error(inout r, in KEY_MUST_BE_A_STRING);
+    }
+    peek_error(inout r, in EXPECTED_OBJECT_COMMA_OR_END)
+}
+
+// `parse_object_colon`.
+pub fn parse_colon(inout r: Reader) -> bool {
+    let b = parse_whitespace(inout r);
+    if b == COLON {
+        eat(inout r);
+        return true;
+    }
+    if b == NO_BYTE {
+        return peek_error(inout r, in EOF_OBJECT);
+    }
+    peek_error(inout r, in EXPECTED_COLON)
+}
+
+// A key of a map: the opening quote is next (`MapKey::deserialize_any`).
+pub fn parse_key(inout r: Reader) -> bool {
+    eat(inout r);
+    parse_str(inout r)
+}
+
+// ---------------------------------------------------------------------------
+// Strings.
+
+// Whether `bytes[from..to]` of `text` is valid UTF-8 as Rust's
+// `str::from_utf8` has it; the length of the valid prefix otherwise.
+fn valid_up_to(in text: Slice[u8]) -> u64 {
+    let len = text.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            return len;
+        }
+        let b = widen_u64(byte_at(in text, i));
+        if b < 128 {
+            i = wrapping_add(i, 1);
+        } else if b >= 194 && b <= 223 {
+            if !continuation(in text, wrapping_add(i, 1), 128, 191) {
+                return i;
+            }
+            i = wrapping_add(i, 2);
+        } else if b >= 224 && b <= 239 {
+            let mut low: u64 = 128;
+            let mut high: u64 = 191;
+            if b == 224 {
+                low = 160;
+            }
+            if b == 237 {
+                high = 159;
+            }
+            if !continuation(in text, wrapping_add(i, 1), low, high) {
+                return i;
+            }
+            if !continuation(in text, wrapping_add(i, 2), 128, 191) {
+                return i;
+            }
+            i = wrapping_add(i, 3);
+        } else if b >= 240 && b <= 244 {
+            let mut low: u64 = 128;
+            let mut high: u64 = 191;
+            if b == 240 {
+                low = 144;
+            }
+            if b == 244 {
+                high = 143;
+            }
+            if !continuation(in text, wrapping_add(i, 1), low, high) {
+                return i;
+            }
+            if !continuation(in text, wrapping_add(i, 2), 128, 191) {
+                return i;
+            }
+            if !continuation(in text, wrapping_add(i, 3), 128, 191) {
+                return i;
+            }
+            i = wrapping_add(i, 4);
+        } else {
+            return i;
+        }
+    }
+}
+
+fn continuation(in text: Slice[u8], i: u64, low: u64, high: u64) -> bool {
+    match text.try_get(i) {
+        Option::Some(b) => {
+            let w = widen_u64(b);
+            w >= low && w <= high
+        },
+        Option::None => false,
+    }
+}
+
+fn hex_value(b: u64) -> u64 {
+    if b >= DIGIT_0 && b <= DIGIT_9 {
+        return wrapping_sub(b, DIGIT_0);
+    }
+    if b >= 97 && b <= 102 {
+        return wrapping_add(wrapping_sub(b, 97), 10);
+    }
+    if b >= 65 && b <= 70 {
+        return wrapping_add(wrapping_sub(b, 65), 10);
+    }
+    NO_BYTE
+}
+
+// `decode_hex_escape`: four hex digits; NO_BYTE (with the error set) when
+// there are fewer than four bytes left or one is not a digit.
+fn decode_hex_escape(inout r: Reader) -> u64 {
+    let len = r.data.len();
+    if wrapping_add(r.index, 4) > len {
+        r.index = len;
+        error(inout r, in EOF_STRING);
+        return NO_BYTE;
+    }
+    let a = hex_value(byte(in r, r.index));
+    let b = hex_value(byte(in r, wrapping_add(r.index, 1)));
+    let c = hex_value(byte(in r, wrapping_add(r.index, 2)));
+    let d = hex_value(byte(in r, wrapping_add(r.index, 3)));
+    r.index = wrapping_add(r.index, 4);
+    if a == NO_BYTE || b == NO_BYTE || c == NO_BYTE || d == NO_BYTE {
+        error(inout r, in INVALID_ESCAPE);
+        return NO_BYTE;
+    }
+    wrapping_add(
+        wrapping_add(wrapping_mul(a, 4096), wrapping_mul(b, 256)),
+        wrapping_add(wrapping_mul(c, 16), d)
+    )
+}
+
+// `push_wtf8_codepoint`.
+fn push_codepoint(inout r: Reader, n: u64) {
+    if n < 128 {
+        r.text.push(wrapping_u8(n));
+    } else if n < 2048 {
+        r.text.push(wrapping_u8(wrapping_add(192, n >> 6)));
+        r.text.push(wrapping_u8(wrapping_add(128, n & 63)));
+    } else if n < 65536 {
+        r.text.push(wrapping_u8(wrapping_add(224, n >> 12)));
+        r.text.push(wrapping_u8(wrapping_add(128, (n >> 6) & 63)));
+        r.text.push(wrapping_u8(wrapping_add(128, n & 63)));
+    } else {
+        r.text.push(wrapping_u8(wrapping_add(240, n >> 18)));
+        r.text.push(wrapping_u8(wrapping_add(128, (n >> 12) & 63)));
+        r.text.push(wrapping_u8(wrapping_add(128, (n >> 6) & 63)));
+        r.text.push(wrapping_u8(wrapping_add(128, n & 63)));
+    }
+}
+
+// `parse_escape`: the byte after a backslash.
+fn parse_escape(inout r: Reader) -> bool {
+    let ch = next(inout r);
+    if ch == NO_BYTE {
+        return error(inout r, in EOF_STRING);
+    }
+    if ch == QUOTE || ch == BACKSLASH || ch == SLASH {
+        r.text.push(wrapping_u8(ch));
+    } else if ch == LOWER_B {
+        r.text.push(wrapping_u8(BACKSPACE));
+    } else if ch == LOWER_F {
+        r.text.push(wrapping_u8(FORM_FEED));
+    } else if ch == LOWER_N {
+        r.text.push(wrapping_u8(LINE_FEED));
+    } else if ch == LOWER_R {
+        r.text.push(wrapping_u8(CARRIAGE_RETURN));
+    } else if ch == LOWER_T {
+        r.text.push(wrapping_u8(TAB));
+    } else if ch == LOWER_U {
+        return parse_unicode_escape(inout r);
+    } else {
+        return error(inout r, in INVALID_ESCAPE);
+    }
+    true
+}
+
+// `parse_unicode_escape` with `validate`: surrogates must pair.
+fn parse_unicode_escape(inout r: Reader) -> bool {
+    let n1 = decode_hex_escape(inout r);
+    if r.failed {
+        return false;
+    }
+    if n1 >= 56320 && n1 <= 57343 {
+        return error(inout r, in LONE_SURROGATE);
+    }
+    if n1 < 55296 || n1 > 56319 {
+        push_codepoint(inout r, n1);
+        return true;
+    }
+    // A leading surrogate: a trailing one has to follow as `\uXXXX`.
+    let b = peek(in r);
+    if b == NO_BYTE {
+        return error(inout r, in EOF_STRING);
+    }
+    eat(inout r);
+    if b != BACKSLASH {
+        return error(inout r, in UNEXPECTED_END_OF_HEX);
+    }
+    let u = peek(in r);
+    if u == NO_BYTE {
+        return error(inout r, in EOF_STRING);
+    }
+    eat(inout r);
+    if u != LOWER_U {
+        return error(inout r, in UNEXPECTED_END_OF_HEX);
+    }
+    let n2 = decode_hex_escape(inout r);
+    if r.failed {
+        return false;
+    }
+    if n2 < 56320 || n2 > 57343 {
+        return error(inout r, in LONE_SURROGATE);
+    }
+    let combined = wrapping_add(
+        wrapping_add((wrapping_sub(n1, 55296)) << 10, wrapping_sub(n2, 56320)),
+        65536
+    );
+    push_codepoint(inout r, combined);
+    true
+}
+
+// `parse_str_bytes` with validation, the opening quote already eaten. The
+// decoded string is appended to `text`; `str_offset`/`str_length` name it.
+pub fn parse_str(inout r: Reader) -> bool {
+    let begin = r.text.len();
+    let len = r.data.len();
+    loop {
+        // `skip_to_escape`: up to a quote, a backslash or a control byte,
+        // copying what is passed.
+        loop {
+            if r.index >= len {
+                break;
+            }
+            let b = byte(in r, r.index);
+            if b == QUOTE || b == BACKSLASH || b < FIRST_PRINTABLE {
+                break;
+            }
+            r.text.push(wrapping_u8(b));
+            r.index = wrapping_add(r.index, 1);
+        }
+        if r.index >= len {
+            return error(inout r, in EOF_STRING);
+        }
+        let b = byte(in r, r.index);
+        if b == QUOTE {
+            r.index = wrapping_add(r.index, 1);
+            r.str_offset = begin;
+            r.str_length = wrapping_sub(r.text.len(), begin);
+            // `as_str`: the first invalid byte, as far back from the closing
+            // quote as the decoded string is long.
+            let valid = valid_up_to(in r.text[begin..r.text.len()]);
+            if valid < r.str_length {
+                set_message(inout r, in INVALID_UNICODE.as_bytes());
+                set_position(inout r, r.index);
+                let back = wrapping_sub(r.str_length, valid);
+                if r.column >= back {
+                    r.column = wrapping_sub(r.column, back);
+                } else {
+                    r.column = 0;
+                }
+                return false;
+            }
+            return true;
+        }
+        if b == BACKSLASH {
+            r.index = wrapping_add(r.index, 1);
+            if !parse_escape(inout r) {
+                return false;
+            }
+        } else {
+            r.index = wrapping_add(r.index, 1);
+            return error(inout r, in CONTROL_CHARACTER);
+        }
+    }
+}

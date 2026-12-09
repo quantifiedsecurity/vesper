@@ -239,6 +239,523 @@ const JSON_CASES: &[Case] = &[
     json_case!(&["check", JSON_INPUT], DEPTH_65_JSON),
 ];
 
+const SEMVER_OLD: &str = "old.json";
+const SEMVER_NEW: &str = "new.json";
+
+/// A run of `args` over the interface files `old.json` and `new.json`.
+macro_rules! semver_case {
+    ($args:expr, $old:expr, $new:expr $(,)?) => {
+        with_files($args, &[(SEMVER_OLD, $old), (SEMVER_NEW, $new)], &[])
+    };
+}
+
+/// An interface file with this `semantics_version` and these `exports` and
+/// `external_types` members.
+macro_rules! sv_interface {
+    ($semantics:literal, $exports:expr, $external:expr $(,)?) => {
+        concat!(
+            r#"{"schema_version":1,"semantics_version":"#,
+            $semantics,
+            r#","exports":{"#,
+            $exports,
+            r#"},"external_types":{"#,
+            $external,
+            "}}"
+        )
+        .as_bytes()
+    };
+}
+
+/// A function signature with these generics, parameters, result and
+/// capabilities.
+macro_rules! sv_signature {
+    ($generics:expr, $params:expr, $result:expr, $caps:expr $(,)?) => {
+        concat!(
+            r#"{"generics":["#,
+            $generics,
+            r#"],"mode":"copy","parameters":["#,
+            $params,
+            r#"],"result":"#,
+            $result,
+            r#","result_mode":"copy","effects":{"capabilities":["#,
+            $caps,
+            r#"],"row_variables":[]}}"#
+        )
+    };
+}
+
+/// A function export `api::<name>`.
+macro_rules! sv_function {
+    ($name:literal, $signature:expr $(,)?) => {
+        concat!(
+            r#""api::"#,
+            $name,
+            r#"":{"declaration":"function","signature":"#,
+            $signature,
+            "}"
+        )
+    };
+}
+
+/// One parameter of a function, passing the whole value.
+macro_rules! sv_param {
+    ($pass:literal, $ty:expr $(,)?) => {
+        concat!(
+            r#"{"pass":""#,
+            $pass,
+            r#"","ty":"#,
+            $ty,
+            r#","projection":{"selection":"all"}}"#
+        )
+    };
+}
+
+macro_rules! sv_primitive {
+    ($name:literal) => {
+        concat!(r#"{"kind":"primitive","name":""#, $name, r#""}"#)
+    };
+}
+
+macro_rules! sv_range {
+    ($kind:literal, $min:literal, $max:literal) => {
+        concat!(
+            r#"{"kind":""#,
+            $kind,
+            r#"","min":"#,
+            $min,
+            r#","max":"#,
+            $max,
+            "}"
+        )
+    };
+}
+
+/// A capability `c1` of the effect `IO` with this ceiling.
+macro_rules! sv_capability {
+    ($ceiling:literal) => {
+        concat!(
+            r#"{"identity":"c1","effect":"IO","arguments":[],"resumption":"affine","ceiling":"#,
+            $ceiling,
+            "}"
+        )
+    };
+}
+
+/// A struct export `api::S` with these `fields` members.
+macro_rules! sv_struct {
+    ($fields:expr $(,)?) => {
+        concat!(
+            r#""api::S":{"declaration":"struct","generics":[],"mode":"copy","fields":{"#,
+            $fields,
+            "}}"
+        )
+    };
+}
+
+/// An enum export `api::E`, open or not, with these variants.
+macro_rules! sv_enum {
+    ($open:literal, $variants:expr $(,)?) => {
+        concat!(
+            r#""api::E":{"declaration":"enum","generics":[],"mode":"copy","open":"#,
+            $open,
+            r#","variants":{"#,
+            $variants,
+            "}}"
+        )
+    };
+}
+
+/// A function `api::f` over one `in` parameter.
+macro_rules! sv_f {
+    ($param:expr, $result:expr, $caps:expr $(,)?) => {
+        sv_function!(
+            "f",
+            sv_signature!("", sv_param!("in", $param), $result, $caps)
+        )
+    };
+}
+
+macro_rules! sv_unit_function {
+    ($name:literal) => {
+        sv_function!($name, sv_signature!("", "", sv_primitive!("unit"), ""))
+    };
+}
+
+const SV_EMPTY: &[u8] = sv_interface!("2", "", "");
+const SV_F_U64: &[u8] = sv_interface!(
+    "2",
+    sv_f!(sv_primitive!("u64"), sv_primitive!("u64"), ""),
+    ""
+);
+const SV_F_U64_G: &[u8] = sv_interface!(
+    "2",
+    concat!(
+        sv_f!(sv_primitive!("u64"), sv_primitive!("u64"), ""),
+        ",",
+        sv_unit_function!("g")
+    ),
+    ""
+);
+const SV_F_BOOL: &[u8] = sv_interface!(
+    "2",
+    sv_f!(sv_primitive!("u64"), sv_primitive!("bool"), ""),
+    ""
+);
+const SV_F_INOUT: &[u8] = sv_interface!(
+    "2",
+    sv_function!(
+        "f",
+        sv_signature!(
+            "",
+            sv_param!("inout", sv_primitive!("u64")),
+            sv_primitive!("u64"),
+            ""
+        )
+    ),
+    ""
+);
+const SV_F_IO: &[u8] = sv_interface!(
+    "2",
+    sv_f!(
+        sv_primitive!("u64"),
+        sv_primitive!("u64"),
+        sv_capability!("4")
+    ),
+    ""
+);
+const SV_F_IO_WIDE: &[u8] = sv_interface!(
+    "2",
+    sv_f!(
+        sv_primitive!("u64"),
+        sv_primitive!("u64"),
+        sv_capability!("8")
+    ),
+    ""
+);
+const SV_F_RANGE: &[u8] = sv_interface!(
+    "2",
+    sv_f!(
+        sv_range!("u64_range", "0", "9"),
+        sv_range!("i64_range", "-3", "3"),
+        ""
+    ),
+    ""
+);
+const SV_F_RANGE_WIDE: &[u8] = sv_interface!(
+    "2",
+    sv_f!(
+        sv_range!("u64_range", "0", "99"),
+        sv_range!("i64_range", "-9", "9"),
+        ""
+    ),
+    ""
+);
+const SV_S_AB: &[u8] = sv_interface!(
+    "2",
+    sv_struct!(concat!(
+        r#""visibility":"public","fields":{"a":"#,
+        sv_primitive!("u64"),
+        r#","b":"#,
+        sv_primitive!("bool"),
+        "}"
+    )),
+    ""
+);
+const SV_S_A: &[u8] = sv_interface!(
+    "2",
+    sv_struct!(concat!(
+        r#""visibility":"public","fields":{"a":"#,
+        sv_primitive!("u64"),
+        "}"
+    )),
+    ""
+);
+const SV_S_CLOSED: &[u8] = sv_interface!("2", sv_struct!(r#""visibility":"closed""#), "");
+const SV_E_AB: &[u8] = sv_interface!(
+    "2",
+    sv_enum!(
+        "false",
+        concat!(r#""A":[],"B":["#, sv_primitive!("u64"), "]")
+    ),
+    ""
+);
+const SV_E_ABC: &[u8] = sv_interface!(
+    "2",
+    sv_enum!(
+        "false",
+        concat!(r#""A":[],"B":["#, sv_primitive!("u64"), r#"],"C":[]"#)
+    ),
+    ""
+);
+const SV_E_AB_OPEN: &[u8] = sv_interface!(
+    "2",
+    sv_enum!(
+        "true",
+        concat!(r#""A":[],"B":["#, sv_primitive!("u64"), "]")
+    ),
+    ""
+);
+const SV_E_ABC_OPEN: &[u8] = sv_interface!(
+    "2",
+    sv_enum!(
+        "true",
+        concat!(r#""A":[],"B":["#, sv_primitive!("u64"), r#"],"C":[]"#)
+    ),
+    ""
+);
+const SV_UNSUPPORTED: &[u8] = sv_interface!(
+    "2",
+    r#""api::U":{"declaration":"unsupported","description":"impl of trait T for \"x\""}"#,
+    ""
+);
+const SV_EXT: &[u8] = sv_interface!(
+    "2",
+    sv_f!(
+        concat!(
+            r#"{"kind":"named","name":"ext::T","arguments":["#,
+            sv_primitive!("u8"),
+            "]}"
+        ),
+        sv_primitive!("unit"),
+        ""
+    ),
+    r#""ext::T":{"arity":1,"mode":"affine"}"#
+);
+const SV_EXT_LINEAR: &[u8] = sv_interface!(
+    "2",
+    sv_f!(
+        concat!(
+            r#"{"kind":"named","name":"ext::T","arguments":["#,
+            sv_primitive!("u8"),
+            "]}"
+        ),
+        sv_primitive!("unit"),
+        ""
+    ),
+    r#""ext::T":{"arity":1,"mode":"linear"}"#
+);
+const SV_EFFECT: &[u8] = sv_interface!(
+    "2",
+    concat!(
+        r#""api::Eff":{"declaration":"effect","generics":[],"sealed":false,"resumption":"affine","operations":{"ask":"#,
+        sv_signature!("", "", sv_primitive!("u64"), ""),
+        "}}"
+    ),
+    ""
+);
+const SV_TUPLE_FN: &[u8] = sv_interface!(
+    "2",
+    sv_function!(
+        "h",
+        sv_signature!(
+            "",
+            concat!(
+                sv_param!(
+                    "in",
+                    concat!(
+                        r#"{"kind":"tuple","elements":["#,
+                        sv_primitive!("u8"),
+                        ",",
+                        sv_primitive!("string"),
+                        "]}"
+                    )
+                ),
+                ",",
+                sv_param!(
+                    "in",
+                    concat!(
+                        r#"{"kind":"function","signature":"#,
+                        sv_signature!(
+                            "",
+                            sv_param!("in", sv_primitive!("u64")),
+                            sv_primitive!("bool"),
+                            ""
+                        ),
+                        "}"
+                    )
+                )
+            ),
+            sv_primitive!("never"),
+            ""
+        )
+    ),
+    ""
+);
+const SV_ROW: &[u8] = sv_interface!(
+    "2",
+    sv_function!(
+        "r",
+        sv_signature!(
+            r#"{"kind":"row","minimum_resumption":"linear"},{"kind":"type","bound":"affine"}"#,
+            "",
+            sv_primitive!("unit"),
+            ""
+        )
+    ),
+    ""
+);
+const SV_OLD_SEMANTICS: &[u8] = sv_interface!("1", sv_unit_function!("f"), "");
+
+const SEMVER_CASES: &[Case] = &[
+    semver_case!(&["--help"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["-h"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["--help", "--bogus"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["--bogus", "--help"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, SEMVER_NEW], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["--bogus"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["-x", SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--new-version"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--new-version", "1.0.0"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--old-version", "1.0.1"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--new-version", "1.0.0", "--new-version", "1.0.1"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "--json"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--json"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["--json", SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, "--old-version", "1.0.0", "--new-version", "1.0.1", SEMVER_NEW], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["--quote\"back\\slash", SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["--ünï", SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_U64_G),
+    semver_case!(&["missing.json", SEMVER_NEW], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, "missing.json"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, "missing.json", "--json"], SV_F_U64, SV_F_U64),
+    semver_case!(&[".", SEMVER_NEW], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, "."], SV_F_U64, SV_F_U64),
+    with_files(&["dir", SEMVER_NEW], &[("dir/x", b"1"), (SEMVER_NEW, SV_EMPTY)], &[]),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_EMPTY, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_EMPTY, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_U64_G, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_U64_G, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_BOOL),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_U64, SV_F_BOOL),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_INOUT, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_INOUT, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_U64, SV_F_INOUT),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_U64, SV_F_INOUT),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_IO, SV_F_IO_WIDE),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_IO, SV_F_IO_WIDE),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_IO_WIDE, SV_F_IO),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_IO_WIDE, SV_F_IO),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_RANGE, SV_F_RANGE_WIDE),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_RANGE, SV_F_RANGE_WIDE),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_RANGE_WIDE, SV_F_RANGE),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_F_RANGE_WIDE, SV_F_RANGE),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_S_AB, SV_S_A),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_S_AB, SV_S_A),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_S_A, SV_S_AB),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_S_A, SV_S_AB),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_S_AB, SV_S_CLOSED),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_S_AB, SV_S_CLOSED),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_E_AB, SV_E_ABC),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_E_AB, SV_E_ABC),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_E_ABC, SV_E_AB),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_E_ABC, SV_E_AB),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_E_AB_OPEN, SV_E_ABC_OPEN),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_E_AB_OPEN, SV_E_ABC_OPEN),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_UNSUPPORTED, SV_UNSUPPORTED),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_UNSUPPORTED, SV_UNSUPPORTED),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_EXT, SV_EXT_LINEAR),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_EXT, SV_EXT_LINEAR),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_EXT_LINEAR, SV_EXT),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_EXT_LINEAR, SV_EXT),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_EFFECT, SV_EFFECT),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_EFFECT, SV_EFFECT),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_TUPLE_FN, SV_TUPLE_FN),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_TUPLE_FN, SV_TUPLE_FN),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_ROW, SV_ROW),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_ROW, SV_ROW),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_OLD_SEMANTICS, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_OLD_SEMANTICS, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_EMPTY, SV_EMPTY),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], SV_EMPTY, SV_EMPTY),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.1.0"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--old-version", "1.0.0", "--new-version", "1.1.0"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.1"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--old-version", "1.0.0", "--new-version", "1.0.1"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "2.0.0"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--old-version", "1.0.0", "--new-version", "2.0.0"], SV_F_U64, SV_F_U64_G),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.1.0"], SV_F_U64_G, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--old-version", "1.0.0", "--new-version", "1.1.0"], SV_F_U64_G, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "2.0.0"], SV_F_U64_G, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--old-version", "1.0.0", "--new-version", "2.0.0"], SV_F_U64_G, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.2.3", "--new-version", "2.0.0"], SV_F_INOUT, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--old-version", "1.2.3", "--new-version", "2.0.0"], SV_F_INOUT, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json", "--old-version", "1.0.0", "--new-version", "1.0.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.2.3", "--new-version", "1.2.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "0.1.0", "--new-version", "0.2.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0-alpha", "--new-version", "1.0.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.0-rc.1"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0+build.5", "--new-version", "1.0.0+build.6"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "9.0.0"], SV_UNSUPPORTED, SV_UNSUPPORTED),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.9.9", "--new-version", "2.0.0"], SV_F_U64, SV_F_BOOL),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.x", "--new-version", "1.0.1"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "", "--new-version", "1.0.1"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "01.0.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.0-"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "99999999999999999999.0.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.0-01"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "v1.0.0", "--new-version", "1.0.1"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.1 "], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.é"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0", "--new-version", "1.0.0+"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "1.0.0-a..b", "--new-version", "1.0.0"], SV_F_U64, SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b" ", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"[]", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"null", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"1", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"\"s\"", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"[1,2,{},{}]", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"[1,2,{},{},5]", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"[1,2,{}]", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"[1,2,[],{}]", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{}} x", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{},}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{},\"extra\":1}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":\"1\",\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1.5,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":4294967296,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":-1,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1e400,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":01,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":[],\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"function\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"bogus\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"description\":\"x\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"unsupported\",\"description\":\"x\"},\"a\":{\"declaration\":\"unsupported\",\"description\":\"y\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{\"T\":{\"arity\":-1,\"mode\":\"copy\"}}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{\"T\":{\"arity\":1,\"mode\":\"bogus\"}}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{\"T\":[1,\"copy\"]}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{\"T\":[1]}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"enum\",\"generics\":[],\"mode\":\"copy\",\"open\":false,\"variants\":{\"A\":[{\"kind\":\"primitive\",\"name\":\"nope\"}]}}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"enum\",\"generics\":[],\"mode\":\"copy\",\"open\":false,\"variants\":{\"A\":[],\"A\":[]}}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"struct\",\"generics\":[],\"mode\":\"copy\",\"fields\":{\"visibility\":\"public\",\"fields\":{\"x\":{\"kind\":\"i64_range\",\"min\":1.5,\"max\":2}}}}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"struct\",\"generics\":[],\"mode\":\"copy\",\"fields\":{\"visibility\":\"closed\",\"fields\":{}}}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"unsupported\",\"description\":\"\\ud800\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"unsupported\",\"description\":\"\\q\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"unsupported\",\"description\":\"\xff\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"a\":{\"declaration\":\"unsupported\",\"description\":\"tab\there\"}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"\xef\xbb\xbf{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"schema_version\":1,\n  \"semantics_version\":2,\n  \"exports\":{\"a\":{\"declaration\":\"unsupported\",\n \"description\":}},\"external_types\":{}}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], SV_F_U64, b"{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{"),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--json"], b"{\"bogus\":1}", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"{\"bogus\":1}", b"{\"also\":1}"),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW, "--old-version", "x", "--new-version", "y"], b"[", SV_F_U64),
+    semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"[1,2,{\"api::f\":{\"declaration\":\"function\",\"signature\":{\"generics\":[],\"mode\":\"copy\",\"parameters\":[],\"result\":{\"kind\":\"primitive\",\"name\":\"unit\"},\"result_mode\":\"copy\",\"effects\":{\"capabilities\":[],\"row_variables\":[]}}}},{}]", SV_F_U64),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "traceparent",
@@ -257,6 +774,12 @@ const TOOLS: &[Tool] = &[
         rust: env!("CARGO_BIN_EXE_vesper-json"),
         package: "vesper-tool-json",
         cases: JSON_CASES,
+    },
+    Tool {
+        name: "semver",
+        rust: env!("CARGO_BIN_EXE_vesper-semver"),
+        package: "vesper-tool-semver",
+        cases: SEMVER_CASES,
     },
 ];
 

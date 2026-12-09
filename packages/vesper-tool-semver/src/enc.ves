@@ -1,0 +1,463 @@
+// Module enc of @vesper/tool-semver: the single-pass encoder of
+// crates/vesper-semver/src/port.rs (`Encoder`), which writes both interfaces
+// as one flat word stream over a text pool in the node layout that
+// @vesper/semver's check.ves documents. Strings are interned and sorted at
+// the end, so comparing string ids compares strings; nodes are
+// hash-consed, so two nodes of one class share an offset exactly when their
+// words are equal, and the checker compares offsets wherever the Rust code
+// compares values.
+//
+// Nodes are built on a stack: a node begins, pushes its words (building each
+// child first, which pushes and pops above it) and ends, which moves it into
+// the stream unless an equal node exists.
+use @vesper/tool-kit::byte_at;
+
+// The classes of nodes: two nodes share an offset only when their class and
+// words are equal.
+pub enum Class: _ {
+    Generics,
+    Type,
+    Path,
+    Projection,
+    Parameter,
+    Capability,
+    Effects,
+    Function,
+    Fields,
+    Payload,
+    Declaration,
+    Interface
+}
+
+// The header: old root, new root, string count, string table offset.
+const HEADER: u64 = 4;
+// A free slot of a table.
+const EMPTY: u64 = 18446744073709551615;
+// The start size of the string and node tables (a power of two).
+const START_SLOTS: u64 = 64;
+// FNV-1a 64-bit.
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+// The mixing of the node hash (FxHash's).
+const NODE_SEED: u64 = 11400714819323198485;
+const NODE_MUL: u64 = 5871781006564002453;
+const ROTATE: u64 = 5;
+
+pub struct Enc {
+    pub words: ChunkSeq[u64],
+    // Stream positions holding provisional string ids.
+    string_words: ChunkSeq[u64],
+    // The interned strings' bytes, and each provisional id's range of them.
+    pub pool: ChunkSeq[u8],
+    pub s_off: ChunkSeq[u64],
+    pub s_len: ChunkSeq[u64],
+    // Open-addressing table of ids plus one (0 is free).
+    s_table: ChunkSeq[u64],
+    stack: ChunkSeq[u64],
+    // Stack positions holding string ids, ascending.
+    marks: ChunkSeq[u64],
+    // The node table: parallel columns, a free slot has `n_at == EMPTY`.
+    n_hash: ChunkSeq[u64],
+    n_at: ChunkSeq[u64],
+    n_len: ChunkSeq[u64],
+    n_class: ChunkSeq[u64],
+    n_used: u64,
+    // Append-only lists that decoders hand to their builders.
+    pub lists: ChunkSeq[u64],
+    // The offset the last decoder produced.
+    pub result: u64
+}
+
+pub fn new_enc() -> Enc {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..HEADER {
+        words.push(0);
+    }
+    let mut s_table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut n_hash: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut n_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut n_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut n_class: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..START_SLOTS {
+        s_table.push(0);
+        n_hash.push(0);
+        n_at.push(EMPTY);
+        n_len.push(0);
+        n_class.push(0);
+    }
+    Enc {
+        words: words,
+        string_words: ChunkSeq::new[u64](),
+        pool: ChunkSeq::new[u8](),
+        s_off: ChunkSeq::new[u64](),
+        s_len: ChunkSeq::new[u64](),
+        s_table: s_table,
+        stack: ChunkSeq::new[u64](),
+        marks: ChunkSeq::new[u64](),
+        n_hash: n_hash,
+        n_at: n_at,
+        n_len: n_len,
+        n_class: n_class,
+        n_used: 0,
+        lists: ChunkSeq::new[u64](),
+        result: 0
+    }
+}
+
+pub fn word_at(in w: ChunkSeq[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strings.
+
+fn hash_bytes(in text: Slice[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for i in 0..text.len() {
+        h = wrapping_mul(h ^ widen_u64(byte_at(in text, i)), FNV_PRIME);
+    }
+    h
+}
+
+fn same_text(in e: Enc, id: u64, in text: Slice[u8]) -> bool {
+    let off = word_at(in e.s_off, id);
+    let len = word_at(in e.s_len, id);
+    if len != text.len() {
+        return false;
+    }
+    for i in 0..len {
+        if byte_at(in e.pool.as_slice(), wrapping_add(off, i)) != byte_at(in text, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn grow_strings(inout e: Enc) {
+    let size = wrapping_mul(e.s_table.len(), 2);
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..size {
+        table.push(0);
+    }
+    let mask = wrapping_sub(size, 1);
+    for id in 0..e.s_off.len() {
+        let off = word_at(in e.s_off, id);
+        let len = word_at(in e.s_len, id);
+        let h = hash_bytes(in e.pool[off..wrapping_add(off, len)]);
+        let mut i = h & mask;
+        loop {
+            if word_at(in table, i) == 0 {
+                break;
+            }
+            i = wrapping_add(i, 1) & mask;
+        }
+        let _ = table.try_set(i, wrapping_add(id, 1));
+    }
+    e.s_table = table;
+}
+
+// The provisional id of `text`: equal strings have equal ids.
+pub fn intern(inout e: Enc, in text: Slice[u8]) -> u64 {
+    let mask = wrapping_sub(e.s_table.len(), 1);
+    let mut i = hash_bytes(in text) & mask;
+    loop {
+        let slot = word_at(in e.s_table, i);
+        if slot == 0 {
+            break;
+        }
+        if same_text(in e, wrapping_sub(slot, 1), in text) {
+            return wrapping_sub(slot, 1);
+        }
+        i = wrapping_add(i, 1) & mask;
+    }
+    let id = e.s_off.len();
+    e.s_off.push(e.pool.len());
+    e.s_len.push(text.len());
+    e.pool.extend(in text);
+    let _ = e.s_table.try_set(i, wrapping_add(id, 1));
+    if wrapping_mul(wrapping_add(id, 1), 2) > e.s_table.len() {
+        grow_strings(inout e);
+    }
+    id
+}
+
+// Whether two provisional ids' strings compare as `a < b` in byte order.
+pub fn string_less(in e: Enc, a: u64, b: u64) -> bool {
+    string_compare(in e, a, b) < 0
+}
+
+// -1, 0 or 1: the byte order of the two strings (`String`'s `Ord`).
+pub fn string_compare(in e: Enc, a: u64, b: u64) -> i64 {
+    if a == b {
+        return 0;
+    }
+    let ao = word_at(in e.s_off, a);
+    let al = word_at(in e.s_len, a);
+    let bo = word_at(in e.s_off, b);
+    let bl = word_at(in e.s_len, b);
+    let common = if al < bl { al } else { bl };
+    for i in 0..common {
+        let x = byte_at(in e.pool.as_slice(), wrapping_add(ao, i));
+        let y = byte_at(in e.pool.as_slice(), wrapping_add(bo, i));
+        if x < y {
+            return -1;
+        }
+        if x > y {
+            return 1;
+        }
+    }
+    if al < bl {
+        return -1;
+    }
+    if al > bl {
+        return 1;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Nodes.
+
+pub fn begin(in e: Enc) -> u64 {
+    e.stack.len()
+}
+
+// Drop the node begun at `start` without ending it.
+pub fn abandon(inout e: Enc, start: u64) {
+    let first_mark = mark_start(in e, start);
+    e.stack.truncate(start);
+    e.marks.truncate(first_mark);
+}
+
+pub fn w(inout e: Enc, word: u64) {
+    e.stack.push(word);
+}
+
+// Push a string id and remember its stack position.
+pub fn s(inout e: Enc, id: u64) {
+    e.marks.push(e.stack.len());
+    e.stack.push(id);
+}
+
+fn mark_start(in e: Enc, start: u64) -> u64 {
+    // The first mark at or past `start` (marks ascend).
+    let mut lo: u64 = 0;
+    let mut hi = e.marks.len();
+    loop {
+        if lo >= hi {
+            return lo;
+        }
+        let mid = wrapping_add(lo, (wrapping_sub(hi, lo)) >> 1);
+        if word_at(in e.marks, mid) < start {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+fn node_hash(in e: Enc, class: u64, start: u64) -> u64 {
+    let mut h = wrapping_add(class, NODE_SEED);
+    for i in start..e.stack.len() {
+        let x = (h << ROTATE) | (h >> wrapping_sub(64, ROTATE));
+        h = wrapping_mul(x ^ word_at(in e.stack, i), NODE_MUL);
+    }
+    h
+}
+
+fn grow_nodes(inout e: Enc) {
+    let size = wrapping_mul(e.n_at.len(), 2);
+    let mut hash: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut len: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut class: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..size {
+        hash.push(0);
+        at.push(EMPTY);
+        len.push(0);
+        class.push(0);
+    }
+    let mask = wrapping_sub(size, 1);
+    for k in 0..e.n_at.len() {
+        let a = word_at(in e.n_at, k);
+        if a == EMPTY {
+            continue;
+        }
+        let h = word_at(in e.n_hash, k);
+        let mut i = h & mask;
+        loop {
+            if word_at(in at, i) == EMPTY {
+                break;
+            }
+            i = wrapping_add(i, 1) & mask;
+        }
+        let _ = hash.try_set(i, h);
+        let _ = at.try_set(i, a);
+        let _ = len.try_set(i, word_at(in e.n_len, k));
+        let _ = class.try_set(i, word_at(in e.n_class, k));
+    }
+    e.n_hash = hash;
+    e.n_at = at;
+    e.n_len = len;
+    e.n_class = class;
+}
+
+// Ends the node begun at `start`: its offset, shared with any equal node of
+// the same class already written.
+pub fn end(inout e: Enc, class: u64, start: u64) -> u64 {
+    let hash = node_hash(in e, class, start);
+    let len = wrapping_sub(e.stack.len(), start);
+    let mask = wrapping_sub(e.n_at.len(), 1);
+    let mut i = hash & mask;
+    let first_mark = mark_start(in e, start);
+    loop {
+        let at = word_at(in e.n_at, i);
+        if at == EMPTY {
+            break;
+        }
+        if word_at(in e.n_hash, i) == hash
+            && word_at(in e.n_class, i) == class
+            && word_at(in e.n_len, i) == len
+        {
+            let mut same = true;
+            for k in 0..len {
+                if word_at(in e.words, wrapping_add(at, k))
+                    != word_at(in e.stack, wrapping_add(start, k))
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                e.stack.truncate(start);
+                e.marks.truncate(first_mark);
+                return at;
+            }
+        }
+        i = wrapping_add(i, 1) & mask;
+    }
+    let at = e.words.len();
+    for m in first_mark..e.marks.len() {
+        e.string_words.push(wrapping_sub(wrapping_add(at, word_at(in e.marks, m)), start));
+    }
+    e.marks.truncate(first_mark);
+    for k in start..e.stack.len() {
+        e.words.push(word_at(in e.stack, k));
+    }
+    e.stack.truncate(start);
+    let _ = e.n_hash.try_set(i, hash);
+    let _ = e.n_at.try_set(i, at);
+    let _ = e.n_len.try_set(i, len);
+    let _ = e.n_class.try_set(i, class);
+    e.n_used = wrapping_add(e.n_used, 1);
+    if wrapping_mul(e.n_used, 2) > e.n_at.len() {
+        grow_nodes(inout e);
+    }
+    at
+}
+
+// ---------------------------------------------------------------------------
+// Finishing.
+
+// The provisional ids in the byte order of their strings: a bottom-up merge
+// sort (stable, no recursion).
+fn sorted_ids(in e: Enc) -> ChunkSeq[u64] {
+    let n = e.s_off.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        order.push(i);
+    }
+    let mut scratch: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        scratch.push(0);
+    }
+    let mut width: u64 = 1;
+    loop {
+        if width >= n {
+            break;
+        }
+        let mut lo: u64 = 0;
+        loop {
+            if lo >= n {
+                break;
+            }
+            let mid_raw = wrapping_add(lo, width);
+            let mid = if mid_raw < n { mid_raw } else { n };
+            let hi_raw = wrapping_add(mid, width);
+            let hi = if hi_raw < n { hi_raw } else { n };
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            loop {
+                if k >= hi {
+                    break;
+                }
+                let take_a = if a >= mid {
+                    false
+                } else if b >= hi {
+                    true
+                } else {
+                    // Stable: the left run wins ties (there are none: ids
+                    // are distinct strings).
+                    !string_less(in e, word_at(in order, b), word_at(in order, a))
+                };
+                if take_a {
+                    let _ = scratch.try_set(k, word_at(in order, a));
+                    a = wrapping_add(a, 1);
+                } else {
+                    let _ = scratch.try_set(k, word_at(in order, b));
+                    b = wrapping_add(b, 1);
+                }
+                k = wrapping_add(k, 1);
+            }
+            lo = hi;
+        }
+        for i in 0..n {
+            let _ = order.try_set(i, word_at(in scratch, i));
+        }
+        width = wrapping_mul(width, 2);
+    }
+    order
+}
+
+// The finished stream: header, nodes, then the string table in sorted
+// order; and its text pool. The string ids in the nodes are renumbered to
+// the sorted order.
+pub fn finish(inout e: Enc, first: u64, second: u64, inout text: ChunkSeq[u8]) -> ChunkSeq[u64] {
+    let order = sorted_ids(in e);
+    let n = order.len();
+    // `rank[provisional] = sorted id`.
+    let mut rank: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        rank.push(0);
+    }
+    for id in 0..n {
+        let _ = rank.try_set(word_at(in order, id), id);
+    }
+    for k in 0..e.string_words.len() {
+        let at = word_at(in e.string_words, k);
+        let provisional = word_at(in e.words, at);
+        let _ = e.words.try_set(at, word_at(in rank, provisional));
+    }
+    let table = e.words.len();
+    let _ = e.words.try_set(0, first);
+    let _ = e.words.try_set(1, second);
+    let _ = e.words.try_set(2, n);
+    let _ = e.words.try_set(3, table);
+    for id in 0..n {
+        let provisional = word_at(in order, id);
+        let off = word_at(in e.s_off, provisional);
+        let len = word_at(in e.s_len, provisional);
+        e.words.push(text.len());
+        e.words.push(len);
+        for i in 0..len {
+            text.push(byte_at(in e.pool.as_slice(), wrapping_add(off, i)));
+        }
+    }
+    let mut joined: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    joined.extend(in e.words.as_slice());
+    joined
+}
