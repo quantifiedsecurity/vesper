@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use vesper_port_harness::stage2;
+use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend};
 
 /// The scratch directory beside the object, for the status file.
 const SCRATCH_SUFFIX: &str = "stage2";
@@ -445,6 +446,14 @@ fn main_inner() -> Result<(), String> {
         match outcome {
             Ok(o) if o.built() => return Ok(()),
             outcome => {
+                // The SH7 gate (#6826): a fallback to the Rust compiler would
+                // give the port tests a Cranelift object.
+                if Backend::from_environment()?.forbids_fallback(&library) {
+                    return Err(format!(
+                        "the Stage 2 port builder did not build {library}, and {BACKEND_ENV} \
+                         forbids leaving it to the Rust compiler: {outcome:?}"
+                    ));
+                }
                 // A listed library always says so: its object should be
                 // Stage 2's, and a builder that cannot run at all would
                 // otherwise leave every listed port on Rust unnoticed (#6549).

@@ -206,6 +206,7 @@ impl Port {
             stage2::WASMTIME_ENV,
             stage2::WASMTIME_FALLBACK_ENV,
             stage2::VERBOSE_ENV,
+            stage2::backend::BACKEND_ENV,
             &object_env,
             &binding_env,
         ] {
@@ -333,6 +334,15 @@ impl Port {
         };
         let outcome = stage2::build_cached(&request, &out.join("vesper-port-cas"));
         let built = matches!(outcome, Ok(o) if o.built());
+        let backend = stage2::backend::Backend::from_environment()?;
+        if !built && backend.forbids_fallback(&self.library) {
+            return Err(format!(
+                "the Stage 2 port builder did not build {} and {} forbids leaving it to the \
+                 Rust compiler: {outcome:?}",
+                self.library,
+                stage2::backend::BACKEND_ENV
+            ));
+        }
         if !built && std::env::var(stage2::VERBOSE_ENV).as_deref() == Ok("1") {
             println!(
                 "cargo:warning=vesper-port: the Stage 2 port builder left {} to the Rust compiler: {outcome:?}",

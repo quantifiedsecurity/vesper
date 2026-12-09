@@ -346,6 +346,7 @@ pub mod link_record {
 }
 /// Object comparison across `.text` sectionings (an executable's per-function
 /// sections against one `.text`).
+pub mod backend;
 pub mod elf_compare;
 pub(crate) use cache::build_cached;
 

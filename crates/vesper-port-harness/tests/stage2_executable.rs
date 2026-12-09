@@ -13,9 +13,15 @@
 //! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
 //! and passes, unless it runs under Bazel.
+//!
+//! `VESPER_STAGE2_BACKEND=sh7` (the SH7 switch gate, #6826) drops the
+//! byte comparison of `stage2_executables_match_rust`' objects, which the
+//! Vesper backend can never reproduce, and keeps the behaviour comparison
+//! of the linked executables; see [`Backend`].
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use vesper_port_harness::stage2::backend::Backend;
 use vesper_port_harness::stage2::link_record::{
     ARGUMENT_SEPARATOR, COMPILE_FLAG, COMPILES_FILE, LINK_ARGS_FILE, LINK_OBJECT_FILE, OUTPUT_FLAG,
     RECORD_DIR_ENV,
@@ -294,6 +300,10 @@ fn compare(
         }
     }
     let rust_object = dir.join("rust.o");
+    // The SH7 backend's objects differ from Cranelift's by design: the two
+    // executables' exit status and output are the check (#6826).
+    let backend = Backend::from_environment()?;
+    let compare_objects = compare_objects && backend.objects_equal_rust();
     if compare_objects {
         checked(
             Command::new(compiler)
