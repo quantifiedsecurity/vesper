@@ -1,21 +1,30 @@
 //! `vesper test` of the Rust-free `vesper` (packages/vesper-cli, whose
 //! `@vesper/test-engine` runs the unit tests of a standalone file on the
-//! Vesper evaluator, #6606) against the shipped compiler.
+//! Vesper evaluator, #6606) against the answers the Rust compiler gave,
+//! recorded in crates/vesper-stage2-gate/goldens/cli_test_engine/ (#6801).
 //!
 //! Stage B builds `@vesper/cli` into a component that runs in process under
-//! Wasmtime, as in `cli_front.rs`. Each case runs both compilers with the
-//! same arguments in a scratch directory. An answer that says `vesper test`
-//! is not in the Rust-free `vesper` yet is a decline; every other answer must
-//! equal the shipped compiler's byte for byte: exit status, stdout and
-//! stderr, after one documented exception. The Rust-free `vesper` has no
-//! JIT, so it reports every test on the `evaluator` engine with no
-//! `fallback_reason` (Matt, 2026-12-08); the shipped compiler's `jit` engine
-//! and its fallback reasons are rewritten the same way before the compare.
+//! Wasmtime, as in `cli_front.rs`. Each case runs with the same arguments in
+//! a scratch directory. An answer that says `vesper test` is not in the
+//! Rust-free `vesper` yet is a decline; every other answer must equal the
+//! recorded one byte for byte: exit status, stdout and stderr. One documented
+//! exception was applied when the answers were recorded: the Rust-free
+//! `vesper` has no JIT, so it reports every test on the `evaluator` engine
+//! with no `fallback_reason` (Matt, 2026-12-08); the recorded Rust answers
+//! have the compiler's `jit` engine and its fallback reasons rewritten the
+//! same way ([`without_jit`]).
+//!
+//! To re-record from the Rust compiler (the tag `rust-compiler-final`), run
+//! `record_cli_test_engine_goldens` with `VESPER_GOLDEN_RECORD=<its vesper>`
+//! and `VESPER_GOLDEN_PROVENANCE`; to accept a deliberate change of the
+//! Rust-free answers, run the main test with `VESPER_GOLDEN_BLESS=1`
+//! (tests/support/goldens.rs).
 //!
 //! The cases are the sources of [`SOURCES`] with their options, every
 //! standalone source of tests/vesper, and the usage and error cases of the
-//! option layer. The reference compiler is [`REFERENCE_ENV`]; without it the
-//! test says so and passes, unless it runs under Bazel.
+//! option layer.
+#[path = "support/goldens.rs"]
+mod goldens;
 mod support;
 
 use std::collections::BTreeMap;
@@ -24,13 +33,12 @@ use std::process::Command;
 use support::cli::Answer;
 use support::*;
 
-/// The shipped `vesper` to compare with.
-const REFERENCE_ENV: &str = "VESPER";
-/// The reference compiler already built by the scheduled bootstrap job.
-const DEFAULT_COMPILER_ENV: &str = "VESPER_DEFAULT_COMPILER";
+/// The suite and the family of its answers file.
+const GOLDEN_SUITE: &str = "cli_test_engine";
+const GOLDEN_FAMILY: &str = "test";
 /// Runs only the cases whose label contains this text (development).
 const ONLY_ENV: &str = "VESPER_TEST_ENGINE_ONLY";
-/// Prints the Rust-free answers without a reference compiler (development).
+/// Prints the Rust-free answers without comparing them (development).
 const SHOW_ENV: &str = "VESPER_TEST_ENGINE_SHOW";
 /// The Rust-free `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
@@ -211,10 +219,6 @@ const OPTION_CASES: &[&[&str]] = &[
     &["test", "x.ves", "--engines", "all", "--mutate"],
 ];
 
-fn bazel() -> bool {
-    std::env::var_os("TEST_SRCDIR").is_some()
-}
-
 fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     let out = Command::new(exe)
         .args(args)
@@ -329,24 +333,60 @@ fn suite(repo: &Path) -> Vec<String> {
     files
 }
 
-#[test]
-fn cli_test_engine_answers_as_the_shipped_compiler() {
-    with_large_stack(|| {
-        let exe = std::env::var_os(REFERENCE_ENV)
-            .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
-            .map(PathBuf::from);
-        let show_only = std::env::var_os(SHOW_ENV).is_some();
-        if exe.is_none() && !show_only {
-            assert!(
-                !bazel(),
-                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
-            );
-            eprintln!(
-                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
-            );
-            return;
+/// Writes the sources and package files the cases name under `work`, and
+/// lists the cases with the directory each runs in.
+fn cases(repo: &Path, work: &Path) -> Vec<(PathBuf, Vec<String>)> {
+    std::fs::create_dir_all(work).unwrap();
+    for (name, source) in SOURCES {
+        std::fs::write(work.join(name), source).unwrap();
+    }
+    for (name, text) in PACKAGE_FILES {
+        let path = work.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let mut cases: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let s = |v: &[&str]| -> Vec<String> { v.iter().map(|a| a.to_string()).collect() };
+    for (name, _) in SOURCES {
+        for options in OPTIONS {
+            let mut args = s(&["test", name]);
+            args.extend(options.iter().map(|a| a.to_string()));
+            cases.push((work.to_path_buf(), args));
         }
-        let exe = exe.map(|exe| std::path::absolute(&exe).unwrap());
+    }
+    for target in PACKAGE_TARGETS {
+        for options in [&[][..], &["--json"][..], &["--filter", "triple"][..]] {
+            let mut args = s(&["test", target]);
+            args.extend(options.iter().map(|a| a.to_string()));
+            cases.push((work.to_path_buf(), args));
+        }
+    }
+    for source in suite(repo) {
+        for options in [&["--no-cache"][..], &["--no-cache", "--json"][..]] {
+            let mut args = s(&["test", &source]);
+            args.extend(options.iter().map(|a| a.to_string()));
+            cases.push((repo.to_path_buf(), args));
+        }
+    }
+    for args in OPTION_CASES {
+        cases.push((work.to_path_buf(), s(args)));
+    }
+    cases
+}
+
+/// The key of a case in the answers file.
+fn label(args: &[String]) -> String {
+    args.join(" ")
+}
+
+#[test]
+fn cli_test_engine_answers_as_recorded() {
+    if std::env::var_os(goldens::RECORD_ENV).is_some() {
+        eprintln!("skipped: recording");
+        return;
+    }
+    with_large_stack(|| {
+        let show_only = std::env::var_os(SHOW_ENV).is_some();
         let repo = repo();
         let dir = fresh("cli-test-engine");
         let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
@@ -357,48 +397,13 @@ fn cli_test_engine_answers_as_the_shipped_compiler() {
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
 
         let work = dir.join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        for (name, source) in SOURCES {
-            std::fs::write(work.join(name), source).unwrap();
-        }
-        for (name, text) in PACKAGE_FILES {
-            let path = work.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
         let only = std::env::var(ONLY_ENV).ok();
-        let mut cases: Vec<(PathBuf, Vec<String>)> = Vec::new();
-        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|a| a.to_string()).collect() };
-        for (name, _) in SOURCES {
-            for options in OPTIONS {
-                let mut args = s(&["test", name]);
-                args.extend(options.iter().map(|a| a.to_string()));
-                cases.push((work.clone(), args));
-            }
-        }
-        for target in PACKAGE_TARGETS {
-            for options in [&[][..], &["--json"][..], &["--filter", "triple"][..]] {
-                let mut args = s(&["test", target]);
-                args.extend(options.iter().map(|a| a.to_string()));
-                cases.push((work.clone(), args));
-            }
-        }
-        for source in suite(&repo) {
-            for options in [&["--no-cache"][..], &["--no-cache", "--json"][..]] {
-                let mut args = s(&["test", &source]);
-                args.extend(options.iter().map(|a| a.to_string()));
-                cases.push((repo.clone(), args));
-            }
-        }
-        for args in OPTION_CASES {
-            cases.push((work.clone(), s(args)));
-        }
-
+        let mut goldens = goldens::Goldens::open(GOLDEN_SUITE, GOLDEN_FAMILY);
         let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
         let mut shown = Vec::new();
         let mut by_label: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for (cwd, args) in cases {
-            let label = args.join(" ");
+        for (cwd, args) in cases(&repo, &work) {
+            let label = label(&args);
             if only
                 .as_ref()
                 .is_some_and(|only| !label.contains(only.as_str()))
@@ -415,23 +420,19 @@ fn cli_test_engine_answers_as_the_shipped_compiler() {
             if is_decline(&ours) {
                 declined += 1;
                 row.1 += 1;
+                goldens.declined(&label);
                 continue;
             }
             answered += 1;
             row.0 += 1;
-            let Some(exe) = exe.as_ref() else {
+            if show_only {
                 eprintln!("vesper {label}\n{}", show(&ours));
                 continue;
-            };
-            let theirs = without_jit(reference(exe, &args, &cwd));
-            if ours != theirs {
+            }
+            if let Some(report) = goldens.expect(&label, &ours) {
                 mismatches += 1;
                 if shown.len() < MAX_SHOWN {
-                    shown.push(format!(
-                        "vesper {label}\n=== ours\n{}=== shipped\n{}",
-                        show(&ours),
-                        show(&theirs)
-                    ));
+                    shown.push(format!("vesper {report}\n=== ours\n{}", show(&ours)));
                 }
             }
         }
@@ -442,14 +443,45 @@ fn cli_test_engine_answers_as_the_shipped_compiler() {
         eprintln!("{answered} answered ({mismatches} differ), {declined} declined");
         assert!(
             mismatches == 0,
-            "{mismatches} answers differ from the shipped compiler:\n{}",
+            "{mismatches} answers differ from the recorded ones:\n{}",
             shown.join("\n")
         );
-        if only.is_none() {
+        if only.is_none() && !show_only {
+            goldens.finish();
             assert!(
                 answered >= MIN_ANSWERED,
                 "{answered} cases answered, fewer than {MIN_ANSWERED}"
             );
         }
     });
+}
+
+/// Records the Rust compiler's answers to every case (answered or declined
+/// by the Rust-free `vesper`): `VESPER_GOLDEN_RECORD=<its vesper>` and
+/// `VESPER_GOLDEN_PROVENANCE`. Runs the cases a second time in another
+/// scratch directory and requires the same answers, so no recorded answer
+/// holds a path or a time. Does nothing without the variable.
+#[test]
+fn record_cli_test_engine_goldens() {
+    let Some(exe) = std::env::var_os(goldens::RECORD_ENV).map(PathBuf::from) else {
+        eprintln!("skipped: set {} to record", goldens::RECORD_ENV);
+        return;
+    };
+    let exe = std::path::absolute(&exe).unwrap();
+    let repo = repo();
+    let mut goldens = goldens::Goldens::open(GOLDEN_SUITE, GOLDEN_FAMILY);
+    assert_eq!(goldens.mode(), goldens::Mode::Record);
+    for round in 0..2 {
+        let work = fresh("cli-test-engine-record").join("work");
+        for (cwd, args) in cases(&repo, &work) {
+            let answer = without_jit(reference(&exe, &args, &cwd));
+            let label = label(&args);
+            if round == 0 {
+                goldens.record(&label, &answer);
+            } else if let Some(report) = goldens.expect(&label, &answer) {
+                panic!("the answer is not repeatable: {report}");
+            }
+        }
+    }
+    goldens.finish();
 }
