@@ -1,0 +1,282 @@
+// `vesper build --target wasm32-wasip2` of a source file (slice E of #6558):
+// the source lowered in Vesper (@vesper/wasm-input), then
+// @vesper/wasm-backend builds the core module and its WIT,
+// @vesper/wit-component wraps them as a component and the component is
+// written atomically, as the hybrid's `wasm_build` (@vesper/driver-passes)
+// does over the Rust world. A source the Vesper lowering does not cover (an
+// erased stream, an `inout` element, ...) is left to the caller (`None`).
+use @vesper/ast::{Ast, StmtNode, none, type_at};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{optimizer_types};
+use @vesper/optimize::{optimize_checked};
+use @vesper/driver::{
+    Options, file_name, has, slot_entry, slot_output, slot_policy, windows_output_stage_prefix
+};
+use @vesper/driver-front::front::{source_names_tensor};
+use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_module};
+use @vesper/wasm-input::{WasmInputStatus, build_options, wasm_input_source};
+use @vesper/wit-component::{wit_component_command};
+use @vesper-std/env::{os, os_linux, os_macos, os_windows};
+use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
+use @vesper-std/fs::{IoError, process_id, replace_compiler_output};
+
+// `@vesper/wit-component` could not wrap the core module and gave no
+// diagnostic.
+const WASM_WRAP_DECLINED: Str = "wasm32-wasip2: internal: the Vesper component encoder declined this module";
+// The component written when `-o` is not given.
+const DEFAULT_OUTPUT: Str = "a.wasm";
+// The `/` of a Unix path.
+const SLASH: u8 = 47;
+
+fn missing_entry(in o: Options) -> i64 eff [Ffi[HybridDriver]] {
+    let entry = value(in o, slot_entry());
+    let message = fmt{
+        new;
+        write_str(in "wasm32-wasip2: entry: unknown entry function '"),
+        write_bytes(in entry.as_slice()),
+        write_str(in "'")
+    };
+    error(in message.as_slice())
+}
+
+fn invalid_host_capability(in name: Slice[u8], in signature: Str) -> i64 eff [Ffi[HybridDriver]] {
+    let message = fmt{
+        new;
+        write_str(in "wasm32-wasip2: entry: host capability "),
+        write_bytes(in name),
+        write_str(in " must be declared as `linear effect "),
+        write_bytes(in name),
+        write_str(in "` with "),
+        write_str(in signature),
+        write_str(in " and used without a label")
+    };
+    error(in message.as_slice())
+}
+
+// Rust puts the command's first staged file beside the output: the parent's
+// components without separators and final dots, a Unix root's slash kept.
+fn unix_stage_prefix(in path: Slice[u8], file_start: u64) -> ChunkSeq[u8] {
+    let parent = file_name(in path[0..file_start], false);
+    let mut prefix = ChunkSeq::new[u8]();
+    if parent.end != 0 {
+        prefix.extend(in path[0..parent.end]);
+        prefix.extend(in "/".as_bytes());
+    } else if path.try_get(0) == Option::Some(SLASH) {
+        prefix.extend(in "/".as_bytes());
+    } else {
+        prefix.extend(in "./".as_bytes());
+    }
+    prefix
+}
+
+fn temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let pid = widen_u64(process_id());
+    fmt{
+        new;
+        write_bytes(in prefix),
+        write_str(in ".vesper-tmp-"),
+        write_u64(pid),
+        write_str(in "-0")
+    }
+}
+
+// `StmtNode::kind` of a `let`, and `TypeNode::kind` of a type left to infer.
+const STMT_LET: u8 = 1;
+const TYPE_INFER: u8 = 5;
+
+// The module `text` lowers to, after the AST optimizer when `o` runs it
+// (checked arithmetic rewritten and folded, `let` types inferred), or None
+// when the Vesper front end does not take the source (a parse diagnostic, a
+// tensor module, a source the checker does not type, a `let` whose type the
+// AST cannot spell). The optimizer's module is lowered only when it rewrote an
+// expression: the shipped compiler lowers the module it checked otherwise.
+fn module_of(in o: Options, in text: Str) -> Option[Ast] {
+    if source_names_tensor(in text) {
+        return Option::None;
+    }
+    let lowered = lower_source(in text);
+    if lowered.p.d.code.len() != 0 {
+        return Option::None;
+    }
+    if !o.ast_optimize {
+        return Option::Some(lowered.ast);
+    }
+    let parsed = lowered.ast;
+    let (optimized, codes, inferred) = match optimizer_types(in text, sink parsed) {
+        Option::Some(t) => (t.ast, t.codes, t.inferred),
+        Option::None => return Option::None,
+    };
+    let (ast, changed) = optimize_checked(sink optimized, in codes, in inferred);
+    if !changed {
+        let again = lower_source(in text);
+        return Option::Some(again.ast);
+    }
+    for i in 0..ast.stmts.len() {
+        let st = match ast.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
+        };
+        if st.kind == STMT_LET && (st.ty == none() || type_at(in ast, st.ty).kind == TYPE_INFER) {
+            return Option::None;
+        }
+    }
+    Option::Some(ast)
+}
+
+// The exit code of `build --target wasm32-wasip2` of the source file
+// `source`, or `None` when the caller answers it.
+pub fn build_wasm(
+    in o: Options,
+    in source: Slice[u8]
+) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    if o.verifiers != 0 || has(in o, slot_policy()) || o.tee {
+        return Option::Some(error(in "--verify and --tee apply to native targets only".as_bytes()));
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let entry_bytes = value(in o, slot_entry());
+    let entry = match String::from_utf8(in entry_bytes.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let ast = match module_of(in o, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    let mut input = ChunkSeq::new[u8]();
+    let mut code: u64 = 0;
+    let status = wasm_input_source(
+        in text.as_str(),
+        in ast,
+        in entry.as_str(),
+        in build_options(o.optimize),
+        inout input,
+        inout code
+    );
+    if status != WasmInputStatus::Written {
+        return Option::None;
+    }
+    let mut core: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut wit: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match wasm_backend_module(in input.as_slice(), inout core, inout wit) {
+        WasmModuleResult::WasmModule => (),
+        WasmModuleResult::WasmMissingEntry => return Option::Some(missing_entry(in o)),
+        WasmModuleResult::WasmGenericEntry => {
+            return Option::Some(error(
+                in "wasm32-wasip2: entry: the entry must not be generic".as_bytes()
+            ));
+        },
+        WasmModuleResult::WasmInoutEntry => {
+            return Option::Some(error(
+                in "wasm32-wasip2: entry: entry parameters cannot be inout".as_bytes()
+            ));
+        },
+        WasmModuleResult::WasmOpenEntryRow => {
+            return Option::Some(error(
+                in "wasm32-wasip2: entry: the entry must have a closed effect row".as_bytes()
+            ));
+        },
+        WasmModuleResult::WasmInvalidHostCapability(name, signature) => {
+            return Option::Some(invalid_host_capability(in name.as_slice(), in signature.as_str()));
+        },
+        WasmModuleResult::WasmUnhandledEntryEffect(name) => {
+            let message = fmt{
+                new;
+                write_str(in "wasm32-wasip2: entry: the entry must handle effect "),
+                write_bytes(in name.as_slice()),
+                write_str(in ": the host provides only Stdout, Clock and Trace")
+            };
+            return Option::Some(error(in message.as_slice()));
+        },
+        WasmModuleResult::WasmRefusal(message) => {
+            return Option::Some(error(in message.as_slice()));
+        },
+        WasmModuleResult::WasmDeclined(message) => {
+            return Option::Some(error(in message.as_slice()));
+        },
+    }
+    let mut component: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut diagnostic = ChunkSeq::new[u8]();
+    let wrapped = wit_component_command(
+        in wit.as_slice(),
+        in core.as_slice(),
+        inout component,
+        inout diagnostic,
+        !o.optimize
+    );
+    if wrapped != 0 {
+        if diagnostic.len() != 0 {
+            let message = fmt{
+                new;
+                write_str(in "wasm32-wasip2: encoding: "),
+                write_bytes(in diagnostic.as_slice())
+            };
+            return Option::Some(error(in message.as_slice()));
+        }
+        return Option::Some(error(in WASM_WRAP_DECLINED.as_bytes()));
+    }
+    let mut path = value(in o, slot_output());
+    if !has(in o, slot_output()) {
+        path.extend(in DEFAULT_OUTPUT.as_bytes());
+    }
+    let host = os();
+    let staging = if host == os_windows() {
+        match windows_output_stage_prefix(in path.as_slice()) {
+            Option::Some(prefix) => temporary(in prefix.as_slice()),
+            Option::None => {
+                return Option::Some(error(in "output path must name a file".as_bytes()));
+            },
+        }
+    } else {
+        let leaf = file_name(in path.as_slice(), false);
+        if !leaf.found {
+            return Option::Some(error(in "output path must name a file".as_bytes()));
+        }
+        if host == os_linux() || host == os_macos() {
+            let prefix = unix_stage_prefix(in path.as_slice(), leaf.start);
+            temporary(in prefix.as_slice())
+        } else {
+            ChunkSeq::new[u8]()
+        }
+    };
+    let mut staged = false;
+    let failed = handle Fail[IoError] in {
+        replace_compiler_output(
+            in path.as_slice(),
+            in component.as_slice(),
+            in staging.as_slice(),
+            inout staged
+        );
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed != 0 {
+        // A host with no staging prefix names the output itself.
+        let failed_path = if staged || staging.len() == 0 {
+            path
+        } else {
+            staging
+        };
+        let detail = io_error_text(wrapping_sub(failed, 2));
+        let message = fmt{
+            new;
+            write_bytes(in failed_path.as_slice()),
+            write_str(in ": "),
+            write_bytes(in detail.as_slice())
+        };
+        return Option::Some(error(in message.as_slice()));
+    }
+    let line = fmt{
+        new;
+        write_str(in "built "),
+        write_bytes(in path.as_slice()),
+        write_str(in " (wasm32-wasip2 component)\n")
+    };
+    print(stdout_stream(), in line.as_slice());
+    Option::Some(0)
+}

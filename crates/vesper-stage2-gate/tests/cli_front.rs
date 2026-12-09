@@ -237,6 +237,40 @@ const MIN_EXPORT_REFUSALS: usize = 9;
 const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
 /// The programs of those fixtures the Rust-free `vesper` must build.
 const MIN_BPF_ANSWERS: usize = 3;
+
+/// The wasm backend's own fixtures and the target `build` compiles them for
+/// (#6558, slice E).
+const WASM_FIXTURES: &str = "tests/fixtures/wasm_backend";
+/// The Rust wasm backend's refusal of a construct it does not lower (an IR
+/// operation, an integer `bit_xor`, `usize`, `u128`, ...), which the Vesper
+/// backend does.
+const RUST_WASM_UNSUPPORTED_OPERATION: &str = "wasm32-wasip2: unsupported ";
+/// Sources whose component is run-equal, not byte-equal, to the Rust
+/// backend's: the Vesper backend reclaims region memory and lowers runtime
+/// sequence operations differently (tests/self_host_wasm_backend.rs compares
+/// those modules by running them). The build must still succeed with the
+/// same output text.
+const WASM_RUN_EQUAL_SOURCES: &[&str] = &[
+    "tests/fixtures/regions/accounting.ves",
+    "tests/fixtures/regions/aggregates.ves",
+    "tests/fixtures/regions/commit_reclaim.ves",
+    "tests/fixtures/regions/fault_bound.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/linear_take.ves",
+    "tests/fixtures/regions/nested_functions.ves",
+    "tests/fixtures/regions/recursion.ves",
+    "tests/fixtures/scoped_workers/parallel_sum.ves",
+    "tests/fixtures/verified_codegen/region_exhausted.ves",
+    "tests/fixtures/verified_codegen/region_fail.ves",
+    "tests/fixtures/verified_codegen/regions.ves",
+    "tests/fixtures/verified_codegen/syntax_pages.ves",
+];
+const WASM_TARGET: &str = "wasm32-wasip2";
+/// Every this many corpus sources are built for wasm: the Vesper lowering
+/// and component encoding run on the Stage 2 interpreter.
+const WASM_CORPUS_STRIDE: usize = 1;
+/// Fewest wasm builds the Vesper CLI must answer (not decline).
+const MIN_WASM_ANSWERS: usize = 400;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// A package with `.vsys` imports: `build --tee` refuses it as the shipped
@@ -316,6 +350,8 @@ const MIN_FORGE_INPUT_ANSWERS: usize = 150;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The reference compiler already built by the scheduled bootstrap job.
+/// `CLI_FRONT_DUMP=<dir>` keeps both outputs of a build whose bytes differ.
+const DUMP_ENV: &str = "CLI_FRONT_DUMP";
 const DEFAULT_COMPILER_ENV: &str = "VESPER_DEFAULT_COMPILER";
 
 /// The arguments of each case over one source path.
@@ -1014,12 +1050,35 @@ fn check_bpf_source(
     path: &str,
     differences: &mut Vec<String>,
 ) -> bool {
-    let object = dir.join("bpf.o");
+    check_target_source(cli, exe, repo, dir, path, "bpf", differences)
+}
+
+/// Whether the shipped compiler's answer is the Rust wasm backend's refusal of
+/// an IR operation it does not lower.
+fn refused_by_rust_wasm_backend(answer: &Answer) -> bool {
+    answer.code == 1
+        && std::str::from_utf8(&answer.stderr)
+            .is_ok_and(|stderr| stderr.contains(RUST_WASM_UNSUPPORTED_OPERATION))
+}
+
+/// `build --target <target>` of the source at `path` answers as the shipped
+/// compiler does, with the same output bytes, or declines: whether it
+/// answered.
+fn check_target_source(
+    cli: &Compiler,
+    exe: &Path,
+    repo: &Path,
+    dir: &Path,
+    path: &str,
+    target: &str,
+    differences: &mut Vec<String>,
+) -> bool {
+    let object = dir.join(format!("{target}.out"));
     let args = vec![
         String::from("build"),
         String::from(path),
         String::from("--target"),
-        String::from("bpf"),
+        String::from(target),
         String::from("-o"),
         object.to_string_lossy().into_owned(),
     ];
@@ -1038,15 +1097,36 @@ fn check_bpf_source(
     let _ = std::fs::remove_file(&object);
     let theirs = reference(exe, &args, repo);
     let their_object = std::fs::read(&object).ok();
+    if target == WASM_TARGET && ours.code == 0 && refused_by_rust_wasm_backend(&theirs) {
+        // The Vesper wasm backend lowers an operation the Rust backend
+        // refuses (a gap of the Rust backend, not a difference of the port).
+        eprintln!("wasm build of {path} succeeds where the shipped Rust backend refuses");
+        return true;
+    }
     if ours != theirs {
         differences.push(format!(
             "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
             show(&ours),
             show(&theirs)
         ));
-    } else if our_object != their_object {
+    } else if our_object != their_object
+        && !(target == WASM_TARGET && WASM_RUN_EQUAL_SOURCES.contains(&path))
+    {
+        if let Ok(keep) = std::env::var(DUMP_ENV) {
+            let stem = path.replace(['/', '.'], "_");
+            let keep = Path::new(&keep);
+            let _ = std::fs::create_dir_all(keep);
+            let _ = std::fs::write(
+                keep.join(format!("{stem}.ours")),
+                our_object.as_deref().unwrap_or_default(),
+            );
+            let _ = std::fs::write(
+                keep.join(format!("{stem}.shipped")),
+                their_object.as_deref().unwrap_or_default(),
+            );
+        }
         differences.push(format!(
-            "vesper {args:?} wrote another object than the shipped compiler"
+            "vesper {args:?} wrote another output than the shipped compiler"
         ));
     }
     true
@@ -1317,6 +1397,45 @@ fn is_decline(answer: &Answer, args: &[String]) -> bool {
                     .and_then(|rest| rest.strip_suffix(ENGINE_REFUSED))
                     == Some(command.as_str())
         })
+}
+
+/// `build --target wasm32-wasip2` of the wasm backend's fixtures and of every
+/// `WASM_CORPUS_STRIDE`th corpus source answers as the shipped compiler does,
+/// with the same component bytes, or declines.
+fn check_wasm_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let mut differences = Vec::new();
+    let mut answered = 0;
+    let mut paths: Vec<String> = Vec::new();
+    for entry in fixture_entries(&repo.join(WASM_FIXTURES)) {
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "ves") {
+            let rel = path
+                .strip_prefix(repo)
+                .unwrap_or_else(|err| {
+                    panic!("fixture {} outside the repository: {err}", path.display())
+                })
+                .to_string_lossy()
+                .replace('\\', "/");
+            paths.push(rel);
+        }
+    }
+    paths.extend(corpus(repo).into_iter().step_by(WASM_CORPUS_STRIDE));
+    for rel in &paths {
+        if check_target_source(cli, exe, repo, dir, rel, WASM_TARGET, &mut differences) {
+            answered += 1;
+        }
+    }
+    eprintln!("wasm builds answered: {answered} of {}", paths.len());
+    assert!(
+        differences.is_empty(),
+        "{} wasm build(s) differ from the shipped compiler:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+    assert!(
+        answered >= MIN_WASM_ANSWERS,
+        "only {answered} wasm builds answered"
+    );
 }
 
 /// `build --codegen verified` of each verified-codegen fixture, and of the
@@ -1997,6 +2116,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_rewritten_ir(&cli, &exe, &repo, &dir);
         check_tensor_programs(&cli, &exe, &repo, &dir);
         check_bpf_programs(&cli, &exe, &repo, &dir);
+        check_wasm_programs(&cli, &exe, &repo, &dir);
         check_export_refusals(&cli, &exe, &dir);
         check_tee_refusals(&cli, &exe, &repo, &dir);
         check_verified_programs(&cli, &exe, &repo, &dir);
