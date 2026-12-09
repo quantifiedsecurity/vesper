@@ -21,9 +21,16 @@ load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 # PATH, as the directory of each path binary.
 VESPER_TOOLS_DIR = "shipped"
 
+# The suffix of an executable file name on Windows.
+WINDOWS_EXE_SUFFIX = ".exe"
+
 def _vesper_tool_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
-    out = ctx.actions.declare_file("%s/%s" % (VESPER_TOOLS_DIR, ctx.attr.tool))
+    # `vesper <tool>` looks for `vesper-<tool>.exe` on Windows
+    # (packages/vesper-cli-commands/src/tool.ves `binary_name`).
+    windows = ctx.target_platform_has_constraint(ctx.attr._windows[platform_common.ConstraintValueInfo])
+    name = ctx.attr.tool + (WINDOWS_EXE_SUFFIX if windows else "")
+    out = ctx.actions.declare_file("%s/%s" % (VESPER_TOOLS_DIR, name))
     ctx.actions.run(
         executable = ctx.file.compiler,
         arguments = ["build", package.manifest.dirname, "-o", out.path],
@@ -50,6 +57,7 @@ vesper_tool = rule(
             mandatory = True,
             doc = "The tool's package, //packages/vesper-tool-<name>:package.",
         ),
-        "tool": attr.string(mandatory = True, doc = "The executable's name, `vesper-<name>`."),
+        "tool": attr.string(mandatory = True, doc = "The executable's name, `vesper-<name>` (`.exe` is added on Windows)."),
+        "_windows": attr.label(default = "@platforms//os:windows"),
     },
 )
