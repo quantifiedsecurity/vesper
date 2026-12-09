@@ -52,10 +52,11 @@ use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
-    ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
-    QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
-    check_exprs, ck_new, ex_site, fn_index, frozen_fact, FROZEN_CAPABILITY_CALLEE,
-    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE, place_of
+    ANSWER_DIAGNOSTIC, ANSWER_END, ANSWER_FUNCTION, ANSWER_START, ANSWER_WIDTH, Arg, Ck, Ex,
+    QUERY_ENCLOSING, QUERY_END, QUERY_METHOD, QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH,
+    answered_diagnostic, answered_function, stream_query, check_exprs, ck_new, ex_site, fn_index,
+    frozen_fact, FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE,
+    FROZEN_UNTYPED_CALLEE, place_of
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -3242,6 +3243,18 @@ fn answer_queries(
             grown = true;
             continue;
         }
+        if outcome.status != ST_OK && stream_query(start, end) {
+            // No such method for a stream: Rust's `stream_plan` takes it as
+            // not a stream, with no row. A diagnostic answer without a text
+            // tells core typing exactly that.
+            answers.push(start);
+            answers.push(end);
+            answers.push(ANSWER_DIAGNOSTIC);
+            answers.push(texts.len());
+            answers.push(0);
+            grown = true;
+            continue;
+        }
         if outcome.status != ST_OK {
             continue;
         }
@@ -3255,6 +3268,43 @@ fn answer_queries(
         answers.push(w(function));
         answers.push(0);
         grown = true;
+    }
+    grown
+}
+
+// Whether `answers` has a row for the span `start..end`.
+fn answered_query(in answers: ChunkSeq[u64], start: u64, end: u64) -> bool {
+    for a in 0..answers.len() / ANSWER_WIDTH {
+        let row = wrapping_mul(a, ANSWER_WIDTH);
+        if u64_at(in answers, add(row, ANSWER_START)) == start
+            && u64_at(in answers, add(row, ANSWER_END)) == end
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// A diagnostic answer without a text for each stream query of `ck` (the
+// absence of the method); whether there was any.
+fn silent_stream_answers(
+    in ck: Ck,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8]
+) -> bool {
+    let mut grown = false;
+    for q in 0..ck.queries.len() / QUERY_WIDTH {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        let start = u64_at(in ck.queries, add(row, QUERY_START));
+        let end = u64_at(in ck.queries, add(row, QUERY_END));
+        if stream_query(start, end) && !answered_query(in answers, start, end) {
+            answers.push(start);
+            answers.push(end);
+            answers.push(ANSWER_DIAGNOSTIC);
+            answers.push(texts.len());
+            answers.push(0);
+            grown = true;
+        }
     }
     grown
 }
@@ -3296,6 +3346,18 @@ fn checked_typed(
     let mut texts = ChunkSeq::new[u8]();
     let (first, input_types) = typed_run(in bytes, in answers, in texts);
     let mut ck = first;
+    if plain && !resolving {
+        // Every conformance is an inherent method here, so a stream method
+        // the type lacks has no conformance either: Rust's `stream_plan`
+        // takes the iterable as not a stream, with no row.
+        for _ in 0..MAX_RESOLVE_RUNS {
+            if !silent_stream_answers(in ck, inout answers, inout texts) {
+                break;
+            }
+            let (next, _) = typed_run(in bytes, in answers, in texts);
+            ck = next;
+        }
+    }
     if resolving {
         for _ in 0..MAX_RESOLVE_RUNS {
             if ck.queries.len() == 0

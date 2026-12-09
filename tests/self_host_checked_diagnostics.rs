@@ -7454,3 +7454,112 @@ fn array_element_writes_match_rust_or_decline() {
         tally.matched
     );
 }
+
+const TRAIT_STREAM_PRELUDE: &str = "trait Pull { fn next(inout self) -> Option[u64]; }
+trait Convert { fn into_stream(sink self) -> Tape; }
+affine struct Tape { value: u64 }
+impl Pull for Tape {
+    fn next(inout self) -> Option[u64] {
+        let value = self.value;
+        self.value = 0;
+        if value == 0 { Option::None } else { Option::Some(value) }
+    }
+}
+affine struct Reel { value: u64 }
+impl Convert for Reel {
+    fn into_stream(sink self) -> Tape { Tape { value: self.value } }
+}
+fn make() -> Reel { Reel { value: 4 } }
+affine struct Idle { value: u64 }
+trait Peek { fn next(in self) -> Option[u64]; }
+impl Peek for Idle {
+    fn next(in self) -> Option[u64] { Option::None }
+}
+affine struct Bare { value: u64 }
+";
+
+/// `for x in source` where the stream's `next(inout self)` or the
+/// iterable's `into_stream(sink self)` comes from a trait: `true` sources
+/// are valid; the others must match Rust or decline, never certify.
+const TRAIT_STREAM_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn main() -> u64 { let source = Tape { value: 5 }; let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let source = Reel { value: 5 }; let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut t: u64 = 0; for n in make() { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let source = Tape { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Reel { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Tape { value: 5 }; let mut t: u64 = 0; for n in source { let m: bool = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Idle { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Bare { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let v: ChunkSeq[u64] = ChunkSeq::new[u64](); let mut t: u64 = 0; for n in v { t = n; } t }",
+        true,
+    ),
+];
+
+#[test]
+fn trait_stream_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in TRAIT_STREAM_SOURCES.iter().enumerate() {
+        let source = format!("{TRAIT_STREAM_PRELUDE}{body}");
+        let name = format!("trait stream for {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        eprintln!("{name}: {answer:?} rust {rows:?}");
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("trait stream for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_TRAIT_STREAM_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// The valid sources of [`TRAIT_STREAM_SOURCES`].
+const MIN_TRAIT_STREAM_CERTIFIED: usize = 4;
