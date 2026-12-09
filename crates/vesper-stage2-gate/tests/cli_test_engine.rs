@@ -57,6 +57,93 @@ const JIT_ENGINE: &str = "jit";
 const EVALUATOR_ENGINE: &str = "evaluator";
 const FALLBACK_KEY: &str = ",\"fallback_reason\":\"";
 
+/// Sources whose answers are not the Rust compiler's, which had the bug each
+/// one covers (so they have no recorded answer): the source's name, its text
+/// and the stdout `vesper test` prints for it (all tests pass).
+const FIXED_SOURCES: &[(&str, &str, &str)] = &[
+    // 128-bit parameters and results: the shipped compiler's JIT panicked on
+    // them; the Rust-free `vesper` runs them on the evaluator.
+    (
+        "wide.ves",
+        r#"
+fn widen(x: i128) -> i128 {
+    wrapping_add(x, x)
+}
+
+fn ident(x: u128) -> u128 {
+    x
+}
+
+test {
+    @test
+    fn test_widen() -> bool {
+        widen(21) == 42
+    }
+
+    @test
+    fn test_ident() -> bool {
+        ident(7) == 7
+    }
+}
+"#,
+        "wide.ves:11:5: PASS test_widen (ok) [evaluator]\nwide.ves:16:5: PASS test_ident (ok) [evaluator]\ntests: 2 passed, 0 failed (0 file error(s))\n",
+    ),
+    // A tuple literal beside a typed tuple takes its element types: the
+    // shipped compiler compared `(u8, u8)` with `(i64, i64)` and said false.
+    (
+        "tuple_bytes.ves",
+        r#"
+fn pair(x: u8) -> (u8, u8) {
+    (x, wrapping_add(x, 1))
+}
+
+fn wide(x: i64) -> (i64, i64) {
+    (x, wrapping_add(x, 1))
+}
+
+test {
+    @test
+    fn test_pair() -> bool {
+        pair(1) == (1, 2)
+    }
+
+    @test
+    fn test_pair_differs() -> bool {
+        pair(1) != (1, 3)
+    }
+
+    @test
+    fn test_annotated() -> bool {
+        let t: (u8, u8) = (1, 2);
+        pair(1) == t
+    }
+
+    @test
+    fn test_suffixed() -> bool {
+        pair(1) == (1u8, 2u8)
+    }
+
+    @test
+    fn test_destructured() -> bool {
+        let (a, b) = pair(1);
+        a == 1 && b == 2
+    }
+
+    @test
+    fn test_left_literal() -> bool {
+        (1, 2) == pair(1)
+    }
+
+    @test
+    fn test_wide_tuple() -> bool {
+        wide(1) == (1, 2)
+    }
+}
+"#,
+        "tuple_bytes.ves:11:5: PASS test_pair (ok) [evaluator]\ntuple_bytes.ves:16:5: PASS test_pair_differs (ok) [evaluator]\ntuple_bytes.ves:21:5: PASS test_annotated (ok) [evaluator]\ntuple_bytes.ves:27:5: PASS test_suffixed (ok) [evaluator]\ntuple_bytes.ves:32:5: PASS test_destructured (ok) [evaluator]\ntuple_bytes.ves:38:5: PASS test_left_literal (ok) [evaluator]\ntuple_bytes.ves:43:5: PASS test_wide_tuple (ok) [evaluator]\ntests: 7 passed, 0 failed (0 file error(s))\n",
+    ),
+];
+
 /// A package-free source and its name.
 const SOURCES: &[(&str, &str)] = &[
     (
@@ -435,6 +522,25 @@ fn cli_test_engine_answers_as_recorded() {
                     shown.push(format!("vesper {report}\n=== ours\n{}", show(&ours)));
                 }
             }
+        }
+        for (name, source, stdout) in FIXED_SOURCES {
+            if only
+                .as_ref()
+                .is_some_and(|only| !name.contains(only.as_str()))
+            {
+                continue;
+            }
+            std::fs::write(work.join(name), source).unwrap();
+            let argv = ["vesper", "test", name].map(String::from).to_vec();
+            let ours = cli
+                .prepared
+                .answer(&argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test {name} trapped: {e}"));
+            assert!(
+                ours.code == 0 && ours.stdout == stdout.as_bytes() && ours.stderr.is_empty(),
+                "vesper test {name} answered:\n{}\nexpected stdout:\n{stdout}",
+                show(&ours)
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
         for (label, (yes, no)) in &by_label {
