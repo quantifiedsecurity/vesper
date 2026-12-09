@@ -699,6 +699,13 @@ pub const INST_PERFORM: u64 = 147;
 // `invoke_continuation`: a call of the continuation a clause binds, as a
 // tail resumption or a saved one (`body_resume`).
 pub const INST_RESUME: u64 = 148;
+// `mul_wide(a, b)` (`call_function_into`'s intercept, `integer_widths`): the
+// words' `imul` and `umulhi`, stored as the `(low, high)` pair result. Extra
+// words: the two arguments' read kinds.
+pub const INST_MUL_WIDE: u64 = 149;
+// `mul_wide`'s two word arguments, and its `(low, high)` result in bytes.
+const MUL_WIDE_ARGS: u64 = 2;
+const MUL_WIDE_RESULT_BYTES: u64 = 16;
 // The arguments of an atomic call: the receiver, the values (none for a
 // load, two for a compare_exchange, else one) and the memory orders.
 const ATOMIC_RECEIVER_ARGS: u64 = 1;
@@ -4317,6 +4324,43 @@ impl Gen {
         stride
     }
 
+    // `mul_wide` (`call_function_into`'s intercept): two `in` word arguments,
+    // each read as `ir_temp` reads it, and a result pair of two words. The
+    // words are the arguments' read kinds.
+    fn body_mul_wide(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), wrapping_mul(nargs, CALL_ARG_WORDS));
+        let ntypes = self.program.op(after);
+        if nargs != MUL_WIDE_ARGS
+            || ntypes != 0
+            || self.program.op(add(inc(after), ntypes)) != 0
+            || self.body_lane(i.ty) != LANE_PRODUCT
+            || self.body_product_size(i.ty) != MUL_WIDE_RESULT_BYTES
+        {
+            return false;
+        }
+        for m in 0..nargs {
+            let base = add(add(i.a, CALL_ARGS), wrapping_mul(m, CALL_ARG_WORDS));
+            if self.program.op(base) != PASS_IN || !self.body_operand(in h, inc(base), inout ops) {
+                return false;
+            }
+            let vt = n32(u64_at(in h.vty, u64_at(in ops, m)));
+            let word_ty = default_type(inout self.ctx.types, vt);
+            let read = self.body_kind(word_ty);
+            if self.body_lane(vt) != LANE_I64 || read == NONE64 {
+                return false;
+            }
+            extra.push(read);
+        }
+        true
+    }
+
     // `Pinned::address` (`call_function_into`'s intercept): one `in`
     // argument, the receiver, read as `ir_temp` reads it and copied as
     // `expr` copies a struct. The words are the receiver's size and read kind.
@@ -5450,6 +5494,13 @@ impl Gen {
             }
             // Emitted with no callee word, as a builtin is.
             builtin_calls.push(call);
+        } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.mul_wide {
+            kind = INST_MUL_WIDE;
+            if !self.body_mul_wide(in h, i, inout ops, inout extra) {
+                return false;
+            }
+            // Emitted with no callee word, as a builtin is.
+            builtin_calls.push(call);
         } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.fail_raise {
             kind = INST_RAISE;
             if !self.body_raise_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
@@ -5765,6 +5816,7 @@ impl Gen {
                 && kind != INST_INOUT_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_ATOMIC
+                && kind != INST_MUL_WIDE
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
                 && kind != INST_PAIR
