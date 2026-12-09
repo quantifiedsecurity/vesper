@@ -1,0 +1,568 @@
+// @vesper/loom-admission: crates/vesper-loom-admission in Vesper (#6809).
+// Every operation reparses the complete caller-expected identity, current
+// key policy and attestation bundle, verifies the strict Ed25519/operator
+// quorum under the explicit clock, and hashes the actual bytes before
+// anything is stored. Reports are diagnostics, never reusable
+// authorization.
+//
+// `validate` is the Rust `validate`; `check_bytes` its `check_bytes`;
+// `report_json` the report's `serde_json` text. Errors come out as the
+// Rust `AdmissionError`'s Display.
+use @vesper-std/hash::blake3::{blake3, blake3_derive_key, digest_bytes, digest_hex};
+use @vesper-std/toml::debug::{put_debug_str};
+use @vesper/loom-trust::{Bundle, Diagnostic, Identity, Name, Policy, Report, verify};
+use self::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, json_out, key, null,
+    string, string_bytes, unsigned
+};
+use self::trust_json::{
+    parse_bundle, parse_identity, parse_policy, write_bundle, write_identity, write_policy
+};
+
+// The report schema version.
+pub const SCHEMA_VERSION: u64 = 1;
+// Owned blobs are bounded: 64 MiB.
+pub const MAX_BLOB_BYTES: u64 = 67108864;
+
+// An artifact blob's object id is `b3v1:artifact:blob:` and the 64 lowercase
+// hex digits of its digest; its BLAKE3 context names the same domain and kind.
+const ARTIFACT_BLOB_ID_PREFIX: Str = "b3v1:artifact:blob:";
+const ARTIFACT_BLOB_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 artifact blob";
+const DIGEST_BYTES: u64 = 32;
+const DIGEST_HEX_DIGITS: u64 = 64;
+const BYTE_MASK: u64 = 255;
+const U64_BYTES: u64 = 8;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A_LESS_TEN: u8 = 87;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const DIGIT_NINE: u8 = 57;
+
+// The digest domains (`digest` in the Rust crate).
+const DOMAIN_EXPECTED: Str = "vesper.loom.admission.expected.v1";
+const DOMAIN_POLICY: Str = "vesper.loom.admission.policy.v1";
+const DOMAIN_BUNDLE: Str = "vesper.loom.admission.bundle.v1";
+const DOMAIN_CONTEXT: Str = "vesper.loom.admission.context.v1";
+const DOMAIN_REPORT: Str = "vesper.loom.admission.report.v1";
+
+// The texts of the errors.
+const ERR_PARSE_EXPECTED: Str = "invalid Expected JSON: ";
+const ERR_PARSE_POLICY: Str = "invalid Policy JSON: ";
+const ERR_PARSE_BUNDLE: Str = "invalid Bundle JSON: ";
+const ERR_QUORUM: Str = "configured builder quorum rejected: ";
+const ERR_UNSUPPORTED_OUTPUT: Str = "artifact admission error: UnsupportedOutput";
+const ERR_INVALID_LIMITS: Str = "artifact admission error: InvalidLimits";
+const ERR_BLOB_LIMIT: Str = "artifact admission error: BlobLimit";
+const ERR_MISMATCH_START: Str = "artifact admission error: BlobMismatch { expected: ";
+const ERR_MISMATCH_ACTUAL: Str = ", actual: ";
+const ERR_MISMATCH_END: Str = " }";
+const DEBUG_OBJECT_ID_START: Str = "ObjectId { domain: Artifact, kind: Blob, digest: Digest(";
+const DEBUG_OBJECT_ID_END: Str = ") }";
+
+// `Operation`'s serialized names.
+pub const OPERATION_IMPORT: Str = "import";
+
+// `newly_stored` of a report: `Option<bool>`.
+pub const NEWLY_NONE: u64 = 0;
+pub const NEWLY_FALSE: u64 = 1;
+pub const NEWLY_TRUE: u64 = 2;
+
+// The digests of the evaluated context (`ContextReport`).
+pub struct ContextReport {
+    pub context_blake3: String,
+    pub expected_blake3: String,
+    pub policy_blake3: String,
+    pub bundle_blake3: String,
+    pub evaluated_at: u64,
+    pub max_blob_bytes: u64
+}
+
+// What `validate` found: the expected output's binary id, the context
+// digests, the verification report, and the policy for its minimum.
+pub struct Validated {
+    // The 32 digest bytes of the expected output blob id.
+    pub output: ChunkSeq[u8],
+    pub output_text: String,
+    pub context: ContextReport,
+    pub verification: Report,
+    pub minimum_operators: u64,
+    pub evaluated_at: u64
+}
+
+pub fn validated_new() -> Validated {
+    Validated {
+        output: ChunkSeq::new[u8](),
+        output_text: String::new(),
+        context: ContextReport {
+            context_blake3: String::new(),
+            expected_blake3: String::new(),
+            policy_blake3: String::new(),
+            bundle_blake3: String::new(),
+            evaluated_at: 0,
+            max_blob_bytes: 0
+        },
+        verification: Report {
+            accepted: false,
+            verified_keys: ChunkSeq::new[Name](),
+            verified_operators: ChunkSeq::new[Name](),
+            diagnostics: ChunkSeq::new[Diagnostic]()
+        },
+        minimum_operators: 0,
+        evaluated_at: 0
+    }
+}
+
+fn push_le64(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut x = value;
+    for _i in 0..U64_BYTES {
+        r#out.push(wrapping_u8(x & BYTE_MASK));
+        x = x >> 8;
+    }
+}
+
+// `digest(domain, value)`: the BLAKE3 hex of the length-prefixed domain
+// and the length-prefixed compact JSON.
+fn digest_of(in domain: Str, in json: Slice[u8]) -> String {
+    let mut preimage: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_le64(inout preimage, domain.len());
+    preimage.extend(in domain.as_bytes());
+    push_le64(inout preimage, json.len());
+    preimage.extend(in json);
+    let d = blake3(in preimage.as_slice());
+    let mut hex = String::new();
+    digest_hex(d, inout hex);
+    hex
+}
+
+fn cmp_bytes(in a: Slice[u8], in b: Slice[u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let x = match a.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let y = match b.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if x < y {
+            return -1;
+        }
+        if x > y {
+            return 1;
+        }
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+// `key_id` order of builders x and y of the policy.
+fn builder_cmp(in p: Policy, x: u64, y: u64) -> i64 {
+    match p.builders.try_get(x) {
+        Option::Some(tx) => match p.builders.try_get(y) {
+            Option::Some(ty) => cmp_bytes(in tx.key_id.as_bytes(), in ty.key_id.as_bytes()),
+            Option::None => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+// `key_id` order of attestations x and y of the bundle.
+fn attestation_cmp(in b: Bundle, x: u64, y: u64) -> i64 {
+    match b.attestations.try_get(x) {
+        Option::Some(ex) => match b.attestations.try_get(y) {
+            Option::Some(ey) =>
+                cmp_bytes(in ex.statement.key_id.as_bytes(), in ey.statement.key_id.as_bytes()),
+            Option::None => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+// The indices of the builders ordered by `key_id` (stable).
+fn builder_order(in p: Policy) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..p.builders.len() {
+        order.push(i);
+    }
+    for i in 1..order.len() {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let here = order.try_get(j).unwrap_or(0);
+            let before = order.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            if builder_cmp(in p, before, here) <= 0 {
+                break;
+            }
+            order.try_set(j, before);
+            order.try_set(wrapping_sub(j, 1), here);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    order
+}
+
+// The indices of the attestations ordered by their statements' `key_id`.
+fn attestation_order(in b: Bundle) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..b.attestations.len() {
+        order.push(i);
+    }
+    for i in 1..order.len() {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let here = order.try_get(j).unwrap_or(0);
+            let before = order.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            if attestation_cmp(in b, before, here) <= 0 {
+                break;
+            }
+            order.try_set(j, before);
+            order.try_set(wrapping_sub(j, 1), here);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    order
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    let n = nibble & NIBBLE_MASK;
+    if n < 10 {
+        wrapping_add(n, DIGIT_ZERO)
+    } else {
+        wrapping_add(n, LETTER_A_LESS_TEN)
+    }
+}
+
+fn push_hex(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        r#out.push(hex_digit(b >> NIBBLE_BITS));
+        r#out.push(hex_digit(b));
+    }
+}
+
+// The value of one lowercase hex digit; 255 for any other byte.
+fn lower_hex_value(b: u8) -> u8 {
+    if b >= DIGIT_ZERO && b <= DIGIT_NINE {
+        wrapping_sub(b, DIGIT_ZERO)
+    } else if b >= LOWER_A && b <= LOWER_F {
+        wrapping_sub(b, LETTER_A_LESS_TEN)
+    } else {
+        255
+    }
+}
+
+// The digest bytes of an artifact blob id's text, or false when the text
+// is not exactly such an id (`ObjectId::from_str` accepting an artifact
+// blob).
+fn artifact_blob_digest(in text: Slice[u8], inout digest: ChunkSeq[u8]) -> bool {
+    let prefix = ARTIFACT_BLOB_ID_PREFIX.as_bytes();
+    if text.len() != wrapping_add(prefix.len(), DIGEST_HEX_DIGITS) {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    for k in 0..DIGEST_BYTES {
+        let at = wrapping_add(prefix.len(), wrapping_mul(k, 2));
+        let hi = lower_hex_value(text.try_get(at).unwrap_or(0));
+        let lo = lower_hex_value(text.try_get(wrapping_add(at, 1)).unwrap_or(0));
+        if hi == 255 || lo == 255 {
+            return false;
+        }
+        digest.push(wrapping_add(wrapping_mul(hi, 16), lo));
+    }
+    true
+}
+
+fn parse_failure(in prefix: Str, in message: Slice[u8], inout error: ChunkSeq[u8]) {
+    error.extend(in prefix.as_bytes());
+    error.extend(in message);
+}
+
+// `Debug` of `Vec<Diagnostic>`.
+fn debug_diagnostics(inout r#out: ChunkSeq[u8], in ds: ChunkSeq[Diagnostic]) {
+    r#out.push(91);
+    for i in 0..ds.len() {
+        if i > 0 {
+            r#out.extend(in ", ".as_bytes());
+        }
+        match ds.try_get(i) {
+            Option::Some(d) => {
+                r#out.extend(in "Diagnostic { code: ".as_bytes());
+                put_debug_str(inout r#out, in d.code.as_bytes(), 0, d.code.len());
+                r#out.extend(in ", key_id: ".as_bytes());
+                match d.key_id {
+                    Option::Some(k) => {
+                        r#out.extend(in "Some(".as_bytes());
+                        put_debug_str(inout r#out, in k.as_bytes(), 0, k.len());
+                        r#out.push(41);
+                    },
+                    Option::None => r#out.extend(in "None".as_bytes()),
+                }
+                r#out.extend(in ", field: ".as_bytes());
+                put_debug_str(inout r#out, in d.field.as_bytes(), 0, d.field.len());
+                r#out.extend(in ", message: ".as_bytes());
+                put_debug_str(inout r#out, in d.message.as_bytes(), 0, d.message.len());
+                r#out.extend(in " }".as_bytes());
+            },
+            Option::None => {},
+        }
+    }
+    r#out.push(93);
+}
+
+// `validate`: reparse the context, verify the quorum, check the output
+// identity, and digest the context. False with the Rust error's Display
+// in `error`.
+pub fn validate(
+    in expected_json: Slice[u8],
+    in policy_json: Slice[u8],
+    in bundle_json: Slice[u8],
+    evaluated_at: u64,
+    max_blob_bytes: u64,
+    inout v: Validated,
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[Crypto]] {
+    if max_blob_bytes > MAX_BLOB_BYTES {
+        error.extend(in ERR_INVALID_LIMITS.as_bytes());
+        return false;
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let expected = match parse_identity(in expected_json, inout message) {
+        Option::Some(e) => e,
+        Option::None => {
+            parse_failure(in ERR_PARSE_EXPECTED, in message.as_slice(), inout error);
+            return false;
+        },
+    };
+    let policy = match parse_policy(in policy_json, inout message) {
+        Option::Some(p) => p,
+        Option::None => {
+            parse_failure(in ERR_PARSE_POLICY, in message.as_slice(), inout error);
+            return false;
+        },
+    };
+    let bundle = match parse_bundle(in bundle_json, inout message) {
+        Option::Some(b) => b,
+        Option::None => {
+            parse_failure(in ERR_PARSE_BUNDLE, in message.as_slice(), inout error);
+            return false;
+        },
+    };
+    let verification = verify(in expected, in bundle, in policy, evaluated_at);
+    if !verification.accepted {
+        error.extend(in ERR_QUORUM.as_bytes());
+        debug_diagnostics(inout error, in verification.diagnostics);
+        return false;
+    }
+    let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !artifact_blob_digest(in expected.output.as_bytes(), inout id) {
+        error.extend(in ERR_UNSUPPORTED_OUTPUT.as_bytes());
+        return false;
+    }
+    // All fields (including unused/revoked policy keys) affect policy
+    // identity. Sorting is safe only after strict verification rejected
+    // duplicate key IDs.
+    let builders = builder_order(in policy);
+    let attestations = attestation_order(in bundle);
+    let mut w = json_out(false);
+    write_identity(inout w, in expected);
+    let expected_blake3 = digest_of(in DOMAIN_EXPECTED, in w.bytes.as_slice());
+    let mut w = json_out(false);
+    write_policy(inout w, in policy, in builders.as_slice());
+    let policy_blake3 = digest_of(in DOMAIN_POLICY, in w.bytes.as_slice());
+    let mut w = json_out(false);
+    write_bundle(inout w, in bundle, in attestations.as_slice());
+    let bundle_blake3 = digest_of(in DOMAIN_BUNDLE, in w.bytes.as_slice());
+    let mut context = ContextReport {
+        context_blake3: String::new(),
+        expected_blake3: expected_blake3,
+        policy_blake3: policy_blake3,
+        bundle_blake3: bundle_blake3,
+        evaluated_at: evaluated_at,
+        max_blob_bytes: max_blob_bytes
+    };
+    let mut w = json_out(false);
+    write_context(inout w, in context);
+    context.context_blake3 = digest_of(in DOMAIN_CONTEXT, in w.bytes.as_slice());
+    v.output = id;
+    v.output_text = expected.output;
+    v.context = context;
+    v.verification = verification;
+    v.minimum_operators = policy.minimum_operators;
+    v.evaluated_at = evaluated_at;
+    true
+}
+
+// `ObjectId`'s Debug of the artifact blob with this digest (32 bytes).
+fn debug_object_id(inout r#out: ChunkSeq[u8], in digest: Slice[u8]) {
+    r#out.extend(in DEBUG_OBJECT_ID_START.as_bytes());
+    push_hex(inout r#out, in digest);
+    r#out.extend(in DEBUG_OBJECT_ID_END.as_bytes());
+}
+
+// `check_bytes`: the artifact is within the limit and is the expected
+// blob. False with the Rust error's Display in `error`.
+pub fn check_bytes(
+    in v: Validated,
+    in artifact: Slice[u8],
+    max_blob_bytes: u64,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    if artifact.len() > max_blob_bytes {
+        error.extend(in ERR_BLOB_LIMIT.as_bytes());
+        return false;
+    }
+    let mut actual: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    digest_bytes(blake3_derive_key(in ARTIFACT_BLOB_CONTEXT, in artifact), inout actual);
+    let expected = v.output.as_slice();
+    if cmp_bytes(in actual.as_slice(), in expected) != 0 {
+        error.extend(in ERR_MISMATCH_START.as_bytes());
+        debug_object_id(inout error, in expected);
+        error.extend(in ERR_MISMATCH_ACTUAL.as_bytes());
+        debug_object_id(inout error, in actual.as_slice());
+        error.extend(in ERR_MISMATCH_END.as_bytes());
+        return false;
+    }
+    true
+}
+
+pub fn write_context(inout w: JsonOut, in c: ContextReport) {
+    begin_object(inout w);
+    key(inout w, in "context_blake3");
+    string_bytes(inout w, in c.context_blake3.as_bytes());
+    key(inout w, in "expected_blake3");
+    string_bytes(inout w, in c.expected_blake3.as_bytes());
+    key(inout w, in "policy_blake3");
+    string_bytes(inout w, in c.policy_blake3.as_bytes());
+    key(inout w, in "bundle_blake3");
+    string_bytes(inout w, in c.bundle_blake3.as_bytes());
+    key(inout w, in "evaluated_at");
+    unsigned(inout w, c.evaluated_at);
+    key(inout w, in "max_blob_bytes");
+    unsigned(inout w, c.max_blob_bytes);
+    end_object(inout w);
+}
+
+fn write_names(inout w: JsonOut, in names: ChunkSeq[Name]) {
+    begin_array(inout w);
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(n) => {
+                item(inout w);
+                string_bytes(inout w, in n.text.as_bytes());
+            },
+            Option::None => {},
+        }
+    }
+    end_array(inout w);
+}
+
+// `VerificationReport` as `serde_json` writes it: `schema_version`,
+// `accepted`, `evaluated_at`, `minimum_operators`, the two sets and the
+// diagnostics.
+pub fn write_verification(
+    inout w: JsonOut,
+    in r: Report,
+    minimum_operators: u64,
+    evaluated_at: u64
+) {
+    begin_object(inout w);
+    key(inout w, in "schema_version");
+    unsigned(inout w, SCHEMA_VERSION);
+    key(inout w, in "accepted");
+    boolean(inout w, r.accepted);
+    key(inout w, in "evaluated_at");
+    unsigned(inout w, evaluated_at);
+    key(inout w, in "minimum_operators");
+    unsigned(inout w, minimum_operators);
+    key(inout w, in "verified_keys");
+    write_names(inout w, in r.verified_keys);
+    key(inout w, in "verified_operators");
+    write_names(inout w, in r.verified_operators);
+    key(inout w, in "diagnostics");
+    begin_array(inout w);
+    for i in 0..r.diagnostics.len() {
+        match r.diagnostics.try_get(i) {
+            Option::Some(d) => {
+                item(inout w);
+                begin_object(inout w);
+                key(inout w, in "code");
+                string_bytes(inout w, in d.code.as_bytes());
+                key(inout w, in "key_id");
+                match d.key_id {
+                    Option::Some(k) => string_bytes(inout w, in k.as_bytes()),
+                    Option::None => null(inout w),
+                }
+                key(inout w, in "field");
+                string_bytes(inout w, in d.field.as_bytes());
+                key(inout w, in "message");
+                string_bytes(inout w, in d.message.as_bytes());
+                end_object(inout w);
+            },
+            Option::None => {},
+        }
+    }
+    end_array(inout w);
+    end_object(inout w);
+}
+
+// `AdmissionReport` as `serde_json` writes it, with `report_blake3` as given.
+fn write_report(
+    inout w: JsonOut,
+    in v: Validated,
+    in report_blake3: Slice[u8],
+    in operation: Str,
+    size: u64,
+    newly: u64
+) {
+    begin_object(inout w);
+    key(inout w, in "schema_version");
+    unsigned(inout w, SCHEMA_VERSION);
+    key(inout w, in "report_blake3");
+    string_bytes(inout w, in report_blake3);
+    key(inout w, in "context");
+    write_context(inout w, in v.context);
+    key(inout w, in "operation");
+    string(inout w, in operation);
+    key(inout w, in "output");
+    string_bytes(inout w, in v.output_text.as_bytes());
+    key(inout w, in "size");
+    unsigned(inout w, size);
+    key(inout w, in "newly_stored");
+    if newly == NEWLY_NONE {
+        null(inout w);
+    } else {
+        boolean(inout w, newly == NEWLY_TRUE);
+    }
+    key(inout w, in "verification");
+    write_verification(inout w, in v.verification, v.minimum_operators, v.evaluated_at);
+    end_object(inout w);
+}
+
+// `serde_json::to_string_pretty(&AdmissionReport)`: the report of an
+// operation with its report digest (`Validated::report`).
+pub fn report_json(in v: Validated, in operation: Str, size: u64, newly: u64) -> ChunkSeq[u8] {
+    // The empty digest field is part of the versioned report preimage.
+    let mut w = json_out(false);
+    write_report(inout w, in v, in "".as_bytes(), in operation, size, newly);
+    let report_blake3 = digest_of(in DOMAIN_REPORT, in w.bytes.as_slice());
+    let mut pretty = json_out(true);
+    write_report(inout pretty, in v, in report_blake3.as_bytes(), in operation, size, newly);
+    pretty.bytes
+}

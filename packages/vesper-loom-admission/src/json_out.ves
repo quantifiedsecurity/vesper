@@ -1,0 +1,216 @@
+// serde_json's writers (`to_vec` and `to_string_pretty`) for the values of
+// the admission report: nested objects and arrays, compact or pretty with
+// two-space indents. A value is written between its `begin_*` and `end_*`;
+// an object member starts with `key`, an array element with `item`.
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DOUBLE_QUOTE: u8 = 34;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const ARRAY_START: u8 = 91;
+const BACKSLASH: u8 = 92;
+const ARRAY_END: u8 = 93;
+const OBJECT_START: u8 = 123;
+const OBJECT_END: u8 = 125;
+const FIRST_PRINTABLE: u8 = 32;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const ESCAPE_B: u8 = 98;
+const ESCAPE_F: u8 = 102;
+const ESCAPE_N: u8 = 110;
+const ESCAPE_R: u8 = 114;
+const ESCAPE_T: u8 = 116;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A_LESS_TEN: u8 = 87;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const DECIMAL_BASE: u64 = 10;
+// Each level of nesting indents two spaces.
+const INDENT_WIDTH: u64 = 2;
+// A level's stack entry: no member yet, or at least one.
+const LEVEL_EMPTY: u8 = 0;
+const LEVEL_USED: u8 = 1;
+
+pub struct JsonOut {
+    pub bytes: ChunkSeq[u8],
+    pretty: bool,
+    levels: ChunkSeq[u8]
+}
+
+pub fn json_out(pretty: bool) -> JsonOut {
+    JsonOut { bytes: ChunkSeq::new[u8](), pretty: pretty, levels: ChunkSeq::new[u8]() }
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    let n = nibble & NIBBLE_MASK;
+    if n < 10 {
+        wrapping_add(n, DIGIT_ZERO)
+    } else {
+        wrapping_add(n, LETTER_A_LESS_TEN)
+    }
+}
+
+fn indent(inout w: JsonOut) {
+    w.bytes.push(LINE_FEED);
+    let width = wrapping_mul(w.levels.len(), INDENT_WIDTH);
+    for _i in 0..width {
+        w.bytes.push(SPACE);
+    }
+}
+
+// What goes before a member or an element: a comma after the first, and
+// in pretty mode a line feed and the indent.
+fn separate(inout w: JsonOut) {
+    let depth = w.levels.len();
+    if depth == 0 {
+        return;
+    }
+    let top = wrapping_sub(depth, 1);
+    let used = match w.levels.try_get(top) {
+        Option::Some(u) => u == LEVEL_USED,
+        Option::None => false,
+    };
+    if used {
+        w.bytes.push(COMMA);
+    }
+    w.levels.try_set(top, LEVEL_USED);
+    if w.pretty {
+        indent(inout w);
+    }
+}
+
+fn open(inout w: JsonOut, bracket: u8) {
+    w.bytes.push(bracket);
+    w.levels.push(LEVEL_EMPTY);
+}
+
+fn close(inout w: JsonOut, bracket: u8) {
+    let depth = w.levels.len();
+    let used = match w.levels.try_get(wrapping_sub(depth, 1)) {
+        Option::Some(u) => u == LEVEL_USED,
+        Option::None => false,
+    };
+    w.levels.truncate(wrapping_sub(depth, 1));
+    if used && w.pretty {
+        indent(inout w);
+    }
+    w.bytes.push(bracket);
+}
+
+pub fn begin_object(inout w: JsonOut) {
+    open(inout w, OBJECT_START);
+}
+
+pub fn end_object(inout w: JsonOut) {
+    close(inout w, OBJECT_END);
+}
+
+pub fn begin_array(inout w: JsonOut) {
+    open(inout w, ARRAY_START);
+}
+
+pub fn end_array(inout w: JsonOut) {
+    close(inout w, ARRAY_END);
+}
+
+// An object member's key; the value follows.
+pub fn key(inout w: JsonOut, in name: Str) {
+    separate(inout w);
+    string_bytes(inout w, in name.as_bytes());
+    w.bytes.push(COLON);
+    if w.pretty {
+        w.bytes.push(SPACE);
+    }
+}
+
+// The start of an array element; the value follows.
+pub fn item(inout w: JsonOut) {
+    separate(inout w);
+}
+
+// A JSON string as serde_json writes it: `"` and `\` escaped, the control
+// bytes as `\b \f \n \r \t` or `\u00xx`, everything else as is.
+pub fn string_bytes(inout w: JsonOut, in text: Slice[u8]) {
+    w.bytes.push(DOUBLE_QUOTE);
+    for i in 0..text.len() {
+        let byte = match text.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        };
+        if byte == DOUBLE_QUOTE || byte == BACKSLASH {
+            w.bytes.push(BACKSLASH);
+            w.bytes.push(byte);
+        } else if byte < FIRST_PRINTABLE {
+            w.bytes.push(BACKSLASH);
+            if byte == BACKSPACE {
+                w.bytes.push(ESCAPE_B);
+            } else if byte == FORM_FEED {
+                w.bytes.push(ESCAPE_F);
+            } else if byte == LINE_FEED {
+                w.bytes.push(ESCAPE_N);
+            } else if byte == CARRIAGE_RETURN {
+                w.bytes.push(ESCAPE_R);
+            } else if byte == TAB {
+                w.bytes.push(ESCAPE_T);
+            } else {
+                w.bytes.extend(in "u00".as_bytes());
+                w.bytes.push(hex_digit(byte >> NIBBLE_BITS));
+                w.bytes.push(hex_digit(byte));
+            }
+        } else {
+            w.bytes.push(byte);
+        }
+    }
+    w.bytes.push(DOUBLE_QUOTE);
+}
+
+pub fn string(inout w: JsonOut, in text: Str) {
+    string_bytes(inout w, in text.as_bytes());
+}
+
+pub fn unsigned(inout w: JsonOut, value: u64) {
+    let start = w.bytes.len();
+    let mut x = value;
+    loop {
+        w.bytes.push(wrapping_u8(wrapping_add(x % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
+        x = x / DECIMAL_BASE;
+        if x == 0 {
+            break;
+        }
+    }
+    // The digits went in least significant first.
+    let mut i = start;
+    let mut j = wrapping_sub(w.bytes.len(), 1);
+    loop {
+        if i >= j {
+            break;
+        }
+        let a = match w.bytes.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        };
+        let b = match w.bytes.try_get(j) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let _x = w.bytes.try_set(i, b);
+        let _y = w.bytes.try_set(j, a);
+        i = wrapping_add(i, 1);
+        j = wrapping_sub(j, 1);
+    }
+}
+
+pub fn boolean(inout w: JsonOut, value: bool) {
+    if value {
+        w.bytes.extend(in "true".as_bytes());
+    } else {
+        w.bytes.extend(in "false".as_bytes());
+    }
+}
+
+pub fn null(inout w: JsonOut) {
+    w.bytes.extend(in "null".as_bytes());
+}

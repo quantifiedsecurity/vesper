@@ -1,0 +1,323 @@
+// `vesper_loom_trust::parse_identity`, `parse_policy` and `parse_bundle`:
+// `serde_json::from_slice` of the crate's `deny_unknown_fields` structs
+// with serde_json's error text, over @vesper/serde-typed's reader, into
+// @vesper/loom-trust's trees; and the writers of those values as
+// `serde_json` writes them (declared field order).
+use @vesper/loom-trust::{Identity, Statement, Envelope, Bundle, Builder, Policy};
+use @vesper/serde-typed::{
+    Parsed, Schema, TY_BOOL, TY_NAME, TY_STRING, TY_U32, TY_U64, TY_USIZE, parse_typed,
+    schema_field, schema_new, schema_struct, ty_struct, ty_vec, word
+};
+use self::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, key, string_bytes,
+    unsigned
+};
+
+// `vesper_loom_trust::MAX_JSON_BYTES`: 4 MiB.
+pub const MAX_JSON_BYTES: u64 = 4194304;
+const TOO_LARGE: Str = "attestation JSON exceeds 4 MiB";
+
+// The structs of the schema, by id (their order in `trust_schema`).
+const S_IDENTITY: u64 = 0;
+const S_STATEMENT: u64 = 1;
+const S_ATTESTATION: u64 = 2;
+const S_BUNDLE: u64 = 3;
+const S_BUILDER: u64 = 4;
+const S_POLICY: u64 = 5;
+
+fn trust_schema() -> Schema {
+    let mut s = schema_new();
+    let _identity = schema_struct(inout s, "BuildIdentity");
+    schema_field(inout s, "package", TY_NAME, 0);
+    schema_field(inout s, "version", TY_STRING, 0);
+    schema_field(inout s, "source_tree", TY_STRING, 0);
+    schema_field(inout s, "derivation", TY_STRING, 0);
+    schema_field(inout s, "target", TY_STRING, 0);
+    schema_field(inout s, "builder_blake3", TY_STRING, 0);
+    schema_field(inout s, "sandbox_contract", TY_STRING, 0);
+    schema_field(inout s, "output", TY_STRING, 0);
+    let _statement = schema_struct(inout s, "Statement");
+    schema_field(inout s, "schema_version", TY_U32, 0);
+    schema_field(inout s, "key_id", TY_STRING, 0);
+    schema_field(inout s, "identity", ty_struct(S_IDENTITY), 0);
+    schema_field(inout s, "issued_at", TY_U64, 0);
+    schema_field(inout s, "expires_at", TY_U64, 0);
+    let _attestation = schema_struct(inout s, "Attestation");
+    schema_field(inout s, "statement", ty_struct(S_STATEMENT), 0);
+    schema_field(inout s, "signature", TY_STRING, 0);
+    let _bundle = schema_struct(inout s, "AttestationBundle");
+    schema_field(inout s, "schema_version", TY_U32, 0);
+    schema_field(inout s, "attestations", ty_vec(S_ATTESTATION), 0);
+    let _builder = schema_struct(inout s, "TrustedBuilder");
+    schema_field(inout s, "key_id", TY_STRING, 0);
+    schema_field(inout s, "operator_id", TY_STRING, 0);
+    schema_field(inout s, "public_key", TY_STRING, 0);
+    schema_field(inout s, "valid_from", TY_U64, 0);
+    schema_field(inout s, "valid_until", TY_U64, 0);
+    schema_field(inout s, "revoked", TY_BOOL, 0);
+    let _policy = schema_struct(inout s, "BuilderPolicy");
+    schema_field(inout s, "schema_version", TY_U32, 0);
+    schema_field(inout s, "minimum_operators", TY_USIZE, 0);
+    schema_field(inout s, "max_statement_ttl", TY_U64, 0);
+    schema_field(inout s, "builders", ty_vec(S_BUILDER), 0);
+    s
+}
+
+// The next string of the tape.
+fn read_text(in p: Parsed, inout at: u64) -> String {
+    let a = word(in p.words, at);
+    let b = word(in p.words, wrapping_add(at, 1));
+    at = wrapping_add(at, 2);
+    let pool = p.pool.as_slice();
+    match String::from_utf8(in pool[a..b]) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn read_word(in p: Parsed, inout at: u64) -> u64 {
+    let w = word(in p.words, at);
+    at = wrapping_add(at, 1);
+    w
+}
+
+fn read_identity(in p: Parsed, inout at: u64) -> Identity {
+    let package = read_text(in p, inout at);
+    let version = read_text(in p, inout at);
+    let source_tree = read_text(in p, inout at);
+    let derivation = read_text(in p, inout at);
+    let target = read_text(in p, inout at);
+    let builder_blake3 = read_text(in p, inout at);
+    let sandbox_contract = read_text(in p, inout at);
+    let output = read_text(in p, inout at);
+    Identity {
+        package: package,
+        version: version,
+        source_tree: source_tree,
+        derivation: derivation,
+        target: target,
+        builder_blake3: builder_blake3,
+        sandbox_contract: sandbox_contract,
+        output: output
+    }
+}
+
+fn read_statement(in p: Parsed, inout at: u64) -> Statement {
+    let schema_version = wrapping_u32(read_word(in p, inout at));
+    let key_id = read_text(in p, inout at);
+    let identity = read_identity(in p, inout at);
+    let issued_at = read_word(in p, inout at);
+    let expires_at = read_word(in p, inout at);
+    Statement {
+        schema_version: schema_version,
+        key_id: key_id,
+        identity: identity,
+        issued_at: issued_at,
+        expires_at: expires_at
+    }
+}
+
+fn read_bundle(in p: Parsed) -> Bundle {
+    let mut at: u64 = 0;
+    let schema_version = wrapping_u32(read_word(in p, inout at));
+    let count = read_word(in p, inout at);
+    let mut attestations: ChunkSeq[Envelope] = ChunkSeq::new[Envelope]();
+    for _i in 0..count {
+        let statement = read_statement(in p, inout at);
+        let signature = read_text(in p, inout at);
+        attestations.push(Envelope { statement: statement, signature: signature });
+    }
+    Bundle { schema_version: schema_version, attestations: attestations }
+}
+
+fn read_policy(in p: Parsed) -> Policy {
+    let mut at: u64 = 0;
+    let schema_version = wrapping_u32(read_word(in p, inout at));
+    let minimum_operators = read_word(in p, inout at);
+    let max_statement_ttl = read_word(in p, inout at);
+    let count = read_word(in p, inout at);
+    let mut builders: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
+    for _i in 0..count {
+        let key_id = read_text(in p, inout at);
+        let operator_id = read_text(in p, inout at);
+        let public_key = read_text(in p, inout at);
+        let valid_from = read_word(in p, inout at);
+        let valid_until = read_word(in p, inout at);
+        let revoked = read_word(in p, inout at) != 0;
+        builders.push(Builder {
+            key_id: key_id,
+            operator_id: operator_id,
+            public_key: public_key,
+            valid_from: valid_from,
+            valid_until: valid_until,
+            revoked: revoked
+        });
+    }
+    Policy {
+        schema_version: schema_version,
+        minimum_operators: minimum_operators,
+        max_statement_ttl: max_statement_ttl,
+        builders: builders
+    }
+}
+
+fn too_large(inout error: ChunkSeq[u8]) {
+    error.extend(in TOO_LARGE.as_bytes());
+}
+
+// `parse_identity`: the identity, or none and serde_json's error text.
+pub fn parse_identity(in bytes: Slice[u8], inout error: ChunkSeq[u8]) -> Option[Identity] {
+    let none: Option[Identity] = Option::None;
+    if bytes.len() > MAX_JSON_BYTES {
+        too_large(inout error);
+        return none;
+    }
+    let schema = trust_schema();
+    let p = parse_typed(in bytes, in schema, S_IDENTITY);
+    if !p.ok {
+        error.extend(in p.error.as_slice());
+        return none;
+    }
+    let mut at: u64 = 0;
+    Option::Some(read_identity(in p, inout at))
+}
+
+// `parse_policy`.
+pub fn parse_policy(in bytes: Slice[u8], inout error: ChunkSeq[u8]) -> Option[Policy] {
+    let none: Option[Policy] = Option::None;
+    if bytes.len() > MAX_JSON_BYTES {
+        too_large(inout error);
+        return none;
+    }
+    let schema = trust_schema();
+    let p = parse_typed(in bytes, in schema, S_POLICY);
+    if !p.ok {
+        error.extend(in p.error.as_slice());
+        return none;
+    }
+    Option::Some(read_policy(in p))
+}
+
+// `parse_bundle`.
+pub fn parse_bundle(in bytes: Slice[u8], inout error: ChunkSeq[u8]) -> Option[Bundle] {
+    let none: Option[Bundle] = Option::None;
+    if bytes.len() > MAX_JSON_BYTES {
+        too_large(inout error);
+        return none;
+    }
+    let schema = trust_schema();
+    let p = parse_typed(in bytes, in schema, S_BUNDLE);
+    if !p.ok {
+        error.extend(in p.error.as_slice());
+        return none;
+    }
+    Option::Some(read_bundle(in p))
+}
+
+// ---------------------------------------------------------- writers
+
+pub fn write_identity(inout w: JsonOut, in id: Identity) {
+    begin_object(inout w);
+    key(inout w, in "package");
+    string_bytes(inout w, in id.package.as_bytes());
+    key(inout w, in "version");
+    string_bytes(inout w, in id.version.as_bytes());
+    key(inout w, in "source_tree");
+    string_bytes(inout w, in id.source_tree.as_bytes());
+    key(inout w, in "derivation");
+    string_bytes(inout w, in id.derivation.as_bytes());
+    key(inout w, in "target");
+    string_bytes(inout w, in id.target.as_bytes());
+    key(inout w, in "builder_blake3");
+    string_bytes(inout w, in id.builder_blake3.as_bytes());
+    key(inout w, in "sandbox_contract");
+    string_bytes(inout w, in id.sandbox_contract.as_bytes());
+    key(inout w, in "output");
+    string_bytes(inout w, in id.output.as_bytes());
+    end_object(inout w);
+}
+
+fn write_statement(inout w: JsonOut, in s: Statement) {
+    begin_object(inout w);
+    key(inout w, in "schema_version");
+    unsigned(inout w, widen_u64(s.schema_version));
+    key(inout w, in "key_id");
+    string_bytes(inout w, in s.key_id.as_bytes());
+    key(inout w, in "identity");
+    write_identity(inout w, in s.identity);
+    key(inout w, in "issued_at");
+    unsigned(inout w, s.issued_at);
+    key(inout w, in "expires_at");
+    unsigned(inout w, s.expires_at);
+    end_object(inout w);
+}
+
+// The bundle with its attestations in the order `order` gives (indices).
+pub fn write_bundle(inout w: JsonOut, in b: Bundle, in order: Slice[u64]) {
+    begin_object(inout w);
+    key(inout w, in "schema_version");
+    unsigned(inout w, widen_u64(b.schema_version));
+    key(inout w, in "attestations");
+    begin_array(inout w);
+    for n in 0..order.len() {
+        let at = match order.try_get(n) {
+            Option::Some(i) => i,
+            Option::None => 0,
+        };
+        match b.attestations.try_get(at) {
+            Option::Some(e) => {
+                item(inout w);
+                begin_object(inout w);
+                key(inout w, in "statement");
+                write_statement(inout w, in e.statement);
+                key(inout w, in "signature");
+                string_bytes(inout w, in e.signature.as_bytes());
+                end_object(inout w);
+            },
+            Option::None => {},
+        }
+    }
+    end_array(inout w);
+    end_object(inout w);
+}
+
+// The policy with its builders in the order `order` gives (indices).
+pub fn write_policy(inout w: JsonOut, in p: Policy, in order: Slice[u64]) {
+    begin_object(inout w);
+    key(inout w, in "schema_version");
+    unsigned(inout w, widen_u64(p.schema_version));
+    key(inout w, in "minimum_operators");
+    unsigned(inout w, p.minimum_operators);
+    key(inout w, in "max_statement_ttl");
+    unsigned(inout w, p.max_statement_ttl);
+    key(inout w, in "builders");
+    begin_array(inout w);
+    for n in 0..order.len() {
+        let at = match order.try_get(n) {
+            Option::Some(i) => i,
+            Option::None => 0,
+        };
+        match p.builders.try_get(at) {
+            Option::Some(t) => {
+                item(inout w);
+                begin_object(inout w);
+                key(inout w, in "key_id");
+                string_bytes(inout w, in t.key_id.as_bytes());
+                key(inout w, in "operator_id");
+                string_bytes(inout w, in t.operator_id.as_bytes());
+                key(inout w, in "public_key");
+                string_bytes(inout w, in t.public_key.as_bytes());
+                key(inout w, in "valid_from");
+                unsigned(inout w, t.valid_from);
+                key(inout w, in "valid_until");
+                unsigned(inout w, t.valid_until);
+                key(inout w, in "revoked");
+                boolean(inout w, t.revoked);
+                end_object(inout w);
+            },
+            Option::None => {},
+        }
+    }
+    end_array(inout w);
+    end_object(inout w);
+}

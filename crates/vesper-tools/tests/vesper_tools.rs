@@ -2771,6 +2771,510 @@ const RESOLVE_CASES: &[Case] = &[
     ),
 ];
 
+/// The signed fixture of the attest tool: an identity, a policy of two
+/// operators, their bundle and the artifact it signs (the files of
+/// crates/vesper-loom-trust/tests/fixtures), and variants that each break one
+/// thing. Most run at `--at 150`, inside the policy and statement windows;
+/// the `import` cases also read back the store.
+const ATTEST_FILES: &[(&str, &[u8])] = &[
+    (
+        "identity.json",
+        include_bytes!("fixtures/attest/identity.json"),
+    ),
+    ("policy.json", include_bytes!("fixtures/attest/policy.json")),
+    ("bundle.json", include_bytes!("fixtures/attest/bundle.json")),
+    (
+        "artifact.bin",
+        include_bytes!("fixtures/attest/artifact.bin"),
+    ),
+    (
+        "identity-tree.json",
+        include_bytes!("fixtures/attest/identity-tree.json"),
+    ),
+    (
+        "identity-other.json",
+        include_bytes!("fixtures/attest/identity-other.json"),
+    ),
+    (
+        "policy-three.json",
+        include_bytes!("fixtures/attest/policy-three.json"),
+    ),
+    (
+        "policy-revoked.json",
+        include_bytes!("fixtures/attest/policy-revoked.json"),
+    ),
+    (
+        "bundle-tampered.json",
+        include_bytes!("fixtures/attest/bundle-tampered.json"),
+    ),
+    ("other.bin", b"not the signed bytes"),
+    ("empty.json", b""),
+    ("brace.json", b"{"),
+    ("array.json", b"[]"),
+    ("extra.json", b"{\"package\":1}"),
+];
+
+/// A `verify` of the named identity, policy, bundle and artifact (and any
+/// further arguments) over [`ATTEST_FILES`].
+macro_rules! signed {
+    ($expected:expr, $policy:expr, $bundle:expr, $artifact:expr $(, $more:expr)*) => {
+        with_files(
+            &[
+                "verify",
+                "--expected",
+                $expected,
+                "--policy",
+                $policy,
+                "--bundle",
+                $bundle,
+                "--artifact",
+                $artifact,
+                $($more,)*
+            ],
+            ATTEST_FILES,
+            &[],
+        )
+    };
+}
+
+/// Where `import` puts the signed blob, and the layout marker.
+const ATTEST_OBJECT: &str = "store/objects/v1/artifact/blob/8d/8dcf0460049a0a16a51cafcf33facd9d53d4ac90744a780f641937b55f8036f3";
+const ATTEST_LAYOUT: &str = "store/LAYOUT";
+
+const ATTEST_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&[]),
+    args(&["bogus"]),
+    args(&["verify"]),
+    args(&["verify", "--expected"]),
+    args(&[
+        "verify",
+        "--expected",
+        "identity.json",
+        "--expected",
+        "identity.json",
+    ]),
+    args(&["verify", "--bogus"]),
+    args(&["verify", "--store", "store"]),
+    args(&["import"]),
+    args(&[
+        "import",
+        "--expected",
+        "identity.json",
+        "--policy",
+        "policy.json",
+        "--bundle",
+        "bundle.json",
+        "--artifact",
+        "artifact.bin",
+    ]),
+    args(&["import", "--store"]),
+    args(&["verify", "--at"]),
+    args(&["verify", "--at", "1", "--at", "2"]),
+    args(&["verify", "--at", "-1"]),
+    args(&["verify", "--at", "+5"]),
+    args(&["verify", "--at", "18446744073709551616"]),
+    args(&["verify", "--at", "x"]),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    with_files(
+        &[
+            "verify",
+            "--json",
+            "--artifact",
+            "artifact.bin",
+            "--bundle",
+            "bundle.json",
+            "--policy",
+            "policy.json",
+            "--expected",
+            "identity.json",
+            "--at",
+            "0150",
+        ],
+        ATTEST_FILES,
+        &[],
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "5"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "2000",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "other.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "other.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy-three.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy-revoked.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle-tampered.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity-other.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity-tree.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity-tree.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "missing.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "missing.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "empty.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "brace.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "array.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "extra.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        ".",
+        "--at",
+        "150"
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "other.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "other.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle-tampered.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "5",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity-tree.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "missing.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            ".",
+            "--store",
+            "store",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "identity.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "deep/er/store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &["deep/er/store/LAYOUT"],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "audit",
@@ -2835,6 +3339,13 @@ const TOOLS: &[Tool] = &[
         cases: RESOLVE_CASES,
         generated: no_generated,
     },
+    Tool {
+        name: "attest",
+        rust: env!("CARGO_BIN_EXE_vesper-attest"),
+        package: "vesper-tool-attest",
+        cases: ATTEST_CASES,
+        generated: no_generated,
+    },
 ];
 
 /// Where `packages/` is: beside the crate under Cargo, in the runfiles under
@@ -2850,6 +3361,40 @@ fn packages() -> PathBuf {
         }
     }
     panic!("no packages directory beside the test")
+}
+
+/// The tools that link `@vesper/crypto`, whose C library the build must be
+/// told where to find (see [`crypto_link_dir`]).
+const NEEDS_CRYPTO: &[&str] = &["attest"];
+
+/// The static library of `@vesper/crypto` (`libvesper_crypto_sys.a`), which
+/// a Vesper executable that verifies signatures links: the directory named by
+/// `VESPER_CRYPTO_SYS_DIR`, else one beside this test's target directory, else
+/// the Bazel runfiles.
+fn crypto_link_dir() -> Option<PathBuf> {
+    const LIBRARY: &str = "libvesper_crypto_sys.a";
+    if let Some(dir) = std::env::var_os("VESPER_CRYPTO_SYS_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    for dir in exe.ancestors().skip(1).take(3) {
+        if dir.join(LIBRARY).is_file() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    let runfiles = PathBuf::from(std::env::var_os("TEST_SRCDIR")?);
+    let mut pending = vec![runfiles];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == LIBRARY) {
+                return Some(dir);
+            }
+        }
+    }
+    None
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -2977,13 +3522,28 @@ fn vesper_tools_match_their_rust_twins() {
             tool.name,
             std::env::consts::EXE_SUFFIX
         ));
-        let built = Command::new(&compiler)
+        let mut build = Command::new(&compiler);
+        build
             .arg("build")
             .arg(packages.join(tool.package))
             .arg("-o")
-            .arg(&exe)
-            .output()
-            .unwrap();
+            .arg(&exe);
+        if NEEDS_CRYPTO.contains(&tool.name) {
+            let Some(search) = crypto_link_dir() else {
+                assert!(
+                    std::env::var_os("TEST_SRCDIR").is_none(),
+                    "no libvesper_crypto_sys.a under Bazel for vesper-{}",
+                    tool.name
+                );
+                eprintln!(
+                    "skipped vesper-{}: no libvesper_crypto_sys.a (set VESPER_CRYPTO_SYS_DIR)",
+                    tool.name
+                );
+                continue;
+            };
+            build.arg("--link-search").arg(search);
+        }
+        let built = build.output().unwrap();
         assert!(
             built.status.success(),
             "vesper build {}: {}",

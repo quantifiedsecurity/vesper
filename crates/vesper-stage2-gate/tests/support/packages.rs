@@ -633,6 +633,18 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-audit, `vesper-audit` in Vesper (#6647, #6810): the offline dependency audit over @vesper/loom-audit with serde_json-exact readers, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-loom-admission",
+        "@vesper/loom-admission, configured-key admission of signed artifact bytes in Vesper (#6809): validated and reported over @vesper/loom-trust, built into `vesper-attest` by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-serde-typed",
+        "@vesper/serde-typed, a schema-table reader of derive-style serde_json inputs with serde_json's error texts (#6809): built into `vesper-attest` by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-attest",
+        "@vesper/tool-attest, `vesper-attest verify and import` in Vesper (#6809, part of #6647): built with `--link-search` for the crypto library by the shipped compiler and compared with the Rust tool on 50 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-json",
         "@vesper/tool-json, `vesper-json` in Vesper (#6647): the bounded JSON check over @vesper/serde's Doc, built by the shipped compiler and compared with the Rust tool on 36 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),

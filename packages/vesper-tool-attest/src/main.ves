@@ -1,0 +1,1079 @@
+// `vesper-attest verify|import`: offline signature quorum plus actual
+// blob-content checking (crates/vesper-tools/src/attest.rs). `verify` is
+// read-only; `import` repeats the current checks and ingests the exact
+// bytes into a CAS store only after acceptance.
+use @vesper-std/fs::{
+    IoError, error_text, error_of, kind_file, read_nofollow_limit, read_path_limit,
+    symlink_metadata_path
+};
+use @vesper-std/fs::sys::{os_close, os_file_len, os_open, os_read};
+use @vesper-std/hash::blake3::{blake3_new_derive_key, digest_bytes};
+use @vesper-std/process::{unix_seconds};
+use @vesper/loom-admission::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, json_out, key, string,
+    string_bytes, unsigned
+};
+use @vesper/loom-admission::trust_json::{parse_bundle, parse_identity, parse_policy};
+use @vesper/loom-admission::{
+    NEWLY_FALSE, NEWLY_TRUE, OPERATION_IMPORT, check_bytes, report_json, validate, validated_new
+};
+use @vesper/cas-store::report::error_text_of;
+use @vesper/cas-store::{is_ok as is_cas_ok, store_open, store_put_blob_expected};
+use @vesper/loom-trust::{Diagnostic, Identity, Name, Report, verify};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, print,
+    push_decimal, report_error, same
+};
+
+const HELP: Str = "Usage: vesper attest verify --expected identity.json --policy builders.json --bundle attestations.json --artifact output.bin [--at UNIX_SECONDS] [--json]\n       vesper attest import --expected identity.json --policy builders.json --bundle attestations.json --artifact output.bin --store DIRECTORY [--at UNIX_SECONDS] [--json]\n\nVerify the actual artifact blob and an Ed25519 quorum under configured keys/operator groups.\nimport repeats current checks and ingests the exact owned bytes into the CAS only after acceptance (64 MiB limit).\nverify is read-only and streams files up to 4 GiB.\n--at explicitly selects the evaluation time; the default is the host's current Unix time.\nThis does not authenticate source namespaces, prove hermeticity, implement Sigstore/TUF, or change cache trust.\n";
+
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const VERB_VERIFY: Str = "verify";
+const VERB_IMPORT: Str = "import";
+const OPT_EXPECTED: Str = "--expected";
+const OPT_POLICY: Str = "--policy";
+const OPT_BUNDLE: Str = "--bundle";
+const OPT_ARTIFACT: Str = "--artifact";
+const OPT_STORE: Str = "--store";
+const OPT_AT: Str = "--at";
+const OPT_JSON: Str = "--json";
+
+const MSG_VERB: Str = "attest requires verify or import; see attest --help";
+const MSG_AT_REQUIRES: Str = "--at requires Unix seconds";
+const MSG_AT_ONCE: Str = "--at may only be specified once";
+const MSG_AT_INVALID: Str = "invalid --at; expected unsigned Unix seconds";
+const MSG_STORE_REQUIRES: Str = "--store requires a directory";
+const MSG_STORE_REQUIRED: Str = "attest import requires --store";
+const MSG_CLOCK: Str = "host clock precedes the Unix epoch";
+const MSG_JSON_SIZE: Str = ": attestation JSON exceeds the size limit";
+const MSG_NOT_REGULAR: Str = ": artifact import requires a regular file without symlinks";
+const MSG_UNSUPPORTED_OUTPUT: Str = "attest CLI requires an artifact-domain blob output identity";
+const MSG_TOO_LARGE_VERIFY: Str = "artifact exceeds the CLI's 4 GiB limit";
+const MSG_TOO_LARGE_IMPORT: Str = "artifact exceeds the admission size limit";
+const MSG_CAS_ADMISSION: Str = "CAS admission: ";
+const MSG_ADMITTED: Str = "Signed artifact admitted to ";
+const MSG_TRUST_UNCHANGED: Str = "Configured-key admission only; build-cache trust is unchanged.";
+const MSG_MISMATCH: Str = "artifact bytes do not match the expected signed output";
+const MSG_REJECTED: Str = "builder attestation verification rejected the bundle";
+const MSG_INVALID_EXPECTED: Str = "invalid expected identity: ";
+const MSG_INVALID_POLICY: Str = "invalid builder policy: ";
+const MSG_INVALID_BUNDLE: Str = "invalid attestation bundle: ";
+const KIND_UNSUPPORTED_OUTPUT: Str = "unsupported_output";
+const KIND_TOO_LARGE: Str = "artifact_too_large";
+const KIND_ADMISSION: Str = "admission_rejected";
+// `ObjectId` tags: the artifact domain and the blob kind.
+const DOMAIN_ARTIFACT: u8 = 3;
+const KIND_BLOB: u8 = 1;
+
+const OPTION_START: u8 = 45;
+const LINE_FEED: u8 = 10;
+const PAREN_START: u8 = 40;
+const PAREN_END: u8 = 41;
+const PLUS: u8 = 43;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const QUOTE: u8 = 39;
+const SCHEMA_VERSION: u64 = 1;
+// The largest unsigned seconds an `--at` takes: u64::MAX.
+const U64_MAX: u64 = 18446744073709551615;
+const U64_MAX_TENTH: u64 = 1844674407370955161;
+const U64_MAX_LAST_DIGIT: u64 = 5;
+const DECIMAL_BASE: u64 = 10;
+// `vesper_loom_trust::MAX_JSON_BYTES`: each JSON input is at most 4 MiB.
+const MAX_JSON_BYTES: u64 = 4194304;
+// The CLI's artifact limit for `verify`: 4 GiB; the read chunk: 64 KiB.
+const MAX_ARTIFACT_BYTES: u64 = 4294967296;
+const CHUNK_BYTES: u64 = 65536;
+// `OpenOptions::read`.
+const MODE_READ: u32 = 0;
+// `vesper_loom_admission::MAX_BLOB_BYTES`: import takes at most 64 MiB.
+const MAX_BLOB_BYTES: u64 = 67108864;
+const ARTIFACT_BLOB_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 artifact blob";
+const ARTIFACT_BLOB_ID_PREFIX: Str = "b3v1:artifact:blob:";
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const LETTER_A_LESS_TEN: u8 = 87;
+
+// How the arguments parsed.
+const PARSE_RUN: u64 = 0;
+const PARSE_HELP: u64 = 1;
+const PARSE_ERROR: u64 = 2;
+
+struct Options {
+    importing: bool,
+    json: bool,
+    expected: Option[ChunkSeq[u8]],
+    policy: Option[ChunkSeq[u8]],
+    bundle: Option[ChunkSeq[u8]],
+    artifact: Option[ChunkSeq[u8]],
+    store: Option[ChunkSeq[u8]],
+    at: Option[u64]
+}
+
+fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+fn text_of(in text: Str) -> ChunkSeq[u8] {
+    copy_of(in text.as_bytes())
+}
+
+fn is(in arg: Slice[u8], in name: Str) -> bool {
+    same(in arg, in name.as_bytes())
+}
+
+fn is_help(in arg: Slice[u8]) -> bool {
+    is(in arg, in HELP_LONG) || is(in arg, in HELP_SHORT)
+}
+
+// `str::parse::<u64>`: an optional `+`, then digits, no overflow.
+fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
+    let mut at: u64 = 0;
+    if text.len() > 1 && text.try_get(0).unwrap_or(0) == PLUS {
+        at = 1;
+    }
+    if at >= text.len() {
+        return false;
+    }
+    let mut v: u64 = 0;
+    for i in at..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return false;
+        }
+        let d = widen_u64(wrapping_sub(c, DIGIT_ZERO));
+        if v > U64_MAX_TENTH || (v == U64_MAX_TENTH && d > U64_MAX_LAST_DIGIT) {
+            return false;
+        }
+        v = wrapping_add(wrapping_mul(v, DECIMAL_BASE), d);
+    }
+    value = v;
+    true
+}
+
+fn message_with(in prefix: Slice[u8], in middle: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in prefix);
+    m.extend(in middle);
+    m.extend(in suffix.as_bytes());
+    m
+}
+
+// `paths.insert(arg, path)` of one option that takes a path: the option's
+// slot, or the error text.
+fn take_path(
+    in args: Arguments,
+    inout next: u64,
+    in name: Slice[u8],
+    in requires: Str,
+    inout slot: Option[ChunkSeq[u8]],
+    inout message: ChunkSeq[u8]
+) -> bool {
+    if next >= argument_count(in args) {
+        message.extend(in requires.as_bytes());
+        return false;
+    }
+    let path = argument(in args, next);
+    next = wrapping_add(next, 1);
+    match slot {
+        Option::Some(_) => {
+            let again = message_with(in "".as_bytes(), in name, in " may only be specified once");
+            message.extend(in again.as_slice());
+            return false;
+        },
+        Option::None => {},
+    }
+    slot = Option::Some(path);
+    true
+}
+
+// The body of `run` up to the files: the verb and the options.
+fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u8]) -> u64 {
+    if argument_count(in args) == 0 {
+        message.extend(in MSG_VERB.as_bytes());
+        return PARSE_ERROR;
+    }
+    let verb = argument(in args, 0);
+    if is_help(in verb.as_slice()) {
+        return PARSE_HELP;
+    }
+    if is(in verb.as_slice(), in VERB_VERIFY) {
+        o.importing = false;
+    } else if is(in verb.as_slice(), in VERB_IMPORT) {
+        o.importing = true;
+    } else {
+        message.extend(in MSG_VERB.as_bytes());
+        return PARSE_ERROR;
+    }
+    let mut next: u64 = 1;
+    loop {
+        if next >= argument_count(in args) {
+            break;
+        }
+        let arg = argument(in args, next);
+        next = wrapping_add(next, 1);
+        let a = arg.as_slice();
+        if is_help(in a) {
+            return PARSE_HELP;
+        }
+        let mut ok = true;
+        if is(in a, in OPT_EXPECTED) {
+            ok = take_path(
+                in args,
+                inout next,
+                in a,
+                in "--expected requires a path",
+                inout o.expected,
+                inout message
+            );
+        } else if is(in a, in OPT_POLICY) {
+            ok = take_path(
+                in args,
+                inout next,
+                in a,
+                in "--policy requires a path",
+                inout o.policy,
+                inout message
+            );
+        } else if is(in a, in OPT_BUNDLE) {
+            ok = take_path(
+                in args,
+                inout next,
+                in a,
+                in "--bundle requires a path",
+                inout o.bundle,
+                inout message
+            );
+        } else if is(in a, in OPT_ARTIFACT) {
+            ok = take_path(
+                in args,
+                inout next,
+                in a,
+                in "--artifact requires a path",
+                inout o.artifact,
+                inout message
+            );
+        } else if is(in a, in OPT_STORE) && o.importing {
+            ok = take_path(
+                in args,
+                inout next,
+                in a,
+                in MSG_STORE_REQUIRES,
+                inout o.store,
+                inout message
+            );
+        } else if is(in a, in OPT_AT) {
+            match o.at {
+                Option::Some(_) => {
+                    message.extend(in MSG_AT_ONCE.as_bytes());
+                    return PARSE_ERROR;
+                },
+                Option::None => {},
+            }
+            if next >= argument_count(in args) {
+                message.extend(in MSG_AT_REQUIRES.as_bytes());
+                return PARSE_ERROR;
+            }
+            let text = argument(in args, next);
+            next = wrapping_add(next, 1);
+            let mut seconds: u64 = 0;
+            if !parse_u64(in text.as_slice(), inout seconds) {
+                message.extend(in MSG_AT_INVALID.as_bytes());
+                return PARSE_ERROR;
+            }
+            o.at = Option::Some(seconds);
+        } else if is(in a, in OPT_JSON) {
+            o.json = true;
+        } else {
+            message.extend(in "unknown attest option '".as_bytes());
+            message.extend(in a);
+            message.push(QUOTE);
+            return PARSE_ERROR;
+        }
+        if !ok {
+            return PARSE_ERROR;
+        }
+    }
+    PARSE_RUN
+}
+
+// What the options leave unsaid: the first required option that is absent.
+fn missing_option(in o: Options, inout message: ChunkSeq[u8]) -> bool {
+    let missing_expected = match o.expected {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let missing_policy = match o.policy {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let missing_bundle = match o.bundle {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let missing_artifact = match o.artifact {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let missing_store = match o.store {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    if missing_expected {
+        message.extend(in "attest requires --expected".as_bytes());
+    } else if missing_policy {
+        message.extend(in "attest requires --policy".as_bytes());
+    } else if missing_bundle {
+        message.extend(in "attest requires --bundle".as_bytes());
+    } else if missing_artifact {
+        message.extend(in "attest requires --artifact".as_bytes());
+    } else if o.importing && missing_store {
+        message.extend(in MSG_STORE_REQUIRED.as_bytes());
+    } else {
+        return false;
+    }
+    true
+}
+
+fn path_of(in slot: Option[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    match slot {
+        Option::Some(p) => copy_of(in p.as_slice()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// `<path>: <error>`, the text of an I/O error naming the file.
+fn io_message(in path: Slice[u8], e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    let text = error_text(e);
+    message.extend(in text.as_slice());
+    message
+}
+
+fn failed(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    report_error(in message);
+    EXIT_FAILED
+}
+
+// `println!` of `text`'s bytes and a line feed.
+fn println(in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(text.len(), 1));
+    line.extend(in text);
+    line.push(LINE_FEED);
+    print(in line.as_slice())
+}
+
+// `error(json, kind, message)`: the JSON error object when `json`, then the
+// error itself.
+fn fail_kind(json: bool, in kind: Str, in message: Str) -> u64 eff [Ffi[StdFs]] {
+    if json {
+        let mut w = json_out(true);
+        begin_object(inout w);
+        key(inout w, in "error");
+        begin_object(inout w);
+        key(inout w, in "kind");
+        string(inout w, in kind);
+        key(inout w, in "message");
+        string(inout w, in message);
+        end_object(inout w);
+        key(inout w, in "schema_version");
+        unsigned(inout w, SCHEMA_VERSION);
+        key(inout w, in "status");
+        string(inout w, in "error");
+        end_object(inout w);
+        if !println(in w.bytes.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    failed(in message.as_bytes())
+}
+
+// The same with a message that is not a constant.
+fn fail_kind_text(json: bool, in kind: Str, in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    if json {
+        let mut w = json_out(true);
+        begin_object(inout w);
+        key(inout w, in "error");
+        begin_object(inout w);
+        key(inout w, in "kind");
+        string(inout w, in kind);
+        key(inout w, in "message");
+        string_bytes(inout w, in message);
+        end_object(inout w);
+        key(inout w, in "schema_version");
+        unsigned(inout w, SCHEMA_VERSION);
+        key(inout w, in "status");
+        string(inout w, in "error");
+        end_object(inout w);
+        if !println(in w.bytes.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    failed(in message)
+}
+
+// The file at `path` into `data` (at most `limit` bytes), `<path>: <error>`
+// in `message` when it cannot be read.
+fn read_into(
+    in path: Slice[u8],
+    limit: u64,
+    inout data: ChunkSeq[u8]
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path, limit);
+        data.extend(in bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn read_limited(
+    in path: Slice[u8],
+    limit: u64,
+    inout data: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_into(in path, limit, inout data) {
+        Option::Some(e) => {
+            let m = io_message(in path, e);
+            message.extend(in m.as_slice());
+            false
+        },
+        Option::None => true,
+    }
+}
+
+// `input`: one of the JSON files, at most MAX_JSON_BYTES.
+fn input(
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if !read_limited(in path, wrapping_add(MAX_JSON_BYTES, 1), inout data, inout message) {
+        return false;
+    }
+    if data.len() > MAX_JSON_BYTES {
+        message.extend(in path);
+        message.extend(in MSG_JSON_SIZE.as_bytes());
+        return false;
+    }
+    true
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    let n = nibble & NIBBLE_MASK;
+    if n < 10 {
+        wrapping_add(n, DIGIT_ZERO)
+    } else {
+        wrapping_add(n, LETTER_A_LESS_TEN)
+    }
+}
+
+fn push_hex(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        r#out.push(hex_digit(b >> NIBBLE_BITS));
+        r#out.push(hex_digit(b));
+    }
+}
+
+// `ObjectId`'s text of an artifact blob with this digest.
+fn blob_id_text(in digest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in ARTIFACT_BLOB_ID_PREFIX.as_bytes());
+    push_hex(inout text, in digest);
+    text
+}
+
+// ---------------------------------------------------------- verify output
+
+fn write_name_array(inout w: JsonOut, in names: ChunkSeq[Name]) {
+    begin_array(inout w);
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(n) => {
+                item(inout w);
+                string_bytes(inout w, in n.text.as_bytes());
+            },
+            Option::None => {},
+        }
+    }
+    end_array(inout w);
+}
+
+// A `json!` value built from a serde value has its object keys sorted
+// (serde_json's `Map` is a `BTreeMap` here), so the identity and the
+// verification report come out in alphabetical order, not declaration order.
+fn write_identity_sorted(inout w: JsonOut, in id: Identity) {
+    begin_object(inout w);
+    key(inout w, in "builder_blake3");
+    string_bytes(inout w, in id.builder_blake3.as_bytes());
+    key(inout w, in "derivation");
+    string_bytes(inout w, in id.derivation.as_bytes());
+    key(inout w, in "output");
+    string_bytes(inout w, in id.output.as_bytes());
+    key(inout w, in "package");
+    string_bytes(inout w, in id.package.as_bytes());
+    key(inout w, in "sandbox_contract");
+    string_bytes(inout w, in id.sandbox_contract.as_bytes());
+    key(inout w, in "source_tree");
+    string_bytes(inout w, in id.source_tree.as_bytes());
+    key(inout w, in "target");
+    string_bytes(inout w, in id.target.as_bytes());
+    key(inout w, in "version");
+    string_bytes(inout w, in id.version.as_bytes());
+    end_object(inout w);
+}
+
+fn write_diagnostic_sorted(inout w: JsonOut, in d: Diagnostic) {
+    begin_object(inout w);
+    key(inout w, in "code");
+    string_bytes(inout w, in d.code.as_bytes());
+    key(inout w, in "field");
+    string_bytes(inout w, in d.field.as_bytes());
+    key(inout w, in "key_id");
+    match d.key_id {
+        Option::Some(k) => string_bytes(inout w, in k.as_bytes()),
+        Option::None => w.bytes.extend(in "null".as_bytes()),
+    }
+    key(inout w, in "message");
+    string_bytes(inout w, in d.message.as_bytes());
+    end_object(inout w);
+}
+
+fn write_verification_sorted(inout w: JsonOut, in r: Report, minimum_operators: u64, now: u64) {
+    begin_object(inout w);
+    key(inout w, in "accepted");
+    boolean(inout w, r.accepted);
+    key(inout w, in "diagnostics");
+    begin_array(inout w);
+    for i in 0..r.diagnostics.len() {
+        match r.diagnostics.try_get(i) {
+            Option::Some(d) => {
+                item(inout w);
+                write_diagnostic_sorted(inout w, in d);
+            },
+            Option::None => {},
+        }
+    }
+    end_array(inout w);
+    key(inout w, in "evaluated_at");
+    unsigned(inout w, now);
+    key(inout w, in "minimum_operators");
+    unsigned(inout w, minimum_operators);
+    key(inout w, in "schema_version");
+    unsigned(inout w, SCHEMA_VERSION);
+    key(inout w, in "verified_keys");
+    write_name_array(inout w, in r.verified_keys);
+    key(inout w, in "verified_operators");
+    write_name_array(inout w, in r.verified_operators);
+    end_object(inout w);
+}
+
+fn push_bool(inout r#out: ChunkSeq[u8], value: bool) {
+    if value {
+        r#out.extend(in "true".as_bytes());
+    } else {
+        r#out.extend(in "false".as_bytes());
+    }
+}
+
+// ---------------------------------------------------------- verify
+
+// The artifact's blob digest, streamed in chunks of CHUNK_BYTES, and its
+// length: the Rust `verify` loop (`File::open`, `metadata`, `read`). False
+// with the exit status in `status` when it ends the run.
+// `verify`'s artifact: streamed in CHUNK_BYTES reads through one hasher, as
+// the Rust tool does. An open error names the path; a read error does not.
+fn hash_artifact(
+    in path: Slice[u8],
+    json: bool,
+    inout digest: ChunkSeq[u8],
+    inout bytes: u64,
+    inout status: u64
+) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let fd = os_open(in path, MODE_READ, inout err);
+    if fd < 0 {
+        let m = io_message(in path, error_of(err));
+        status = failed(in m.as_slice());
+        return false;
+    }
+    if os_file_len(fd) > MAX_ARTIFACT_BYTES {
+        os_close(fd);
+        status = fail_kind(json, in KIND_TOO_LARGE, in MSG_TOO_LARGE_VERIFY);
+        return false;
+    }
+    let mut hasher = blake3_new_derive_key(in ARTIFACT_BLOB_CONTEXT);
+    let mut chunk: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    chunk.resize(CHUNK_BYTES, 0);
+    let mut total: u64 = 0;
+    loop {
+        let got = os_read(fd, inout chunk, 0, inout err);
+        if err != 0 {
+            os_close(fd);
+            let text = error_text(error_of(err));
+            status = failed(in text.as_slice());
+            return false;
+        }
+        if got == 0 {
+            break;
+        }
+        if wrapping_add(total, got) > MAX_ARTIFACT_BYTES {
+            os_close(fd);
+            status = fail_kind(json, in KIND_TOO_LARGE, in MSG_TOO_LARGE_VERIFY);
+            return false;
+        }
+        hasher.update(in chunk[0..got]);
+        total = wrapping_add(total, got);
+    }
+    os_close(fd);
+    digest_bytes(hasher.finalize(), inout digest);
+    bytes = total;
+    true
+}
+
+fn same_digest(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    same(in a, in b)
+}
+
+fn run_verify(
+    in o: Options,
+    now: u64,
+    in expected_bytes: Slice[u8],
+    in policy_bytes: Slice[u8],
+    in bundle_bytes: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[Crypto]] {
+    let json = o.json;
+    let mut parse_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let expected = match parse_identity(in expected_bytes, inout parse_message) {
+        Option::Some(e) => e,
+        Option::None => {
+            let m = message_with(
+                in MSG_INVALID_EXPECTED.as_bytes(),
+                in parse_message.as_slice(),
+                in ""
+            );
+            return failed(in m.as_slice());
+        },
+    };
+    let policy = match parse_policy(in policy_bytes, inout parse_message) {
+        Option::Some(p) => p,
+        Option::None => {
+            let m = message_with(
+                in MSG_INVALID_POLICY.as_bytes(),
+                in parse_message.as_slice(),
+                in ""
+            );
+            return failed(in m.as_slice());
+        },
+    };
+    let bundle = match parse_bundle(in bundle_bytes, inout parse_message) {
+        Option::Some(b) => b,
+        Option::None => {
+            let m = message_with(
+                in MSG_INVALID_BUNDLE.as_bytes(),
+                in parse_message.as_slice(),
+                in ""
+            );
+            return failed(in m.as_slice());
+        },
+    };
+    let mut wanted: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !blob_digest_of_id(in expected.output.as_bytes(), inout wanted) {
+        return fail_kind(json, in KIND_UNSUPPORTED_OUTPUT, in MSG_UNSUPPORTED_OUTPUT);
+    }
+    let artifact_path = path_of(in o.artifact);
+    let mut observed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut artifact_bytes: u64 = 0;
+    let mut status: u64 = EXIT_OK;
+    if !hash_artifact(
+        in artifact_path.as_slice(),
+        json,
+        inout observed,
+        inout artifact_bytes,
+        inout status
+    ) {
+        return status;
+    }
+    let matches = same_digest(in observed.as_slice(), in wanted.as_slice());
+    let verification = verify(in expected, in bundle, in policy, now);
+    let accepted = matches && verification.accepted;
+    let expected_id = blob_id_text(in wanted.as_slice());
+    let observed_id = blob_id_text(in observed.as_slice());
+    let operators = verification.verified_operators.len();
+    if json {
+        let mut w = json_out(true);
+        begin_object(inout w);
+        key(inout w, in "accepted");
+        boolean(inout w, accepted);
+        key(inout w, in "artifact");
+        begin_object(inout w);
+        key(inout w, in "bytes");
+        unsigned(inout w, artifact_bytes);
+        key(inout w, in "expected_id");
+        string_bytes(inout w, in expected_id.as_slice());
+        key(inout w, in "matches");
+        boolean(inout w, matches);
+        key(inout w, in "observed_id");
+        string_bytes(inout w, in observed_id.as_slice());
+        end_object(inout w);
+        key(inout w, in "basis");
+        string(inout w, in "configured_ed25519_keys_and_operator_groups");
+        key(inout w, in "cache_eligible");
+        boolean(inout w, false);
+        key(inout w, in "identity");
+        write_identity_sorted(inout w, in expected);
+        key(inout w, in "schema_version");
+        unsigned(inout w, SCHEMA_VERSION);
+        key(inout w, in "status");
+        if accepted {
+            string(inout w, in "verified");
+        } else {
+            string(inout w, in "rejected");
+        }
+        key(inout w, in "verification");
+        write_verification_sorted(inout w, in verification, policy.minimum_operators, now);
+        end_object(inout w);
+        if !println(in w.bytes.as_slice()) {
+            return EXIT_PANIC;
+        }
+    } else {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.extend(in "builder attestation verification: ".as_bytes());
+        if accepted {
+            text.extend(in "accepted".as_bytes());
+        } else {
+            text.extend(in "rejected".as_bytes());
+        }
+        text.push(LINE_FEED);
+        text.extend(in "artifact: ".as_bytes());
+        text.extend(in observed_id.as_slice());
+        text.push(32);
+        text.push(PAREN_START);
+        push_decimal(inout text, artifact_bytes);
+        text.extend(in " bytes; matches: ".as_bytes());
+        push_bool(inout text, matches);
+        text.push(PAREN_END);
+        text.push(LINE_FEED);
+        text.extend(in "verified operator groups: ".as_bytes());
+        push_decimal(inout text, operators);
+        text.extend(in " / ".as_bytes());
+        push_decimal(inout text, policy.minimum_operators);
+        text.extend(in " required\n".as_bytes());
+        for i in 0..verification.diagnostics.len() {
+            match verification.diagnostics.try_get(i) {
+                Option::Some(d) => {
+                    match d.key_id {
+                        Option::Some(k) => text.extend(in k.as_bytes()),
+                        Option::None => text.extend(in "policy".as_bytes()),
+                    }
+                    text.extend(in " [".as_bytes());
+                    text.extend(in d.code.as_bytes());
+                    text.extend(in "]: ".as_bytes());
+                    text.extend(in d.message.as_bytes());
+                    text.push(LINE_FEED);
+                },
+                Option::None => {},
+            }
+        }
+        text.extend(in "Configured-key verification only; cache trust is unchanged.\n".as_bytes());
+        if !print(in text.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    if !matches {
+        failed(in MSG_MISMATCH.as_bytes())
+    } else if !verification.accepted {
+        failed(in MSG_REJECTED.as_bytes())
+    } else {
+        EXIT_OK
+    }
+}
+
+// The digest bytes of an artifact blob id's text (`ObjectId::from_str`
+// accepting an artifact-domain blob).
+fn blob_digest_of_id(in text: Slice[u8], inout digest: ChunkSeq[u8]) -> bool {
+    let prefix = ARTIFACT_BLOB_ID_PREFIX.as_bytes();
+    if text.len() != wrapping_add(prefix.len(), 64) {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    for k in 0..32 {
+        let at = wrapping_add(prefix.len(), wrapping_mul(k, 2));
+        let hi = lower_hex_value(text.try_get(at).unwrap_or(0));
+        let lo = lower_hex_value(text.try_get(wrapping_add(at, 1)).unwrap_or(0));
+        if hi == 255 || lo == 255 {
+            return false;
+        }
+        digest.push(wrapping_add(wrapping_mul(hi, 16), lo));
+    }
+    true
+}
+
+fn lower_hex_value(b: u8) -> u8 {
+    if b >= 48 && b <= 57 {
+        wrapping_sub(b, 48)
+    } else if b >= 97 && b <= 102 {
+        wrapping_sub(b, 87)
+    } else {
+        255
+    }
+}
+
+// `fs::symlink_metadata(path)`'s file kind.
+fn kind_of(in path: Slice[u8], inout kind: u32) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        kind = symlink_metadata_path(in path).kind;
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// What `read_nofollow_limit` found: the bytes go to `artifact`.
+fn open_bounded(
+    in path: Slice[u8],
+    limit: u64,
+    inout artifact: ChunkSeq[u8],
+    inout size: u64,
+    inout regular: bool
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path, limit);
+        size = opened.id.size;
+        regular = opened.id.regular;
+        artifact.extend(in opened.bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `open_import_artifact` and the bounded read of `import_blob`: the bytes of
+// the artifact, or the status of the failure.
+fn read_import_artifact(
+    in path: Slice[u8],
+    json: bool,
+    inout artifact: ChunkSeq[u8],
+    inout status: u64
+) -> bool eff [Ffi[StdFs]] {
+    let mut kind: u32 = 0;
+    match kind_of(in path, inout kind) {
+        Option::Some(e) => {
+            let m = io_message(in path, e);
+            status = failed(in m.as_slice());
+            return false;
+        },
+        Option::None => {},
+    }
+    let mut regular_message = copy_of(in path);
+    regular_message.extend(in MSG_NOT_REGULAR.as_bytes());
+    if kind != kind_file() {
+        status = failed(in regular_message.as_slice());
+        return false;
+    }
+    let mut size: u64 = 0;
+    let mut is_regular = false;
+    match open_bounded(
+        in path,
+        wrapping_add(MAX_BLOB_BYTES, 1),
+        inout artifact,
+        inout size,
+        inout is_regular
+    ) {
+        Option::Some(e) => {
+            let m = io_message(in path, e);
+            status = failed(in m.as_slice());
+            return false;
+        },
+        Option::None => {},
+    }
+    if !is_regular {
+        status = failed(in regular_message.as_slice());
+        return false;
+    }
+    if size > MAX_BLOB_BYTES || artifact.len() > MAX_BLOB_BYTES {
+        status = fail_kind(json, in KIND_TOO_LARGE, in MSG_TOO_LARGE_IMPORT);
+        return false;
+    }
+    true
+}
+
+// `CAS admission: <error>` from a store reply that is an error.
+fn cas_failure(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in MSG_CAS_ADMISSION.as_bytes());
+    let text = error_text_of(in reply);
+    message.extend(in text.as_slice());
+    message
+}
+
+// `import_blob`: the checks of `verify`, then the exact bytes into the store.
+fn run_import(
+    in o: Options,
+    now: u64,
+    in expected_bytes: Slice[u8],
+    in policy_bytes: Slice[u8],
+    in bundle_bytes: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[Crypto]] {
+    let json = o.json;
+    let mut artifact: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut status: u64 = EXIT_OK;
+    let artifact_path = path_of(in o.artifact);
+    if !read_import_artifact(in artifact_path.as_slice(), json, inout artifact, inout status) {
+        return status;
+    }
+    let mut v = validated_new();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !validate(
+        in expected_bytes,
+        in policy_bytes,
+        in bundle_bytes,
+        now,
+        MAX_BLOB_BYTES,
+        inout v,
+        inout error
+    ) {
+        return fail_kind_text(json, in KIND_ADMISSION, in error.as_slice());
+    }
+    if !check_bytes(in v, in artifact.as_slice(), MAX_BLOB_BYTES, inout error) {
+        return fail_kind_text(json, in KIND_ADMISSION, in error.as_slice());
+    }
+    let store_path = path_of(in o.store);
+    let opened = store_open(in store_path.as_slice(), true);
+    if !is_cas_ok(in opened.as_slice()) {
+        let m = cas_failure(in opened.as_slice());
+        return fail_kind_text(json, in KIND_ADMISSION, in m.as_slice());
+    }
+    let mut expected_id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    expected_id.push(DOMAIN_ARTIFACT);
+    expected_id.push(KIND_BLOB);
+    expected_id.extend(in v.output.as_slice());
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let root_len = wrapping_sub(opened.len(), 1);
+    for i in 0..root_len {
+        root.push(opened.try_get(i).unwrap_or(0));
+    }
+    let put = store_put_blob_expected(
+        in root.as_slice(),
+        true,
+        in artifact.as_slice(),
+        in expected_id.as_slice()
+    );
+    if !is_cas_ok(in put.as_slice()) {
+        let m = cas_failure(in put.as_slice());
+        return fail_kind_text(json, in KIND_ADMISSION, in m.as_slice());
+    }
+    // The reply: the id, the size (8 bytes), the newly-stored byte, then 0.
+    let newly_byte = match put.as_slice().try_get(wrapping_sub(put.len(), 2)) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    };
+    let newly = if newly_byte == 0 {
+        NEWLY_FALSE
+    } else {
+        NEWLY_TRUE
+    };
+    if json {
+        let report = report_json(in v, in OPERATION_IMPORT, artifact.len(), newly);
+        if !println(in report.as_slice()) {
+            return EXIT_PANIC;
+        }
+    } else {
+        let mut line = text_of(in MSG_ADMITTED);
+        line.extend(in store_path.as_slice());
+        if !println(in line.as_slice()) || !println(in MSG_TRUST_UNCHANGED.as_bytes()) {
+            return EXIT_PANIC;
+        }
+    }
+    EXIT_OK
+}
+
+fn run(
+    in args: Arguments
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    let mut o = Options {
+        importing: false,
+        json: false,
+        expected: Option::None,
+        policy: Option::None,
+        bundle: Option::None,
+        artifact: Option::None,
+        store: Option::None,
+        at: Option::None
+    };
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let parsed = parse_options(in args, inout o, inout message);
+    if parsed == PARSE_HELP {
+        if print(in HELP.as_bytes()) {
+            return EXIT_OK;
+        }
+        return EXIT_PANIC;
+    }
+    if parsed == PARSE_ERROR {
+        return failed(in message.as_slice());
+    }
+    if missing_option(in o, inout message) {
+        return failed(in message.as_slice());
+    }
+    let expected_path = path_of(in o.expected);
+    let policy_path = path_of(in o.policy);
+    let bundle_path = path_of(in o.bundle);
+    let mut expected_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut policy_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut bundle_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !input(in expected_path.as_slice(), inout expected_bytes, inout message)
+        || !input(in policy_path.as_slice(), inout policy_bytes, inout message)
+        || !input(in bundle_path.as_slice(), inout bundle_bytes, inout message)
+    {
+        return failed(in message.as_slice());
+    }
+    let now = match o.at {
+        Option::Some(at) => at,
+        Option::None => match unix_seconds() {
+            Option::Some(s) => s,
+            Option::None => {
+                return failed(in MSG_CLOCK.as_bytes());
+            },
+        },
+    };
+    if o.importing {
+        return run_import(
+            in o,
+            now,
+            in expected_bytes.as_slice(),
+            in policy_bytes.as_slice(),
+            in bundle_bytes.as_slice()
+        );
+    }
+    run_verify(
+        in o,
+        now,
+        in expected_bytes.as_slice(),
+        in policy_bytes.as_slice(),
+        in bundle_bytes.as_slice()
+    )
+}
+
+pub fn main()
+    -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    let args = arguments();
+    run(in args)
+}
