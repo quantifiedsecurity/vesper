@@ -1164,6 +1164,113 @@ fn function_decl(inout j: J, in b: Slice[u8], in x: X, p: u64) {
 // `serde_json::to_vec_pretty(&interface::export(world, package))` of the
 // session's world encoding.
 pub fn interface_json(in b: Slice[u8]) -> ChunkSeq[u8] {
+    interface_render(in b, in "".as_bytes(), in "".as_bytes())
+}
+
+// The script lock's interface projections (`world_interface_inputs`): per
+// dependency record of `deps` (`name NUL prefix NUL`, the prefix being its
+// mangled package name) the compact JSON of `(schema_version,
+// semantics_version, name, declarations)`, the declarations being the
+// package's exports that are `publics` (NUL-terminated names) under the
+// prefix, or whose owner type is. Each answer is `name NUL json NUL`.
+pub fn interface_projections(
+    in b: Slice[u8],
+    in publics: Slice[u8],
+    in deps: Slice[u8]
+) -> ChunkSeq[u8] {
+    interface_render(in b, in publics, in deps)
+}
+
+// The end of the NUL-terminated record of `t` that starts at `from`.
+fn record_end(in t: Slice[u8], from: u64) -> u64 {
+    let mut end = from;
+    loop {
+        if end >= t.len() || byte_at(in t, end) == 0 {
+            return end;
+        }
+        end = wrapping_add(end, 1);
+    }
+}
+
+// Whether `publics` holds the name `t[s..s + l]` and it starts with `prefix`.
+fn is_export(in publics: Slice[u8], in prefix: Slice[u8], in t: Slice[u8], s: u64, l: u64) -> bool {
+    if l < prefix.len() || cmp_bytes(in t, s, prefix.len(), in prefix, 0, prefix.len()) != 0 {
+        return false;
+    }
+    let mut from: u64 = 0;
+    loop {
+        if from >= publics.len() {
+            return false;
+        }
+        let end = record_end(in publics, from);
+        if wrapping_sub(end, from) == l && cmp_bytes(in publics, from, l, in t, s, l) == 0 {
+            return true;
+        }
+        from = wrapping_add(end, 1);
+    }
+}
+
+// The offset of the first `::` of `t[from..to]`, or `to`.
+fn colons(in t: Slice[u8], from: u64, to: u64) -> u64 {
+    let mut i = from;
+    loop {
+        if wrapping_add(i, 1) >= to {
+            return to;
+        }
+        if byte_at(in t, i) == 58 && byte_at(in t, wrapping_add(i, 1)) == 58 {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Whether export key `t[s..s + l]` (`<package>::<kind>::<item>`) is an item
+// of the dependency whose export prefix is `prefix`, or of an exported owner.
+fn dependency_declares(
+    in publics: Slice[u8],
+    in prefix: Slice[u8],
+    in package: Slice[u8],
+    in t: Slice[u8],
+    s: u64,
+    l: u64
+) -> bool {
+    let head = wrapping_add(package.len(), 2);
+    if l < head
+        || cmp_bytes(in t, s, package.len(), in package, 0, package.len()) != 0
+        || byte_at(in t, wrapping_add(s, package.len())) != 58
+        || byte_at(in t, wrapping_add(s, wrapping_add(package.len(), 1))) != 58
+    {
+        return false;
+    }
+    let end = wrapping_add(s, l);
+    let kind_end = colons(in t, wrapping_add(s, head), end);
+    if wrapping_add(kind_end, 2) > end {
+        return false;
+    }
+    let item = wrapping_add(kind_end, 2);
+    if is_export(in publics, in prefix, in t, item, wrapping_sub(end, item)) {
+        return true;
+    }
+    let owner_end = colons(in t, item, end);
+    owner_end < end && is_export(in publics, in prefix, in t, item, wrapping_sub(owner_end, item))
+}
+
+// The declaration of export `e` after its key.
+fn put_declaration(inout j: J, in b: Slice[u8], in x: X, kind: u64, q: u64, aux: u64) {
+    if kind == E_ADT {
+        adt(inout j, in b, in x, q, aux);
+    } else if kind == E_EFFECT {
+        effect(inout j, in b, in x, q);
+    } else if kind == E_TRAIT {
+        trait_decl(inout j, in b, q);
+    } else if kind == E_CONFORMANCE {
+        conformance(inout j, in b, q);
+    } else {
+        function_decl(inout j, in b, in x, q);
+    }
+}
+
+fn interface_render(in b: Slice[u8], in publics: Slice[u8], in deps: Slice[u8]) -> ChunkSeq[u8] {
     let mut p: u64 = 0;
     let (pkg_start, pkg_len) = text(in b, inout p);
     let mut x = X {
@@ -1292,6 +1399,60 @@ pub fn interface_json(in b: Slice[u8]) -> ChunkSeq[u8] {
         skip_generics(in b, inout p);
         skip_function(in b, inout p);
     }
+    if deps.len() != 0 {
+        let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let order = map_order(in pool.as_slice(), in starts, in lens);
+        let mut rec: u64 = 0;
+        loop {
+            if rec >= deps.len() {
+                break;
+            }
+            let name_end = record_end(in deps, rec);
+            let prefix_at = wrapping_add(name_end, 1);
+            let prefix_end = record_end(in deps, prefix_at);
+            let mut j = writer(false);
+            begin_array(inout j);
+            elem(inout j);
+            j.r#out.push(49);
+            elem(inout j);
+            j.r#out.push(50);
+            elem(inout j);
+            bytes_value(inout j, in deps, rec, wrapping_sub(name_end, rec));
+            elem(inout j);
+            begin_object(inout j);
+            for k in 0..order.len() {
+                let e = word(in order, k);
+                let ks = word(in starts, e);
+                let kl = word(in lens, e);
+                if dependency_declares(
+                    in publics,
+                    in deps[prefix_at..prefix_end],
+                    in b[x.pkg_start..wrapping_add(x.pkg_start, x.pkg_len)],
+                    in pool.as_slice(),
+                    ks,
+                    kl
+                ) {
+                    key_bytes(inout j, in pool.as_slice(), ks, kl);
+                    put_declaration(
+                        inout j,
+                        in b,
+                        in x,
+                        word(in kinds, e),
+                        word(in at, e),
+                        word(in aux, e)
+                    );
+                }
+            }
+            end_object(inout j);
+            end_array(inout j);
+            result.extend(in deps[rec..name_end]);
+            result.push(0);
+            result.extend(in j.r#out.as_slice());
+            result.push(0);
+            rec = wrapping_add(prefix_end, 1);
+        }
+        return result;
+    }
     let mut j = writer(true);
     begin_object(inout j);
     key(inout j, "schema_version");
@@ -1304,19 +1465,7 @@ pub fn interface_json(in b: Slice[u8]) -> ChunkSeq[u8] {
     for k in 0..order.len() {
         let e = word(in order, k);
         key_bytes(inout j, in pool.as_slice(), word(in starts, e), word(in lens, e));
-        let kind = word(in kinds, e);
-        let q = word(in at, e);
-        if kind == E_ADT {
-            adt(inout j, in b, in x, q, word(in aux, e));
-        } else if kind == E_EFFECT {
-            effect(inout j, in b, in x, q);
-        } else if kind == E_TRAIT {
-            trait_decl(inout j, in b, q);
-        } else if kind == E_CONFORMANCE {
-            conformance(inout j, in b, q);
-        } else {
-            function_decl(inout j, in b, in x, q);
-        }
+        put_declaration(inout j, in b, in x, word(in kinds, e), word(in at, e), word(in aux, e));
     }
     end_object(inout j);
     key(inout j, "external_types");

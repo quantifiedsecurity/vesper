@@ -22,7 +22,9 @@ use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
 use @vesper/run-input::{lowered_entry_error, run_checked};
 use super::ir::{IrStatus, optimize_program};
-use super::world::{any_effects, run_entry_error, world_of};
+use super::interface::{interface_projections};
+use super::world::{any_effects, interface_stream, run_entry_error, world_of};
+use @vesper-std/intern::{symbol_from_id};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at};
 use @vesper/ast::lower::{lower_source};
@@ -590,6 +592,46 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     s.text.clear();
     push_word_bytes(inout s.text, in words, 1);
     EMIT_LEAN_LOWER_RESULT
+}
+
+// The interface projections of the script lock for the dependencies of
+// `deps` (`name NUL export prefix NUL` records): the session's world as the
+// collector gives it, exported under `package`, with the module's public
+// items as the dependencies' exports. None when the collector declines the
+// module (a generator, an unused trait, say).
+pub fn dh_interface_projections(
+    in s: HostSession,
+    in package: Str,
+    in deps: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let parsed = match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    if has_generator(in parsed) {
+        return Option::None;
+    }
+    let mut publics: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..parsed.m_public.len() {
+        let (from, to) = parsed
+            .names
+            .span(symbol_from_id(parsed.m_public.try_get(i).unwrap_or(none())));
+        for k in from..to {
+            publics.push(parsed.names.text_byte(k).unwrap_or(0));
+        }
+        publics.push(0);
+    }
+    let d = match decls_bytes_of(in text.as_str(), sink parsed) {
+        Option::Some(d) => d,
+        Option::None => return Option::None,
+    };
+    let w = world_of(sink d);
+    let input = interface_stream(in w, in package.as_bytes());
+    Option::Some(interface_projections(in input.as_slice(), in publics.as_slice(), in deps))
 }
 
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";

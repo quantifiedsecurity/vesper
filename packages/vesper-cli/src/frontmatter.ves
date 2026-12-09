@@ -24,7 +24,15 @@ const KEY_SCRIPT: Str = "script";
 const KEY_LOCK: Str = "lock";
 const KEY_TIER: Str = "tier";
 const KEY_VERSION: Str = "version";
+const KEY_SOURCE_BLAKE3: Str = "source_blake3";
+const KEY_INTERFACE_MIF: Str = "interface_mif";
+const FLAG_SET: u8 = 49;
+const FLAG_CLEAR: u8 = 48;
+const COLON: u8 = 58;
 const KEY_PATH: Str = "path";
+const KEY_EFFECTS: Str = "effects";
+const KEY_FEATURES: Str = "features";
+const KEY_OPTIONAL: Str = "optional";
 const FIELD_END: u8 = 0;
 const SCOPE_MARK: u8 = 64;
 const SCOPE_SEPARATOR: u8 = 47;
@@ -103,9 +111,16 @@ pub struct Front {
     // NUL` in source order.
     pub dep_count: u64,
     pub deps: ChunkSeq[u8],
+    // `script.lock` when given.
+    pub has_lock_name: bool,
+    pub lock_name: ChunkSeq[u8],
+    // `[lock]`: how many entries, each as `name NUL source_blake3 NUL
+    // flag mif NUL` (flag `1` when `interface_mif` is given, else `0`).
+    pub lock_count: u64,
+    pub locks: ChunkSeq[u8],
 }
 
-fn front_new(kind: u64) -> Front {
+pub fn front_new(kind: u64) -> Front {
     Front {
         kind: kind,
         message: ChunkSeq::new[u8](),
@@ -116,6 +131,10 @@ fn front_new(kind: u64) -> Front {
         ceiling_count: 0,
         dep_count: 0,
         deps: ChunkSeq::new[u8](),
+        has_lock_name: false,
+        lock_name: ChunkSeq::new[u8](),
+        lock_count: 0,
+        locks: ChunkSeq::new[u8](),
     }
 }
 
@@ -369,14 +388,6 @@ pub fn table_len(in d: Doc, id: u32) -> Option[u64] {
     }
 }
 
-// A table that has no entries (`[dependencies]` of a script with none).
-fn empty_table(in d: Doc, id: u32) -> bool {
-    match table_len(in d, id) {
-        Option::Some(n) => n == 0,
-        Option::None => false,
-    }
-}
-
 fn manifest(in text: Slice[u8]) -> Front {
     let d = parse(in text);
     let root = match d.root_id() {
@@ -446,7 +457,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_LOCK) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
-            if !empty_table(in d, id) {
+            if !lock_entries(in d, id, inout f) {
                 return declined();
             }
         },
@@ -455,8 +466,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_SCRIPT) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
-            f.tier = script_options(in d, id);
-            if f.tier == DECLINED_TIER {
+            if !script_options(in d, id, inout f) {
                 return declined();
             }
         },
@@ -548,7 +558,7 @@ pub fn plain_path(in p: Slice[u8]) -> bool {
 }
 
 // A string field `key` of table `id`.
-fn string_field(in d: Doc, id: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+pub fn string_field(in d: Doc, id: u32, in key: Str) -> Option[ChunkSeq[u8]] {
     match d.field(id, key) {
         Option::Some(value) => d.string_bytes(value),
         Option::None => Option::None,
@@ -575,7 +585,47 @@ fn dependencies(in d: Doc, id: u32, inout f: Front) -> bool {
         if !plain_package_name(in name.as_slice()) {
             return false;
         }
-        if !has_fields(in d, value, 2) {
+        // `version` and `path`, and the keys `resolve --embed` spells out
+        // with their defaults: `effects = []`, `optional = false` and
+        // `features = []`.
+        let total = match table_len(in d, value) {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        let mut known: u64 = 2;
+        match d.field(value, KEY_EFFECTS) {
+            Option::Some(id) => {
+                known = wrapping_add(known, 1);
+                if !empty_array(in d, id) {
+                    return false;
+                }
+            },
+            Option::None => (),
+        }
+        match d.field(value, KEY_FEATURES) {
+            Option::Some(id) => {
+                known = wrapping_add(known, 1);
+                if !empty_array(in d, id) {
+                    return false;
+                }
+            },
+            Option::None => (),
+        }
+        match d.field(value, KEY_OPTIONAL) {
+            Option::Some(id) => {
+                known = wrapping_add(known, 1);
+                match d.boolean(id) {
+                    Option::Some(optional) => {
+                        if optional {
+                            return false;
+                        }
+                    },
+                    Option::None => return false,
+                }
+            },
+            Option::None => (),
+        }
+        if total != known {
             return false;
         }
         let version = match string_field(in d, value, in KEY_VERSION) {
@@ -607,42 +657,123 @@ fn is_none_string(in d: Doc, id: u32) -> bool {
     }
 }
 
-// A value no driver tier takes: `[script]` holds more than a known tier.
-const DECLINED_TIER: u64 = 255;
-
-// The `[script]` table: only `tier = "aot" | "jit" | "sandbox"`.
-fn script_options(in d: Doc, id: u32) -> u64 {
+// The `[script]` table: `tier = "aot" | "jit" | "sandbox"` and `lock = "..."`.
+// False for any other shape.
+fn script_options(in d: Doc, id: u32, inout f: Front) -> bool {
     let total = match table_len(in d, id) {
         Option::Some(n) => n,
-        Option::None => return DECLINED_TIER,
+        Option::None => return false,
     };
-    let mut tier = script_tier_none();
+    let mut known: u64 = 0;
     match d.field(id, KEY_TIER) {
         Option::Some(value) => {
-            if total != 1 {
-                return DECLINED_TIER;
-            }
+            known = wrapping_add(known, 1);
             let v = match d.string_bytes(value) {
                 Option::Some(v) => v,
-                Option::None => return DECLINED_TIER,
+                Option::None => return false,
             };
             if eq(in v.as_slice(), in TIER_AOT) {
-                tier = script_tier_aot();
+                f.tier = script_tier_aot();
             } else if eq(in v.as_slice(), in TIER_JIT) {
-                tier = script_tier_jit();
+                f.tier = script_tier_jit();
             } else if eq(in v.as_slice(), in TIER_SANDBOX) {
-                tier = script_tier_sandbox();
+                f.tier = script_tier_sandbox();
             } else {
-                return DECLINED_TIER;
+                return false;
             }
         },
-        Option::None => {
-            if total != 0 {
-                return DECLINED_TIER;
-            }
-        },
+        Option::None => (),
     }
-    tier
+    match d.field(id, KEY_LOCK) {
+        Option::Some(value) => {
+            known = wrapping_add(known, 1);
+            match d.string_bytes(value) {
+                Option::Some(v) => {
+                    f.has_lock_name = true;
+                    f.lock_name.extend(in v.as_slice());
+                },
+                Option::None => return false,
+            }
+        },
+        Option::None => (),
+    }
+    known == total
+}
+
+// The `[lock]` table (or a companion lock's): `"@scope/name" = {
+// source_blake3 = "...", interface_mif = "..." }`, appended to `f.locks`.
+// False for any other shape.
+pub fn lock_entries(in d: Doc, id: u32, inout f: Front) -> bool {
+    let n = match table_len(in d, id) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    for i in 0..n {
+        let name = match d.entry_name(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let value = match d.entry_value(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !plain_package_name(in name.as_slice()) {
+            return false;
+        }
+        let total = match table_len(in d, value) {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        let source = match string_field(in d, value, in KEY_SOURCE_BLAKE3) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mif = string_field(in d, value, in KEY_INTERFACE_MIF);
+        let expected = match mif {
+            Option::Some(_) => 2,
+            Option::None => 1,
+        };
+        if total != expected || !plain_digest_text(in source.as_slice()) {
+            return false;
+        }
+        f.locks.extend(in name.as_slice());
+        f.locks.push(FIELD_END);
+        f.locks.extend(in source.as_slice());
+        f.locks.push(FIELD_END);
+        match mif {
+            Option::Some(text) => {
+                if !plain_digest_text(in text.as_slice()) {
+                    return false;
+                }
+                f.locks.push(FLAG_SET);
+                f.locks.extend(in text.as_slice());
+            },
+            Option::None => f.locks.push(FLAG_CLEAR),
+        }
+        f.locks.push(FIELD_END);
+    }
+    f.lock_count = n;
+    true
+}
+
+// A digest's text: printable ASCII without quotes or backslashes.
+fn plain_digest_text(in v: Slice[u8]) -> bool {
+    for i in 0..v.len() {
+        let c = v.try_get(i).unwrap_or(0);
+        let ok = lower_alnum(c) || c == COLON;
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// An array with no element.
+fn empty_array(in d: Doc, id: u32) -> bool {
+    match d.array_values(id) {
+        Option::Some(values) => values.len() == 0,
+        Option::None => false,
+    }
 }
 
 // Whether table `id` holds exactly `count` entries.

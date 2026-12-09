@@ -235,6 +235,9 @@ const LOWER_A: u8 = 97;
 const LOWER_Z: u8 = 122;
 const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
+// A script's closure inputs: the field end, and the module path separator.
+const NUL: u8 = 0;
+const MODULE_SEPARATOR: Str = "::";
 // `.ves`, the extension a module file's last name drops.
 const VES_EXT_LEN: u64 = 4;
 
@@ -3093,6 +3096,127 @@ fn host_vsys_target() -> u64 {
     no_target()
 }
 
+// An empty read for a build on `os` (`wasi` for a wasm target).
+fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows: bool) -> Ld {
+    Ld {
+        wasi: wasi,
+        tests: include_tests,
+        host: host_vsys_target(),
+        max_src: max_source_bytes(),
+        os: os_bytes,
+        windows: windows,
+        failed: false,
+        t: ChunkSeq::new[u8](),
+        pkgs: ChunkSeq::new[u64](),
+        deps: ChunkSeq::new[u64](),
+        opts: ChunkSeq::new[u64](),
+        foreign: ChunkSeq::new[u64](),
+        files: ChunkSeq::new[u64](),
+        mods: ChunkSeq::new[u64](),
+        segs: ChunkSeq::new[u64](),
+        stack: ChunkSeq::new[u64](),
+        vsys: ChunkSeq::new[u64](),
+        vt: ChunkSeq::new[u64](),
+        objs: ChunkSeq::new[u64](),
+        of: ChunkSeq::new[u64](),
+        manifest_errors: 0,
+        manifest_json: ChunkSeq::new[u8](),
+        manifest_text: ChunkSeq::new[u8](),
+        originals: ChunkSeq::new[u64](),
+        error: ChunkSeq::new[u8](),
+        overlay_path: ChunkSeq::new[u8](),
+        overlay_text: ChunkSeq::new[u8]()
+    }
+}
+
+// The text of the module sources of every package after the root of the
+// graph at `input`, for the digests of a script's lock (`Script::load`
+// of src/packages/script.rs): per package its name, its canonical
+// directory and its modules, each a path (the segments joined by `::`) and
+// the source text, as NUL-terminated fields (a text is its length in
+// decimal, a NUL, then the bytes). `None` when the graph does not load
+// cleanly, or has a `.vsys` library, an object, foreign types or
+// expanded sugar, whose inputs the digests also take.
+pub fn closure_inputs(
+    inout s: HostSession,
+    in input: Slice[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let os_bytes = match source_os(false, in "".as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut l = new_ld(false, false, sink os_bytes, false);
+    let shown = unix_zero(in input);
+    let _ = package(inout s, inout l, in input, in shown.as_slice());
+    if l.failed
+        || l.manifest_errors != 0
+        || l.vsys.len() != 0
+        || l.objs.len() != 0
+        || l.foreign.len() != 0
+        || l.originals.len() != 0
+    {
+        return Option::None;
+    }
+    let t = l.t.as_slice();
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let np = l.pkgs.len() / PKG;
+    for p in 1..np {
+        let at = wrapping_mul(p, PKG);
+        o.extend(
+            in t[
+                w(in l.pkgs.as_slice(), at)..w(in l.pkgs.as_slice(), wrapping_add(at, PKG_NAME_END))
+            ]
+        );
+        o.push(NUL);
+        o.extend(
+            in t[
+                w(in l.pkgs.as_slice(), wrapping_add(at, PKG_CANON))..w(
+                    in l.pkgs.as_slice(),
+                    wrapping_add(at, PKG_CANON_END)
+                )
+            ]
+        );
+        o.push(NUL);
+        let mut n: u64 = 0;
+        for m in 0..l.mods.len() / MODULE {
+            if w(in l.mods.as_slice(), wrapping_mul(m, MODULE)) == p {
+                n = wrapping_add(n, 1);
+            }
+        }
+        push_decimal(inout o, n);
+        o.push(NUL);
+        for m in 0..l.mods.len() / MODULE {
+            let a = wrapping_mul(m, MODULE);
+            if w(in l.mods.as_slice(), a) != p {
+                continue;
+            }
+            let first = w(in l.mods.as_slice(), wrapping_add(a, MOD_FIRST_SEG));
+            let count = w(in l.mods.as_slice(), wrapping_add(a, MOD_SEGS));
+            for k in first..wrapping_add(first, count) {
+                if k != first {
+                    o.extend(in MODULE_SEPARATOR.as_bytes());
+                }
+                o.extend(
+                    in t[
+                        w(in l.segs.as_slice(), wrapping_mul(k, RANGE))..w(
+                            in l.segs.as_slice(),
+                            wrapping_add(wrapping_mul(k, RANGE), 1)
+                        )
+                    ]
+                );
+            }
+            o.push(NUL);
+            let fa = wrapping_mul(w(in l.mods.as_slice(), wrapping_add(a, MOD_FILE)), FILE);
+            let text_start = w(in l.files.as_slice(), wrapping_add(fa, FILE_TEXT));
+            let text_end = w(in l.files.as_slice(), wrapping_add(fa, FILE_TEXT_END));
+            push_decimal(inout o, wrapping_sub(text_end, text_start));
+            o.push(NUL);
+            o.extend(in t[text_start..text_end]);
+        }
+    }
+    Option::Some(o)
+}
+
 // The driver's read of a package graph.
 pub enum GraphRead {
     // The assembler's input, begun, and its modules' expanded sugar
@@ -3148,35 +3272,9 @@ pub fn read_graph_with(
         Option::None => return GraphRead::GraphHandedBack,
     };
     let wasi = is_wasi_target(has_target, in target);
-    let mut l = Ld {
-        wasi: wasi,
-        tests: include_tests,
-        host: host_vsys_target(),
-        max_src: max_source_bytes(),
-        os: os_bytes,
-        windows: windows,
-        failed: false,
-        t: ChunkSeq::new[u8](),
-        pkgs: ChunkSeq::new[u64](),
-        deps: ChunkSeq::new[u64](),
-        opts: ChunkSeq::new[u64](),
-        foreign: ChunkSeq::new[u64](),
-        files: ChunkSeq::new[u64](),
-        mods: ChunkSeq::new[u64](),
-        segs: ChunkSeq::new[u64](),
-        stack: ChunkSeq::new[u64](),
-        vsys: ChunkSeq::new[u64](),
-        vt: ChunkSeq::new[u64](),
-        objs: ChunkSeq::new[u64](),
-        of: ChunkSeq::new[u64](),
-        manifest_errors: 0,
-        manifest_json: ChunkSeq::new[u8](),
-        manifest_text: ChunkSeq::new[u8](),
-        originals: ChunkSeq::new[u64](),
-        error: ChunkSeq::new[u8](),
-        overlay_path: copy(in overlay_path, 0, overlay_path.len()),
-        overlay_text: copy(in overlay_text, 0, overlay_text.len())
-    };
+    let mut l = new_ld(wasi, include_tests, sink os_bytes, windows);
+    l.overlay_path = copy(in overlay_path, 0, overlay_path.len());
+    l.overlay_text = copy(in overlay_text, 0, overlay_text.len());
     // The root's shown path is the input as `Path::components` reads it.
     let shown = if l.windows {
         win_to_zero(in input)

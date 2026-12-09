@@ -1,0 +1,481 @@
+// The lock of a script (`Script::verify_lock` of src/packages/script.rs,
+// #6624): the digests of the dependency closure the loader reads, the lock
+// the script carries (inline in its fence, or the companion `PATH.lock`) and
+// the comparison, with the loader's own error texts. An `interface_mif`
+// entry is compared with the digest of the script world's interface
+// projection (`world_interface_inputs`), which the caller computes.
+use @vesper-std/fs::{IoError, is_file_path, read_path};
+use @vesper-std/hash::blake3::{Blake3, blake3_new_derive_key, digest_hex};
+use @vesper-std/toml::{Doc, parse};
+use @vesper/driver::{eq};
+use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
+use self::frontmatter::{Front, front_new, front_none, lock_entries, table_len, valid_utf8};
+
+const DEPENDENCY_CONTEXT: Str = "vesper.script.dependency.v1";
+const INTERFACE_CONTEXT: Str = "vesper.script.interface.v1";
+const MIF_PREFIX: Str = "mif:blake3:";
+const INTERFACE_MISMATCH: Str = "E0115: interface lock mismatch for ";
+const ESCAPE_UNDERSCORE: Str = "_1";
+const ESCAPE_HYPHEN: Str = "_2";
+const SCOPE_MARK: u8 = 64;
+const UNDERSCORE: u8 = 95;
+const HYPHEN: u8 = 45;
+const MANIFEST_FILE: Str = "/Loom.toml";
+const COMPANION_SUFFIX: Str = ".lock";
+const INLINE_LOCK: Str = "inline";
+const KEY_LOCK: Str = "lock";
+pub const LOCK_NAME_INVALID: Str = "E0115: script.lock must be 'inline' or the companion .ves.lock filename";
+pub const LOCK_BOTH: Str = "E0115: both inline and companion locks were supplied";
+pub const LOCK_NOT_COVERING: Str = "E0115: script lock does not cover the exact dependency closure";
+const SOURCE_MISMATCH: Str = "E0115: source lock mismatch for ";
+const NUL: u8 = 0;
+const SLASH: u8 = 47;
+const FLAG_SET: u8 = 49;
+const DECIMAL_RADIX: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+// What a lock check answers: the script's lock agrees with the closure, its
+// error text, or a case left to the Rust launcher.
+pub enum LockCheck {
+    LockOk,
+    LockError(ChunkSeq[u8]),
+    LockDeclined,
+}
+
+fn push_length(inout target: ChunkSeq[u8], v: u64) {
+    for k in 0..WORD_BYTES {
+        target.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(wrapping_mul(k, BYTE_BITS)))));
+    }
+}
+
+// `add` of the digest: the length (little endian), then the bytes.
+fn add(inout h: Blake3, in bytes: Slice[u8]) {
+    let mut length: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_length(inout length, bytes.len());
+    h.update(in length.as_slice());
+    h.update(in bytes);
+}
+
+// The NUL-terminated field of `b` at `at`: its range, `at` moved past it.
+fn field(in b: Slice[u8], inout at: u64) -> (u64, u64) {
+    let start = at;
+    loop {
+        if at >= b.len() || b.try_get(at).unwrap_or(NUL) == NUL {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    let end = at;
+    at = wrapping_add(at, 1);
+    (start, end)
+}
+
+fn decimal(in b: Slice[u8]) -> Option[u64] {
+    if b.len() == 0 {
+        return Option::None;
+    }
+    let mut v: u64 = 0;
+    for i in 0..b.len() {
+        let c = b.try_get(i).unwrap_or(0);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return Option::None;
+        }
+        v = wrapping_add(wrapping_mul(v, DECIMAL_RADIX), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+    }
+    Option::Some(v)
+}
+
+fn read_text(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path(in path);
+        if valid_utf8(in bytes.as_slice()) {
+            Option::Some(bytes)
+        } else {
+            Option::None
+        }
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+// The digests of the packages of `inputs` (`closure_inputs` of the package
+// loader): `name NUL hex NUL` per package, in load order. None when a
+// manifest does not read.
+pub fn closure_digests(in inputs: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut records: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= inputs.len() {
+            return Option::Some(records);
+        }
+        let (name_start, name_end) = field(in inputs, inout at);
+        let (dir_start, dir_end) = field(in inputs, inout at);
+        let (count_start, count_end) = field(in inputs, inout at);
+        let count = match decimal(in inputs[count_start..count_end]) {
+            Option::Some(n) => n,
+            Option::None => return Option::None,
+        };
+        let mut manifest_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        manifest_path.extend(in inputs[dir_start..dir_end]);
+        manifest_path.extend(in MANIFEST_FILE.as_bytes());
+        let manifest_text = match read_text(in manifest_path.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return Option::None,
+        };
+        let (ok, json) = manifest_from_toml(in manifest_text.as_slice());
+        if !ok {
+            return Option::None;
+        }
+        let mut h = blake3_new_derive_key(in DEPENDENCY_CONTEXT);
+        add(inout h, in json.as_slice());
+        for _m in 0..count {
+            let (path_start, path_end) = field(in inputs, inout at);
+            let (len_start, len_end) = field(in inputs, inout at);
+            let len = match decimal(in inputs[len_start..len_end]) {
+                Option::Some(n) => n,
+                Option::None => return Option::None,
+            };
+            let text_end = wrapping_add(at, len);
+            if text_end > inputs.len() {
+                return Option::None;
+            }
+            add(inout h, in inputs[path_start..path_end]);
+            add(inout h, in inputs[at..text_end]);
+            at = text_end;
+        }
+        let mut hex = String::new();
+        digest_hex(h.finalize(), inout hex);
+        records.extend(in inputs[name_start..name_end]);
+        records.push(NUL);
+        records.extend(in hex.as_str().as_bytes());
+        records.push(NUL);
+    }
+}
+
+// `escape_component` of src/packages.rs: `_` as `_1`, `-` as `_2`.
+fn push_escaped(inout target: ChunkSeq[u8], in part: Slice[u8]) {
+    for i in 0..part.len() {
+        let c = part.try_get(i).unwrap_or(NUL);
+        if c == UNDERSCORE {
+            target.extend(in ESCAPE_UNDERSCORE.as_bytes());
+        } else if c == HYPHEN {
+            target.extend(in ESCAPE_HYPHEN.as_bytes());
+        } else {
+            target.push(c);
+        }
+    }
+}
+
+// The interface projections' dependencies for the packages of `digests`:
+// `name NUL prefix NUL`, the prefix being the mangled package name every
+// item of the package starts with (`@demo/geometry` is `demo__geometry__`).
+pub fn interface_deps(in digests: Slice[u8]) -> ChunkSeq[u8] {
+    let mut records: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= digests.len() {
+            return records;
+        }
+        let (name_start, name_end) = field(in digests, inout at);
+        let _hex = field(in digests, inout at);
+        let name = digests[name_start..name_end];
+        let mut scope_start = name_start;
+        if name.len() > 0 && name.try_get(0).unwrap_or(NUL) == SCOPE_MARK {
+            scope_start = wrapping_add(name_start, 1);
+        }
+        let mut cut = name_end;
+        for i in scope_start..name_end {
+            if cut == name_end && digests.try_get(i).unwrap_or(NUL) == SLASH {
+                cut = i;
+            }
+        }
+        records.extend(in name);
+        records.push(NUL);
+        if cut == name_end {
+            push_escaped(inout records, in digests[scope_start..scope_start]);
+        } else {
+            push_escaped(inout records, in digests[scope_start..cut]);
+        }
+        records.push(UNDERSCORE);
+        records.push(UNDERSCORE);
+        let pkg_start = if cut == name_end {
+            scope_start
+        } else {
+            wrapping_add(cut, 1)
+        };
+        push_escaped(inout records, in digests[pkg_start..name_end]);
+        records.push(UNDERSCORE);
+        records.push(UNDERSCORE);
+        records.push(NUL);
+    }
+}
+
+// The interface digests of `projections` (`name NUL json NUL` per
+// dependency): `name NUL mif:blake3:HEX NUL`.
+pub fn interface_digests(in projections: Slice[u8]) -> ChunkSeq[u8] {
+    let mut records: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= projections.len() {
+            return records;
+        }
+        let (name_start, name_end) = field(in projections, inout at);
+        let (json_start, json_end) = field(in projections, inout at);
+        let mut h = blake3_new_derive_key(in INTERFACE_CONTEXT);
+        h.update(in projections[json_start..json_end]);
+        let mut hex = String::new();
+        digest_hex(h.finalize(), inout hex);
+        records.extend(in projections[name_start..name_end]);
+        records.push(NUL);
+        records.extend(in MIF_PREFIX.as_bytes());
+        records.extend(in hex.as_str().as_bytes());
+        records.push(NUL);
+    }
+}
+
+// The file name of `path`.
+fn base_name(in path: Slice[u8]) -> Slice[u8] {
+    let mut start: u64 = 0;
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == SLASH {
+            start = wrapping_add(i, 1);
+        }
+    }
+    path[start..path.len()]
+}
+
+// Whether `PATH.lock` is a file.
+pub fn has_companion(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    lock.extend(in path);
+    lock.extend(in COMPANION_SUFFIX.as_bytes());
+    is_file_path(in lock.as_slice())
+}
+
+// Whether the check needs the closure's digests: a lock to compare (inline
+// entries, the companion file) or `--locked`.
+pub fn needs_digests(in path: Slice[u8], in front: Front, locked: bool) -> bool eff [Ffi[StdFs]] {
+    locked || front.lock_count != 0 || front.has_lock_name || has_companion(in path)
+}
+
+// The lock entries of the companion `PATH.lock` into `entries`; false when
+// it does not read or has any shape this port leaves to the Rust launcher.
+fn companion_entries(in path: Slice[u8], inout entries: Front) -> bool eff [Ffi[StdFs]] {
+    let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    lock.extend(in path);
+    lock.extend(in COMPANION_SUFFIX.as_bytes());
+    let text = match read_text(in lock.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let d = parse(in text.as_slice());
+    let root = match d.root_id() {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    // `Companion { lock }` takes the `lock` table and nothing else.
+    if !has_one_field(in d, root) {
+        return false;
+    }
+    match d.field(root, KEY_LOCK) {
+        Option::Some(id) => lock_entries(in d, id, inout entries),
+        Option::None => false,
+    }
+}
+
+fn has_one_field(in d: Doc, id: u32) -> bool {
+    match table_len(in d, id) {
+        Option::Some(n) => n == 1,
+        Option::None => false,
+    }
+}
+
+// Where a digest is in the digests text.
+struct DigestAt {
+    found: bool,
+    start: u64,
+    end: u64,
+}
+
+// The digest of the package `name` in `digests` (`closure_digests`).
+fn digest_of(in digests: Slice[u8], in name: Slice[u8]) -> DigestAt {
+    let mut at: u64 = 0;
+    loop {
+        if at >= digests.len() {
+            return DigestAt { found: false, start: 0, end: 0 };
+        }
+        let (name_start, name_end) = field(in digests, inout at);
+        let (hex_start, hex_end) = field(in digests, inout at);
+        if same_bytes(in digests[name_start..name_end], in name) {
+            return DigestAt { found: true, start: hex_start, end: hex_end };
+        }
+    }
+}
+
+fn record_count(in records: Slice[u8]) -> u64 {
+    let mut n: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= records.len() {
+            return n;
+        }
+        let _name = field(in records, inout at);
+        let _hex = field(in records, inout at);
+        n = wrapping_add(n, 1);
+    }
+}
+
+// Whether the name at `a` orders before the one at `b` in `records`.
+fn name_before(in records: Slice[u8], a: u64, b: u64) -> bool {
+    let mut x = a;
+    let mut y = b;
+    let (a_start, a_end) = field(in records, inout x);
+    let (b_start, b_end) = field(in records, inout y);
+    let m = if wrapping_sub(a_end, a_start) < wrapping_sub(b_end, b_start) {
+        wrapping_sub(a_end, a_start)
+    } else {
+        wrapping_sub(b_end, b_start)
+    };
+    for i in 0..m {
+        let p = records.try_get(wrapping_add(a_start, i)).unwrap_or(0);
+        let q = records.try_get(wrapping_add(b_start, i)).unwrap_or(0);
+        if p != q {
+            return p < q;
+        }
+    }
+    wrapping_sub(a_end, a_start) < wrapping_sub(b_end, b_start)
+}
+
+// The offset of the record after the one at `at` (`name NUL source NUL flag
+// mif NUL`).
+fn next_record(in records: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    let _name = field(in records, inout i);
+    let _source = field(in records, inout i);
+    let _mif = field(in records, inout i);
+    i
+}
+
+// `verify_lock`: `front` carries the inline lock, `digests` the closure's
+// (`closure_digests`).
+pub fn verify_lock(
+    in path: Slice[u8],
+    in front: Front,
+    locked: bool,
+    in digests: Slice[u8],
+    in interfaces: Slice[u8],
+    interfaces_known: bool
+) -> LockCheck eff [Ffi[StdFs]] {
+    let mut entries = front_new(front_none());
+    entries.lock_count = front.lock_count;
+    entries.locks.extend(in front.locks.as_slice());
+    let mut companion = false;
+    if front.has_lock_name {
+        let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        expected.extend(in base_name(in path));
+        expected.extend(in COMPANION_SUFFIX.as_bytes());
+        if eq(in front.lock_name.as_slice(), in INLINE_LOCK) {
+            companion = false;
+        } else if same_bytes(in front.lock_name.as_slice(), in expected.as_slice()) {
+            companion = true;
+        } else {
+            return LockCheck::LockError(copy_text(in LOCK_NAME_INVALID));
+        }
+    } else {
+        companion = front.lock_count == 0 && has_companion(in path);
+    }
+    if companion {
+        if front.lock_count != 0 {
+            return LockCheck::LockError(copy_text(in LOCK_BOTH));
+        }
+        let mut read = front_new(front_none());
+        if !companion_entries(in path, inout read) {
+            return LockCheck::LockDeclined;
+        }
+        entries = read;
+    }
+    if !locked && entries.lock_count == 0 {
+        return LockCheck::LockOk;
+    }
+    if entries.lock_count != record_count(in digests) {
+        return LockCheck::LockError(copy_text(in LOCK_NOT_COVERING));
+    }
+    // The entries in name order, each against its digest.
+    let records = entries.locks.as_slice();
+    let mut last: u64 = 0;
+    let mut has_last = false;
+    for _round in 0..entries.lock_count {
+        // The smallest record after the last one taken.
+        let mut best: u64 = 0;
+        let mut has_best = false;
+        let mut at: u64 = 0;
+        loop {
+            if at >= records.len() {
+                break;
+            }
+            let after_last = !has_last || name_before(in records, last, at);
+            if after_last && (!has_best || name_before(in records, at, best)) {
+                best = at;
+                has_best = true;
+            }
+            at = next_record(in records, at);
+        }
+        if !has_best {
+            return LockCheck::LockDeclined;
+        }
+        last = best;
+        has_last = true;
+        let mut i = best;
+        let (name_start, name_end) = field(in records, inout i);
+        let (source_start, source_end) = field(in records, inout i);
+        let (mif_start, mif_end) = field(in records, inout i);
+        let known = digest_of(in digests, in records[name_start..name_end]);
+        let matches = known.found
+            && same_bytes(in digests[known.start..known.end], in records[source_start..source_end]);
+        if !matches {
+            let mut message = copy_text(in SOURCE_MISMATCH);
+            message.extend(in records[name_start..name_end]);
+            return LockCheck::LockError(message);
+        }
+        if records.try_get(mif_start).unwrap_or(0) == FLAG_SET {
+            if !interfaces_known {
+                return LockCheck::LockDeclined;
+            }
+            let found = digest_of(in interfaces, in records[name_start..name_end]);
+            let agrees = found.found
+                && same_bytes(
+                    in interfaces[found.start..found.end],
+                    in records[wrapping_add(mif_start, 1)..mif_end]
+                );
+            if !agrees {
+                let mut message = copy_text(in INTERFACE_MISMATCH);
+                message.extend(in records[name_start..name_end]);
+                return LockCheck::LockError(message);
+            }
+        }
+    }
+    LockCheck::LockOk
+}
+
+// Whether two byte runs are equal.
+fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_text(in text: Str) -> ChunkSeq[u8] {
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r.extend(in text.as_bytes());
+    r
+}

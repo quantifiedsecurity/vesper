@@ -24,17 +24,21 @@ use @vesper/driver-front::{
 use @vesper/driver-front::check::{check};
 use @vesper/driver-front::front::{FrontParse, parse_front};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, dh_run_pure_value, dh_run_value,
-    host_session_new
+    HostSession, dh_close, dh_front_begin, dh_interface_projections, dh_open_args, dh_parsed,
+    dh_run_pure_value, dh_run_value, host_session_new
 };
 use @vesper/driver-front::world::{
     any_effects, function, is_none, main_result, param_count, world_of
 };
 use self::frontmatter::{
-    bom_len, contains, front_declined, front_error, front_none, read_front, starts_with, trim,
-    valid_utf8
+    Front, bom_len, contains, front_declined, front_error, front_none, read_front, starts_with,
+    trim, valid_utf8
 };
 use self::script_deps::{plain_graph, scratch_manifest, script_directory};
+use self::script_lock::{
+    LockCheck, closure_digests, interface_deps, interface_digests, needs_digests, verify_lock
+};
+use @vesper/driver-front::load::{closure_inputs};
 use self::single::{package_new_with, package_remove, scratch_directory};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path};
@@ -58,11 +62,12 @@ const TIER_PATH: Str = "a direct tier flag must be followed by a script path";
 const GRANTS_NEED_SANDBOX: Str = "--allow-read, --allow-write, --allow-env and --fuel require --sandbox for a script";
 const MAIN_MISSING: Str = "missing main function";
 const MAIN_INVALID: Str = "script main must take no arguments and return an integer or Unit";
+// The synthetic package name of a script (src/packages/script.rs).
+const SCRIPT_PACKAGE: Str = "@script/root";
 const ENTRY: Str = "main";
 const ERROR_COLON: Str = ": ";
 const NOT_UTF8: Str = "stream did not contain valid UTF-8";
 const COMPANION_LOCK_SUFFIX: Str = ".lock";
-const LOCK_NOT_COVERING: Str = "E0115: script lock does not cover the exact dependency closure";
 // The only script edition (`manifest.package.edition` of the script's
 // synthesized manifest) and the loader's error for another.
 const EDITION: Str = "2026";
@@ -373,14 +378,6 @@ fn io_text_failed(
     Launched::LaunchStatus(wrapping_u64(error(in message.as_slice())))
 }
 
-// Whether `PATH.lock`, the script's companion lock, is a file.
-fn has_companion_lock(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    lock.extend(in path);
-    lock.extend(in COMPANION_LOCK_SUFFIX.as_bytes());
-    is_file_path(in lock.as_slice())
-}
-
 fn io_failed(in path: Slice[u8], word: u64) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let reason = io_error_text(word);
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -420,9 +417,8 @@ fn run_script(
     if front.kind == front_error() {
         return io_text_failed(in path, in front.message.as_slice());
     }
-    // Scripting syntax, and a companion `PATH.lock` the loader would read,
-    // are not handled here.
-    if may_have_script_syntax(in bytes.as_slice()) || has_companion_lock(in path) {
+    // Scripting syntax is not handled here.
+    if may_have_script_syntax(in bytes.as_slice()) {
         return Launched::LaunchDeclined;
     }
     let mut resolved = tier;
@@ -451,16 +447,18 @@ fn run_script(
         return io_text_failed(in path, in message.as_slice());
     }
     if front.dep_count != 0 {
-        return run_with_dependencies(in path, bytes, in front.deps.as_slice(), locked);
+        return run_with_dependencies(in path, bytes, in front, locked);
     }
-    run_pure(in path, bytes)
+    run_pure(in path, bytes, in front, locked)
 }
 
 // The front end of the script as `run` of a file, then its world and the
 // evaluator.
 fn run_pure(
     in path: Slice[u8],
-    source: ChunkSeq[u8]
+    source: ChunkSeq[u8],
+    in front: Front,
+    locked: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut front_args = args_new();
     args_push(inout front_args, in FRONT_COMMAND.as_bytes());
@@ -476,7 +474,7 @@ fn run_pure(
     if !dh_open_args(inout s, in front_args) {
         return Launched::LaunchDeclined;
     }
-    let got = run_in_session(inout s, in o, in path, source);
+    let got = run_in_session(inout s, in o, in path, source, in front, locked);
     dh_close(inout s);
     got
 }
@@ -485,7 +483,9 @@ fn run_in_session(
     inout s: HostSession,
     in o: Options,
     in path: Slice[u8],
-    source: ChunkSeq[u8]
+    source: ChunkSeq[u8],
+    in front: Front,
+    locked: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
@@ -501,10 +501,44 @@ fn run_in_session(
         },
         _ => return Launched::LaunchDeclined,
     }
+    // A script with no dependency has an empty closure.
+    let ended = lock_ends_run(in path, in front, locked, in "".as_bytes(), in "".as_bytes(), true);
+    if !is_none_launch(in ended) {
+        return ended;
+    }
     if check(inout s) != 0 {
         return Launched::LaunchDeclined;
     }
     run_checked(inout s, in source.as_slice(), true)
+}
+
+// Whether `launched` is `LaunchNone`: the lock check let the run go on.
+fn is_none_launch(in launched: Launched) -> bool {
+    match launched {
+        Launched::LaunchNone => true,
+        _ => false,
+    }
+}
+
+// The lock of the script at `path` against the closure's `digests` (none
+// for a script with no dependency): `LaunchNone` when it holds or none is
+// asked for, else the error or decline that ends the run.
+fn lock_ends_run(
+    in path: Slice[u8],
+    in front: Front,
+    locked: bool,
+    in digests: Slice[u8],
+    in interfaces: Slice[u8],
+    interfaces_known: bool
+) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    if !needs_digests(in path, in front, locked) {
+        return Launched::LaunchNone;
+    }
+    match verify_lock(in path, in front, locked, in digests, in interfaces, interfaces_known) {
+        LockCheck::LockOk => Launched::LaunchNone,
+        LockCheck::LockError(message) => io_text_failed(in path, in message.as_slice()),
+        LockCheck::LockDeclined => Launched::LaunchDeclined,
+    }
 }
 
 // The checked session's world, then the evaluator on `main`.
@@ -548,9 +582,10 @@ fn run_checked(
 fn run_with_dependencies(
     in path: Slice[u8],
     source: ChunkSeq[u8],
-    in records: Slice[u8],
+    in front: Front,
     locked: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let records = front.deps.as_slice();
     let base = match script_directory(in path) {
         Option::Some(b) => b,
         Option::None => return Launched::LaunchDeclined,
@@ -568,7 +603,7 @@ fn run_with_dependencies(
         Option::Some(r) => r,
         Option::None => return Launched::LaunchDeclined,
     };
-    let got = run_package(in path, in root.as_slice(), in source.as_slice(), locked);
+    let got = run_package(in path, in root.as_slice(), in front, locked);
     package_remove(in root.as_slice());
     got
 }
@@ -576,7 +611,7 @@ fn run_with_dependencies(
 fn run_package(
     in path: Slice[u8],
     in root: Slice[u8],
-    in source: Slice[u8],
+    in front: Front,
     locked: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut front_args = args_new();
@@ -593,7 +628,7 @@ fn run_package(
     if !dh_open_args(inout s, in front_args) {
         return Launched::LaunchDeclined;
     }
-    let got = run_package_session(inout s, in o, in path, in source, locked);
+    let got = run_package_session(inout s, in o, in path, in root, in front, locked);
     dh_close(inout s);
     got
 }
@@ -602,7 +637,8 @@ fn run_package_session(
     inout s: HostSession,
     in o: Options,
     in path: Slice[u8],
-    in source: Slice[u8],
+    in root: Slice[u8],
+    in front: Front,
     locked: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -610,14 +646,48 @@ fn run_package_session(
     if load_input(inout s, in o, inout loaded, inout package) != 0 || !package {
         return Launched::LaunchDeclined;
     }
+    // The lock is read once the graph has loaded (a faulty one is
+    // declined above) and before the script is checked.
+    if needs_digests(in path, in front, locked) {
+        let mut reader = host_session_new();
+        let inputs = match closure_inputs(inout reader, in root) {
+            Option::Some(i) => i,
+            Option::None => {
+                dh_close(inout reader);
+                return Launched::LaunchDeclined;
+            },
+        };
+        dh_close(inout reader);
+        let digests = match closure_digests(in inputs.as_slice()) {
+            Option::Some(d) => d,
+            Option::None => return Launched::LaunchDeclined,
+        };
+        // The interface digests of the script's world, for the entries that
+        // carry an `interface_mif`.
+        let deps = interface_deps(in digests.as_slice());
+        let mut interfaces: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut interfaces_known = false;
+        match dh_interface_projections(in s, in SCRIPT_PACKAGE, in deps.as_slice()) {
+            Option::Some(projections) => {
+                interfaces = interface_digests(in projections.as_slice());
+                interfaces_known = true;
+            },
+            Option::None => {},
+        }
+        let ended = lock_ends_run(
+            in path,
+            in front,
+            locked,
+            in digests.as_slice(),
+            in interfaces.as_slice(),
+            interfaces_known
+        );
+        if !is_none_launch(in ended) {
+            return ended;
+        }
+    }
     if check(inout s) != 0 {
         return Launched::LaunchDeclined;
-    }
-    // With dependencies, `--locked` needs a lock entry for each package
-    // they reach, and the script has none: the loader says so once the
-    // graph has loaded (a faulty one is declined above).
-    if locked {
-        return io_text_failed(in path, in LOCK_NOT_COVERING.as_bytes());
     }
     // The package's world is the host's to check (an effect in a signature
     // or a faulty `main` is not run here).
