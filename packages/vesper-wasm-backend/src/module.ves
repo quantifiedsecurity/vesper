@@ -3,7 +3,10 @@
 // sections in the order the binary format requires, written byte for
 // byte as wasm-encoder writes them.
 
-use self::enc::{ABI_MEMORY, Code, ValTy, append, put_bytes, put_valtype, sleb, uleb, uleb_size, vt};
+use self::enc::{
+    ABI_MEMORY, Code, ValTy, append, code_new, function_bytes, put_bytes, put_valtype, sleb, uleb,
+    uleb_size, vt
+};
 use self::err::{WErr, werr};
 
 // `err::K_INVALID` (constants cannot be imported yet).
@@ -59,6 +62,44 @@ const DATA_SEGMENTS_WITH_GAP: u64 = 2;
 pub fn wide_heap(max_pages: u64) -> bool {
     max_pages > WASM32_MAX_PAGES
 }
+
+// A threaded module (threads.ves): its first page is the control page, then
+// static data, the main cell stack, one slab per worker and the main heap.
+pub const THREADED_DATA_START: u64 = 4096;
+// A worker's slab: its cell stack, then its heap.
+pub const WORKER_SLAB_BYTES: u64 = 4194304;
+// Offsets of the extra globals a threaded module creates after the heap.
+const HEAP_LIMIT_AFTER_HEAP: u32 = 3;
+const SLAB_BASE_AFTER_HEAP: u32 = 5;
+const IMPORT_MEMORY: u8 = 2;
+// Limits flags of the shared memory import: a maximum, and shared.
+const LIMITS_SHARED_WITH_MAX: u8 = 3;
+const DATA_PASSIVE: u8 = 1;
+const S_START: u8 = 8;
+const S_DATA_COUNT: u8 = 12;
+// The control word the start function claims, and its states.
+const CTL_INIT_STATE: i64 = 0;
+const INIT_UNSET: i64 = 0;
+const INIT_RUNNING: i64 = 1;
+const INIT_READY: i64 = 2;
+const WAIT_FOREVER: i64 = -1;
+const ALIGN_WORD32: u64 = 2;
+const ATOMIC_I32_LOAD: u64 = 16;
+const ATOMIC_I32_STORE: u64 = 23;
+const ATOMIC_I32_CMPXCHG: u64 = 72;
+const ATOMIC_NOTIFY: u64 = 0;
+const ATOMIC_WAIT32: u64 = 1;
+const OP_I32_EQZ: u8 = 69;
+const OP_I32_EQ: u8 = 70;
+const OP_DROP: u8 = 26;
+const OP_IF: u8 = 4;
+const OP_ELSE: u8 = 5;
+const OP_BLOCK: u8 = 2;
+const OP_LOOP: u8 = 3;
+
+// The import the shared memory has (the wasi-threads convention).
+const THREADED_MEMORY_MODULE: Str = "env";
+const THREADED_MEMORY_NAME: Str = "memory";
 
 const TD_FUNC: u8 = 0;
 const TD_CONT: u8 = 1;
@@ -128,6 +169,11 @@ pub struct Builder {
     gap_at: u64,
     gap: u64,
     heap_global: u32,
+    // Where static data starts: `DATA_START`, or `THREADED_DATA_START` in a
+    // threaded module, whose first page is the control page (threads.ves).
+    data_start: u64,
+    // Worker threads of a threaded module (0: single-threaded).
+    workers: u64,
     types: ChunkSeq[TypeDef],
     vals: ChunkSeq[ValTy],
     funcs: ChunkSeq[FuncRow],
@@ -147,6 +193,8 @@ pub fn builder_new() -> Builder {
         gap_at: 0,
         gap: 0,
         heap_global: NONE32,
+        data_start: DATA_START,
+        workers: 0,
         types: ChunkSeq::new[TypeDef](),
         vals: ChunkSeq::new[ValTy](),
         funcs: ChunkSeq::new[FuncRow](),
@@ -184,7 +232,12 @@ fn copy_range(inout r#out: ChunkSeq[u8], in src: ChunkSeq[u8], start: u64, n: u6
 
 // Header of an active data segment of memory 0. Keep it separate so the
 // section size can be written before any payload bytes are copied.
-fn data_segment_header(inout body: ChunkSeq[u8], wide: bool, addr: u64, n: u64) {
+fn data_segment_header(inout body: ChunkSeq[u8], wide: bool, passive: bool, addr: u64, n: u64) {
+    if passive {
+        body.push(DATA_PASSIVE);
+        uleb(inout body, n);
+        return;
+    }
     body.push(DATA_ACTIVE_DEFAULT_MEMORY);
     body.push(if wide { OP_I64_CONST } else { OP_I32_CONST });
     sleb(inout body, wrapping_i64(addr));
@@ -373,7 +426,7 @@ impl Builder {
 
     // Append static string bytes. Wasm's ordinary loads allow unaligned addresses.
     pub fn packed_data(inout self, in bytes: ChunkSeq[u8]) -> u64 {
-        let addr = wrapping_add(wrapping_add(DATA_START, self.data.len()), self.gap);
+        let addr = wrapping_add(wrapping_add(self.data_start, self.data.len()), self.gap);
         append(inout self.data, in bytes);
         addr
     }
@@ -391,7 +444,99 @@ impl Builder {
 
     // The end of the data and the gap: the cell stack's base.
     fn data_end(in self) -> u64 {
-        wrapping_add(wrapping_add(DATA_START, aligned_data_len(self.data.len())), self.gap)
+        wrapping_add(wrapping_add(self.data_start, aligned_data_len(self.data.len())), self.gap)
+    }
+
+    // Makes the module a threaded one with `workers` worker threads.
+    pub fn set_threads(inout self, workers: u64) {
+        self.workers = workers;
+        self.data_start = THREADED_DATA_START;
+    }
+
+    pub fn is_threaded(in self) -> bool {
+        self.workers != 0
+    }
+
+    // The address of the first worker slab.
+    pub fn slab_base(in self, max_pages: u64) -> u64 {
+        wrapping_add(self.data_end(), self.cell_stack_bytes(max_pages))
+    }
+
+    // The data segments `finish` writes: the bytes before the gap and,
+    // when there is a gap, the bytes after it.
+    fn data_segments(in self) -> u64 {
+        if self.gap == 0 {
+            1
+        } else {
+            DATA_SEGMENTS_WITH_GAP
+        }
+    }
+
+    // The start function of a threaded module (see `finish`): the first
+    // instance to run it copies each passive data segment to its address and
+    // publishes `INIT_READY`; the others wait until it has.
+    fn init_function(in self) -> ChunkSeq[u8] {
+        let mut code = code_new();
+        code.i32_const(CTL_INIT_STATE);
+        code.i32_const(INIT_UNSET);
+        code.i32_const(INIT_RUNNING);
+        code.atomic(ATOMIC_I32_CMPXCHG, ALIGN_WORD32, 0);
+        code.op(OP_I32_EQZ);
+        code.open(OP_IF);
+        let first_len = if self.gap == 0 {
+            self.data.len()
+        } else {
+            self.gap_at
+        };
+        code.i32_const(wrapping_i64(self.data_start));
+        code.i32_const(0);
+        code.i32_const(wrapping_i64(first_len));
+        code.memory_init(0);
+        if self.gap != 0 {
+            code.i32_const(wrapping_i64(wrapping_add(
+                wrapping_add(self.data_start, self.gap_at),
+                self.gap
+            )));
+            code.i32_const(wrapping_i64(first_len));
+            code.i32_const(wrapping_i64(wrapping_sub(self.data.len(), first_len)));
+            code.memory_init(1);
+        }
+        code.i32_const(CTL_INIT_STATE);
+        code.i32_const(INIT_READY);
+        code.atomic(ATOMIC_I32_STORE, ALIGN_WORD32, 0);
+        code.i32_const(CTL_INIT_STATE);
+        code.i32_const(WAIT_FOREVER);
+        code.atomic(ATOMIC_NOTIFY, ALIGN_WORD32, 0);
+        code.op(OP_DROP);
+        code.op(OP_ELSE);
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.i32_const(CTL_INIT_STATE);
+        code.atomic(ATOMIC_I32_LOAD, ALIGN_WORD32, 0);
+        code.i32_const(INIT_READY);
+        code.op(OP_I32_EQ);
+        code.br_if(1);
+        code.i32_const(CTL_INIT_STATE);
+        code.i32_const(INIT_RUNNING);
+        code.i64_const(WAIT_FOREVER);
+        code.atomic(ATOMIC_WAIT32, ALIGN_WORD32, 0);
+        code.op(OP_DROP);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.op(OP_END);
+        let none32 = ChunkSeq::new[u32]();
+        let no_types = ChunkSeq::new[ValTy]();
+        function_bytes(in none32, in no_types, in code)
+    }
+
+    // The memory's initial pages: those the data, cell stack, slabs and
+    // the start of the heap need, at least one.
+    fn min_pages(in self, max_pages: u64) -> u64 {
+        let pages = wrapping_add(self.heap_start(max_pages), wrapping_sub(PAGE_BYTES, 1))
+            / PAGE_BYTES;
+        if pages == 0 { 1 } else { pages }
     }
 
     // The cell stack's bytes under a memory of `max_pages` pages: all of
@@ -410,7 +555,7 @@ impl Builder {
         if self.heap_global == NONE32 {
             return self.data_end();
         }
-        wrapping_add(self.data_end(), self.cell_stack_bytes(max_pages))
+        wrapping_add(self.slab_base(max_pages), wrapping_mul(self.workers, WORKER_SLAB_BYTES))
     }
 
     // Reserve `bytes` (a multiple of 8) of zeroed static memory after the
@@ -509,9 +654,10 @@ impl Builder {
             }
         }
         section(inout r#out, S_TYPE, in body);
-        if self.imports.len() != 0 {
+        if self.imports.len() != 0 || self.is_threaded() {
             body.clear();
-            uleb(inout body, self.imports.len());
+            let memory_imports: u64 = if self.is_threaded() { 1 } else { 0 };
+            uleb(inout body, wrapping_add(self.imports.len(), memory_imports));
             for i in 0..self.imports.len() {
                 match self.imports.try_get(i) {
                     Option::Some(import_row) => {
@@ -535,6 +681,16 @@ impl Builder {
                     Option::None => {},
                 }
             }
+            if self.is_threaded() {
+                // The shared heap memory, which the host creates and every
+                // thread's instance imports.
+                put_bytes(inout body, in THREADED_MEMORY_MODULE.as_bytes());
+                put_bytes(inout body, in THREADED_MEMORY_NAME.as_bytes());
+                body.push(IMPORT_MEMORY);
+                body.push(LIMITS_SHARED_WITH_MAX);
+                uleb(inout body, self.min_pages(max_pages));
+                uleb(inout body, max_pages);
+            }
             section(inout r#out, S_IMPORT, in body);
         }
         body.clear();
@@ -552,23 +708,25 @@ impl Builder {
         uleb(inout body, self.table.len());
         section(inout r#out, S_TABLE, in body);
         let heap_start = self.heap_start(max_pages);
-        let mut min_pages = wrapping_add(heap_start, wrapping_sub(PAGE_BYTES, 1)) / PAGE_BYTES;
-        if min_pages == 0 {
-            min_pages = 1;
-        }
+        let min_pages = self.min_pages(max_pages);
         if min_pages > max_pages {
             Fail::raise(werr(K_INVALID, 0, 2));
         }
         body.clear();
-        if wide {
+        if self.is_threaded() {
+            // The memory is imported; the table above is the last section
+            // before it.
+        } else if wide {
             uleb(inout body, WIDE_MEMORIES);
             body.push(LIMITS_WITH_MAX | LIMITS_MEMORY64);
         } else {
             uleb(inout body, 1);
             body.push(LIMITS_WITH_MAX);
         }
-        uleb(inout body, min_pages);
-        uleb(inout body, max_pages);
+        if !self.is_threaded() {
+            uleb(inout body, min_pages);
+            uleb(inout body, max_pages);
+        }
         if wide {
             // Memory 1 mirrors the static data up to the end of the gap,
             // the window the host calls see (`host.ves`).
@@ -581,7 +739,9 @@ impl Builder {
             uleb(inout body, abi_pages);
             uleb(inout body, abi_pages);
         }
-        section(inout r#out, S_MEMORY, in body);
+        if !self.is_threaded() {
+            section(inout r#out, S_MEMORY, in body);
+        }
         if self.tags.len() != 0 {
             body.clear();
             uleb(inout body, self.tags.len());
@@ -610,7 +770,19 @@ impl Builder {
             } else if self.heap_global != NONE32
                 && wrapping_u32(i) == wrapping_add(self.heap_global, CELL_LIMIT_AFTER_HEAP)
             {
-                wrapping_i64(heap_start)
+                if self.is_threaded() {
+                    wrapping_i64(self.slab_base(max_pages))
+                } else {
+                    wrapping_i64(heap_start)
+                }
+            } else if self.is_threaded()
+                && wrapping_u32(i) == wrapping_add(self.heap_global, HEAP_LIMIT_AFTER_HEAP)
+            {
+                wrapping_i64(wrapping_mul(max_pages, PAGE_BYTES))
+            } else if self.is_threaded()
+                && wrapping_u32(i) == wrapping_add(self.heap_global, SLAB_BASE_AFTER_HEAP)
+            {
+                wrapping_i64(self.slab_base(max_pages))
             } else {
                 global.init
             };
@@ -649,6 +821,15 @@ impl Builder {
             }
         }
         section(inout r#out, S_EXPORT, in body);
+        // A threaded module claims its data once: every thread's instance
+        // runs the start function, whose first caller copies the passive
+        // data segments in and the others wait for it.
+        let starts = self.is_threaded() && self.data.len() != 0;
+        if starts {
+            body.clear();
+            uleb(inout body, wrapping_add(self.imports.len(), self.funcs.len()));
+            section(inout r#out, S_START, in body);
+        }
         let mut segments: u64 = 0;
         body.clear();
         if self.table.len() != 0 {
@@ -686,10 +867,31 @@ impl Builder {
             append(inout elem_body, in body);
             section(inout r#out, S_ELEMENT, in elem_body);
         }
+        if starts {
+            body.clear();
+            uleb(inout body, self.data_segments());
+            section(inout r#out, S_DATA_COUNT, in body);
+        }
         body.clear();
         // Only row metadata is needed to size the section. Walk it again
         // to stream each encoded function directly into the final module.
-        let mut code_len = uleb_size(self.funcs.len());
+        let init_body = if starts {
+            self.init_function()
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        let code_count = if starts {
+            wrapping_add(self.funcs.len(), 1)
+        } else {
+            self.funcs.len()
+        };
+        let mut code_len = uleb_size(code_count);
+        if starts {
+            code_len = wrapping_add(
+                code_len,
+                wrapping_add(uleb_size(init_body.len()), init_body.len())
+            );
+        }
         for i in 0..self.funcs.len() {
             let row = self.func_row(i);
             if !row.defined {
@@ -699,11 +901,15 @@ impl Builder {
         }
         r#out.push(S_CODE);
         uleb(inout r#out, code_len);
-        uleb(inout r#out, self.funcs.len());
+        uleb(inout r#out, code_count);
         for i in 0..self.funcs.len() {
             let row = self.func_row(i);
             uleb(inout r#out, row.body_len);
             copy_range(inout r#out, in self.bodies, row.body_start, row.body_len);
+        }
+        if starts {
+            uleb(inout r#out, init_body.len());
+            append(inout r#out, in init_body);
         }
         if self.data.len() != 0 {
             let first_len = if self.gap == 0 {
@@ -719,12 +925,12 @@ impl Builder {
                     DATA_SEGMENTS_WITH_GAP
                 }
             );
-            data_segment_header(inout body, wide, DATA_START, first_len);
+            data_segment_header(inout body, wide, self.is_threaded(), self.data_start, first_len);
             let mut second = ChunkSeq::new[u8]();
             let rest = wrapping_sub(self.data.len(), first_len);
             if self.gap != 0 {
-                let after = wrapping_add(wrapping_add(DATA_START, self.gap_at), self.gap);
-                data_segment_header(inout second, wide, after, rest);
+                let after = wrapping_add(wrapping_add(self.data_start, self.gap_at), self.gap);
+                data_segment_header(inout second, wide, self.is_threaded(), after, rest);
             }
             r#out.push(S_DATA);
             uleb(

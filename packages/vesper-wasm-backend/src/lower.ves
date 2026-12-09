@@ -24,7 +24,7 @@ use self::err::{
 use self::region_ops::{REGION_STATE_BYTES};
 use self::ir::{FnInfo, pattern_end};
 use self::module::{Builder, builder_new, wide_heap};
-use self::atomics::{atomic_op};
+use self::threads::{threads_declare, threads_globals, threads_import};
 use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
 use self::host::{
@@ -615,6 +615,9 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     };
     let cps_points = prepare_cps(inout ctx.ir, in plan);
     let mut builder = builder_new();
+    if ctx.facts.threads != 0 {
+        builder.set_threads(ctx.facts.threads);
+    }
     // Imports precede every declared function.
     let wide = wide_heap(ctx.facts.max_pages);
     let host = host_new(inout builder, in plan.host, wide);
@@ -624,6 +627,9 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     // globals that follow the heap (`CELL_SP_AFTER_HEAP`).
     let cell_sp = builder.global(0);
     let cell_limit = builder.global(0);
+    if ctx.facts.threads != 0 {
+        threads_globals(inout builder);
+    }
     let abort = builder.address_global(wide);
     let cps = builder.address_global(wide);
     let tail_mark = builder.global(0);
@@ -664,7 +670,13 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         prof_log = builder.data(in table);
         prof_peak = builder.data(in table);
     }
+    if ctx.facts.threads != 0 {
+        threads_import(inout builder);
+    }
     let alloc = builder.declare(in i64s(1), in i64s(1));
+    if ctx.facts.threads != 0 {
+        threads_declare(inout builder);
+    }
     let arity = plan.max_arity;
     let dispatch_ty = builder.func_type(in i64s(add(2, arity)), in i64s(1));
     let fx = fx_types(inout builder, in plan, arity, dispatch_ty);
@@ -3414,108 +3426,6 @@ impl L {
         }
     }
 
-    // An `Atomic[T]` operation (src/atomics.rs): the prelude bodies only
-    // type the call and recurse, so every backend intercepts them. Wasm runs
-    // one thread here: a plain access of `self.cell[0]`. Rust lowers none of
-    // them: each call becomes the prelude's recursive body and traps (the
-    // evaluator and native code run the operations, as this does).
-    fn atomic_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool eff [Fail[WErr]] {
-        if !self.has_prefix(callee, "Atomic::") {
-            return false;
-        }
-        let mut atomic_idx: u64 = 0;
-        let mut found = false;
-        loop {
-            if atomic_idx >= 9 {
-                break;
-            }
-            let mut spelled = ChunkSeq::new[u8]();
-            append_text(inout spelled, "Atomic::");
-            append_text(inout spelled, atomic_op(atomic_idx));
-            if self.ctx.names.spells(callee, in spelled.as_slice()) {
-                found = true;
-                break;
-            }
-            atomic_idx = inc(atomic_idx);
-        }
-        let exchange = !found && self.is_op(callee, in "Atomic::compare_exchange");
-        if !found && !exchange {
-            return false;
-        }
-        let atomic = self.seq_val(operands, 0);
-        let atomic_ty = self.seq_ty(operands, 0);
-        let atomic_dty = self.ctx.default_ty(atomic_ty);
-        let cell_ty = self.ctx.types.arg(atomic_dty, 0);
-        let cell = self.local();
-        self.load(atomic, 0);
-        self.cur_fn.code.set(cell);
-        // The cell's element type `T`.
-        let stride = if cell_ty == NONE32 {
-            8
-        } else {
-            let shape = self.ctx.shape(cell_ty);
-            if shape.kind == SH_SCALAR && shape.scalar == SC_U8 {
-                1
-            } else {
-                8
-            }
-        };
-        let scalar = if cell_ty == NONE32 {
-            SC_U64
-        } else {
-            self.scalar_of(cell_ty)
-        };
-        let base = self.local();
-        self.cur_fn.code.get(cell);
-        self.cur_fn.code.i64_const(8);
-        self.cur_fn.code.op(OP_I64_ADD);
-        self.cur_fn.code.set(base);
-        let zero = self.const_local(0);
-        let old = self.elem_load(base, zero, stride);
-        if exchange {
-            self.compare_exchange(dest_val, operands, base, zero, old, stride);
-            return true;
-        }
-        if atomic_idx == 0 || atomic_idx == 8 {
-            self.set_value(dest_val, old);
-            return true;
-        }
-        let operand = self.seq_val(operands, 1);
-        let updated = if atomic_idx == 1 || atomic_idx == 2 {
-            operand
-        } else {
-            let result = self.local();
-            self.cur_fn.code.get(old);
-            self.cur_fn.code.get(operand);
-            self.cur_fn.code.op(
-                if atomic_idx == 3 {
-                    OP_I64_ADD
-                } else if atomic_idx == 4 {
-                    OP_I64_SUB
-                } else if atomic_idx == 5 {
-                    OP_I64_AND
-                } else if atomic_idx == 6 {
-                    OP_I64_OR
-                } else {
-                    OP_I64_XOR
-                }
-            );
-            if (atomic_idx == 3 || atomic_idx == 4) && (scalar == SC_U8 || scalar == SC_U32) {
-                self.cur_fn.code.u64_const(ik_mask(scalar));
-                self.cur_fn.code.op(OP_I64_AND);
-            }
-            self.cur_fn.code.set(result);
-            result
-        };
-        self.elem_store(base, zero, stride, updated);
-        if atomic_idx == 1 {
-            self.unit_into(dest_val);
-        } else {
-            self.set_value(dest_val, old);
-        }
-        true
-    }
-
     fn has_prefix(in self, sym_id: u32, in text: Str) -> bool {
         let prefix = text.as_bytes();
         let n = prefix.len();
@@ -4019,6 +3929,9 @@ impl L {
             return;
         }
         if self.seqs && self.atomic_call(dest_val, callee, operands) {
+            return;
+        }
+        if self.parallel_for_call(dest_val, callee, operands) {
             return;
         }
         if self.table_call(dest_val, callee) {
@@ -6472,7 +6385,7 @@ fn wide_bytes(k: u64) -> u64 {
     }
 }
 
-fn append_text(inout r#out: ChunkSeq[u8], in src: Str) {
+pub fn append_text(inout r#out: ChunkSeq[u8], in src: Str) {
     let bytes = src.as_bytes();
     for i in 0..bytes.len() {
         match bytes.try_get(i) {

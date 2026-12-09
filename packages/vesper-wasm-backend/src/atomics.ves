@@ -1,5 +1,64 @@
 // The `Atomic` operation names of @vesper/wasm-backend's `L::atomic_call`
-// (split from lower.ves, which sits at the committed seed's token limit).
+// (split from lower.ves, which sits at the committed seed's token limit),
+// and the lowering of an `Atomic[T]` operation itself.
+
+use self::err::{WErr};
+use self::lower::{L, append_text, ik_mask};
+use @vesper/check-data::util::{inc};
+use self::enc::{Code};
+
+// Consts do not cross modules: src/lower.ves.
+const NONE32: u32 = 4294967295;
+const OP_I64_ADD: u8 = 124;
+const OP_I64_SUB: u8 = 125;
+const OP_I64_AND: u8 = 131;
+const OP_I64_OR: u8 = 132;
+const OP_I64_XOR: u8 = 133;
+const OP_I64_EQ: u8 = 81;
+const SH_SCALAR: u8 = 0;
+const SC_U64: u8 = 1;
+const SC_U32: u8 = 2;
+const SC_U8: u8 = 3;
+// The `Atomic::<op>` numbering of `atomic_op`.
+const A_LOAD: u64 = 0;
+const A_STORE: u64 = 1;
+const A_SWAP: u64 = 2;
+const A_FETCH_ADD: u64 = 3;
+const A_FETCH_SUB: u64 = 4;
+const A_FETCH_AND: u64 = 5;
+const A_FETCH_OR: u64 = 6;
+const A_FETCH_XOR: u64 = 7;
+const A_INTO_INNER: u64 = 8;
+const ATOMIC_OPS: u64 = 9;
+// A cell's slot is eight bytes, or one for `Atomic[u8]`.
+const CELL_WORD_BYTES: u64 = 8;
+const CELL_BYTE_BYTES: u64 = 1;
+const CELL_HEADER_BYTES: i64 = 8;
+const ALIGN_BYTE: u64 = 0;
+const ALIGN_WORD: u64 = 3;
+// The atomic instructions on an `i64` cell: loads and stores, then the
+// read-modify-write groups (add, sub, and, or, xor, xchg, cmpxchg), seven
+// instructions each, whose `i64` form is the second and whose `i64` byte form
+// is the fifth (the threads proposal's opcode table).
+const AT_I64_LOAD: u64 = 17;
+const AT_I64_LOAD8_U: u64 = 20;
+const AT_I64_STORE: u64 = 24;
+const AT_I64_STORE8: u64 = 27;
+const AT_RMW_BASE: u64 = 30;
+const AT_RMW_GROUP: u64 = 7;
+const AT_RMW_I64: u64 = 1;
+const AT_RMW_I64_BYTE: u64 = 4;
+const RMW_ADD: u64 = 0;
+const RMW_SUB: u64 = 1;
+const RMW_AND: u64 = 2;
+const RMW_OR: u64 = 3;
+const RMW_XOR: u64 = 4;
+const RMW_XCHG: u64 = 5;
+const RMW_CMPXCHG: u64 = 6;
+const OP_BLOCK: u8 = 2;
+const OP_LOOP: u8 = 3;
+const OP_END: u8 = 11;
+const OP_I64_NE: u8 = 82;
 
 // The `Atomic` operation `k` of `L::atomic_call`.
 pub fn atomic_op(k: u64) -> String {
@@ -21,5 +80,220 @@ pub fn atomic_op(k: u64) -> String {
         "fetch_xor"
     } else {
         "into_inner"
+    }
+}
+
+// The instruction `group` of the atomic read-modify-write table, on an
+// `i64` cell or a byte one.
+fn rmw_sub(group: u64, byte: bool) -> u64 {
+    let form = if byte { AT_RMW_I64_BYTE } else { AT_RMW_I64 };
+    wrapping_add(wrapping_add(AT_RMW_BASE, wrapping_mul(group, AT_RMW_GROUP)), form)
+}
+
+impl L {
+    // An `Atomic[T]` operation (src/atomics.rs): the prelude bodies only
+    // type the call and recurse, so every backend intercepts them. Unless the
+    // module is threaded (`atomic_shared`), wasm runs one thread here: a plain
+    // access of `self.cell[0]`. Rust lowers none of them: each call becomes
+    // the prelude's recursive body and traps (the evaluator and native code
+    // run the operations, as this does).
+    fn atomic_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool eff [Fail[WErr]] {
+        if !self.has_prefix(callee, "Atomic::") {
+            return false;
+        }
+        let mut atomic_idx: u64 = 0;
+        let mut found = false;
+        loop {
+            if atomic_idx >= ATOMIC_OPS {
+                break;
+            }
+            let mut spelled = ChunkSeq::new[u8]();
+            append_text(inout spelled, "Atomic::");
+            append_text(inout spelled, atomic_op(atomic_idx));
+            if self.ctx.names.spells(callee, in spelled.as_slice()) {
+                found = true;
+                break;
+            }
+            atomic_idx = inc(atomic_idx);
+        }
+        let exchange = !found && self.is_op(callee, in "Atomic::compare_exchange");
+        if !found && !exchange {
+            return false;
+        }
+        let atomic = self.seq_val(operands, 0);
+        let atomic_ty = self.seq_ty(operands, 0);
+        let atomic_dty = self.ctx.default_ty(atomic_ty);
+        let cell_ty = self.ctx.types.arg(atomic_dty, 0);
+        let cell = self.local();
+        self.load(atomic, 0);
+        self.cur_fn.code.set(cell);
+        // The cell's element type `T`.
+        let stride = if cell_ty == NONE32 {
+            CELL_WORD_BYTES
+        } else {
+            let shape = self.ctx.shape(cell_ty);
+            if shape.kind == SH_SCALAR && shape.scalar == SC_U8 {
+                CELL_BYTE_BYTES
+            } else {
+                CELL_WORD_BYTES
+            }
+        };
+        let scalar = if cell_ty == NONE32 {
+            SC_U64
+        } else {
+            self.scalar_of(cell_ty)
+        };
+        let base = self.local();
+        self.cur_fn.code.get(cell);
+        self.cur_fn.code.i64_const(CELL_HEADER_BYTES);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(base);
+        let zero = self.const_local(0);
+        if self.ctx.facts.threads != 0 {
+            self.atomic_shared(
+                dest_val,
+                atomic_idx,
+                exchange,
+                operands,
+                base,
+                zero,
+                stride,
+                scalar
+            );
+            return true;
+        }
+        let old = self.elem_load(base, zero, stride);
+        if exchange {
+            self.compare_exchange(dest_val, operands, base, zero, old, stride);
+            return true;
+        }
+        if atomic_idx == A_LOAD || atomic_idx == A_INTO_INNER {
+            self.set_value(dest_val, old);
+            return true;
+        }
+        let operand = self.seq_val(operands, 1);
+        let updated = if atomic_idx == A_STORE || atomic_idx == A_SWAP {
+            operand
+        } else {
+            let result = self.local();
+            self.cur_fn.code.get(old);
+            self.cur_fn.code.get(operand);
+            self.cur_fn.code.op(plain_op(atomic_idx));
+            if (atomic_idx == A_FETCH_ADD || atomic_idx == A_FETCH_SUB)
+                && (scalar == SC_U8 || scalar == SC_U32)
+            {
+                self.cur_fn.code.u64_const(ik_mask(scalar));
+                self.cur_fn.code.op(OP_I64_AND);
+            }
+            self.cur_fn.code.set(result);
+            result
+        };
+        self.elem_store(base, zero, stride, updated);
+        if atomic_idx == A_STORE {
+            self.unit_into(dest_val);
+        } else {
+            self.set_value(dest_val, old);
+        }
+        true
+    }
+
+    // The same operations in a threaded module: each is one atomic
+    // instruction on the cell's slot (all of them sequentially consistent,
+    // whatever `MemoryOrder` the call names), except `fetch_add` and
+    // `fetch_sub` of a `u32`, which wrap at 32 bits in a compare-exchange loop
+    // over the eight-byte slot.
+    fn atomic_shared(
+        inout self,
+        dest_val: u64,
+        atomic_idx: u64,
+        exchange: bool,
+        operands: u64,
+        base: u32,
+        zero: u32,
+        stride: u64,
+        scalar: u8
+    ) eff [Fail[WErr]] {
+        let byte = stride == CELL_BYTE_BYTES;
+        let align = if byte { ALIGN_BYTE } else { ALIGN_WORD };
+        if exchange {
+            self.compare_exchange_shared(dest_val, operands, base, zero, stride);
+            return;
+        }
+        if atomic_idx == A_LOAD || atomic_idx == A_INTO_INNER {
+            let old = self.local();
+            self.elem_addr(base, zero, stride);
+            self.cur_fn.code.atomic(if byte { AT_I64_LOAD8_U } else { AT_I64_LOAD }, align, 0);
+            self.cur_fn.code.set(old);
+            self.set_value(dest_val, old);
+            return;
+        }
+        let operand = self.seq_val(operands, 1);
+        if atomic_idx == A_STORE {
+            self.elem_addr(base, zero, stride);
+            self.cur_fn.code.get(operand);
+            self.cur_fn.code.atomic(if byte { AT_I64_STORE8 } else { AT_I64_STORE }, align, 0);
+            self.unit_into(dest_val);
+            return;
+        }
+        let old = self.local();
+        if (atomic_idx == A_FETCH_ADD || atomic_idx == A_FETCH_SUB) && scalar == SC_U32 {
+            let updated = self.local();
+            self.cur_fn.code.open(OP_BLOCK);
+            self.cur_fn.code.open(OP_LOOP);
+            self.elem_addr(base, zero, stride);
+            self.cur_fn.code.atomic(AT_I64_LOAD, align, 0);
+            self.cur_fn.code.set(old);
+            self.cur_fn.code.get(old);
+            self.cur_fn.code.get(operand);
+            self.cur_fn.code.op(plain_op(atomic_idx));
+            self.cur_fn.code.u64_const(ik_mask(scalar));
+            self.cur_fn.code.op(OP_I64_AND);
+            self.cur_fn.code.set(updated);
+            self.elem_addr(base, zero, stride);
+            self.cur_fn.code.get(old);
+            self.cur_fn.code.get(updated);
+            self.cur_fn.code.atomic(rmw_sub(RMW_CMPXCHG, false), ALIGN_WORD, 0);
+            self.cur_fn.code.get(old);
+            self.cur_fn.code.op(OP_I64_EQ);
+            self.cur_fn.code.br_if(1);
+            self.cur_fn.code.br(0);
+            self.cur_fn.code.op(OP_END);
+            self.cur_fn.code.op(OP_END);
+            self.set_value(dest_val, old);
+            return;
+        }
+        let group = if atomic_idx == A_FETCH_ADD {
+            RMW_ADD
+        } else if atomic_idx == A_FETCH_SUB {
+            RMW_SUB
+        } else if atomic_idx == A_FETCH_AND {
+            RMW_AND
+        } else if atomic_idx == A_FETCH_OR {
+            RMW_OR
+        } else if atomic_idx == A_FETCH_XOR {
+            RMW_XOR
+        } else {
+            RMW_XCHG
+        };
+        self.elem_addr(base, zero, stride);
+        self.cur_fn.code.get(operand);
+        self.cur_fn.code.atomic(rmw_sub(group, byte), align, 0);
+        self.cur_fn.code.set(old);
+        self.set_value(dest_val, old);
+    }
+}
+
+// The plain instruction of fetch operation `atomic_idx`.
+fn plain_op(atomic_idx: u64) -> u8 {
+    if atomic_idx == A_FETCH_ADD {
+        OP_I64_ADD
+    } else if atomic_idx == A_FETCH_SUB {
+        OP_I64_SUB
+    } else if atomic_idx == A_FETCH_AND {
+        OP_I64_AND
+    } else if atomic_idx == A_FETCH_OR {
+        OP_I64_OR
+    } else {
+        OP_I64_XOR
     }
 }

@@ -1,0 +1,521 @@
+// Threaded output of @vesper/wasm-backend: a module that imports its heap as a
+// shared memory, lowers `Atomic[T]` to the threads proposal's atomic
+// instructions and runs `parallel_for` on a persistent pool of worker threads
+// that park on futexes. A build asks for it with `Facts::threads`, the number
+// of workers beside the main thread; 0 builds the module the backend always
+// built, byte for byte.
+//
+// The host runs the module the wasi-threads way. It creates the shared memory
+// (`env.memory`), instantiates the module on the main thread, and
+// `wasi.thread-spawn(arg)` instantiates it again on a new thread over the
+// same memory and calls its `wasi_thread_start(tid, arg)` export. Globals are
+// per instance, so each thread has its own heap pointer, cell stack and
+// effect evidence; everything else lives in the shared memory:
+//
+//   0..4096            the control page (offsets below), then the static data
+//   data_end..         the main thread's cell stack, then one slab per worker
+//                      (`WORKER_SLAB_BYTES`: its cell stack, then its heap),
+//                      then the main thread's heap
+//
+// Static data is passive. The module's start function, which every instance
+// runs, copies it in once: the first instance to move the init word from
+// `INIT_UNSET` to `INIT_RUNNING` copies and publishes `INIT_READY`; the others
+// wait on the word.
+//
+// `parallel_for(in data, n, body)` on the main thread publishes the job in
+// the control page, wakes the workers through the epoch word, takes iterations
+// itself and waits for every worker to report through the active word. A
+// `parallel_for` inside a job (or on a worker) runs its loop in place.
+
+use self::enc::{
+    OP_BLOCK, OP_DROP, OP_END, OP_IF, OP_I32_EQ, OP_I32_EQZ, OP_I32_OR, OP_I32_WRAP_I64, OP_I64_ADD,
+    OP_I64_AND, OP_I64_EQ, OP_I64_EQZ, OP_I64_EXTEND_I32_U, OP_I64_GE_U, OP_I64_GT_U, OP_I64_LT_U,
+    OP_I64_MUL, OP_I64_NE, OP_I64_SHL, OP_I64_SHR_U, OP_I64_SUB, OP_LOOP, OP_RETURN, OP_UNREACHABLE,
+    Code, ValTy, VT_I32, code_for, vt
+};
+use self::err::{WErr};
+use self::lower::{L, body_n, i64s};
+use self::module::{Builder, WORKER_SLAB_BYTES};
+
+// Consts do not cross modules here: src/enc.ves, src/module.ves.
+const OP_I32_LT_S: u8 = 72;
+const OP_I64_LOAD: u8 = 41;
+const OP_I64_STORE: u8 = 55;
+
+// Offsets in the control page. The names follow the host crate's
+// `ThreadCtl` (crates/vesper-stage2-runner).
+const CTL_INIT_STATE: i64 = 0;
+const CTL_EPOCH: i64 = 64;
+const CTL_ACTIVE_WORKERS: i64 = 128;
+const CTL_TRAP_FLAG: i64 = 192;
+const CTL_NEXT_IDX: i64 = 256;
+const CTL_JOB_TOTAL_N: i64 = 328;
+// The body's callable block and its `in` data (this backend's job words).
+const CTL_JOB_CALLABLE: i64 = 384;
+const CTL_JOB_DATA: i64 = 392;
+// 0 until the first `parallel_for` spawns the workers.
+const CTL_POOL_STARTED: i64 = 400;
+// Set by the stop export: the workers return from `wasi_thread_start`.
+const CTL_STOP: i64 = 408;
+
+// The atomic instruction `0xFE sub` and the alignment its width needs.
+const AT_NOTIFY: u64 = 0;
+const AT_WAIT32: u64 = 1;
+const AT_I32_LOAD: u64 = 16;
+const AT_I64_LOAD: u64 = 17;
+const AT_I32_STORE: u64 = 23;
+const AT_I64_STORE: u64 = 24;
+const AT_I32_RMW_ADD: u64 = 30;
+const AT_I64_RMW_ADD: u64 = 31;
+const AT_I32_RMW_SUB: u64 = 37;
+const AT_I32_RMW_CMPXCHG: u64 = 72;
+const ALIGN_32: u64 = 2;
+const ALIGN_64: u64 = 3;
+const WAIT_FOREVER: i64 = -1;
+const NOTIFY_ALL: i64 = -1;
+
+// Fewer iterations than this run in place: no worker would have a share.
+const MIN_PARALLEL_ITERATIONS: i64 = 2;
+// The worker's cell stack, at the start of its slab.
+const WORKER_CELL_BYTES: u64 = 262144;
+const PAGE_SHIFT: i64 = 16;
+const ALLOC_ALIGN_ADD: i64 = 7;
+const ALLOC_ALIGN_MASK: i64 = -8;
+const PAGE_SIZE_ADD: i64 = 65535;
+
+// The functions `threads_declare` adds after `__alloc`, in this order.
+const POOL_AFTER_ALLOC: u32 = 1;
+const DRAIN_AFTER_ALLOC: u32 = 2;
+const WORKER_AFTER_ALLOC: u32 = 3;
+const STOP_AFTER_ALLOC: u32 = 4;
+// The globals `threads_globals` adds after the heap's three.
+const HEAP_LIMIT_AFTER_HEAP: u32 = 3;
+const IN_JOB_AFTER_HEAP: u32 = 4;
+const SLAB_BASE_AFTER_HEAP: u32 = 5;
+
+const WASI_MODULE: Str = "wasi";
+const THREAD_SPAWN: Str = "thread-spawn";
+const THREAD_START: Str = "wasi_thread_start";
+// An export a host calls once the main thread is done: it ends the workers.
+const POOL_STOP: Str = "vesper_pool_stop";
+const PARALLEL_FOR: Str = "parallel_for";
+
+// A threaded module imports `wasi.thread-spawn` after the host imports.
+pub fn threads_import(inout builder: Builder) eff [Fail[WErr]] {
+    let mut params = ChunkSeq::new[ValTy]();
+    params.push(vt(VT_I32));
+    let mut results = ChunkSeq::new[ValTy]();
+    results.push(vt(VT_I32));
+    let _ = builder
+        .import(in WASI_MODULE.as_bytes(), in THREAD_SPAWN.as_bytes(), in params, in results);
+}
+
+// The globals after the cell stack's: the heap's limit, whether this
+// instance runs a job (it must not publish another), and the first slab.
+pub fn threads_globals(inout builder: Builder) {
+    let _ = builder.global(0);
+    let _ = builder.global(0);
+    let _ = builder.global(0);
+}
+
+// Declares the pool's functions straight after `__alloc`.
+pub fn threads_declare(inout builder: Builder) {
+    let _ = builder.declare(in i64s(3), in i64s(1));
+    let none = ChunkSeq::new[ValTy]();
+    let _ = builder.declare(in none, in none);
+    let mut params = ChunkSeq::new[ValTy]();
+    params.push(vt(VT_I32));
+    params.push(vt(VT_I32));
+    let _ = builder.declare(in params, in none);
+    let _ = builder.declare(in none, in none);
+}
+
+impl L {
+    fn pool_fn(in self) -> u32 {
+        wrapping_add(self.alloc, POOL_AFTER_ALLOC)
+    }
+
+    fn drain_fn(in self) -> u32 {
+        wrapping_add(self.alloc, DRAIN_AFTER_ALLOC)
+    }
+
+    fn worker_fn(in self) -> u32 {
+        wrapping_add(self.alloc, WORKER_AFTER_ALLOC)
+    }
+
+    fn stop_fn(in self) -> u32 {
+        wrapping_add(self.alloc, STOP_AFTER_ALLOC)
+    }
+
+    // The imported `wasi.thread-spawn`, the last import.
+    fn spawn_fn(in self) -> u32 {
+        wrapping_sub(self.alloc, 1)
+    }
+
+    fn heap_limit_global(in self) -> u32 {
+        wrapping_add(self.heap, HEAP_LIMIT_AFTER_HEAP)
+    }
+
+    fn in_job_global(in self) -> u32 {
+        wrapping_add(self.heap, IN_JOB_AFTER_HEAP)
+    }
+
+    fn slab_base_global(in self) -> u32 {
+        wrapping_add(self.heap, SLAB_BASE_AFTER_HEAP)
+    }
+
+    // The bodies of a threaded module's own functions: the allocator that
+    // stops at the heap's limit, the pool and the worker's entry.
+    pub fn define_threads(inout self) {
+        let workers = self.ctx.facts.threads;
+        if workers == 0 {
+            return;
+        }
+        let alloc = self.alloc;
+        let pool = self.pool_fn();
+        let drain = self.drain_fn();
+        let worker = self.worker_fn();
+        let alloc_body = body_n(2, in self.alloc_limited());
+        let pool_body = body_n(3, in self.pool_code(workers));
+        let drain_body = body_n(2, in self.drain_code());
+        let worker_body = body_n(3, in self.worker_code());
+        let stop = self.stop_fn();
+        let stop_body = body_n(0, in stop_code());
+        self.builder.define(alloc, in alloc_body);
+        self.builder.define(pool, in pool_body);
+        self.builder.define(drain, in drain_body);
+        self.builder.define(worker, in worker_body);
+        self.builder.define(stop, in stop_body);
+        self.builder.export_func(in THREAD_START.as_bytes(), worker);
+        self.builder.export_func(in POOL_STOP.as_bytes(), stop);
+    }
+
+    // `__alloc` of tables.ves with a check against the instance's heap
+    // limit: a worker's heap ends with its slab.
+    fn alloc_limited(in self) -> Code {
+        let mut code = code_for(false);
+        code.global_get(self.heap);
+        code.tee(1);
+        code.get(0);
+        code.i64_const(ALLOC_ALIGN_ADD);
+        code.op(OP_I64_ADD);
+        code.i64_const(ALLOC_ALIGN_MASK);
+        code.op(OP_I64_AND);
+        code.op(OP_I64_ADD);
+        code.tee(2);
+        code.get(2);
+        code.global_get(self.heap_limit_global());
+        code.op(OP_I64_GT_U);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        code.memory_size();
+        code.op(OP_I64_EXTEND_I32_U);
+        code.i64_const(PAGE_SHIFT);
+        code.op(OP_I64_SHL);
+        code.op(OP_I64_GT_U);
+        code.open(OP_IF);
+        code.get(2);
+        code.memory_size();
+        code.op(OP_I64_EXTEND_I32_U);
+        code.i64_const(PAGE_SHIFT);
+        code.op(OP_I64_SHL);
+        code.op(OP_I64_SUB);
+        code.i64_const(PAGE_SIZE_ADD);
+        code.op(OP_I64_ADD);
+        code.i64_const(PAGE_SHIFT);
+        code.op(OP_I64_SHR_U);
+        code.addr();
+        code.memory_grow();
+        code.i32_const(-1);
+        code.op(OP_I32_EQ);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.get(2);
+        code.global_set(self.heap);
+        code.get(1);
+        code.op(OP_END);
+        code
+    }
+
+    // The call of the body's callable block `c` with `(c, data, i)`.
+    fn call_body(in self, inout code: Code, callable: u32, data_at: i64, index: u32) {
+        code.get(callable);
+        code.i32_const(data_at);
+        code.mem(OP_I64_LOAD, ALIGN_64, 0);
+        code.get(index);
+        code.get(callable);
+        code.op(OP_I32_WRAP_I64);
+        code.mem(OP_I64_LOAD, ALIGN_64, 0);
+        code.op(OP_I32_WRAP_I64);
+    }
+
+    // `drain()`: claim iterations of the published job until none are left.
+    // Locals: 0 the iteration, 1 the callable block.
+    fn drain_code(inout self) -> Code {
+        let ty = self.indirect_type(2);
+        let mut code = code_for(false);
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.i32_const(CTL_NEXT_IDX);
+        code.i64_const(1);
+        code.atomic(AT_I64_RMW_ADD, ALIGN_64, 0);
+        code.tee(0);
+        code.i32_const(CTL_JOB_TOTAL_N);
+        code.mem(OP_I64_LOAD, ALIGN_64, 0);
+        code.op(OP_I64_GE_U);
+        code.br_if(1);
+        code.i32_const(CTL_JOB_CALLABLE);
+        code.mem(OP_I64_LOAD, ALIGN_64, 0);
+        code.set(1);
+        self.call_body(inout code, 1, CTL_JOB_DATA, 0);
+        code.call_indirect(ty);
+        code.op(OP_DROP);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.op(OP_END);
+        code
+    }
+
+    // `pool(callable, data, n)`. Locals: 3 the iteration, 4 the spawn
+    // counter, 5 the active workers last seen.
+    fn pool_code(inout self, workers: u64) -> Code {
+        let ty = self.indirect_type(2);
+        let mut code = code_for(false);
+        // A job inside a job, or one iteration: run in place.
+        code.get(2);
+        code.i64_const(MIN_PARALLEL_ITERATIONS);
+        code.op(OP_I64_LT_U);
+        code.global_get(self.in_job_global());
+        code.i64_const(0);
+        code.op(OP_I64_NE);
+        code.op(OP_I32_OR);
+        code.open(OP_IF);
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.get(3);
+        code.get(2);
+        code.op(OP_I64_GE_U);
+        code.br_if(1);
+        code.get(0);
+        code.get(1);
+        code.get(3);
+        code.get(0);
+        code.op(OP_I32_WRAP_I64);
+        code.mem(OP_I64_LOAD, ALIGN_64, 0);
+        code.op(OP_I32_WRAP_I64);
+        code.call_indirect(ty);
+        code.op(OP_DROP);
+        code.get(3);
+        code.i64_const(1);
+        code.op(OP_I64_ADD);
+        code.set(3);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.i64_const(0);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+        // The first job spawns the workers, which take arguments 1..=workers.
+        code.i32_const(CTL_POOL_STARTED);
+        code.i32_const(0);
+        code.i32_const(1);
+        code.atomic(AT_I32_RMW_CMPXCHG, ALIGN_32, 0);
+        code.op(OP_I32_EQZ);
+        code.open(OP_IF);
+        code.i64_const(1);
+        code.set(4);
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.get(4);
+        code.u64_const(wrapping_add(workers, 1));
+        code.op(OP_I64_GE_U);
+        code.br_if(1);
+        code.get(4);
+        code.op(OP_I32_WRAP_I64);
+        code.call(self.spawn_fn());
+        code.i32_const(0);
+        code.op(OP_I32_LT_S);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        code.get(4);
+        code.i64_const(1);
+        code.op(OP_I64_ADD);
+        code.set(4);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.op(OP_END);
+        // Publish the job, wake the workers, take iterations, wait for them.
+        code.i32_const(CTL_JOB_CALLABLE);
+        code.get(0);
+        code.mem(OP_I64_STORE, ALIGN_64, 0);
+        code.i32_const(CTL_JOB_DATA);
+        code.get(1);
+        code.mem(OP_I64_STORE, ALIGN_64, 0);
+        code.i32_const(CTL_JOB_TOTAL_N);
+        code.get(2);
+        code.atomic(AT_I64_STORE, ALIGN_64, 0);
+        code.i32_const(CTL_NEXT_IDX);
+        code.i64_const(0);
+        code.atomic(AT_I64_STORE, ALIGN_64, 0);
+        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.i32_const(wrapping_i64(workers));
+        code.atomic(AT_I32_STORE, ALIGN_32, 0);
+        code.i32_const(CTL_EPOCH);
+        code.i32_const(1);
+        code.atomic(AT_I32_RMW_ADD, ALIGN_32, 0);
+        code.op(OP_DROP);
+        code.i32_const(CTL_EPOCH);
+        code.i32_const(NOTIFY_ALL);
+        code.atomic(AT_NOTIFY, ALIGN_32, 0);
+        code.op(OP_DROP);
+        code.i64_const(1);
+        code.global_set(self.in_job_global());
+        code.call(self.drain_fn());
+        code.i64_const(0);
+        code.global_set(self.in_job_global());
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.i32_const(CTL_TRAP_FLAG);
+        code.atomic(AT_I32_LOAD, ALIGN_32, 0);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.atomic(AT_I32_LOAD, ALIGN_32, 0);
+        code.op(OP_I64_EXTEND_I32_U);
+        code.tee(5);
+        code.op(OP_I64_EQZ);
+        code.br_if(1);
+        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.get(5);
+        code.op(OP_I32_WRAP_I64);
+        code.i64_const(WAIT_FOREVER);
+        code.atomic(AT_WAIT32, ALIGN_32, 0);
+        code.op(OP_DROP);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.i64_const(0);
+        code.op(OP_END);
+        code
+    }
+
+    // `wasi_thread_start(tid, arg)`: the worker `arg` (1-based) takes slab
+    // `arg - 1` and serves jobs for ever. Locals: 2 the epoch it served last,
+    // 3 the epoch it read, 4 its slab.
+    fn worker_code(inout self) -> Code {
+        let mut code = code_for(false);
+        code.get(1);
+        code.op(OP_I64_EXTEND_I32_U);
+        code.i64_const(1);
+        code.op(OP_I64_SUB);
+        code.u64_const(WORKER_SLAB_BYTES);
+        code.op(OP_I64_MUL);
+        code.global_get(self.slab_base_global());
+        code.op(OP_I64_ADD);
+        code.tee(4);
+        code.global_set(self.cell_sp_global());
+        code.get(4);
+        code.u64_const(WORKER_CELL_BYTES);
+        code.op(OP_I64_ADD);
+        code.tee(3);
+        code.global_set(self.cell_limit_global());
+        code.get(3);
+        code.global_set(self.heap);
+        code.get(4);
+        code.u64_const(WORKER_SLAB_BYTES);
+        code.op(OP_I64_ADD);
+        code.global_set(self.heap_limit_global());
+        code.i64_const(1);
+        code.global_set(self.in_job_global());
+        code.i64_const(0);
+        code.set(2);
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.i32_const(CTL_EPOCH);
+        code.get(2);
+        code.op(OP_I32_WRAP_I64);
+        code.i64_const(WAIT_FOREVER);
+        code.atomic(AT_WAIT32, ALIGN_32, 0);
+        code.op(OP_DROP);
+        code.i32_const(CTL_EPOCH);
+        code.atomic(AT_I32_LOAD, ALIGN_32, 0);
+        code.op(OP_I64_EXTEND_I32_U);
+        code.tee(3);
+        code.get(2);
+        code.op(OP_I64_EQ);
+        code.br_if(0);
+        code.get(3);
+        code.set(2);
+        code.i32_const(CTL_STOP);
+        code.atomic(AT_I32_LOAD, ALIGN_32, 0);
+        code.open(OP_IF);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+        code.call(self.drain_fn());
+        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.i32_const(1);
+        code.atomic(AT_I32_RMW_SUB, ALIGN_32, 0);
+        code.i32_const(1);
+        code.op(OP_I32_EQ);
+        code.open(OP_IF);
+        at_notify_all(inout code, CTL_ACTIVE_WORKERS);
+        code.op(OP_END);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+        code.op(OP_END);
+        code
+    }
+
+    // `parallel_for(in data, n, body)` in a threaded module: the call of the
+    // pool. Not a threaded module, or another callee: false.
+    pub fn parallel_for_call(
+        inout self,
+        dest_val: u64,
+        callee: u32,
+        operands: u64
+    ) -> bool eff [Fail[WErr]] {
+        if self.ctx.facts.threads == 0 || !self.is_op(callee, in PARALLEL_FOR) {
+            return false;
+        }
+        let data = self.seq_val(operands, 0);
+        let count = self.seq_val(operands, 1);
+        let body = self.seq_val(operands, 2);
+        let dest = self.dest(dest_val);
+        self.cur_fn.code.get(body);
+        self.cur_fn.code.get(data);
+        self.cur_fn.code.get(count);
+        self.cur_fn.code.call(self.pool_fn());
+        self.cur_fn.code.set(dest);
+        true
+    }
+}
+
+fn at_notify_all(inout code: Code, addr: i64) {
+    code.i32_const(addr);
+    code.i32_const(NOTIFY_ALL);
+    code.atomic(AT_NOTIFY, ALIGN_32, 0);
+    code.op(OP_DROP);
+}
+
+// `vesper_pool_stop()`: the workers wake, see the stop word and return.
+fn stop_code() -> Code {
+    let mut code = code_for(false);
+    code.i32_const(CTL_STOP);
+    code.i32_const(1);
+    code.atomic(AT_I32_STORE, ALIGN_32, 0);
+    code.i32_const(CTL_EPOCH);
+    code.i32_const(1);
+    code.atomic(AT_I32_RMW_ADD, ALIGN_32, 0);
+    code.op(OP_DROP);
+    at_notify_all(inout code, CTL_EPOCH);
+    code.op(OP_END);
+    code
+}

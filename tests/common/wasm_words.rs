@@ -293,6 +293,20 @@ pub fn wasm_input_diagnosed(
     entry: &str,
     o: &WasmOptions,
 ) -> Result<Vec<u8>, String> {
+    wasm_input_threaded(w, program, entry, o, 0)
+}
+
+/// [`wasm_input_diagnosed`] for a threaded module with `threads` workers
+/// beside the main thread (0: the single-threaded module). The Rust backend
+/// has no threaded output: the stack-switching word's upper bits carry the
+/// count to the port alone.
+pub fn wasm_input_threaded(
+    w: &World,
+    program: &Program,
+    entry: &str,
+    o: &WasmOptions,
+    threads: u64,
+) -> Result<Vec<u8>, String> {
     let dynamic = vesper::wasm_backend::lower_dynamic_streams(w, program, o.max_functions)
         .map_err(|e| e.to_string())?;
     let (w, program) = dynamic.as_ref().map_or((w, program), |(w, p)| (w, p));
@@ -327,7 +341,7 @@ pub fn wasm_input_diagnosed(
         WasmWorld::Command => 0,
         WasmWorld::NexusPlugin => 1,
     });
-    s.raw((o.effects == EffectLowering::StackSwitching) as u64);
+    s.raw((o.effects == EffectLowering::StackSwitching) as u64 | threads << 1);
     s.raw(o.max_memory_pages as u64);
     s.raw(o.max_functions as u64);
     s.raw(o.max_instructions as u64);

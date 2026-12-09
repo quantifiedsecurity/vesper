@@ -2155,3 +2155,314 @@ fn refusal_diagnostics_match_rust() {
         assert_eq!(vesper_text, rust_text, "{label}");
     }
 }
+
+// ---- threaded modules (issue #6877, slice 3 of #6872) ----------------------
+
+/// The wasm bytes each threaded program checks: the atomic operations on
+/// every cell width, then `parallel_for` over a shared `Atomic[u64]`.
+const THREADED_ATOMICS_SOURCE: &str = r#"
+fn main() -> u64 {
+    let a: Atomic[u64] = Atomic::new(5);
+    let first = a.fetch_add(3, MemoryOrder::SeqCst);
+    let second = a.swap(100, MemoryOrder::SeqCst);
+    a.store(wrapping_add(second, 1), MemoryOrder::Release);
+    let third = a.fetch_sub(1, MemoryOrder::AcqRel);
+    let fourth = a.fetch_or(3, MemoryOrder::Relaxed);
+    let fifth = a.fetch_and(102, MemoryOrder::Relaxed);
+    let sixth = a.fetch_xor(255, MemoryOrder::Relaxed);
+    let hit = match a.compare_exchange(sixth, 7, MemoryOrder::SeqCst, MemoryOrder::SeqCst) {
+        Result::Ok(old) => old,
+        Result::Err(old) => wrapping_add(1000000, old),
+    };
+    let miss = match a.compare_exchange(1, 9, MemoryOrder::SeqCst, MemoryOrder::SeqCst) {
+        Result::Ok(old) => old,
+        Result::Err(old) => wrapping_add(1000000, old),
+    };
+    let b: Atomic[u8] = Atomic::new(250);
+    let wrapped = b.fetch_add(10, MemoryOrder::SeqCst);
+    let narrow = b.load(MemoryOrder::SeqCst);
+    let c: Atomic[u32] = Atomic::new(4294967290);
+    let c_old = c.fetch_add(10, MemoryOrder::SeqCst);
+    let c_new = c.load(MemoryOrder::SeqCst);
+    let mut sum: u64 = first;
+    sum = wrapping_add(sum, wrapping_mul(second, 3));
+    sum = wrapping_add(sum, wrapping_mul(third, 5));
+    sum = wrapping_add(sum, wrapping_mul(fourth, 7));
+    sum = wrapping_add(sum, wrapping_mul(fifth, 11));
+    sum = wrapping_add(sum, wrapping_mul(sixth, 13));
+    sum = wrapping_add(sum, wrapping_mul(hit, 17));
+    sum = wrapping_add(sum, wrapping_mul(miss, 19));
+    sum = wrapping_add(sum, wrapping_mul(a.into_inner(), 23));
+    sum = wrapping_add(sum, wrapping_mul(widen_u64(wrapped), 29));
+    sum = wrapping_add(sum, wrapping_mul(widen_u64(narrow), 31));
+    sum = wrapping_add(sum, wrapping_mul(widen_u64(c_old), 37));
+    wrapping_add(sum, wrapping_mul(widen_u64(c_new), 41))
+}
+"#;
+
+/// A 4-way parallel sum, then a second job on the same pool whose iterations
+/// allocate on the worker's own heap.
+const THREADED_POOL_SOURCE: &str = r#"
+struct Job {
+    xs: ChunkSeq[u64],
+    chunk: u64,
+    total: Atomic[u64]
+}
+
+fn sum_chunk(in job: Job, i: u64) {
+    let mut s: u64 = 0;
+    let lo: u64 = wrapping_mul(i, job.chunk);
+    for k in 0..job.chunk {
+        match job.xs.try_get(wrapping_add(lo, k)) {
+            Option::Some(v) => {
+                s = wrapping_add(s, v);
+            },
+            Option::None => {},
+        }
+    }
+    job.total.fetch_add(s, MemoryOrder::Relaxed);
+}
+
+fn count_squares(in job: Job, i: u64) {
+    let mut squares = ChunkSeq::new[u64]();
+    for k in 0..200 {
+        squares.push(wrapping_mul(k, k));
+    }
+    let mut s: u64 = 0;
+    for k in 0..squares.len() {
+        match squares.try_get(k) {
+            Option::Some(v) => {
+                s = wrapping_add(s, v);
+            },
+            Option::None => {},
+        }
+    }
+    job.total.fetch_add(s, MemoryOrder::Relaxed);
+}
+
+fn main() -> u64 {
+    let mut xs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..4000 {
+        xs.push(i);
+    }
+    let job = Job { xs: xs, chunk: 1000, total: Atomic::new(0) };
+    parallel_for(in job, 4, sum_chunk);
+    let first = job.total.load(MemoryOrder::SeqCst);
+    job.total.store(0, MemoryOrder::SeqCst);
+    parallel_for(in job, 64, count_squares);
+    wrapping_add(first, job.total.load(MemoryOrder::SeqCst))
+}
+"#;
+
+/// The names of a core module's exports, from its export section.
+fn core_export_names(core: &[u8]) -> Vec<String> {
+    fn leb(bytes: &[u8], at: &mut usize) -> usize {
+        let (mut value, mut shift) = (0usize, 0);
+        loop {
+            let byte = bytes[*at];
+            *at += 1;
+            value |= ((byte & 0x7f) as usize) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+    let mut at = 8;
+    while at < core.len() {
+        let id = core[at];
+        at += 1;
+        let size = leb(core, &mut at);
+        if id != 7 {
+            at += size;
+            continue;
+        }
+        let mut names = vec![];
+        for _ in 0..leb(core, &mut at) {
+            let len = leb(core, &mut at);
+            names.push(String::from_utf8_lossy(&core[at..at + len]).into_owned());
+            at += len;
+            at += 1;
+            leb(core, &mut at);
+        }
+        return names;
+    }
+    vec![]
+}
+
+/// Times the pool program runs, a new host and module instance each, to catch
+/// a lost wake-up or a worker that misses a job.
+const THREADED_POOL_RUNS: usize = 25;
+
+/// The shared memory the host gives a threaded module, as its import asks
+/// (`env.memory`), and the pages it needs at least.
+const THREADED_MEMORY: (&str, &str) = ("env", "memory");
+
+/// `main` of the threaded core module `core`, run in process the way
+/// wasi-threads runs a module: `wasi.thread-spawn(arg)` instantiates the
+/// module again on a new thread over the same shared memory and calls its
+/// `wasi_thread_start(tid, arg)`. The Wasmtime CLI dropped wasi-threads in 50;
+/// crates/vesper-stage2-runner is the product's host. The answer is the
+/// entry's `i64` result, or the trap, and the threads the module spawned.
+fn run_threaded(core: &[u8]) -> (String, usize) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use wasmtime::{Config, Engine, Linker, MemoryType, Module, SharedMemory, Store, Val};
+    let mut config = Config::new();
+    config.wasm_threads(true);
+    config.shared_memory(true);
+    let engine = Engine::new(&config).expect("engine");
+    let module = Module::new(&engine, core).expect("the threaded module validates");
+    let import = module
+        .imports()
+        .find(|i| i.module() == THREADED_MEMORY.0 && i.name() == THREADED_MEMORY.1)
+        .expect("the shared memory import");
+    let wasmtime::ExternType::Memory(ty) = import.ty() else {
+        panic!("env.memory is not a memory");
+    };
+    assert!(ty.is_shared(), "the memory import is not shared");
+    let memory = SharedMemory::new(
+        &engine,
+        MemoryType::shared(ty.minimum() as u32, ty.maximum().expect("a maximum") as u32)
+            .expect("shared memory type"),
+    )
+    .expect("shared memory");
+    let mut linker = Linker::<()>::new(&engine);
+    linker
+        .define(
+            &mut Store::new(&engine, ()),
+            THREADED_MEMORY.0,
+            THREADED_MEMORY.1,
+            memory,
+        )
+        .unwrap();
+    let next_tid = Arc::new(AtomicI32::new(1));
+    let spawned = Arc::new(std::sync::Mutex::new(vec![]));
+    let pre_cell: Arc<std::sync::OnceLock<wasmtime::InstancePre<()>>> = Arc::default();
+    {
+        let (next_tid, spawned, pre_cell, engine) = (
+            next_tid.clone(),
+            spawned.clone(),
+            pre_cell.clone(),
+            engine.clone(),
+        );
+        linker
+            .func_wrap(
+                "wasi",
+                "thread-spawn",
+                move |_: wasmtime::Caller<'_, ()>, arg: i32| {
+                    let tid = next_tid.fetch_add(1, Ordering::SeqCst);
+                    let (pre_cell, engine) = (pre_cell.clone(), engine.clone());
+                    let handle = std::thread::spawn(move || {
+                        let pre = pre_cell.get().expect("the module is instantiated");
+                        let mut store = Store::new(&engine, ());
+                        let instance = pre.instantiate(&mut store).expect("worker instance");
+                        let start = instance
+                            .get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")
+                            .expect("wasi_thread_start");
+                        start.call(&mut store, (tid, arg)).expect("worker runs");
+                    });
+                    spawned.lock().unwrap().push(handle);
+                    tid
+                },
+            )
+            .unwrap();
+    }
+    let pre = linker.instantiate_pre(&module).expect("link");
+    pre_cell.set(pre.clone()).ok();
+    let mut store = Store::new(&engine, ());
+    let instance = match pre.instantiate(&mut store) {
+        Ok(i) => i,
+        Err(e) => return (format!("instantiate: {e:#}"), 0),
+    };
+    let entry = core_export_names(core)
+        .into_iter()
+        .find(|name| name.ends_with("main"))
+        .expect("an export of main");
+    let main = instance.get_func(&mut store, &entry).expect("main");
+    let mut results = vec![Val::I64(0); main.ty(&store).results().len()];
+    let outcome = main.call(&mut store, &[], &mut results);
+    if let Some(stop) = instance.get_func(&mut store, "vesper_pool_stop") {
+        stop.call(&mut store, &[], &mut []).expect("stop");
+    }
+    let handles: Vec<_> = spawned.lock().unwrap().drain(..).collect();
+    let workers = handles.len();
+    for handle in handles {
+        handle.join().expect("worker thread");
+    }
+    let answer = match outcome {
+        Ok(()) => match results.as_slice() {
+            [Val::I64(v)] => (*v as u64).to_string(),
+            other => format!("{other:?}"),
+        },
+        Err(e) => format!("trap: {e:#}"),
+    };
+    (answer, workers)
+}
+
+/// The port's core module for `source` with `threads` workers.
+fn threaded_core(source: &str, threads: u64) -> Vec<u8> {
+    let port = package().entry("wasm_backend_compile", false);
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let options = WasmOptions::default();
+    let program = backend_program(&checked.world, &options).expect("program");
+    let input =
+        wasm_words::wasm_input_threaded(&checked.world, &program, "main", &options, threads)
+            .expect("input");
+    match outcome(&port.words(&input)) {
+        Outcome::Module { core, .. } => core,
+        result => panic!("port refused {source}: {result:?}"),
+    }
+}
+
+/// The evaluator's answer for `source`, as the number it prints.
+fn evaluator_number(source: &str) -> String {
+    let parsed = vesper::parser::parse(source);
+    let checked = vesper::check::check(&parsed.module);
+    evaluate(&checked.world)
+}
+
+/// The single-threaded module of `source` is the module the port always built:
+/// no shared memory import, no atomic instruction.
+#[test]
+fn threaded_off_builds_no_shared_memory() {
+    let core = threaded_core(THREADED_ATOMICS_SOURCE, 0);
+    let names = core_export_names(&core);
+    assert!(!names.iter().any(|n| n == "wasi_thread_start"), "{names:?}");
+    assert!(
+        !core.windows(2).any(|w| w == [0xfe, 0x1f]),
+        "atomic rmw in an unthreaded module"
+    );
+}
+
+#[test]
+fn threaded_atomics_run_like_the_evaluator() {
+    let core = threaded_core(THREADED_ATOMICS_SOURCE, 2);
+    let names = core_export_names(&core);
+    assert!(names.iter().any(|n| n == "wasi_thread_start"), "{names:?}");
+    let (got, workers) = run_threaded(&core);
+    assert_eq!(
+        got,
+        evaluator_number(THREADED_ATOMICS_SOURCE),
+        "wasm vs evaluator"
+    );
+    assert_eq!(workers, 0, "no parallel_for, so no thread starts");
+}
+
+#[test]
+fn threaded_parallel_for_runs_like_the_evaluator() {
+    const WORKERS: u64 = 3;
+    let core = threaded_core(THREADED_POOL_SOURCE, WORKERS);
+    for run in 0..THREADED_POOL_RUNS {
+        let (got, workers) = run_threaded(&core);
+        assert_eq!(
+            got,
+            evaluator_number(THREADED_POOL_SOURCE),
+            "run {run}: wasm vs evaluator"
+        );
+        assert_eq!(workers as u64, WORKERS, "run {run}: one pool, started once");
+    }
+}

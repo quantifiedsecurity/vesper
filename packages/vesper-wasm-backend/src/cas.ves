@@ -18,6 +18,13 @@ const CAS_NEW_ARG: u64 = 2;
 // A `Result[T, T]` block: the tag word, then the payload word.
 const CAS_RESULT_BYTES: u64 = 16;
 const CAS_PAYLOAD_OFFSET: u64 = 8;
+// The atomic compare-exchange of an `i64` slot and of a byte one, and the
+// alignments of those accesses (the threads proposal's opcode table).
+const AT_I64_CMPXCHG: u64 = 73;
+const AT_I64_CMPXCHG8_U: u64 = 76;
+const ALIGN_BYTE: u64 = 0;
+const ALIGN_WORD: u64 = 3;
+const CAS_BYTE_BYTES: u64 = 1;
 
 impl L {
     // `compare_exchange(current, new, success, failure)` of the cell element
@@ -47,6 +54,56 @@ impl L {
         self.cur_fn.code.op(OP_I64_EQ);
         self.cur_fn.code.open(OP_IF);
         self.elem_store(base, zero, stride, updated);
+        self.cur_fn.code.u64_const(ok_index);
+        self.cur_fn.code.set(tag);
+        self.cur_fn.code.op(OP_ELSE);
+        self.cur_fn.code.u64_const(err_index);
+        self.cur_fn.code.set(tag);
+        self.cur_fn.code.op(OP_END);
+        self.store(block, 0, tag);
+        self.store(block, CAS_PAYLOAD_OFFSET, old);
+        self.set_value(dest_val, block);
+    }
+
+    // `compare_exchange` of a threaded module: one atomic compare-exchange
+    // instruction on the slot, then `Ok(old)` when it held `current` and
+    // `Err(old)` when it did not.
+    pub fn compare_exchange_shared(
+        inout self,
+        dest_val: u64,
+        operands: u64,
+        base: u32,
+        zero: u32,
+        stride: u64
+    ) eff [Fail[WErr]] {
+        let current = self.seq_val(operands, CAS_CURRENT_ARG);
+        let updated = self.seq_val(operands, CAS_NEW_ARG);
+        let result_ty = self.vty(dest_val);
+        let ok = self.ctx.syms.ok;
+        let err = self.ctx.syms.err;
+        let (ok_index, ok_is_enum, ok_shape) = self.ctx.variant_of(result_ty, ok);
+        let (err_index, err_is_enum, err_shape) = self.ctx.variant_of(result_ty, err);
+        let block = self.alloc_block(CAS_RESULT_BYTES);
+        let tag = self.local();
+        let old = self.local();
+        let byte = stride == CAS_BYTE_BYTES;
+        self.elem_addr(base, zero, stride);
+        self.cur_fn.code.get(current);
+        self.cur_fn.code.get(updated);
+        self.cur_fn.code.atomic(
+            if byte {
+                AT_I64_CMPXCHG8_U
+            } else {
+                AT_I64_CMPXCHG
+            },
+            if byte { ALIGN_BYTE } else { ALIGN_WORD },
+            0
+        );
+        self.cur_fn.code.set(old);
+        self.cur_fn.code.get(old);
+        self.cur_fn.code.get(current);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.u64_const(ok_index);
         self.cur_fn.code.set(tag);
         self.cur_fn.code.op(OP_ELSE);
