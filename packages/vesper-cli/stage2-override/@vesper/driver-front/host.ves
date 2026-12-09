@@ -22,7 +22,7 @@ use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
 use @vesper/run-input::{lowered_entry_error, run_checked};
 use super::ir::{IrStatus, optimize_program};
-use super::world::{run_entry_error, world_of};
+use super::world::{any_effects, run_entry_error, world_of};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at};
 use @vesper/ast::lower::{lower_source};
@@ -586,17 +586,24 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, true)
+    run_program_with(inout s, true, false)
 }
 
 // The evaluator's answer of the session's entry, without printing it: `Done`
 // with the answer's text in the session's text, or the pass's failure. The
 // script launcher (`vesper script.ves`) exits with the entry's value.
 pub fn dh_run_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false)
+    run_program_with(inout s, false, false)
 }
 
-fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
+// `dh_run_value` of a program whose world the collector gives and leaves no
+// effect unhandled in a signature; any other program is `NOT_YET`. A script
+// with dependencies runs here: its capability ceiling excludes effects.
+pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    run_program_with(inout s, false, true)
+}
+
+fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [Ffi[StdFs]] {
     let (text, parsed) = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
@@ -609,6 +616,9 @@ fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
     match decls_bytes_of(in text.as_str(), sink parsed) {
         Option::Some(d) => {
             let w = world_of(sink d);
+            if pure && any_effects(in w) {
+                return not_yet(inout s);
+            }
             let message = run_entry_error(in w, in s.entry.as_slice());
             if message.len() != 0 {
                 s.text.clear();
@@ -617,7 +627,11 @@ fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
             }
             entry_checked = true;
         },
-        Option::None => {},
+        Option::None => {
+            if pure {
+                return not_yet(inout s);
+            }
+        },
     }
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return not_yet(inout s);

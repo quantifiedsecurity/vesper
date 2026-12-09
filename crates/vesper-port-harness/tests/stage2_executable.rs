@@ -803,7 +803,7 @@ const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["
 /// What the Rust-free `vesper` prints for a command it does not answer yet.
 const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
 /// The least script cases that the Rust-free `vesper` must answer (not decline).
-const SCRIPT_MIN_COMPARED: usize = 28;
+const SCRIPT_MIN_COMPARED: usize = 35;
 /// Dependency-free scripts (#6624): exit status, output and the launcher's
 /// errors match the Rust compiler's.
 const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
@@ -872,6 +872,54 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
     ("not_utf8.ves", b"fn main() -> i64 { 6 }\n// \xff\n"),
     ("lock.ves", b"fn main() -> i64 { 2 }\n"),
     ("lock.ves.lock", b"x"),
+    // Path dependencies (slice 3): a chain of two libraries, one with a
+    // capability ceiling, and scripts that use them.
+    (
+        "deps/lib1/Loom.toml",
+        b"[package]\nname = \"@x/one\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@x/two\" = { version = \"0.1.0\", path = \"../lib2\" }\n",
+    ),
+    (
+        "deps/lib1/src/lib.ves",
+        b"use @x/two::{two};\npub fn one() -> i64 { two() }\n",
+    ),
+    (
+        "deps/lib2/Loom.toml",
+        b"[package]\nname = \"@x/two\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    ("deps/lib2/src/lib.ves", b"pub fn two() -> i64 { 42 }\n"),
+    (
+        "deps/ceil/Loom.toml",
+        b"[package]\nname = \"@x/ceil\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\"]\n",
+    ),
+    ("deps/ceil/src/lib.ves", b"pub fn c() -> i64 { 1 }\n"),
+    (
+        "dep1.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "dep_unused.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"0.1.0\", path = \"deps/lib2\" }\n//! ```\nfn main() -> i64 { 4 }\n",
+    ),
+    (
+        "sub/dep_sub.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"^0.1\", path = \"../deps/lib2\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
+    ),
+    (
+        "dep_ceil.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/ceil\" = { version = \"0.1.0\", path = \"deps/ceil\" }\n//! ```\nuse @x/ceil::{c};\nfn main() -> i64 { c() }\n",
+    ),
+    (
+        "dep_missing.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/none\" = { version = \"0.1.0\", path = \"none\" }\n//! ```\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "dep_undeclared.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
+    ),
+    (
+        "dep_effect.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"0.1.0\", path = \"deps/lib2\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 eff [Alloc] { two() }\n",
+    ),
 ];
 /// Launcher argument lists over `SCRIPT_FIXTURES`.
 const SCRIPT_CASES: &[&[&str]] = &[
@@ -931,6 +979,20 @@ const SCRIPT_CASES: &[&[&str]] = &[
     &["doc_header.ves"],
     &["not_utf8.ves"],
     &["lock.ves"],
+    &["run", "--locked", "seven.ves"],
+    &["dep1.ves"],
+    &["run", "--jit", "dep1.ves"],
+    &["--aot", "dep1.ves"],
+    &["--jit", "dep1.ves"],
+    &["run", "dep1.ves", "--", "x"],
+    &["run", "--locked", "dep1.ves"],
+    &["dep_unused.ves"],
+    &["sub/dep_sub.ves"],
+    &["dep_ceil.ves"],
+    &["dep_missing.ves"],
+    &["dep_undeclared.ves"],
+    &["run", "--locked", "dep_undeclared.ves"],
+    &["dep_effect.ves"],
 ];
 
 /// Sources for `vesper jit FILE` (#6757): `main` values of each kind, an entry
@@ -1006,7 +1068,9 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("script");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, text) in SCRIPT_FIXTURES {
-        std::fs::write(dir.join(name), text).unwrap();
+        let file = dir.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
     }
     let mut compared = 0;
     for case in SCRIPT_CASES {

@@ -24,7 +24,8 @@ use @vesper/driver-front::{
 use @vesper/driver-front::check::{check};
 use @vesper/driver-front::front::{FrontParse, parse_front};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, dh_run_value, host_session_new
+    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, dh_run_pure_value, dh_run_value,
+    host_session_new
 };
 use @vesper/driver-front::world::{
     any_effects, function, is_none, main_result, param_count, world_of
@@ -33,6 +34,8 @@ use self::frontmatter::{
     bom_len, contains, front_declined, front_error, front_none, read_front, starts_with, trim,
     valid_utf8
 };
+use self::script_deps::{plain_graph, scratch_manifest, script_directory};
+use self::single::{package_new_with, package_remove, scratch_directory};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path};
 
@@ -59,6 +62,7 @@ const ENTRY: Str = "main";
 const ERROR_COLON: Str = ": ";
 const NOT_UTF8: Str = "stream did not contain valid UTF-8";
 const COMPANION_LOCK_SUFFIX: Str = ".lock";
+const LOCK_NOT_COVERING: Str = "E0115: script lock does not cover the exact dependency closure";
 // The only script edition (`manifest.package.edition` of the script's
 // synthesized manifest) and the loader's error for another.
 const EDITION: Str = "2026";
@@ -279,7 +283,7 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
                 tier = direct_tier_of(in name);
             }
         }
-        return run_script(in script_path.as_slice(), tier, false, false, false);
+        return run_script(in script_path.as_slice(), tier, false, false, false, false);
     }
     let cli_run = eq(in name, in COMMAND_RUN);
     let cli_jit = eq(in name, in COMMAND_JIT);
@@ -327,6 +331,7 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
         tier,
         o.script_grants || o.script_fuel,
         o.script_has_ceiling,
+        o.script_locked,
         true
     )
 }
@@ -392,6 +397,7 @@ fn run_script(
     tier: u64,
     grants: bool,
     cli_ceiling: bool,
+    locked: bool,
     launcher: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let failure = read_failure(in path);
@@ -444,6 +450,9 @@ fn run_script(
         message.extend(in front.edition.as_slice());
         return io_text_failed(in path, in message.as_slice());
     }
+    if front.dep_count != 0 {
+        return run_with_dependencies(in path, bytes, in front.deps.as_slice(), locked);
+    }
     run_pure(in path, bytes)
 }
 
@@ -495,7 +504,16 @@ fn run_in_session(
     if check(inout s) != 0 {
         return Launched::LaunchDeclined;
     }
-    if is_failure(world_decls(inout s, in source.as_slice(), true)) {
+    run_checked(inout s, in source.as_slice(), true)
+}
+
+// The checked session's world, then the evaluator on `main`.
+fn run_checked(
+    inout s: HostSession,
+    in source: Slice[u8],
+    held: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    if is_failure(world_decls(inout s, in source, held)) {
         return Launched::LaunchDeclined;
     }
     let decls = text(in s);
@@ -516,6 +534,94 @@ fn run_in_session(
     // comes back in it.
     let r = dh_run_value(inout s);
     if is_failure(r) {
+        return Launched::LaunchDeclined;
+    }
+    let answer = text(in s);
+    match exit_status(in answer.as_slice()) {
+        Option::Some(status) => Launched::LaunchStatus(status),
+        Option::None => Launched::LaunchDeclined,
+    }
+}
+
+// A script with path dependencies: its source as the root module of a
+// scratch package that lists them (script_deps.ves), run as a package.
+fn run_with_dependencies(
+    in path: Slice[u8],
+    source: ChunkSeq[u8],
+    in records: Slice[u8],
+    locked: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let base = match script_directory(in path) {
+        Option::Some(b) => b,
+        Option::None => return Launched::LaunchDeclined,
+    };
+    if !plain_graph(in base.as_slice(), in records) {
+        return Launched::LaunchDeclined;
+    }
+    let manifest = scratch_manifest(in base.as_slice(), in records);
+    let scratch = scratch_directory();
+    let root = match package_new_with(
+        in scratch.as_slice(),
+        in manifest.as_slice(),
+        in source.as_slice()
+    ) {
+        Option::Some(r) => r,
+        Option::None => return Launched::LaunchDeclined,
+    };
+    let got = run_package(in path, in root.as_slice(), in source.as_slice(), locked);
+    package_remove(in root.as_slice());
+    got
+}
+
+fn run_package(
+    in path: Slice[u8],
+    in root: Slice[u8],
+    in source: Slice[u8],
+    locked: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in root);
+    args_push(inout front_args, in FRONT_FUEL_OPTION.as_bytes());
+    args_push(inout front_args, in SCRIPT_FUEL.as_bytes());
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return Launched::LaunchDeclined;
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return Launched::LaunchDeclined;
+    }
+    let got = run_package_session(inout s, in o, in path, in source, locked);
+    dh_close(inout s);
+    got
+}
+
+fn run_package_session(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    locked: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || !package {
+        return Launched::LaunchDeclined;
+    }
+    if check(inout s) != 0 {
+        return Launched::LaunchDeclined;
+    }
+    // With dependencies, `--locked` needs a lock entry for each package
+    // they reach, and the script has none: the loader says so once the
+    // graph has loaded (a faulty one is declined above).
+    if locked {
+        return io_text_failed(in path, in LOCK_NOT_COVERING.as_bytes());
+    }
+    // The package's world is the host's to check (an effect in a signature
+    // or a faulty `main` is not run here).
+    if is_failure(dh_run_pure_value(inout s)) {
         return Launched::LaunchDeclined;
     }
     let answer = text(in s);

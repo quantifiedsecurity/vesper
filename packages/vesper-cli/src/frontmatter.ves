@@ -23,6 +23,27 @@ const KEY_DEPENDENCIES: Str = "dependencies";
 const KEY_SCRIPT: Str = "script";
 const KEY_LOCK: Str = "lock";
 const KEY_TIER: Str = "tier";
+const KEY_VERSION: Str = "version";
+const KEY_PATH: Str = "path";
+const FIELD_END: u8 = 0;
+const SCOPE_MARK: u8 = 64;
+const SCOPE_SEPARATOR: u8 = 47;
+const DOT: u8 = 46;
+const DASH: u8 = 45;
+const UNDERSCORE: u8 = 95;
+const CARET: u8 = 94;
+const TILDE: u8 = 126;
+const EQUALS: u8 = 61;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+// A version requirement has one to three numeric parts.
+const MAX_VERSION_PARTS: u64 = 3;
+// The std libraries are not path dependencies of a script.
+const STD_SCOPE: Str = "@vesper-std/";
 const TIER_AOT: Str = "aot";
 const TIER_JIT: Str = "jit";
 const TIER_SANDBOX: Str = "sandbox";
@@ -78,6 +99,10 @@ pub struct Front {
     pub edition: ChunkSeq[u8],
     // The names in `capability_ceiling`.
     pub ceiling_count: u64,
+    // `[dependencies]`: how many, and each as `name NUL version NUL path
+    // NUL` in source order.
+    pub dep_count: u64,
+    pub deps: ChunkSeq[u8],
 }
 
 fn front_new(kind: u64) -> Front {
@@ -89,6 +114,8 @@ fn front_new(kind: u64) -> Front {
         has_edition: false,
         edition: ChunkSeq::new[u8](),
         ceiling_count: 0,
+        dep_count: 0,
+        deps: ChunkSeq::new[u8](),
     }
 }
 
@@ -335,7 +362,7 @@ pub fn read_front(in source: Slice[u8]) -> Front {
 
 // How many values the table `id` holds (`none` for a value that is not a
 // table).
-fn table_len(in d: Doc, id: u32) -> Option[u64] {
+pub fn table_len(in d: Doc, id: u32) -> Option[u64] {
     match d.table_values(id) {
         Option::Some(values) => Option::Some(values.len()),
         Option::None => Option::None,
@@ -410,7 +437,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_DEPENDENCIES) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
-            if !empty_table(in d, id) {
+            if !dependencies(in d, id, inout f) {
                 return declined();
             }
         },
@@ -439,6 +466,138 @@ fn manifest(in text: Slice[u8]) -> Front {
         return declined();
     }
     f
+}
+
+fn lower_alnum(c: u8) -> bool {
+    (c >= LOWER_A && c <= LOWER_Z) || (c >= DIGIT_ZERO && c <= DIGIT_NINE)
+}
+
+// `@scope/name` in the plain lowercase spelling.
+pub fn plain_package_name(in name: Slice[u8]) -> bool {
+    if name.len() < 4 || name.try_get(0).unwrap_or(0) != SCOPE_MARK {
+        return false;
+    }
+    if starts_with(in name, in STD_SCOPE) {
+        return false;
+    }
+    let mut separators: u64 = 0;
+    for i in 1..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        if c == SCOPE_SEPARATOR {
+            separators = wrapping_add(separators, 1);
+            if i == 1 || i == wrapping_sub(name.len(), 1) {
+                return false;
+            }
+        } else if !(lower_alnum(c) || c == DASH || c == UNDERSCORE) {
+            return false;
+        }
+    }
+    separators == 1
+}
+
+// `N`, `N.N` or `N.N.N`, optionally led by `^`, `~` or `=`.
+pub fn plain_version(in v: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    if v.len() > 0 {
+        let c = v.try_get(0).unwrap_or(0);
+        if c == CARET || c == TILDE || c == EQUALS {
+            i = 1;
+        }
+    }
+    let mut parts: u64 = 0;
+    let mut digits: u64 = 0;
+    loop {
+        if i >= v.len() {
+            break;
+        }
+        let c = v.try_get(i).unwrap_or(0);
+        if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+            digits = wrapping_add(digits, 1);
+        } else if c == DOT && digits > 0 {
+            parts = wrapping_add(parts, 1);
+            digits = 0;
+        } else {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if digits == 0 {
+        return false;
+    }
+    wrapping_add(parts, 1) <= MAX_VERSION_PARTS
+}
+
+// A path made of letters, digits, `_`, `-`, `.` and `/`.
+pub fn plain_path(in p: Slice[u8]) -> bool {
+    if p.len() == 0 {
+        return false;
+    }
+    for i in 0..p.len() {
+        let c = p.try_get(i).unwrap_or(0);
+        let ok = lower_alnum(c)
+            || (c >= UPPER_A && c <= UPPER_Z)
+            || c == DASH
+            || c == UNDERSCORE
+            || c == DOT
+            || c == SCOPE_SEPARATOR;
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// A string field `key` of table `id`.
+fn string_field(in d: Doc, id: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+    match d.field(id, key) {
+        Option::Some(value) => d.string_bytes(value),
+        Option::None => Option::None,
+    }
+}
+
+// The `[dependencies]` table: path dependencies written as `{ version =
+// "N.N.N", path = "..." }` and nothing else (features, effects and registry
+// dependencies are left to the Rust loader). False for any other shape.
+fn dependencies(in d: Doc, id: u32, inout f: Front) -> bool {
+    let n = match table_len(in d, id) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    for i in 0..n {
+        let name = match d.entry_name(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let value = match d.entry_value(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !plain_package_name(in name.as_slice()) {
+            return false;
+        }
+        if !has_fields(in d, value, 2) {
+            return false;
+        }
+        let version = match string_field(in d, value, in KEY_VERSION) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let path = match string_field(in d, value, in KEY_PATH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !plain_version(in version.as_slice()) || !plain_path(in path.as_slice()) {
+            return false;
+        }
+        f.deps.extend(in name.as_slice());
+        f.deps.push(FIELD_END);
+        f.deps.extend(in version.as_slice());
+        f.deps.push(FIELD_END);
+        f.deps.extend(in path.as_slice());
+        f.deps.push(FIELD_END);
+    }
+    f.dep_count = n;
+    true
 }
 
 fn is_none_string(in d: Doc, id: u32) -> bool {
@@ -484,4 +643,12 @@ fn script_options(in d: Doc, id: u32) -> u64 {
         },
     }
     tier
+}
+
+// Whether table `id` holds exactly `count` entries.
+pub fn has_fields(in d: Doc, id: u32, count: u64) -> bool {
+    match table_len(in d, id) {
+        Option::Some(n) => n == count,
+        Option::None => false,
+    }
 }

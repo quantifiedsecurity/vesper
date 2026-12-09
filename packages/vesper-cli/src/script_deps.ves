@@ -1,0 +1,321 @@
+// The path dependencies of a script (`[dependencies]` of its loom fence,
+// #6624): the script becomes the root module of a scratch package whose
+// manifest lists the same dependencies at absolute paths, so the package
+// loader of the front reads the graph. Only the plain shape is taken: a
+// dependency whose manifest has a capability ceiling, features, system
+// libraries or anything else the script loader checks on its own is left to
+// the Rust launcher.
+use @vesper-std/env::{current_dir_bytes};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/toml::{Doc, parse};
+use super::frontmatter::{plain_package_name, plain_path, plain_version, table_len, valid_utf8};
+
+const MANIFEST_FILE: Str = "/Loom.toml";
+const KEY_PACKAGE: Str = "package";
+const KEY_DEPENDENCIES: Str = "dependencies";
+const KEY_NAME: Str = "name";
+const KEY_VERSION: Str = "version";
+const KEY_EDITION: Str = "edition";
+const KEY_PATH: Str = "path";
+const KEY_CEILING: Str = "capability_ceiling";
+const KEY_FORBID_UNSAFE_FFI: Str = "forbid_unsafe_ffi";
+const MANIFEST_HEAD: Str = "[package]\nname = \"@script/root\"\nversion = \"0.0.0\"\nedition = \"2026\"\n\n[dependencies]\n";
+const ENTRY_OPEN: Str = " = { version = \"";
+const ENTRY_PATH: Str = "\", path = \"";
+const ENTRY_CLOSE: Str = "\" }\n";
+const QUOTE: u8 = 34;
+const FIELD_END: u8 = 0;
+const SEPARATOR: u8 = 47;
+const BACKSLASH: u8 = 92;
+// The deepest chain of path dependencies and the most packages read.
+const MAX_DEPTH: u64 = 8;
+const MAX_PACKAGES: u64 = 32;
+
+fn push_str(inout target: ChunkSeq[u8], in text: Str) {
+    target.extend(in text.as_bytes());
+}
+
+fn is_absolute(in path: Slice[u8]) -> bool {
+    path.len() > 0 && path.try_get(0).unwrap_or(0) == SEPARATOR
+}
+
+// `base/path`, or `path` when it is absolute.
+fn joined(in base: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !is_absolute(in path) {
+        result.extend(in base);
+        result.push(SEPARATOR);
+    }
+    result.extend(in path);
+    result
+}
+
+// The directory of the script at `path`, absolute: the working directory
+// joined with the part of `path` before its last `/`.
+pub fn script_directory(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    let mut cut: u64 = 0;
+    let mut has_cut = false;
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == SEPARATOR {
+            cut = i;
+            has_cut = true;
+        }
+    }
+    let mut parent: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if has_cut {
+        parent.extend(in path[0..cut]);
+        if cut == 0 {
+            parent.push(SEPARATOR);
+        }
+    }
+    if is_absolute(in path) {
+        return Option::Some(parent);
+    }
+    let cwd = handle Fail[IoError] in {
+        Option::Some(current_dir_bytes())
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    match cwd {
+        Option::Some(dir) => {
+            if has_backslash(in dir.as_slice()) {
+                return Option::None;
+            }
+            if parent.len() == 0 {
+                return Option::Some(dir);
+            }
+            Option::Some(joined(in dir.as_slice(), in parent.as_slice()))
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn has_backslash(in s: Slice[u8]) -> bool {
+    for i in 0..s.len() {
+        let c = s.try_get(i).unwrap_or(0);
+        if c == BACKSLASH || c == QUOTE {
+            return true;
+        }
+    }
+    false
+}
+
+// The next NUL-terminated field of `records` from `at`: its end.
+fn field_end(in records: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        if i >= records.len() || records.try_get(i).unwrap_or(0) == FIELD_END {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The scratch package's `Loom.toml`: `records` are the `name NUL version
+// NUL path NUL` of `Front::deps`, their paths made absolute from `base`.
+pub fn scratch_manifest(in base: Slice[u8], in records: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout result, in MANIFEST_HEAD);
+    let mut at: u64 = 0;
+    loop {
+        if at >= records.len() {
+            break;
+        }
+        let name_end = field_end(in records, at);
+        let version_start = wrapping_add(name_end, 1);
+        let version_end = field_end(in records, version_start);
+        let path_start = wrapping_add(version_end, 1);
+        let path_end = field_end(in records, path_start);
+        result.push(QUOTE);
+        result.extend(in records[at..name_end]);
+        result.push(QUOTE);
+        push_str(inout result, in ENTRY_OPEN);
+        result.extend(in records[version_start..version_end]);
+        push_str(inout result, in ENTRY_PATH);
+        let abs = joined(in base, in records[path_start..path_end]);
+        result.extend(in abs.as_slice());
+        push_str(inout result, in ENTRY_CLOSE);
+        at = wrapping_add(path_end, 1);
+    }
+    result
+}
+
+// Whether every package the dependencies of `records` reach (from `base`)
+// is a plain library: no ceiling, no unsafe FFI, nothing but `[package]`
+// and path dependencies.
+pub fn plain_graph(in base: Slice[u8], in records: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut seen: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= records.len() {
+            return true;
+        }
+        let name_end = field_end(in records, at);
+        let version_end = field_end(in records, wrapping_add(name_end, 1));
+        let path_start = wrapping_add(version_end, 1);
+        let path_end = field_end(in records, path_start);
+        let dir = joined(in base, in records[path_start..path_end]);
+        if !plain_package(in dir.as_slice(), 1, inout seen) {
+            return false;
+        }
+        at = wrapping_add(path_end, 1);
+    }
+}
+
+fn manifest_text(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    push_str(inout path, in MANIFEST_FILE);
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path.as_slice()))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+fn plain_package(in dir: Slice[u8], depth: u64, inout seen: u64) -> bool eff [Ffi[StdFs]] {
+    seen = wrapping_add(seen, 1);
+    if depth > MAX_DEPTH || seen > MAX_PACKAGES {
+        return false;
+    }
+    let text = match manifest_text(in dir) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    if !valid_utf8(in text.as_slice()) {
+        return false;
+    }
+    let d = parse(in text.as_slice());
+    let root = match d.root_id() {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let total = match table_len(in d, root) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    let mut known: u64 = 0;
+    match d.field(root, KEY_PACKAGE) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            if !plain_package_table(in d, id) {
+                return false;
+            }
+        },
+        Option::None => return false,
+    }
+    match d.field(root, KEY_DEPENDENCIES) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            let n = match table_len(in d, id) {
+                Option::Some(n) => n,
+                Option::None => return false,
+            };
+            for i in 0..n {
+                let name = match d.entry_name(id, i) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                let value = match d.entry_value(id, i) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                if !plain_package_name(in name.as_slice()) {
+                    return false;
+                }
+                if !has_two_fields(in d, value) {
+                    return false;
+                }
+                let version = match string_field(in d, value, in KEY_VERSION) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                let path = match string_field(in d, value, in KEY_PATH) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                if !plain_version(in version.as_slice()) || !plain_path(in path.as_slice()) {
+                    return false;
+                }
+                let child = joined(in dir, in path.as_slice());
+                if !plain_package(in child.as_slice(), wrapping_add(depth, 1), inout seen) {
+                    return false;
+                }
+            }
+        },
+        Option::None => (),
+    }
+    known == total
+}
+
+fn has_two_fields(in d: Doc, id: u32) -> bool {
+    match table_len(in d, id) {
+        Option::Some(n) => n == 2,
+        Option::None => false,
+    }
+}
+
+fn string_field(in d: Doc, id: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+    match d.field(id, key) {
+        Option::Some(value) => d.string_bytes(value),
+        Option::None => Option::None,
+    }
+}
+
+fn has_key(in d: Doc, id: u32, in key: Str) -> bool {
+    match d.field(id, key) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn count_key(in d: Doc, id: u32, in key: Str) -> u64 {
+    if has_key(in d, id, in key) {
+        return 1;
+    }
+    0
+}
+
+// `[package]`: a name, version and edition, an empty ceiling, and no
+// permission for unsafe FFI left open.
+fn plain_package_table(in d: Doc, id: u32) -> bool {
+    let total = match table_len(in d, id) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    let mut known = wrapping_add(
+        wrapping_add(count_key(in d, id, in KEY_NAME), count_key(in d, id, in KEY_VERSION)),
+        count_key(in d, id, in KEY_EDITION)
+    );
+    match d.field(id, KEY_CEILING) {
+        Option::Some(value) => {
+            known = wrapping_add(known, 1);
+            match d.array_values(value) {
+                Option::Some(names) => {
+                    if names.len() != 0 {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        },
+        Option::None => (),
+    }
+    match d.field(id, KEY_FORBID_UNSAFE_FFI) {
+        Option::Some(value) => {
+            known = wrapping_add(known, 1);
+            match d.boolean(value) {
+                Option::Some(forbidden) => {
+                    if !forbidden {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        },
+        Option::None => (),
+    }
+    known == total
+}
