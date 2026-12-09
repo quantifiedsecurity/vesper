@@ -203,10 +203,8 @@ fn wasm_refuses_deep_and_unit_exports() {
 }
 
 /// A recursive exported type is refused with its name, alone and next to a
-/// `Unit` aggregate. Stage 2 declines these sources before the backend
-/// sees them: the wasm lowering has no `Box` yet.
+/// `Unit` aggregate.
 #[test]
-#[ignore = "Stage 2 gap: the wasm lowering declines Box and recursive types (#6590, #6840)"]
 fn wasm_refuses_recursive_exports() {
     let scratch = Scratch::new("wasm-export-recursive");
     let recursive = "struct Node { next: Option[Box[Node]] }\n";
@@ -373,10 +371,8 @@ fn emit_object_reports_write_errors_and_writes_an_object() {
 }
 
 /// A failing stdout fails `emit --emit cst` with exit 1 and the write error.
-/// Stage 2 ignores the failed write and exits 0.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "Stage 2 gap: emit --emit cst ignores a failed stdout write (#6840)"]
 fn emit_cst_to_a_full_stdout_fails() {
     let full = fs::File::create(FULL_DEVICE).expect("open /dev/full");
     let output = Command::new(support::vesper_path())
