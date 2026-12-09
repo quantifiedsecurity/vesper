@@ -10,3 +10,9 @@ mod api;
 pub use api::*;
 
 mod engine;
+
+// The call graph from Cranelift IR (design 32.5 on emitted code). Only the
+// compiler's native verifiers use it, so it lives in the seed and goes away
+// with it; the Vesper form is `@vesper/backend-checks` realtime.ves.
+#[cfg(feature = "clif-call-graph")]
+pub mod clif;
