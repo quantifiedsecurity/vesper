@@ -1,0 +1,270 @@
+// `surface_expansion` of src/tooling/doc.rs (#6617): the conservative nominal
+// expansion budget `vesper doc` charges before the checker computes
+// structural modes. A recursive nominal dependency is refused, and repeated
+// sibling expansion is charged, so a small binary DAG cannot explode work.
+// The types visited are every declared type, in name order, each expanded
+// through the fields of the types it names; one budget is shared by all.
+use @vesper/ast::{Ast, list_at, list_len, none, type_at, TYPE_FUNCTION, TYPE_NAMED, TYPE_TUPLE};
+use @vesper/ast::{AdtNode, FieldNode, ItemNode, VariantNode};
+use @vesper/check-collect::{name_text};
+use @vesper-std/arena::{idx_from_raw};
+
+// `ItemNode` kind of a type declaration.
+const ITEM_ADT: u8 = 1;
+
+// The deepest nominal expansion.
+const MAX_DEPTH: u64 = 48;
+
+// Words per element of a list of pairs, and the second word's offset.
+const PAIR_WORDS: u64 = 2;
+const PAIR_SECOND: u64 = 1;
+
+// How a visit ended.
+const VISIT_OK: u8 = 0;
+const VISIT_BUDGET: u8 = 1;
+const VISIT_DEPTH: u8 = 2;
+const VISIT_RECURSIVE: u8 = 3;
+
+// How the expansion ended.
+pub const SURFACE_OK: u8 = 0;
+pub const SURFACE_REFUSED: u8 = 1;
+
+const TEXT_BUDGET: Str = "source nominal expansion budget exceeded";
+const TEXT_DEPTH: Str = "source nominal expansion depth exceeded";
+const TEXT_RECURSIVE: Str = "recursive nominal dependencies are unsupported by documentation preflight";
+
+pub struct Surface {
+    status: u8,
+    error: ChunkSeq[u8],
+}
+
+// The declared types by name (the last declaration of a name wins, as the
+// map Rust collects), the budget left and the types being expanded.
+struct Expansion {
+    remaining: u64,
+    syms: ChunkSeq[u32],
+    nodes: ChunkSeq[u32],
+    path: ChunkSeq[u32],
+}
+
+fn item_node(in a: Ast, i: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
+}
+
+fn adt_node(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: 0,
+            variants: 0,
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn variant_node(in a: Ast, i: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: none(), fields: 0, named: false }
+    )
+}
+
+fn field_node(in a: Ast, i: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 }
+    )
+}
+
+// The index of the declared type named `sym`, or the count when none is.
+fn declared(in x: Expansion, sym: u32) -> u64 {
+    for i in 0..x.syms.len() {
+        if x.syms.try_get(i).unwrap_or(none()) == sym {
+            return i;
+        }
+    }
+    x.syms.len()
+}
+
+fn on_path(in x: Expansion, sym: u32) -> bool {
+    for i in 0..x.path.len() {
+        if x.path.try_get(i).unwrap_or(none()) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn visit(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> u8 {
+    if x.remaining == 0 {
+        return VISIT_BUDGET;
+    }
+    x.remaining = wrapping_sub(x.remaining, 1);
+    if depth > MAX_DEPTH {
+        return VISIT_DEPTH;
+    }
+    let n = type_at(in a, t);
+    if n.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, n.b) {
+            let r = visit(in a, inout x, list_at(in a, n.b, i), wrapping_add(depth, 1));
+            if r != VISIT_OK {
+                return r;
+            }
+        }
+        let at = declared(in x, n.a);
+        if at < x.syms.len() {
+            if on_path(in x, n.a) {
+                return VISIT_RECURSIVE;
+            }
+            x.path.push(n.a);
+            let adt = adt_node(in a, x.nodes.try_get(at).unwrap_or(none()));
+            for v in 0..list_len(in a, adt.variants) {
+                let variant = variant_node(in a, list_at(in a, adt.variants, v));
+                for f in 0..list_len(in a, variant.fields) {
+                    let field = field_node(in a, list_at(in a, variant.fields, f));
+                    let r = visit(in a, inout x, field.ty, wrapping_add(depth, 1));
+                    if r != VISIT_OK {
+                        return r;
+                    }
+                }
+            }
+            let _ = x.path.pop();
+        }
+    } else if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            let r = visit(in a, inout x, list_at(in a, n.a, i), wrapping_add(depth, 1));
+            if r != VISIT_OK {
+                return r;
+            }
+        }
+    } else if n.kind == TYPE_FUNCTION {
+        let words = list_len(in a, n.a);
+        let mut k: u64 = 0;
+        loop {
+            if k >= words {
+                break;
+            }
+            let param = list_at(in a, n.a, wrapping_add(k, PAIR_SECOND));
+            let r = visit(in a, inout x, param, wrapping_add(depth, 1));
+            if r != VISIT_OK {
+                return r;
+            }
+            k = wrapping_add(k, PAIR_WORDS);
+        }
+        let r = visit(in a, inout x, n.b, wrapping_add(depth, 1));
+        if r != VISIT_OK {
+            return r;
+        }
+    }
+    VISIT_OK
+}
+
+// Whether the text of `x` sorts before the text of `y`.
+fn text_less(in a: Ast, x: u32, y: u32) -> bool {
+    let tx = name_text(in a, x);
+    let ty = name_text(in a, y);
+    let bx = tx.as_bytes();
+    let by = ty.as_bytes();
+    let n = if bx.len() < by.len() {
+        bx.len()
+    } else {
+        by.len()
+    };
+    for i in 0..n {
+        let cx = bx.try_get(i).unwrap_or(0);
+        let cy = by.try_get(i).unwrap_or(0);
+        if cx != cy {
+            return cx < cy;
+        }
+    }
+    bx.len() < by.len()
+}
+
+fn refused(in text: Str) -> Surface {
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.extend(in text.as_bytes());
+    Surface { status: SURFACE_REFUSED, error: error }
+}
+
+// `surface_expansion(module, limit)`.
+pub fn surface_expansion(in a: Ast, limit: u64) -> Surface {
+    let mut x = Expansion {
+        remaining: limit,
+        syms: ChunkSeq::new[u32](),
+        nodes: ChunkSeq::new[u32](),
+        path: ChunkSeq::new[u32](),
+    };
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        let adt = adt_node(in a, item.node);
+        let at = declared(in x, adt.name);
+        if at < x.syms.len() {
+            let _ = x.nodes.try_set(at, item.node);
+        } else {
+            x.syms.push(adt.name);
+            x.nodes.push(item.node);
+        }
+    }
+    // Name order, by insertion.
+    let count = x.syms.len();
+    let mut order: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..count {
+        let sym = x.syms.try_get(i).unwrap_or(none());
+        let mut at = order.len();
+        for j in 0..order.len() {
+            if text_less(in a, sym, order.try_get(j).unwrap_or(none())) {
+                at = j;
+                break;
+            }
+        }
+        order.push(sym);
+        let mut k = wrapping_sub(order.len(), 1);
+        loop {
+            if k <= at {
+                break;
+            }
+            let _ = order.try_set(k, order.try_get(wrapping_sub(k, 1)).unwrap_or(none()));
+            k = wrapping_sub(k, 1);
+        }
+        let _ = order.try_set(at, sym);
+    }
+    for i in 0..order.len() {
+        // A root is the type named alone: `Type::named(name)`.
+        let sym = order.try_get(i).unwrap_or(none());
+        let at = declared(in x, sym);
+        if x.remaining == 0 {
+            return refused(in TEXT_BUDGET);
+        }
+        x.remaining = wrapping_sub(x.remaining, 1);
+        x.path.push(sym);
+        let adt = adt_node(in a, x.nodes.try_get(at).unwrap_or(none()));
+        for v in 0..list_len(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, v));
+            for f in 0..list_len(in a, variant.fields) {
+                let field = field_node(in a, list_at(in a, variant.fields, f));
+                let r = visit(in a, inout x, field.ty, 1);
+                if r == VISIT_BUDGET {
+                    return refused(in TEXT_BUDGET);
+                }
+                if r == VISIT_DEPTH {
+                    return refused(in TEXT_DEPTH);
+                }
+                if r == VISIT_RECURSIVE {
+                    return refused(in TEXT_RECURSIVE);
+                }
+            }
+        }
+        let _ = x.path.pop();
+    }
+    Surface { status: SURFACE_OK, error: ChunkSeq::new[u8]() }
+}

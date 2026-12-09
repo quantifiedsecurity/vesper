@@ -1,0 +1,428 @@
+// `vesper doc` in the Rust-free vesper (#6617). Slice 1: the front of
+// `generate` (src/doc_commands.rs) for one source file. The file is read
+// under the limits of `read_file`, bounded and parsed, audited, and checked,
+// all in Vesper, and every error on that path is answered in the shipped
+// compiler's words, as text or as the `--json` envelope. A source that
+// passes is documented by the next slices; until then the engine declines
+// it, as it declines every option the slice does not cover (packages,
+// `--wire`, `--proof-audit`, `--olean-store`, `--wcsd-stack`, `store-olean`).
+use @vesper/ast::lower::{lower_source};
+use @vesper/ast::{none};
+use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
+use @vesper/check-lower-input::{post_checks_from_source};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex_raw};
+use @vesper-std/fs::{
+    IoError, error_text, kind_dir, kind_file, read_nofollow_limit, symlink_metadata_path
+};
+use self::preflight::{budget_error, extend_range, lexing_error};
+use self::surface::{SURFACE_OK, surface_expansion};
+use self::walk::{WALK_OK, WALK_REFUSED, ast_walk};
+
+// `Limits::default()` of crates/vesper-doc/src/lib.rs.
+const MAX_SOURCE_BYTES: u64 = 131072;
+const MAX_ITEMS: u64 = 256;
+const MAX_TYPE_NODES: u64 = 8192;
+
+// `MAX_ERROR_MESSAGE_BYTES` of src/doc_commands.rs: how much of an error
+// message is kept before it is cut.
+const MAX_ERROR_MESSAGE_BYTES: u64 = 4096;
+const TRUNCATED: Str = " [truncated]";
+
+// Bytes of a UTF-8 continuation: `10xxxxxx`.
+const UTF8_CONT_MASK: u8 = 192;
+const UTF8_CONT_TAG: u8 = 128;
+
+// The command words of the options that take a value or decline a run.
+const FLAG_JSON: Str = "--json";
+const FLAG_WCSD_STACK: Str = "--wcsd-stack";
+const FLAG_WIRE: Str = "--wire";
+const FLAG_PROOF_AUDIT: Str = "--proof-audit";
+const FLAG_OLEAN_STORE: Str = "--olean-store";
+const FLAG_OLEAN_ROOT: Str = "--olean-root";
+const FLAG_TARGET: Str = "--target";
+const FLAG_OUTPUT: Str = "-o";
+const FLAG_BUNDLE: Str = "--bundle";
+const FLAG_QUERY: Str = "--query";
+const FLAG_SEARCH: Str = "--search";
+const STORE_OLEAN: Str = "store-olean";
+
+// The texts of `read_file` and `check_source`.
+const TEXT_NOT_REGULAR: Str = "documentation input must be a regular file without final symlinks";
+const TEXT_FILE_LIMIT: Str = "documentation input byte/file limit exceeded";
+const TEXT_BYTE_LIMIT: Str = "documentation input byte limit exceeded";
+const TEXT_NOT_UTF8: Str = "documentation input is not UTF-8";
+const TEXT_PARSE_FAILED: Str = "source parse failed: ";
+const TEXT_ITEM_BUDGET: Str = "source item budget exceeded";
+const TEXT_CHECK_FAILED: Str = "source check failed: ";
+
+// The first byte of a diagnostic code is `E`; the digits that follow.
+const CODE_PREFIX: Str = "E000";
+const MAX_CODE_DIGIT: u8 = 9;
+const ASCII_ZERO: u8 = 48;
+
+// The bytes of `push_diag_fields`' layout: a u64 count, then per diagnostic
+// the code and the message, each a u64 length and the bytes.
+const WORD_BYTES: u64 = 8;
+
+// What one run answers.
+pub struct DocRun {
+    // The engine does not cover this run: the caller refuses it.
+    declined: bool,
+    // The error to report, cut as `run` cuts it; empty when none.
+    error: ChunkSeq[u8],
+    // `--json` was given, so an error is also written as the envelope.
+    json: bool,
+}
+
+fn declined_run(json: bool) -> DocRun {
+    DocRun { declined: true, error: ChunkSeq::new[u8](), json: json }
+}
+
+fn failed_run(in message: Slice[u8], json: bool) -> DocRun {
+    DocRun { declined: false, error: cut_message(in message), json: json }
+}
+
+fn failed_text(in message: Str, json: bool) -> DocRun {
+    failed_run(in message.as_bytes(), json)
+}
+
+// An error message as `run` reports it: cut to `MAX_ERROR_MESSAGE_BYTES` at
+// a character boundary, then ` [truncated]`.
+fn cut_message(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if message.len() <= MAX_ERROR_MESSAGE_BYTES {
+        buf.extend(in message);
+        return buf;
+    }
+    let mut end = MAX_ERROR_MESSAGE_BYTES;
+    loop {
+        let c = message.try_get(end).unwrap_or(0);
+        if end == 0 || (c & UTF8_CONT_MASK) != UTF8_CONT_TAG {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    buf.extend(in message[0..end]);
+    buf.extend(in TRUNCATED.as_bytes());
+    buf
+}
+
+// The options of `doc FILE ...` the engine looks at: the packed arguments
+// are NUL-terminated.
+struct Request {
+    // The input path's range in the packed arguments.
+    input_start: u64,
+    input_end: u64,
+    has_input: bool,
+    json: bool,
+    // An option the slice leaves to the next ones.
+    unsupported: bool,
+}
+
+fn arg_is(in packed: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
+    let w = word.as_bytes();
+    if wrapping_sub(end, start) != w.len() {
+        return false;
+    }
+    for i in 0..w.len() {
+        if packed.try_get(wrapping_add(start, i)).unwrap_or(0) != w.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn takes_value(in packed: Slice[u8], start: u64, end: u64) -> bool {
+    arg_is(in packed, start, end, in FLAG_TARGET)
+        || arg_is(in packed, start, end, in FLAG_OUTPUT)
+        || arg_is(in packed, start, end, in FLAG_BUNDLE)
+        || arg_is(in packed, start, end, in FLAG_QUERY)
+        || arg_is(in packed, start, end, in FLAG_SEARCH)
+        || arg_is(in packed, start, end, in FLAG_WIRE)
+        || arg_is(in packed, start, end, in FLAG_OLEAN_STORE)
+        || arg_is(in packed, start, end, in FLAG_OLEAN_ROOT)
+        || arg_is(in packed, start, end, in FLAG_PROOF_AUDIT)
+}
+
+fn declines_flag(in packed: Slice[u8], start: u64, end: u64) -> bool {
+    arg_is(in packed, start, end, in FLAG_WIRE)
+        || arg_is(in packed, start, end, in FLAG_PROOF_AUDIT)
+        || arg_is(in packed, start, end, in FLAG_OLEAN_STORE)
+        || arg_is(in packed, start, end, in FLAG_OLEAN_ROOT)
+        || arg_is(in packed, start, end, in FLAG_WCSD_STACK)
+}
+
+fn request_of(in packed: Slice[u8]) -> Request {
+    let mut r = Request {
+        input_start: 0,
+        input_end: 0,
+        has_input: false,
+        json: false,
+        unsupported: false,
+    };
+    let n = packed.len();
+    let mut start: u64 = 0;
+    let mut skip_value = false;
+    for i in 0..n {
+        if packed.try_get(i).unwrap_or(1) != 0 {
+            continue;
+        }
+        let end = i;
+        if skip_value {
+            skip_value = false;
+        } else if arg_is(in packed, start, end, in FLAG_JSON) {
+            r.json = true;
+        } else if declines_flag(in packed, start, end) {
+            r.unsupported = true;
+            skip_value = takes_value(in packed, start, end);
+        } else if takes_value(in packed, start, end) {
+            skip_value = true;
+        } else if end > start && packed.try_get(start).unwrap_or(0) != 45 {
+            r.has_input = true;
+            r.input_start = start;
+            r.input_end = end;
+        }
+        start = wrapping_add(i, 1);
+    }
+    r
+}
+
+// What `read_file` gives: the bytes, or the error it reports.
+struct Source {
+    bytes: ChunkSeq[u8],
+    error: ChunkSeq[u8],
+    failed: bool,
+}
+
+fn source_failed(in message: Slice[u8]) -> Source {
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.extend(in message);
+    Source { bytes: ChunkSeq::new[u8](), error: error, failed: true }
+}
+
+// `read_file(path, limit)` of src/doc_commands.rs.
+fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = symlink_metadata_path(in path);
+        if meta.kind != kind_file() {
+            source_failed(in TEXT_NOT_REGULAR.as_bytes())
+        } else {
+            let opened = read_nofollow_limit(in path, wrapping_add(MAX_SOURCE_BYTES, 1));
+            if !opened.id.regular || opened.id.size > MAX_SOURCE_BYTES {
+                source_failed(in TEXT_FILE_LIMIT.as_bytes())
+            } else if opened.bytes.len() > MAX_SOURCE_BYTES {
+                source_failed(in TEXT_BYTE_LIMIT.as_bytes())
+            } else {
+                Source { bytes: opened.bytes, error: ChunkSeq::new[u8](), failed: false }
+            }
+        }
+    } with {
+        return v => v,
+        raise(e, _) => io_failed(e),
+    }
+}
+
+// A source that could not be read for the OS's reason.
+fn io_failed(e: IoError) -> Source eff [Ffi[StdFs]] {
+    let text = error_text(e);
+    source_failed(in text.as_slice())
+}
+
+fn word_at(in b: Slice[u8], at: u64) -> u64 {
+    b.try_read_u64_le(at).unwrap_or(0)
+}
+
+// The first diagnostic of `push_diag_fields`' bytes as `<code>: <message>`.
+fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let code_len = word_at(in fields, WORD_BYTES);
+    let code_at = wrapping_add(WORD_BYTES, WORD_BYTES);
+    let msg_len_at = wrapping_add(code_at, code_len);
+    let msg_len = word_at(in fields, msg_len_at);
+    let msg_at = wrapping_add(msg_len_at, WORD_BYTES);
+    buf.extend(in fields[code_at..wrapping_add(code_at, code_len)]);
+    buf.push(58);
+    buf.push(32);
+    buf.extend(in fields[msg_at..wrapping_add(msg_at, msg_len)]);
+    buf
+}
+
+// The check's diagnostics of `text`: the count and fields, or a decline.
+enum Checked {
+    DocDiagnostics(u64, ChunkSeq[u8]),
+    DocUndecided,
+}
+
+fn checked_diagnostics_of(in text: Str) -> Checked {
+    match checked_fields(in text) {
+        CheckedFields::Fields(count, bytes) => Checked::DocDiagnostics(count, bytes),
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return Checked::DocUndecided;
+            }
+            match post_checks_from_source(in text) {
+                CheckedFields::Fields(count, bytes) => Checked::DocDiagnostics(count, bytes),
+                CheckedFields::Declined(_) => Checked::DocUndecided,
+            }
+        },
+    }
+}
+
+// `vesper doc FILE` for the packed arguments after `doc`.
+pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs]] {
+    let request = request_of(in packed);
+    if !request.has_input || arg_is(in packed, 0, request.input_end, in STORE_OLEAN) {
+        return declined_run(request.json);
+    }
+    if request.unsupported {
+        return declined_run(request.json);
+    }
+    let path = packed[request.input_start..request.input_end];
+    // A directory is a package: its own slice.
+    let dir = handle Fail[IoError] in {
+        symlink_metadata_path(in path).kind == kind_dir()
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    };
+    if dir {
+        return declined_run(request.json);
+    }
+    let source = read_source(in path);
+    if source.failed {
+        return failed_run(in source.error.as_slice(), request.json);
+    }
+    let text = match String::from_utf8(in source.bytes.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return failed_text(in TEXT_NOT_UTF8, request.json),
+    };
+    // `source_preflight`.
+    let mut lex_diags = diags_new();
+    let tokens = lex_raw(in source.bytes.as_slice(), inout lex_diags);
+    if lex_diags.code.len() != 0 {
+        let err = lexing_error(in lex_diags);
+        return failed_run(in err.as_slice(), request.json);
+    }
+    let over = budget_error(in tokens);
+    if over.len() != 0 {
+        return failed_run(in over.as_slice(), request.json);
+    }
+    // `parser::parse`: the first diagnostic fails the run.
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 {
+        let code = lowered.p.d.code.try_get(0).unwrap_or(0);
+        if code > MAX_CODE_DIGIT {
+            return declined_run(request.json);
+        }
+        let from = widen_u64(lowered.p.d.at.try_get(0).unwrap_or(0));
+        let to = if lowered.p.d.at.len() > 1 {
+            widen_u64(lowered.p.d.at.try_get(1).unwrap_or(0))
+        } else {
+            lowered.p.d.text.len()
+        };
+        let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        err.extend(in TEXT_PARSE_FAILED.as_bytes());
+        err.extend(in CODE_PREFIX.as_bytes());
+        err.push(wrapping_u8(wrapping_add(widen_u64(code), widen_u64(ASCII_ZERO))));
+        err.push(58);
+        err.push(32);
+        extend_range(inout err, in lowered.p.d.text.as_slice(), from, to);
+        return failed_run(in err.as_slice(), request.json);
+    }
+    if lowered.desync != 0 {
+        return declined_run(request.json);
+    }
+    if lowered.ast.m_items.len() > MAX_ITEMS {
+        return failed_text(in TEXT_ITEM_BUDGET, request.json);
+    }
+    let walked = ast_walk(in lowered.ast);
+    if walked.status == WALK_REFUSED {
+        return failed_run(in walked.error.as_slice(), request.json);
+    }
+    if walked.status != WALK_OK {
+        return declined_run(request.json);
+    }
+    let surface = surface_expansion(in lowered.ast, MAX_TYPE_NODES);
+    if surface.status != SURFACE_OK {
+        return failed_run(in surface.error.as_slice(), request.json);
+    }
+    match checked_diagnostics_of(in text.as_str()) {
+        Checked::DocDiagnostics(count, fields) => {
+            if count == 0 {
+                return declined_run(request.json);
+            }
+            let first = first_diagnostic(in fields.as_slice());
+            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            err.extend(in TEXT_CHECK_FAILED.as_bytes());
+            err.extend(in first.as_slice());
+            failed_run(in err.as_slice(), request.json)
+        },
+        Checked::DocUndecided => declined_run(request.json),
+    }
+}
+
+// The JSON envelope `run` prints for an error under `--json`:
+// `{"error":<message>,"schema_version":1,"status":"invalid"}` and a newline,
+// the keys sorted as serde_json writes a `json!` object.
+pub fn error_envelope(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.extend(in "{\"error\":".as_bytes());
+    put_json_string(inout buf, in message);
+    buf.extend(in ",\"schema_version\":1,\"status\":\"invalid\"}\n".as_bytes());
+    buf
+}
+
+// The control bytes serde_json writes as `\u00XX`, and the escapes it
+// writes by name.
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const TAB: u8 = 9;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const FIRST_PRINTABLE: u8 = 32;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_BASE: u64 = 16;
+
+fn put_hex_digit(inout buf: ChunkSeq[u8], d: u64) {
+    let digits = HEX_DIGITS.as_bytes();
+    buf.push(digits.try_get(d).unwrap_or(ASCII_ZERO));
+}
+
+fn put_json_string(inout buf: ChunkSeq[u8], in text: Slice[u8]) {
+    buf.push(QUOTE);
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == QUOTE {
+            buf.push(BACKSLASH);
+            buf.push(QUOTE);
+        } else if c == BACKSLASH {
+            buf.push(BACKSLASH);
+            buf.push(BACKSLASH);
+        } else if c == NEWLINE {
+            buf.push(BACKSLASH);
+            buf.push(110);
+        } else if c == RETURN {
+            buf.push(BACKSLASH);
+            buf.push(114);
+        } else if c == TAB {
+            buf.push(BACKSLASH);
+            buf.push(116);
+        } else if c == BACKSPACE {
+            buf.push(BACKSLASH);
+            buf.push(98);
+        } else if c == FORM_FEED {
+            buf.push(BACKSLASH);
+            buf.push(102);
+        } else if c < FIRST_PRINTABLE {
+            buf.extend(in "\\u00".as_bytes());
+            put_hex_digit(inout buf, widen_u64(c) / HEX_BASE);
+            put_hex_digit(inout buf, widen_u64(c) % HEX_BASE);
+        } else {
+            buf.push(c);
+        }
+    }
+    buf.push(QUOTE);
+}

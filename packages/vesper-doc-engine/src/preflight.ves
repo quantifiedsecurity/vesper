@@ -1,0 +1,148 @@
+// `source_preflight` of crates/vesper-doc/src/lib.rs (#6617): the bounded
+// lexical preflight `vesper doc` runs before the parser. The source is lexed
+// with @vesper/front's lexer, and its tokens are checked against the budgets
+// for delimiter nesting, conditionals, function tokens, the token count and
+// the weighted length of one expression or signature segment. The first
+// budget a token breaks is the error `vesper doc` prints.
+use @vesper/front::{Tokens};
+use @vesper/front::{Diags};
+use @vesper/front::kinds::{
+    k_block_comment, k_bom, k_comment, k_fn, k_if, k_l_brace, k_l_bracket, k_l_paren, k_r_brace,
+    k_r_bracket, k_r_paren, k_semi, k_shebang, k_whitespace
+};
+
+// `PreflightLimits::default()`.
+const MAX_WEIGHTED_SEGMENT: u64 = 256;
+const MAX_NESTING: u64 = 48;
+const MAX_CONDITIONALS: u64 = 64;
+const MAX_FUNCTIONS: u64 = 128;
+const MAX_TOKENS: u64 = 16384;
+
+const TEXT_LEXING: Str = "source lexing failed: ";
+const TEXT_TOKENS: Str = "source token limit exceeded";
+const TEXT_NESTING: Str = "source nesting limit exceeded";
+const TEXT_CONDITIONALS: Str = "source conditional-chain limit exceeded";
+const TEXT_FUNCTIONS: Str = "source function-token limit exceeded";
+const TEXT_WEIGHTED: Str = "source weighted expression/signature limit exceeded";
+
+fn trivia(k: u8) -> bool {
+    k == k_whitespace()
+        || k == k_comment()
+        || k == k_block_comment()
+        || k == k_bom()
+        || k == k_shebang()
+}
+
+fn opens(k: u8) -> bool {
+    k == k_l_brace() || k == k_l_paren() || k == k_l_bracket()
+}
+
+fn closes(k: u8) -> bool {
+    k == k_r_brace() || k == k_r_paren() || k == k_r_bracket()
+}
+
+fn max_of(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// The bytes `from..to` of `src` appended to `dst`.
+pub fn extend_range(inout dst: ChunkSeq[u8], in src: Slice[u8], from: u64, to: u64) {
+    dst.extend(in src[from..to]);
+}
+
+// The error of the first lexer diagnostic, `source lexing failed: <message>`.
+pub fn lexing_error(in d: Diags) -> ChunkSeq[u8] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    err.extend(in TEXT_LEXING.as_bytes());
+    let from = widen_u64(d.at.try_get(0).unwrap_or(0));
+    let to = if d.at.len() > 1 {
+        widen_u64(d.at.try_get(1).unwrap_or(0))
+    } else {
+        d.text.len()
+    };
+    extend_range(inout err, in d.text.as_slice(), from, to);
+    err
+}
+
+// The error of a token table that breaks a budget, or an empty text.
+pub fn budget_error(in t: Tokens) -> ChunkSeq[u8] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let n = t.kind.len();
+    if n > MAX_TOKENS {
+        err.extend(in TEXT_TOKENS.as_bytes());
+        return err;
+    }
+    let mut depth: u64 = 0;
+    let mut functions: u64 = 0;
+    let mut conditionals: u64 = 0;
+    // Each frame: the unfinished cost and the peak of completed statements.
+    let mut cost: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut peak: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    cost.push(0);
+    peak.push(0);
+    for i in 0..n {
+        let k = t.kind.try_get(i).unwrap_or(0);
+        if trivia(k) {
+            continue;
+        }
+        if opens(k) {
+            depth = wrapping_add(depth, 1);
+            if depth > MAX_NESTING {
+                err.extend(in TEXT_NESTING.as_bytes());
+                return err;
+            }
+        } else if closes(k) {
+            if depth > 0 {
+                depth = wrapping_sub(depth, 1);
+            }
+        }
+        if k == k_if() {
+            conditionals = wrapping_add(conditionals, 1);
+            if conditionals > MAX_CONDITIONALS {
+                err.extend(in TEXT_CONDITIONALS.as_bytes());
+                return err;
+            }
+        }
+        if k == k_fn() {
+            functions = wrapping_add(functions, 1);
+            if functions > MAX_FUNCTIONS {
+                err.extend(in TEXT_FUNCTIONS.as_bytes());
+                return err;
+            }
+        }
+        if opens(k) {
+            cost.push(0);
+            peak.push(0);
+        } else if closes(k) {
+            if cost.len() > 1 {
+                let child_cost = cost.pop().unwrap_or(0);
+                let child_peak = peak.pop().unwrap_or(0);
+                let top = wrapping_sub(cost.len(), 1);
+                let added = wrapping_add(
+                    cost.try_get(top).unwrap_or(0),
+                    wrapping_add(max_of(child_cost, child_peak), 1)
+                );
+                let _ = cost.try_set(top, added);
+                let _ = peak.try_set(top, max_of(peak.try_get(top).unwrap_or(0), added));
+            }
+            if k == k_r_brace() && cost.len() == 1 {
+                let _ = cost.try_set(0, 0);
+                let _ = peak.try_set(0, 0);
+            }
+        } else if k == k_semi() {
+            let top = wrapping_sub(cost.len(), 1);
+            let _ = cost.try_set(top, 0);
+        } else {
+            let top = wrapping_sub(cost.len(), 1);
+            let now = wrapping_add(cost.try_get(top).unwrap_or(0), 1);
+            let _ = cost.try_set(top, now);
+            let _ = peak.try_set(top, max_of(peak.try_get(top).unwrap_or(0), now));
+        }
+        let top = wrapping_sub(peak.len(), 1);
+        if peak.try_get(top).unwrap_or(0) > MAX_WEIGHTED_SEGMENT {
+            err.extend(in TEXT_WEIGHTED.as_bytes());
+            return err;
+        }
+    }
+    err
+}

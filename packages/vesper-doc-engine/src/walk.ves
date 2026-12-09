@@ -1,0 +1,723 @@
+// `ast_preflight` of crates/vesper-doc/src/lib.rs (#6617): the iterative
+// audit of the parsed module `vesper doc` runs before the checker. It
+// refuses a module whose AST is too large or deep, and the forms the doc
+// facade cannot check without inference (generic values, inferred tuples,
+// closures with no complete arrow annotation). The walk visits nodes in the
+// order Rust's stack does (last pushed, first popped), because the first
+// refusal found is the error `vesper doc` prints.
+use @vesper/ast::{
+    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, list_at,
+    list_len, none, pat_at, type_at, TYPE_FUNCTION, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE
+};
+use @vesper/ast::{
+    AdtNode, AssocBindNode, BoundNode, ConfNode, EffectDeclNode, FieldNode, FnNode, ImplNode,
+    ItemNode, ParamNode, TraitNode, TraitRefNode, VariantNode, WhereNode
+};
+use @vesper/check-collect::{name_text};
+use @vesper-std/arena::{idx_from_raw};
+
+// `MAX_AST_NODES` and `MAX_AST_DEPTH`.
+const MAX_AST_NODES: u64 = 16384;
+const MAX_AST_DEPTH: u64 = 128;
+
+// `ItemNode` kinds.
+const ITEM_ADT: u8 = 1;
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
+const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONFORMANCE: u8 = 6;
+
+// The kinds of node on the stack (`Node` of `ast_preflight`).
+const NODE_ITEM: u8 = 1;
+const NODE_FUNCTION: u8 = 2;
+const NODE_TYPE: u8 = 3;
+const NODE_EFFECTS: u8 = 4;
+const NODE_EXPR: u8 = 5;
+const NODE_PATTERN: u8 = 6;
+const NODE_CLAUSE: u8 = 7;
+
+// `ExprKind` numbers of `@vesper/ast` (its header comment).
+const X_LITERAL: u8 = 1;
+const X_NAME: u8 = 2;
+const X_TUPLE: u8 = 3;
+const X_STRUCT: u8 = 4;
+const X_BLOCK: u8 = 5;
+const X_CALL: u8 = 6;
+const X_FIELD: u8 = 7;
+const X_INDEX: u8 = 8;
+const X_TRY: u8 = 9;
+const X_UNARY: u8 = 10;
+const X_BINARY: u8 = 11;
+const X_ASSIGN: u8 = 12;
+const X_IF: u8 = 13;
+const X_MATCH: u8 = 14;
+const X_CLOSURE: u8 = 15;
+const X_HANDLE: u8 = 16;
+const X_LOOP: u8 = 17;
+const X_FOR: u8 = 18;
+const X_RANGE: u8 = 19;
+const X_BREAK: u8 = 20;
+const X_RETURN: u8 = 21;
+const X_CONTINUE: u8 = 22;
+
+// `PatNode` kinds that hold sub-patterns.
+const PAT_TUPLE: u8 = 4;
+const PAT_CONSTRUCTOR: u8 = 5;
+
+// `StmtNode` kinds.
+const STMT_LET: u8 = 1;
+
+// Words per element of a list of pairs, and the second word's offset.
+const PAIR_WORDS: u64 = 2;
+const PAIR_SECOND: u64 = 1;
+
+// The half of a span word.
+const SPAN_HALF_BITS: u64 = 32;
+
+// The constructors that are generic without a declaration.
+const CTOR_SOME: Str = "Some";
+const CTOR_NONE: Str = "None";
+const CTOR_OK: Str = "Ok";
+const CTOR_ERR: Str = "Err";
+const CTOR_OPTION_SOME: Str = "Option::Some";
+const CTOR_OPTION_NONE: Str = "Option::None";
+const CTOR_RESULT_OK: Str = "Result::Ok";
+const CTOR_RESULT_ERR: Str = "Result::Err";
+const SEPARATOR: Str = "::";
+
+// How a walk ended.
+pub const WALK_OK: u8 = 0;
+pub const WALK_REFUSED: u8 = 1;
+pub const WALK_DECLINED: u8 = 2;
+
+// The refusal texts of `ast_preflight`.
+const TEXT_GENERIC_CONFORMANCE: Str = "generic conformance inference is unsupported before checking";
+const TEXT_BUDGET: Str = "parsed AST node/depth budget exceeded";
+const TEXT_GENERIC_VALUE: Str = "generic value/constructor inference is unsupported before checking";
+const TEXT_INFERRED_TUPLE: Str = "inferred tuple aggregate construction is unsupported before checking";
+const TEXT_GENERIC_AGGREGATE: Str = "generic aggregate construction is unsupported before checking";
+const TEXT_GENERIC_METHOD: Str = "generic method inference is unsupported before checking";
+const TEXT_CLOSURE_GROWTH: Str = "inferred closure growth is unsupported without a direct complete arrow annotation";
+
+pub struct Walk {
+    status: u8,
+    error: ChunkSeq[u8],
+}
+
+fn walk_ok() -> Walk {
+    Walk { status: WALK_OK, error: ChunkSeq::new[u8]() }
+}
+
+fn walk_refused(in text: Str) -> Walk {
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.extend(in text.as_bytes());
+    Walk { status: WALK_REFUSED, error: error }
+}
+
+fn walk_declined() -> Walk {
+    Walk { status: WALK_DECLINED, error: ChunkSeq::new[u8]() }
+}
+
+copy struct Frame {
+    kind: u8,
+    id: u32,
+    depth: u32,
+}
+
+// A set of names: the bytes of each, end to end, and where each ends.
+struct NameSet {
+    bytes: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+fn names_new() -> NameSet {
+    NameSet { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
+}
+
+fn names_insert(inout set: NameSet, in text: Slice[u8]) {
+    set.bytes.extend(in text);
+    set.ends.push(set.bytes.len());
+}
+
+fn names_has(in set: NameSet, in text: Slice[u8]) -> bool {
+    let mut from: u64 = 0;
+    let all = set.bytes.as_slice();
+    for i in 0..set.ends.len() {
+        let to = set.ends.try_get(i).unwrap_or(0);
+        if wrapping_sub(to, from) == text.len() && same_bytes(in all[from..to], in text) {
+            return true;
+        }
+        from = to;
+    }
+    false
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// The text `A::B` of two names, or `A::` for a name with no owner.
+fn qualified(in owner: Slice[u8], in member: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in owner);
+    text.extend(in SEPARATOR.as_bytes());
+    text.extend(in member);
+    text
+}
+
+fn item_node(in a: Ast, i: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
+}
+
+fn adt_node(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: 0,
+            variants: 0,
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn variant_node(in a: Ast, i: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: none(), fields: 0, named: false }
+    )
+}
+
+fn field_node(in a: Ast, i: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 }
+    )
+}
+
+fn fn_node(in a: Ast, i: u32) -> FnNode {
+    a.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn param_node(in a: Ast, i: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](i),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: 0,
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
+    a.effect_decls.get_or(
+        idx_from_raw[EffectDeclNode](i),
+        EffectDeclNode { name: none(), linear: false, generics: 0, ops: 0, start: 0, end: 0 }
+    )
+}
+
+fn impl_node(in a: Ast, i: u32) -> ImplNode {
+    a.impls.get_or(idx_from_raw[ImplNode](i), ImplNode { ty: none(), generics: 0, methods: 0 })
+}
+
+fn trait_node(in a: Ast, i: u32) -> TraitNode {
+    a.traits.get_or(
+        idx_from_raw[TraitNode](i),
+        TraitNode {
+            name: none(),
+            public: false,
+            generics: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn conf_node(in a: Ast, i: u32) -> ConfNode {
+    a.confs.get_or(
+        idx_from_raw[ConfNode](i),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: 0,
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn trait_ref_node(in a: Ast, i: u32) -> TraitRefNode {
+    a.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](i),
+        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+    )
+}
+
+fn where_node(in a: Ast, i: u32) -> WhereNode {
+    a.wheres.get_or(
+        idx_from_raw[WhereNode](i),
+        WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+    )
+}
+
+fn assoc_bind_node(in a: Ast, i: u32) -> AssocBindNode {
+    a.assoc_binds.get_or(
+        idx_from_raw[AssocBindNode](i),
+        AssocBindNode { name: none(), ty: none(), start: 0, end: 0 }
+    )
+}
+
+fn bound_node(in a: Ast, i: u32) -> BoundNode {
+    a.bounds.get_or(
+        idx_from_raw[BoundNode](i),
+        BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+    )
+}
+
+fn effects_node(in a: Ast, i: u32) -> EffectsNode {
+    a.effects.get_or(idx_from_raw[EffectsNode](i), EffectsNode { instances: 0, tail: none() })
+}
+
+fn effect_node(in a: Ast, i: u32) -> EffectNode {
+    a.effect_nodes
+        .get_or(idx_from_raw[EffectNode](i), EffectNode { label: none(), name: none(), args: 0 })
+}
+
+fn stmt_node(in a: Ast, i: u32) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](i),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn arg_node(in a: Ast, i: u32) -> ArgNode {
+    a.args.get_or(
+        idx_from_raw[ArgNode](i),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+    )
+}
+
+fn clause_node(in a: Ast, i: u32) -> ClauseNode {
+    a.clauses
+        .get_or(idx_from_raw[ClauseNode](i), ClauseNode { name: none(), pats: 0, body: none() })
+}
+
+fn push_frame(inout stack: ChunkSeq[Frame], kind: u8, id: u32, depth: u32) {
+    stack.push(Frame { kind: kind, id: id, depth: depth });
+}
+
+// The text of a type's name; empty for a type that is not `Named`.
+fn named_text(in a: Ast, t: u32) -> String {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_NAMED && n.a != none() {
+        return name_text(in a, n.a);
+    }
+    String::new()
+}
+
+fn push_types(in a: Ast, list: u32, depth: u32, inout stack: ChunkSeq[Frame]) {
+    for i in 0..list_len(in a, list) {
+        push_frame(inout stack, NODE_TYPE, list_at(in a, list, i), depth);
+    }
+}
+
+// A span as one word: start in the high half.
+fn span_word(start: u32, end: u32) -> u64 {
+    (widen_u64(start) << SPAN_HALF_BITS) | widen_u64(end)
+}
+
+fn allowed_has(in allowed: ChunkSeq[u64], word: u64) -> bool {
+    for i in 0..allowed.len() {
+        if allowed.try_get(i).unwrap_or(0) == word {
+            return true;
+        }
+    }
+    false
+}
+
+// `ast_preflight(module)`: the walk's verdict.
+pub fn ast_walk(in a: Ast) -> Walk {
+    let mut generic_values = names_new();
+    let mut generic_constructors = names_new();
+    names_insert(inout generic_constructors, in CTOR_SOME.as_bytes());
+    names_insert(inout generic_constructors, in CTOR_NONE.as_bytes());
+    names_insert(inout generic_constructors, in CTOR_OK.as_bytes());
+    names_insert(inout generic_constructors, in CTOR_ERR.as_bytes());
+    names_insert(inout generic_constructors, in CTOR_OPTION_SOME.as_bytes());
+    names_insert(inout generic_constructors, in CTOR_OPTION_NONE.as_bytes());
+    names_insert(inout generic_constructors, in CTOR_RESULT_OK.as_bytes());
+    names_insert(inout generic_constructors, in CTOR_RESULT_ERR.as_bytes());
+    let items = a.m_items.len();
+    for i in 0..items {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind == ITEM_FUNCTION {
+            let f = fn_node(in a, item.node);
+            if list_len(in a, f.generics) != 0 {
+                let name = name_text(in a, f.name);
+                names_insert(inout generic_values, in name.as_bytes());
+            }
+        } else if item.kind == ITEM_IMPL {
+            let im = impl_node(in a, item.node);
+            let owner = named_text(in a, im.ty);
+            for k in 0..list_len(in a, im.methods) {
+                let f = fn_node(in a, list_at(in a, im.methods, k));
+                if list_len(in a, im.generics) != 0 || list_len(in a, f.generics) != 0 {
+                    let name = name_text(in a, f.name);
+                    names_insert(inout generic_values, in name.as_bytes());
+                    let full = qualified(in owner.as_bytes(), in name.as_bytes());
+                    names_insert(inout generic_values, in full.as_slice());
+                }
+            }
+        } else if item.kind == ITEM_ADT {
+            let adt = adt_node(in a, item.node);
+            if list_len(in a, adt.generics) != 0 {
+                let name = name_text(in a, adt.name);
+                names_insert(inout generic_constructors, in name.as_bytes());
+                for v in 0..list_len(in a, adt.variants) {
+                    let variant = variant_node(in a, list_at(in a, adt.variants, v));
+                    let vname = name_text(in a, variant.name);
+                    names_insert(inout generic_constructors, in vname.as_bytes());
+                    let full = qualified(in name.as_bytes(), in vname.as_bytes());
+                    names_insert(inout generic_constructors, in full.as_slice());
+                }
+            }
+        } else if item.kind == ITEM_CONFORMANCE {
+            let c = conf_node(in a, item.node);
+            if list_len(in a, c.generics) != 0 {
+                return walk_refused(in TEXT_GENERIC_CONFORMANCE);
+            }
+        }
+    }
+    let mut allowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut stack: ChunkSeq[Frame] = ChunkSeq::new[Frame]();
+    for i in 0..items {
+        push_frame(inout stack, NODE_ITEM, a.m_items.try_get(i).unwrap_or(none()), 0);
+    }
+    for i in 0..a.m_bounds.len() {
+        let bound = bound_node(in a, a.m_bounds.try_get(i).unwrap_or(none()));
+        let tr = trait_ref_node(in a, bound.trait_ref);
+        push_types(in a, tr.args, 0, inout stack);
+    }
+    let mut count: u64 = 0;
+    loop {
+        let frame = match stack.pop() {
+            Option::Some(f) => f,
+            Option::None => break,
+        };
+        count = wrapping_add(count, 1);
+        if count > MAX_AST_NODES || widen_u64(frame.depth) > MAX_AST_DEPTH {
+            return walk_refused(in TEXT_BUDGET);
+        }
+        let next = wrapping_add(frame.depth, 1);
+        if frame.kind == NODE_ITEM {
+            let item = item_node(in a, frame.id);
+            if item.kind == ITEM_ADT {
+                let adt = adt_node(in a, item.node);
+                for v in 0..list_len(in a, adt.variants) {
+                    let variant = variant_node(in a, list_at(in a, adt.variants, v));
+                    for f in 0..list_len(in a, variant.fields) {
+                        let field = field_node(in a, list_at(in a, variant.fields, f));
+                        push_frame(inout stack, NODE_TYPE, field.ty, next);
+                    }
+                }
+            } else if item.kind == ITEM_FUNCTION {
+                push_frame(inout stack, NODE_FUNCTION, item.node, next);
+            } else if item.kind == ITEM_EFFECT {
+                let e = effect_decl_node(in a, item.node);
+                for k in 0..list_len(in a, e.ops) {
+                    push_frame(inout stack, NODE_FUNCTION, list_at(in a, e.ops, k), next);
+                }
+            } else if item.kind == ITEM_IMPL {
+                let im = impl_node(in a, item.node);
+                push_frame(inout stack, NODE_TYPE, im.ty, next);
+                for k in 0..list_len(in a, im.methods) {
+                    push_frame(inout stack, NODE_FUNCTION, list_at(in a, im.methods, k), next);
+                }
+            } else if item.kind == ITEM_TRAIT {
+                let t = trait_node(in a, item.node);
+                for k in 0..list_len(in a, t.methods) {
+                    push_frame(inout stack, NODE_FUNCTION, list_at(in a, t.methods, k), next);
+                }
+            } else if item.kind == ITEM_CONFORMANCE {
+                let c = conf_node(in a, item.node);
+                push_frame(inout stack, NODE_TYPE, c.self_ty, next);
+                let tr = trait_ref_node(in a, c.trait_ref);
+                push_types(in a, tr.args, next, inout stack);
+                for k in 0..list_len(in a, c.assoc) {
+                    let b = assoc_bind_node(in a, list_at(in a, c.assoc, k));
+                    push_frame(inout stack, NODE_TYPE, b.ty, next);
+                }
+                for k in 0..list_len(in a, c.wheres) {
+                    let w = where_node(in a, list_at(in a, c.wheres, k));
+                    push_frame(inout stack, NODE_TYPE, w.ty, next);
+                    let wtr = trait_ref_node(in a, w.trait_ref);
+                    push_types(in a, wtr.args, next, inout stack);
+                }
+                for k in 0..list_len(in a, c.methods) {
+                    push_frame(inout stack, NODE_FUNCTION, list_at(in a, c.methods, k), next);
+                }
+            } else {
+                return walk_declined();
+            }
+        } else if frame.kind == NODE_FUNCTION {
+            let f = fn_node(in a, frame.id);
+            if type_at(in a, f.result).kind == TYPE_FUNCTION && f.body != none() {
+                let body = expr_at(in a, f.body);
+                if body.kind == X_BLOCK && body.b != none() {
+                    let tail = expr_at(in a, body.b);
+                    if tail.kind == X_CLOSURE {
+                        allowed.push(span_word(tail.start, tail.end));
+                    }
+                }
+            }
+            for k in 0..list_len(in a, f.params) {
+                let p = param_node(in a, list_at(in a, f.params, k));
+                push_frame(inout stack, NODE_TYPE, p.ty, next);
+            }
+            push_frame(inout stack, NODE_TYPE, f.result, next);
+            push_frame(inout stack, NODE_EFFECTS, f.effects, next);
+            if f.body != none() {
+                push_frame(inout stack, NODE_EXPR, f.body, next);
+            }
+        } else if frame.kind == NODE_TYPE {
+            let t = type_at(in a, frame.id);
+            if t.kind == TYPE_NAMED {
+                push_types(in a, t.b, next, inout stack);
+            } else if t.kind == TYPE_TUPLE {
+                push_types(in a, t.a, next, inout stack);
+            } else if t.kind == TYPE_FUNCTION {
+                let words = list_len(in a, t.a);
+                let mut k: u64 = 0;
+                loop {
+                    if k >= words {
+                        break;
+                    }
+                    push_frame(
+                        inout stack,
+                        NODE_TYPE,
+                        list_at(in a, t.a, wrapping_add(k, PAIR_SECOND)),
+                        next
+                    );
+                    k = wrapping_add(k, PAIR_WORDS);
+                }
+                push_frame(inout stack, NODE_TYPE, t.b, next);
+                push_frame(inout stack, NODE_EFFECTS, t.c, next);
+            } else if t.kind == TYPE_ROW {
+                push_frame(inout stack, NODE_EFFECTS, t.a, next);
+            }
+        } else if frame.kind == NODE_EFFECTS {
+            if frame.id != none() {
+                let e = effects_node(in a, frame.id);
+                for k in 0..list_len(in a, e.instances) {
+                    let inst = effect_node(in a, list_at(in a, e.instances, k));
+                    push_types(in a, inst.args, next, inout stack);
+                }
+            }
+        } else if frame.kind == NODE_PATTERN {
+            let p = pat_at(in a, frame.id);
+            if p.kind == PAT_TUPLE {
+                for k in 0..list_len(in a, p.a) {
+                    push_frame(inout stack, NODE_PATTERN, list_at(in a, p.a, k), next);
+                }
+            } else if p.kind == PAT_CONSTRUCTOR {
+                let words = list_len(in a, p.b);
+                let mut k: u64 = 0;
+                loop {
+                    if k >= words {
+                        break;
+                    }
+                    push_frame(
+                        inout stack,
+                        NODE_PATTERN,
+                        list_at(in a, p.b, wrapping_add(k, PAIR_SECOND)),
+                        next
+                    );
+                    k = wrapping_add(k, PAIR_WORDS);
+                }
+            }
+        } else if frame.kind == NODE_CLAUSE {
+            let c = clause_node(in a, frame.id);
+            for k in 0..list_len(in a, c.pats) {
+                push_frame(inout stack, NODE_PATTERN, list_at(in a, c.pats, k), next);
+            }
+            push_frame(inout stack, NODE_EXPR, c.body, next);
+        } else if frame.kind == NODE_EXPR {
+            let e = expr_at(in a, frame.id);
+            if e.kind == X_LITERAL || e.kind == X_CONTINUE {} else if e.kind == X_NAME {
+                let name = name_text(in a, e.a);
+                if names_has(in generic_values, in name.as_bytes())
+                    || names_has(in generic_constructors, in name.as_bytes())
+                {
+                    return walk_refused(in TEXT_GENERIC_VALUE);
+                }
+            } else if e.kind == X_TUPLE {
+                if list_len(in a, e.a) != 0 {
+                    return walk_refused(in TEXT_INFERRED_TUPLE);
+                }
+            } else if e.kind == X_STRUCT {
+                let name = name_text(in a, e.a);
+                if names_has(in generic_constructors, in name.as_bytes()) {
+                    return walk_refused(in TEXT_GENERIC_AGGREGATE);
+                }
+                let words = list_len(in a, e.b);
+                let mut k: u64 = 0;
+                loop {
+                    if k >= words {
+                        break;
+                    }
+                    push_frame(
+                        inout stack,
+                        NODE_EXPR,
+                        list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)),
+                        next
+                    );
+                    k = wrapping_add(k, PAIR_WORDS);
+                }
+            } else if e.kind == X_BLOCK {
+                for k in 0..list_len(in a, e.a) {
+                    let s = stmt_node(in a, list_at(in a, e.a, k));
+                    if s.kind == STMT_LET {
+                        if type_at(in a, s.ty).kind == TYPE_FUNCTION
+                            && expr_at(in a, s.value).kind == X_CLOSURE
+                        {
+                            let value = expr_at(in a, s.value);
+                            allowed.push(span_word(value.start, value.end));
+                        }
+                        push_frame(inout stack, NODE_PATTERN, s.pat, next);
+                        push_frame(inout stack, NODE_TYPE, s.ty, next);
+                        push_frame(inout stack, NODE_EXPR, s.value, next);
+                    } else {
+                        push_frame(inout stack, NODE_EXPR, s.value, next);
+                    }
+                }
+                if e.b != none() {
+                    push_frame(inout stack, NODE_EXPR, e.b, next);
+                }
+            } else if e.kind == X_CALL {
+                push_frame(inout stack, NODE_EXPR, e.a, next);
+                push_types(in a, e.b, next, inout stack);
+                for k in 0..list_len(in a, e.c) {
+                    let arg = arg_node(in a, list_at(in a, e.c, k));
+                    push_frame(inout stack, NODE_EXPR, arg.expr, next);
+                }
+            } else if e.kind == X_FIELD {
+                let name = name_text(in a, e.b);
+                if names_has(in generic_values, in name.as_bytes()) {
+                    return walk_refused(in TEXT_GENERIC_METHOD);
+                }
+                push_frame(inout stack, NODE_EXPR, e.a, next);
+            } else if e.kind == X_TRY || e.kind == X_LOOP {
+                push_frame(inout stack, NODE_EXPR, e.a, next);
+            } else if e.kind == X_UNARY {
+                push_frame(inout stack, NODE_EXPR, e.b, next);
+            } else if e.kind == X_BREAK || e.kind == X_RETURN {
+                if e.a != none() {
+                    push_frame(inout stack, NODE_EXPR, e.a, next);
+                }
+            } else if e.kind == X_RANGE {
+                push_frame(inout stack, NODE_EXPR, e.a, next);
+                push_frame(inout stack, NODE_EXPR, e.b, next);
+            } else if e.kind == X_FOR {
+                push_frame(inout stack, NODE_PATTERN, e.a, next);
+                push_frame(inout stack, NODE_EXPR, e.b, next);
+                push_frame(inout stack, NODE_EXPR, e.c, next);
+            } else if e.kind == X_INDEX {
+                push_frame(inout stack, NODE_EXPR, e.a, next);
+                push_frame(inout stack, NODE_EXPR, e.b, next);
+            } else if e.kind == X_BINARY || e.kind == X_ASSIGN {
+                push_frame(inout stack, NODE_EXPR, e.b, next);
+                push_frame(inout stack, NODE_EXPR, e.c, next);
+            } else if e.kind == X_IF {
+                push_frame(inout stack, NODE_EXPR, e.a, next);
+                push_frame(inout stack, NODE_EXPR, e.b, next);
+                if e.c != none() {
+                    push_frame(inout stack, NODE_EXPR, e.c, next);
+                }
+            } else if e.kind == X_MATCH {
+                push_frame(inout stack, NODE_EXPR, e.a, next);
+                let words = list_len(in a, e.b);
+                let mut k: u64 = 0;
+                loop {
+                    if k >= words {
+                        break;
+                    }
+                    push_frame(inout stack, NODE_PATTERN, list_at(in a, e.b, k), next);
+                    push_frame(
+                        inout stack,
+                        NODE_EXPR,
+                        list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)),
+                        next
+                    );
+                    k = wrapping_add(k, PAIR_WORDS);
+                }
+            } else if e.kind == X_CLOSURE {
+                if !allowed_has(in allowed, span_word(e.start, e.end)) {
+                    return walk_refused(in TEXT_CLOSURE_GROWTH);
+                }
+                for k in 0..list_len(in a, e.a) {
+                    let p = param_node(in a, list_at(in a, e.a, k));
+                    push_frame(inout stack, NODE_TYPE, p.ty, next);
+                }
+                push_frame(inout stack, NODE_TYPE, e.c, next);
+                push_frame(inout stack, NODE_EFFECTS, e.d, next);
+                push_frame(inout stack, NODE_EXPR, e.e, next);
+            } else if e.kind == X_HANDLE {
+                let effect = effect_node(in a, e.a);
+                push_types(in a, effect.args, next, inout stack);
+                if e.b != none() {
+                    push_frame(inout stack, NODE_PATTERN, e.b, next);
+                    push_frame(inout stack, NODE_EXPR, e.c, next);
+                }
+                push_frame(inout stack, NODE_EXPR, e.d, next);
+                for k in 0..list_len(in a, e.e) {
+                    push_frame(inout stack, NODE_CLAUSE, list_at(in a, e.e, k), next);
+                }
+            } else {
+                return walk_declined();
+            }
+        } else {
+            return walk_declined();
+        }
+    }
+    walk_ok()
+}
