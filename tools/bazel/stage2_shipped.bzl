@@ -13,7 +13,7 @@ does, with no Rust compiler in the loop:
 3. The host links the object and the plan's inputs with MSVC on Windows
    or the C compiler driver on Unix.
 
-This manual target succeeds only after the native linker produces the CLI.
+This target is `manual`, so wildcard builds skip it; `//:vesper_shipped` depends on it.
 The action reports failed phases and refused definitions. The executable
 integration test uses the same shipping driver.
 """

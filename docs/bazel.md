@@ -23,13 +23,13 @@ bazel build //:vesper_shipped && bazel-bin/shipped/vesper --help
 bazel run @rules_rust//:rustfmt                   # reformat every Rust target
 ```
 
-`//:vesper_shipped` is the hybrid by default. `--config=shipped_stage2` makes it
-the Rust-free `@vesper/cli` that Stage 2 builds (`//:vesper_shipped_stage2`, about
-48 minutes and 15 GiB), for every target that depends on it:
+`//:vesper_shipped` is the Rust-free `@vesper/cli` that Stage 2 builds
+(`//:vesper_shipped_stage2`, about 48 minutes and 15 GiB). `--config=shipped_hybrid`
+makes it the hybrid, the reference until E6, for every target that depends on it:
 
 ```sh
-bazel build --config=shipped_stage2 //:vesper_shipped
-bazel test --config=shipped_stage2 //crates/vesper-cli-tests/...
+bazel build --config=shipped_hybrid //:vesper_shipped
+bazel test --config=shipped_hybrid //crates/vesper-cli-tests/...
 ```
 
 The checklist of what the default switch changes is
