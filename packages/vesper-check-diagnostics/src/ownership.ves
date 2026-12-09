@@ -9,7 +9,8 @@
 // `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{
-    Arg, Ck, Ex, answered_diagnostic, answered_function, ex_site, fn_index, place_of
+    Arg, Ck, Ex, LET_VIEW_BLOCK_END, LET_VIEW_LET_END, LET_VIEW_PLACE, LET_VIEW_WIDTH,
+    answered_diagnostic, answered_function, ex_site, fn_index, place_of
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::methods::{
@@ -79,6 +80,7 @@ const OWNERSHIP_CALL: Str = "ownership-call";
 const OWNERSHIP_CAPTURE: Str = "ownership-capture";
 const OWNERSHIP_MOVE: Str = "ownership-move";
 const OWNERSHIP_SHARED: Str = "ownership-shared";
+const OWNERSHIP_VIEW_SOURCE: Str = "ownership-view-source";
 const OWNERSHIP_MATCH: Str = "ownership-match";
 // Spans the desugared loop takes before its element call's scrutinee: after
 // the iterable's copy come the length callee and call, the index name and
@@ -380,6 +382,31 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex) -> bool {
         }
     }
     true
+}
+
+// Whether a write or move in `writes` touches the place a bound view
+// (`let v = s.as_slice();`) was taken of, inside the view's scope.
+fn view_source_touched(inout ck: Ck, in writes: ChunkSeq[Write]) -> bool {
+    for r in 0..ck.let_views.len() / LET_VIEW_WIDTH {
+        let row = wrapping_mul(r, LET_VIEW_WIDTH);
+        let place = wrapping_u32(
+            ck.let_views.try_get(wrapping_add(row, LET_VIEW_PLACE)).unwrap_or(0)
+        );
+        let root = place_root(in ck, place);
+        if root == NONE32 {
+            continue;
+        }
+        let from = ck.let_views.try_get(wrapping_add(row, LET_VIEW_LET_END)).unwrap_or(0);
+        let to = ck.let_views.try_get(wrapping_add(row, LET_VIEW_BLOCK_END)).unwrap_or(0);
+        for i in 0..writes.len() {
+            if let Option::Some(wr) = writes.try_get(i) {
+                if wr.root == root && wr.start >= from && wr.end <= to {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn mark(inout seen: ChunkSeq[u8], e: u32) {
@@ -2194,6 +2221,11 @@ pub fn maybe_ownership_error(
         if !matched && !proven {
             writes.push(Write { root: root, start: ex.start, end: ex.end, moved: true });
         }
+    }
+    // A bound view of a place keeps it from being written or moved while the
+    // view is in scope (Rust's E1531, not modelled).
+    if view_source_touched(inout ck, in writes) {
+        return OWNERSHIP_VIEW_SOURCE;
     }
     for i in 0..loop_places.len() {
         let place = match loop_places.try_get(i) {

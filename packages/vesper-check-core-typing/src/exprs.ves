@@ -306,6 +306,11 @@ const EXTRA_ROW_WIDTH: u64 = 3;
 // is the error the resolver reports at the call (`Err(d)` of `trait_call`):
 // the operands are the offset and length of its `CODE START END MESSAGE`
 // text in `Ck::answer_text`.
+// The words of one `Ck.let_views` row.
+pub const LET_VIEW_WIDTH: u64 = 3;
+pub const LET_VIEW_PLACE: u64 = 0;
+pub const LET_VIEW_LET_END: u64 = 1;
+pub const LET_VIEW_BLOCK_END: u64 = 2;
 pub const ANSWER_START: u64 = 0;
 pub const ANSWER_END: u64 = 1;
 pub const ANSWER_KIND: u64 = 2;
@@ -656,6 +661,11 @@ pub struct Ck {
     // A resolved shared operand or the initializer of a bounded shared
     // byte view.
     shared_view_args: ChunkSeq[bool],
+    // Per immutable `let` of a view of a place that is not a bounded byte
+    // view (`let v = s.as_slice();`, `let v = s[a..b];`): the place's
+    // expression, where the initializer ends and where the block ends. A
+    // write or move of the place in between is Rust's E1531.
+    let_views: ChunkSeq[u64],
     // The next `for` binds its loop variable as an `in` element view.
     lent_loop: bool,
     skip: bool,
@@ -849,6 +859,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
+        let_views: ChunkSeq::new[u64](),
         lent_loop: false,
         skip: false,
         lent_element: NONE64,
@@ -3111,6 +3122,23 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     let mut local = binding(in ck, n32(j));
                     local.mutable = true;
                     let set = ck.env.try_set(j, local);
+                }
+            }
+            if !bound_view && !stmt.mutable && ck.pats.pat(stmt.pat).kind == P_BIND {
+                // `v[a..b]` or `s.as_slice()`: a view of the place read through the
+                // binding, never a write of the place.
+                let place = if value_ex.kind == E_INDEX && value_ex.y != 0 {
+                    value_ex.x
+                } else {
+                    shared_view_base(in ck, stmt.value)
+                };
+                if place != NONE32 && is_slice(in ck, let_ty) {
+                    if value_ex.kind == E_CALL {
+                        let set = ck.shared_view_args.try_set(w(stmt.value), true);
+                    }
+                    ck.let_views.push(widen_u64(place));
+                    ck.let_views.push(value_ex.end);
+                    ck.let_views.push(ex.end);
                 }
             }
             if bound_view {
@@ -5448,7 +5476,12 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let interval = iter.kind == E_INDEX && iter.y != 0;
     let seq_place = (iter.kind == E_NAME || (interval && is_seq(in ck, b.ty)))
         && (is_seq(in ck, b.ty) || array_element(in ck, b.ty) != NONE32);
-    if !seq_place && (b.pass != P_IN || b.pat != NONE32 || !is_slice(in ck, b.ty)) {
+    // A slice local bound by an immutable `let` (`let v = s.as_slice();`) is
+    // read by index like the parameter: the hidden loop reads `v.len()` and
+    // `v.try_get(i)` of it.
+    let slice_local = b.pat != NONE32 && !b.mutable;
+    let slice_param = b.pat == NONE32 && b.pass == P_IN;
+    if !seq_place && (!(slice_local || slice_param) || !is_slice(in ck, b.ty)) {
         ck.skip = true;
         return hole;
     }

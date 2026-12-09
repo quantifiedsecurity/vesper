@@ -7563,3 +7563,104 @@ fn trait_stream_for_loops_match_rust_or_decline() {
 
 /// The valid sources of [`TRAIT_STREAM_SOURCES`].
 const MIN_TRAIT_STREAM_CERTIFIED: usize = 4;
+
+/// `for x in v` over a slice local bound by an immutable `let` of a view
+/// (`let v = s.as_slice();`, `s.as_bytes()`, `s[a..b]`, `g.ops.as_slice()`).
+/// `true` sources are valid; the others must match Rust or decline, never
+/// certify: Rust's E1531 rejects a write or move of the viewed place while
+/// the view is in scope.
+const LET_VIEW_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f(in s: String) -> u64 { let v = s.as_bytes(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn f(in s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn f(in s: ChunkSeq[u8]) -> u64 { let v = s[1..s.len()]; let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let s = ChunkSeq::new[u8](); let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64] } fn f(in g: G) -> u64 { let v = g.ops.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, b); } t }",
+        true,
+    ),
+    (
+        "fn f(in s: ChunkSeq[u8]) -> u64 { let v = s[0..2]; let mut t: u64 = 0; for b in v { for c in v { t = wrapping_add(t, widen_u64(wrapping_add(b, c))); } } t }",
+        true,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let k = { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }; s.push(1); k }",
+        true,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { s.push(b); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s[0..1]; s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let n = v.len(); s.push(1); n }",
+        false,
+    ),
+    (
+        "fn f(in s: ChunkSeq[ChunkSeq[u8]]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = 1; } t }",
+        false,
+    ),
+];
+
+/// The valid sources of [`LET_VIEW_SOURCES`].
+const MIN_LET_VIEW_CERTIFIED: usize = 7;
+
+#[test]
+fn let_bound_view_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in LET_VIEW_SOURCES.iter().enumerate() {
+        let name = format!("let view {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+            assert_ne!(answer, Answer::Declined(CERTIFIED.into()), "{name}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+            assert_ne!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("let view sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_LET_VIEW_CERTIFIED, "{certified} certified");
+}
