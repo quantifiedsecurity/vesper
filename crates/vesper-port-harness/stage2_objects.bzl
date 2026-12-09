@@ -3,13 +3,14 @@
 Each name is a port library (the `library` of a `vesper_port_object`: the
 second field of tests/self_host_codegen_export/ports.rs, or `hybrid_<dir>` for
 a crates/vesper-hybrid/modules directory, #2902) whose object, interface
-and binding the Stage 2 port builder writes byte-identical with
-`vesper build --lib` for x86_64-unknown-linux-gnu. tools/bazel/vesper_port.bzl
-builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
+and binding the Stage 2 port builder writes for x86_64-unknown-linux-gnu
+(byte-identical with `vesper build --lib`'s when they were listed; since S5 of
+#6801 the test checks that the builds reproduce, not that they equal Rust's).
+tools/bazel/vesper_port.bzl builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
 `--config=stage2-ports`, still falling back to `//:bin/vesper` if the
 builder declines. crates/vesper-port-harness/tests/stage2_builder.rs fails if
-a listed library's Stage 2 object is declined or differs, so add a library
-here in the PR that makes its object identical (and raise `MIN_OBJECTS`).
+a listed library's Stage 2 object is declined or does not reproduce, so add a
+library here in the PR that makes its object build (and raise `MIN_OBJECTS`).
 
 Keep one quoted name per line: the differential reads this file.
 """
@@ -103,13 +104,13 @@ STAGE2_OBJECTS = [
     "hybrid_run",
 ]
 
-# Libraries whose Stage 2 object is byte-identical with the Rust compiler's but
+# Libraries whose Stage 2 object builds and reproduces but
 # that Bazel does NOT build with the builder by default: vesper_port.bzl reads
 # only STAGE2_OBJECTS. hybrid_driver's object takes about 94 minutes and 9 GB
 # through the builder (#6318, #6459), so a pull request's checks would each
 # build it that way and time out. The scheduled stage2_builder run
-# (.github/workflows/stage2-builder-scheduled.yml) checks that these stay
-# identical; move one into STAGE2_OBJECTS once the builder is fast enough
+# (.github/workflows/stage2-builder-scheduled.yml) checks that these still
+# build and reproduce; move one into STAGE2_OBJECTS once the builder is fast enough
 # (#6441) and small enough (#6459).
 STAGE2_SCHEDULED_OBJECTS = [
     "hybrid_driver",
