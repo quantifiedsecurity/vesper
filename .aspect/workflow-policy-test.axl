@@ -99,7 +99,7 @@ def _required_check_names_and_events_are_preserved(h):
         _equal(checkout["with"]["ref"], "${{ needs.plan.outputs.sha }}")
         _require(any([s.get("name") == "Verify exact checkout" for s in job["steps"]]))
     _equal(mac["timeout-minutes"], 120)
-    _equal(windows["timeout-minutes"], 120)
+    _equal(windows["timeout-minutes"], 180)
     _equal(windows["defaults"]["run"]["shell"], "pwsh")
     for job, command in [(mac, "aspect ci verify-platform-checkout"),
                          (windows, "./scripts/windows/verify-platform-checkout.ps1")]:
@@ -155,11 +155,15 @@ def _linux_checks_run_bazel_via_aspect(h):
     jobs = flow["jobs"]
     lanes = {
         "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests",
-        "Self-host differentials": "--test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-lean_replay",
+        "Self-host differentials": "--test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-self_host_part5,-self_host_part6,-lean_replay",
         "Self-host differentials 2": "--test_tag_filters=self_host_part2,-lean_replay",
         "Self-host differentials 3": "--test_tag_filters=self_host_part3,-lean_replay",
-        "Self-host codegen differentials": "--test_tag_filters=self_host_codegen,-self_host_codegen2,-lean_replay",
+        "Self-host differentials 5": "--test_tag_filters=self_host_part5,-lean_replay",
+        "Self-host differentials 6": "--test_tag_filters=self_host_part6,-lean_replay",
+        "Self-host codegen differentials": "--test_tag_filters=self_host_codegen,-self_host_codegen2,-self_host_codegen3,-self_host_codegen4,-lean_replay",
         "Self-host codegen differentials 2": "--test_tag_filters=self_host_codegen2,-lean_replay",
+        "Self-host codegen differentials 3": "--test_tag_filters=self_host_codegen3,-lean_replay",
+        "Self-host codegen differentials 4": "--test_tag_filters=self_host_codegen4,-lean_replay",
         "Stage 2 builder differentials": "--test_tag_filters=stage2_builder,-lean_replay",
         "Stage 2 gate tests": "--test_tag_filters=stage2_gate,-stage2_runner,-lean_replay",
         "Stage 2 runner tests": "--test_tag_filters=stage2_runner,-lean_replay",
@@ -403,7 +407,16 @@ def _linux_check_budgets_fit_a_github_runner(h):
     _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests", everything)
     self_host = command("Self-host differentials")
     _contains("--build_tests_only", self_host)
-    _contains("--test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-lean_replay", self_host)
+    _contains("--test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-self_host_part5,-self_host_part6,-lean_replay", self_host)
+    # 2026-12-09: on a GitHub runner "Self-host differentials" took 60 to 84
+    # minutes and "Self-host differentials 2" 86 (#6803), so a part of each
+    # runs as a check of its own. Part 4 is the nightly.
+    part5 = command("Self-host differentials 5")
+    _contains("--build_tests_only", part5)
+    _contains("--test_tag_filters=self_host_part5,-lean_replay", part5)
+    part6 = command("Self-host differentials 6")
+    _contains("--build_tests_only", part6)
+    _contains("--test_tag_filters=self_host_part6,-lean_replay", part6)
     # #1882: the non-codegen differentials neared the hour on one runner.
     part2 = command("Self-host differentials 2")
     _contains("--build_tests_only", part2)
@@ -417,12 +430,20 @@ def _linux_check_budgets_fit_a_github_runner(h):
     _require("Self-host differentials 4" not in jobs)
     codegen = command("Self-host codegen differentials")
     _contains("--build_tests_only", codegen)
-    _contains("--test_tag_filters=self_host_codegen,-self_host_codegen2,-lean_replay", codegen)
+    _contains("--test_tag_filters=self_host_codegen,-self_host_codegen2,-self_host_codegen3,-self_host_codegen4,-lean_replay", codegen)
     # 2026-12-08: the one codegen check took 3397 s and was cut off at the hour
     # (#6691), so half of it runs in a second check.
     codegen2 = command("Self-host codegen differentials 2")
     _contains("--build_tests_only", codegen2)
     _contains("--test_tag_filters=self_host_codegen2,-lean_replay", codegen2)
+    # #6803: the checks took 59 to 88 minutes on a runner, so the swap
+    # crate's codegen_ tests and the native_walk ones run as two more.
+    codegen3 = command("Self-host codegen differentials 3")
+    _contains("--build_tests_only", codegen3)
+    _contains("--test_tag_filters=self_host_codegen3,-lean_replay", codegen3)
+    codegen4 = command("Self-host codegen differentials 4")
+    _contains("--build_tests_only", codegen4)
+    _contains("--test_tag_filters=self_host_codegen4,-lean_replay", codegen4)
     # The Stage 2 builder differential alone ran past 50 minutes in "Test all
     # targets"; its shards run on a runner of their own.
     stage2 = command("Stage 2 builder differentials")
@@ -446,12 +467,15 @@ def _linux_check_budgets_fit_a_github_runner(h):
     hybrid = command("Hybrid driver tests")
     _contains("--build_tests_only", hybrid)
     _contains("--test_tag_filters=hybrid_tests,-lean_replay", hybrid)
+    # #6803: with four actions at once the check lost its runner after about
+    # an hour, as "Test all targets" did, so it builds two at a time too.
+    _contains("--config=gha_all", hybrid)
     # Building GTK 4 from source was the tail of "Test all targets" (#5809): its
     # crate runs as its own check and the main check leaves it out.
     aura_gtk = command("Aura GTK tests")
     _contains("//crates/vesper-aura-gtk/...", aura_gtk)
     _contains("-//crates/vesper-aura-gtk/...", everything)
-    for name in ("Self-host differentials", "Self-host differentials 2", "Self-host differentials 3", "Self-host codegen differentials", "Self-host codegen differentials 2", "Stage 2 builder differentials", "Stage 2 gate tests", "Stage 2 runner tests", "Stage 2 executable test", "Hybrid driver tests", "Aura GTK tests"):
+    for name in ("Self-host differentials", "Self-host differentials 2", "Self-host differentials 3", "Self-host differentials 5", "Self-host differentials 6", "Self-host codegen differentials", "Self-host codegen differentials 2", "Self-host codegen differentials 3", "Self-host codegen differentials 4", "Stage 2 builder differentials", "Stage 2 gate tests", "Stage 2 runner tests", "Stage 2 executable test", "Hybrid driver tests", "Aura GTK tests"):
         # Per-target times, to balance the split on.
         _contains("--test_summary=short", command(name))
         _contains("--config=ci_opt", command(name).split())
@@ -475,6 +499,14 @@ def _linux_check_budgets_fit_a_github_runner(h):
     _contains('"self_host_codegen"', defs)
     _contains('"self_host_codegen2"', defs)
     _contains("_SELF_HOST_CODEGEN2 = (", defs)
+    _contains('"self_host_codegen3"', defs)
+    _contains("_SELF_HOST_CODEGEN3 = (", defs)
+    _contains('"self_host_codegen4"', defs)
+    _contains("_SELF_HOST_CODEGEN4 = (", defs)
+    _contains('"self_host_part5"', defs)
+    _contains("_SELF_HOST_PART5 = (", defs)
+    _contains('"self_host_part6"', defs)
+    _contains("_SELF_HOST_PART6 = (", defs)
     _contains('"self_host_part2"', defs)
     _contains("_SELF_HOST_PART2 = (", defs)
     _contains('"self_host_part3"', defs)
@@ -508,9 +540,9 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
     job = gate["jobs"]["gate"]
     _contains("github.event.context != 'CI gate'", job["if"])
     tools, aspect, post = job["steps"]
-    # Main's task code runs; a legacy commit only supplies buildbuddy.yaml as data
-    # (an empty list now, #6781: no BuildBuddy action runs any check).
-    _equal(h.yaml("buildbuddy.yaml")["actions"], [])
+    # Main's task code runs; a legacy commit only supplies buildbuddy.yaml as
+    # data. Main has no such file since #6803: no BuildBuddy action runs any
+    # check (#6781), and a commit without it expects none.
     _equal(tools["with"]["ref"], "${{ github.workflow_sha }}")
     _equal(post["run"], "aspect ci gate")
     _contains("github.event.workflow_run.head_sha", post["env"]["SHA"])

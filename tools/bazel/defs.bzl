@@ -79,15 +79,36 @@ _SELF_HOST_CODEGEN = (
 # summed to 6700 s, three at a time) and was cut off at the hour on #6661, with
 # self_host_native_walk (760 s) alone at the end. The prefixes below sum to
 # about 3300 s of test time, `codegen_` alone to 3200 s.
+#
+# On a GitHub runner (#6781) each check took 59 to 88 minutes, so the codegen
+# differentials run as four checks of about 1700 to 2900 s of tests each:
+# `native_walk` and `walk_state` (2350 s) moved to "Self-host codegen
+# differentials 4" (tag `self_host_codegen4`), and the `codegen_` tests of
+# _SELF_HOST_SWAP_PACKAGE (2850 s) to "Self-host codegen differentials 3"
+# (tag `self_host_codegen3`). The `codegen_` tests of the root package (1850 s)
+# stay in the first check, the prefixes below (1700 s) in the second.
 _SELF_HOST_CODEGEN2 = (
     "bounds_hoist",
     "ebpf_backend",
     "ffi_",
     "freestanding",
-    "native_walk",
-    "walk_state",
     "wasm_backend",
 )
+
+# Name prefixes, after `self_host_`, of the codegen differentials that run as
+# "Self-host codegen differentials 4" (tag `self_host_codegen4`).
+_SELF_HOST_CODEGEN4 = (
+    "native_walk",
+    "walk_state",
+)
+
+# Name prefixes, after `self_host_`, of the codegen differentials of
+# _SELF_HOST_SWAP_PACKAGE that run as "Self-host codegen differentials 3" (tag
+# `self_host_codegen3`); the root package has tests of the same prefix.
+_SELF_HOST_CODEGEN3 = (
+    "codegen_",
+)
+_SELF_HOST_SWAP_PACKAGE = "crates/vesper-codegen-swap-test"
 
 # Name prefixes, after `self_host_`, of the non-codegen differentials that
 # BuildBuddy runs as "Self-host differentials 2" (tag `self_host_part2`): on
@@ -103,6 +124,32 @@ _SELF_HOST_CODEGEN2 = (
 _SELF_HOST_PART2 = (
     "backend_checks",
     "check",
+)
+
+# Name prefixes, after `self_host_`, of the differentials that run as
+# "Self-host differentials 6" (tag `self_host_part6`), checked before
+# _SELF_HOST_PART2. On a GitHub runner (#6781) "Self-host differentials 2" took
+# 86 minutes: its 23 tests summed to 3700 s and ran one at a time under
+# --config=gha. These (check_pact 747 s, check_effects 390 s, check_data 267 s,
+# the fip and checked_ ones 570 s) sum to about 2000 s, the rest to 1700 s.
+# Numbered 6 because "Self-host differentials 4" is the nightly part4.
+_SELF_HOST_PART6 = (
+    "check_data",
+    "check_effects",
+    "check_fip",
+    "check_pact",
+    "checked_",
+)
+
+# Name prefixes, after `self_host_`, of the differentials that run as
+# "Self-host differentials 5" (tag `self_host_part5`), checked after the other
+# parts. On a GitHub runner (#6781) "Self-host differentials" took 60 to 84
+# minutes: its tests summed to 4200 s. These (lsp_ 730 s, native_ 780 s,
+# place_ir 560 s) sum to about 2000 s, the rest to 2300 s.
+_SELF_HOST_PART5 = (
+    "lsp_",
+    "native_",
+    "place_ir",
 )
 
 # Name prefixes, after `self_host_`, of the non-codegen differentials that
@@ -411,22 +458,39 @@ def vesper_crate(
         # and run as "Self-host differentials 2", those in _SELF_HOST_PART4 get
         # `self_host_part4` and run nightly (self-host-scheduled.yml), those in
         # _SELF_HOST_PART3 get `self_host_part3` and run as "Self-host
-        # differentials 3"; the rest run as "Self-host differentials".
+        # differentials 3"; the rest run as "Self-host differentials". The
+        # codegen tests of _SELF_HOST_CODEGEN2, _SELF_HOST_CODEGEN4 and
+        # _SELF_HOST_SWAP_PACKAGE get `self_host_codegen2`, `self_host_codegen4`
+        # and `self_host_codegen3` too, and _SELF_HOST_PART6 and
+        # _SELF_HOST_PART5 `self_host_part6` and `self_host_part5` (checks
+        # "Self-host codegen differentials 2" to "4" and "Self-host
+        # differentials 6" and "5").
         test_name = label.split("/")[-1]
         self_host = ["self_host"] if test_name.startswith("self_host_") else []
         label_tags = test_tags.get(label, []) + ([] if self_host else all_test_tags)
         reservation = _SELF_HOST_MEMORY
-        if self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN):
+        suffix = test_name[len("self_host_"):]
+        if self_host and suffix.startswith(_SELF_HOST_CODEGEN):
             self_host.append("self_host_codegen")
-            if test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN2):
+            if suffix.startswith(_SELF_HOST_CODEGEN4):
+                self_host.append("self_host_codegen4")
+            elif suffix.startswith(_SELF_HOST_CODEGEN2):
                 self_host.append("self_host_codegen2")
-        elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART2):
+            elif suffix.startswith(_SELF_HOST_CODEGEN3) and native.package_name() == _SELF_HOST_SWAP_PACKAGE:
+                self_host.append("self_host_codegen3")
+        elif self_host and suffix.startswith(_SELF_HOST_PART6):
+            self_host.append("self_host_part6")
+            reservation = _SELF_HOST_MEMORY_RAISED
+        elif self_host and suffix.startswith(_SELF_HOST_PART2):
             self_host.append("self_host_part2")
             reservation = _SELF_HOST_MEMORY_RAISED
-        elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART4):
+        elif self_host and suffix.startswith(_SELF_HOST_PART4):
             self_host.append("self_host_part4")
-        elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART3):
+        elif self_host and suffix.startswith(_SELF_HOST_PART3):
             self_host.append("self_host_part3")
+        elif self_host and suffix.startswith(_SELF_HOST_PART5):
+            self_host.append("self_host_part5")
+            reservation = _SELF_HOST_MEMORY_RAISED
         elif self_host:
             reservation = _SELF_HOST_MEMORY_RAISED
         if self_host and not [tag for tag in label_tags if tag.startswith("resources:memory:")]:

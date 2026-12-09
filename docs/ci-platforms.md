@@ -210,14 +210,23 @@ BuildBuddy's one-hour limit (#1519), the codegen swap point and backend
 differentials (also tagged `self_host_codegen`, by the name prefixes in
 `_SELF_HOST_CODEGEN`) run as the `Self-host codegen differentials` check (the ones in
 `_SELF_HOST_CODEGEN2`, tagged `self_host_codegen2`, as `Self-host codegen
-differentials 2`, since one check took 3397 s on 2026-12-08),
+differentials 2`, since one check took 3397 s on 2026-12-08; on a GitHub
+runner the checks took 59 to 88 minutes (#6803), so `native_walk*` and
+`walk_state` (`_SELF_HOST_CODEGEN4`, tag `self_host_codegen4`) run as `Self-host
+codegen differentials 4` and the `codegen_*` tests of
+`crates/vesper-codegen-swap-test` (`_SELF_HOST_CODEGEN3`, tag
+`self_host_codegen3`) as `Self-host codegen differentials 3`),
 those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 `Self-host differentials 2` (#1882), those tagged `self_host_part3` (the
 `ir_*`, proof, verify, Lean extraction and Stage 2 input differentials, by the
 prefixes in `_SELF_HOST_PART3`) as `Self-host differentials 3`, except
 `self_host_proof_lens` (tagged `self_host_part4`, by `_SELF_HOST_PART4`), which
-runs nightly in `self-host-scheduled.yml` (it outgrew an hour of its own, even with eight shards, on 2026-12-07; no BuildBuddy check runs it), and the rest as
-`Self-host differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
+runs nightly in `self-host-scheduled.yml` (it outgrew an hour of its own, even with eight shards, on 2026-12-07; no BuildBuddy check runs it), `check_pact`, `check_effects`,
+`check_data`, `check_fip` and `checked_*` (tagged `self_host_part6`, by
+`_SELF_HOST_PART6`) as `Self-host differentials 6`, the `lsp_*`, `native_*` and
+`place_ir*` ones (tagged `self_host_part5`, by `_SELF_HOST_PART5`) as
+`Self-host differentials 5` (part 4 is the nightly, so the numbers skip it), and
+the rest as `Self-host differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
 `crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
 wait for the `hybrid_driver` compile and were the tail that took `Test all
 targets` past the hour (#5809). `crates/vesper-aura-gtk` runs as `Aura GTK
@@ -225,8 +234,8 @@ tests`: Bazel builds GTK 4 from source for it, which was 25 minutes of tail
 after every other test of `Test all targets` had finished, so that check leaves
 the crate out. The self-host checks print every
 target's time (`--test_summary=short`); rebalance the four non-codegen checks
-by moving prefixes between `_SELF_HOST_PART2`, `_SELF_HOST_PART3` and
-`_SELF_HOST_PART4`. The Stage 2 port builder
+by moving prefixes between `_SELF_HOST_PART2`, `_SELF_HOST_PART3`,
+`_SELF_HOST_PART4`, `_SELF_HOST_PART5` and `_SELF_HOST_PART6`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
 minutes, so its six shards run as `Stage 2 builder differentials` and
 `Test all targets` leaves them out (#5809). That check skips `hybrid_driver`
