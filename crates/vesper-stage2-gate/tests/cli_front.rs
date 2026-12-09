@@ -162,11 +162,12 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
 /// cases), and 12357 measured once wide literals, region rewinds and open-row
 /// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
-/// 12368 once element views do (`emit --emit lean` 1024), and 12550 since `lint`
-/// of a standalone file answers when the analysis finds nothing but the field
-/// shorthand lint (#6616: 248 of the 1,074 cases), and 15199 since `forge`
-/// answers the input stages and the strict macro parse (#6623: 2,580 of the
-/// 4,296 corpus cases, with every `forge` option case).
+/// 12368 once element views do (`emit --emit lean` 1024), 12413 once an
+/// element of a sequence or slice place is lent `inout` (#6699), and 12550
+/// since `lint` of a standalone file answers when the analysis finds nothing
+/// but the field shorthand lint (#6616: 248 of the 1,074 cases), and 15199
+/// since `forge` answers the input stages and the strict macro parse (#6623:
+/// 2,580 of the 4,296 corpus cases, with every `forge` option case).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default

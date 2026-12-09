@@ -6783,21 +6783,26 @@ fn array_len_call(inout ck: Ck, callee: Ex) -> bool {
     true
 }
 
-// `Checker::boxed_element_place` for an `inout` lend: a boxed object
-// (§7.3) element `s[i]` of a place, lent to an object parameter (a vtable
-// stub's receiver `$Self` or a `dyn` parameter).
+// `Checker::boxed_element_place` for an `inout` lend: an element `s[i]` of
+// a sequence or slice place. A boxed object (§7.3) element is lent only to
+// an object parameter (a vtable stub's receiver `$Self` or a `dyn`
+// parameter); any other element is lent in place.
 fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
     let arg_ex = ck.ex(arg);
     let base_ty = peek_type(inout ck, arg_ex.x);
     if ck.skip || !is_seq_or_slice(in ck, base_ty) {
         return false;
     }
-    if boxed_object(in ck, seq_elem(in ck, base_ty)) == NONE32 {
-        return false;
-    }
+    let elem_ty = seq_elem(in ck, base_ty);
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if place_of(in ck, arg_ex.x, inout path) == NONE32 {
         return false;
+    }
+    if boxed_object(in ck, elem_ty) == NONE32 {
+        // Any other element of a sequence or slice place is lent `inout`
+        // in place (`Place::element`): the call borrows that element of
+        // the sequence. An element of unknown type is not.
+        return elem_ty != ck.ctx.types.infer;
     }
     let param_node = ck.ctx.types.node(param.ty);
     if param_node.kind != TyKind::Named || param_node.n != 0 {
@@ -7233,9 +7238,12 @@ fn apply_args(
                 ck.skip = true;
                 return hole;
             }
-            // `boxed_element_place`: the boxed object element of a place
-            // is lent in place (`Place::element`).
+            // `boxed_element_place`: the element of a place is lent in
+            // place (`Place::element`), borrowing the sequence `inout`.
             place = 0;
+            let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let root = place_of(in ck, arg_ex.x, inout base_path);
+            mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
         }
         if param.pass == P_INOUT && place == NONE32 {
             error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
