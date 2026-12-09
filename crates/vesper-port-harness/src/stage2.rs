@@ -1031,7 +1031,6 @@ pub fn link_executable(
 /// The `-L` directories and library arguments `vesper build` gives a native
 /// linker for `plan` (before the closing `-lm`); `macos` says the host's
 /// linker links a static library as `-l<name>`.
-#[cfg(any(not(windows), test))]
 pub fn unix_libraries(
     command: &mut Command,
     plan: &[ExeLinkInput],
