@@ -1535,6 +1535,22 @@ fn refused_generators_keep_the_inferred_item_type() {
     }
 }
 
+/// A constant's unary `-` or `~` initializer is replaced by its folded
+/// literal only under a signed result type, as Rust's `computed_constant`
+/// does (#6745).
+#[test]
+fn unsigned_constant_unary_initializers_match_rust_parse() {
+    for source in [
+        "const A: u64 = ~4;\n",
+        "const A: u64 =~ 4;\nconst B: u64 = - 0;\n",
+        "const A: i64 = ~4;\nconst B: i64 = -4;\nconst C: i32 = ~ 1;\n",
+        "const A: u8 = ~1;\nconst B: usize = ~0;\nconst C: i128 = ~3;\n",
+        "const A: bool = !true;\nconst B: u32 = ~A_MASK;\nconst A_MASK: u32 = 1;\n",
+    ] {
+        assert_eq!(compare(source), None, "{source}");
+    }
+}
+
 #[test]
 fn bitwise_compound_assignments_match_rust_parse() {
     assert_eq!(
