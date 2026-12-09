@@ -5777,6 +5777,47 @@ fn unhandled_failure_effects_match_rust() {
     }
 }
 
+/// Failing operators in a function that declares `Fail` of another error:
+/// Rust reports the lexical capability mismatch (E0400), not E0401.
+const FAIL_ARGUMENT_SOURCES: &[&str] = &[
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[RuntimeError]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[RuntimeError]] { a + b }",
+    "fn d(a: i64) -> i64 eff [Fail[RuntimeError]] { -a }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[RuntimeError]] { a % b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a + b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ParseError]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ParseError]] { wrapping_add(a, b) }",
+    "fn d(a: i64, b: i64, c: i64) -> i64 eff [Fail[RuntimeError]] { (a + b) / c }",
+];
+
+/// How many of `FAIL_ARGUMENT_SOURCES` answer with Rust's exact rows.
+const FAIL_ARGUMENT_MIN_MATCHED: usize = 6;
+
+#[test]
+fn operators_under_other_fail_arguments_match_rust_or_decline() {
+    let mut matched = 0;
+    for source in FAIL_ARGUMENT_SOURCES {
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if rows.is_empty() {
+            assert!(
+                matches!(answer, Answer::Declined(_)),
+                "{answer:?} for {source}"
+            );
+        } else if answer == Answer::Rows(rows_of(&rows)) {
+            matched += 1;
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)),
+                "{answer:?} for {source}: {rows:?}"
+            );
+        }
+    }
+    assert!(matched >= FAIL_ARGUMENT_MIN_MATCHED, "{matched} matched");
+}
+
 /// Overlapping canonical impls (PACT0102, E0605 from the Pact session) and
 /// near misses: each must match Rust's rows or decline.
 const OVERLAP_SOURCES: &[&str] = &[

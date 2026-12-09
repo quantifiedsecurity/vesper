@@ -36,6 +36,8 @@ const NEWLINE: u8 = 10;
 // to exprs.ves).
 const FAIL_NAME: Str = "Fail";
 const UNHANDLED_FAIL: Str = "E0401 unhandled effect 'Fail'; add it to the effect row or install a lexical handler";
+const MISMATCH_PLAIN: Str = "E0400 effect '$n' type arguments do not match its lexical capability";
+const MISMATCH_FAIL: Str = "E0400 effect 'Fail' type arguments do not match its lexical capability";
 const RUNTIME_ERROR: Str = "RuntimeError";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 // `Fail[E]` takes one type argument.
@@ -433,15 +435,7 @@ fn mismatch(inout ck: Ck, request: Inst, call: Ex) {
     if ck.dead != 0 {
         return;
     }
-    fail(
-        inout ck,
-        "E0400 effect '$n' type arguments do not match its lexical capability",
-        w(request.name),
-        0,
-        0,
-        call.start,
-        call.end
-    );
+    fail(inout ck, MISMATCH_PLAIN, w(request.name), 0, 0, call.start, call.end);
 }
 
 // Rust's E0401 at the call `call`: the checked function's closed row holds
@@ -546,6 +540,9 @@ copy struct FailingOp {
     start: u64,
     end: u64,
     overflow: bool,
+    // The function declares `Fail` of another error: Rust's lexical
+    // capability mismatch (E0400), not an unhandled effect (E0401).
+    mismatch: bool,
 }
 
 // Whether `a` comes before `b` in the order Rust's walk reports them:
@@ -559,6 +556,32 @@ fn op_first(a: FailingOp, b: FailingOp) -> bool {
         return a.start > b.start;
     }
     ! a.overflow && b.overflow
+}
+
+// Whether the function declares `Fail` of a closed error other than `error`:
+// a request for `Fail[error]` resolves to that capability and Rust reports
+// E0400 (its arguments do not match), not E0401.
+fn fail_mismatch(inout ck: Ck, in error: Str) -> bool {
+    let fail_sym = ck.ctx.names.lookup(in FAIL_NAME.as_bytes());
+    if fail_sym == NO_NAME {
+        return false;
+    }
+    let error_sym = ck.ctx.names.lookup(in error.as_bytes());
+    let sig = ck.fsig(ck.current);
+    let mut d = Inst { name: NO_NAME, label: 0, arg_start: 0, arg_count: 0 };
+    let mut found = false;
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if inst.name == fail_sym {
+            d = inst;
+            found = true;
+        }
+    }
+    if !found || d.arg_count != FAIL_ARGS {
+        return false;
+    }
+    let node = ck.ctx.types.node(u32_at(in ck.inst_args, w(d.arg_start)));
+    node.kind == TyKind::Named && node.n == 0 && node.name != error_sym
 }
 
 // The unhandled failing operations among `rows` (start and end pairs of the
@@ -577,12 +600,13 @@ fn collect_ops(
     if rows.len() == 0 || declares_fail(inout ck, error) {
         return;
     }
+    let mismatch = fail_mismatch(inout ck, error);
     for i in 0..rows.len() >> SPAN_SHIFT {
         let record = wrapping_mul(i, SPAN_WIDTH);
         let start = u64_at(in rows, add(record, SPAN_START));
         let end = u64_at(in rows, add(record, SPAN_END));
         if !followed(in ck, start, end) {
-            ops.push(FailingOp { start: start, end: end, overflow: overflow });
+            ops.push(FailingOp { start: start, end: end, overflow: overflow, mismatch: mismatch });
         }
     }
 }
@@ -613,7 +637,12 @@ pub fn failure_here(inout ck: Ck, ex: Ex) {
             && !declares_fail(inout ck, error)
             && !followed(in ck, ex.start, ex.end)
         {
-            report_error(inout ck, UNHANDLED_FAIL, ex.start, ex.end);
+            let message = if fail_mismatch(inout ck, error) {
+                MISMATCH_FAIL
+            } else {
+                UNHANDLED_FAIL
+            };
+            report_error(inout ck, message, ex.start, ex.end);
         }
     }
 }
@@ -657,8 +686,14 @@ pub fn failure_rows(inout ck: Ck, in partial: ChunkSeq[u64], in overflow: ChunkS
                 continue;
             }
             match ops.try_get(i) {
-                Option::Some(op) =>
-                    fail(inout ck, UNHANDLED_PLAIN, w(fail_name), 0, 0, op.start, op.end),
+                Option::Some(op) => {
+                    let message = if op.mismatch {
+                        MISMATCH_PLAIN
+                    } else {
+                        UNHANDLED_PLAIN
+                    };
+                    fail(inout ck, message, w(fail_name), 0, 0, op.start, op.end);
+                },
                 Option::None => {},
             }
         }
