@@ -25,10 +25,11 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHARED_WRITE,
-    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, iterated_place, lent_iter,
-    linear_function, linear_proof, loop_place_touched, marked, mode_at, names_inside, names_method,
-    place_root, row_spans, seq_place_iter, span_count, span_end, span_start, streams_iter
+    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_PLACE, FINDING_MOVED, FINDING_NESTED_LOAN,
+    FINDING_SHARED_WRITE, FailUnwind, builtin_receiver, copy_slice_iter, ex_type, iterated_place,
+    lent_iter, linear_function, linear_proof, loop_place_touched, marked, mode_at, names_inside,
+    names_method, place_root, row_spans, seq_place_iter, span_count, span_end, span_start,
+    streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -88,7 +89,18 @@ const ROW_FUNCTION: u8 = 70;
 copy struct Write {
     root: u32,
     start: u64,
-    end: u64
+    end: u64,
+    // A move of the place, not a write or an `inout` loan.
+    moved: bool
+}
+
+// A sequence name a `for` iterates in place, whose body names it.
+copy struct LoopPlace {
+    root: u32,
+    iter_start: u64,
+    iter_end: u64,
+    body_start: u64,
+    body_end: u64
 }
 
 fn arg_at(in ck: Ck, i: u64) -> Arg {
@@ -809,7 +821,7 @@ fn call_conflicts(
         }
         if pass == P_INOUT {
             let root = place_root(in ck, callee.x);
-            writes.push(Write { root: root, start: ex.start, end: ex.end });
+            writes.push(Write { root: root, start: ex.start, end: ex.end, moved: false });
             if root != NONE32 {
                 let receiver = ck.ex(callee.x);
                 for i in 0..widen_u64(ex.n) {
@@ -858,7 +870,7 @@ fn call_conflicts(
                 root = place_root(in ck, view.x);
             }
         }
-        writes.push(Write { root: root, start: a.start, end: a.end });
+        writes.push(Write { root: root, start: a.start, end: a.end, moved: false });
         if root == NONE32 {
             continue;
         }
@@ -1045,6 +1057,104 @@ fn nested_loan(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool 
         use_start: one.start,
         use_end: one.end
     });
+    true
+}
+
+// Whether `ty` is a `ChunkSeq`.
+fn is_chunk_seq(inout ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == ck.ctx.world.k.chunk_seq
+}
+
+// Whether the name `idx` is (part of) the target of an assignment.
+fn in_assign_target(in ck: Ck, idx: u32) -> bool {
+    let name = ck.ex(idx);
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if (ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE) {
+            let target = ck.ex(ex.x);
+            if name.start >= target.start && name.end <= target.end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The writes, `inout` loans and moves of a sequence in the body of the
+// `for` that iterates it (E0301 each, at the name). Other mentions must be
+// reads; a move, an assignment or a mention not known to read declines.
+fn loop_place_findings(
+    inout ck: Ck,
+    in place: LoopPlace,
+    in writes: ChunkSeq[Write],
+    in borrowed: ChunkSeq[u8],
+    inout found: ChunkSeq[FailUnwind]
+) -> bool {
+    let mut covered: ChunkSeq[Write] = ChunkSeq::new[Write]();
+    for i in 0..writes.len() {
+        let wr = match writes.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if wr.root != place.root || wr.start < place.body_start || wr.end > place.body_end {
+            continue;
+        }
+        if wr.moved {
+            return false;
+        }
+        covered.push(wr);
+    }
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ck.exs.len() {
+        let name = ck.ex(wrapping_u32(i));
+        if name.kind != E_NAME
+            || name.y != 0
+            || name.x != place.root
+            || name.start < place.body_start
+            || name.end > place.body_end
+        {
+            continue;
+        }
+        let mut write = false;
+        for k in 0..covered.len() {
+            let wr = match covered.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if name.start >= wr.start && name.end <= wr.end {
+                write = true;
+            }
+        }
+        if write {
+            spans.push(name.start);
+            spans.push(name.end);
+            continue;
+        }
+        if in_assign_target(in ck, wrapping_u32(i)) || !marked(in borrowed, wrapping_u32(i)) {
+            return false;
+        }
+    }
+    let mut at: u64 = 0;
+    while at < spans.len() {
+        let start = spans.try_get(at).unwrap_or(NONE64);
+        let end = spans.try_get(wrapping_add(at, 1)).unwrap_or(NONE64);
+        found.push(FailUnwind {
+            kind: FINDING_LOOP_PLACE,
+            effect: NONE32,
+            start: start,
+            end: end,
+            name: place.root,
+            binding_start: place.iter_start,
+            binding_end: place.iter_end,
+            use_start: place.iter_start,
+            use_end: place.iter_end
+        });
+        at = wrapping_add(at, 2);
+    }
     true
 }
 
@@ -1724,6 +1834,7 @@ pub fn maybe_ownership_error(
         }
     }
     let mut writes: ChunkSeq[Write] = ChunkSeq::new[Write]();
+    let mut loop_places: ChunkSeq[LoopPlace] = ChunkSeq::new[LoopPlace]();
     // Moves of affine values that conflict with a later use: reported as
     // E0303 once every borrow and callee is marked.
     let mut deferred: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1765,7 +1876,12 @@ pub fn maybe_ownership_error(
             if ex.kind != E_ASSIGN
                 || !shared_write(inout ck, in user, in spans, wrapping_u32(i), ex, inout found)
             {
-                writes.push(Write { root: place_root(in ck, ex.x), start: ex.start, end: ex.end });
+                writes.push(Write {
+                    root: place_root(in ck, ex.x),
+                    start: ex.start,
+                    end: ex.end,
+                    moved: false
+                });
             }
         } else if ex.kind == E_BINARY && ex.y >= B_EQ && ex.y <= B_GE {
             // `Checker::string_comparison`: both operands of a comparison with a
@@ -1793,7 +1909,19 @@ pub fn maybe_ownership_error(
             if seq_place_iter(inout ck, ex.x) {
                 let body = ck.ex(ex.z);
                 if loop_place_touched(in ck, iterated_place(in ck, ex.x), body.start, body.end) {
-                    return OWNERSHIP_LOOP_PLACE;
+                    // A `ChunkSeq` name is classified once every write and
+                    // borrow is known; any other place declines.
+                    let iter = ck.ex(ex.x);
+                    if iter.kind != E_NAME || !is_chunk_seq(inout ck, ex_type(in ck, ex.x)) {
+                        return OWNERSHIP_LOOP_PLACE;
+                    }
+                    loop_places.push(LoopPlace {
+                        root: iter.x,
+                        iter_start: iter.start,
+                        iter_end: iter.end,
+                        body_start: body.start,
+                        body_end: body.end
+                    });
                 }
             }
             mark(inout borrowed, ex.x);
@@ -1904,7 +2032,31 @@ pub fn maybe_ownership_error(
         // linear proof above or of `affine_findings`.
         let proven = borrowed_param(inout ck, in user, in spans, ex.start, root, false, false);
         if !matched && !proven {
-            writes.push(Write { root: root, start: ex.start, end: ex.end });
+            writes.push(Write { root: root, start: ex.start, end: ex.end, moved: true });
+        }
+    }
+    for i in 0..loop_places.len() {
+        let place = match loop_places.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        // Loops over one sequence inside each other: Rust names one of
+        // them, which is not modelled.
+        for j in 0..loop_places.len() {
+            let other = match loop_places.try_get(j) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if j != i
+                && other.root == place.root
+                && other.iter_start >= place.body_start
+                && other.iter_end <= place.body_end
+            {
+                return OWNERSHIP_LOOP_PLACE;
+            }
+        }
+        if !loop_place_findings(inout ck, in place, in writes, in borrowed, inout found) {
+            return OWNERSHIP_LOOP_PLACE;
         }
     }
     // `inout` writes of shared parameters (E0307) and of places an

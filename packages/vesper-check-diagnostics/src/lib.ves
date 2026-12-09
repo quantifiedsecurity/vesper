@@ -90,9 +90,9 @@ use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
-    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHADOW,
-    FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count,
-    span_end, span_start, wrapping_intrinsic
+    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MOVED, FINDING_NESTED_LOAN,
+    FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index,
+    push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -215,6 +215,9 @@ const LOAN_ACTIVE_MIDDLE: Str = "' conflicts with active argument loan '";
 const LOAN_ACTIVE_ORIGIN: Str = "conflicting argument access requested here";
 const LOAN_ACTIVE_BINDING: Str = "accessed binding introduced here";
 const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
+const LOOP_PLACE_MIDDLE: Str = "' conflicts with the 'for' loop that iterates '";
+const LOOP_PLACE_ORIGIN: Str = "this loop reads the elements of the place";
+const LOOP_PLACE_HELP: Str = "A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
@@ -1700,6 +1703,32 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     report_active_loan(inout d, in ck, unwind);
 }
 
+// The row for a write, `inout` loan or move of a sequence in the body of the
+// `for` loop that iterates it (`use_start..use_end` is the iterable).
+fn report_loop_place(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in LOAN_ACTIVE_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout text);
+    text.extend(in LOOP_PLACE_MIDDLE.as_bytes());
+    ck.ctx.names.write(unwind.name, inout text);
+    text.extend(in NAME_QUOTE.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in text.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (origin_a, origin_b) = add_text(inout d, in LOOP_PLACE_ORIGIN.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in LOOP_PLACE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // The row for an access that conflicts with an active argument loan.
 fn report_active_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut active = ChunkSeq::new[u8]();
@@ -2056,6 +2085,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     }
     if unwind.kind == FINDING_NESTED_LOAN {
         report_active_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_LOOP_PLACE {
+        report_loop_place(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {

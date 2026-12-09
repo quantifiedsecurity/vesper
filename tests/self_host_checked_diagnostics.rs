@@ -515,15 +515,14 @@ fn shared_slice_loops_borrow_the_iterable() {
     let changes_length = "fn check(inout bytes: ChunkSeq[u8]) {
         for x in bytes { bytes.push(x); }
     }";
+    let ds = rust(changes_length).unwrap();
+    assert!(ds.iter().any(|d| d.code == "E0301"));
+    // The for-body writes of the iterated sequence answer Rust's E0301
+    // (#6760), or decline.
+    let got = vesper_fields(changes_length);
     assert!(
-        rust(changes_length)
-            .unwrap()
-            .iter()
-            .any(|d| d.code == "E0301")
-    );
-    assert_eq!(
-        vesper_fields(changes_length),
-        Err("ownership-loop-place".into())
+        got == Ok(hybrid_fields(&ds)) || got == Err("ownership-loop-place".into()),
+        "{got:?}"
     );
 }
 
@@ -6974,5 +6973,117 @@ fn reads_in_arguments_of_an_inout_call_match_rust_or_decline() {
     assert!(
         certified >= READ_IN_ARGUMENT_MIN_CERTIFIED,
         "{certified} certified"
+    );
+}
+
+const LOOP_WRITE_PRELUDE: &str = "fn grow(inout w: ChunkSeq[u64]) { w.push(1); }
+fn eat(sink w: ChunkSeq[u64]) -> u64 { widen_u64(w.len()) }
+fn fresh() -> ChunkSeq[u64] { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); v }
+";
+
+/// A `for` over a `ChunkSeq` name whose body writes, lends `inout` or moves
+/// it is Rust's E0301 (one row per access); reads are fine. `true` sources
+/// are valid; the others must match Rust or decline, never certify.
+const LOOP_WRITE_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f() -> u64 { let v = fresh(); let mut t: u64 = 0; for x in v { t = wrapping_add(t, wrapping_add(x, widen_u64(v.len()))); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let v = fresh(); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); if v.try_get(0).unwrap_or(0) == 1 { t = 2; } } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v { v.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f(inout v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { v.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v { grow(inout v); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v { v = fresh(); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v { v.push(x); v.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v { t = wrapping_add(t, widen_u64(v.len())); v.push(x); } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v { if x == 1 { v.push(x); } t = x; } t }",
+        false,
+    ),
+    (
+        "fn f(sink v: ChunkSeq[u64]) -> u64 { let mut v = v; let mut t: u64 = 0; for x in v { v.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let v = fresh(); let mut t: u64 = 0; for x in v { t = eat(sink v); } t }",
+        false,
+    ),
+    (
+        "fn f(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { v.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v { for y in v { v.push(y); } t = x; } t }",
+        false,
+    ),
+];
+
+/// The valid sources of [`LOOP_WRITE_SOURCES`] and how many answer Rust's rows.
+const MIN_LOOP_WRITE_CERTIFIED: usize = 2;
+const MIN_LOOP_WRITE_MATCHED: usize = 8;
+
+#[test]
+fn for_body_writes_of_the_iterated_sequence_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in LOOP_WRITE_SOURCES.iter().enumerate() {
+        let source = format!("{LOOP_WRITE_PRELUDE}{body}");
+        let name = format!("loop write {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("loop write sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LOOP_WRITE_CERTIFIED,
+        "{certified} certified"
+    );
+    assert!(
+        tally.matched >= MIN_LOOP_WRITE_MATCHED,
+        "{} match",
+        tally.matched
     );
 }
