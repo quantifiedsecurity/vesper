@@ -339,6 +339,31 @@ fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
 /// At least this many call-mode cases answer as the shipped compiler does and
 /// change their source (a decline is not counted).
 const MIN_CALL_MODE_REWRITES: usize = 20;
+/// At least this many of them rewrite a module of a package.
+const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 2;
+/// A package whose modules call each other with their markers missing.
+const CALL_MODE_PACKAGE_MANIFEST: &str =
+    "[package]\nname = \"@test/call-modes\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const CALL_MODE_PACKAGE_MODULES: &[(&str, &str)] = &[
+    (
+        "src/main.ves",
+        "use self::util::{bump, close, open};
+fn main() -> u64 {
+    let mut n = 0;
+    bump(n);
+    let ticket = open(21);
+    close(ticket) +% n
+}",
+    ),
+    (
+        "src/util.ves",
+        "pub linear struct Ticket { pub id: u64 }
+pub fn open(id: u64) -> Ticket { Ticket { id: id } }
+pub fn bump(inout n: u64) { n = n +% 1; }
+pub fn close(sink ticket: Ticket) -> u64 { let Ticket { id } = ticket; id }
+pub fn twice(inout n: u64) { bump(n); bump(n); }",
+    ),
+];
 /// The source a `forge` input case reads: a valid macro source, so only the
 /// input stages decide the answer.
 const FORGE_SOURCE: &str = "tests/fixtures/source_macros/keep.ves";
@@ -1287,10 +1312,115 @@ fn is_unwritable_host(answer: &Answer) -> bool {
         .contains("cannot preserve source permissions on this host")
 }
 
+/// What the Rust-free `migrate --call-modes` and the shipped compiler did
+/// with one file.
+#[derive(Default)]
+struct CallModeTally {
+    rewrites: usize,
+    handed_off: usize,
+    mismatches: usize,
+    shown: Vec<String>,
+}
+
+impl CallModeTally {
+    /// Runs both compilers on `name` (below `dir`) holding `source`,
+    /// printing or with `--write`, and counts how they compare. Both leave
+    /// the file as they found it for the next run.
+    fn case(
+        &mut self,
+        cli: &Compiler,
+        exe: &Path,
+        dir: &Path,
+        name: &str,
+        source: &str,
+        write: bool,
+    ) {
+        let mut args = vec![
+            String::from("migrate"),
+            String::from("--call-modes"),
+            name.to_owned(),
+        ];
+        if write {
+            args.push(String::from("--write"));
+        }
+        let argv: Vec<_> = std::iter::once(String::from("vesper"))
+            .chain(args.iter().cloned())
+            .collect();
+        let file = dir.join(name);
+        std::fs::write(&file, source).unwrap();
+        let ours = cli
+            .prepared
+            .answer(&argv, dir)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        let written = std::fs::read(&file).unwrap();
+        std::fs::write(&file, source).unwrap();
+        if is_migrate_hand_off(&ours) || (write && is_unwritable_host(&ours)) {
+            self.handed_off += 1;
+            return;
+        }
+        let theirs = reference(exe, &args, dir);
+        let reference_written = std::fs::read(&file).unwrap();
+        std::fs::write(&file, source).unwrap();
+        if ours == theirs && written == reference_written {
+            let changed = if write {
+                reference_written != source.as_bytes()
+            } else {
+                theirs.stdout != source.as_bytes()
+            };
+            self.rewrites += usize::from(theirs.code == 0 && changed);
+        } else {
+            self.mismatches += 1;
+            if self.shown.len() < MAX_SHOWN {
+                self.shown.push(format!(
+                    "vesper {args:?}\n=== ours\n{}=== shipped\n{}",
+                    show(&ours),
+                    show(&theirs)
+                ));
+            }
+        }
+    }
+}
+
+/// The `.ves` files below `dir`, relative to it, in path order.
+fn ves_files_below(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fixture_entries(&next) {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|x| x == "ves") {
+                let rel = path.strip_prefix(dir).unwrap_or(&path);
+                found.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Copies the package directory `from` (files only, no `target`) to `to`.
+fn copy_package(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in fixture_entries(from) {
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        if path.is_dir() {
+            if entry.file_name() != "target" {
+                copy_package(&path, &target);
+            }
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
 /// `migrate --call-modes FILE` (printing, and with `--write`) of each
-/// [`CALL_MODE_SOURCES`] source and of each corpus file with its markers
-/// removed answers as the shipped compiler does, with the same rewritten
-/// file, or hands the file off.
+/// [`CALL_MODE_SOURCES`] source, of each corpus file with its markers
+/// removed, and of the source modules of copies of the package fixtures
+/// with theirs removed answers as the shipped compiler does, with the same
+/// rewritten file, or hands the file off.
 fn check_call_modes(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
     let calls = dir.join("calls");
     std::fs::create_dir_all(&calls).unwrap();
@@ -1302,63 +1432,54 @@ fn check_call_modes(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             sources.push(stripped);
         }
     }
-    let (mut rewrites, mut handed_off, mut mismatches) = (0, 0, 0);
-    let mut shown = Vec::new();
+    let mut tally = CallModeTally::default();
     for (i, source) in sources.iter().enumerate() {
         for write in [false, true] {
             let name = format!("calls/{i}{}.ves", if write { "w" } else { "" });
-            let mut args = vec![
-                String::from("migrate"),
-                String::from("--call-modes"),
-                name.clone(),
-            ];
-            if write {
-                args.push(String::from("--write"));
-            }
-            let argv: Vec<_> = std::iter::once(String::from("vesper"))
-                .chain(args.iter().cloned())
-                .collect();
-            let file = dir.join(&name);
-            std::fs::write(&file, source).unwrap();
-            let ours = cli
-                .prepared
-                .answer(&argv, dir)
-                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
-            let written = std::fs::read(&file).unwrap();
-            std::fs::write(&file, source).unwrap();
-            if is_migrate_hand_off(&ours) || (write && is_unwritable_host(&ours)) {
-                handed_off += 1;
+            tally.case(cli, exe, dir, &name, source, write);
+        }
+    }
+    let standalone = tally.rewrites;
+    for (i, package) in package_dirs(repo).iter().enumerate() {
+        let copy = dir.join(format!("call-package-{i}"));
+        copy_package(&repo.join(package), &copy);
+        for rel in ves_files_below(&copy) {
+            let text = std::fs::read_to_string(copy.join(&rel)).unwrap_or_default();
+            let stripped = without_markers(&text);
+            if stripped == text {
                 continue;
             }
-            let theirs = reference(exe, &args, dir);
-            let reference_written = std::fs::read(&file).unwrap();
-            if ours == theirs && written == reference_written {
-                let changed = if write {
-                    reference_written != source.as_bytes()
-                } else {
-                    theirs.stdout != source.as_bytes()
-                };
-                rewrites += usize::from(theirs.code == 0 && changed);
-            } else {
-                mismatches += 1;
-                if shown.len() < MAX_SHOWN {
-                    shown.push(format!(
-                        "vesper {args:?}\n=== ours\n{}=== shipped\n{}",
-                        show(&ours),
-                        show(&theirs)
-                    ));
-                }
+            let name = format!("call-package-{i}/{rel}");
+            for write in [false, true] {
+                tally.case(cli, exe, dir, &name, &stripped, write);
             }
         }
     }
+    let handmade = dir.join("call-handmade");
+    std::fs::create_dir_all(handmade.join("src")).unwrap();
+    std::fs::write(handmade.join("Loom.toml"), CALL_MODE_PACKAGE_MANIFEST).unwrap();
+    for (rel, text) in CALL_MODE_PACKAGE_MODULES {
+        std::fs::write(handmade.join(rel), text).unwrap();
+    }
+    for (rel, text) in CALL_MODE_PACKAGE_MODULES {
+        for write in [false, true] {
+            tally.case(cli, exe, dir, &format!("call-handmade/{rel}"), text, write);
+        }
+    }
+    let in_packages = tally.rewrites - standalone;
     eprintln!(
-        "migrate --call-modes: {rewrites} rewrites match the shipped compiler, {handed_off} \
-         handed off, {mismatches} differ"
+        "migrate --call-modes: {} rewrites match the shipped compiler ({in_packages} in packages), \
+         {} handed off, {} differ",
+        tally.rewrites, tally.handed_off, tally.mismatches
     );
-    assert!(mismatches == 0, "{}", shown.join("\n"));
+    assert!(tally.mismatches == 0, "{}", tally.shown.join("\n"));
     assert!(
-        rewrites >= MIN_CALL_MODE_REWRITES,
-        "only {rewrites} call-mode cases rewrote a source"
+        standalone >= MIN_CALL_MODE_REWRITES,
+        "only {standalone} call-mode cases rewrote a source"
+    );
+    assert!(
+        in_packages >= MIN_CALL_MODE_PACKAGE_REWRITES,
+        "only {in_packages} call-mode cases rewrote a package module"
     );
 }
 

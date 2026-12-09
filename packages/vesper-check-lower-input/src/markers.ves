@@ -2,11 +2,13 @@
 // of src/check/call_markers.rs): what `vesper migrate --call-modes` writes
 // into the source. The core typing records them while it types the calls;
 // this answers them only for a source the whole check accepts.
+use @vesper/ast::{Ast};
 use @vesper/check-diagnostics::{
-    CheckedFields, MARKER_PASS, MARKER_WIDTH, checked_markers_deferred, is_clean_decline
+    CheckedFields, DeferredFields, MARKER_PASS, MARKER_WIDTH, checked_markers_deferred,
+    checked_markers_deferred_of, is_clean_decline
 };
 use @vesper/check-data::{pack_text};
-use self::{completed, post_checks_from_source};
+use self::{completed, post_checks_from_source, post_checks_of, world_after};
 
 // What `checked_markers` answers.
 pub enum MarkedSource {
@@ -72,6 +74,46 @@ pub fn checked_markers(in source: Str) -> MarkedSource {
             }
             post_markers(in source, sink markers)
         },
+    }
+}
+
+// The markers of a package's merged module `a` over its joined `source` (as
+// the Rust-free host checks a package: the checks of the merged module, then
+// the post-checks of a clean one).
+pub fn checked_markers_of(in source: Str, in a: Ast) -> MarkedSource {
+    let (deferred, markers) = checked_markers_deferred_of(in source, in a);
+    let fields = match deferred {
+        DeferredFields::Complete(fields) => fields,
+        DeferredFields::WorldPending(count, bytes, why) =>
+            world_after(in source, in a, count, sink bytes, sink why),
+        // A clean front end: the post-checks decide, as for its clean decline.
+        DeferredFields::CleanModule(_) => return post_markers_of(in source, in a, sink markers),
+    };
+    match fields {
+        CheckedFields::Fields(count, rows) => {
+            if count != 0 {
+                return MarkedSource::MarkersRejected(first_rejection(in rows.as_slice()));
+            }
+            post_markers_of(in source, in a, sink markers)
+        },
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return MarkedSource::MarkersDeclined(reason);
+            }
+            post_markers_of(in source, in a, sink markers)
+        },
+    }
+}
+
+fn post_markers_of(in source: Str, in a: Ast, sink markers: ChunkSeq[u64]) -> MarkedSource {
+    match post_checks_of(in source, in a) {
+        CheckedFields::Fields(count, fields) => {
+            if count != 0 {
+                return MarkedSource::MarkersRejected(first_rejection(in fields.as_slice()));
+            }
+            MarkedSource::MarkersFound(markers)
+        },
+        CheckedFields::Declined(reason) => MarkedSource::MarkersDeclined(reason),
     }
 }
 

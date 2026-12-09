@@ -1,0 +1,280 @@
+// `vesper migrate --call-modes FILE` of a file inside a package: the markers
+// the checker finds missing in the package's merged module, mapped to the
+// file's own text (`checked_package` of src/migrate_commands.rs). The
+// package is read again with the edited text in the file's place to check
+// the candidate (`packages::load_with_source`). A package this host reads
+// with a diagnostic, a `.vsys` library or an expansion of the file is left to
+// the Rust tool.
+use @vesper/check-diagnostics::{
+    MARKER_ARG_END, MARKER_ARG_START, MARKER_CALL_END, MARKER_CALL_START, MARKER_PASS, MARKER_WIDTH
+};
+use @vesper/check-lower-input::markers::{MarkedSource, checked_markers_of};
+use @vesper/driver-front::assemble::assembled_words_from;
+use @vesper/driver-front::host::{
+    HostSession, dh_assembled, dh_expanded_files, dh_graph_files, dh_has_sugar, dh_has_vsys,
+    dh_session_ast, dh_session_text, dh_set_quiet, host_session_new
+};
+use @vesper/driver-front::load::{GraphRead, read_graph_with};
+use super::call_modes::{EditPlan, edit_plan, unlocated_message};
+
+// What the package path answers.
+pub enum PackageCall {
+    // The migrated text (the file's own when nothing is missing).
+    PackageRewritten(ChunkSeq[u8]),
+    // Rust's error text.
+    PackageFailed(ChunkSeq[u8]),
+    // The Rust-free vesper does not migrate this file yet.
+    PackageDeclined
+}
+
+enum PackageMarkers {
+    // The file's markers, in its own coordinates.
+    PackageFound(ChunkSeq[u64]),
+    PackageRejected(ChunkSeq[u8]),
+    PackageNotHere
+}
+
+// Rust's refusal when the loader's text of the file is not the file's own.
+const EXPANDED_MESSAGE: Str = "the package expands this file before checking its call arguments";
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const SLASH: u8 = 47;
+
+fn word(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = match bytes.try_get(wrapping_add(at, k)) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        };
+        value = value
+            | wrapping_shl_u64(
+                widen_u64(byte),
+                wrapping_u32(wrapping_mul(k, widen_u64(BYTE_BITS)))
+            );
+    }
+    value
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `shown` is `relative`, or ends with `/relative`.
+fn shown_as(in shown: Slice[u8], in relative: Slice[u8]) -> bool {
+    if shown.len() < relative.len() {
+        return false;
+    }
+    let from = wrapping_sub(shown.len(), relative.len());
+    if !same_bytes(in shown[from..shown.len()], in relative) {
+        return false;
+    }
+    from == 0 || shown.try_get(wrapping_sub(from, 1)) == Option::Some(SLASH)
+}
+
+// The base of the one file shown as `relative` whose text is `text`, or none.
+fn file_base(in files: Slice[u8], in relative: Slice[u8], in text: Slice[u8]) -> Option[u64] {
+    let count = word(in files, 0);
+    let mut at = WORD_BYTES;
+    let mut found: Option[u64] = Option::None;
+    let mut matches: u64 = 0;
+    for _ in 0..count {
+        let base = word(in files, at);
+        at = wrapping_add(at, WORD_BYTES);
+        let shown_len = word(in files, at);
+        at = wrapping_add(at, WORD_BYTES);
+        let shown = files[at..wrapping_add(at, shown_len)];
+        at = wrapping_add(at, shown_len);
+        let text_len = word(in files, at);
+        at = wrapping_add(at, WORD_BYTES);
+        let body = files[at..wrapping_add(at, text_len)];
+        at = wrapping_add(at, text_len);
+        if shown_as(in shown, in relative) && same_bytes(in body, in text) {
+            matches = wrapping_add(matches, 1);
+            found = Option::Some(base);
+        }
+    }
+    if matches == 1 { found } else { Option::None }
+}
+
+// Whether one of the `expanded` displays (a count, then length-prefixed
+// texts) is `relative`.
+fn is_expanded(in expanded: Slice[u8], in relative: Slice[u8]) -> bool {
+    let count = word(in expanded, 0);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let shown_len = word(in expanded, at);
+        at = wrapping_add(at, WORD_BYTES);
+        let shown = expanded[at..wrapping_add(at, shown_len)];
+        at = wrapping_add(at, shown_len);
+        if shown_as(in shown, in relative) {
+            return true;
+        }
+    }
+    false
+}
+
+// The span (`start`, `end`) in the file's own coordinates, when both ends
+// lie inside its text (`SourceFile::local_span`).
+fn local_span(start: u64, end: u64, base: u64, length: u64) -> Option[(u64, u64)] {
+    if start < base || end < base {
+        return Option::None;
+    }
+    let from = wrapping_sub(start, base);
+    let to = wrapping_sub(end, base);
+    if from > to || to > length {
+        return Option::None;
+    }
+    Option::Some((from, to))
+}
+
+fn row_word(in rows: Slice[u64], row: u64, k: u64) -> u64 {
+    rows.try_get(wrapping_add(row, k)).unwrap_or(0)
+}
+
+// The rows of `rows` whose argument and call lie inside the file, moved to
+// its coordinates.
+fn local_rows(in rows: Slice[u64], base: u64, length: u64) -> ChunkSeq[u64] {
+    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let count = rows.len() / MARKER_WIDTH;
+    for i in 0..count {
+        let row = wrapping_mul(i, MARKER_WIDTH);
+        let argument = local_span(
+            row_word(in rows, row, MARKER_ARG_START),
+            row_word(in rows, row, MARKER_ARG_END),
+            base,
+            length
+        );
+        let call = local_span(
+            row_word(in rows, row, MARKER_CALL_START),
+            row_word(in rows, row, MARKER_CALL_END),
+            base,
+            length
+        );
+        match (argument, call) {
+            (Option::Some((arg_start, arg_end)), Option::Some((call_start, call_end))) => {
+                kept.push(arg_start);
+                kept.push(arg_end);
+                kept.push(call_start);
+                kept.push(call_end);
+                kept.push(row_word(in rows, row, MARKER_PASS));
+            },
+            _ => {},
+        }
+    }
+    kept
+}
+
+// The markers of the package at `root` for its file `file` (`relative` to
+// the root), read with `overlay` in its place when `has_overlay`.
+fn package_markers(
+    in root: Slice[u8],
+    in file: Slice[u8],
+    in relative: Slice[u8],
+    in expected: Slice[u8],
+    has_overlay: bool
+) -> PackageMarkers eff [Ffi[StdFs]] {
+    let mut session = host_session_new();
+    let nothing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let replaced_path = if has_overlay {
+        file
+    } else {
+        nothing.as_slice()
+    };
+    let replaced_text = if has_overlay {
+        expected
+    } else {
+        nothing.as_slice()
+    };
+    match read_graph_with(
+        inout session,
+        in root,
+        false,
+        in nothing.as_slice(),
+        false,
+        false,
+        in replaced_path,
+        in replaced_text
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
+                return PackageMarkers::PackageNotHere;
+            }
+            if dh_has_vsys(in session) || dh_has_sugar(in session) {
+                return PackageMarkers::PackageNotHere;
+            }
+        },
+        GraphRead::GraphManifestErrors(_, _, _) => return PackageMarkers::PackageNotHere,
+        GraphRead::GraphLoadFailed(_) => return PackageMarkers::PackageNotHere,
+        GraphRead::GraphHandedBack => return PackageMarkers::PackageNotHere,
+    }
+    let joined = match dh_session_text(in session) {
+        Option::Some(t) => t,
+        Option::None => return PackageMarkers::PackageNotHere,
+    };
+    let merged = match dh_session_ast(in session, in joined.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return PackageMarkers::PackageNotHere,
+    };
+    let files = dh_graph_files(in session);
+    let base = match file_base(in files.as_slice(), in relative, in expected) {
+        Option::Some(b) => b,
+        Option::None => return PackageMarkers::PackageNotHere,
+    };
+    if is_expanded(in dh_expanded_files(in session).as_slice(), in relative) {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in EXPANDED_MESSAGE.as_bytes());
+        return PackageMarkers::PackageRejected(message);
+    }
+    match checked_markers_of(in joined.as_str(), in merged) {
+        MarkedSource::MarkersFound(rows) =>
+            PackageMarkers::PackageFound(local_rows(in rows.as_slice(), base, expected.len())),
+        MarkedSource::MarkersRejected(message) => PackageMarkers::PackageRejected(message),
+        MarkedSource::MarkersDeclined(_) => PackageMarkers::PackageNotHere,
+    }
+}
+
+// `rewrite_call_modes` for `source`, the text of `file` in the package at
+// `root` (`relative` to it).
+pub fn rewrite_package_call(
+    in root: Slice[u8],
+    in file: Slice[u8],
+    in relative: Slice[u8],
+    in source: Str
+) -> PackageCall eff [Ffi[StdFs]] {
+    let rows = match package_markers(in root, in file, in relative, in source.as_bytes(), false) {
+        PackageMarkers::PackageFound(rows) => rows,
+        PackageMarkers::PackageRejected(error) => return PackageCall::PackageFailed(error),
+        PackageMarkers::PackageNotHere => return PackageCall::PackageDeclined,
+    };
+    let candidate = match edit_plan(in source, in rows.as_slice()) {
+        EditPlan::PlanUnchanged => {
+            let mut same = ChunkSeq::new[u8]();
+            same.extend(in source.as_bytes());
+            return PackageCall::PackageRewritten(same);
+        },
+        EditPlan::PlanCandidate(text) => text,
+        EditPlan::PlanConflict(error) => return PackageCall::PackageFailed(error),
+    };
+    match package_markers(in root, in file, in relative, in candidate.as_slice(), true) {
+        PackageMarkers::PackageFound(remaining) => {
+            if remaining.len() != 0 {
+                return PackageCall::PackageFailed(unlocated_message(in remaining.as_slice()));
+            }
+            PackageCall::PackageRewritten(candidate)
+        },
+        PackageMarkers::PackageRejected(error) => PackageCall::PackageFailed(error),
+        PackageMarkers::PackageNotHere => PackageCall::PackageDeclined,
+    }
+}

@@ -153,6 +153,10 @@ struct Ld {
     // The Rust loader's error (`Err` of `Loader::package`) that ended the
     // read.
     error: ChunkSeq[u8],
+    // `packages::load_with_source`: the canonical path of one module file
+    // and the text to read in its place (the path is empty without one).
+    overlay_path: ChunkSeq[u8],
+    overlay_text: ChunkSeq[u8],
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -513,6 +517,11 @@ fn fail_io(inout l: Ld, in path: Slice[u8], e: IoError) eff [Ffi[StdFs]] {
 }
 
 fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    if l.overlay_path.len() != 0 && eq(in path, in l.overlay_path.as_slice()) {
+        let mut replaced: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        replaced.extend(in l.overlay_text.as_slice());
+        return replaced;
+    }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = handle Fail[IoError] in {
         bytes = read_path(in path);
@@ -3109,6 +3118,31 @@ pub fn read_graph(
     windows: bool,
     include_tests: bool
 ) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    read_graph_with(
+        inout s,
+        in input,
+        has_target,
+        in target,
+        windows,
+        include_tests,
+        in none.as_slice(),
+        in none.as_slice()
+    )
+}
+
+// `read_graph` reading the module file at `overlay_path` (canonical, as the
+// loader joins it) as `overlay_text` (`packages::load_with_source`).
+pub fn read_graph_with(
+    inout s: HostSession,
+    in input: Slice[u8],
+    has_target: bool,
+    in target: Slice[u8],
+    windows: bool,
+    include_tests: bool,
+    in overlay_path: Slice[u8],
+    in overlay_text: Slice[u8]
+) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let os_bytes = match source_os(has_target, in target) {
         Option::Some(v) => v,
         Option::None => return GraphRead::GraphHandedBack,
@@ -3139,7 +3173,9 @@ pub fn read_graph(
         manifest_json: ChunkSeq::new[u8](),
         manifest_text: ChunkSeq::new[u8](),
         originals: ChunkSeq::new[u64](),
-        error: ChunkSeq::new[u8]()
+        error: ChunkSeq::new[u8](),
+        overlay_path: copy(in overlay_path, 0, overlay_path.len()),
+        overlay_text: copy(in overlay_text, 0, overlay_text.len())
     };
     // The root's shown path is the input as `Path::components` reads it.
     let shown = if l.windows {

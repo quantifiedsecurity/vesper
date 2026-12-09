@@ -263,6 +263,34 @@ fn edited(in source: Slice[u8], in rows: Slice[u64]) -> Result[ChunkSeq[u8], u64
     Result::Ok(candidate)
 }
 
+// What editing a source's missing markers gives (`rewrite`'s edit step).
+pub enum EditPlan {
+    // No marker is missing: the source stands.
+    PlanUnchanged,
+    // The source with the markers written in.
+    PlanCandidate(ChunkSeq[u8]),
+    // Rust's error text: two markers disagree at one byte.
+    PlanConflict(ChunkSeq[u8])
+}
+
+// The markers `rows` (`MARKER_WIDTH` words each, spans in `source`) written
+// into `source`.
+pub fn edit_plan(in source: Str, in rows: Slice[u64]) -> EditPlan {
+    if rows.len() == 0 {
+        return EditPlan::PlanUnchanged;
+    }
+    match edited(in source.as_bytes(), in rows) {
+        Result::Ok(text) => EditPlan::PlanCandidate(text),
+        Result::Err(at) => EditPlan::PlanConflict(message(in CONFLICT_PREFIX, at)),
+    }
+}
+
+// Rust's error text for the markers `remaining` that an edited source still
+// has: the first one's argument could not be located.
+pub fn unlocated_message(in remaining: Slice[u64]) -> ChunkSeq[u8] {
+    message(in UNLOCATED_PREFIX, word_at(in remaining, MARKER_ARG_START))
+}
+
 // `rewrite` over the Vesper checker: the markers of `source`, the edited
 // text, and the edited text's markers (none are left when every argument was
 // located).
@@ -276,14 +304,14 @@ pub fn rewrite_call_modes(in source: Str) -> CallModes {
         MarkedSource::MarkersRejected(error) => return CallModes::CallFailed(error),
         MarkedSource::MarkersDeclined(_) => return CallModes::CallDeclined,
     };
-    if rows.len() == 0 {
-        let mut same = ChunkSeq::new[u8]();
-        same.extend(in source.as_bytes());
-        return CallModes::CallRewritten(same);
-    }
-    let candidate = match edited(in source.as_bytes(), in rows.as_slice()) {
-        Result::Ok(text) => text,
-        Result::Err(at) => return CallModes::CallFailed(message(in CONFLICT_PREFIX, at)),
+    let candidate = match edit_plan(in source, in rows.as_slice()) {
+        EditPlan::PlanUnchanged => {
+            let mut same = ChunkSeq::new[u8]();
+            same.extend(in source.as_bytes());
+            return CallModes::CallRewritten(same);
+        },
+        EditPlan::PlanCandidate(text) => text,
+        EditPlan::PlanConflict(error) => return CallModes::CallFailed(error),
     };
     let text = match String::from_utf8(in candidate.as_slice()) {
         Option::Some(t) => t,
@@ -292,8 +320,7 @@ pub fn rewrite_call_modes(in source: Str) -> CallModes {
     match checked_markers(in text.as_str()) {
         MarkedSource::MarkersFound(remaining) => {
             if remaining.len() != 0 {
-                let at = word_at(in remaining.as_slice(), MARKER_ARG_START);
-                return CallModes::CallFailed(message(in UNLOCATED_PREFIX, at));
+                return CallModes::CallFailed(unlocated_message(in remaining.as_slice()));
             }
             CallModes::CallRewritten(candidate)
         },
