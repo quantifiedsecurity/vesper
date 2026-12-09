@@ -155,8 +155,10 @@ impl SharedPluginRing {
     /// growth), so its base address is stable for the store's lifetime.
     pub fn new<T>(store: &mut Store<T>, slots: u32, slot_bytes: u32) -> Result<Self, RingError> {
         let pages = Self::ring_geometry_pages(slots, slot_bytes)?;
-        let memory = Memory::new(&mut *store, MemoryType::new(pages, Some(pages)))
-            .map_err(|e| RingError::Config(format!("{e:?}")))?;
+        let ty =
+            MemoryType::new(pages, Some(pages)).map_err(|e| RingError::Config(format!("{e:?}")))?;
+        let memory =
+            Memory::new(&mut *store, ty).map_err(|e| RingError::Config(format!("{e:?}")))?;
         Ok(Self {
             memory,
             slot_bytes,
