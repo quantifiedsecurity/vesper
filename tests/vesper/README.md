@@ -64,3 +64,14 @@ test {
 The function holding the error goes in the test block; the rest of the
 program stays outside it and must check. `message` (a substring of the
 diagnostic's message) joins `primary` and `related`.
+
+## Rejected whole programs
+
+`expect_error` checks one item in isolation, so a program the checker refuses as a whole
+(a missing conformance, a bad trait declaration, a type that may not appear in a field) cannot
+be a `test { }` case. Those programs live in `tests/reject/<family>/*.ves`. Each starts with
+comment lines, one of them `// expect: E0xxx`, and
+`crates/vesper-cli-tests/tests/reject_fixtures.rs` requires `vesper check --json` to fail with
+that code among its diagnostics. The test lists each family's fixture count, so a lost file
+fails CI. Families moved this way so far: `dyn_trait`, `dyn_fn`, `dyn_box`, `dyn_effects`,
+`source_traits`, `source_models`, `bounded_generics` (#6801).

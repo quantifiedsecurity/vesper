@@ -1,0 +1,96 @@
+//! Rejected programs moved off the Rust library tests (#6801, S6): every
+//! `tests/reject/<family>/*.ves` starts with comment lines, one of them
+//! `// expect: E0xxx`, and `vesper check` must refuse the file with that
+//! code among its diagnostics.
+//!
+//! The cases came from `tests/{dyn_trait,dyn_fn,dyn_box,dyn_effects,
+//! source_traits,source_models,bounded_generics}.rs`, whose `rejects(source,
+//! code)` helper looked for the same code in the Rust checker's
+//! diagnostics. `@test(expect_error = ...)` checks one item in isolation, so
+//! it cannot state a whole-program rejection such as a missing conformance.
+mod support;
+
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// The comment prefix that names the code a fixture must be refused with.
+const EXPECT_PREFIX: &str = "// expect: ";
+
+/// The fixture directory, relative to the repository root.
+const FIXTURE_ROOT: &str = "tests/reject";
+
+/// Every family and the number of fixtures it holds. A lost file fails
+/// the count, as `converted.json` does for tests/vesper.
+const FAMILIES: [(&str, usize); 7] = [
+    ("bounded_generics", 18),
+    ("dyn_box", 12),
+    ("dyn_effects", 3),
+    ("dyn_fn", 13),
+    ("dyn_trait", 24),
+    ("source_models", 4),
+    ("source_traits", 31),
+];
+
+fn fixtures(family: &str) -> Vec<PathBuf> {
+    let dir = support::repo_root().join(FIXTURE_ROOT).join(family);
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ves"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The code the leading comment lines of `source` expect.
+fn expected_code(source: &str) -> Option<&str> {
+    source
+        .lines()
+        .take_while(|line| line.starts_with("//"))
+        .find_map(|line| line.strip_prefix(EXPECT_PREFIX))
+        .map(str::trim)
+}
+
+/// The codes `vesper check --json` reports for `path`, and whether it failed.
+fn reported(path: &Path) -> (bool, Vec<String>) {
+    let out = support::vesper()
+        .arg("check")
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let diagnostics: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let codes = diagnostics
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["code"].as_str().map(str::to_string))
+        .collect();
+    (!out.status.success(), codes)
+}
+
+#[test]
+#[ignore = "#6946: Stage 2 `check` misses whole-program rejections that Rust reports"]
+fn every_rejected_program_reports_its_code() {
+    let mut failures = vec![];
+    for (family, count) in FAMILIES {
+        let files = fixtures(family);
+        assert_eq!(files.len(), count, "{family}: fixtures lost or added");
+        for path in files {
+            let source = fs::read_to_string(&path).unwrap();
+            let name = format!("{family}/{}", path.file_name().unwrap().to_string_lossy());
+            let Some(code) = expected_code(&source) else {
+                failures.push(format!("{name}: no `{EXPECT_PREFIX}E0xxx` line"));
+                continue;
+            };
+            let (failed, codes) = reported(&path);
+            if !failed || !codes.iter().any(|c| c == code) {
+                failures.push(format!("{name}: expected {code}, got {codes:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

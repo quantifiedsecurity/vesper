@@ -1,0 +1,113 @@
+// Converted from tests/foreign_memory.rs
+// (`atomic_views_support_concurrent_acquire_release_and_reject_invalid_orders`
+// and `pinned_address_returns_pinned_buffer_pointer_and_evaluator_refuses_it`).
+// A C thread publishes a payload into a foreign mapping and Vesper spins on
+// the flag with acquire loads, then acknowledges with a release store; the
+// executable (crates/vesper-cli-tests/tests/ffi_foreign_atomics.rs) exits 0
+// when every result is right.
+
+// What the C thread stores (see c/ring.c).
+fn expected_payload() -> u64 {
+    1311768467463790320
+}
+
+// The acknowledgement the C thread waits for.
+fn acknowledged() -> u32 {
+    2
+}
+
+// The value of the typed sequence atomics below.
+fn expected_typed() -> u64 {
+    42
+}
+
+// The length of the pinned buffer handed to C.
+fn pinned_len() -> u64 {
+    64
+}
+
+pub fn spin_and_ack() -> u64 eff [Ffi[RingAtom]] {
+    let mut r = match RingAtom::ring_new(64) {
+        Some(m) => m,
+        None => return 0,
+    };
+    // Out-of-bounds and misaligned accesses return None / false.
+    let mis = match r.data.try_atomic_load_u32(2, MemoryOrder::Acquire) {
+        Some(_) => 1,
+        None => 0,
+    };
+    let oob = match r.data.try_atomic_load_u64(60, MemoryOrder::Acquire) {
+        Some(_) => 1,
+        None => 0,
+    };
+    let bad_store = r.data.try_atomic_store_u32(2, 99, MemoryOrder::Release);
+    if mis != 0 || oob != 0 || bad_store {
+        RingAtom::ring_free(sink r);
+        return 0;
+    }
+    // Spin on offset 0 (no foreign call in the loop) until the C thread
+    // releases the payload.
+    loop {
+        match r.data.try_atomic_load_u32(0, MemoryOrder::Acquire) {
+            Some(v) => {
+                if v == 1 {
+                    break;
+                }
+            }
+            None => {
+                RingAtom::ring_free(sink r);
+                return 0;
+            }
+        }
+    }
+    let payload = match r.data.try_atomic_load_u64(8, MemoryOrder::Acquire) {
+        Some(v) => v,
+        None => 0,
+    };
+    r.data.try_atomic_store_u32(4, acknowledged(), MemoryOrder::Release);
+    RingAtom::ring_free(sink r);
+    payload
+}
+
+pub fn typed_seq_atomics() -> u64 {
+    let mut s = ChunkSeq::with_capacity[u32](4);
+    s.resize(4, 10);
+    let ok = s.try_atomic_store(2, 42, MemoryOrder::SeqCst);
+    let v = match s.as_slice().try_atomic_load(2, MemoryOrder::SeqCst) {
+        Some(x) => widen_u64(x),
+        None => 0,
+    };
+    let oob = match s.try_atomic_load(4, MemoryOrder::Acquire) {
+        Some(_) => 1,
+        None => 0,
+    };
+    if ok && oob == 0 { v } else { 0 }
+}
+
+// `Pinned::address` is the address C is given.
+pub fn pinned_address() -> u64 eff [Ffi[RingAtom]] {
+    let mut buf = ChunkSeq::with_capacity[u8](64);
+    buf.resize(64, 7);
+    let mut p = Pinned { data: buf };
+    let addr = p.address();
+    let ok = RingAtom::check_addr(inout p, addr);
+    let Pinned { data } = p;
+    if ok == addr && addr != 0 {
+        data.len()
+    } else {
+        0
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[RingAtom]] {
+    if typed_seq_atomics() != expected_typed() {
+        return 1;
+    }
+    if pinned_address() != pinned_len() {
+        return 2;
+    }
+    if spin_and_ack() != expected_payload() {
+        return 3;
+    }
+    0
+}

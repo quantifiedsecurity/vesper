@@ -1,0 +1,101 @@
+// Converted from tests/ffi_callbacks.rs (`SOURCE`, `HOST_SOURCE`, the `dlopen` program).
+// Calling C function pointers through `.vsys` callback types (§16.3): a
+// loader declared twice with `#[link_name]` hands out typed pointers and
+// source calls them with `Lib::Name(f, args)`; an optional library loads
+// through `dlopen`/`dlsym` from libc; and C calls Vesper functions it was
+// lent (`nocapture`) or keeps (`retain`), from another thread. The package
+// runs as an executable (crates/vesper-cli-tests/tests/ffi_callbacks.rs
+// links c/loader.c and c/host.c); `main` returns 0, or the number of the
+// first check that failed.
+
+fn get_add() -> Option[Add] eff [Ffi[Loader]] {
+    match Loader::lookup_add(in "add".as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => Option::None,
+    }
+}
+
+// 1401420: add(40, 2) scaled by 10, apply(add, 7) = 14 times 100000, and the
+// 1000 a lookup of a missing name contributes.
+fn loader() -> u64 eff [Ffi[Loader]] {
+    let missing = match Loader::lookup_add(in "nothing".as_bytes()) {
+        Result::Ok(Option::None) => 1000,
+        _ => 0,
+    };
+    match get_add() {
+        Option::Some(f) => {
+            let scale = match Loader::lookup_scale(in "scale".as_bytes()) {
+                Result::Ok(s) => s,
+                Result::Err(_) => return 1,
+            };
+            let sum = Loader::Add(f, 40, 2);
+            let scaled = Loader::Scale(scale, sum, 10);
+            let again = Loader::apply(f, 7);
+            wrapping_add(wrapping_add(scaled, wrapping_mul(again, 100000)), missing)
+        }
+        Option::None => 2,
+    }
+}
+
+// An optional library (graphics gap 7) needs no new link mode: libc's loader
+// and one typed `#[link_name = "dlsym"]` lookup per entry point, so nothing
+// about the library is resolved at link time, and a missing library or symbol
+// is a `None` the program handles.
+fn abs_from(path: Slice[u8]) -> i64 eff [Ffi[Dl]] {
+    // RTLD_NOW = 2.
+    match Dl::dlopen(in path, 2) {
+        Result::Ok(Option::Some(library)) => match Dl::load_abs(in library, in "labs".as_bytes()) {
+            Result::Ok(Option::Some(f)) => Dl::Abs(f, -41),
+            _ => -2,
+        },
+        _ => -1,
+    }
+}
+
+// 410 for `labs(-41)` found, and -1 for the missing library: 409.
+fn optional_library() -> i64 eff [Ffi[Dl]] {
+    let found = abs_from("libc.so.6".as_bytes());
+    let missing = abs_from("libvesper-no-such-library.so".as_bytes());
+    wrapping_add(wrapping_mul(found, 10), missing)
+}
+
+fn square_sum(acc: u64, i: u64) -> u64 {
+    wrapping_add(acc, wrapping_mul(i, i))
+}
+
+fn handler(sig: i32) eff [Ffi[Host]] {
+    Host::bump(wrapping_u64(sig));
+}
+
+// 1 + 4 + ... + 100 = 385 and 1 + 4 + 9 = 14, so 385 + 14 * 1000; the
+// handler ran for signals 7 and 5, so the C side counted 12.
+fn host() -> u64 eff [Ffi[Host]] {
+    let sum = Host::fold(square_sum, 10);
+    let again = Host::fold(square_sum, 3);
+    if Host::on_signal(handler) != 0 {
+        return 1;
+    }
+    if Host::raise_signal(7) != 0 {
+        return 2;
+    }
+    if Host::raise_signal(5) != 0 {
+        return 3;
+    }
+    if Host::bumped() != 12 {
+        return 4;
+    }
+    wrapping_add(sum, wrapping_mul(again, 1000))
+}
+
+pub fn main() -> u64 eff [Ffi[Loader], Ffi[Dl], Ffi[Host]] {
+    if loader() != 1401420 {
+        return 1;
+    }
+    if optional_library() != 409 {
+        return 2;
+    }
+    if host() != 14385 {
+        return 3;
+    }
+    0
+}

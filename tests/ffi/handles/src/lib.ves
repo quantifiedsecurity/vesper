@@ -1,0 +1,250 @@
+// Converted from tests/ffi_handles.rs and tests/fixtures/ffi_handles/aead.ves.
+// Opaque Bridge handles for .vsys imports (§16.3): a stateful AEAD sealer, created
+// once, used in place on packet buffers and finalized exactly once on every path,
+// including the `Fail` exit of a tampered packet. Each test below runs one entry
+// against the C library in c/aead.c (built by crates/vesper-cli-tests/tests/ffi_handles.rs)
+// and checks the value and that every sealer was finalized once.
+
+// The worked example of opaque Bridge handles (§16.3): a stateful AEAD
+// sealer from aead.vsys, created once, used in place on packet buffers and
+// finalized exactly once on every path.
+copy struct AuthError {
+    code: u32,
+}
+
+// A 1,216-byte packet: 1,200 payload bytes and a 16-byte tag.
+fn packet(seed: u8) -> ChunkSeq[u8] {
+    let mut p = ChunkSeq::with_capacity[u8](1216);
+    for _ in 0..1216 {
+        p.push(seed);
+    }
+    p
+}
+
+fn payload_sum(in p: Slice[u8]) -> u64 {
+    p.sum_be16()
+}
+
+// `in` lends the sealer; the caller keeps it, so failing here is fine.
+fn open_or_fail(in s: Sealer, inout p: Slice[u8]) -> u64 eff [Ffi[Aead], Fail[AuthError]] {
+    let code = Aead::aead_open(in s, inout p);
+    if code != 0 {
+        Fail::raise(AuthError { code: code })
+    } else {
+        p.sum_be16()
+    }
+}
+
+// Seal and open one packet; the sealer is finalized before returning.
+pub fn roundtrip() -> u64 eff [Ffi[Aead]] {
+    let mut s = match Aead::aead_sealer_new(7) {
+        Some(s) => s,
+        None => return 1,
+    };
+    let mut p = packet(3);
+    let before = payload_sum(in p[0..1200]);
+    let sealed = Aead::aead_seal(inout s, inout p.as_slice_mut());
+    let changed = payload_sum(in p[0..1200]) != before;
+    let opened = Aead::aead_open(in s, inout p.as_slice_mut());
+    let same = payload_sum(in p[0..1200]) == before;
+    Aead::aead_sealer_free(sink s);
+    if sealed == 0 && changed && opened == 0 && same {
+        before
+    } else {
+        2
+    }
+}
+
+// A packet opened with the wrong key fails to open: the Fail exit is handled locally, the
+// sealer stays live across it and is finalized once afterwards.
+pub fn tampered() -> u64 eff [Ffi[Aead]] {
+    let mut s = match Aead::aead_sealer_new(9) {
+        Some(s) => s,
+        None => return 1,
+    };
+    let wrong = match Aead::aead_sealer_new(10) {
+        Some(w) => w,
+        None => {
+            Aead::aead_sealer_free(sink s);
+            return 1;
+        },
+    };
+    let mut p = packet(5);
+    Aead::aead_seal(inout s, inout p.as_slice_mut());
+    // Opening with the wrong key fails the tag check.
+    let result = handle Fail[AuthError] in {
+        open_or_fail(in wrong, inout p.as_slice_mut())
+    } with {
+        return v => v,
+        raise(e, _) => wrapping_add(1000, widen_u64(e.code)),
+    };
+    Aead::aead_sealer_free(sink wrong);
+    Aead::aead_sealer_free(sink s);
+    result
+}
+
+// Early returns finalize on their own path.
+fn early(key: u64, stop: bool) -> u64 eff [Ffi[Aead]] {
+    let s = match Aead::aead_sealer_new(key) {
+        Some(s) => s,
+        None => return 0,
+    };
+    if stop {
+        Aead::aead_sealer_free(sink s);
+        return 1;
+    }
+    Aead::aead_sealer_free(sink s);
+    2
+}
+
+pub fn paths() -> u64 eff [Ffi[Aead]] {
+    // A NULL handle (key 0) is None: nothing to finalize.
+    let a = early(0, true);
+    let b = early(11, true);
+    let c = early(12, false);
+    let d: u64 = match Aead::aead_sealer_must(0) {
+        Ok(s) => {
+            Aead::aead_sealer_free(sink s);
+            50
+        },
+        Err(e) => wrapping_add(e.raw, 70),
+    };
+    let e: u64 = match Aead::aead_sealer_must(13) {
+        Ok(s) => {
+            Aead::aead_sealer_free(sink s);
+            500
+        },
+        Err(_) => 900,
+    };
+    // An affine probe may simply be dropped.
+    let f: u64 = match Aead::aead_probe() {
+        Some(p) => Aead::aead_probe_live(in p),
+        None => 0,
+    };
+    wrapping_add(
+        wrapping_add(wrapping_add(a, wrapping_mul(b, 10)), wrapping_mul(c, 100)),
+        wrapping_add(wrapping_add(d, e), wrapping_mul(f, 100000))
+    )
+}
+
+// Many handles: each is created and finalized in its own iteration.
+pub fn churn() -> u64 eff [Ffi[Aead]] {
+    let mut sealed: u64 = 0;
+    let mut p = packet(1);
+    let n: u64 = 1000;
+    for i in 0..n {
+        match Aead::aead_sealer_new(wrapping_add(i, 100)) {
+            Some(s) => {
+                let mut s = s;
+                sealed = wrapping_add(
+                    sealed,
+                    widen_u64(Aead::aead_seal(inout s, inout p.as_slice_mut()))
+                );
+                Aead::aead_sealer_free(sink s);
+            },
+            None => {},
+        }
+    }
+    sealed
+}
+
+// The measured loops: N seals through one handle, or N stateless seals that
+// re-derive the key schedule every time.
+fn seal_n(n: u64) -> u64 eff [Ffi[Aead]] {
+    let mut s = match Aead::aead_sealer_new(21) {
+        Some(s) => s,
+        None => return 0,
+    };
+    let mut p = packet(2);
+    let mut bad: u64 = 0;
+    for _ in 0..n {
+        bad = wrapping_add(bad, widen_u64(Aead::aead_seal(inout s, inout p.as_slice_mut())));
+    }
+    Aead::aead_sealer_free(sink s);
+    wrapping_add(bad, p.sum_be16())
+}
+
+fn seal_n_stateless(n: u64) -> u64 eff [Ffi[Aead]] {
+    let mut p = packet(2);
+    let mut bad: u64 = 0;
+    for _ in 0..n {
+        bad = wrapping_add(bad, widen_u64(Aead::aead_seal_once(21, inout p.as_slice_mut())));
+    }
+    wrapping_add(bad, p.sum_be16())
+}
+
+pub fn seal_many() -> u64 eff [Ffi[Aead]] {
+    seal_n(20000)
+}
+
+pub fn seal_many_stateless() -> u64 eff [Ffi[Aead]] {
+    seal_n_stateless(20000)
+}
+
+// A never-grown sequence has no buffer, but the C callee still gets a
+// non-null pointer with length 0 (seal reports 2: shorter than a tag).
+pub fn empty() -> u64 eff [Ffi[Aead]] {
+    let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    widen_u64(Aead::aead_seal_once(5, inout p.as_slice_mut()))
+}
+
+// The sum of the packet's big-endian 16-bit words after 20000 seals (the Rust model in
+// tests/ffi_handles.rs computed the same number).
+const SEALED_TWENTY_THOUSAND: u64 = 521505;
+
+fn stat(which: u64) -> u64 eff [Ffi[Aead]] {
+    Aead::aead_stat(which)
+}
+
+// The entry gave `want`, created at least `least` sealers, and finalized
+// every sealer it created exactly once.
+fn ends_once(value: u64, want: u64, least: u64) -> bool eff [Ffi[Aead]] {
+    let created = stat(0);
+    let freed = stat(1);
+    value == want && created == freed && created >= least
+}
+
+test {
+    // sum_be16 of the 1200 payload bytes of seed 3: 600 * 0x0303.
+    @test
+    fn a_sealed_packet_opens_again() -> bool eff [Ffi[Aead]] {
+        Aead::aead_reset();
+        ends_once(roundtrip(), 462600, 1)
+    }
+
+    // The tag check fails with code 1 and the sealer stays live across the handled Fail.
+    @test
+    fn a_failed_open_finalizes_both_sealers() -> bool eff [Ffi[Aead]] {
+        Aead::aead_reset();
+        ends_once(tampered(), 1001, 2)
+    }
+
+    // early(0) = 0, early(11, stop) = 1, early(12) = 2, must(0) is Err with
+    // raw 0 (70), must(13) = 500, and the probe sees no live sealer.
+    @test
+    fn every_path_finalizes_its_sealer() -> bool eff [Ffi[Aead]] {
+        Aead::aead_reset();
+        ends_once(paths(), 780, 3)
+    }
+
+    @test
+    fn a_thousand_sealers_each_finalized_once() -> bool eff [Ffi[Aead]] {
+        Aead::aead_reset();
+        ends_once(churn(), 0, 1000)
+    }
+
+    @test
+    fn a_stateless_seal_matches_the_stateful_one() -> bool eff [Ffi[Aead]] {
+        Aead::aead_reset();
+        let stateful = seal_many();
+        let stateless = seal_many_stateless();
+        stateful == SEALED_TWENTY_THOUSAND && stateless == SEALED_TWENTY_THOUSAND
+    }
+
+    // seal reports 2, shorter than a tag, for an empty buffer.
+    @test
+    fn an_empty_buffer_reaches_c_with_length_zero() -> bool eff [Ffi[Aead]] {
+        Aead::aead_reset();
+        ends_once(empty(), 2, 0)
+    }
+}

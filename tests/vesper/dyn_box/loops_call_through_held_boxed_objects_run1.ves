@@ -1,0 +1,116 @@
+// Converted from tests/dyn_box.rs (`loops_call_through_held_boxed_objects`).
+
+struct Gain {
+    k: i64,
+    r#out: ChunkSeq[i64]
+}
+struct Offset {
+    by: i64,
+    label: String
+}
+trait Processor {
+    fn process(inout self, x: i64) -> i64;
+}
+impl Processor for Gain {
+    fn process(inout self, x: i64) -> i64 {
+        let y = wrapping_mul(x, self.k);
+        self.r#out.push(y);
+        y
+    }
+}
+impl Processor for Offset {
+    fn process(inout self, x: i64) -> i64 {
+        wrapping_add(x, self.by)
+    }
+}
+fn label() -> String {
+    let mut s = String::new();
+    s.push_str(in "offset");
+    s
+}
+fn gain(k: i64) -> Box[dyn Processor] {
+    Box::new(Gain { k: k, r#out: ChunkSeq::new[i64]() })
+}
+struct Counter {
+    next: u64
+}
+struct Fixed {
+    v: u64,
+    calls: u64
+}
+trait CidSource {
+    fn next_cid(inout self) -> u64;
+}
+impl CidSource for Counter {
+    fn next_cid(inout self) -> u64 {
+        self.next = wrapping_add(self.next, 1);
+        self.next
+    }
+}
+impl CidSource for Fixed {
+    fn next_cid(inout self) -> u64 {
+        self.calls = wrapping_add(self.calls, 1);
+        wrapping_add(self.v, self.calls)
+    }
+}
+struct Server {
+    cids: Box[dyn CidSource],
+    spare: Option[Box[dyn CidSource]],
+    issued: u64
+}
+impl Server {
+    fn issue(inout self) -> u64 {
+        self.issued = wrapping_add(self.issued, 1);
+        self.cids.next_cid()
+    }
+}
+fn source(fixed: bool) -> Box[dyn CidSource] {
+    if fixed {
+        Box::new(Fixed { v: 100, calls: 0 })
+    } else {
+        Box::new(Counter { next: 0 })
+    }
+}
+struct Chain {
+    procs: ChunkSeq[Box[dyn Processor]]
+}
+impl Chain {
+    fn run(inout self, x: i64, rounds: u64) -> i64 eff [Fail[RuntimeError]] {
+        let mut y = x;
+        for r in 0..rounds {
+            for i in 0..self.procs.len() {
+                y = self.procs[i].process(y);
+            }
+        }
+        y
+    }
+}
+fn issue_many(inout s: Server, n: u64) -> u64 {
+    let mut last: u64 = 0;
+    for i in 0..n {
+        last = s.issue();
+    }
+    last
+}
+fn main() -> i64 {
+    let mut procs: ChunkSeq[Box[dyn Processor]] = ChunkSeq::new[Box[dyn Processor]]();
+    procs.push(gain(2));
+    procs.push(Box::new[dyn Processor](Offset { by: 3, label: label() }));
+    let mut chain = Chain { procs: procs };
+    let y = handle Fail[RuntimeError] in {
+        chain.run(1, 2)
+    } with {
+        return x => x,
+        raise(e, k) => -1,
+    };
+    let mut s = Server { cids: source(false), spare: None, issued: 0 };
+    let last = issue_many(inout s, 5);
+    wrapping_add(wrapping_mul(y, 100), if last == 5 { 5 } else { 0 })
+}
+
+test {
+    @test
+    fn loops_call_through_held_boxed_objects_run1() -> bool {
+        main() == 1305
+    }
+}

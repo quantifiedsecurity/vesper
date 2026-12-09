@@ -1,0 +1,224 @@
+// Converted from tests/vsys_cstr_list.rs, vsys_cstr_result.rs,
+// vsys_variadic.rs and ffi_runtime_imports.rs: the `.vsys` string types and
+// variadic calls, against the C library in c/probe.c and libc. The Rust
+// tests ran each program in the JIT, the evaluator's host and (for
+// ffi_runtime_imports) with stand-in symbols; this one runs as an
+// executable (crates/vesper-cli-tests/tests/ffi_cstrings.rs) that exits 0
+// when every result is right, or with the number of the first that is not.
+
+// ----- `nocapture in argv: CStrList` -----------------------------------------
+
+fn argv_bytes(which: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if which == 1 {
+        s.push(97);
+        s.push(98);
+        s.push(0);
+        s.push(99);
+        s.push(0);
+        s.push(0);
+        s.push(100);
+    }
+    if which == 2 {
+        s.push(120);
+        s.push(0);
+    }
+    s
+}
+
+fn argv_run(which: u64) -> u64 eff [Ffi[Probe]] {
+    let s = argv_bytes(which);
+    Probe::probe_argv(in s.as_slice())
+}
+
+// ----- `-> ForeignVal[Option[CStr]]` ----------------------------------------
+
+fn byte_sum(in s: Slice[u8]) -> u64 {
+    let mut i: u64 = 0;
+    let mut t: u64 = 0;
+    loop {
+        if i >= s.len() {
+            break;
+        }
+        match s.try_get(i) {
+            Option::Some(c) => {
+                t = wrapping_add(t, wrapping_u64(c));
+            }
+            Option::None => {}
+        }
+        i = wrapping_add(i, 1);
+    }
+    t
+}
+
+fn str_run(which: u64) -> u64 eff [Ffi[Probe]] {
+    match Probe::probe_str(which) {
+        Option::Some(s) =>
+            wrapping_add(
+                1000000,
+                wrapping_add(wrapping_mul(s.len(), 1000), byte_sum(in s.as_slice())),
+            ),
+        Option::None => 7,
+    }
+}
+
+// ----- `CWStr` parameters and results ---------------------------------------
+
+fn sum16(in s: Slice[u16]) -> u64 {
+    let mut i: u64 = 0;
+    let mut t: u64 = 0;
+    loop {
+        if i >= s.len() {
+            break;
+        }
+        match s.try_get(i) {
+            Option::Some(c) => {
+                t = wrapping_add(t, widen_u64(c));
+            }
+            Option::None => {}
+        }
+        i = wrapping_add(i, 1);
+    }
+    t
+}
+
+fn ret_hello() -> u64 eff [Ffi[WProbe]] {
+    match WProbe::probe_wstr(1) {
+        Option::Some(s) => wrapping_add(wrapping_mul(s.len(), 1000), sum16(in s.as_slice())),
+        Option::None => 7,
+    }
+}
+
+fn ret_empty() -> u64 eff [Ffi[WProbe]] {
+    match WProbe::probe_wstr(2) {
+        Option::Some(s) => wrapping_add(1000000, s.len()),
+        Option::None => 7,
+    }
+}
+
+fn ret_null() -> u64 eff [Ffi[WProbe]] {
+    match WProbe::probe_wstr(0) {
+        Option::Some(_) => 99,
+        Option::None => 7,
+    }
+}
+
+fn pass_ok() -> u64 eff [Ffi[WProbe]] {
+    let mut s = ChunkSeq::new[u16]();
+    s.push(104);
+    s.push(105);
+    match WProbe::check_wstr(in s.as_slice()) {
+        Result::Ok(n) => n,
+        Result::Err(e) => wrapping_add(500, e.raw),
+    }
+}
+
+fn pass_nul() -> u64 eff [Ffi[WProbe]] {
+    let mut s = ChunkSeq::new[u16]();
+    s.push(104);
+    s.push(0);
+    s.push(105);
+    match WProbe::check_wstr(in s.as_slice()) {
+        Result::Ok(_) => 99,
+        Result::Err(e) => wrapping_add(500, e.raw),
+    }
+}
+
+// ----- variadic `snprintf` ---------------------------------------------------
+
+// The digits of `buf` as a number, skipping the colon.
+fn digits(in buf: ChunkSeq[u8], n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        match buf.try_get(i) {
+            Option::Some(c) => {
+                if c != 58 {
+                    acc = wrapping_add(wrapping_mul(acc, 10), widen_u64(wrapping_sub(c, 48)));
+                }
+            }
+            Option::None => {}
+        }
+        i = wrapping_add(i, 1);
+    }
+    acc
+}
+
+// `snprintf(buf, 32, "%ld:%ld", a, b)`, then the digits back as a number: a
+// wrong variadic slot prints garbage instead of `a` and `b`.
+fn formatted() -> u64 eff [Ffi[LibC]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(32, 0);
+    let format = "%ld:%ld".as_bytes();
+    match LibC::snprintf(inout buf.as_slice_mut(), in format, 4321, 98) {
+        Result::Ok(n) => digits(in buf, wrapping_u64(n)),
+        Result::Err(_) => 1,
+    }
+}
+
+// ----- the runtime's imports and the program's -------------------------------
+
+// A `ChunkSeq` makes the runtime import `write`, `malloc` and `free` with
+// word signatures, which the program's own imports also declare.
+fn count() -> u64 {
+    let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    a.push(1);
+    a.push(2);
+    a.len()
+}
+
+// "hi from vesper\n" is 15 bytes, and `count` is 2.
+fn libc_calls() -> u64 eff [Ffi[LibC]] {
+    let p = LibC::malloc(16);
+    LibC::free(p);
+    let n = LibC::write(1, in "hi from vesper\n".as_bytes());
+    wrapping_add(wrapping_u64(n), count())
+}
+
+pub fn main() -> u64 eff [Ffi[Probe], Ffi[WProbe], Ffi[LibC]] {
+    // "ab", "c", "" and "d" (no NUL of its own); none; "x".
+    if argv_run(1) != 4004 {
+        return 1;
+    }
+    if argv_run(0) != 0 {
+        return 2;
+    }
+    if argv_run(2) != 1001 {
+        return 3;
+    }
+    // "hello": 5 bytes summing to 532; "": none; NULL: `None`.
+    if str_run(1) != 1005532 {
+        return 4;
+    }
+    if str_run(2) != 1000000 {
+        return 5;
+    }
+    if str_run(0) != 7 {
+        return 6;
+    }
+    if ret_empty() != 1000000 {
+        return 7;
+    }
+    if ret_null() != 7 {
+        return 8;
+    }
+    if pass_ok() != 2209 {
+        return 9;
+    }
+    if pass_nul() != 501 {
+        return 10;
+    }
+    if ret_hello() != 5532 {
+        return 11;
+    }
+    if formatted() != 432198 {
+        return 12;
+    }
+    if libc_calls() != 17 {
+        return 13;
+    }
+    0
+}

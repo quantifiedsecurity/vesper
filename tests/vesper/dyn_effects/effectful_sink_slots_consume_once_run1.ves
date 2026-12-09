@@ -1,0 +1,57 @@
+// Converted from tests/dyn_effects.rs (`effectful_sink_slots_consume_once`).
+
+linear effect Log {
+    fn note(v: i64) -> i64;
+}
+// The specializing backend leaks a sequence owned by a `sink` parameter of
+// a handler-specialized function, called statically too (a separate gap),
+// so the consumed value owns none.
+struct Ticket {
+    id: i64,
+    words: (i64, i64)
+}
+trait Job {
+    fn finish(sink self) -> i64 eff [Log, Fail[RuntimeError]];
+}
+impl Job for Ticket {
+    fn finish(sink self) -> i64 eff [Log, Fail[RuntimeError]] {
+        let (n, m) = self.words;
+        Log::note(wrapping_add(self.id, wrapping_add(n, m)))
+    }
+}
+impl Job for i64 {
+    fn finish(sink self) -> i64 eff [Log, Fail[RuntimeError]] {
+        Log::note(self)
+    }
+}
+fn words(n: i64) -> (i64, i64) {
+    (n, n)
+}
+fn run_job(sink j: dyn Job) -> i64 eff [Log, Fail[RuntimeError]] {
+    j.finish()
+}
+fn main() -> i64 {
+    let boxed: Box[dyn Job] = Box::new(Ticket { id: 10, words: words(1) });
+    let plain: Box[dyn Job] = Box::new[dyn Job](7);
+    handle Fail[RuntimeError] in {
+        handle Log state calls = 0 in {
+            let a = boxed.finish();
+            let b = run_job(sink Ticket { id: 20, words: words(2) });
+            let c = plain.finish();
+            wrapping_add(wrapping_mul(a, 10000), wrapping_add(wrapping_mul(b, 100), c))
+        } with {
+            return (x, calls) => wrapping_add(wrapping_mul(x, 10), calls),
+            note(v, calls, k) => k(wrapping_add(v, 1), wrapping_add(calls, 1)),
+        }
+    } with {
+        return x => x,
+        raise(e, k) => -1,
+    }
+}
+
+test {
+    @test
+    fn effectful_sink_slots_consume_once_run1() -> bool {
+        main() == 1325083
+    }
+}

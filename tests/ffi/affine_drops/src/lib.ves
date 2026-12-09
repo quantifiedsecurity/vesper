@@ -1,0 +1,209 @@
+// Converted from tests/ffi_affine_drops.rs (`SOURCE` and `expected()`).
+// Each entry runs against the C library in c/res.c (built by crates/vesper-cli-tests/tests/ffi_affine_drops.rs)
+// and every handle it opens must be closed explicitly or released through the drop import, once.
+
+affine struct Holder {
+    p: Probe,
+    n: u64,
+}
+
+// `res_open` never returns NULL here.
+fn open(n: u64) -> Probe eff [Ffi[Res]] {
+    match Res::res_open(n) {
+        Ok(p) => p,
+        Err(_) => loop {},
+    }
+}
+
+fn eat(sink p: Probe) -> u64 eff [Ffi[Res]] {
+    1
+}
+
+// Dropped at the end of its scope.
+pub fn scope() -> u64 eff [Ffi[Res]] {
+    let p = open(1);
+    Res::res_read(in p)
+}
+
+// Closed explicitly: nothing to release.
+pub fn closed() -> u64 eff [Ffi[Res]] {
+    let p = open(2);
+    Res::res_close(sink p)
+}
+
+// Closed on one branch, released on the other.
+fn branch(n: u64) -> u64 eff [Ffi[Res]] {
+    let p = open(n);
+    if n > 1 { Res::res_close(sink p) } else { 5 }
+}
+pub fn branches() -> u64 eff [Ffi[Res]] {
+    wrapping_add(branch(1), branch(3))
+}
+
+// One handle per iteration.
+fn looped_n(n: u64) -> u64 eff [Ffi[Res]] {
+    let mut total: u64 = 0;
+    for i in 0..n {
+        let p = open(i);
+        total = wrapping_add(total, Res::res_read(in p));
+    }
+    total
+}
+pub fn looped() -> u64 eff [Ffi[Res]] {
+    looped_n(10)
+}
+
+// Overwriting a handle releases the old one.
+pub fn reassigned() -> u64 eff [Ffi[Res]] {
+    let mut p = open(1);
+    p = open(2);
+    Res::res_read(in p)
+}
+
+// A discarded call result.
+pub fn discarded() -> u64 eff [Ffi[Res]] {
+    open(3);
+    0
+}
+
+// `Option[Probe]` values release the handle they hold.
+pub fn optional() -> u64 eff [Ffi[Res]] {
+    let some = Res::res_maybe(1);
+    let none = Res::res_maybe(0);
+    let read = match Res::res_maybe(4) {
+        Some(p) => Res::res_read(in p),
+        None => 100,
+    };
+    read
+}
+
+// A field of a struct and a destructured tuple item.
+pub fn fields() -> u64 eff [Ffi[Res]] {
+    let h = Holder {
+        p: open(5),
+        n: 1,
+    };
+    let (q, m) = (open(6), wrapping_add(h.n, 1));
+    wrapping_add(h.n, m)
+}
+
+// An early return releases what the function still owns.
+fn early(n: u64) -> u64 eff [Ffi[Res]] {
+    let p = open(n);
+    if n == 0 {
+        return 7;
+    }
+    Res::res_read(in p)
+}
+pub fn early_exit() -> u64 eff [Ffi[Res]] {
+    wrapping_add(early(0), early(8))
+}
+
+// `let _ =` discards (and releases) a handle.
+pub fn wildcard() -> u64 eff [Ffi[Res]] {
+    let _ = open(11);
+    0
+}
+
+// A handle argument evaluated before a branching argument is the call's.
+fn take(sink p: Probe, n: u64) -> u64 eff [Ffi[Res]] {
+    wrapping_add(Res::res_close(sink p), n)
+}
+fn crossing(flag: bool) -> u64 eff [Ffi[Res]] {
+    take(open(12), if flag { 2 } else { 3 })
+}
+pub fn cross_block() -> u64 eff [Ffi[Res]] {
+    wrapping_add(crossing(true), crossing(false))
+}
+
+// A callee that takes the handle `sink` releases it.
+pub fn callee() -> u64 eff [Ffi[Res]] {
+    eat(open(9))
+}
+
+fn stat(which: u64) -> u64 eff [Ffi[Res]] {
+    Res::res_stat(which)
+}
+
+// The entry returned `value`, released `released` handles through the drop
+// import, and every handle it opened was closed or released exactly once.
+fn ends_once(value: u64, want: u64, released: u64) -> bool eff [Ffi[Res]] {
+    let opened = stat(0);
+    let closed = stat(1);
+    let rel = stat(2);
+    value == want && rel == released && opened == wrapping_add(closed, rel)
+}
+
+test {
+    @test
+    fn scope_releases_the_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(scope(), 101, 1)
+    }
+
+    @test
+    fn closed_releases_nothing() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(closed(), 2, 0)
+    }
+
+    @test
+    fn one_branch_closes_the_other_releases() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(branches(), 8, 1)
+    }
+
+    @test
+    fn a_handle_per_iteration() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(looped(), 1045, 10)
+    }
+
+    @test
+    fn reassigning_releases_the_old_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(reassigned(), 102, 2)
+    }
+
+    @test
+    fn a_discarded_result_is_released() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(discarded(), 0, 1)
+    }
+
+    @test
+    fn option_values_release_what_they_hold() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(optional(), 104, 2)
+    }
+
+    @test
+    fn struct_fields_and_tuple_items_are_released() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(fields(), 3, 2)
+    }
+
+    @test
+    fn an_early_return_releases_what_the_function_owns() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(early_exit(), 115, 2)
+    }
+
+    @test
+    fn a_sink_callee_releases_the_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(callee(), 1, 1)
+    }
+
+    @test
+    fn let_wildcard_releases_the_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(wildcard(), 0, 1)
+    }
+
+    @test
+    fn a_handle_evaluated_before_a_branching_argument() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(cross_block(), 29, 0)
+    }
+}
