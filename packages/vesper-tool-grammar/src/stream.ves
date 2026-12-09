@@ -1,0 +1,329 @@
+// `vesper-grammar check arrow-ipc FILE [--simd-alignment]`: the summary of an
+// Arrow IPC stream of signed 64-bit columns (`ipc_summary` of
+// crates/vesper-tools/src/grammar.rs).
+use @vesper/grammar::{GErr, ar_checked_sum, ar_get, ipc_parse_prefix};
+use @vesper/tool-kit::{push_decimal};
+use self::errors::{crate_text, ipc_text};
+use self::json::{
+    array_end, array_start, boolean, key, null, object_end, object_start, separator, signed_text,
+    text, unsigned
+};
+use self::preview::{PREVIEW_ITEMS, text_preview};
+
+const PROFILE: Str = "arrow.ipc.signed-i64/1";
+// `Limits::default()` of crates/vesper-grammar/src/ipc.rs.
+const MAX_INPUT_BYTES: u64 = 33554432;
+const MAX_METADATA_BYTES: u64 = 1048576;
+const MAX_TOTAL_METADATA_BYTES: u64 = 4194304;
+const MAX_FIELDS: u64 = 64;
+const MAX_BATCHES: u64 = 256;
+const MAX_ROWS_PER_BATCH: u64 = 1048576;
+const MAX_TOTAL_ROWS: u64 = 4194304;
+const MAX_NAME_BYTES: u64 = 256;
+const MAX_METADATA_OBJECTS: u64 = 2048;
+const MAX_DEPTH: u64 = 8;
+const MAX_WORK: u64 = 67108864;
+const MAX_ALLOCATION_BYTES: u64 = 8388608;
+// The sizes of the Rust parser's vectors: `Region`, `Field`, `I64Column`,
+// `Range<usize>` and `Batch`.
+const REGION_BYTES: u64 = 32;
+const FIELD_BYTES: u64 = 24;
+const COLUMN_BYTES: u64 = 48;
+const RANGE_BYTES: u64 = 16;
+const BATCH_BYTES: u64 = 56;
+// The port reads a host address only for `HostAddress64`, which the tool
+// never asks for.
+const NO_ADDRESS: u64 = 0;
+// `AlignmentProfile::Relative8` and `Relative64`.
+const PROFILE_RELATIVE8: u64 = 1;
+const PROFILE_RELATIVE64: u64 = 2;
+const ALIGN_8: u64 = 8;
+const ALIGN_64: u64 = 64;
+// The metadata version discriminants (`MetadataVersion::V4`, `V5`).
+const VERSION_V4: u64 = 3;
+const VERSION_V5: u64 = 4;
+const LABEL_V4: Str = "V4";
+const LABEL_V5: Str = "V5";
+// A column's sum may use this much work.
+const SUM_WORK: u64 = 1048576;
+// Batches, columns and values shown.
+const BATCHES_SHOWN: u64 = 8;
+const COLUMNS_SHOWN: u64 = 8;
+const VALUES_SHOWN: u64 = 8;
+const UNSUPPORTED_VERSION: Str = "unsupported Arrow metadata version";
+const INPUT_PREFIX: Str = "Arrow IPC input: ";
+const TRAILING_BYTES: Str = "Arrow IPC input: TrailingBytes at byte ";
+// The words of a stream: version, field count, three words per field, the
+// batch count; a batch is rows, body start, body length, version and seven
+// words per column.
+const FIELD_WORDS: u64 = 3;
+const BATCH_WORDS: u64 = 4;
+const COLUMN_WORDS: u64 = 7;
+const TRAILER_WORDS: u64 = 3;
+
+fn limit_words(relative64: bool) -> ChunkSeq[u64] {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(MAX_INPUT_BYTES);
+    w.push(MAX_METADATA_BYTES);
+    w.push(MAX_TOTAL_METADATA_BYTES);
+    w.push(MAX_FIELDS);
+    w.push(MAX_BATCHES);
+    w.push(MAX_ROWS_PER_BATCH);
+    w.push(MAX_TOTAL_ROWS);
+    w.push(MAX_NAME_BYTES);
+    w.push(MAX_METADATA_OBJECTS);
+    w.push(MAX_DEPTH);
+    w.push(MAX_WORK);
+    w.push(MAX_ALLOCATION_BYTES);
+    w.push(REGION_BYTES);
+    w.push(FIELD_BYTES);
+    w.push(COLUMN_BYTES);
+    w.push(RANGE_BYTES);
+    w.push(BATCH_BYTES);
+    w.push(NO_ADDRESS);
+    if relative64 {
+        w.push(PROFILE_RELATIVE64);
+    } else {
+        w.push(PROFILE_RELATIVE8);
+    }
+    w
+}
+
+fn at(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => w,
+        Option::None => 0,
+    }
+}
+
+fn parse_stream(
+    in input: Slice[u8],
+    in lim: Slice[u64],
+    inout words: ChunkSeq[u64]
+) -> Option[GErr] {
+    handle Fail[GErr] in {
+        words = ipc_parse_prefix(in input, in lim);
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `I64Column::checked_sum`: whether the sum exists and its bits; the failure
+// when there is one.
+fn column_sum(
+    in values: Slice[u8],
+    in validity: Slice[u8],
+    has_validity: bool,
+    rows: u64,
+    inout some: bool,
+    inout bits: u64
+) -> Option[GErr] {
+    handle Fail[GErr] in {
+        let p = ar_checked_sum(in values, in validity, has_validity, rows, SUM_WORK);
+        some = p.a == 1;
+        bits = p.b;
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// One column of a batch as the report shows it.
+fn column_report(inout r#out: ChunkSeq[u8], in body: Slice[u8], in words: Slice[u64], start: u64) {
+    let values_start = at(in words, start);
+    let values_end = at(in words, wrapping_add(start, 1));
+    let has_validity = at(in words, wrapping_add(start, 2)) != 0;
+    let validity_start = at(in words, wrapping_add(start, 3));
+    let validity_end = at(in words, wrapping_add(start, 4));
+    let rows = at(in words, wrapping_add(start, 5));
+    let nulls = at(in words, wrapping_add(start, 6));
+    let values = body[values_start..values_end];
+    let from = if has_validity { validity_start } else { 0 };
+    let to = if has_validity { validity_end } else { 0 };
+    let validity = body[from..to];
+    let mut some = false;
+    let mut bits: u64 = 0;
+    let failure = column_sum(in values, in validity, has_validity, rows, inout some, inout bits);
+    object_start(inout r#out);
+    key(inout r#out, in "nulls", true);
+    unsigned(inout r#out, nulls);
+    key(inout r#out, in "rows", false);
+    unsigned(inout r#out, rows);
+    key(inout r#out, in "sum", false);
+    match failure {
+        Option::Some(_) => null(inout r#out),
+        Option::None => {
+            if some {
+                signed_text(inout r#out, bits);
+            } else {
+                null(inout r#out);
+            }
+        },
+    }
+    key(inout r#out, in "sum_unavailable_reason", false);
+    match failure {
+        Option::Some(e) => {
+            let reason = crate_text(e);
+            text(inout r#out, in reason.as_slice());
+        },
+        Option::None => null(inout r#out),
+    }
+    let shown = if rows < VALUES_SHOWN {
+        rows
+    } else {
+        VALUES_SHOWN
+    };
+    key(inout r#out, in "values", false);
+    array_start(inout r#out);
+    for row in 0..shown {
+        separator(inout r#out, row == 0);
+        let p = ar_get(in values, in validity, has_validity, rows, row);
+        if p.a == 1 || p.a == 0 {
+            null(inout r#out);
+        } else {
+            signed_text(inout r#out, p.b);
+        }
+    }
+    array_end(inout r#out);
+    key(inout r#out, in "values_truncated", false);
+    boolean(inout r#out, rows > shown);
+    object_end(inout r#out);
+}
+
+// The `result` object of a valid Arrow IPC input, or the error message.
+pub fn ipc_summary(
+    in input: Slice[u8],
+    simd_alignment: bool,
+    inout r#out: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let lim = limit_words(simd_alignment);
+    let mut stream: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match parse_stream(in input, in lim.as_slice(), inout stream) {
+        Option::Some(e) => {
+            let detail = ipc_text(e);
+            message.extend(in INPUT_PREFIX.as_bytes());
+            message.extend(in detail.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    let words = stream.as_slice();
+    let version = at(in words, 0);
+    let field_count = at(in words, 1);
+    let count_at = wrapping_add(2, wrapping_mul(field_count, FIELD_WORDS));
+    let batch_count = at(in words, count_at);
+    let batch_size = wrapping_add(BATCH_WORDS, wrapping_mul(field_count, COLUMN_WORDS));
+    let trailer = wrapping_add(wrapping_add(count_at, 1), wrapping_mul(batch_count, batch_size));
+    let work_used = at(in words, trailer);
+    let allocation = at(in words, wrapping_add(trailer, 1));
+    let consumed = at(in words, wrapping_add(trailer, 2));
+    if consumed != input.len() {
+        message.extend(in TRAILING_BYTES.as_bytes());
+        push_decimal(inout message, consumed);
+        return false;
+    }
+    let mut label: Str = LABEL_V4;
+    if version == VERSION_V5 {
+        label = LABEL_V5;
+    } else if version != VERSION_V4 {
+        message.extend(in UNSUPPORTED_VERSION.as_bytes());
+        return false;
+    }
+    let mut total_rows: u64 = 0;
+    for b in 0..batch_count {
+        let base = wrapping_add(wrapping_add(count_at, 1), wrapping_mul(b, batch_size));
+        total_rows = wrapping_add(total_rows, at(in words, base));
+    }
+    object_start(inout r#out);
+    key(inout r#out, in "batch_count", true);
+    unsigned(inout r#out, batch_count);
+    key(inout r#out, in "batches", false);
+    array_start(inout r#out);
+    let batches_shown = if batch_count < BATCHES_SHOWN {
+        batch_count
+    } else {
+        BATCHES_SHOWN
+    };
+    for b in 0..batches_shown {
+        separator(inout r#out, b == 0);
+        let base = wrapping_add(wrapping_add(count_at, 1), wrapping_mul(b, batch_size));
+        let rows = at(in words, base);
+        let body_start = at(in words, wrapping_add(base, 1));
+        let body_length = at(in words, wrapping_add(base, 2));
+        let body = input[body_start..wrapping_add(body_start, body_length)];
+        object_start(inout r#out);
+        key(inout r#out, in "columns", true);
+        array_start(inout r#out);
+        let columns_shown = if field_count < COLUMNS_SHOWN {
+            field_count
+        } else {
+            COLUMNS_SHOWN
+        };
+        for c in 0..columns_shown {
+            separator(inout r#out, c == 0);
+            let column_at = wrapping_add(
+                wrapping_add(base, BATCH_WORDS),
+                wrapping_mul(c, COLUMN_WORDS)
+            );
+            column_report(inout r#out, in body, in words, column_at);
+        }
+        array_end(inout r#out);
+        key(inout r#out, in "columns_truncated", false);
+        boolean(inout r#out, field_count > COLUMNS_SHOWN);
+        key(inout r#out, in "rows", false);
+        unsigned(inout r#out, rows);
+        object_end(inout r#out);
+    }
+    array_end(inout r#out);
+    key(inout r#out, in "batches_truncated", false);
+    boolean(inout r#out, batch_count > BATCHES_SHOWN);
+    key(inout r#out, in "canonical_serialization_claimed", false);
+    boolean(inout r#out, false);
+    key(inout r#out, in "field_count", false);
+    unsigned(inout r#out, field_count);
+    key(inout r#out, in "fields", false);
+    array_start(inout r#out);
+    let fields_shown = if field_count < PREVIEW_ITEMS {
+        field_count
+    } else {
+        PREVIEW_ITEMS
+    };
+    for f in 0..fields_shown {
+        separator(inout r#out, f == 0);
+        let field_at = wrapping_add(2, wrapping_mul(f, FIELD_WORDS));
+        let name_start = at(in words, field_at);
+        let name_length = at(in words, wrapping_add(field_at, 1));
+        object_start(inout r#out);
+        key(inout r#out, in "name", true);
+        text_preview(inout r#out, in input[name_start..wrapping_add(name_start, name_length)]);
+        key(inout r#out, in "nullable", false);
+        boolean(inout r#out, at(in words, wrapping_add(field_at, 2)) != 0);
+        object_end(inout r#out);
+    }
+    array_end(inout r#out);
+    key(inout r#out, in "fields_truncated", false);
+    boolean(inout r#out, field_count > PREVIEW_ITEMS);
+    key(inout r#out, in "metadata_allocation_bytes", false);
+    unsigned(inout r#out, allocation);
+    key(inout r#out, in "metadata_version", false);
+    text(inout r#out, in label.as_bytes());
+    key(inout r#out, in "metadata_version_discriminant", false);
+    unsigned(inout r#out, version);
+    key(inout r#out, in "profile", false);
+    text(inout r#out, in PROFILE.as_bytes());
+    key(inout r#out, in "relative_buffer_alignment", false);
+    let alignment = if simd_alignment { ALIGN_64 } else { ALIGN_8 };
+    unsigned(inout r#out, alignment);
+    key(inout r#out, in "total_rows", false);
+    unsigned(inout r#out, total_rows);
+    key(inout r#out, in "work_used", false);
+    unsigned(inout r#out, work_used);
+    object_end(inout r#out);
+    true
+}

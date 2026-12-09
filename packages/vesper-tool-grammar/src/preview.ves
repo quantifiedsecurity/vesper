@@ -1,0 +1,84 @@
+// The bounded previews of crates/vesper-tools/src/grammar.rs: byte and text
+// previews, and the budget of preview nodes one report may spend.
+use @vesper/tool-kit::{byte_at};
+use self::json::{boolean, key, object_end, object_start, push_hex_bytes, text, unsigned};
+
+// `bytes_preview` shows this many leading bytes as hex.
+pub const BYTES_PREVIEW: u64 = 32;
+// `text_preview` shows this many leading characters.
+pub const TEXT_PREVIEW_CHARS: u64 = 128;
+// A report may spend this many preview nodes (`Preview::new`).
+pub const PREVIEW_NODES: u64 = 256;
+// A preview lists at most this many fields, children, columns' values...
+pub const PREVIEW_ITEMS: u64 = 16;
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION_BITS: u8 = 128;
+
+// What `Preview` of the Rust tool counts: the nodes still allowed, and
+// whether anything was cut.
+pub struct Preview {
+    pub remaining: u64,
+    pub truncated: bool,
+}
+
+pub fn preview_new() -> Preview {
+    Preview { remaining: PREVIEW_NODES, truncated: false }
+}
+
+// `Preview::take`: spend one node, or note that the preview is cut.
+pub fn preview_take(inout p: Preview) -> bool {
+    if p.remaining == 0 {
+        p.truncated = true;
+        false
+    } else {
+        p.remaining = wrapping_sub(p.remaining, 1);
+        true
+    }
+}
+
+// The byte offset where the character after the first `limit` characters of
+// the valid UTF-8 `bytes` starts (their length when there are no more).
+pub fn chars_end(in bytes: Slice[u8], limit: u64) -> u64 {
+    let mut seen: u64 = 0;
+    for i in 0..bytes.len() {
+        if byte_at(in bytes, i) & CONTINUATION_MASK != CONTINUATION_BITS {
+            if seen == limit {
+                return i;
+            }
+            seen = wrapping_add(seen, 1);
+        }
+    }
+    bytes.len()
+}
+
+// `bytes_preview`: `{"bytes":n,"hex_prefix":"..","truncated":b}`.
+pub fn bytes_preview(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let shown = if bytes.len() < BYTES_PREVIEW {
+        bytes.len()
+    } else {
+        BYTES_PREVIEW
+    };
+    object_start(inout r#out);
+    key(inout r#out, in "bytes", true);
+    unsigned(inout r#out, bytes.len());
+    key(inout r#out, in "hex_prefix", false);
+    let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_hex_bytes(inout hex, in bytes[0..shown]);
+    text(inout r#out, in hex.as_slice());
+    key(inout r#out, in "truncated", false);
+    boolean(inout r#out, bytes.len() > BYTES_PREVIEW);
+    object_end(inout r#out);
+}
+
+// `text_preview`: `{"preview":"..","truncated":b,"utf8_bytes":n}`.
+pub fn text_preview(inout r#out: ChunkSeq[u8], in value: Slice[u8]) {
+    let end = chars_end(in value, TEXT_PREVIEW_CHARS);
+    object_start(inout r#out);
+    key(inout r#out, in "preview", true);
+    text(inout r#out, in value[0..end]);
+    key(inout r#out, in "truncated", false);
+    boolean(inout r#out, end < value.len());
+    key(inout r#out, in "utf8_bytes", false);
+    unsigned(inout r#out, value.len());
+    object_end(inout r#out);
+}

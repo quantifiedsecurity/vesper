@@ -1,0 +1,409 @@
+// `vesper-grammar check FORMAT FILE [options]`: read-only validation of actual
+// Protobuf, DER and Arrow IPC bytes under explicit codec profiles
+// (crates/vesper-tools/src/grammar.rs), over @vesper/grammar's parsers.
+use @vesper-std/fs::{
+    IoError, Opened, error_text, kind_file, read_nofollow_limit, symlink_metadata_path
+};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, print,
+    push_decimal, report_error, same, starts_with_byte
+};
+use self::asn1::{der_summary};
+use self::digest::{blake3_hex};
+use self::json::{key, object_end, object_start, text, unsigned};
+use self::protobuf::{protobuf_summary};
+use self::stream::{ipc_summary};
+
+const HELP: Str = "Usage: vesper grammar check FORMAT FILE [options]\n\nValidate actual bytes; successful checks consume the entire input.\nFormats: protobuf, der, arrow-ipc\n\n  --schema FILE       Required strict JSON schema for protobuf\n  --set-of            Interpret the DER root as SET OF supported values\n  --simd-alignment    Require Arrow buffer offsets aligned to 64 bytes\n  --json              One structured report, including failures\n  -h, --help          Show help\n\nProtobuf uses vesper.protobuf.explicit-presence/1, not a universal protobuf\ncanonicalization standard. Singular defaults preserve explicit presence.\nDER supports a restricted universal-type profile; generic SET is unsupported.\nArrow IPC supports signed little-endian nullable i64, with ordinary eight-byte\nrelative alignment by default. IPC validation is not canonical serialization.\nSummaries are bounded previews, not complete or signable decoded messages.\nInput is limited to 8 MiB, schema to 64 KiB, output to 1 MiB; codec limits also\napply. Inputs are regular files without final symlinks. No file is modified.\nNo source macros, constant-time/SIMD execution or proof certificate is inferred.\n\nProtobuf schema shape (unknown and duplicate decoded JSON keys are rejected):\n{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[\n  {\"fields\":[{\"number\":1,\"kind\":\"u64\",\"repeated\":false}]}\n]}\nKinds: u32, u64, int32, int64, sint32, sint64, bool, fixed32, fixed64, sfixed32, sfixed64, string, bytes, message.\nThe message kind requires an additional \"message\":N index; scalar kinds forbid it.\n";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const CHECK: Str = "check";
+const PROTOBUF: Str = "protobuf";
+const DER: Str = "der";
+const ARROW_IPC: Str = "arrow-ipc";
+const JSON_FLAG: Str = "--json";
+const SCHEMA_FLAG: Str = "--schema";
+const SET_OF_FLAG: Str = "--set-of";
+const SIMD_FLAG: Str = "--simd-alignment";
+const REPORT_SCHEMA: Str = "vesper.grammar/1";
+const OPTION_START: u8 = 45;
+const SINGLE_QUOTE: u8 = 39;
+const LINE_FEED: u8 = 10;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+// The formats.
+const FORMAT_PROTOBUF: u64 = 0;
+const FORMAT_DER: u64 = 1;
+const FORMAT_ARROW_IPC: u64 = 2;
+// The CLI's bounds: input 8 MiB, schema 64 KiB, output 1 MiB.
+const MAX_INPUT: u64 = 8388608;
+const MAX_SCHEMA: u64 = 65536;
+const MAX_OUTPUT: u64 = 1048576;
+const OUTPUT_LIMIT: Str = "grammar output exceeds 1 MiB";
+const NOT_REGULAR: Str = ": expected a bounded regular file without final symlinks";
+
+// What the arguments ask for.
+struct Options {
+    format: u64,
+    input: ChunkSeq[u8],
+    schema: ChunkSeq[u8],
+    has_schema: bool,
+    set_of: bool,
+    simd_alignment: bool,
+}
+
+enum Request {
+    Help,
+    Check(Options),
+    Rejected(ChunkSeq[u8]),
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn is_help(in text: Slice[u8]) -> bool {
+    same(in text, in HELP_LONG.as_bytes()) || same(in text, in HELP_SHORT.as_bytes())
+}
+
+fn named(in text: Slice[u8], name: Str) -> bool {
+    same(in text, in name.as_bytes())
+}
+
+fn unknown_option(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "unknown grammar option '".as_bytes());
+    message.extend(in text);
+    message.push(SINGLE_QUOTE);
+    message
+}
+
+fn parse_arguments(in args: Arguments) -> Request {
+    let count = argument_count(in args);
+    for i in 0..count {
+        let a = argument(in args, i);
+        if is_help(in a.as_slice()) {
+            return Request::Help;
+        }
+    }
+    let first = argument(in args, 0);
+    if count == 0 || !named(in first.as_slice(), CHECK) {
+        return Request::Rejected(copy_of("grammar requires check; see grammar --help"));
+    }
+    let second = argument(in args, 1);
+    let mut format: u64 = FORMAT_PROTOBUF;
+    if count >= 2 && named(in second.as_slice(), PROTOBUF) {
+        format = FORMAT_PROTOBUF;
+    } else if count >= 2 && named(in second.as_slice(), DER) {
+        format = FORMAT_DER;
+    } else if count >= 2 && named(in second.as_slice(), ARROW_IPC) {
+        format = FORMAT_ARROW_IPC;
+    } else {
+        return Request::Rejected(copy_of("grammar check requires protobuf, der or arrow-ipc"));
+    }
+    let mut options = Options {
+        format: format,
+        input: ChunkSeq::new[u8](),
+        schema: ChunkSeq::new[u8](),
+        has_schema: false,
+        set_of: false,
+        simd_alignment: false,
+    };
+    let mut have_input = false;
+    let mut i: u64 = 2;
+    loop {
+        if i >= count {
+            break;
+        }
+        let a = argument(in args, i);
+        let t = a.as_slice();
+        i = wrapping_add(i, 1);
+        if named(in t, JSON_FLAG) {
+            continue;
+        }
+        if named(in t, SCHEMA_FLAG) {
+            if i >= count {
+                return Request::Rejected(copy_of("--schema requires a file"));
+            }
+            let path = argument(in args, i);
+            i = wrapping_add(i, 1);
+            if options.has_schema {
+                return Request::Rejected(copy_of("--schema may be supplied once"));
+            }
+            options.schema = path;
+            options.has_schema = true;
+            continue;
+        }
+        if named(in t, SET_OF_FLAG) && !options.set_of {
+            options.set_of = true;
+            continue;
+        }
+        if named(in t, SIMD_FLAG) && !options.simd_alignment {
+            options.simd_alignment = true;
+            continue;
+        }
+        if starts_with_byte(in t, OPTION_START) {
+            return Request::Rejected(unknown_option(in t));
+        }
+        if have_input {
+            return Request::Rejected(copy_of("grammar check accepts one input file"));
+        }
+        options.input = argument(in args, wrapping_sub(i, 1));
+        have_input = true;
+    }
+    if !have_input {
+        return Request::Rejected(copy_of("grammar check requires an input file"));
+    }
+    if (options.format == FORMAT_PROTOBUF) != options.has_schema {
+        return Request::Rejected(copy_of(
+            "--schema is required for protobuf and unsupported for other formats"
+        ));
+    }
+    if options.set_of && options.format != FORMAT_DER {
+        return Request::Rejected(copy_of("--set-of requires der"));
+    }
+    if options.simd_alignment && options.format != FORMAT_ARROW_IPC {
+        return Request::Rejected(copy_of("--simd-alignment requires arrow-ipc"));
+    }
+    Request::Check(options)
+}
+
+fn format_name(format: u64) -> Str {
+    if format == FORMAT_PROTOBUF {
+        PROTOBUF
+    } else if format == FORMAT_DER {
+        DER
+    } else {
+        ARROW_IPC
+    }
+}
+
+// The text of an I/O error alone (`e.to_string()`).
+fn io_text(error: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    error_text(error)
+}
+
+fn not_regular(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in NOT_REGULAR.as_bytes());
+    message
+}
+
+// Whether the path itself (no final symlink followed) is a regular file; the
+// I/O error otherwise.
+fn is_regular(in path: Slice[u8], inout regular: bool) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = symlink_metadata_path(in path);
+        regular = meta.kind == kind_file();
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn open_limited(
+    in path: Slice[u8],
+    limit: u64,
+    inout opened: Option[Opened]
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        opened = Option::Some(read_nofollow_limit(in path, limit));
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `read_bounded`: the bytes of a regular file of at most `max` bytes; the
+// error message otherwise.
+fn read_bounded(
+    in path: Slice[u8],
+    max: u64,
+    inout data: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let mut regular = false;
+    match is_regular(in path, inout regular) {
+        Option::Some(e) => {
+            message = io_text(e);
+            return false;
+        },
+        Option::None => (),
+    }
+    if !regular {
+        message = not_regular(in path);
+        return false;
+    }
+    let mut opened: Option[Opened] = Option::None;
+    match open_limited(in path, wrapping_add(max, 1), inout opened) {
+        Option::Some(e) => {
+            message = io_text(e);
+            return false;
+        },
+        Option::None => (),
+    }
+    match opened {
+        Option::Some(file) => {
+            if !file.id.regular || file.id.size > max || file.bytes.len() > max {
+                message = not_regular(in path);
+                return false;
+            }
+            data.extend(in file.bytes.as_slice());
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// The report of a valid input: the compact JSON object and the plain line.
+struct Valid {
+    json: ChunkSeq[u8],
+    line: ChunkSeq[u8],
+}
+
+fn valid_report(
+    format: u64,
+    in path: Slice[u8],
+    in input: Slice[u8],
+    in result: Slice[u8]
+) -> Valid {
+    let hash = blake3_hex(in input);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    object_start(inout r#out);
+    key(inout r#out, in "consumed_bytes", true);
+    unsigned(inout r#out, input.len());
+    key(inout r#out, in "format", false);
+    text(inout r#out, in format_name(format).as_bytes());
+    key(inout r#out, in "input", false);
+    text(inout r#out, in path);
+    key(inout r#out, in "input_blake3", false);
+    text(inout r#out, in hash.as_slice());
+    key(inout r#out, in "input_bytes", false);
+    unsigned(inout r#out, input.len());
+    key(inout r#out, in "result", false);
+    r#out.extend(in result);
+    key(inout r#out, in "schema", false);
+    text(inout r#out, in REPORT_SCHEMA.as_bytes());
+    key(inout r#out, in "status", false);
+    text(inout r#out, in "valid".as_bytes());
+    object_end(inout r#out);
+    r#out.push(LINE_FEED);
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in "Valid ".as_bytes());
+    line.extend(in format_name(format).as_bytes());
+    line.push(COLON);
+    line.push(SPACE);
+    push_decimal(inout line, input.len());
+    line.extend(in " bytes, exact consumption".as_bytes());
+    line.push(LINE_FEED);
+    Valid { json: r#out, line: line }
+}
+
+// The compact report of a failure.
+fn invalid_report(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    object_start(inout r#out);
+    key(inout r#out, in "error", true);
+    text(inout r#out, in message);
+    key(inout r#out, in "schema", false);
+    text(inout r#out, in REPORT_SCHEMA.as_bytes());
+    key(inout r#out, in "status", false);
+    text(inout r#out, in "invalid".as_bytes());
+    object_end(inout r#out);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn has_json_flag(in args: Arguments) -> bool {
+    for i in 0..argument_count(in args) {
+        let a = argument(in args, i);
+        if same(in a.as_slice(), in JSON_FLAG.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn printed(in text: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    if print(in text) { EXIT_OK } else { EXIT_PANIC }
+}
+
+// How an error ends the Rust tool: the JSON report first when `--json` asked
+// for it, then `vesper: <message>`.
+fn fail(in message: Slice[u8], json: bool) -> u64 eff [Ffi[StdFs]] {
+    if json {
+        let report = invalid_report(in message);
+        if !print(in report.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    report_error(in message);
+    EXIT_FAILED
+}
+
+// `execute`: read the input (and the schema), summarize it and report.
+fn check(in options: Options, json: bool) -> u64 eff [Ffi[StdFs]] {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_bounded(in options.input.as_slice(), MAX_INPUT, inout input, inout message) {
+        return fail(in message.as_slice(), json);
+    }
+    let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ok = false;
+    if options.format == FORMAT_PROTOBUF {
+        let mut schema: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_bounded(in options.schema.as_slice(), MAX_SCHEMA, inout schema, inout message) {
+            return fail(in message.as_slice(), json);
+        }
+        ok = protobuf_summary(
+            in input.as_slice(),
+            in schema.as_slice(),
+            inout result,
+            inout message
+        );
+    } else if options.format == FORMAT_DER {
+        ok = der_summary(in input.as_slice(), options.set_of, inout result, inout message);
+    } else {
+        ok = ipc_summary(in input.as_slice(), options.simd_alignment, inout result, inout message);
+    }
+    if !ok {
+        return fail(in message.as_slice(), json);
+    }
+    let report = valid_report(
+        options.format,
+        in options.input.as_slice(),
+        in input.as_slice(),
+        in result.as_slice()
+    );
+    if report.json.len() > MAX_OUTPUT {
+        let limit = copy_of(OUTPUT_LIMIT);
+        report_error(in limit.as_slice());
+        return EXIT_FAILED;
+    }
+    if json {
+        printed(in report.json.as_slice())
+    } else {
+        printed(in report.line.as_slice())
+    }
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    let json = has_json_flag(in args);
+    match parse_arguments(in args) {
+        Request::Help => printed(in HELP.as_bytes()),
+        Request::Rejected(message) => fail(in message.as_slice(), json),
+        Request::Check(options) => check(in options, json),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

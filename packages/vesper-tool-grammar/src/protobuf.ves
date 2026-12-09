@@ -1,0 +1,420 @@
+// `vesper-grammar check protobuf FILE --schema FILE`: the summary of a
+// message that the explicit-presence profile accepts (`protobuf_summary` of
+// crates/vesper-tools/src/grammar.rs).
+use @vesper/grammar::{GErr, pb_encode_into, pb_encoded_size, pb_parse_exact, pb_schema_validate};
+use @vesper/tool-kit::{byte_at};
+use self::digest::{blake3_hex};
+use self::errors::{protobuf_text};
+use self::json::{
+    array_end, array_start, boolean, key, literal, object_end, object_start, separator, signed_text,
+    text, unsigned, unsigned_text
+};
+use self::preview::{
+    PREVIEW_ITEMS, Preview, TEXT_PREVIEW_CHARS, BYTES_PREVIEW, bytes_preview, chars_end,
+    preview_new, preview_take, text_preview
+};
+use self::schema::{load_schema};
+
+const PROFILE: Str = "vesper.protobuf.explicit-presence/1";
+// `Limits::default()` of crates/vesper-grammar/src/protobuf.rs.
+const MAX_SCHEMA_MESSAGES: u64 = 128;
+const MAX_SCHEMA_FIELDS: u64 = 1024;
+const MAX_FIELDS_PER_MESSAGE: u64 = 128;
+const MAX_DEPTH: u64 = 32;
+const MAX_INPUT_BYTES: u64 = 4194304;
+const MAX_OUTPUT_BYTES: u64 = 4194304;
+const MAX_PAYLOAD_BYTES: u64 = 1048576;
+const MAX_NODES: u64 = 65536;
+const MAX_METADATA_BYTES: u64 = 8388608;
+const MAX_WORK: u64 = 67108864;
+// `size_of::<Meta>()` and `size_of::<FieldValue<'_>>()`, which the budgets
+// count.
+const META_BYTES: u64 = 16;
+const FIELD_VALUE_BYTES: u64 = 32;
+// The CLI's buffer for the canonical re-encoding.
+const MAX_BUFFER: u64 = 8388608;
+const ROUNDTRIP_FAILED: Str = "protobuf accepted bytes did not roundtrip canonically";
+const BUFFER_LIMIT: Str = "canonical re-encoding exceeds the CLI buffer limit";
+const SCHEMA_PREFIX: Str = "protobuf schema: ";
+const INPUT_PREFIX: Str = "protobuf input: ";
+// A message in a stream: its count word, then four words per field.
+const FIELD_WORDS: u64 = 4;
+// The value indices of the stream (`Kind`/`Value`, U32 0 .. Message 13).
+const V_U32: u64 = 0;
+const V_U64: u64 = 1;
+const V_INT32: u64 = 2;
+const V_INT64: u64 = 3;
+const V_SINT32: u64 = 4;
+const V_SINT64: u64 = 5;
+const V_BOOL: u64 = 6;
+const V_FIXED32: u64 = 7;
+const V_FIXED64: u64 = 8;
+const V_SFIXED32: u64 = 9;
+const V_SFIXED64: u64 = 10;
+const V_STRING: u64 = 11;
+const V_BYTES: u64 = 12;
+const V_MESSAGE: u64 = 13;
+
+fn limit_words() -> ChunkSeq[u64] {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(MAX_SCHEMA_MESSAGES);
+    w.push(MAX_SCHEMA_FIELDS);
+    w.push(MAX_FIELDS_PER_MESSAGE);
+    w.push(MAX_DEPTH);
+    w.push(MAX_INPUT_BYTES);
+    w.push(MAX_OUTPUT_BYTES);
+    w.push(MAX_PAYLOAD_BYTES);
+    w.push(MAX_NODES);
+    w.push(MAX_METADATA_BYTES);
+    w.push(MAX_WORK);
+    w.push(META_BYTES);
+    w.push(FIELD_VALUE_BYTES);
+    w
+}
+
+fn prefixed(prefix: Str, in detail: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in prefix.as_bytes());
+    r#out.extend(in detail);
+    r#out
+}
+
+fn plain(in message: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in message.as_bytes());
+    r#out
+}
+
+fn at(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => w,
+        Option::None => 0,
+    }
+}
+
+// The failure of `pb_schema_validate`, if any.
+fn validate_schema(in flat: Slice[u64], root: u64, in lim: Slice[u64]) -> Option[GErr] {
+    handle Fail[GErr] in {
+        pb_schema_validate(in flat, root, in lim);
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn parse_message(
+    in flat: Slice[u64],
+    root: u64,
+    in lim: Slice[u64],
+    in input: Slice[u8],
+    inout words: ChunkSeq[u64]
+) -> Option[GErr] {
+    handle Fail[GErr] in {
+        words = pb_parse_exact(in flat, root, in lim, in input);
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn size_of_message(
+    in flat: Slice[u64],
+    root: u64,
+    in lim: Slice[u64],
+    in words: Slice[u64],
+    inout size: u64
+) -> Option[GErr] {
+    handle Fail[GErr] in {
+        size = pb_encoded_size(in flat, root, in lim, in words);
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn encode_message(
+    in flat: Slice[u64],
+    root: u64,
+    in lim: Slice[u64],
+    in words: Slice[u64],
+    in arena: Slice[u8],
+    inout buffer: ChunkSeq[u8],
+    size: u64,
+    inout written: u64
+) -> Option[GErr] {
+    handle Fail[GErr] in {
+        written = pb_encode_into(in flat, root, in lim, in words, in arena, inout buffer[0..size]);
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Give every nested message field of the stream at `start` the index just
+// past its subtree, as the encoder reads it (`flatten_protobuf`); the index
+// past the message.
+fn mark_ends(inout words: ChunkSeq[u64], start: u64) -> u64 {
+    let count = match words.try_get(start) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    };
+    let mut cur = wrapping_add(start, 1);
+    for _i in 0..count {
+        let tag = match words.try_get(wrapping_add(cur, 1)) {
+            Option::Some(t) => t,
+            Option::None => 0,
+        };
+        if tag == V_MESSAGE {
+            let end = mark_ends(inout words, wrapping_add(cur, FIELD_WORDS));
+            words.try_set(wrapping_add(cur, 2), end);
+            cur = end;
+        } else {
+            cur = wrapping_add(cur, FIELD_WORDS);
+        }
+    }
+    cur
+}
+
+fn push_scalar(inout r#out: ChunkSeq[u8], kind: Str, in words: Slice[u64], cur: u64, signed: bool) {
+    object_start(inout r#out);
+    key(inout r#out, in "kind", true);
+    text(inout r#out, in kind.as_bytes());
+    key(inout r#out, in "value", false);
+    let x = at(in words, wrapping_add(cur, 2));
+    if signed {
+        signed_text(inout r#out, x);
+    } else {
+        unsigned_text(inout r#out, x);
+    }
+    object_end(inout r#out);
+}
+
+// `proto_preview` of the message whose stream starts at `start`.
+fn message_preview(
+    inout r#out: ChunkSeq[u8],
+    in words: Slice[u64],
+    in input: Slice[u8],
+    start: u64,
+    inout preview: Preview
+) {
+    let count = at(in words, start);
+    let mut cur = wrapping_add(start, 1);
+    let mut shown: u64 = 0;
+    let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _i in 0..count {
+        if shown >= PREVIEW_ITEMS {
+            break;
+        }
+        if !preview_take(inout preview) {
+            break;
+        }
+        let tag = at(in words, wrapping_add(cur, 1));
+        separator(inout fields, shown == 0);
+        object_start(inout fields);
+        key(inout fields, in "number", true);
+        unsigned(inout fields, at(in words, cur));
+        key(inout fields, in "value", false);
+        let x = at(in words, wrapping_add(cur, 2));
+        let len = at(in words, wrapping_add(cur, 3));
+        if tag == V_U32 {
+            push_scalar(inout fields, "u32", in words, cur, false);
+        } else if tag == V_U64 {
+            push_scalar(inout fields, "u64", in words, cur, false);
+        } else if tag == V_INT32 {
+            push_scalar(inout fields, "int32", in words, cur, true);
+        } else if tag == V_INT64 {
+            push_scalar(inout fields, "int64", in words, cur, true);
+        } else if tag == V_SINT32 {
+            push_scalar(inout fields, "sint32", in words, cur, true);
+        } else if tag == V_SINT64 {
+            push_scalar(inout fields, "sint64", in words, cur, true);
+        } else if tag == V_BOOL {
+            object_start(inout fields);
+            key(inout fields, in "kind", true);
+            text(inout fields, in "bool".as_bytes());
+            key(inout fields, in "value", false);
+            boolean(inout fields, x != 0);
+            object_end(inout fields);
+        } else if tag == V_FIXED32 {
+            push_scalar(inout fields, "fixed32", in words, cur, false);
+        } else if tag == V_FIXED64 {
+            push_scalar(inout fields, "fixed64", in words, cur, false);
+        } else if tag == V_SFIXED32 {
+            push_scalar(inout fields, "sfixed32", in words, cur, true);
+        } else if tag == V_SFIXED64 {
+            push_scalar(inout fields, "sfixed64", in words, cur, true);
+        } else if tag == V_STRING {
+            let value = input[x..wrapping_add(x, len)];
+            if chars_end(in value, TEXT_PREVIEW_CHARS) < value.len() {
+                preview.truncated = true;
+            }
+            object_start(inout fields);
+            key(inout fields, in "kind", true);
+            text(inout fields, in "string".as_bytes());
+            key(inout fields, in "value", false);
+            text_preview(inout fields, in value);
+            object_end(inout fields);
+        } else if tag == V_BYTES {
+            let value = input[x..wrapping_add(x, len)];
+            if value.len() > BYTES_PREVIEW {
+                preview.truncated = true;
+            }
+            object_start(inout fields);
+            key(inout fields, in "kind", true);
+            text(inout fields, in "bytes".as_bytes());
+            key(inout fields, in "value", false);
+            bytes_preview(inout fields, in value);
+            object_end(inout fields);
+        } else {
+            object_start(inout fields);
+            key(inout fields, in "kind", true);
+            text(inout fields, in "message".as_bytes());
+            key(inout fields, in "value", false);
+            message_preview(
+                inout fields,
+                in words,
+                in input,
+                wrapping_add(cur, FIELD_WORDS),
+                inout preview
+            );
+            object_end(inout fields);
+        }
+        object_end(inout fields);
+        shown = wrapping_add(shown, 1);
+        if tag == V_MESSAGE {
+            cur = x;
+        } else {
+            cur = wrapping_add(cur, FIELD_WORDS);
+        }
+    }
+    let truncated = shown != count;
+    if truncated {
+        preview.truncated = true;
+    }
+    object_start(inout r#out);
+    key(inout r#out, in "field_occurrences", true);
+    unsigned(inout r#out, count);
+    key(inout r#out, in "fields", false);
+    array_start(inout r#out);
+    r#out.extend(in fields.as_slice());
+    array_end(inout r#out);
+    key(inout r#out, in "truncated", false);
+    boolean(inout r#out, truncated);
+    object_end(inout r#out);
+}
+
+// The `result` object of a valid Protobuf input, or the error message.
+pub fn protobuf_summary(
+    in input: Slice[u8],
+    in schema_bytes: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let mut flat: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut root: u64 = 0;
+    let mut messages: u64 = 0;
+    if !load_schema(in schema_bytes, inout flat, inout root, inout messages, inout message) {
+        return false;
+    }
+    let lim = limit_words();
+    match validate_schema(in flat.as_slice(), root, in lim.as_slice()) {
+        Option::Some(e) => {
+            let detail = protobuf_text(e);
+            message = prefixed(SCHEMA_PREFIX, in detail.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match parse_message(in flat.as_slice(), root, in lim.as_slice(), in input, inout words) {
+        Option::Some(e) => {
+            let detail = protobuf_text(e);
+            message = prefixed(INPUT_PREFIX, in detail.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    mark_ends(inout words, 0);
+    let mut size: u64 = 0;
+    match size_of_message(
+        in flat.as_slice(),
+        root,
+        in lim.as_slice(),
+        in words.as_slice(),
+        inout size
+    ) {
+        Option::Some(e) => {
+            message = protobuf_text(e);
+            return false;
+        },
+        Option::None => (),
+    }
+    if size > MAX_BUFFER {
+        message = plain(BUFFER_LIMIT);
+        return false;
+    }
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buffer.resize(size, 0);
+    let mut written: u64 = 0;
+    match encode_message(
+        in flat.as_slice(),
+        root,
+        in lim.as_slice(),
+        in words.as_slice(),
+        in input,
+        inout buffer,
+        size,
+        inout written
+    ) {
+        Option::Some(e) => {
+            message = protobuf_text(e);
+            return false;
+        },
+        Option::None => (),
+    }
+    if written != input.len() || !same_bytes(in buffer.as_slice(), in input) {
+        message = plain(ROUNDTRIP_FAILED);
+        return false;
+    }
+    let mut preview = preview_new();
+    let mut projection: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message_preview(inout projection, in words.as_slice(), in input, 0, inout preview);
+    let schema_hash = blake3_hex(in schema_bytes);
+    object_start(inout r#out);
+    key(inout r#out, in "profile", true);
+    text(inout r#out, in PROFILE.as_bytes());
+    key(inout r#out, in "projection", false);
+    r#out.extend(in projection.as_slice());
+    key(inout r#out, in "projection_truncated", false);
+    boolean(inout r#out, preview.truncated);
+    key(inout r#out, in "root_message", false);
+    unsigned(inout r#out, root);
+    key(inout r#out, in "roundtrip_bytes_equal", false);
+    literal(inout r#out, in "true");
+    key(inout r#out, in "schema_blake3", false);
+    text(inout r#out, in schema_hash.as_slice());
+    key(inout r#out, in "schema_messages", false);
+    unsigned(inout r#out, messages);
+    object_end(inout r#out);
+    true
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}

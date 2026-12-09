@@ -1,0 +1,371 @@
+// `vesper-grammar check der FILE [--set-of]`: the summary of a DER value in
+// the universal-type profile (`der_summary` of
+// crates/vesper-tools/src/grammar.rs).
+use @vesper/grammar::{GErr, der_as_i64, der_parse_prefix, der_reencode_into};
+use @vesper/tool-kit::{byte_at, push_decimal};
+use self::errors::{der_text};
+use self::json::{
+    array_end, array_start, boolean, key, literal, null, object_end, object_start, separator, text,
+    unsigned, signed_text
+};
+use self::preview::{
+    BYTES_PREVIEW, PREVIEW_ITEMS, Preview, bytes_preview, preview_new, preview_take
+};
+
+const PROFILE: Str = "vesper.der.universal-subset/1";
+// `Limits::default()` of crates/vesper-grammar/src/der.rs.
+const MAX_INPUT_BYTES: u64 = 1048576;
+const MAX_VALUE_BYTES: u64 = 1048576;
+const MAX_NODES: u64 = 4096;
+const MAX_SCHEMA_NODES: u64 = 1024;
+const MAX_DEPTH: u64 = 32;
+const MAX_WORK: u64 = 16777216;
+const MAX_METADATA_BYTES: u64 = 524288;
+const MAX_OUTPUT_BYTES: u64 = 1048576;
+const MAX_INTERMEDIATE_BYTES: u64 = 8388608;
+// `size_of::<Record>()` and the encoder's per-node metadata (two `Vec`
+// controls and two `usize`).
+const RECORD_BYTES: u64 = 48;
+const ENCODE_METADATA_BYTES: u64 = 64;
+// The CLI's buffer for the canonical re-encoding.
+const MAX_BUFFER: u64 = 8388608;
+const BUFFER_LIMIT: Str = "canonical re-encoding exceeds the CLI buffer limit";
+const ROUNDTRIP_FAILED: Str = "DER accepted bytes did not roundtrip canonically";
+const INPUT_PREFIX: Str = "DER input: ";
+const REENCODING_PREFIX: Str = "DER re-encoding: ";
+const TRAILING_BYTES: Str = "DER input: TrailingBytes at byte ";
+// A document record: kind, start, content, end, next, depth.
+const RECORD_WORDS: u64 = 6;
+const R_KIND: u64 = 0;
+const R_START: u64 = 1;
+const R_CONTENT: u64 = 2;
+const R_END: u64 = 3;
+const R_NEXT: u64 = 4;
+// The kind indices of a record (`der::Kind`).
+const K_BOOLEAN: u64 = 0;
+const K_INTEGER: u64 = 1;
+const K_BIT_STRING: u64 = 2;
+const K_OCTET_STRING: u64 = 3;
+const K_NULL: u64 = 4;
+const K_OBJECT_IDENTIFIER: u64 = 5;
+const K_UTF8_STRING: u64 = 6;
+const K_IA5_STRING: u64 = 7;
+const K_PRINTABLE_STRING: u64 = 8;
+const K_SEQUENCE: u64 = 9;
+const K_SET_OF: u64 = 10;
+// A bit string's content is its unused-bit count and the payload.
+const BIT_STRING_PREVIEW: u64 = 33;
+// DER TRUE is all ones.
+const DER_TRUE: u8 = 255;
+// The schema graphs of `flatten_schema`: `Any`, and `SetOf(Any)`.
+const SCHEMA_KIND_ANY: u64 = 0;
+const SCHEMA_KIND_SET_OF: u64 = 12;
+
+fn kind_name(kind: u64) -> Str {
+    match kind {
+        0 => "Boolean",
+        1 => "Integer",
+        2 => "BitString",
+        3 => "OctetString",
+        4 => "Null",
+        5 => "ObjectIdentifier",
+        6 => "Utf8String",
+        7 => "Ia5String",
+        8 => "PrintableString",
+        9 => "Sequence",
+        _ => "SetOf",
+    }
+}
+
+fn limit_words() -> ChunkSeq[u64] {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(MAX_INPUT_BYTES);
+    w.push(MAX_VALUE_BYTES);
+    w.push(MAX_NODES);
+    w.push(MAX_SCHEMA_NODES);
+    w.push(MAX_DEPTH);
+    w.push(MAX_WORK);
+    w.push(MAX_METADATA_BYTES);
+    w.push(MAX_OUTPUT_BYTES);
+    w.push(MAX_INTERMEDIATE_BYTES);
+    w.push(RECORD_BYTES);
+    w.push(ENCODE_METADATA_BYTES);
+    w
+}
+
+// The schema graph (`flatten_schema`): the node count, one record offset per
+// node, then the records. `Any` is one node; `SetOf(Any)` is the set node
+// pointing at an `Any` node.
+fn schema_words(set_of: bool) -> ChunkSeq[u64] {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if set_of {
+        w.push(2);
+        w.push(3);
+        w.push(5);
+        w.push(SCHEMA_KIND_SET_OF);
+        w.push(1);
+        w.push(SCHEMA_KIND_ANY);
+    } else {
+        w.push(1);
+        w.push(2);
+        w.push(SCHEMA_KIND_ANY);
+    }
+    w
+}
+
+fn prefixed(prefix: Str, in detail: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in prefix.as_bytes());
+    r#out.extend(in detail);
+    r#out
+}
+
+fn plain(in message: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in message.as_bytes());
+    r#out
+}
+
+fn at(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => w,
+        Option::None => 0,
+    }
+}
+
+fn parse_document(
+    in input: Slice[u8],
+    in schema: Slice[u64],
+    in lim: Slice[u64],
+    inout words: ChunkSeq[u64]
+) -> Option[GErr] {
+    handle Fail[GErr] in {
+        words = der_parse_prefix(in input, in schema, in lim);
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn reencode(
+    in records: Slice[u64],
+    in input: Slice[u8],
+    in lim: Slice[u64],
+    inout buffer: ChunkSeq[u8],
+    size: u64,
+    inout written: u64
+) -> Option[GErr] {
+    handle Fail[GErr] in {
+        written = der_reencode_into(in records, in input, in lim, inout buffer[0..size]);
+        let none: Option[GErr] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `Node::as_i64` of an integer's content: the value's bits, or none.
+fn integer_bits(in content: Slice[u8], inout bits: u64) -> bool {
+    handle Fail[GErr] in {
+        bits = der_as_i64(in content);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// `der_preview` of record `index`.
+fn node_preview(
+    inout r#out: ChunkSeq[u8],
+    in recs: Slice[u64],
+    in input: Slice[u8],
+    index: u64,
+    inout preview: Preview
+) {
+    let base = wrapping_mul(index, RECORD_WORDS);
+    let kind = at(in recs, wrapping_add(base, R_KIND));
+    let start = at(in recs, wrapping_add(base, R_START));
+    let content_at = at(in recs, wrapping_add(base, R_CONTENT));
+    let end = at(in recs, wrapping_add(base, R_END));
+    let next = at(in recs, wrapping_add(base, R_NEXT));
+    let content = input[content_at..end];
+    if kind == K_INTEGER
+        || kind == K_OCTET_STRING
+        || kind == K_OBJECT_IDENTIFIER
+        || kind == K_UTF8_STRING
+        || kind == K_IA5_STRING
+        || kind == K_PRINTABLE_STRING
+    {
+        if content.len() > BYTES_PREVIEW {
+            preview.truncated = true;
+        }
+    } else if kind == K_BIT_STRING {
+        if content.len() > BIT_STRING_PREVIEW {
+            preview.truncated = true;
+        }
+    }
+    let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if kind == K_BOOLEAN {
+        object_start(inout value);
+        key(inout value, in "value", true);
+        boolean(inout value, byte_at(in content, 0) == DER_TRUE);
+        object_end(inout value);
+    } else if kind == K_INTEGER {
+        object_start(inout value);
+        key(inout value, in "twos_complement", true);
+        bytes_preview(inout value, in content);
+        key(inout value, in "value_i64", false);
+        let mut bits: u64 = 0;
+        if integer_bits(in content, inout bits) {
+            signed_text(inout value, bits);
+        } else {
+            null(inout value);
+        }
+        object_end(inout value);
+    } else if kind == K_BIT_STRING {
+        object_start(inout value);
+        key(inout value, in "payload", true);
+        bytes_preview(inout value, in content[1..content.len()]);
+        key(inout value, in "unused_bits", false);
+        unsigned(inout value, widen_u64(byte_at(in content, 0)));
+        object_end(inout value);
+    } else if kind == K_NULL {
+        null(inout value);
+    } else if kind == K_SEQUENCE || kind == K_SET_OF {
+        let mut children: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut count: u64 = 0;
+        let mut shown: u64 = 0;
+        let mut child = wrapping_add(index, 1);
+        let mut stopped = false;
+        loop {
+            if child >= next {
+                break;
+            }
+            count = wrapping_add(count, 1);
+            if !stopped && shown < PREVIEW_ITEMS {
+                if preview_take(inout preview) {
+                    separator(inout children, shown == 0);
+                    node_preview(inout children, in recs, in input, child, inout preview);
+                    shown = wrapping_add(shown, 1);
+                } else {
+                    stopped = true;
+                }
+            }
+            child = at(in recs, wrapping_add(wrapping_mul(child, RECORD_WORDS), R_NEXT));
+        }
+        let truncated = shown != count;
+        if truncated {
+            preview.truncated = true;
+        }
+        object_start(inout value);
+        key(inout value, in "child_count", true);
+        unsigned(inout value, count);
+        key(inout value, in "children", false);
+        array_start(inout value);
+        value.extend(in children.as_slice());
+        array_end(inout value);
+        key(inout value, in "truncated", false);
+        boolean(inout value, truncated);
+        object_end(inout value);
+    } else {
+        bytes_preview(inout value, in content);
+    }
+    object_start(inout r#out);
+    key(inout r#out, in "encoded_bytes", true);
+    unsigned(inout r#out, wrapping_sub(end, start));
+    key(inout r#out, in "kind", false);
+    text(inout r#out, in kind_name(kind).as_bytes());
+    key(inout r#out, in "value", false);
+    r#out.extend(in value.as_slice());
+    object_end(inout r#out);
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The `result` object of a valid DER input, or the error message.
+pub fn der_summary(
+    in input: Slice[u8],
+    set_of: bool,
+    inout r#out: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let schema = schema_words(set_of);
+    let lim = limit_words();
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match parse_document(in input, in schema.as_slice(), in lim.as_slice(), inout words) {
+        Option::Some(e) => {
+            let detail = der_text(e);
+            message = prefixed(INPUT_PREFIX, in detail.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    let used = wrapping_sub(words.len(), 1);
+    let consumed = at(in words.as_slice(), used);
+    if consumed != input.len() {
+        let mut text_out = plain(TRAILING_BYTES);
+        push_decimal(inout text_out, consumed);
+        message = text_out;
+        return false;
+    }
+    if input.len() > MAX_BUFFER {
+        message = plain(BUFFER_LIMIT);
+        return false;
+    }
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buffer.resize(input.len(), 0);
+    let mut written: u64 = 0;
+    let all = words.as_slice();
+    match reencode(
+        in all[0..used],
+        in input,
+        in lim.as_slice(),
+        inout buffer,
+        input.len(),
+        inout written
+    ) {
+        Option::Some(e) => {
+            let detail = der_text(e);
+            message = prefixed(REENCODING_PREFIX, in detail.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    if written != input.len() || !same_bytes(in buffer.as_slice(), in input) {
+        message = plain(ROUNDTRIP_FAILED);
+        return false;
+    }
+    let nodes = used / RECORD_WORDS;
+    let mut preview = preview_new();
+    let mut projection: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    node_preview(inout projection, in all[0..used], in input, 0, inout preview);
+    object_start(inout r#out);
+    key(inout r#out, in "nodes", true);
+    unsigned(inout r#out, nodes);
+    key(inout r#out, in "profile", false);
+    text(inout r#out, in PROFILE.as_bytes());
+    key(inout r#out, in "projection", false);
+    r#out.extend(in projection.as_slice());
+    key(inout r#out, in "projection_truncated", false);
+    boolean(inout r#out, preview.truncated);
+    key(inout r#out, in "root_set_of", false);
+    boolean(inout r#out, set_of);
+    key(inout r#out, in "roundtrip_bytes_equal", false);
+    literal(inout r#out, in "true");
+    object_end(inout r#out);
+    true
+}

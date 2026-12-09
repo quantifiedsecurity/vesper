@@ -1,0 +1,1229 @@
+// The Protobuf schema file of `vesper-grammar check protobuf --schema FILE`
+// (`schema_json` of crates/vesper-tools/src/grammar.rs): the bounded syntax
+// and duplicate-key pass, then the typed decode serde_json's derive does for
+// a `deny_unknown_fields` struct, with its error text and positions, then the
+// profile and size limits. The result is the flat schema words
+// @vesper/grammar reads.
+use @vesper/serde::{
+    Doc, EncodeLimits, Error, ErrorKind, Kind, Limits, Token, doc_new, doc_parse, number_decode,
+    number_pow5, string_decode, string_equals, value_write
+};
+use @vesper/tool-kit::{byte_at, push_decimal};
+
+const PROFILE: Str = "vesper.protobuf.explicit-presence/1";
+// The schema file's bounds (`MAX_SCHEMA` and the limits of `schema_json`).
+const MAX_SCHEMA: u64 = 65536;
+const SCHEMA_DEPTH: u64 = 32;
+const SCHEMA_TOKENS: u64 = 16384;
+const SCHEMA_STRING_BYTES: u64 = 1024;
+const SCHEMA_WORK: u64 = 4194304;
+const SCHEMA_INDEX_BYTES: u64 = 1048576;
+// The schema's size limits.
+const MAX_MESSAGES: u64 = 128;
+const MAX_FIELDS_PER_MESSAGE: u64 = 128;
+const MAX_FIELDS_TOTAL: u64 = 1024;
+// The words of a typed field: number, kind index, repeated, has message,
+// message index; the kind index of `message`.
+const FIELD_ROW: u64 = 5;
+const KIND_MESSAGE: u64 = 13;
+const KIND_COUNT: u64 = 14;
+const U32_LIMIT: u64 = 4294967295;
+const I64_SIGN: u64 = 9223372036854775808;
+const DECIMAL_BASE: u64 = 10;
+const BYTE_MASK: u64 = 255;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const BACKSLASH: u8 = 92;
+const QUOTE: u8 = 34;
+const MINUS: u8 = 45;
+const DOT: u8 = 46;
+const LOWER_E: u8 = 101;
+const LOWER_T: u8 = 116;
+const UPPER_E: u8 = 69;
+const ZERO: u8 = 48;
+const FIRST_PRINTABLE: u8 = 32;
+const DELETE: u8 = 127;
+const UNSUPPORTED_PROFILE: Str = "unsupported protobuf schema profile";
+const MESSAGE_LIMIT: Str = "protobuf schema message/root limit";
+const FIELD_LIMIT: Str = "protobuf schema field limit";
+const MESSAGE_INDEX_REQUIRED: Str = "only message fields require a message index";
+const MESSAGE_RANGE: Str = "protobuf schema message index out of range";
+const KINDS: Str = "`u32`, `u64`, `int32`, `int64`, `sint32`, `sint64`, `bool`, `fixed32`, `fixed64`, `sfixed32`, `sfixed64`, `string`, `bytes`, `message`";
+
+fn plain(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+// `{:?}` of `vesper_serde::ErrorKind`.
+fn kind_name(kind: ErrorKind) -> Str {
+    match kind {
+        ErrorKind::Syntax => "Syntax",
+        ErrorKind::Utf8 => "Utf8",
+        ErrorKind::Escape => "Escape",
+        ErrorKind::Number => "Number",
+        ErrorKind::DuplicateKey => "DuplicateKey",
+        ErrorKind::InputLimit => "InputLimit",
+        ErrorKind::DepthLimit => "DepthLimit",
+        ErrorKind::TokenLimit => "TokenLimit",
+        ErrorKind::StringLimit => "StringLimit",
+        ErrorKind::WorkLimit => "WorkLimit",
+        ErrorKind::AllocationLimit => "AllocationLimit",
+        ErrorKind::AllocationFailed => "AllocationFailed",
+        ErrorKind::ScratchTooSmall => "ScratchTooSmall",
+        ErrorKind::OutputTooSmall => "OutputTooSmall",
+        ErrorKind::OutputLimit => "OutputLimit",
+        ErrorKind::Overflow => "Overflow",
+        ErrorKind::Type => "Type",
+        ErrorKind::End => "End",
+        ErrorKind::IsaUnavailable => "IsaUnavailable",
+    }
+}
+
+// `Display` of `vesper_serde::Error`: `<kind> at byte <offset>`.
+fn error_message(error: Error) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in kind_name(error.kind).as_bytes());
+    message.extend(in " at byte ".as_bytes());
+    push_decimal(inout message, error.offset);
+    message
+}
+
+fn limits() -> Limits {
+    Limits {
+        max_input_bytes: MAX_SCHEMA,
+        max_depth: SCHEMA_DEPTH,
+        max_tokens: SCHEMA_TOKENS,
+        max_string_bytes: SCHEMA_STRING_BYTES,
+        max_total_string_bytes: MAX_SCHEMA,
+        max_work: SCHEMA_WORK,
+        max_index_bytes: SCHEMA_INDEX_BYTES
+    }
+}
+
+fn parse_document(in bytes: Slice[u8], inout doc: Doc) -> Option[Error] {
+    handle Fail[Error] in {
+        doc_parse(inout doc, in bytes, limits());
+        let none: Option[Error] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn blank_token() -> Token {
+    Token { start: 0, end: 0, next: 0, kind: Kind::Null, decoded_len: 0, escaped: false, depth: 0 }
+}
+
+fn token(in doc: Doc, i: u64) -> Token {
+    match doc.tokens.try_get(i) {
+        Option::Some(t) => t,
+        Option::None => blank_token(),
+    }
+}
+
+// The decoded bytes of the string token `t`.
+fn decoded(in input: Slice[u8], t: Token) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.resize(t.decoded_len, 0);
+    string_decode(
+        in input[wrapping_add(t.start, 1)..wrapping_sub(t.end, 1)],
+        inout text[0..t.decoded_len]
+    );
+    text
+}
+
+// Whether the string token `t` decodes to `name`.
+fn is_name(in input: Slice[u8], t: Token, name: Str) -> bool {
+    string_equals(in input[wrapping_add(t.start, 1)..wrapping_sub(t.end, 1)], in name.as_bytes())
+}
+
+// ` at line L column C` for serde_json's reader having consumed the first
+// `consumed` bytes of `input`.
+fn position(inout message: ChunkSeq[u8], in input: Slice[u8], consumed: u64) {
+    let mut line: u64 = 1;
+    let mut line_start: u64 = 0;
+    for i in 0..consumed {
+        if byte_at(in input, i) == LINE_FEED {
+            line = wrapping_add(line, 1);
+            line_start = wrapping_add(i, 1);
+        }
+    }
+    message.extend(in " at line ".as_bytes());
+    push_decimal(inout message, line);
+    message.extend(in " column ".as_bytes());
+    push_decimal(inout message, wrapping_sub(consumed, line_start));
+}
+
+// `Debug` of a string: quoted, with the escapes Rust prints.
+fn push_debug(inout message: ChunkSeq[u8], in text: Slice[u8]) {
+    message.push(QUOTE);
+    for i in 0..text.len() {
+        let b = byte_at(in text, i);
+        if b == QUOTE || b == BACKSLASH {
+            message.push(BACKSLASH);
+            message.push(b);
+        } else if b == LINE_FEED {
+            message.extend(in "\\n".as_bytes());
+        } else if b == 13 {
+            message.extend(in "\\r".as_bytes());
+        } else if b == 9 {
+            message.extend(in "\\t".as_bytes());
+        } else if b == 0 {
+            message.extend(in "\\0".as_bytes());
+        } else if b < FIRST_PRINTABLE || b == DELETE {
+            message.extend(in "\\u{".as_bytes());
+            push_lower_hex(inout message, widen_u64(b));
+            message.push(125);
+        } else {
+            message.push(b);
+        }
+    }
+    message.push(QUOTE);
+}
+
+fn push_lower_hex(inout message: ChunkSeq[u8], value: u64) {
+    if value >= 16 {
+        push_lower_hex(inout message, value / 16);
+    }
+    let digit = value % 16;
+    if digit < 10 {
+        message.push(wrapping_u8(wrapping_add(digit, widen_u64(ZERO))));
+    } else {
+        message.push(wrapping_u8(wrapping_add(digit, 87)));
+    }
+}
+
+// Whether a number token's text is an integer (no fraction or exponent).
+fn is_integer(in raw: Slice[u8]) -> bool {
+    for i in 0..raw.len() {
+        let b = byte_at(in raw, i);
+        if b == DOT || b == LOWER_E || b == UPPER_E {
+            return false;
+        }
+    }
+    true
+}
+
+// The class of a number token: how serde_json hands it to a visitor.
+const NUMBER_UNSIGNED: u64 = 0;
+const NUMBER_SIGNED: u64 = 1;
+const NUMBER_FLOAT: u64 = 2;
+const NUMBER_OUT_OF_RANGE: u64 = 3;
+// `Display` of a float switches to scientific form outside 10^-5..10^16.
+const PLAIN_LOW: u64 = 5;
+const PLAIN_HIGH: u64 = 16;
+const PLUS: u8 = 43;
+const NINE: u8 = 57;
+// binary64 layout, and the word-stream tag of a float for the encoder.
+const F64_SIGNIFICAND_BITS: u64 = 52;
+const F64_EXPONENT_MASK: u64 = 0x7ff;
+const TAG_F64: u64 = 4;
+// The longest float text and the work the encoder may spend on one.
+const FLOAT_TEXT_BYTES: u64 = 512;
+const FLOAT_TEXT_WORK: u64 = 1048576;
+
+fn is_digit(b: u8) -> bool {
+    b >= ZERO && b <= NINE
+}
+
+// The class of the number text `raw`, and for a float the digits of its
+// shortest form (without leading or trailing zeros), its scientific exponent
+// and its sign.
+fn number_class(
+    in raw: Slice[u8],
+    inout digits: ChunkSeq[u8],
+    inout exponent: u64,
+    inout exponent_negative: bool,
+    inout negative: bool
+) -> u64 {
+    negative = byte_at(in raw, 0) == MINUS;
+    if is_integer(in raw) {
+        let from = if negative { 1 } else { 0 };
+        let mut magnitude: u64 = 0;
+        if digits_value(in raw, from, inout magnitude) {
+            if !negative {
+                return NUMBER_UNSIGNED;
+            }
+            if magnitude != 0 && magnitude <= I64_SIGN {
+                return NUMBER_SIGNED;
+            }
+        }
+    }
+    let pow5 = number_pow5();
+    let decoded = number_decode(in raw, in pow5.as_slice());
+    if (decoded.bits >> F64_SIGNIFICAND_BITS) & F64_EXPONENT_MASK == F64_EXPONENT_MASK {
+        return NUMBER_OUT_OF_RANGE;
+    }
+    let rendered = float_text(decoded.bits);
+    normalize(in rendered.as_slice(), inout digits, inout exponent, inout exponent_negative);
+    NUMBER_FLOAT
+}
+
+// The shortest round-trip text of the finite float `bits` (serde_json's
+// encoder, ryu layout).
+fn float_text(bits: u64) -> ChunkSeq[u8] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(TAG_F64);
+    words.push(bits);
+    let pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _i in 0..FLOAT_TEXT_BYTES {
+        buffer.push(0);
+    }
+    let limits = EncodeLimits {
+        max_output_bytes: FLOAT_TEXT_BYTES,
+        max_depth: 1,
+        max_tokens: 1,
+        max_string_bytes: 0,
+        max_total_string_bytes: 0,
+        max_work: FLOAT_TEXT_WORK
+    };
+    let mut written: u64 = 0;
+    let failed = write_float(
+        in words.as_slice(),
+        in pool.as_slice(),
+        inout buffer,
+        limits,
+        inout written
+    );
+    let mut rendered: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !failed {
+        let view = buffer.as_slice();
+        rendered.extend(in view[0..written]);
+    }
+    rendered
+}
+
+// `value_write` of one float word pair; true when the encoder refused.
+fn write_float(
+    in words: Slice[u64],
+    in pool: Slice[u8],
+    inout buffer: ChunkSeq[u8],
+    limits: EncodeLimits,
+    inout written: u64
+) -> bool {
+    let failed = handle Fail[Error] in {
+        written = value_write(in words, in pool, inout buffer[0..FLOAT_TEXT_BYTES], limits);
+        false
+    } with {
+        return v => v,
+        raise(_e, _) => true
+    };
+    failed
+}
+
+// The digits (no leading or trailing zeros) and scientific exponent of the
+// decimal text `raw`: an optional sign, digits with a point, and an optional
+// `e` exponent.
+fn normalize(
+    in raw: Slice[u8],
+    inout digits: ChunkSeq[u8],
+    inout exponent: u64,
+    inout exponent_negative: bool
+) {
+    let mut all: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut int_digits: u64 = 0;
+    let mut seen_point = false;
+    let mut written: u64 = 0;
+    let mut written_negative = false;
+    let mut in_exponent = false;
+    for i in 0..raw.len() {
+        let b = byte_at(in raw, i);
+        if in_exponent {
+            if b == MINUS {
+                written_negative = true;
+            } else if is_digit(b) {
+                written = wrapping_add(
+                    wrapping_mul(written, DECIMAL_BASE),
+                    widen_u64(wrapping_sub(b, ZERO))
+                );
+            }
+        } else if b == LOWER_E || b == UPPER_E {
+            in_exponent = true;
+        } else if b == DOT {
+            seen_point = true;
+        } else if is_digit(b) {
+            all.push(b);
+            if !seen_point {
+                int_digits = wrapping_add(int_digits, 1);
+            }
+        }
+    }
+    let mut lead: u64 = 0;
+    loop {
+        if lead >= all.len() || byte_at(in all.as_slice(), lead) != ZERO {
+            break;
+        }
+        lead = wrapping_add(lead, 1);
+    }
+    let mut end = all.len();
+    loop {
+        if end <= lead || byte_at(in all.as_slice(), wrapping_sub(end, 1)) != ZERO {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    let all_view = all.as_slice();
+    digits.extend(in all_view[lead..end]);
+    exponent = 0;
+    exponent_negative = false;
+    if end == lead {
+        return;
+    }
+    // The scientific exponent: int_digits - 1 - lead + written. A decimal
+    // number always has a leading digit, so int_digits is at least 1.
+    let base = wrapping_sub(int_digits, 1);
+    let mut value: u64 = 0;
+    let mut value_negative = false;
+    if base >= lead {
+        value = wrapping_sub(base, lead);
+    } else {
+        value = wrapping_sub(lead, base);
+        value_negative = true;
+    }
+    if written_negative == value_negative {
+        exponent = wrapping_add(value, written);
+        exponent_negative = value_negative;
+    } else if value >= written {
+        exponent = wrapping_sub(value, written);
+        exponent_negative = value_negative;
+    } else {
+        exponent = wrapping_sub(written, value);
+        exponent_negative = written_negative;
+    }
+}
+
+// The `Display` of the float a number token parses to, with serde's trailing
+// `.0` for integral values.
+fn push_float(
+    inout message: ChunkSeq[u8],
+    in digits: Slice[u8],
+    exponent: u64,
+    exponent_negative: bool,
+    negative: bool
+) {
+    if negative {
+        message.push(MINUS);
+    }
+    let count = digits.len();
+    if count == 0 {
+        message.extend(in "0.0".as_bytes());
+        return;
+    }
+    let plain_small = exponent_negative && exponent <= PLAIN_LOW;
+    let plain_large = !exponent_negative && exponent < PLAIN_HIGH;
+    if plain_large {
+        let whole = wrapping_add(exponent, 1);
+        for i in 0..whole {
+            if i < count {
+                message.push(byte_at(in digits, i));
+            } else {
+                message.push(ZERO);
+            }
+        }
+        message.push(DOT);
+        if count > whole {
+            message.extend(in digits[whole..count]);
+        } else {
+            message.push(ZERO);
+        }
+    } else if plain_small {
+        message.push(ZERO);
+        message.push(DOT);
+        for _i in 1..exponent {
+            message.push(ZERO);
+        }
+        message.extend(in digits);
+    } else {
+        message.push(byte_at(in digits, 0));
+        if count > 1 {
+            message.push(DOT);
+            message.extend(in digits[1..count]);
+        }
+        message.push(LOWER_E);
+        if exponent_negative {
+            message.push(MINUS);
+        } else {
+            message.push(PLUS);
+        }
+        push_decimal(inout message, exponent);
+    }
+}
+
+// The unsigned value of an integer token's digits; false when it does not
+// fit 64 bits.
+fn digits_value(in raw: Slice[u8], from: u64, inout value: u64) -> bool {
+    value = 0;
+    for i in from..raw.len() {
+        let digit = widen_u64(wrapping_sub(byte_at(in raw, i), ZERO));
+        if value > wrapping_sub(ALL_ONES, digit) / DECIMAL_BASE {
+            return false;
+        }
+        value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), digit);
+    }
+    true
+}
+
+// `Unexpected` of the value at token `t`: `integer `5``, `string "x"`, `map`.
+fn unexpected(inout message: ChunkSeq[u8], in input: Slice[u8], t: Token) {
+    if t.kind == Kind::Null {
+        message.extend(in "null".as_bytes());
+    } else if t.kind == Kind::Bool {
+        message.extend(in "boolean `".as_bytes());
+        message.extend(in input[t.start..t.end]);
+        message.push(96);
+    } else if t.kind == Kind::Number {
+        let raw = input[t.start..t.end];
+        let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut exponent: u64 = 0;
+        let mut exponent_negative = false;
+        let mut negative = false;
+        let class = number_class(
+            in raw,
+            inout digits,
+            inout exponent,
+            inout exponent_negative,
+            inout negative
+        );
+        if class == NUMBER_FLOAT {
+            message.extend(in "floating point `".as_bytes());
+            push_float(inout message, in digits.as_slice(), exponent, exponent_negative, negative);
+        } else {
+            message.extend(in "integer `".as_bytes());
+            message.extend(in raw);
+        }
+        message.push(96);
+    } else if t.kind == Kind::String {
+        message.extend(in "string ".as_bytes());
+        let text = decoded(in input, t);
+        push_debug(inout message, in text.as_slice());
+    } else if t.kind == Kind::Array {
+        message.extend(in "sequence".as_bytes());
+    } else {
+        message.extend(in "map".as_bytes());
+    }
+}
+
+// The bytes serde_json has consumed when it reports an invalid type for the
+// value at `t`: containers are not consumed, scalars are.
+fn consumed_after(t: Token) -> u64 {
+    if t.kind == Kind::Array || t.kind == Kind::Object {
+        t.start
+    } else {
+        t.end
+    }
+}
+
+// The class of number text `raw`, without its float digits.
+fn number_kind(in raw: Slice[u8]) -> u64 {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut exponent: u64 = 0;
+    let mut exponent_negative = false;
+    let mut negative = false;
+    number_class(in raw, inout digits, inout exponent, inout exponent_negative, inout negative)
+}
+
+// `number out of range` after the number token `t`.
+fn out_of_range(inout message: ChunkSeq[u8], in input: Slice[u8], t: Token) -> bool {
+    message.extend(in "number out of range".as_bytes());
+    position(inout message, in input, t.end);
+    false
+}
+
+// `invalid type: <what>, expected <expected>` for the value at `t`.
+fn invalid_type(inout message: ChunkSeq[u8], in input: Slice[u8], t: Token, expected: Str) -> bool {
+    if t.kind == Kind::Number && number_kind(in input[t.start..t.end]) == NUMBER_OUT_OF_RANGE {
+        return out_of_range(inout message, in input, t);
+    }
+    message.extend(in "invalid type: ".as_bytes());
+    unexpected(inout message, in input, t);
+    message.extend(in ", expected ".as_bytes());
+    message.extend(in expected.as_bytes());
+    position(inout message, in input, consumed_after(t));
+    false
+}
+
+// A number token for an unsigned integer type of `expected` name and
+// `max` ceiling (`u32` or `usize`): its value, or the serde error.
+fn unsigned_value(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    t: Token,
+    expected: Str,
+    max: u64,
+    inout value: u64
+) -> bool {
+    if t.kind != Kind::Number {
+        return invalid_type(inout message, in input, t, expected);
+    }
+    let raw = input[t.start..t.end];
+    let class = number_kind(in raw);
+    if class != NUMBER_UNSIGNED && class != NUMBER_SIGNED {
+        return invalid_type(inout message, in input, t, expected);
+    }
+    let negative = class == NUMBER_SIGNED;
+    let from = if negative { 1 } else { 0 };
+    let mut magnitude: u64 = 0;
+    let _fits = digits_value(in raw, from, inout magnitude);
+    if negative || magnitude > max {
+        message.extend(in "invalid value: integer `".as_bytes());
+        message.extend(in raw);
+        message.extend(in "`, expected ".as_bytes());
+        message.extend(in expected.as_bytes());
+        position(inout message, in input, t.end);
+        return false;
+    }
+    value = magnitude;
+    true
+}
+
+// `missing field `name``: serde_json has consumed the object's closing brace.
+fn missing_field(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    object: Token,
+    name: Str
+) -> bool {
+    message.extend(in "missing field `".as_bytes());
+    message.extend(in name.as_bytes());
+    message.push(96);
+    position(inout message, in input, object.end);
+    false
+}
+
+// `invalid length N, expected struct X with M elements` after the closing
+// bracket of the array that held too few.
+fn invalid_length(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    array: Token,
+    present: u64,
+    structure: Str,
+    members: u64
+) -> bool {
+    message.extend(in "invalid length ".as_bytes());
+    push_decimal(inout message, present);
+    message.extend(in ", expected ".as_bytes());
+    message.extend(in structure.as_bytes());
+    message.extend(in " with ".as_bytes());
+    push_decimal(inout message, members);
+    if members == 1 {
+        message.extend(in " element".as_bytes());
+    } else {
+        message.extend(in " elements".as_bytes());
+    }
+    position(inout message, in input, array.end);
+    false
+}
+
+// `trailing characters` when an array holds more elements than the struct
+// has members: serde_json peeks the byte after the last member's comma.
+fn trailing_characters(inout message: ChunkSeq[u8], in input: Slice[u8], extra: Token) -> bool {
+    message.extend(in "trailing characters".as_bytes());
+    position(inout message, in input, wrapping_add(extra.start, 1));
+    false
+}
+
+// The offset of the first byte at or after `from` that is not JSON
+// whitespace.
+fn skip_blanks(in input: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    loop {
+        let b = byte_at(in input, at);
+        if at >= input.len()
+            || !(b == SPACE || b == LINE_FEED || b == TAB || b == CARRIAGE_RETURN)
+        {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+// `unknown field `x`, expected one of ...` after the key string `key`.
+fn unknown_field(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    key: Token,
+    expected: Str
+) -> bool {
+    message.extend(in "unknown field `".as_bytes());
+    let name = decoded(in input, key);
+    message.extend(in name.as_slice());
+    message.extend(in "`, expected ".as_bytes());
+    message.extend(in expected.as_bytes());
+    position(inout message, in input, skip_blanks(in input, key.end));
+    false
+}
+
+// The index of the kind named by the string token `t`, or the serde error.
+fn kind_index(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    t: Token,
+    inout index: u64
+) -> bool {
+    if t.kind != Kind::String {
+        message.extend(in "expected value".as_bytes());
+        position(inout message, in input, wrapping_add(t.start, 1));
+        return false;
+    }
+    if is_name(in input, t, "u32") {
+        index = 0;
+    } else if is_name(in input, t, "u64") {
+        index = 1;
+    } else if is_name(in input, t, "int32") {
+        index = 2;
+    } else if is_name(in input, t, "int64") {
+        index = 3;
+    } else if is_name(in input, t, "sint32") {
+        index = 4;
+    } else if is_name(in input, t, "sint64") {
+        index = 5;
+    } else if is_name(in input, t, "bool") {
+        index = 6;
+    } else if is_name(in input, t, "fixed32") {
+        index = 7;
+    } else if is_name(in input, t, "fixed64") {
+        index = 8;
+    } else if is_name(in input, t, "sfixed32") {
+        index = 9;
+    } else if is_name(in input, t, "sfixed64") {
+        index = 10;
+    } else if is_name(in input, t, "string") {
+        index = 11;
+    } else if is_name(in input, t, "bytes") {
+        index = 12;
+    } else if is_name(in input, t, "message") {
+        index = KIND_MESSAGE;
+    } else {
+        message.extend(in "unknown variant `".as_bytes());
+        let name = decoded(in input, t);
+        message.extend(in name.as_slice());
+        message.extend(in "`, expected one of ".as_bytes());
+        message.extend(in KINDS.as_bytes());
+        position(inout message, in input, t.end);
+        return false;
+    }
+    true
+}
+
+// The members of the three structs, by position in the declaration.
+const SCHEMA_MEMBERS: u64 = 3;
+const MESSAGE_MEMBERS: u64 = 1;
+const FIELD_MEMBERS: u64 = 4;
+// How many of a struct's members serde requires.
+const SCHEMA_REQUIRED: u64 = 3;
+const MESSAGE_REQUIRED: u64 = 1;
+const FIELD_REQUIRED: u64 = 2;
+const NO_MEMBER: u64 = 99;
+const ALL_ONES: u64 = 18446744073709551615;
+const SCHEMA_STRUCT: Str = "struct ProtoSchemaJson";
+const MESSAGE_STRUCT: Str = "struct ProtoMessageJson";
+const FIELD_STRUCT: Str = "struct ProtoFieldJson";
+const SCHEMA_EXPECTED: Str = "one of `profile`, `root`, `messages`";
+const MESSAGE_EXPECTED: Str = "`fields`";
+const FIELD_EXPECTED: Str = "one of `number`, `kind`, `repeated`, `message`";
+
+// What the typed decode of a field found.
+struct FieldState {
+    number: u64,
+    seen: u64,
+    kind: u64,
+    repeated: bool,
+    has_message: bool,
+    child: u64,
+}
+
+// What the typed decode of a message found.
+struct MessageState {
+    seen: u64,
+    count: u64,
+}
+
+// What the typed decode of the schema file found.
+struct Decoded {
+    profile_ok: bool,
+    root: u64,
+    seen: u64,
+    counts: ChunkSeq[u64],
+    rows: ChunkSeq[u64],
+}
+
+fn field_member_index(in input: Slice[u8], key: Token) -> u64 {
+    if is_name(in input, key, "number") {
+        0
+    } else if is_name(in input, key, "kind") {
+        1
+    } else if is_name(in input, key, "repeated") {
+        2
+    } else if is_name(in input, key, "message") {
+        3
+    } else {
+        NO_MEMBER
+    }
+}
+
+// Member `index` of a `ProtoFieldJson`, from the value token `value`.
+fn field_member(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    index: u64,
+    value: Token,
+    inout state: FieldState
+) -> bool {
+    if index == 0 {
+        if !unsigned_value(inout message, in input, value, "u32", U32_LIMIT, inout state.number) {
+            return false;
+        }
+    } else if index == 1 {
+        if !kind_index(inout message, in input, value, inout state.kind) {
+            return false;
+        }
+    } else if index == 2 {
+        if value.kind != Kind::Bool {
+            return invalid_type(inout message, in input, value, "a boolean");
+        }
+        state.repeated = byte_at(in input, value.start) == LOWER_T;
+    } else {
+        if !unsigned_value(inout message, in input, value, "usize", ALL_ONES, inout state.child) {
+            return false;
+        }
+        state.has_message = true;
+    }
+    state.seen = state.seen | bit_of(index);
+    true
+}
+
+fn bit_of(index: u64) -> u64 {
+    if index == 0 {
+        1
+    } else if index == 1 {
+        2
+    } else if index == 2 {
+        4
+    } else {
+        8
+    }
+}
+
+// A `ProtoFieldJson` (object or array) at token `at`: its row of five words
+// is pushed.
+fn decode_field(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    in doc: Doc,
+    at: u64,
+    inout rows: ChunkSeq[u64]
+) -> bool {
+    let container = token(in doc, at);
+    let mut state = FieldState {
+        number: 0,
+        seen: 0,
+        kind: 0,
+        repeated: false,
+        has_message: false,
+        child: 0,
+    };
+    if container.kind == Kind::Object {
+        let mut i = wrapping_add(at, 1);
+        loop {
+            if i >= container.next {
+                break;
+            }
+            let key = token(in doc, i);
+            let value = token(in doc, wrapping_add(i, 1));
+            let index = field_member_index(in input, key);
+            if index == NO_MEMBER {
+                return unknown_field(inout message, in input, key, FIELD_EXPECTED);
+            }
+            if !field_member(inout message, in input, index, value, inout state) {
+                return false;
+            }
+            i = value.next;
+        }
+        if state.seen & 1 == 0 {
+            return missing_field(inout message, in input, container, "number");
+        }
+        if state.seen & 2 == 0 {
+            return missing_field(inout message, in input, container, "kind");
+        }
+    } else if container.kind == Kind::Array {
+        let mut i = wrapping_add(at, 1);
+        let mut index: u64 = 0;
+        loop {
+            if i >= container.next {
+                break;
+            }
+            let value = token(in doc, i);
+            if index >= FIELD_MEMBERS {
+                return trailing_characters(inout message, in input, value);
+            }
+            if !field_member(inout message, in input, index, value, inout state) {
+                return false;
+            }
+            index = wrapping_add(index, 1);
+            i = value.next;
+        }
+        if index < FIELD_REQUIRED {
+            return invalid_length(
+                inout message,
+                in input,
+                container,
+                index,
+                FIELD_STRUCT,
+                FIELD_MEMBERS
+            );
+        }
+    } else {
+        return invalid_type(inout message, in input, container, FIELD_STRUCT);
+    }
+    rows.push(state.number);
+    rows.push(state.kind);
+    rows.push(if state.repeated { 1 } else { 0 });
+    rows.push(if state.has_message { 1 } else { 0 });
+    rows.push(state.child);
+    true
+}
+
+// The `fields` member of a `ProtoMessageJson`, from the value token `value`
+// at tape index `value_at`.
+fn message_member(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    in doc: Doc,
+    value_at: u64,
+    inout state: MessageState,
+    inout rows: ChunkSeq[u64]
+) -> bool {
+    let value = token(in doc, value_at);
+    if value.kind != Kind::Array {
+        return invalid_type(inout message, in input, value, "a sequence");
+    }
+    let mut j = wrapping_add(value_at, 1);
+    loop {
+        if j >= value.next {
+            break;
+        }
+        if !decode_field(inout message, in input, in doc, j, inout rows) {
+            return false;
+        }
+        state.count = wrapping_add(state.count, 1);
+        j = token(in doc, j).next;
+    }
+    state.seen = 1;
+    true
+}
+
+// A `ProtoMessageJson` (object or array) at token `at`: its field count goes
+// to `counts`, its rows to `rows`.
+fn decode_message(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    in doc: Doc,
+    at: u64,
+    inout counts: ChunkSeq[u64],
+    inout rows: ChunkSeq[u64]
+) -> bool {
+    let container = token(in doc, at);
+    let mut state = MessageState { seen: 0, count: 0 };
+    if container.kind == Kind::Object {
+        let mut i = wrapping_add(at, 1);
+        loop {
+            if i >= container.next {
+                break;
+            }
+            let key = token(in doc, i);
+            let value_at = wrapping_add(i, 1);
+            if !is_name(in input, key, "fields") {
+                return unknown_field(inout message, in input, key, MESSAGE_EXPECTED);
+            }
+            if !message_member(inout message, in input, in doc, value_at, inout state, inout rows) {
+                return false;
+            }
+            i = token(in doc, value_at).next;
+        }
+        if state.seen == 0 {
+            return missing_field(inout message, in input, container, "fields");
+        }
+    } else if container.kind == Kind::Array {
+        let mut i = wrapping_add(at, 1);
+        let mut index: u64 = 0;
+        loop {
+            if i >= container.next {
+                break;
+            }
+            if index >= MESSAGE_MEMBERS {
+                return trailing_characters(inout message, in input, token(in doc, i));
+            }
+            if !message_member(inout message, in input, in doc, i, inout state, inout rows) {
+                return false;
+            }
+            index = wrapping_add(index, 1);
+            i = token(in doc, i).next;
+        }
+        if index < MESSAGE_REQUIRED {
+            return invalid_length(
+                inout message,
+                in input,
+                container,
+                index,
+                MESSAGE_STRUCT,
+                MESSAGE_MEMBERS
+            );
+        }
+    } else {
+        return invalid_type(inout message, in input, container, MESSAGE_STRUCT);
+    }
+    counts.push(state.count);
+    true
+}
+
+fn schema_member_index(in input: Slice[u8], key: Token) -> u64 {
+    if is_name(in input, key, "profile") {
+        0
+    } else if is_name(in input, key, "root") {
+        1
+    } else if is_name(in input, key, "messages") {
+        2
+    } else {
+        NO_MEMBER
+    }
+}
+
+// Member `index` of the `ProtoSchemaJson`, whose value starts at tape index
+// `value_at`.
+fn schema_member(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    in doc: Doc,
+    index: u64,
+    value_at: u64,
+    inout found: Decoded
+) -> bool {
+    let value = token(in doc, value_at);
+    if index == 0 {
+        if value.kind != Kind::String {
+            return invalid_type(inout message, in input, value, "a string");
+        }
+        found.profile_ok = is_name(in input, value, PROFILE);
+    } else if index == 1 {
+        if !unsigned_value(inout message, in input, value, "usize", ALL_ONES, inout found.root) {
+            return false;
+        }
+    } else {
+        if value.kind != Kind::Array {
+            return invalid_type(inout message, in input, value, "a sequence");
+        }
+        let mut j = wrapping_add(value_at, 1);
+        loop {
+            if j >= value.next {
+                break;
+            }
+            if !decode_message(
+                inout message,
+                in input,
+                in doc,
+                j,
+                inout found.counts,
+                inout found.rows
+            ) {
+                return false;
+            }
+            j = token(in doc, j).next;
+        }
+    }
+    found.seen = found.seen | bit_of(index);
+    true
+}
+
+fn decode_root(
+    inout message: ChunkSeq[u8],
+    in input: Slice[u8],
+    in doc: Doc,
+    inout found: Decoded
+) -> bool {
+    let container = token(in doc, 0);
+    if container.kind == Kind::Object {
+        let mut i: u64 = 1;
+        loop {
+            if i >= container.next {
+                break;
+            }
+            let key = token(in doc, i);
+            let value_at = wrapping_add(i, 1);
+            let index = schema_member_index(in input, key);
+            if index == NO_MEMBER {
+                return unknown_field(inout message, in input, key, SCHEMA_EXPECTED);
+            }
+            if !schema_member(inout message, in input, in doc, index, value_at, inout found) {
+                return false;
+            }
+            i = token(in doc, value_at).next;
+        }
+        if found.seen & 1 == 0 {
+            return missing_field(inout message, in input, container, "profile");
+        }
+        if found.seen & 2 == 0 {
+            return missing_field(inout message, in input, container, "root");
+        }
+        if found.seen & 4 == 0 {
+            return missing_field(inout message, in input, container, "messages");
+        }
+    } else if container.kind == Kind::Array {
+        let mut i: u64 = 1;
+        let mut index: u64 = 0;
+        loop {
+            if i >= container.next {
+                break;
+            }
+            if index >= SCHEMA_MEMBERS {
+                return trailing_characters(inout message, in input, token(in doc, i));
+            }
+            if !schema_member(inout message, in input, in doc, index, i, inout found) {
+                return false;
+            }
+            index = wrapping_add(index, 1);
+            i = token(in doc, i).next;
+        }
+        if index < SCHEMA_REQUIRED {
+            return invalid_length(
+                inout message,
+                in input,
+                container,
+                index,
+                SCHEMA_STRUCT,
+                SCHEMA_MEMBERS
+            );
+        }
+    } else {
+        return invalid_type(inout message, in input, container, SCHEMA_STRUCT);
+    }
+    true
+}
+
+fn row_word(in rows: Slice[u64], base: u64, offset: u64) -> u64 {
+    match rows.try_get(wrapping_add(base, offset)) {
+        Option::Some(w) => w,
+        Option::None => 0,
+    }
+}
+
+// Check the decoded schema as `schema_json` does after serde, and flatten it:
+// the message count, one record offset per message, then each message's field
+// count and four words per field.
+fn flatten(inout message: ChunkSeq[u8], in found: Decoded, inout flat: ChunkSeq[u64]) -> bool {
+    if !found.profile_ok {
+        message = plain(UNSUPPORTED_PROFILE);
+        return false;
+    }
+    let messages = found.counts.len();
+    if messages == 0 || messages > MAX_MESSAGES || found.root >= messages {
+        message = plain(MESSAGE_LIMIT);
+        return false;
+    }
+    let mut total: u64 = 0;
+    let mut row: u64 = 0;
+    for m in 0..messages {
+        let count = match found.counts.try_get(m) {
+            Option::Some(c) => c,
+            Option::None => 0,
+        };
+        total = wrapping_add(total, count);
+        if count > MAX_FIELDS_PER_MESSAGE || total > MAX_FIELDS_TOTAL {
+            message = plain(FIELD_LIMIT);
+            return false;
+        }
+        for _f in 0..count {
+            let base = wrapping_mul(row, FIELD_ROW);
+            let kind = match found.rows.try_get(wrapping_add(base, 1)) {
+                Option::Some(k) => k,
+                Option::None => 0,
+            };
+            let has_message = match found.rows.try_get(wrapping_add(base, 3)) {
+                Option::Some(h) => h != 0,
+                Option::None => false,
+            };
+            let child = match found.rows.try_get(wrapping_add(base, 4)) {
+                Option::Some(c) => c,
+                Option::None => 0,
+            };
+            if (kind == KIND_MESSAGE) != has_message {
+                message = plain(MESSAGE_INDEX_REQUIRED);
+                return false;
+            }
+            if has_message && child >= messages {
+                message = plain(MESSAGE_RANGE);
+                return false;
+            }
+            row = wrapping_add(row, 1);
+        }
+    }
+    flat.push(messages);
+    let mut at = wrapping_add(messages, 1);
+    for m in 0..messages {
+        flat.push(at);
+        let count = match found.counts.try_get(m) {
+            Option::Some(c) => c,
+            Option::None => 0,
+        };
+        at = wrapping_add(at, wrapping_add(1, wrapping_mul(count, 4)));
+    }
+    let mut row_at: u64 = 0;
+    for m in 0..messages {
+        let count = match found.counts.try_get(m) {
+            Option::Some(c) => c,
+            Option::None => 0,
+        };
+        flat.push(count);
+        for _f in 0..count {
+            let base = wrapping_mul(row_at, FIELD_ROW);
+            flat.push(row_word(in found.rows.as_slice(), base, 0));
+            flat.push(row_word(in found.rows.as_slice(), base, 1));
+            flat.push(row_word(in found.rows.as_slice(), base, 4));
+            flat.push(row_word(in found.rows.as_slice(), base, 2));
+            row_at = wrapping_add(row_at, 1);
+        }
+    }
+    true
+}
+
+// Load the schema file: the flat words, the root and the message count; the
+// error text otherwise.
+pub fn load_schema(
+    in bytes: Slice[u8],
+    inout flat: ChunkSeq[u64],
+    inout root: u64,
+    inout messages: u64,
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let mut doc = doc_new();
+    match parse_document(in bytes, inout doc) {
+        Option::Some(e) => {
+            message = error_message(e);
+            return false;
+        },
+        Option::None => (),
+    }
+    let mut found = Decoded {
+        profile_ok: false,
+        root: 0,
+        seen: 0,
+        counts: ChunkSeq::new[u64](),
+        rows: ChunkSeq::new[u64](),
+    };
+    if !decode_root(inout message, in bytes, in doc, inout found) {
+        return false;
+    }
+    if !flatten(inout message, in found, inout flat) {
+        return false;
+    }
+    root = found.root;
+    messages = found.counts.len();
+    true
+}
