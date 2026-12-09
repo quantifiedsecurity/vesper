@@ -1318,6 +1318,20 @@ fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
     check_win32(StdFs::RemoveDirectoryW(in wpath));
 }
 
+// `remove_dir_all` of a path that is bytes (#6883): `@vesper/cas-store`'s
+// Windows file system layer.
+pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let wp = utf8_to_utf16(in path);
+    remove_dir_all_w(in wp.as_slice());
+}
+
+// The UTF-16 form of a path, as every call of this module makes it (long
+// paths get their verbatim prefix), for a package that calls `kernel32`
+// itself through `StdFs` (#6883: `@vesper/cas-store`).
+pub fn wide_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
+    utf8_to_utf16(in path)
+}
+
 pub fn remove_dir_all(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
     let wp = utf8_to_utf16(in path.as_bytes());
     remove_dir_all_w(in wp.as_slice());
@@ -1411,6 +1425,29 @@ fn ensure_one_dir(in wprefix: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
     }
 }
 
+// The units of a verbatim path's own prefix: `\\?\C:` is the first six,
+// `\\?\UNC\server\share` through the share's name, and a prefix of neither
+// kind is `\\?\` alone.
+const VERBATIM_PREFIX_UNITS: u64 = 4;
+const VERBATIM_DRIVE_PREFIX_UNITS: u64 = 6;
+
+fn skip_verbatim_prefix(in path: Slice[u16]) -> u64 {
+    let start = VERBATIM_PREFIX_UNITS;
+    let unc = path_unit(in path, start) == UNC_U
+        && path_unit(in path, wrapping_add(start, 1)) == UNC_N
+        && path_unit(in path, wrapping_add(start, 2)) == UNC_C
+        && is_path_separator(path_unit(in path, wrapping_add(start, 3)));
+    if unc {
+        let server = wrapping_add(start, 4);
+        let share = skip_path_separators(in path, path_component_end(in path, server));
+        return path_component_end(in path, share);
+    }
+    if path_unit(in path, wrapping_add(start, 1)) == DRIVE_SEPARATOR {
+        return VERBATIM_DRIVE_PREFIX_UNITS;
+    }
+    start
+}
+
 pub fn create_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let wp = utf8_to_utf16(in path);
     let n = wp.len();
@@ -1427,6 +1464,12 @@ pub fn create_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
         if c1 == 58 {
             i = 2;
         }
+    }
+    // A verbatim path (`\\?\C:\x`, what `canonicalize` answers) starts with
+    // its own prefix, which is not a directory to make: skip `\\?\C:` and
+    // `\\?\UNC\server\share` (#6883).
+    if compiler_verbatim(in wp.as_slice()) {
+        i = skip_verbatim_prefix(in wp.as_slice());
     }
     loop {
         if i >= n {

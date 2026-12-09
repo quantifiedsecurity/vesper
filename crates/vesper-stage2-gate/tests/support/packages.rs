@@ -653,8 +653,12 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-sbom, `vesper-sbom` in Vesper (#6806, part of #6647): the CycloneDX inventory of a Loom.lock written by @vesper/loom-calculus's lock_sbom, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-cas-fs",
+        "@vesper/cas-fs, the file system calls of @vesper/cas-store (#6808, #6883): over @vesper-std/fs and the C library (Linux, macOS) or over `kernel32` (Windows, src-windows); run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
         "vesper-cas-store",
-        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are src/cfs.ves over @vesper-std/fs and the C library, so no Rust library is linked; run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-cas",
