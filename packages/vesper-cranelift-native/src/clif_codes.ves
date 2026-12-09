@@ -1,0 +1,621 @@
+// The codes of @vesper/clif (crates/vesper-cranelift-sys/src/clif_words.rs)
+// for a `Func`'s rows: what each instruction shape and op of the shim
+// (func.ves `Cat`, @vesper/cranelift's codes.ves) is as a Cranelift opcode,
+// the effects of that opcode, and the type, condition, memory-flag and
+// trap-code spellings of the two sides.
+//
+// A row that Cranelift builds as an opcode the word tables do not list is
+// code 0 ("another one"), as `clif_words::opcode_code` answers.
+
+use @vesper/clif::codes::{
+    F_BRANCH, F_CALL, F_LOAD, F_PURE_GV, F_RETURN, F_SIDE_EFFECTS, F_STACK_SLOT, F_STORE,
+    F_TERMINATOR, F_TRAP, F_TRAP_CODE, F_UNARY_CONST, M_ALIGNED, M_CAN_MOVE, M_ENDIAN, M_LITTLE,
+    M_NOTRAP, M_READONLY, M_REGION_MASK, NONE, OP_BAND, OP_BAND_IMM, OP_BITCAST, OP_BITREV, OP_BNOT,
+    OP_BOR, OP_BOR_IMM, OP_BR_TABLE, OP_BRIF, OP_BXOR, OP_BXOR_IMM, OP_CALL, OP_CALL_INDIRECT,
+    OP_CLZ, OP_CTZ, OP_F32CONST, OP_F64CONST, OP_FABS, OP_FADD, OP_FCMP, OP_FCVT_FROM_SINT,
+    OP_FCVT_FROM_UINT, OP_FMUL, OP_FNEG, OP_FSUB, OP_FUNC_ADDR, OP_GET_STACK_POINTER, OP_IADD,
+    OP_IADD_IMM, OP_ICMP, OP_ICMP_IMM, OP_ICONST, OP_IMUL, OP_IMUL_IMM, OP_INEG, OP_IREDUCE,
+    OP_IRSUB_IMM, OP_ISHL, OP_ISHL_IMM, OP_ISTORE16, OP_ISTORE32, OP_ISTORE8, OP_ISUB, OP_JUMP,
+    OP_LOAD, OP_POPCNT, OP_RETURN, OP_RETURN_CALL, OP_SDIV, OP_SELECT, OP_SEXTEND, OP_SLOAD16,
+    OP_SLOAD32, OP_SLOAD8, OP_SPLAT, OP_SREM, OP_SSHR, OP_SSHR_IMM, OP_STACK_ADDR, OP_STACK_LOAD,
+    OP_STACK_STORE, OP_STORE, OP_SYMBOL_VALUE, OP_TRAP, OP_UADD_OVERFLOW, OP_UDIV, OP_UEXTEND,
+    OP_ULOAD16, OP_ULOAD32, OP_ULOAD8, OP_UMULHI, OP_UREM, OP_USHR, OP_USHR_IMM, OP_VCONST,
+    OP_SCALAR_TO_VECTOR, OP_SWIDEN_HIGH, OP_SWIDEN_LOW
+};
+use self::func::Cat;
+use self::types::{TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, lane, lanes_log2, vector};
+
+// The words' type codes (@vesper/clif codes.ves `TY_*`: the shim's own
+// `TY_*` names are the other side of `clif_type`).
+const CT_OTHER: u64 = 0;
+const CT_I8: u64 = 1;
+const CT_I16: u64 = 2;
+const CT_I32: u64 = 3;
+const CT_I64: u64 = 4;
+const CT_I128: u64 = 5;
+const CT_F32: u64 = 7;
+const CT_F64: u64 = 8;
+const CT_I8X16: u64 = 10;
+const CT_I16X8: u64 = 11;
+const CT_I32X4: u64 = 12;
+const CT_I64X2: u64 = 13;
+const CT_F32X4: u64 = 14;
+const CT_F64X2: u64 = 15;
+
+// ----- the shim's op numbers (@vesper/cranelift codes.ves) -----------------
+
+pub const BIN_IADD: u32 = 1;
+pub const BIN_ISUB: u32 = 2;
+pub const BIN_IMUL: u32 = 3;
+pub const BIN_UDIV: u32 = 4;
+pub const BIN_SDIV: u32 = 5;
+pub const BIN_UREM: u32 = 6;
+pub const BIN_SREM: u32 = 7;
+pub const BIN_UMULHI: u32 = 8;
+pub const BIN_BAND: u32 = 10;
+pub const BIN_BOR: u32 = 11;
+pub const BIN_BXOR: u32 = 12;
+pub const BIN_ISHL: u32 = 16;
+pub const BIN_USHR: u32 = 17;
+pub const BIN_SSHR: u32 = 18;
+pub const BIN_FADD: u32 = 25;
+pub const BIN_FSUB: u32 = 26;
+pub const BIN_FMUL: u32 = 27;
+
+pub const IMM_IADD: u32 = 1;
+pub const IMM_IMUL: u32 = 2;
+pub const IMM_IRSUB: u32 = 7;
+pub const IMM_BAND: u32 = 10;
+pub const IMM_BOR: u32 = 11;
+pub const IMM_BXOR: u32 = 12;
+pub const IMM_ISHL: u32 = 16;
+pub const IMM_USHR: u32 = 17;
+pub const IMM_SSHR: u32 = 18;
+
+pub const UN_INEG: u32 = 1;
+pub const UN_BNOT: u32 = 2;
+pub const UN_CLZ: u32 = 3;
+pub const UN_CTZ: u32 = 4;
+pub const UN_POPCNT: u32 = 5;
+pub const UN_BITREV: u32 = 7;
+pub const UN_FNEG: u32 = 10;
+pub const UN_FABS: u32 = 11;
+// The vectorizer's three unary opcodes have no shim call. The tables hold
+// them as unary ops past the shim's last (21, `fvdemote`), so a function
+// the passes made keeps their meaning.
+pub const UN_SCALAR_TO_VECTOR: u32 = 22;
+pub const UN_SWIDEN_LOW: u32 = 23;
+pub const UN_SWIDEN_HIGH: u32 = 24;
+
+pub const CV_UEXTEND: u32 = 1;
+pub const CV_SEXTEND: u32 = 2;
+pub const CV_IREDUCE: u32 = 3;
+pub const CV_BITCAST: u32 = 4;
+pub const CV_FCVT_TO_UINT: u32 = 7;
+pub const CV_FCVT_TO_SINT: u32 = 8;
+pub const CV_FCVT_FROM_UINT: u32 = 11;
+pub const CV_FCVT_FROM_SINT: u32 = 12;
+pub const CV_SPLAT: u32 = 13;
+pub const CV_BITCAST_LE: u32 = 15;
+
+pub const TE_SELECT: u32 = 1;
+pub const OV_UADD: u32 = 1;
+
+pub const LD_LOAD: u32 = 1;
+pub const LD_ULOAD8: u32 = 2;
+pub const LD_SLOAD8: u32 = 3;
+pub const LD_ULOAD16: u32 = 4;
+pub const LD_SLOAD16: u32 = 5;
+pub const LD_ULOAD32: u32 = 6;
+pub const LD_SLOAD32: u32 = 7;
+
+pub const ST_STORE: u32 = 1;
+pub const ST_ISTORE8: u32 = 2;
+pub const ST_ISTORE16: u32 = 3;
+pub const ST_ISTORE32: u32 = 4;
+
+// The shim's integer conditions (`IntCC`, 0 up) are the words' 1 up.
+pub const CC_WORD_BASE: u64 = 1;
+pub const CC_UNSIGNED_FIRST: u32 = 6;
+
+// ----- opcodes -------------------------------------------------------------
+
+fn binary_code(op: u32) -> u64 {
+    if op == BIN_IADD {
+        OP_IADD
+    } else if op == BIN_ISUB {
+        OP_ISUB
+    } else if op == BIN_IMUL {
+        OP_IMUL
+    } else if op == BIN_UDIV {
+        OP_UDIV
+    } else if op == BIN_SDIV {
+        OP_SDIV
+    } else if op == BIN_UREM {
+        OP_UREM
+    } else if op == BIN_SREM {
+        OP_SREM
+    } else if op == BIN_UMULHI {
+        OP_UMULHI
+    } else if op == BIN_BAND {
+        OP_BAND
+    } else if op == BIN_BOR {
+        OP_BOR
+    } else if op == BIN_BXOR {
+        OP_BXOR
+    } else if op == BIN_ISHL {
+        OP_ISHL
+    } else if op == BIN_USHR {
+        OP_USHR
+    } else if op == BIN_SSHR {
+        OP_SSHR
+    } else if op == BIN_FADD {
+        OP_FADD
+    } else if op == BIN_FSUB {
+        OP_FSUB
+    } else if op == BIN_FMUL {
+        OP_FMUL
+    } else {
+        0
+    }
+}
+
+fn binary_imm_code(op: u32) -> u64 {
+    if op == IMM_IADD {
+        OP_IADD_IMM
+    } else if op == IMM_IMUL {
+        OP_IMUL_IMM
+    } else if op == IMM_IRSUB {
+        OP_IRSUB_IMM
+    } else if op == IMM_BAND {
+        OP_BAND_IMM
+    } else if op == IMM_BOR {
+        OP_BOR_IMM
+    } else if op == IMM_BXOR {
+        OP_BXOR_IMM
+    } else if op == IMM_ISHL {
+        OP_ISHL_IMM
+    } else if op == IMM_USHR {
+        OP_USHR_IMM
+    } else if op == IMM_SSHR {
+        OP_SSHR_IMM
+    } else {
+        0
+    }
+}
+
+fn unary_code(op: u32) -> u64 {
+    if op == UN_INEG {
+        OP_INEG
+    } else if op == UN_BNOT {
+        OP_BNOT
+    } else if op == UN_CLZ {
+        OP_CLZ
+    } else if op == UN_CTZ {
+        OP_CTZ
+    } else if op == UN_POPCNT {
+        OP_POPCNT
+    } else if op == UN_BITREV {
+        OP_BITREV
+    } else if op == UN_FNEG {
+        OP_FNEG
+    } else if op == UN_FABS {
+        OP_FABS
+    } else if op == UN_SCALAR_TO_VECTOR {
+        OP_SCALAR_TO_VECTOR
+    } else if op == UN_SWIDEN_LOW {
+        OP_SWIDEN_LOW
+    } else if op == UN_SWIDEN_HIGH {
+        OP_SWIDEN_HIGH
+    } else {
+        0
+    }
+}
+
+fn convert_code(op: u32) -> u64 {
+    if op == CV_UEXTEND {
+        OP_UEXTEND
+    } else if op == CV_SEXTEND {
+        OP_SEXTEND
+    } else if op == CV_IREDUCE {
+        OP_IREDUCE
+    } else if op == CV_BITCAST {
+        OP_BITCAST
+    } else if op == CV_FCVT_FROM_UINT {
+        OP_FCVT_FROM_UINT
+    } else if op == CV_FCVT_FROM_SINT {
+        OP_FCVT_FROM_SINT
+    } else if op == CV_SPLAT {
+        OP_SPLAT
+    } else if op == CV_BITCAST_LE {
+        OP_BITCAST
+    } else {
+        0
+    }
+}
+
+fn load_code(op: u32) -> u64 {
+    if op == LD_LOAD {
+        OP_LOAD
+    } else if op == LD_ULOAD8 {
+        OP_ULOAD8
+    } else if op == LD_SLOAD8 {
+        OP_SLOAD8
+    } else if op == LD_ULOAD16 {
+        OP_ULOAD16
+    } else if op == LD_SLOAD16 {
+        OP_SLOAD16
+    } else if op == LD_ULOAD32 {
+        OP_ULOAD32
+    } else if op == LD_SLOAD32 {
+        OP_SLOAD32
+    } else {
+        0
+    }
+}
+
+fn store_code(op: u32) -> u64 {
+    if op == ST_STORE {
+        OP_STORE
+    } else if op == ST_ISTORE8 {
+        OP_ISTORE8
+    } else if op == ST_ISTORE16 {
+        OP_ISTORE16
+    } else if op == ST_ISTORE32 {
+        OP_ISTORE32
+    } else {
+        0
+    }
+}
+
+// The opcode code of a row of shape `cat` and op `op`.
+pub fn opcode_code(cat: u32, op: u32) -> u64 {
+    if cat == Cat::Binary {
+        binary_code(op)
+    } else if cat == Cat::BinaryImm {
+        binary_imm_code(op)
+    } else if cat == Cat::Unary {
+        unary_code(op)
+    } else if cat == Cat::Convert {
+        convert_code(op)
+    } else if cat == Cat::Load {
+        load_code(op)
+    } else if cat == Cat::Store {
+        store_code(op)
+    } else if cat == Cat::Ternary {
+        if op == TE_SELECT { OP_SELECT } else { 0 }
+    } else if cat == Cat::Overflow {
+        if op == OV_UADD { OP_UADD_OVERFLOW } else { 0 }
+    } else {
+        other_code(cat)
+    }
+}
+
+fn other_code(cat: u32) -> u64 {
+    if cat == Cat::Iconst {
+        OP_ICONST
+    } else if cat == Cat::F32const {
+        OP_F32CONST
+    } else if cat == Cat::F64const {
+        OP_F64CONST
+    } else if cat == Cat::Icmp {
+        OP_ICMP
+    } else if cat == Cat::IcmpImm {
+        OP_ICMP_IMM
+    } else if cat == Cat::Fcmp {
+        OP_FCMP
+    } else if cat == Cat::StackAddr {
+        OP_STACK_ADDR
+    } else if cat == Cat::StackLoad {
+        OP_STACK_LOAD
+    } else if cat == Cat::StackStore {
+        OP_STACK_STORE
+    } else if cat == Cat::Vconst {
+        OP_VCONST
+    } else if cat == Cat::FuncAddr {
+        OP_FUNC_ADDR
+    } else if cat == Cat::SymbolValue {
+        OP_SYMBOL_VALUE
+    } else if cat == Cat::GetStackPointer {
+        OP_GET_STACK_POINTER
+    } else if cat == Cat::Call {
+        OP_CALL
+    } else if cat == Cat::CallIndirect {
+        OP_CALL_INDIRECT
+    } else if cat == Cat::ReturnCall {
+        OP_RETURN_CALL
+    } else if cat == Cat::Jump {
+        OP_JUMP
+    } else if cat == Cat::Brif {
+        OP_BRIF
+    } else if cat == Cat::BrTable {
+        OP_BR_TABLE
+    } else if cat == Cat::Return {
+        OP_RETURN
+    } else if cat == Cat::Trap {
+        OP_TRAP
+    } else {
+        0
+    }
+}
+
+// The effect bits of the opcode a row is (`clif_words::effects`), with
+// the format bits (`UnaryConst`, a symbol's global value, a stack slot, a
+// trap code).
+pub fn effects(cat: u32, op: u32) -> u64 {
+    if cat == Cat::Binary {
+        return if op >= BIN_UDIV && op <= BIN_SREM {
+            F_TRAP
+        } else {
+            0
+        };
+    }
+    if cat == Cat::Convert {
+        return if op == CV_FCVT_TO_UINT || op == CV_FCVT_TO_SINT {
+            F_TRAP
+        } else {
+            0
+        };
+    }
+    if cat == Cat::Load || cat == Cat::StackLoad {
+        return F_LOAD | stack_bit(cat);
+    }
+    if cat == Cat::Store || cat == Cat::StackStore {
+        return F_STORE | stack_bit(cat);
+    }
+    if cat == Cat::AtomicRmw || cat == Cat::AtomicCas {
+        return F_LOAD | F_STORE | F_SIDE_EFFECTS;
+    }
+    if cat == Cat::AtomicLoad {
+        return F_LOAD | F_SIDE_EFFECTS;
+    }
+    if cat == Cat::AtomicStore {
+        return F_STORE | F_SIDE_EFFECTS;
+    }
+    control_effects(cat)
+}
+
+fn stack_bit(cat: u32) -> u64 {
+    if cat == Cat::StackLoad || cat == Cat::StackStore {
+        F_STACK_SLOT
+    } else {
+        0
+    }
+}
+
+fn control_effects(cat: u32) -> u64 {
+    if cat == Cat::StackAddr {
+        F_STACK_SLOT
+    } else if cat == Cat::Vconst {
+        F_UNARY_CONST
+    } else if cat == Cat::SymbolValue || cat == Cat::GlobalValue {
+        F_PURE_GV
+    } else if cat == Cat::Call || cat == Cat::CallIndirect {
+        F_CALL
+    } else if cat == Cat::ReturnCall {
+        F_TERMINATOR | F_CALL | F_RETURN
+    } else if cat == Cat::Jump || cat == Cat::Brif || cat == Cat::BrTable {
+        F_TERMINATOR | F_BRANCH
+    } else if cat == Cat::Return {
+        F_TERMINATOR | F_RETURN
+    } else if cat == Cat::Trap {
+        F_TERMINATOR | F_TRAP | F_TRAP_CODE
+    } else if cat == Cat::Trapz || cat == Cat::Trapnz {
+        F_TRAP
+    } else {
+        0
+    }
+}
+
+// ----- types ---------------------------------------------------------------
+
+// The lanes of the vector types the words name (`lanes_log2`).
+const I8X16_LOG2: u32 = 4;
+const I16X8_LOG2: u32 = 3;
+const FOUR_LANES_LOG2: u32 = 2;
+const TWO_LANES_LOG2: u32 = 1;
+
+// The words' type code of a shim type code (0: another type).
+pub fn clif_type(ty: u32) -> u64 {
+    let l = lane(ty);
+    let log2 = lanes_log2(ty);
+    if log2 == 0 {
+        return if l == TY_I8 {
+            CT_I8
+        } else if l == TY_I16 {
+            CT_I16
+        } else if l == TY_I32 {
+            CT_I32
+        } else if l == TY_I64 {
+            CT_I64
+        } else if l == TY_I128 {
+            CT_I128
+        } else if l == TY_F32 {
+            CT_F32
+        } else if l == TY_F64 {
+            CT_F64
+        } else {
+            CT_OTHER
+        };
+    }
+    if l == TY_I8 && log2 == I8X16_LOG2 {
+        CT_I8X16
+    } else if l == TY_I16 && log2 == I16X8_LOG2 {
+        CT_I16X8
+    } else if l == TY_I32 && log2 == FOUR_LANES_LOG2 {
+        CT_I32X4
+    } else if l == TY_I64 && log2 == TWO_LANES_LOG2 {
+        CT_I64X2
+    } else if l == TY_F32 && log2 == FOUR_LANES_LOG2 {
+        CT_F32X4
+    } else if l == TY_F64 && log2 == TWO_LANES_LOG2 {
+        CT_F64X2
+    } else {
+        CT_OTHER
+    }
+}
+
+// The shim type code of a words' type code (NONE: a type the shim has no
+// code for).
+pub fn shim_type(code: u64) -> u32 {
+    if code == CT_I8 {
+        TY_I8
+    } else if code == CT_I16 {
+        TY_I16
+    } else if code == CT_I32 {
+        TY_I32
+    } else if code == CT_I64 {
+        TY_I64
+    } else if code == CT_I128 {
+        TY_I128
+    } else if code == CT_F32 {
+        TY_F32
+    } else if code == CT_F64 {
+        TY_F64
+    } else if code == CT_I8X16 {
+        vector(TY_I8, I8X16_LOG2)
+    } else if code == CT_I16X8 {
+        vector(TY_I16, I16X8_LOG2)
+    } else if code == CT_I32X4 {
+        vector(TY_I32, FOUR_LANES_LOG2)
+    } else if code == CT_I64X2 {
+        vector(TY_I64, TWO_LANES_LOG2)
+    } else if code == CT_F32X4 {
+        vector(TY_F32, FOUR_LANES_LOG2)
+    } else if code == CT_F64X2 {
+        vector(TY_F64, TWO_LANES_LOG2)
+    } else {
+        NONE
+    }
+}
+
+// ----- conditions, memory flags, trap codes --------------------------------
+
+pub fn cond_word(cc: u32) -> u64 {
+    wrapping_add(widen_u64(cc), CC_WORD_BASE)
+}
+
+// The shim's condition of a words' condition code (NONE for 0 or a code
+// past the last).
+pub fn shim_cond(code: u64) -> u32 {
+    if code < CC_WORD_BASE || code > 10 {
+        return NONE;
+    }
+    wrapping_u32(wrapping_sub(code, CC_WORD_BASE))
+}
+
+// The shim's memory flag bits (codes.rs `memflag`).
+const MF_NOTRAP: u32 = 1;
+const MF_ALIGNED: u32 = 2;
+const MF_READONLY: u32 = 4;
+const MF_BIG_ENDIAN: u32 = 8;
+const MF_LITTLE_ENDIAN: u32 = 16;
+const MF_CAN_MOVE: u32 = 32;
+
+// The `mem` word of the shim's flag bits.
+pub fn mem_word(flags: u32) -> u64 {
+    let mut m: u64 = 0;
+    if flags & MF_NOTRAP != 0 {
+        m = m | M_NOTRAP;
+    }
+    if flags & MF_ALIGNED != 0 {
+        m = m | M_ALIGNED;
+    }
+    if flags & MF_READONLY != 0 {
+        m = m | M_READONLY;
+    }
+    if flags & MF_BIG_ENDIAN != 0 {
+        m = m | M_ENDIAN;
+    }
+    if flags & MF_LITTLE_ENDIAN != 0 {
+        m = m | M_ENDIAN | M_LITTLE;
+    }
+    if flags & MF_CAN_MOVE != 0 {
+        m = m | M_CAN_MOVE;
+    }
+    m
+}
+
+// The shim's flag bits of a `mem` word (`clif_words::mem_flags`), NONE for
+// an alias region, which a table has no place for.
+pub fn shim_mem(m: u64) -> u32 {
+    if m & M_REGION_MASK != 0 {
+        return NONE;
+    }
+    let mut f: u32 = 0;
+    if m & M_NOTRAP != 0 {
+        f = f | MF_NOTRAP;
+    }
+    if m & M_ALIGNED != 0 {
+        f = f | MF_ALIGNED;
+    }
+    if m & M_READONLY != 0 {
+        f = f | MF_READONLY;
+    }
+    if m & M_CAN_MOVE != 0 {
+        f = f | MF_CAN_MOVE;
+    }
+    if m & M_ENDIAN != 0 {
+        f = f | if m & M_LITTLE != 0 {
+            MF_LITTLE_ENDIAN
+        } else {
+            MF_BIG_ENDIAN
+        };
+    }
+    f
+}
+
+// `MemFlags::trusted()`: no trap, aligned.
+pub fn trusted_mem() -> u32 {
+    MF_NOTRAP | MF_ALIGNED
+}
+
+// The shim's reserved trap codes (1 up) and where its user codes start.
+const TRAP_RESERVED_LAST: u32 = 5;
+const TRAP_USER_BASE: u32 = 16;
+// `TrapCode`'s raw bytes: the five reserved codes are the last five
+// bytes, a user code is its own byte.
+const TRAP_RAW_RESERVED_BASE: u64 = 250;
+const TRAP_RAW_USER_LAST: u64 = 250;
+const TRAP_RAW_LAST: u64 = 255;
+
+// The raw byte of the shim's trap code, 0 for a code `trap` refuses.
+pub fn trap_raw(code: u32) -> u64 {
+    if code >= 1 && code <= TRAP_RESERVED_LAST {
+        return wrapping_add(TRAP_RAW_RESERVED_BASE, widen_u64(code));
+    }
+    if code > TRAP_USER_BASE
+        && widen_u64(code) <= wrapping_add(TRAP_RAW_USER_LAST, widen_u64(TRAP_USER_BASE))
+    {
+        return widen_u64(wrapping_sub(code, TRAP_USER_BASE));
+    }
+    0
+}
+
+// The shim's code of a raw trap byte (0 for byte 0).
+pub fn shim_trap(raw: u64) -> u32 {
+    if raw == 0 || raw > TRAP_RAW_LAST {
+        return 0;
+    }
+    if raw > TRAP_RAW_USER_LAST {
+        return wrapping_u32(wrapping_sub(raw, TRAP_RAW_RESERVED_BASE));
+    }
+    wrapping_add(TRAP_USER_BASE, wrapping_u32(raw))
+}
+
+// The largest op number of any shape.
+const OP_NUMBER_LAST: u64 = 40;
+
+// The shim's op number of a Cranelift opcode code, for a row of shape
+// `cat` (0: the shape has no such op).
+pub fn shim_op(cat: u32, code: u64) -> u32 {
+    if code == 0 {
+        return 0;
+    }
+    for op in 1..wrapping_add(OP_NUMBER_LAST, 1) {
+        if opcode_code(cat, wrapping_u32(op)) == code {
+            return wrapping_u32(op);
+        }
+    }
+    0
+}

@@ -1,0 +1,518 @@
+// A built function as the words of the Vesper CLIF passes
+// (crates/vesper-cranelift-sys/src/clif_words.rs `encode_with` and
+// `shapes`, read by @vesper/clif): `function_words` of the shim's CLIF
+// seam, over `Func`'s tables instead of Cranelift's data-flow graph (SH7
+// step 4, #6825).
+//
+// The words are bytes (little-endian u64s), as the passes read them. See
+// clif_words.rs for the layout. `words.ves` is a different thing: the
+// tables themselves, for the builder differential.
+
+use @vesper/clif::codes::{H_SIMD, S_EXPLICIT, V_ALIAS, V_PARAM, V_RESULT, V_UNION};
+use self::builder::{UN_FVDEMOTE, UN_FVPROMOTE_LOW};
+use self::clif_codes::{
+    CV_BITCAST_LE, LD_SLOAD32, LD_ULOAD32, UN_SCALAR_TO_VECTOR, clif_type, cond_word, effects,
+    mem_word, opcode_code, trap_raw
+};
+use self::func::{Cat, Func, InstData, NONE, ValKind, n32, u32_at, w};
+use self::types::{lane, lane_bits};
+
+// The words' version (clif_words.rs `VERSION`).
+pub const WORDS_VERSION: u64 = 3;
+// The `flags` of `clif_function_words`: the vectorizer's bit and the
+// shapes section (seam.rs `WORDS_SIMD`, `WORDS_SHAPES`).
+pub const WORDS_SIMD: u32 = 1;
+pub const WORDS_SHAPES: u32 = 2;
+// "No pointer type" in `clif_function_words`'s `ptr_ty`.
+pub const NO_POINTER_TYPE: u32 = 0;
+// A shape's number out of the layout (clif_words.rs `NONE`).
+const NO_SHAPE: u64 = 18446744073709551615;
+// The bit a value kind's type code sits above.
+const TYPE_SHIFT: u32 = 8;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+// The `mem` word of a bitcast with `MemFlags::new()` and of one with
+// little-endian memory (`BITCAST_LE`).
+pub const MEM_BITCAST_LE: u64 = 12;
+
+fn put(inout r#out: ChunkSeq[u8], x: u64) {
+    let mut word = x;
+    for k in 0..WORD_BYTES {
+        r#out.push(wrapping_u8(word & BYTE_MASK));
+        word = wrapping_shr_u64(word, BYTE_BITS);
+    }
+}
+
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+// The words of a row: `cond`, `imm`, `offset` and `mem` (the format's
+// immediate fields `encode_with` reads).
+struct Fields {
+    cond: u64,
+    imm: u64,
+    offset: u64,
+    mem: u64,
+}
+
+fn fields(row: InstData) -> Fields {
+    let cat = row.cat;
+    let mut r = Fields { cond: 0, imm: 0, offset: 0, mem: 0 };
+    if cat == Cat::Icmp {
+        r.cond = cond_word(row.flags);
+    } else if cat == Cat::IcmpImm {
+        r.cond = cond_word(row.flags);
+        r.imm = row.imm;
+    } else if cat == Cat::Iconst
+        || cat == Cat::F32const
+        || cat == Cat::F64const
+        || cat == Cat::BinaryImm
+        || cat == Cat::Extractlane
+        || cat == Cat::Insertlane
+    {
+        r.imm = row.imm;
+    } else if cat == Cat::Load || cat == Cat::Store {
+        r.mem = mem_word(row.flags);
+        r.offset = row.offset;
+    } else if cat == Cat::AtomicLoad || cat == Cat::AtomicStore {
+        // `LoadNoOffset` and `StoreNoOffset`: flags, no offset.
+        r.mem = mem_word(row.flags);
+    } else if cat == Cat::StackAddr || cat == Cat::StackLoad || cat == Cat::StackStore {
+        r.imm = widen_u64(row.ent);
+        r.offset = row.offset;
+    } else if cat == Cat::Trap {
+        r.imm = trap_raw(wrapping_u32(row.imm));
+    } else if cat == Cat::Convert && row.op == CV_BITCAST_LE {
+        r.mem = MEM_BITCAST_LE;
+    }
+    r
+}
+
+fn push_list(inout r#out: ChunkSeq[u8], in pool: ChunkSeq[u32], at: u32, n: u32) {
+    put(inout r#out, w(n));
+    for k in 0..w(n) {
+        put(inout r#out, w(u32_at(in pool, wrapping_add(w(at), k))));
+    }
+}
+
+// The words of `f` (`clif_words::encode_with`, then `shapes` when `flags`
+// has `WORDS_SHAPES`). `ptr_ty` is the module's pointer type as a shim
+// type code, or `NO_POINTER_TYPE`.
+pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, WORDS_VERSION);
+    put(inout r#out, if flags & WORDS_SIMD != 0 { H_SIMD } else { 0 });
+    put(inout r#out, f.nvalues());
+    put(inout r#out, f.ninsts());
+    put(inout r#out, f.nblocks());
+    put(
+        inout r#out,
+        if ptr_ty == NO_POINTER_TYPE {
+            0
+        } else {
+            clif_type(ptr_ty)
+        }
+    );
+    put(inout r#out, w(f.sig.rn));
+    for k in 0..w(f.sig.rn) {
+        put(inout r#out, clif_type(f.return_abi(n32(k)).ty));
+    }
+    put(inout r#out, f.slots.len());
+    for k in 0..f.slots.len() {
+        let s = f.slots.try_get(k).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 });
+        put(inout r#out, S_EXPLICIT);
+        put(inout r#out, w(s.size));
+        put(inout r#out, w(s.align_shift));
+    }
+    for v in 0..f.nvalues() {
+        let x = f.val(n32(v));
+        let ty = wrapping_shl_u64(clif_type(x.ty), TYPE_SHIFT);
+        let r = f.resolve(n32(v));
+        if r != n32(v) {
+            put(inout r#out, V_ALIAS | ty);
+            put(inout r#out, w(r));
+            put(inout r#out, 0);
+        } else if x.kind == ValKind::Result {
+            put(inout r#out, V_RESULT | ty);
+            put(inout r#out, w(x.a));
+            put(inout r#out, w(x.b));
+        } else if x.kind == ValKind::Param {
+            put(inout r#out, V_PARAM | ty);
+            put(inout r#out, w(x.a));
+            put(inout r#out, w(x.b));
+        } else {
+            put(inout r#out, V_UNION | ty);
+            put(inout r#out, 0);
+            put(inout r#out, 0);
+        }
+    }
+    let mut placed: u64 = 0;
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        placed = wrapping_add(placed, 1);
+        b = f.next_block(b);
+    }
+    put(inout r#out, placed);
+    b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let row = f.blk(b);
+        put(inout r#out, w(b));
+        put(inout r#out, flag(row.cold));
+        put(inout r#out, w(row.pn));
+        for k in 0..w(row.pn) {
+            put(inout r#out, w(f.param(b, n32(k))));
+        }
+        let mut n: u64 = 0;
+        let mut i = row.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            n = wrapping_add(n, 1);
+            i = f.next_inst(i);
+        }
+        put(inout r#out, n);
+        i = row.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            put(inout r#out, w(i));
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+    for i in 0..f.ninsts() {
+        let row = f.inst(n32(i));
+        let x = fields(row);
+        put(inout r#out, opcode_code(row.cat, row.op));
+        put(inout r#out, effects(row.cat, row.op));
+        put(inout r#out, x.cond);
+        put(inout r#out, x.imm);
+        put(inout r#out, x.offset);
+        put(inout r#out, x.mem);
+        push_list(inout r#out, in f.args, row.a0, row.an);
+        push_list(inout r#out, in f.results, row.r0, row.rn);
+        let nd = f.ndests(n32(i));
+        put(inout r#out, w(nd));
+        for k in 0..w(nd) {
+            let d = f.dest(f.dest_id(n32(i), n32(k)));
+            put(inout r#out, w(d.block));
+            push_list(inout r#out, in f.args, d.a0, d.an);
+        }
+    }
+    if flags & WORDS_SHAPES != 0 {
+        push_shapes(inout r#out, in f);
+    }
+    r#out
+}
+
+// ----- shapes --------------------------------------------------------------
+
+// How `display_inst` writes the controlling type (`.i64`) of an
+// instruction: never for a non-polymorphic opcode, else always, the type
+// being the first result's or, for the opcodes that need it, the type of
+// the designated operand (the value of that argument index).
+const TV_NEVER: u64 = 100;
+const TV_ALWAYS: u64 = 101;
+const TV_SELECT_OPERAND: u64 = 1;
+const TV_CAS_OPERAND: u64 = 2;
+// What `shapes` keeps for an instruction with no type suffix.
+const NO_TEXT_TYPE: u64 = 18446744073709551615;
+
+fn typevar_mode(cat: u32, op: u32) -> u64 {
+    if cat == Cat::Iconst
+        || cat == Cat::Convert
+        || cat == Cat::StackAddr
+        || cat == Cat::StackLoad
+        || cat == Cat::Vconst
+        || cat == Cat::FuncAddr
+        || cat == Cat::SymbolValue
+        || cat == Cat::GlobalValue
+        || cat == Cat::GetStackPointer
+        || cat == Cat::AtomicLoad
+        || cat == Cat::AtomicRmw
+    {
+        TV_ALWAYS
+    } else if cat == Cat::Load {
+        if op == LD_ULOAD32 || op == LD_SLOAD32 {
+            0
+        } else {
+            TV_ALWAYS
+        }
+    } else if cat == Cat::Unary {
+        if op == UN_SCALAR_TO_VECTOR {
+            TV_ALWAYS
+        } else if op == UN_FVPROMOTE_LOW || op == UN_FVDEMOTE {
+            TV_NEVER
+        } else {
+            0
+        }
+    } else if cat == Cat::Ternary {
+        TV_SELECT_OPERAND
+    } else if cat == Cat::AtomicCas {
+        TV_CAS_OPERAND
+    } else if cat == Cat::Binary
+        || cat == Cat::BinaryImm
+        || cat == Cat::Overflow
+        || cat == Cat::Icmp
+        || cat == Cat::IcmpImm
+        || cat == Cat::Fcmp
+        || cat == Cat::Store
+        || cat == Cat::StackStore
+        || cat == Cat::Extractlane
+        || cat == Cat::Insertlane
+        || cat == Cat::AtomicStore
+        || cat == Cat::Brif
+        || cat == Cat::Trapz
+        || cat == Cat::Trapnz
+        || cat == Cat::CallIndirect
+        || cat == Cat::Isplit
+        || cat == Cat::Iconcat
+    {
+        0
+    } else {
+        TV_NEVER
+    }
+}
+
+// The type `display_inst` writes after the opcode of instruction `i`, or
+// `NO_TEXT_TYPE`.
+fn type_text(in f: Func, i: u32) -> u64 {
+    let row = f.inst(i);
+    let mode = typevar_mode(row.cat, row.op);
+    if mode == TV_NEVER {
+        return NO_TEXT_TYPE;
+    }
+    if mode == TV_ALWAYS {
+        return w(row.ty);
+    }
+    let v = f.arg(i, n32(mode));
+    if v == NONE {
+        return NO_TEXT_TYPE;
+    }
+    w(f.value_type(v))
+}
+
+// Whether the instruction names an entity (`ss0`, `fn1`, `gv2`, `sig3`,
+// `const4`) `display_inst` prints and the shape keeps.
+fn names_entity(cat: u32) -> bool {
+    cat == Cat::StackAddr
+        || cat == Cat::StackLoad
+        || cat == Cat::StackStore
+        || cat == Cat::Vconst
+        || cat == Cat::FuncAddr
+        || cat == Cat::SymbolValue
+        || cat == Cat::GlobalValue
+        || cat == Cat::Call
+        || cat == Cat::CallIndirect
+        || cat == Cat::ReturnCall
+}
+
+// Whether the row's immediate and offset are in its text.
+fn has_imm(cat: u32) -> bool {
+    cat == Cat::Iconst
+        || cat == Cat::F32const
+        || cat == Cat::F64const
+        || cat == Cat::BinaryImm
+        || cat == Cat::IcmpImm
+        || cat == Cat::Extractlane
+        || cat == Cat::Insertlane
+        || cat == Cat::Trap
+        || cat == Cat::Trapz
+        || cat == Cat::Trapnz
+}
+
+fn has_offset(cat: u32) -> bool {
+    cat == Cat::Load
+        || cat == Cat::Store
+        || cat == Cat::StackAddr
+        || cat == Cat::StackLoad
+        || cat == Cat::StackStore
+}
+
+fn has_flags(cat: u32) -> bool {
+    cat == Cat::Icmp
+        || cat == Cat::IcmpImm
+        || cat == Cat::Fcmp
+        || cat == Cat::Load
+        || cat == Cat::Store
+        || cat == Cat::AtomicRmw
+        || cat == Cat::AtomicLoad
+        || cat == Cat::AtomicStore
+        || cat == Cat::AtomicCas
+}
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+fn mix(h: u64, x: u64) -> u64 {
+    wrapping_mul(h ^ x, FNV_PRIME)
+}
+
+// The kinds of constant `display_inst` annotates an argument with
+// (`; v3 = 5`).
+const NOTE_INT: u64 = 1;
+const NOTE_F32: u64 = 2;
+const NOTE_F64: u64 = 3;
+const NOTE_CONST: u64 = 4;
+const FULL_WORD_BITS: u64 = 64;
+const ALL_BITS: u64 = 18446744073709551615;
+
+// `imm` of a `bits`-wide integer as a signed word.
+fn sign_extend_from(imm: u64, bits: u64) -> u64 {
+    if bits == 0 || bits >= FULL_WORD_BITS {
+        return imm;
+    }
+    let low = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(bits)), 1);
+    let x = imm & low;
+    if wrapping_shr_u64(x, wrapping_u32(wrapping_sub(bits, 1))) & 1 != 0 {
+        x | (low ^ ALL_BITS)
+    } else {
+        x
+    }
+}
+
+// The annotation of argument `v` when a constant defines it.
+fn note_constant(in f: Func, v: u32, inout key: ChunkSeq[u64]) {
+    let x = f.val(f.resolve(v));
+    if x.kind != ValKind::Result {
+        return;
+    }
+    let src = f.inst(x.a);
+    if src.cat == Cat::Iconst {
+        key.push(NOTE_INT);
+        key.push(sign_extend_from(src.imm, lane_bits(lane(src.ty))));
+    } else if src.cat == Cat::F32const {
+        key.push(NOTE_F32);
+        key.push(src.imm);
+    } else if src.cat == Cat::F64const {
+        key.push(NOTE_F64);
+        key.push(src.imm);
+    } else if src.cat == Cat::Vconst {
+        key.push(NOTE_CONST);
+        key.push(w(src.ent));
+    }
+}
+
+// The text of an instruction with its values and blocks written as `%`,
+// as words: what `shapes` numbers by. The fixed fields come first, then
+// the annotations of the constants its values are (in value order, which
+// the text does not tie to a position).
+fn shape_key(in f: Func, i: u32) -> ChunkSeq[u64] {
+    let row = f.inst(i);
+    let mut key = ChunkSeq::new[u64]();
+    key.push(w(row.cat));
+    key.push(w(row.op));
+    key.push(type_text(in f, i));
+    key.push(if has_imm(row.cat) { row.imm } else { 0 });
+    key.push(if has_offset(row.cat) { row.offset } else { 0 });
+    key.push(if has_flags(row.cat) { w(row.flags) } else { 0 });
+    key.push(if names_entity(row.cat) { w(row.ent) } else { 0 });
+    key.push(w(row.an));
+    key.push(w(row.rn));
+    let nd = f.ndests(i);
+    key.push(w(nd));
+    for k in 0..w(nd) {
+        key.push(w(f.dest(f.dest_id(i, n32(k))).an));
+    }
+    for k in 0..w(row.an) {
+        note_constant(in f, f.arg(i, n32(k)), inout key);
+    }
+    for k in 0..w(nd) {
+        let d = f.dest(f.dest_id(i, n32(k)));
+        for j in 0..w(d.an) {
+            note_constant(in f, u32_at(in f.args, wrapping_add(w(d.a0), j)), inout key);
+        }
+    }
+    key
+}
+
+fn key_hash(in key: ChunkSeq[u64]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for k in 0..key.len() {
+        h = mix(h, key.try_get(k).unwrap_or(0));
+    }
+    h
+}
+
+fn same_key(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        if a.try_get(k).unwrap_or(0) != b.try_get(k).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The slots of the open-addressed table of shapes.
+fn table_size(n: u64) -> u64 {
+    let mut size: u64 = 16;
+    loop {
+        if size >= wrapping_mul(n, 2) {
+            break;
+        }
+        size = wrapping_shl_u64(size, 1);
+    }
+    size
+}
+
+// `clif_words::shapes`: the instruction count, then each instruction's
+// shape number, numbered by first appearance (`NO_SHAPE` for one out of
+// the layout).
+fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
+    let n = f.ninsts();
+    put(inout r#out, n);
+    let size = table_size(n);
+    let mask = wrapping_sub(size, 1);
+    // slot -> shape number + 1 (0: empty); shape number -> an instruction
+    // of that shape and its hash.
+    let mut slots = ChunkSeq::new[u64]();
+    for k in 0..size {
+        slots.push(0);
+    }
+    let mut reps = ChunkSeq::new[u32]();
+    let mut hashes = ChunkSeq::new[u64]();
+    for i in 0..n {
+        if f.inst_block(n32(i)) == NONE {
+            put(inout r#out, NO_SHAPE);
+            continue;
+        }
+        let key = shape_key(in f, n32(i));
+        let h = key_hash(in key);
+        let mut at = h & mask;
+        let mut found = NO_SHAPE;
+        loop {
+            let s = slots.try_get(at).unwrap_or(0);
+            if s == 0 {
+                break;
+            }
+            let shape = wrapping_sub(s, 1);
+            if hashes.try_get(shape).unwrap_or(0) == h
+                && same_key(in shape_key(in f, reps.try_get(shape).unwrap_or(NONE)), in key)
+            {
+                found = shape;
+                break;
+            }
+            at = wrapping_add(at, 1) & mask;
+        }
+        if found == NO_SHAPE {
+            found = reps.len();
+            reps.push(n32(i));
+            hashes.push(h);
+            let ok = slots.try_set(at, wrapping_add(found, 1));
+        }
+        put(inout r#out, found);
+    }
+}

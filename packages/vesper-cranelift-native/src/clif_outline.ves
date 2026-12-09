@@ -1,0 +1,733 @@
+// The cold outliner's extraction on a `Func` (SH7 step 4, #6825): the
+// `E_OUTLINE` ops of the CLIF passes' scripts (@vesper/clif `E_*`) applied
+// to the tables, so the Stage 2 native path needs no `vcl_outline_cold`.
+//
+// This is `apply_extraction` of crates/vesper-cranelift-sys/src/clif_outline.rs
+// (its `build_extraction` and `Cloner`): each outlining builds a helper
+// function from the region below `root`, with its live-in values and the
+// shared stack slots' base addresses as parameters, and puts a stub (a
+// call of the helper, then a return or a trap) in `root` of the parent.
+//
+// The helper's name is `user(0, index)`, the index the module would give
+// it: `next_index` for the first helper this call makes, one more for each
+// after it. The caller declares and defines them in order.
+//
+// Entities are made in the order the Rust code makes them, so the helper
+// and the parent have Cranelift's numbering.
+
+use @vesper/clif::codes::{E_END, E_OUTLINE, E_SKIP};
+use self::builder::row;
+use self::clif_apply::{
+    EDIT_APPLIED, EDIT_OP, EDIT_TARGET, ERROR_SHIFT, Reader, fail, next, next32, next_values
+};
+use self::clif_codes::{IMM_IADD, LD_LOAD, ST_STORE, shim_trap, trusted_mem};
+use self::func::{
+    AbiParam, Bytes, Cat, ExtFunc, Func, GlobalData, InstData, NONE, NameKind, SigData, SlotData,
+    TableData, n32, new_func, u32_at, w
+};
+
+// The byte of the trap the stub makes when the region has none: the
+// user code 1.
+const DEFAULT_TRAP_RAW: u64 = 1;
+const BYTE_MASK: u64 = 255;
+// The module's namespace of functions (`UserExternalName::namespace`).
+const FUNCTION_NAMESPACE: u32 = 0;
+
+// One outlining's decisions, as the script words give them.
+struct Plan {
+    root: u32,
+    owned: ChunkSeq[u32],
+    has_return: bool,
+    trap_raw: u64,
+    live_ins: ChunkSeq[u32],
+    remat_values: ChunkSeq[u32],
+    remat_insts: ChunkSeq[u32],
+    shared_slots: ChunkSeq[u32],
+    exclusive_slots: ChunkSeq[u32],
+    ordered: ChunkSeq[u32],
+}
+
+// The old entities the clone has met, and what they became in the helper
+// (NONE: not yet).
+struct Cloner {
+    vals: ChunkSeq[u32],
+    blocks: ChunkSeq[u32],
+    // Old slot to the helper's slot (an exclusive one).
+    slots: ChunkSeq[u32],
+    // Old slot to the helper's base-address parameter (a shared one).
+    bases: ChunkSeq[u32],
+    funcs: ChunkSeq[u32],
+    sigs: ChunkSeq[u32],
+    globals: ChunkSeq[u32],
+    constants: ChunkSeq[u32],
+    immediates: ChunkSeq[u32],
+    tables: ChunkSeq[u32],
+    err: u64,
+}
+
+fn nones(n: u64) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::new[u32]();
+    for _ in 0..n {
+        s.push(NONE);
+    }
+    s
+}
+
+fn single(v: u32) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::new[u32]();
+    s.push(v);
+    s
+}
+
+fn pair(a: u32, b: u32) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::new[u32]();
+    s.push(a);
+    s.push(b);
+    s
+}
+
+fn set(inout s: ChunkSeq[u32], at: u32, v: u32) {
+    let ok = s.try_set(w(at), v);
+}
+
+fn new_cloner(in f: Func) -> Cloner {
+    Cloner {
+        vals: nones(f.vals.len()),
+        blocks: nones(f.blocks.len()),
+        slots: nones(f.slots.len()),
+        bases: nones(f.slots.len()),
+        funcs: nones(f.ext_funcs.len()),
+        sigs: nones(f.sigs.len()),
+        globals: nones(f.globals.len()),
+        constants: nones(f.constants.len()),
+        immediates: nones(f.immediates.len()),
+        tables: nones(f.tables.len()),
+        err: EDIT_APPLIED
+    }
+}
+
+fn bad(inout c: Cloner, code: u64) {
+    if c.err == EDIT_APPLIED {
+        c.err = code;
+    }
+}
+
+// The helper's value for the parent's `v` (through its aliases).
+fn remap_val(inout c: Cloner, in src: Func, v: u32) -> u32 {
+    let m = u32_at(in c.vals, w(src.resolve(v)));
+    if m == NONE {
+        bad(inout c, EDIT_TARGET);
+    }
+    m
+}
+
+fn remap_block(inout c: Cloner, b: u32) -> u32 {
+    let m = u32_at(in c.blocks, w(b));
+    if m == NONE {
+        bad(inout c, EDIT_TARGET);
+    }
+    m
+}
+
+fn remap_sig(inout c: Cloner, in src: Func, inout dst: Func, s: u32) -> u32 {
+    let known = u32_at(in c.sigs, w(s));
+    if known != NONE {
+        return known;
+    }
+    if w(s) >= src.sigs.len() {
+        bad(inout c, EDIT_TARGET);
+        return NONE;
+    }
+    let sd = src.sig_data(s);
+    let mut params = ChunkSeq::new[AbiParam]();
+    for k in 0..w(sd.pn) {
+        params.push(src.sig_param_abi(s, n32(k)));
+    }
+    let mut returns = ChunkSeq::new[AbiParam]();
+    for k in 0..w(sd.rn) {
+        returns.push(src.sig_return_abi(s, n32(k)));
+    }
+    let m = dst.new_sig(sd.cc, in params.as_slice(), in returns.as_slice());
+    set(inout c.sigs, s, m);
+    m
+}
+
+fn remap_func(inout c: Cloner, in src: Func, inout dst: Func, fref: u32) -> u32 {
+    let known = u32_at(in c.funcs, w(fref));
+    if known != NONE {
+        return known;
+    }
+    if w(fref) >= src.ext_funcs.len() {
+        bad(inout c, EDIT_TARGET);
+        return NONE;
+    }
+    let ext = src.ext_func(fref);
+    let sig = remap_sig(inout c, in src, inout dst, ext.sig);
+    let m = dst.new_ext_func(ExtFunc {
+        kind: ext.kind,
+        ns: ext.ns,
+        index: ext.index,
+        sig: sig,
+        colocated: ext.colocated
+    });
+    set(inout c.funcs, fref, m);
+    m
+}
+
+fn remap_global(inout c: Cloner, in src: Func, inout dst: Func, g: u32) -> u32 {
+    let known = u32_at(in c.globals, w(g));
+    if known != NONE {
+        return known;
+    }
+    if w(g) >= src.globals.len() {
+        bad(inout c, EDIT_TARGET);
+        return NONE;
+    }
+    let data: GlobalData = src.global(g);
+    let m = dst.new_global(data);
+    set(inout c.globals, g, m);
+    m
+}
+
+fn bytes_of(in src: Func, at: Bytes) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    for k in 0..w(at.bn) {
+        data.push(src.bytes.try_get(wrapping_add(w(at.b0), k)).unwrap_or(0));
+    }
+    data
+}
+
+fn remap_constant(inout c: Cloner, in src: Func, inout dst: Func, k: u32) -> u32 {
+    let known = u32_at(in c.constants, w(k));
+    if known != NONE {
+        return known;
+    }
+    if w(k) >= src.constants.len() {
+        bad(inout c, EDIT_TARGET);
+        return NONE;
+    }
+    let at = src.constants.try_get(w(k)).unwrap_or(Bytes { b0: 0, bn: 0 });
+    let data = bytes_of(in src, at);
+    let m = dst.insert_constant(in data.as_slice());
+    set(inout c.constants, k, m);
+    m
+}
+
+fn remap_immediate(inout c: Cloner, in src: Func, inout dst: Func, k: u32) -> u32 {
+    let known = u32_at(in c.immediates, w(k));
+    if known != NONE {
+        return known;
+    }
+    if w(k) >= src.immediates.len() {
+        bad(inout c, EDIT_TARGET);
+        return NONE;
+    }
+    let at = src.immediates.try_get(w(k)).unwrap_or(Bytes { b0: 0, bn: 0 });
+    let data = bytes_of(in src, at);
+    let m = dst.push_immediate(in data.as_slice());
+    set(inout c.immediates, k, m);
+    m
+}
+
+// Destination `d` as the flat words `new_table` takes: the remapped
+// block, the number of arguments, the remapped arguments.
+fn push_dest_words(inout c: Cloner, in src: Func, d: u32, inout words: ChunkSeq[u32]) {
+    let dest = src.dest(d);
+    words.push(remap_block(inout c, dest.block));
+    words.push(dest.an);
+    for k in 0..w(dest.an) {
+        let v = u32_at(in src.args, wrapping_add(w(dest.a0), k));
+        words.push(remap_val(inout c, in src, v));
+    }
+}
+
+fn remap_table(inout c: Cloner, in src: Func, inout dst: Func, t: u32) -> u32 {
+    let known = u32_at(in c.tables, w(t));
+    if known != NONE {
+        return known;
+    }
+    if w(t) >= src.tables.len() {
+        bad(inout c, EDIT_TARGET);
+        return NONE;
+    }
+    let data = src.tables.try_get(w(t)).unwrap_or(TableData { d0: 0, dn: 0 });
+    let mut words = ChunkSeq::new[u32]();
+    for k in 0..w(data.dn) {
+        push_dest_words(inout c, in src, wrapping_add(data.d0, n32(k)), inout words);
+    }
+    let m = dst.new_table(in words.as_slice());
+    set(inout c.tables, t, m);
+    m
+}
+
+// Instruction `r` of `ty`s, with `args`, put at the bottom of `block`;
+// its results' numbers are the result's.
+fn emit(
+    inout dst: Func,
+    data: InstData,
+    in args: Slice[u32],
+    in types: Slice[u32],
+    block: u32,
+    srcloc: u32
+) -> u32 {
+    let mut r = data;
+    r.a0 = dst.push_args(in args);
+    r.an = n32(args.len());
+    r.srcloc = srcloc;
+    let i = dst.make_inst(r);
+    dst.make_results(i, in types);
+    dst.append_inst(i, block);
+    i
+}
+
+// The old instruction's results now name the new instruction's.
+fn map_results(inout c: Cloner, in src: Func, i: u32, in dst: Func, n: u32) {
+    for k in 0..w(src.nresults(i)) {
+        let old = src.result(i, n32(k));
+        set(inout c.vals, src.resolve(old), dst.result(n, n32(k)));
+    }
+}
+
+// The instruction `i` of `src` cloned at the bottom of `block` of `dst`;
+// a stack address, load or store of a shared slot goes through the slot's
+// base-address parameter.
+fn clone_inst(inout c: Cloner, in src: Func, inout dst: Func, i: u32, block: u32) {
+    let old = src.inst(i);
+    let is_slot_op = old.cat == Cat::StackAddr
+        || old.cat == Cat::StackLoad
+        || old.cat == Cat::StackStore;
+    if is_slot_op {
+        let base = u32_at(in c.bases, w(old.ent));
+        if base != NONE {
+            clone_shared(inout c, in src, inout dst, i, block, base);
+            return;
+        }
+        if u32_at(in c.slots, w(old.ent)) == NONE {
+            bad(inout c, EDIT_TARGET);
+            return;
+        }
+    }
+    let mut r = old;
+    r.block = NONE;
+    r.prev = NONE;
+    r.next = NONE;
+    r.a0 = 0;
+    r.an = 0;
+    r.r0 = 0;
+    r.rn = 0;
+    r.d0 = 0;
+    r.dn = 0;
+    if is_slot_op {
+        r.ent = u32_at(in c.slots, w(old.ent));
+    } else if old.cat == Cat::FuncAddr || old.cat == Cat::Call || old.cat == Cat::ReturnCall {
+        r.ent = remap_func(inout c, in src, inout dst, old.ent);
+    } else if old.cat == Cat::CallIndirect {
+        r.ent = remap_sig(inout c, in src, inout dst, old.ent);
+    } else if old.cat == Cat::SymbolValue || old.cat == Cat::GlobalValue {
+        r.ent = remap_global(inout c, in src, inout dst, old.ent);
+    } else if old.cat == Cat::Vconst {
+        r.ent = remap_constant(inout c, in src, inout dst, old.ent);
+    } else if old.cat == Cat::Shuffle {
+        r.ent = remap_immediate(inout c, in src, inout dst, old.ent);
+    } else if old.cat == Cat::BrTable {
+        r.ent = remap_table(inout c, in src, inout dst, old.ent);
+    }
+    let mut args = ChunkSeq::new[u32]();
+    for k in 0..w(old.an) {
+        args.push(remap_val(inout c, in src, src.arg(i, n32(k))));
+    }
+    // A `br_table` keeps its destinations in its table.
+    if old.cat != Cat::BrTable {
+        let mut ids = ChunkSeq::new[u32]();
+        for k in 0..w(old.dn) {
+            let dest = src.dest(src.dest_id(i, n32(k)));
+            let mut vals = ChunkSeq::new[u32]();
+            for j in 0..w(dest.an) {
+                let v = u32_at(in src.args, wrapping_add(w(dest.a0), j));
+                vals.push(remap_val(inout c, in src, v));
+            }
+            ids.push(dst.push_dest(remap_block(inout c, dest.block), in vals.as_slice()));
+        }
+        if ids.len() > 0 {
+            r.d0 = u32_at(in ids, 0);
+            r.dn = n32(ids.len());
+        }
+    }
+    let mut types = ChunkSeq::new[u32]();
+    for k in 0..w(old.rn) {
+        types.push(src.value_type(src.result(i, n32(k))));
+    }
+    if c.err != EDIT_APPLIED {
+        return;
+    }
+    let n = emit(inout dst, r, in args.as_slice(), in types.as_slice(), block, old.srcloc);
+    map_results(inout c, in src, i, in dst, n);
+}
+
+// A stack address, load or store of a shared slot, whose base address the
+// helper takes as parameter `base`.
+fn clone_shared(inout c: Cloner, in src: Func, inout dst: Func, i: u32, block: u32, base: u32) {
+    let old = src.inst(i);
+    if old.cat == Cat::StackAddr {
+        if old.offset == 0 {
+            set(inout c.vals, src.resolve(src.result(i, 0)), base);
+            return;
+        }
+        let ty = src.value_type(src.result(i, 0));
+        let mut r = row(Cat::BinaryImm, IMM_IADD, ty);
+        r.imm = old.offset;
+        let args = single(base);
+        let types = single(ty);
+        let n = emit(inout dst, r, in args.as_slice(), in types.as_slice(), block, old.srcloc);
+        map_results(inout c, in src, i, in dst, n);
+        return;
+    }
+    if old.cat == Cat::StackLoad {
+        let ty = src.value_type(src.result(i, 0));
+        let mut r = row(Cat::Load, LD_LOAD, ty);
+        r.flags = trusted_mem();
+        r.offset = old.offset;
+        let args = single(base);
+        let types = single(ty);
+        let n = emit(inout dst, r, in args.as_slice(), in types.as_slice(), block, old.srcloc);
+        map_results(inout c, in src, i, in dst, n);
+        return;
+    }
+    let value = remap_val(inout c, in src, src.arg(i, 0));
+    let mut r = row(Cat::Store, ST_STORE, 0);
+    r.flags = trusted_mem();
+    r.offset = old.offset;
+    let args = pair(value, base);
+    let types = ChunkSeq::new[u32]();
+    if c.err != EDIT_APPLIED {
+        return;
+    }
+    let n = emit(inout dst, r, in args.as_slice(), in types.as_slice(), block, old.srcloc);
+}
+
+// Whether every entity the plan names is the parent's.
+fn plan_is_valid(in f: Func, in p: Plan) -> bool {
+    if w(p.root) >= f.nblocks() {
+        return false;
+    }
+    for k in 0..p.owned.len() {
+        if w(u32_at(in p.owned, k)) >= f.nblocks() {
+            return false;
+        }
+    }
+    for k in 0..p.ordered.len() {
+        if w(u32_at(in p.ordered, k)) >= f.nblocks() {
+            return false;
+        }
+    }
+    for k in 0..p.live_ins.len() {
+        if w(u32_at(in p.live_ins, k)) >= f.nvalues() {
+            return false;
+        }
+    }
+    for k in 0..p.remat_values.len() {
+        if w(u32_at(in p.remat_values, k)) >= f.nvalues() {
+            return false;
+        }
+        if w(u32_at(in p.remat_insts, k)) >= f.ninsts() {
+            return false;
+        }
+    }
+    for k in 0..p.shared_slots.len() {
+        if w(u32_at(in p.shared_slots, k)) >= f.slots.len() {
+            return false;
+        }
+    }
+    for k in 0..p.exclusive_slots.len() {
+        if w(u32_at(in p.exclusive_slots, k)) >= f.slots.len() {
+            return false;
+        }
+    }
+    true
+}
+
+// Outlining `p` of `f`: the helper (named `user(0, index)`), and the stub
+// in `f`. `rd.err` is set when the plan names what `f` does not have.
+fn extract(inout f: Func, in p: Plan, index: u32, ptr_ty: u32, inout rd: Reader) -> Func {
+    let mut abi = ChunkSeq::new[AbiParam]();
+    for k in 0..p.live_ins.len() {
+        abi.push(AbiParam { ty: f.value_type(u32_at(in p.live_ins, k)), ext: 0 });
+    }
+    for _ in 0..p.shared_slots.len() {
+        abi.push(AbiParam { ty: ptr_ty, ext: 0 });
+    }
+    let nparams = n32(abi.len());
+    let nreturns = if p.has_return { f.sig.rn } else { 0 };
+    for k in 0..w(nreturns) {
+        abi.push(f.return_abi(n32(k)));
+    }
+    let sig = SigData { cc: f.sig.cc, p0: 0, pn: nparams, r0: nparams, rn: nreturns };
+    let mut cold = new_func(sig, in abi.as_slice());
+    cold.set_name(FUNCTION_NAMESPACE, index);
+    if !plan_is_valid(in f, in p) {
+        fail(inout rd, EDIT_TARGET);
+        return cold;
+    }
+
+    let mut c = new_cloner(in f);
+    let entry = cold.make_block();
+    cold.append_block(entry);
+    // The entry block takes the parameters, not the returns `abi` ends with.
+    for k in 0..w(nparams) {
+        let param = cold.append_param(
+            entry,
+            abi.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty
+        );
+        if k < p.live_ins.len() {
+            set(inout c.vals, u32_at(in p.live_ins, k), param);
+        } else {
+            let slot = u32_at(in p.shared_slots, wrapping_sub(k, p.live_ins.len()));
+            set(inout c.bases, slot, param);
+        }
+    }
+    set(inout c.blocks, p.root, entry);
+    for k in 0..p.ordered.len() {
+        let b = u32_at(in p.ordered, k);
+        let nb = cold.make_block();
+        cold.append_block(nb);
+        for j in 0..w(f.nparams(b)) {
+            let old = f.param(b, n32(j));
+            let np = cold.append_param(nb, f.value_type(old));
+            set(inout c.vals, f.resolve(old), np);
+        }
+        if f.blk(b).cold {
+            cold.set_cold(nb);
+        }
+        set(inout c.blocks, b, nb);
+    }
+    for k in 0..p.exclusive_slots.len() {
+        let s = u32_at(in p.exclusive_slots, k);
+        let data = f.slots.try_get(w(s)).unwrap_or(SlotData { size: 0, align_shift: 0 });
+        set(inout c.slots, s, cold.new_slot(data.size, data.align_shift));
+    }
+
+    // Rematerialize at the top of the entry block.
+    for k in 0..p.remat_insts.len() {
+        clone_inst(inout c, in f, inout cold, u32_at(in p.remat_insts, k), entry);
+    }
+    // The root and then every other block of the region.
+    for k in 0..wrapping_add(p.ordered.len(), 1) {
+        let b = if k == 0 {
+            p.root
+        } else {
+            u32_at(in p.ordered, wrapping_sub(k, 1))
+        };
+        let nb = u32_at(in c.blocks, w(b));
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            clone_inst(inout c, in f, inout cold, i, nb);
+            i = f.next_inst(i);
+        }
+    }
+    if c.err != EDIT_APPLIED {
+        fail(inout rd, c.err);
+        return cold;
+    }
+
+    // The root of the parent becomes a lean stub calling the helper.
+    let stub_loc = if f.first_inst(p.root) == NONE {
+        NONE
+    } else {
+        f.inst(f.first_inst(p.root)).srcloc
+    };
+    loop {
+        let i = f.first_inst(p.root);
+        if i == NONE {
+            break;
+        }
+        f.remove_inst(i);
+    }
+    let none_args = ChunkSeq::new[u32]();
+    let mut call_args = ChunkSeq::new[u32]();
+    for k in 0..p.live_ins.len() {
+        call_args.push(u32_at(in p.live_ins, k));
+    }
+    for k in 0..p.shared_slots.len() {
+        let mut r = row(Cat::StackAddr, 0, ptr_ty);
+        r.ent = u32_at(in p.shared_slots, k);
+        let types = single(ptr_ty);
+        let n = emit(inout f, r, in none_args.as_slice(), in types.as_slice(), p.root, stub_loc);
+        call_args.push(f.result(n, 0));
+    }
+    // `declare_func_in_func`: the helper's signature, then its name.
+    let mut params = ChunkSeq::new[AbiParam]();
+    for k in 0..w(nparams) {
+        params.push(abi.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+    }
+    let mut returns = ChunkSeq::new[AbiParam]();
+    for k in 0..w(nreturns) {
+        returns.push(f.return_abi(n32(k)));
+    }
+    let cc = f.sig.cc;
+    let call_sig = f.new_sig(cc, in params.as_slice(), in returns.as_slice());
+    let call_ref = f.new_ext_func(ExtFunc {
+        kind: NameKind::User,
+        ns: FUNCTION_NAMESPACE,
+        index: index,
+        sig: call_sig,
+        colocated: true
+    });
+    let mut call = row(Cat::Call, 0, 0);
+    call.ent = call_ref;
+    let mut result_types = ChunkSeq::new[u32]();
+    for k in 0..returns.len() {
+        result_types.push(returns.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty);
+    }
+    let call_inst = emit(
+        inout f,
+        call,
+        in call_args.as_slice(),
+        in result_types.as_slice(),
+        p.root,
+        stub_loc
+    );
+    if p.has_return {
+        let mut results = ChunkSeq::new[u32]();
+        for k in 0..w(f.nresults(call_inst)) {
+            results.push(f.result(call_inst, n32(k)));
+        }
+        let no_types = ChunkSeq::new[u32]();
+        let ret = emit(
+            inout f,
+            row(Cat::Return, 0, 0),
+            in results.as_slice(),
+            in no_types.as_slice(),
+            p.root,
+            stub_loc
+        );
+    } else {
+        let raw = if p.trap_raw == 0 {
+            DEFAULT_TRAP_RAW
+        } else {
+            p.trap_raw
+        };
+        let mut trap = row(Cat::Trap, 0, 0);
+        trap.imm = w(shim_trap(raw));
+        let no_types = ChunkSeq::new[u32]();
+        let t = emit(
+            inout f,
+            trap,
+            in none_args.as_slice(),
+            in no_types.as_slice(),
+            p.root,
+            stub_loc
+        );
+    }
+    f.set_cold(p.root);
+
+    // The moved slots are empty in the parent; the blocks only the region
+    // used go.
+    for k in 0..p.exclusive_slots.len() {
+        f.zero_slot(u32_at(in p.exclusive_slots, k));
+    }
+    for k in 0..p.owned.len() {
+        let b = u32_at(in p.owned, k);
+        if b == p.root {
+            continue;
+        }
+        loop {
+            let i = f.first_inst(b);
+            if i == NONE {
+                break;
+            }
+            f.remove_inst(i);
+        }
+        f.remove_block(b);
+    }
+    cold
+}
+
+// Reads the `E_OUTLINE` plan at the reader.
+fn read_plan(in words: Slice[u64], inout rd: Reader) -> Plan {
+    let root = next32(in words, inout rd);
+    let mut owned = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout owned);
+    // The blocks the region shares are the analysis's; the stub needs none.
+    let mut shared_blocks = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout shared_blocks);
+    let has_return = next(in words, inout rd) != 0;
+    let trap_raw = next(in words, inout rd) & BYTE_MASK;
+    let mut live_ins = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout live_ins);
+    let mut remat_values = ChunkSeq::new[u32]();
+    let mut remat_insts = ChunkSeq::new[u32]();
+    let nremat = next(in words, inout rd);
+    for _ in 0..nremat {
+        if rd.err != EDIT_APPLIED {
+            break;
+        }
+        remat_values.push(next32(in words, inout rd));
+        remat_insts.push(next32(in words, inout rd));
+    }
+    let mut shared_slots = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout shared_slots);
+    let mut exclusive_slots = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout exclusive_slots);
+    let mut ordered = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout ordered);
+    Plan {
+        root: root,
+        owned: owned,
+        has_return: has_return,
+        trap_raw: trap_raw,
+        live_ins: live_ins,
+        remat_values: remat_values,
+        remat_insts: remat_insts,
+        shared_slots: shared_slots,
+        exclusive_slots: exclusive_slots,
+        ordered: ordered
+    }
+}
+
+// Replays the cold outliner's script `words` on `f`: each `E_OUTLINE`
+// makes a helper (pushed on `helpers`, the first named `user(0,
+// next_index)`) and puts the stub in `f`. 0 when the script applied, else
+// `position << ERROR_SHIFT | code` (clif_apply.ves).
+pub fn outline_cold(
+    inout f: Func,
+    in words: Slice[u64],
+    next_index: u32,
+    ptr_ty: u32,
+    inout helpers: ChunkSeq[Func]
+) -> u64 {
+    let mut rd = Reader { at: 0, err: EDIT_APPLIED };
+    loop {
+        let op = next(in words, inout rd);
+        if rd.err != EDIT_APPLIED || op == E_END {
+            break;
+        }
+        if op == E_SKIP {
+            continue;
+        }
+        if op != E_OUTLINE {
+            fail(inout rd, EDIT_OP);
+            break;
+        }
+        // The helper's index: the declared functions before it, then its
+        // place among this call's.
+        let index = wrapping_add(next_index, n32(helpers.len()));
+        // The outlining's own number only names the helper in Rust.
+        let number = next(in words, inout rd);
+        let plan = read_plan(in words, inout rd);
+        if rd.err != EDIT_APPLIED {
+            break;
+        }
+        let cold = extract(inout f, in plan, index, ptr_ty, inout rd);
+        if rd.err != EDIT_APPLIED {
+            break;
+        }
+        helpers.push(sink cold);
+    }
+    if rd.err == EDIT_APPLIED {
+        return EDIT_APPLIED;
+    }
+    wrapping_shl_u64(rd.at, ERROR_SHIFT) | rd.err
+}

@@ -419,6 +419,11 @@ impl Func {
         self.abi.try_get(wrapping_add(w(self.sig.p0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
     }
 
+    // Return `k` of the function's own signature.
+    pub fn return_abi(in self, k: u32) -> AbiParam {
+        self.abi.try_get(wrapping_add(w(self.sig.r0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+    }
+
     pub fn sig_return_abi(in self, s: u32, k: u32) -> AbiParam {
         let row = self.sig_data(s);
         self.abi.try_get(wrapping_add(w(row.r0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
@@ -832,5 +837,218 @@ impl Func {
         let mut row = self.inst(i);
         row.srcloc = loc;
         self.put_inst(i, row);
+    }
+
+    // ----- edits (the CLIF passes' scripts, clif_apply.ves) -----------------
+
+    // `layout.remove_inst`: the instruction leaves its block, its row stays.
+    pub fn remove_inst(inout self, i: u32) {
+        let row = self.inst(i);
+        let b = row.block;
+        if b == NONE {
+            return;
+        }
+        let mut brow = self.blk(b);
+        if row.prev == NONE {
+            brow.first = row.next;
+        } else {
+            let mut p = self.inst(row.prev);
+            p.next = row.next;
+            self.put_inst(row.prev, p);
+        }
+        if row.next == NONE {
+            brow.last = row.prev;
+        } else {
+            let mut n = self.inst(row.next);
+            n.prev = row.prev;
+            self.put_inst(row.next, n);
+        }
+        self.put_blk(b, brow);
+        let mut gone = self.inst(i);
+        gone.block = NONE;
+        gone.prev = NONE;
+        gone.next = NONE;
+        self.put_inst(i, gone);
+    }
+
+    // `layout.remove_block`.
+    pub fn remove_block(inout self, b: u32) {
+        let row = self.blk(b);
+        if !row.inserted {
+            return;
+        }
+        if row.prev == NONE {
+            self.lfirst = row.next;
+        } else {
+            let mut p = self.blk(row.prev);
+            p.next = row.next;
+            self.put_blk(row.prev, p);
+        }
+        if row.next == NONE {
+            self.llast = row.prev;
+        } else {
+            let mut n = self.blk(row.next);
+            n.prev = row.prev;
+            self.put_blk(row.next, n);
+        }
+        let mut gone = self.blk(b);
+        gone.inserted = false;
+        gone.prev = NONE;
+        gone.next = NONE;
+        self.put_blk(b, gone);
+    }
+
+    // `layout.insert_block(b, before)`.
+    pub fn insert_block_before(inout self, b: u32, before: u32) {
+        let at = self.blk(before);
+        let mut row = self.blk(b);
+        row.inserted = true;
+        row.next = before;
+        row.prev = at.prev;
+        if at.prev == NONE {
+            self.lfirst = b;
+        } else {
+            let mut p = self.blk(at.prev);
+            p.next = b;
+            self.put_blk(at.prev, p);
+        }
+        let mut a = at;
+        a.prev = b;
+        self.put_blk(before, a);
+        self.put_blk(b, row);
+    }
+
+    // `layout.insert_block_after(b, after)`.
+    pub fn insert_block_after(inout self, b: u32, after: u32) {
+        let at = self.blk(after);
+        let mut row = self.blk(b);
+        row.inserted = true;
+        row.prev = after;
+        row.next = at.next;
+        if at.next == NONE {
+            self.llast = b;
+        } else {
+            let mut n = self.blk(at.next);
+            n.prev = b;
+            self.put_blk(at.next, n);
+        }
+        let mut a = at;
+        a.next = b;
+        self.put_blk(after, a);
+        self.put_blk(b, row);
+    }
+
+    // `dfg.detach_inst_results`: the values stay, the instruction has none.
+    pub fn detach_results(inout self, i: u32) {
+        let mut row = self.inst(i);
+        row.rn = 0;
+        self.put_inst(i, row);
+    }
+
+    // `sized_stack_slots[slot].size = size`.
+    pub fn set_slot_size(inout self, slot: u32, size: u32) {
+        let mut x = self.slots.try_get(w(slot)).unwrap_or(SlotData { size: 0, align_shift: 0 });
+        x.size = size;
+        let ok = self.slots.try_set(w(slot), x);
+    }
+
+    // `sized_stack_slots[slot]` shrinks to nothing (the cold outliner moves
+    // a slot's contents to the helper).
+    pub fn zero_slot(inout self, slot: u32) {
+        let ok = self.slots.try_set(w(slot), SlotData { size: 0, align_shift: 0 });
+    }
+
+    // `UserFuncName::user(ns, index)`.
+    pub fn set_name(inout self, ns: u32, index: u32) {
+        self.name_ns = ns;
+        self.name_index = index;
+    }
+
+    // A result or parameter value takes the type `ty` (`replace` reuses
+    // the results of the instruction it replaces).
+    pub fn set_value_type(inout self, v: u32, ty: u32) {
+        let mut x = self.val(v);
+        x.ty = ty;
+        self.put_val(v, x);
+    }
+
+    // The argument words of `i` (`inst_args_mut`).
+    pub fn set_arg(inout self, i: u32, k: u32, v: u32) {
+        let row = self.inst(i);
+        if k >= row.an {
+            return;
+        }
+        let ok = self.args.try_set(wrapping_add(w(row.a0), w(k)), v);
+    }
+
+    // Argument `k` of destination `d` (`BlockCall::set_argument`).
+    pub fn set_dest_arg(inout self, d: u32, k: u32, v: u32) {
+        let row = self.dest(d);
+        if k >= row.an {
+            return;
+        }
+        let ok = self.args.try_set(wrapping_add(w(row.a0), w(k)), v);
+    }
+
+    // A destination keeps its argument words but goes to another block.
+    pub fn set_dest_block(inout self, d: u32, b: u32) {
+        let mut row = self.dest(d);
+        row.block = b;
+        self.put_dest(d, row);
+    }
+
+    // `BlockCall::remove`: argument `k` of destination `d` leaves, the
+    // later ones move down.
+    pub fn remove_dest_arg(inout self, d: u32, k: u32) {
+        let mut row = self.dest(d);
+        if k >= row.an {
+            return;
+        }
+        for j in w(k)..wrapping_sub(w(row.an), 1) {
+            let next = u32_at(in self.args, wrapping_add(w(row.a0), wrapping_add(j, 1)));
+            let ok = self.args.try_set(wrapping_add(w(row.a0), j), next);
+        }
+        row.an = wrapping_sub(row.an, 1);
+        self.put_dest(d, row);
+    }
+
+    // Destination `d` becomes a new call of `block` with `vals`.
+    pub fn replace_dest(inout self, d: u32, block: u32, in vals: Slice[u32]) {
+        let a0 = self.push_args(in vals);
+        self.put_dest(d, Dest { block: block, a0: a0, an: n32(vals.len()) });
+    }
+
+    // `dfg.clone_inst`: the same instruction with fresh results and its
+    // own copies of the argument and destination lists; outside the layout.
+    pub fn clone_inst(inout self, i: u32) -> u32 {
+        let src = self.inst(i);
+        let mut row = src;
+        row.block = NONE;
+        row.prev = NONE;
+        row.next = NONE;
+        row.srcloc = NONE;
+        row.a0 = n32(self.args.len());
+        for k in 0..w(src.an) {
+            let a = u32_at(in self.args, wrapping_add(w(src.a0), k));
+            self.args.push(a);
+        }
+        row.d0 = n32(self.dests.len());
+        let nd = if src.cat == Cat::BrTable { 0 } else { src.dn };
+        for k in 0..w(nd) {
+            let d = self.dest(wrapping_add(src.d0, n32(k)));
+            let a0 = n32(self.args.len());
+            for j in 0..w(d.an) {
+                let a = u32_at(in self.args, wrapping_add(w(d.a0), j));
+                self.args.push(a);
+            }
+            self.dests.push(Dest { block: d.block, a0: a0, an: d.an });
+        }
+        let n = self.make_inst(row);
+        let mut types = ChunkSeq::new[u32]();
+        for k in 0..w(src.rn) {
+            types.push(self.val(self.result(i, n32(k))).ty);
+        }
+        self.make_results(n, in types.as_slice());
+        n
     }
 }

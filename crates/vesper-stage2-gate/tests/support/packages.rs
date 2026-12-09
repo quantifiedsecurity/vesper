@@ -682,7 +682,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cranelift-native",
-        "`@vesper/cranelift`'s builder API in Vesper (SH7 slice 6, #2216), not yet used by Stage 2: its JIT differential is crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs `cranelift_native_builds_the_same_functions`, and Stage 2 builds it once the port builder drops the Cranelift component",
+        "`@vesper/cranelift`'s builder API in Vesper (SH7 slice 6, #2216), not yet used by Stage 2: its JIT differential is crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs `cranelift_native_builds_the_same_functions`, its CLIF words and edit-script differentials (SH7 step 4, #6825) are `cranelift_native_writes_the_same_clif_words`, `cranelift_native_applies_the_same_clif_edits` and `cranelift_native_outlines_the_same_cold_regions` there, and Stage 2 builds it once the port builder drops the Cranelift component",
     ),
     (
         "vesper-exe-builder",

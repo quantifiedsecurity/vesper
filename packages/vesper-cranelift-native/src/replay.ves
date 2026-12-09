@@ -8,8 +8,13 @@
 // `REFUSED`, the call's position and the builder's error bytes.
 
 use self::builder::{Builder, new_builder, sign_extend_32};
-use self::func::{AbiParam, Func, NONE, SigData, n32, new_func, w};
+use self::func::{AbiParam, Func, NONE, NameKind, SigData, n32, new_func, w};
 use self::machine_cfg::{machine_answer};
+use self::clif_apply::{EDIT_APPLIED, apply_edits};
+use self::clif_codes::clif_type;
+use self::clif_outline::outline_cold;
+use self::clif_words::{NO_POINTER_TYPE, clif_function_words};
+use self::types::TY_I64;
 use self::words::{function_words};
 
 pub const REPLAYED: u64 = 0;
@@ -86,6 +91,10 @@ const CALL_MEMSET: u64 = 65;
 const CALL_MEMMOVE: u64 = 66;
 
 const WORD_BYTES: u64 = 8;
+// The trace length, the script count and the setting.
+const MIN_EDITS_INPUT_WORDS: u64 = 3;
+pub const PTR_TYPE_SHIFT: u32 = 32;
+pub const LOW_WORD_MASK: u64 = 4294967295;
 // A call with no answer to compare, a call this replay does not know, and
 // a batch whose answers differ.
 const NO_ANSWER: u64 = 18446744073709551615;
@@ -197,6 +206,211 @@ pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64)
     }
     let fw = function_words(in built.func);
     done(REPLAYED, in fw)
+}
+
+// Replays the first `nwords` words of `trace` and answers `REPLAYED` and
+// the words of the function for the Vesper CLIF passes (clif_words.ves),
+// with the function words' `flags` and the pointer type `ptr_ty`.
+pub fn replay_clif(in trace: Slice[u8], nwords: u64, flags: u32, ptr_ty: u32) -> ChunkSeq[u64] {
+    let built = replay_built(in trace, nwords);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
+    }
+    let mut f = built.func;
+    let bytes = clif_function_words(in f, flags, ptr_ty);
+    let view = bytes.as_slice();
+    let mut words = ChunkSeq::new[u64]();
+    for k in 0..view.len() / WORD_BYTES {
+        words.push(word_at(in view, k));
+    }
+    done(REPLAYED, in words)
+}
+
+// The CLIF edit differential (SH7 step 4, #6825): `input` is the trace's
+// word count, the trace, the number of scripts, each script (its word
+// count, then its words) and last the words' flags and pointer type, as
+// `replay_clif` takes them. The answer is `REPLAYED`, then for each script
+// the status `apply_edits` gave and, when it applied, the word count and
+// the words of the function after it; or the replay's failure.
+pub fn replay_clif_edits(in input: Slice[u8]) -> ChunkSeq[u64] {
+    let nwords = input.len() / WORD_BYTES;
+    let none = ChunkSeq::new[u64]();
+    if nwords < MIN_EDITS_INPUT_WORDS {
+        return done(MALFORMED, in none);
+    }
+    let trace_words = word_at(in input, 0);
+    let setting = word_at(in input, wrapping_sub(nwords, 1));
+    let from = WORD_BYTES;
+    let to = wrapping_add(from, wrapping_mul(trace_words, WORD_BYTES));
+    if to > input.len() {
+        return done(MALFORMED, in none);
+    }
+    let built = replay_built(in input[from..to], trace_words);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
+    }
+    let mut f = built.func;
+    let flags = wrapping_u32(setting & LOW_WORD_MASK);
+    let ptr_ty = wrapping_u32(wrapping_shr_u64(setting, PTR_TYPE_SHIFT));
+    let mut at = wrapping_add(1, trace_words);
+    let count = word_at(in input, at);
+    at = wrapping_add(at, 1);
+    let mut answer = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        let len = word_at(in input, at);
+        at = wrapping_add(at, 1);
+        let mut script = ChunkSeq::new[u64]();
+        for j in 0..len {
+            script.push(word_at(in input, wrapping_add(at, j)));
+        }
+        at = wrapping_add(at, len);
+        let applied = apply_edits(inout f, in script.as_slice());
+        answer.push(applied);
+        if applied != EDIT_APPLIED {
+            break;
+        }
+        let bytes = clif_function_words(in f, flags, ptr_ty);
+        let view = bytes.as_slice();
+        answer.push(view.len() / WORD_BYTES);
+        for k in 0..view.len() / WORD_BYTES {
+            answer.push(word_at(in view, k));
+        }
+    }
+    done(REPLAYED, in answer)
+}
+
+// The entities of `f` the words leave out, as words the differential
+// compares with Cranelift's: its name's index, the signatures it imported
+// (their parameter and return types), the external functions (kind,
+// namespace, index, signature, colocated) and the user names it declared.
+fn entity_summary(in f: Func) -> ChunkSeq[u64] {
+    let mut sum = ChunkSeq::new[u64]();
+    sum.push(w(f.name_index));
+    sum.push(f.sigs.len());
+    for s in 0..f.sigs.len() {
+        let sd = f.sig_data(n32(s));
+        sum.push(w(sd.pn));
+        for k in 0..w(sd.pn) {
+            sum.push(clif_type(f.sig_param_abi(n32(s), n32(k)).ty));
+        }
+        sum.push(w(sd.rn));
+        for k in 0..w(sd.rn) {
+            sum.push(clif_type(f.sig_return_abi(n32(s), n32(k)).ty));
+        }
+    }
+    sum.push(f.ext_funcs.len());
+    for k in 0..f.ext_funcs.len() {
+        let e = f.ext_func(n32(k));
+        let user = e.kind == NameKind::User;
+        sum.push(if user { 0 } else { 1 });
+        sum.push(if user { w(e.ns) } else { 0 });
+        sum.push(if user { w(e.index) } else { 0 });
+        sum.push(w(e.sig));
+        sum.push(if e.colocated { 1 } else { 0 });
+    }
+    sum.push(f.nnames());
+    for k in 0..f.nnames() {
+        sum.push(f.name_at(k));
+    }
+    sum
+}
+
+// `[len, words..., len, summary...]` of `f`.
+fn push_function(inout answer: ChunkSeq[u64], in f: Func, flags: u32) {
+    let bytes = clif_function_words(in f, flags, NO_POINTER_TYPE);
+    let view = bytes.as_slice();
+    answer.push(view.len() / WORD_BYTES);
+    for k in 0..view.len() / WORD_BYTES {
+        answer.push(word_at(in view, k));
+    }
+    let summary = entity_summary(in f);
+    answer.push(summary.len());
+    for k in 0..summary.len() {
+        answer.push(summary.try_get(k).unwrap_or(0));
+    }
+}
+
+// Consumes `s`, which the caller has emptied.
+fn drained(sink s: ChunkSeq[Func]) {
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink s)
+    } with {
+        return u => u,
+        raise(e, k) => (),
+    }
+}
+
+// The cold outliner differential (SH7 step 4, #6825): `input` is the
+// trace's word count, the trace, the number of pass scripts, each script
+// (its word count, then its words), the outliner's script (its word count,
+// then its words), the index of the first helper, and last the words'
+// flags. The answer is `REPLAYED`, the status of each pass script until one
+// fails, then the status of `outline_cold`; when it applied, the number of
+// helpers, then the parent and each helper (last first) as `push_function` writes
+// them.
+pub fn replay_clif_outline(in input: Slice[u8]) -> ChunkSeq[u64] {
+    let nwords = input.len() / WORD_BYTES;
+    let none = ChunkSeq::new[u64]();
+    if nwords < MIN_EDITS_INPUT_WORDS {
+        return done(MALFORMED, in none);
+    }
+    let trace_words = word_at(in input, 0);
+    let setting = word_at(in input, wrapping_sub(nwords, 1));
+    let from = WORD_BYTES;
+    let to = wrapping_add(from, wrapping_mul(trace_words, WORD_BYTES));
+    if to > input.len() {
+        return done(MALFORMED, in none);
+    }
+    let built = replay_built(in input[from..to], trace_words);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
+    }
+    let mut f = built.func;
+    let flags = wrapping_u32(setting & LOW_WORD_MASK);
+    let mut at = wrapping_add(1, trace_words);
+    let count = word_at(in input, at);
+    at = wrapping_add(at, 1);
+    let mut answer = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        let len = word_at(in input, at);
+        at = wrapping_add(at, 1);
+        let mut script = ChunkSeq::new[u64]();
+        for j in 0..len {
+            script.push(word_at(in input, wrapping_add(at, j)));
+        }
+        at = wrapping_add(at, len);
+        let applied = apply_edits(inout f, in script.as_slice());
+        answer.push(applied);
+        if applied != EDIT_APPLIED {
+            return done(REPLAYED, in answer);
+        }
+    }
+    let len = word_at(in input, at);
+    at = wrapping_add(at, 1);
+    let mut script = ChunkSeq::new[u64]();
+    for j in 0..len {
+        script.push(word_at(in input, wrapping_add(at, j)));
+    }
+    at = wrapping_add(at, len);
+    let next_index = n32(word_at(in input, at));
+    let mut helpers = ChunkSeq::new[Func]();
+    let applied = outline_cold(inout f, in script.as_slice(), next_index, TY_I64, inout helpers);
+    answer.push(applied);
+    if applied != EDIT_APPLIED {
+        return done(REPLAYED, in answer);
+    }
+    answer.push(helpers.len());
+    push_function(inout answer, in f, flags);
+    // A sequence of functions only gives its last one up, so the helpers
+    // follow the parent in reverse.
+    loop {
+        match helpers.pop() {
+            Option::Some(h) => push_function(inout answer, in h, flags),
+            Option::None => break,
+        }
+    }
+    drained(sink helpers);
+    done(REPLAYED, in answer)
 }
 
 // What replaying a trace made: `REPLAYED` and the function, or the

@@ -797,6 +797,521 @@ fn cranelift_native_builds_the_same_functions() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+/// `vcl_function_words`' flags (crates/vesper-cranelift-sys/src/seam.rs).
+mod words_flags {
+    pub const SIMD: u64 = 1;
+    pub const SHAPES: u64 = 2;
+}
+/// The pointer type code (`TyCode::I64`) the cold outliner asks the words
+/// for.
+const POINTER_TYPE_CODE: u64 = 4;
+/// Where the pointer type's code sits in the CLIF words entry's last word.
+const POINTER_TYPE_SHIFT: u32 = 32;
+/// How many differing words the words differential prints around the first.
+const WORDS_CONTEXT: usize = 6;
+
+/// The first difference of two word lists, with the words around it.
+fn first_word_difference(vesper: &[u64], rust: &[u64]) -> Option<String> {
+    let at = (0..vesper.len().max(rust.len())).find(|&k| vesper.get(k) != rust.get(k))?;
+    let from = at.saturating_sub(WORDS_CONTEXT);
+    let show = |w: &[u64]| {
+        w.iter()
+            .skip(from)
+            .take(2 * WORDS_CONTEXT)
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    Some(format!(
+        "word {at} of {} (Vesper) and {} (Cranelift) differs; from word {from}:\n  Vesper:    {}\n  Cranelift: {}",
+        vesper.len(),
+        rust.len(),
+        show(vesper),
+        show(rust),
+    ))
+}
+
+/// Names the instructions whose shapes the two sides number differently,
+/// from the shapes section at the end of both word lists.
+fn shape_difference(func: &ir::Function, vesper: &[u64], rust: &[u64]) -> Option<String> {
+    let n = func.dfg.num_insts();
+    let tail = |w: &[u64]| w.len().checked_sub(n).map(|from| w[from..].to_vec());
+    let (v, r) = (tail(vesper)?, tail(rust)?);
+    let at = (0..n).find(|&k| v[k] != r[k])?;
+    let text = |k: usize| {
+        func.dfg
+            .display_inst(ir::Inst::from_u32(k as u32))
+            .to_string()
+    };
+    let named = |w: &[u64], id: u64| {
+        (0..at)
+            .find(|&k| w[k] == id)
+            .map_or("nothing before it".to_string(), text)
+    };
+    Some(format!(
+        "instruction {at} ({}) is shape {} (Vesper) and {} (Cranelift); Vesper gave shape {} to {}; Cranelift gave shape {} to {}",
+        text(at),
+        v[at],
+        r[at],
+        v[at],
+        named(&v, v[at]),
+        r[at],
+        named(&r, r[at]),
+    ))
+}
+
+/// The words of a function as Cranelift's `clif_words` writes them.
+fn rust_clif_words(func: &ir::Function, flags: u64, ptr: u64) -> Vec<u64> {
+    use vesper_cranelift_sys::clif_words;
+    let ptr =
+        (ptr != 0).then(|| vesper_cranelift_sys::codes::ty(ptr as u32).expect("a shim type code"));
+    let mut bytes = clif_words::encode_with(func, flags & words_flags::SIMD != 0, ptr);
+    if flags & words_flags::SHAPES != 0 {
+        bytes.extend(clif_words::shapes(func));
+    }
+    le_words(&bytes)
+}
+
+/// Little-endian words of `bytes` (a trailing partial word is dropped).
+fn le_words(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .as_chunks::<WORD_BYTES>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect()
+}
+
+/// The CLIF passes' words of every function the driver built through the
+/// shim (SH7 step 4, #6825): `@vesper/cranelift-native` replays the trace
+/// and writes the function as `clif_words::encode_with` (and `shapes`)
+/// would, the same words for the function Cranelift built.
+#[test]
+fn cranelift_native_writes_the_same_clif_words() {
+    let entry = check_harness::Package::load(CRANELIFT_NATIVE).entry("clif_words_trace", true);
+    let settings = [
+        (0, 0),
+        (words_flags::SIMD | words_flags::SHAPES, POINTER_TYPE_CODE),
+    ];
+    let mut functions = 0;
+    let mut failures = vec![];
+    // `VESPER_WORDS_ONLY=<library>` limits a run to one library, and
+    // `VESPER_WORDS_FUNCTION=<n>` to its n-th function.
+    let only = std::env::var("VESPER_WORDS_ONLY").ok();
+    let only_function: Option<usize> = std::env::var("VESPER_WORDS_FUNCTION")
+        .ok()
+        .and_then(|n| n.parse().ok());
+    for (library, source) in LIBRARIES {
+        if only.as_deref().is_some_and(|o| o != *library) {
+            continue;
+        }
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            if only_function.is_some_and(|o| o != n) {
+                continue;
+            }
+            functions += 1;
+            for (flags, ptr) in settings {
+                let mut bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+                bytes.extend((flags | ptr << POINTER_TYPE_SHIFT).to_le_bytes());
+                let words = entry.words(&bytes);
+                let fail = |why: String| {
+                    format!("{library} function {n} (flags {flags}, pointer {ptr}): {why}")
+                };
+                match words.first().copied() {
+                    Some(cranelift_native::REPLAYED) => {}
+                    other => {
+                        failures.push(fail(format!("the replay answered {other:?}")));
+                        continue;
+                    }
+                }
+                let rust = rust_clif_words(&t.func, flags, ptr);
+                if let Some(d) = first_word_difference(&words[1..], &rust) {
+                    let shapes = flags & words_flags::SHAPES != 0;
+                    let named = shapes
+                        .then(|| shape_difference(&t.func, &words[1..], &rust))
+                        .flatten();
+                    failures.push(fail(match named {
+                        Some(n) => format!("{n}\n  {d}"),
+                        None => d,
+                    }));
+                }
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native clif words: {} of {} (functions x settings) the same",
+        functions * settings.len() - failures.len(),
+        functions * settings.len()
+    );
+    assert!(
+        functions > 0,
+        "the driver built no functions through the shim"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The step code that starts a new segment of the CLIF pass schedule (it
+/// reads the shapes section, `native_clif_opt::STEPS`' `merge_tails`).
+const MERGE_TAILS_STEP: u64 = 16;
+/// How many functions' edit differences the edits differential prints.
+const EDITS_REPORTED: usize = 4;
+/// `apply_edits`' answer: the error code is in the low bits, the script
+/// position above them (clif_apply.ves `ERROR_SHIFT`, `ERROR_MASK`).
+const EDIT_ERROR_BITS: u32 = 8;
+const EDIT_ERROR_MASK: u64 = (1 << EDIT_ERROR_BITS) - 1;
+/// How many script words before a failing position the edits differential prints.
+const EDIT_CONTEXT: usize = 24;
+
+/// One CLIF edit script and the words Cranelift's function has after it.
+struct EditStage {
+    script: Vec<u64>,
+    words: Vec<u64>,
+}
+
+/// The scripts the Vesper CLIF passes make for `func`, one per pass
+/// segment as the Stage 2 driver runs them (packages/vesper-native-lib
+/// `optimize_function`: the step schedule, then the vectorizer), each with
+/// the words of the function after Cranelift's `clif_words::apply` of it.
+fn clif_pass_scripts(
+    func: &ir::Function,
+    schedule: &[u64],
+    steps: &check_harness::Entry,
+    vectorize: &check_harness::Entry,
+) -> Result<(Vec<EditStage>, ir::Function), String> {
+    use vesper_cranelift_sys::clif_words;
+    let mut g = func.clone();
+    let mut stages = vec![];
+    let mut k = 0;
+    while k < schedule.len() {
+        let mut segment = vec![];
+        while let Some(&step) = schedule.get(k) {
+            if step == MERGE_TAILS_STEP && !segment.is_empty() {
+                break;
+            }
+            segment.push(step);
+            k += 1;
+        }
+        let mut input = (segment.len() as u64).to_le_bytes().to_vec();
+        for c in &segment {
+            input.extend(c.to_le_bytes());
+        }
+        input.extend(clif_words::encode(&g, false));
+        if segment[0] == MERGE_TAILS_STEP {
+            input.extend(clif_words::shapes(&g));
+        }
+        let words = steps.words(&input);
+        let (&answer, script) = words.split_first().ok_or("no answer")?;
+        if answer != 1 {
+            return Err(format!("steps {segment:?} are not ported"));
+        }
+        clif_words::apply(&mut g, script)?;
+        stages.push(EditStage {
+            script: script.to_vec(),
+            words: le_words(&clif_words::encode(&g, true)),
+        });
+    }
+    let answer = vectorize.words(&clif_words::encode(&g, true));
+    let script = answer.get(1..).ok_or("no vectorizer answer")?;
+    clif_words::apply(&mut g, script)?;
+    stages.push(EditStage {
+        script: script.to_vec(),
+        words: le_words(&clif_words::encode(&g, true)),
+    });
+    Ok((stages, g))
+}
+
+/// The edit scripts of the CLIF passes (SH7 step 4, #6825): for every
+/// function the driver built through the shim, the scripts the Vesper
+/// passes make for it are applied by `@vesper/cranelift-native`'s
+/// `apply_edits` on the function it replayed, and the function's words
+/// after each script are the words Cranelift's `clif_words::apply` leaves.
+#[test]
+fn cranelift_native_applies_the_same_clif_edits() {
+    let native = check_harness::Package::load(CRANELIFT_NATIVE).entry("clif_edits_trace", true);
+    let schedule_entry = check_harness::Package::load("packages/vesper-native-clif-opt")
+        .entry("clif_opt_pass_steps_words", true);
+    let steps = check_harness::Package::load("packages/vesper-native-clif-opt")
+        .entry("clif_opt_run_words", true);
+    let vectorize = check_harness::Package::load("packages/vesper-native-vectorize")
+        .entry("vectorize_words", true);
+    let schedule = schedule_entry.words(&[]);
+    let only = std::env::var("VESPER_WORDS_ONLY").ok();
+    let mut functions = 0;
+    let mut stages_checked = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        if only.as_deref().is_some_and(|o| o != *library) {
+            continue;
+        }
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            let fail = |why: String| format!("{library} function {n}: {why}");
+            functions += 1;
+            let stages = match clif_pass_scripts(&t.func, &schedule, &steps, &vectorize) {
+                Ok((stages, _)) => stages,
+                Err(why) => {
+                    failures.push(fail(format!("Cranelift's replay of the scripts: {why}")));
+                    continue;
+                }
+            };
+            // The trace, the scripts, and the words' flags (SIMD: the
+            // header every expected stage's words carry).
+            let mut input: Vec<u64> = vec![t.calls.len() as u64];
+            input.extend(&t.calls);
+            input.push(stages.len() as u64);
+            for stage in &stages {
+                input.push(stage.script.len() as u64);
+                input.extend(&stage.script);
+            }
+            input.push(words_flags::SIMD);
+            let bytes: Vec<u8> = input.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let answer = native.words(&bytes);
+            if answer.first() != Some(&cranelift_native::REPLAYED) {
+                failures.push(fail(format!("the replay answered {:?}", answer.first())));
+                continue;
+            }
+            let mut at = 1;
+            for (k, stage) in stages.iter().enumerate() {
+                let Some(&status) = answer.get(at) else {
+                    failures.push(fail(format!("no answer for script {k}")));
+                    break;
+                };
+                at += 1;
+                if status != 0 {
+                    let at = (status >> EDIT_ERROR_BITS) as usize;
+                    let script = &stages[k].script;
+                    failures.push(fail(format!(
+                        "script {k}: apply_edits failed with code {} at word {at}; the script ends {:?} there",
+                        status & EDIT_ERROR_MASK,
+                        &script[at.saturating_sub(EDIT_CONTEXT)..at.min(script.len())]
+                    )));
+                    break;
+                }
+                let len = answer[at] as usize;
+                let got = &answer[at + 1..at + 1 + len];
+                at += 1 + len;
+                stages_checked += 1;
+                if let Some(d) = first_word_difference(got, &stage.words) {
+                    failures.push(fail(format!("after script {k}: {d}")));
+                    break;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native clif edits: {stages_checked} stages of {functions} functions the same, {} functions differ",
+        failures.len()
+    );
+    assert!(
+        functions > 0,
+        "the driver built no functions through the shim"
+    );
+    failures.truncate(EDITS_REPORTED);
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The index the first helper of the cold outliner differential gets: the
+/// functions the module has declared before it.
+const FIRST_HELPER_INDEX: u64 = 3;
+
+/// What the function words leave out of `func`, as
+/// packages/vesper-cranelift-native/src/replay.ves `entity_summary` writes
+/// it: the name's index, the signatures, the external functions and the
+/// user names.
+fn entity_summary(func: &ir::Function) -> Vec<u64> {
+    use vesper_cranelift_sys::clif_words::type_code;
+    let mut s = vec![match &func.name {
+        ir::UserFuncName::User(u) => u64::from(u.index),
+        _ => 0,
+    }];
+    let sigs: Vec<_> = func.dfg.signatures.values().collect();
+    s.push(sigs.len() as u64);
+    for sig in sigs {
+        s.push(sig.params.len() as u64);
+        s.extend(sig.params.iter().map(|p| type_code(p.value_type)));
+        s.push(sig.returns.len() as u64);
+        s.extend(sig.returns.iter().map(|p| type_code(p.value_type)));
+    }
+    let exts: Vec<_> = func.dfg.ext_funcs.values().collect();
+    s.push(exts.len() as u64);
+    for e in exts {
+        match &e.name {
+            ir::ExternalName::User(r) => {
+                let n = &func.params.user_named_funcs()[*r];
+                s.extend([0, u64::from(n.namespace), u64::from(n.index)]);
+            }
+            _ => s.extend([1, 0, 0]),
+        }
+        s.push(u64::from(e.signature.as_u32()));
+        s.push(u64::from(e.colocated));
+    }
+    let names: Vec<_> = func.params.user_named_funcs().values().collect();
+    s.push(names.len() as u64);
+    s.extend(
+        names
+            .iter()
+            .map(|n| u64::from(n.namespace) << 32 | u64::from(n.index)),
+    );
+    s
+}
+
+/// `[len, words..., len, summary...]` of `func`, as the replay writes it.
+fn function_block(func: &ir::Function) -> Vec<u64> {
+    use vesper_cranelift_sys::clif_words;
+    let words = le_words(&clif_words::encode(func, true));
+    let summary = entity_summary(func);
+    let mut block = vec![words.len() as u64];
+    block.extend(words);
+    block.push(summary.len() as u64);
+    block.extend(summary);
+    block
+}
+
+/// The cold outliner (SH7 step 4, #6825): for every function the driver
+/// built through the shim, after the CLIF passes, the Vesper outliner's
+/// script is applied by `@vesper/cranelift-native`'s `outline_cold` on the
+/// function it replayed and by `clif_outline::apply_outline` on Cranelift's
+/// in a module that has declared [`FIRST_HELPER_INDEX`] functions. The
+/// parent and every helper must have the same words, names, signatures and
+/// external functions.
+#[test]
+fn cranelift_native_outlines_the_same_cold_regions() {
+    use vesper_cranelift_sys::{clif_outline, clif_words};
+    use vesper_cranelift_sys::{cranelift_module::default_libcall_names, cranelift_object};
+    let native = check_harness::Package::load(CRANELIFT_NATIVE).entry("clif_outline_trace", true);
+    let schedule_entry = check_harness::Package::load("packages/vesper-native-clif-opt")
+        .entry("clif_opt_pass_steps_words", true);
+    let steps = check_harness::Package::load("packages/vesper-native-clif-opt")
+        .entry("clif_opt_run_words", true);
+    let vectorize = check_harness::Package::load("packages/vesper-native-vectorize")
+        .entry("vectorize_words", true);
+    let outliner = check_harness::Package::load("packages/vesper-native-cold-outline")
+        .entry("outline_words", true);
+    let schedule = schedule_entry.words(&[]);
+    let isa = x86_isa(&[]);
+    let ptr = isa.pointer_type();
+    let only = std::env::var("VESPER_WORDS_ONLY").ok();
+    let (mut functions, mut outlined, mut helpers_made) = (0, 0, 0);
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        if only.as_deref().is_some_and(|o| o != *library) {
+            continue;
+        }
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            let fail = |why: String| format!("{library} function {n}: {why}");
+            functions += 1;
+            let (stages, after) = match clif_pass_scripts(&t.func, &schedule, &steps, &vectorize) {
+                Ok(x) => x,
+                Err(why) => {
+                    failures.push(fail(format!("Cranelift's replay of the scripts: {why}")));
+                    continue;
+                }
+            };
+            let script = outliner.words(&clif_words::encode_with(&after, false, Some(ptr)));
+            // Cranelift's side.
+            let mut module = cranelift_object::ObjectModule::new(
+                cranelift_object::ObjectBuilder::new(isa.clone(), "cold", default_libcall_names())
+                    .expect("an object builder"),
+            );
+            for _ in 0..FIRST_HELPER_INDEX {
+                let sig = module.make_signature();
+                module
+                    .declare_anonymous_function(&sig)
+                    .expect("an anonymous function");
+            }
+            let mut parent = after.clone();
+            let made = match clif_outline::apply_outline(&mut module, "f", &mut parent, &script) {
+                Ok(made) => made,
+                Err(why) => {
+                    failures.push(fail(format!("Cranelift's outliner: {why}")));
+                    continue;
+                }
+            };
+            let mut expected = vec![made.len() as u64];
+            expected.extend(function_block(&parent));
+            for (_, _, helper) in made.iter().rev() {
+                expected.extend(function_block(helper));
+            }
+            // The Vesper side: the trace, the pass scripts, the outline
+            // script, the first helper's index and the words' flags.
+            let mut input: Vec<u64> = vec![t.calls.len() as u64];
+            input.extend(&t.calls);
+            input.push(stages.len() as u64);
+            for stage in &stages {
+                input.push(stage.script.len() as u64);
+                input.extend(&stage.script);
+            }
+            input.push(script.len() as u64);
+            input.extend(&script);
+            input.push(FIRST_HELPER_INDEX);
+            input.push(words_flags::SIMD);
+            let bytes: Vec<u8> = input.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let answer = native.words(&bytes);
+            if answer.first() != Some(&cranelift_native::REPLAYED) {
+                failures.push(fail(format!("the replay answered {:?}", answer.first())));
+                continue;
+            }
+            let split = (1 + stages.len()).min(answer.len());
+            let (passes, rest) = answer[1..].split_at(split - 1);
+            if passes.iter().any(|&s| s != 0) || rest.is_empty() {
+                failures.push(fail(format!("a pass script failed: {passes:?}")));
+                continue;
+            }
+            if rest[0] != 0 {
+                failures.push(fail(format!(
+                    "outline_cold failed with code {} at word {}; Cranelift outlined {}",
+                    rest[0] & EDIT_ERROR_MASK,
+                    rest[0] >> EDIT_ERROR_BITS,
+                    made.len()
+                )));
+                continue;
+            }
+            if let Some(d) = first_word_difference(&rest[1..], &expected) {
+                failures.push(fail(format!("the outlined functions: {d}")));
+                continue;
+            }
+            if !made.is_empty() {
+                outlined += 1;
+                helpers_made += made.len();
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native cold outliner: {functions} functions, {outlined} outlined into {helpers_made} helpers, {} differ",
+        failures.len()
+    );
+    assert!(
+        functions > 0,
+        "the driver built no functions through the shim"
+    );
+    failures.truncate(EDITS_REPORTED);
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert!(
+        only.is_some() || helpers_made > 0,
+        "the corpus outlines nothing, so the differential checks nothing"
+    );
+}
+
 /// The target bits of @vesper/cranelift-native's machine differential
 /// (packages/vesper-cranelift-native/src/machine_cfg.ves).
 mod machine_target {

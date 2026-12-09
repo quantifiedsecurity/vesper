@@ -590,7 +590,8 @@ impl Builder {
         }
         if let (Some(calls), Some(f)) = (self.trace.take(), self.func) {
             // SAFETY: `fb` is gone, so nothing else borrows the function.
-            trace::finished(calls, unsafe { f.as_ref() }.display().to_string());
+            let func = unsafe { f.as_ref() };
+            trace::finished(calls, func.display().to_string(), func.clone());
         }
         Ok(())
     }

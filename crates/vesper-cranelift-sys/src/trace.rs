@@ -18,7 +18,7 @@
 
 use std::cell::RefCell;
 
-use cranelift_codegen::ir::{ArgumentExtension, Signature};
+use cranelift_codegen::ir::{ArgumentExtension, Function, Signature};
 use cranelift_codegen::isa::CallConv;
 
 /// The traced calls, numbered for the trace words.
@@ -93,11 +93,14 @@ pub enum Call {
     CallMemmove = 66,
 }
 
-/// One finished function: its calls and Cranelift's text of it.
+/// One finished function: its calls, Cranelift's text of it and the
+/// function itself as it was when the builder finalized (before any CLIF
+/// pass, so a test can run `clif_words` on it).
 #[derive(Debug, Clone)]
 pub struct Traced {
     pub calls: Vec<u64>,
     pub clif: String,
+    pub func: Function,
 }
 
 thread_local! {
@@ -118,10 +121,10 @@ pub(crate) fn active() -> bool {
     TRACES.with(|t| t.borrow().is_some())
 }
 
-pub(crate) fn finished(calls: Vec<u64>, clif: String) {
+pub(crate) fn finished(calls: Vec<u64>, clif: String, func: Function) {
     TRACES.with(|t| {
         if let Some(all) = t.borrow_mut().as_mut() {
-            all.push(Traced { calls, clif });
+            all.push(Traced { calls, clif, func });
         }
     });
 }
