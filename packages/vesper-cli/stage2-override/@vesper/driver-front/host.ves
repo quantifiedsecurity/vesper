@@ -5,7 +5,9 @@
 // with `NOT_YET` as its message, so the command exits 1 with
 // `vesper: <NOT_YET>` on stderr. Only Stage 2 builds this file: the Rust
 // loader never reads it.
-use @vesper/driver::{Args, parse, parsed_ok, slot_entry, slot_input};
+use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
+use @vesper/driver::triple::{vsys_target_abi};
+use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
@@ -28,7 +30,7 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
 use @vesper/ast::merge::{ast_merge};
-use super::{read_args, step_run, value};
+use super::{read_args, step_run, step_vsys_run, value};
 use self::check::{CH_LF, report_text};
 use self::front::{report_of};
 
@@ -93,9 +95,12 @@ pub struct HostSession {
     ir_optimize: bool,
     entry: ChunkSeq[u8],
     fuel: u64,
-    // The loaded package carries `.vsys` libraries (never set here: the
-    // CLI's package load reports none).
+    // The loaded package carries `.vsys` libraries.
     vsys: bool,
+    // The command, and whether an option only the Rust path answers for a
+    // package with `.vsys` libraries (`exclusive`) was given.
+    command: u32,
+    exclusive: bool,
     // The load reports no diagnostics itself: an engine that loads a
     // package (@vesper/test-engine) words them its own way.
     quiet: bool
@@ -123,6 +128,8 @@ pub fn host_session_new() -> HostSession {
         entry: ChunkSeq::new[u8](),
         fuel: 0,
         vsys: false,
+        command: 0,
+        exclusive: false,
         quiet: false
     }
 }
@@ -193,6 +200,8 @@ pub fn dh_open_args(inout s: HostSession, in args: Args) -> bool {
     s.ir_optimize = o.optimize;
     s.entry = value(in o, slot_entry());
     s.fuel = o.fuel;
+    s.command = o.command;
+    s.exclusive = exclusive(in o);
     true
 }
 
@@ -676,6 +685,9 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
     }
     if which == STEP_WORLD_DECLS {
         return world_decls(inout s, in arg);
+    }
+    if which == step_vsys_run() {
+        return vsys_run(inout s);
     }
     not_yet(inout s)
 }
@@ -1260,6 +1272,192 @@ fn check_package(inout s: HostSession) -> i64 {
     }
 }
 
+// The `.vsys` target a check reads the libraries for: the reference platform
+// (x86-64 Linux), as the loader reads a WebAssembly host's sources. A library
+// the Rust `check` reads for another host differs only in what `@TARGET@`
+// and `@ABI@` stand for.
+const VSYS_REFERENCE_TARGET: u64 = 0;
+const VSYS_REFERENCE_TRIPLE: Str = "x86_64-unknown-linux-gnu";
+const VSYS_TARGET_MARK: Str = "@TARGET@";
+const VSYS_ABI_MARK: Str = "@ABI@";
+
+// Whether `from` is the bytes of `text` at `at` (the caller has checked the
+// bounds).
+// The byte at `at`, or 0 past the end (the native body hook refuses `text[at]`
+// on a slice).
+fn byte_at(in text: Slice[u8], at: u64) -> u8 {
+    match text.try_get(at) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn same_bytes(in text: Slice[u8], at: u64, in from: Slice[u8]) -> bool {
+    for k in 0..from.len() {
+        if byte_at(in text, wrapping_add(at, k)) != byte_at(in from, k) {
+            return false;
+        }
+    }
+    true
+}
+
+// `text` with each `from` replaced by `to`.
+fn replace_all(in text: Slice[u8], in from: Slice[u8], in to: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let n = text.len();
+    let m = from.len();
+    for _ in 0..n {
+        if at >= n {
+            break;
+        }
+        let end = wrapping_add(at, m);
+        if m != 0 && end <= n && same_bytes(in text, at, in from) {
+            r#out.extend(in to);
+            at = end;
+        } else {
+            r#out.push(byte_at(in text, at));
+            at = wrapping_add(at, 1);
+        }
+    }
+    r#out
+}
+
+// The `.vsys` libraries of a package graph as `PackageVsys::source_for` reads
+// them for the reference target, in graph order; `None` when a per-target
+// import has no file for it.
+fn graph_vsys_sources(in graph: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    at = wrapping_add(at, input_len);
+    let count = read_word(in graph, inout at);
+    let mut texts: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for _ in 0..count {
+        let _ = read_range(in graph, inout at);
+        let _ = read_range(in graph, inout at);
+        let (plain_start, plain_end) = read_range(in graph, inout at);
+        let targets = read_word(in graph, inout at);
+        let mut start = plain_start;
+        let mut end = plain_end;
+        if targets != 0 {
+            let mut found = false;
+            for _ in 0..targets {
+                let target = read_word(in graph, inout at);
+                let _ = read_range(in graph, inout at);
+                let (text_start, text_end) = read_range(in graph, inout at);
+                if target == VSYS_REFERENCE_TARGET {
+                    start = text_start;
+                    end = text_end;
+                    found = true;
+                }
+            }
+            if !found {
+                return Option::None;
+            }
+        }
+        let with_target = replace_all(
+            in graph[start..end],
+            in VSYS_TARGET_MARK.as_bytes(),
+            in VSYS_REFERENCE_TRIPLE.as_bytes()
+        );
+        let with_abi = replace_all(
+            in with_target.as_slice(),
+            in VSYS_ABI_MARK.as_bytes(),
+            in vsys_target_abi(wrapping_u32(VSYS_REFERENCE_TARGET)).as_bytes()
+        );
+        texts.push(sink with_abi);
+    }
+    Option::Some(texts)
+}
+
+// How many `.vsys` libraries a graph has: the count after its input. A graph
+// the driver did not read itself has no bytes, and none.
+fn graph_vsys_count(in graph: Slice[u8]) -> u64 {
+    if graph.len() == 0 {
+        return 0;
+    }
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    at = wrapping_add(at, input_len);
+    read_word(in graph, inout at)
+}
+
+// The root package's name in a graph: the first package of its input.
+fn graph_root_name(in graph: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    let input_start = at;
+    let input = graph[at..wrapping_add(at, input_len)];
+    at = 0;
+    if read_word(in input, inout at) == 0 {
+        return Option::None;
+    }
+    let (start, end) = read_range(in input, inout at);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in graph[wrapping_add(input_start, start)..wrapping_add(input_start, end)]);
+    Option::Some(name)
+}
+
+// `VsysRun` for a package with `.vsys` libraries: `check` against them. The
+// libraries' Bridge lowering and the checker's verdict are Vesper's
+// (`bridge_lower`, then the checker over the module it returns); a clean
+// package prints what the Rust command prints. Every other command, and a
+// package the Bridge port does not answer (an import whose checks are not
+// ported, a rewrite or collision error, diagnostics), is `NOT_YET`.
+fn vsys_run(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    if s.command != cmd_check() || s.exclusive || s.include_tests || !s.packaged {
+        return not_yet(inout s);
+    }
+    let texts = match graph_vsys_sources(in s.graph.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return not_yet(inout s),
+    };
+    let name = match graph_root_name(in s.graph.as_slice()) {
+        Option::Some(n) => n,
+        Option::None => return not_yet(inout s),
+    };
+    if bridge_declined(in texts) != 0 {
+        return not_yet(inout s);
+    }
+    // The rewrite takes a copy: the session keeps the module for the checks
+    // the Rust path would run next.
+    let mut scratch = String::new();
+    let copy = match s.merged.try_get(0) {
+        Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
+        Option::None => return not_yet(inout s),
+    };
+    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
+    let source = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return not_yet(inout s),
+    };
+    let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
+        BridgeLowered::BridgeModule(a) => a,
+        BridgeLowered::BridgeDeclined(_reason) => return not_yet(inout s),
+    };
+    match checked_package_fields(in source.as_str(), in lowered) {
+        Option::Some((count, _fields)) => {
+            if count != 0 {
+                return not_yet(inout s);
+            }
+        },
+        Option::None => return not_yet(inout s),
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if s.json {
+        line.extend(in VSYS_CHECK_JSON.as_bytes());
+    } else {
+        line.extend(in VSYS_CHECKED.as_bytes());
+        line.extend(in name.as_slice());
+        line.push(CH_LF);
+    }
+    dh_print(STREAM_STDOUT, in line.as_slice());
+    PASS_DONE
+}
+
+const VSYS_CHECK_JSON: Str = "[]\n";
+const VSYS_CHECKED: Str = "checked ";
+
 fn checked_package_fields(in text: Str, in merged: Ast) -> Option[(u64, ChunkSeq[u8])] {
     match checked_complete_of(in text, in merged) {
         CheckedFields::Fields(count, fields) => {
@@ -1450,6 +1648,7 @@ pub fn dh_assembled(
         s.sugar.extend(in sugar.as_slice());
     }
     if count == 0 {
+        s.vsys = graph_vsys_count(in graph) != 0;
         s.packaged = true;
         s.merged.clear();
         s.merged.push(sink merged);

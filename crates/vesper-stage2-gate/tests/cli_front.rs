@@ -128,6 +128,9 @@ const PACKAGE_ROOTS: &[&str] = &[
     "tests/fixtures/packages/reject",
     "tests/fixtures/packages/accept",
 ];
+/// Repository packages that import `.vsys` libraries: their `check` must be
+/// answered, not declined, and as the shipped compiler answers it (#6504).
+const VSYS_PACKAGES: &[&str] = &["packages/vesper-driver-engines", "packages/vesper-std/fs"];
 /// Sources past this size are left out (the front end's display profile
 /// prints them raw, which the syntax cases already cover).
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
@@ -1722,11 +1725,17 @@ fn cli_front_answers_as_the_shipped_compiler() {
                 .iter()
                 .flat_map(|p| package_commands(p).into_iter().map(|c| (repo.as_path(), c))),
         );
+        cases.extend(VSYS_PACKAGES.iter().flat_map(|p| {
+            [vec!["check", *p], vec!["check", *p, "--json"]]
+                .into_iter()
+                .map(|c| (repo.as_path(), c.iter().map(|a| a.to_string()).collect()))
+        }));
         cases.extend(
             OPTION_CASES
                 .iter()
                 .map(|c| (repo.as_path(), c.iter().map(|a| a.to_string()).collect())),
         );
+        let mut vsys_declined = Vec::new();
         for (cwd, args) in cases {
             let mut argv = vec!["vesper".to_string()];
             argv.extend(args.iter().cloned());
@@ -1744,6 +1753,9 @@ fn cli_front_answers_as_the_shipped_compiler() {
             if is_decline(&ours, &args) {
                 declined += 1;
                 row.1 += 1;
+                if VSYS_PACKAGES.iter().any(|p| args.iter().any(|a| a == *p)) {
+                    vsys_declined.push(args.join(" "));
+                }
                 continue;
             }
             answered += 1;
@@ -1779,6 +1791,10 @@ fn cli_front_answers_as_the_shipped_compiler() {
             mismatches == 0,
             "{mismatches} answers differ from the shipped compiler:\n{}",
             shown.join("\n")
+        );
+        assert!(
+            vsys_declined.is_empty(),
+            "the Rust-free check declined packages with .vsys libraries: {vsys_declined:?}"
         );
         assert!(
             answered >= MIN_ANSWERED,

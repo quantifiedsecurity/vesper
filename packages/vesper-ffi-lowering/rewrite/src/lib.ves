@@ -22,19 +22,24 @@
 // parser shares between owners gets the rewrite every Rust copy gets.
 
 use self::drops::{append_drops};
-use self::generated::{append_generated};
+use self::generated::{append_generated, append_open_type};
+use @vesper/check-lower-input::{TYPE_ROW_NAMED, TYPE_ROW_TUPLE, TypeRows, expression_type_rows};
+use @vesper/vsys::{parse_and_encode};
+use @vesper/vsys::lexer::{VsysError};
 use self::buffers::{W, w_new, check_buffers};
 use @vesper/ast::{
-    Ast, Lit, ExprNode, PatNode, TypeNode, StmtNode, ArgNode, ClauseNode, ParamNode, EffectsNode,
-    EffectNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode,
-    ConfNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at
+    Ast, ast_clone_in_heap, Lit, ExprNode, PatNode, TypeNode, StmtNode, ArgNode, ClauseNode,
+    ParamNode, EffectsNode, EffectNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode,
+    ImplNode, TraitNode, ConfNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::dump::{dump_ast};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/ffi-lowering::{
-    S, Err, Sh, Sp, ConstRow, Reader, Inst, s_new, read_library, generate, slice_count, put_op_name
+    S, Err, Sh, Sp, ConstRow, Reader, Inst, Item, s_new, read_library, generate, slice_count,
+    put_op_name, check_collisions, unported_check, UNPORTED_NONE, UNPORTED_PINNED,
+    UNPORTED_CALLBACK, UNPORTED_DROP, has_slice_parameters, slice_length, H_DIRECT
 };
 
 const NONE: u32 = 4294967295;
@@ -1405,6 +1410,356 @@ fn run_generated(in bytes: Slice[u8], in source: Str) -> S {
 pub fn ffi_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
     let state = run_generated(in input.as_bytes(), in source);
     pack(in state.r#out)
+}
+
+// The names and spans of the module's ADTs and effects, in the state's
+// symbols (`check_collisions`'s items).
+fn collision_items(in ast: Ast, inout state: S) -> ChunkSeq[Item] {
+    let mut items = ChunkSeq::new[Item]();
+    for i in 0..ast.m_items.len() {
+        let item_id = ast.m_items.try_get(i).unwrap_or(NONE);
+        let item = match ast.items.get(idx_from_raw[ItemNode](item_id)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let mut name = NONE;
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        if item.kind == I_ADT {
+            match ast.adts.get(idx_from_raw[AdtNode](item.node)) {
+                Option::Some(adt) => {
+                    name = adt.name;
+                    start = adt.start;
+                    end = adt.end;
+                },
+                Option::None => continue,
+            }
+        } else if item.kind == I_EFFECT {
+            match ast.effect_decls.get(idx_from_raw[EffectDeclNode](item.node)) {
+                Option::Some(decl) => {
+                    name = decl.name;
+                    start = decl.start;
+                    end = decl.end;
+                },
+                Option::None => continue,
+            }
+        } else {
+            continue;
+        }
+        if name == NONE {
+            continue;
+        }
+        let (lo, hi) = ast.names.span(symbol_from_id(name));
+        let mut bytes = ChunkSeq::new[u8]();
+        for k in lo..hi {
+            match ast.names.text_byte(k) {
+                Option::Some(byte) => bytes.push(byte),
+                Option::None => {},
+            }
+        }
+        items.push(Item { name: state.intern(in bytes.as_slice()), start: w(start), end: w(end) });
+    }
+    items
+}
+
+// The reasons `bridge_lower` hands a package back (`DECLINE_NONE` is none).
+const DECLINE_NONE: u64 = 0;
+const DECLINE_PARSE: u64 = 1;
+const DECLINE_GENERATE: u64 = 2;
+const DECLINE_PINNED: u64 = 3;
+const DECLINE_CALLBACK: u64 = 4;
+const DECLINE_DROP: u64 = 5;
+const DECLINE_COLLISION: u64 = 6;
+const DECLINE_REWRITE: u64 = 7;
+const DECLINE_SLICE_TYPES: u64 = 8;
+const DECLINE_SLICE_LENGTH: u64 = 9;
+
+// The words a decline reason is printed as.
+pub fn decline_name(reason: u64) -> Str {
+    if reason == DECLINE_PARSE {
+        "library-parse"
+    } else if reason == DECLINE_GENERATE {
+        "generate"
+    } else if reason == DECLINE_PINNED {
+        "unported-pinned"
+    } else if reason == DECLINE_CALLBACK {
+        "unported-callback"
+    } else if reason == DECLINE_DROP {
+        "unported-drop"
+    } else if reason == DECLINE_COLLISION {
+        "collision"
+    } else if reason == DECLINE_REWRITE {
+        "rewrite"
+    } else if reason == DECLINE_SLICE_TYPES {
+        "slice-types"
+    } else if reason == DECLINE_SLICE_LENGTH {
+        "slice-length"
+    } else {
+        ""
+    }
+}
+
+// A slice site's argument: span start and end, element type, nullable, in place.
+const SITE_ARG_WORDS: u64 = 5;
+
+fn unported_reason(unported: u64) -> u64 {
+    if unported == UNPORTED_PINNED {
+        DECLINE_PINNED
+    } else if unported == UNPORTED_CALLBACK {
+        DECLINE_CALLBACK
+    } else {
+        DECLINE_DROP
+    }
+}
+
+// The encoded library of one `.vsys` text, or `None` when it does not parse.
+fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
+    handle Fail[VsysError] in {
+        Option::Some(parse_and_encode(in text.as_slice()))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+// The state of the libraries of `texts`, or why the Vesper port cannot check
+// a package that imports them.
+fn bridge_state(in texts: ChunkSeq[ChunkSeq[u8]]) -> (S, u64) {
+    let mut state = s_new();
+    for i in 0..texts.len() {
+        let encoded = match texts.try_get(i) {
+            Option::Some(t) => encode_library(in t),
+            Option::None => Option::None,
+        };
+        match encoded {
+            Option::Some(bytes) =>
+                read_library(in bytes.as_slice(), 0, bytes.len(), H_DIRECT, inout state),
+            Option::None => return (state, DECLINE_PARSE),
+        }
+    }
+    if generate(inout state).msg != NONE {
+        return (state, DECLINE_GENERATE);
+    }
+    let unported = unported_check(in state);
+    if unported != UNPORTED_NONE {
+        return (state, unported_reason(unported));
+    }
+    (state, DECLINE_NONE)
+}
+
+// The reason the libraries of `texts` cannot be checked by the Vesper port,
+// or "" for libraries it can (the module is not looked at yet, so a caller
+// can decline before it copies one).
+pub fn bridge_declined(in texts: ChunkSeq[ChunkSeq[u8]]) -> u64 {
+    let (_state, reason) = bridge_state(in texts);
+    reason
+}
+
+// What the first Bridge pass answers: the state to run the second pass with,
+// or why the lengths of the slice arguments could not be read.
+enum FirstPass {
+    PassMade(S),
+    PassDeclined(u64),
+}
+
+// The first Bridge pass over a copy of the module: it rewrites without the
+// slice lengths, types the result, and reads each slice argument's length
+// from its type (`len_rows` and `lens` for the second pass).
+fn first_pass(
+    sink state: S,
+    in ast: Ast,
+    in source: Str,
+    inout len_rows: ChunkSeq[u64],
+    inout lens: ChunkSeq[u64]
+) -> FirstPass {
+    let mut scratch = String::new();
+    let probe = ast_clone_in_heap(in ast, inout scratch);
+    let mut r1 = r_new(sink state, sink probe, false, in len_rows, in lens);
+    module(inout r1);
+    if r1.has_err {
+        return FirstPass::PassDeclined(DECLINE_REWRITE);
+    }
+    if r1.sites.len() == 0 {
+        let untouched = r1.state;
+        return FirstPass::PassMade(untouched);
+    }
+    let no_insts = ChunkSeq::new[Inst]();
+    let no_lens = ChunkSeq::new[u64]();
+    append_generated(inout r1.ast, inout r1.state, false, in no_insts, in no_lens);
+    append_open_type(inout r1.ast, in r1.state);
+    let sites = r1.sites;
+    let mut checked_state = r1.state;
+    let declined = slice_lengths(
+        inout checked_state,
+        in r1.ast,
+        in sites,
+        in source,
+        inout len_rows,
+        inout lens
+    );
+    if declined != DECLINE_NONE {
+        return FirstPass::PassDeclined(declined);
+    }
+    FirstPass::PassMade(checked_state)
+}
+
+// What `bridge_lower` answers: the module the checker gets, or why the Vesper
+// port does not give it.
+pub enum BridgeLowered {
+    BridgeModule(Ast),
+    BridgeDeclined(u64),
+}
+
+// The state type for the tree of words `rows` holds at `at` (advancing it):
+// a named type, a tuple, or none for a type the checker does not name.
+fn read_type_tree(inout state: S, in rows: TypeRows, inout at: u64) -> u32 {
+    let tag = u64_at(in rows.words, at);
+    at = wrapping_add(at, 1);
+    if tag != TYPE_ROW_NAMED && tag != TYPE_ROW_TUPLE {
+        return NONE;
+    }
+    let mut name = NONE;
+    if tag == TYPE_ROW_NAMED {
+        let start = u64_at(in rows.words, at);
+        let len = u64_at(in rows.words, wrapping_add(at, 1));
+        at = wrapping_add(at, 2);
+        let text = rows.text.as_slice();
+        name = state.intern(in text[start..wrapping_add(start, len)]);
+    }
+    let count = u64_at(in rows.words, at);
+    at = wrapping_add(at, 1);
+    let mut args = ChunkSeq::new[u32]();
+    let mut known = true;
+    for i in 0..count {
+        let arg = read_type_tree(inout state, in rows, inout at);
+        if arg == NONE {
+            known = false;
+        }
+        args.push(arg);
+    }
+    if !known {
+        return NONE;
+    }
+    if tag == TYPE_ROW_NAMED {
+        state.ty_named(name, in args)
+    } else {
+        state.ty_tuple(in args)
+    }
+}
+
+// Pass 1's slice sites with the lengths the checker's types of their
+// arguments give: the rows (call start, end, first, count) into the lengths.
+// `None` for a module the checker does not type or a slice the lengths reject.
+fn slice_lengths(
+    inout state: S,
+    in probe: Ast,
+    in sites: ChunkSeq[u64],
+    in source: Str,
+    inout len_rows: ChunkSeq[u64],
+    inout lens: ChunkSeq[u64]
+) -> u64 {
+    let mut spans = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    for guard in 0..sites.len() {
+        if at >= sites.len() {
+            break;
+        }
+        let count = u64_at(in sites, wrapping_add(at, 2));
+        at = wrapping_add(at, 3);
+        for i in 0..count {
+            spans.push(u64_at(in sites, at));
+            spans.push(u64_at(in sites, wrapping_add(at, 1)));
+            at = wrapping_add(at, SITE_ARG_WORDS);
+        }
+    }
+    let rows = match expression_type_rows(in source, in probe, in spans) {
+        Option::Some(r) => r,
+        Option::None => return DECLINE_SLICE_TYPES,
+    };
+    let mut at_site: u64 = 0;
+    let mut at_type: u64 = 0;
+    for guard in 0..sites.len() {
+        if at_site >= sites.len() {
+            break;
+        }
+        let call_start = u64_at(in sites, at_site);
+        let call_end = u64_at(in sites, wrapping_add(at_site, 1));
+        let count = u64_at(in sites, wrapping_add(at_site, 2));
+        at_site = wrapping_add(at_site, 3);
+        len_rows.push(call_start);
+        len_rows.push(call_end);
+        len_rows.push(lens.len());
+        len_rows.push(count);
+        for i in 0..count {
+            let arg_start = u64_at(in sites, at_site);
+            let arg_end = u64_at(in sites, wrapping_add(at_site, 1));
+            let element = n32(u64_at(in sites, wrapping_add(at_site, 2)));
+            let nullable = u64_at(in sites, wrapping_add(at_site, 3)) == 1;
+            let in_place = u64_at(in sites, wrapping_add(at_site, 4)) == 1;
+            at_site = wrapping_add(at_site, SITE_ARG_WORDS);
+            let ty = read_type_tree(inout state, in rows, inout at_type);
+            let mut err = no_err();
+            let n = slice_length(
+                inout state,
+                ty,
+                element,
+                nullable,
+                in_place,
+                arg_start,
+                arg_end,
+                inout err
+            );
+            if err.msg != NONE {
+                return DECLINE_SLICE_LENGTH;
+            }
+            lens.push(n);
+        }
+    }
+    DECLINE_NONE
+}
+
+// The module the checker gets for a package that imports the libraries of
+// `texts` (each a `.vsys` source with its target filled in), or the reason
+// the Vesper port cannot give it: a library that does not parse, a
+// collision, a rewrite error, a slice the lengths reject, or an import whose
+// checks are not ported (`unported_check`). `source` is the text the
+// module's spans index. The libraries are `Direct`, as `check` loads them.
+// With a slice parameter the first pass records the slice sites and the
+// checker types the module it gives, as `slice_arities` does.
+pub fn bridge_lower(
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in source: Str,
+    sink ast: Ast
+) -> BridgeLowered {
+    let (built, reason) = bridge_state(in texts);
+    if reason != DECLINE_NONE {
+        return BridgeLowered::BridgeDeclined(reason);
+    }
+    let mut state = built;
+    let items = collision_items(in ast, inout state);
+    if check_collisions(inout state, in items).msg != NONE {
+        return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);
+    }
+    let mut len_rows = ChunkSeq::new[u64]();
+    let mut lens = ChunkSeq::new[u64]();
+    let ready = if has_slice_parameters(in state) {
+        match first_pass(sink state, in ast, in source, inout len_rows, inout lens) {
+            FirstPass::PassMade(made) => made,
+            FirstPass::PassDeclined(why) => return BridgeLowered::BridgeDeclined(why),
+        }
+    } else {
+        state
+    };
+    let mut r = r_new(sink ready, sink ast, true, in len_rows, in lens);
+    module(inout r);
+    if r.has_err {
+        return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+    }
+    let insts = used_instances(in r);
+    let inst_lens = r.inst_lens;
+    append_generated(inout r.ast, inout r.state, true, in insts, in inst_lens);
+    let lowered = r.ast;
+    BridgeLowered::BridgeModule(lowered)
 }
 
 // The same work without the text: its length, for timing.
