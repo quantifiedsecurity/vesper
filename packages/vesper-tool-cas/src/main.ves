@@ -1,0 +1,721 @@
+// `vesper-cas`: local content identity and materialization over a loom CAS
+// store (crates/vesper-tools/src/cas.rs): `put-blob`, `put-tree`, `verify`
+// and `materialize`. The store is @vesper/cas-store; this file is the
+// command line: the arguments, the checks that come before the store is
+// touched, and the report. No provenance, namespace or cache-trust decision
+// is made here, as in the Rust tool.
+use @vesper-std/fs::{is_file_path};
+use @vesper/cas-store::cfs::cfs_canonicalize;
+use @vesper/cas-store::{
+    is_ok, store_ingest_dir, store_materialize, store_open, store_put_file, store_read, store_verify
+};
+use @vesper/cas-store::report::{
+    error_text_of, tree_error_text, kind_name, domain_name, push_decimal, push_debug, push_id,
+    push_io, push_lossy
+};
+use @vesper/loom-cas-codec::id::parse_id;
+use @vesper/loom-cas-codec::IdErr;
+use @vesper/cas-store::tree::tree_scan;
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, json_bool,
+    json_member, json_string, print, push_decimal as kit_decimal, report_error, same
+};
+
+const HELP: Str = "Usage:\n  vesper cas put-blob <file> --domain source|interface|artifact --store <dir> [--json]\n  vesper cas put-tree <dir> --domain source|interface|artifact --store <dir> [--json]\n  vesper cas verify <object-id> --store <dir> [--json]\n  vesper cas materialize <tree-id> <destination> --store <dir> [--copy] [--json]\n\nIngestion initializes the local private store if needed. Verification rehashes\nonly the named object; materialization verifies the entire referenced tree and\nrequires a fresh destination. These operations establish content identity,\nnot provenance, namespace ownership, builder trust or cache eligibility.\n";
+const EXPECTED_OPERATION: Str = "expected a cas operation; ";
+const FLAG_HELP_LONG: Str = "--help";
+const FLAG_HELP_SHORT: Str = "-h";
+const FLAG_ONLY_POSITIONAL: Str = "--";
+const FLAG_STORE: Str = "--store";
+const FLAG_DOMAIN: Str = "--domain";
+const FLAG_COPY: Str = "--copy";
+const FLAG_JSON: Str = "--json";
+const OPERATION_PUT_BLOB: Str = "put-blob";
+const OPERATION_PUT_TREE: Str = "put-tree";
+const OPERATION_VERIFY: Str = "verify";
+const OPERATION_MATERIALIZE: Str = "materialize";
+const DOMAIN_SOURCE: Str = "source";
+const DOMAIN_INTERFACE: Str = "interface";
+const DOMAIN_ARTIFACT: Str = "artifact";
+const LAYOUT_FILE: Str = "LAYOUT";
+const CURRENT_DIRECTORY: Str = ".";
+const SCHEMA_VERSION: u64 = 1;
+const BASIS: Str = "content_identity";
+const SCOPE_OBJECT_ONLY: Str = "object_only";
+
+// The operation of a command, as the codes below.
+const OP_NONE: u8 = 0;
+const OP_PUT_BLOB: u8 = 1;
+const OP_PUT_TREE: u8 = 2;
+const OP_VERIFY: u8 = 3;
+const OP_MATERIALIZE: u8 = 4;
+
+// `--domain`, as the store's tags.
+const TAG_NONE: u8 = 0;
+const TAG_SOURCE: u8 = 1;
+const TAG_INTERFACE: u8 = 2;
+const TAG_ARTIFACT: u8 = 3;
+// `ObjectKind` tags.
+const KIND_BLOB: u8 = 1;
+const KIND_TREE: u8 = 2;
+// `CopyStrategy` codes.
+const STRATEGY_REFLINK_OR_COPY: u8 = 0;
+const STRATEGY_COPY_ONLY: u8 = 1;
+
+// How the arguments parsed.
+const PARSED: u8 = 0;
+const PARSED_HELP: u8 = 1;
+const PARSED_ERROR: u8 = 2;
+
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const DASH: u8 = 45;
+const LINE_FEED: u8 = 10;
+const OBJECT_START: u8 = 123;
+const OBJECT_END: u8 = 125;
+const QUOTE: u8 = 39;
+const WORD_BYTES: u64 = 8;
+const ID_BYTES: u64 = 34;
+const DOT: u8 = 46;
+
+// The command line: the flags and the paths or identities that are not
+// flags.
+struct Options {
+    operation: u8,
+    store: ChunkSeq[u8],
+    has_store: bool,
+    domain: u8,
+    copy: bool,
+    json: bool,
+    positional: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    // The message of a `PARSED_ERROR`.
+    error: ChunkSeq[u8],
+}
+
+fn put_text(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn word_at(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u64_le(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn is(in a: Slice[u8], s: Str) -> bool {
+    same(in a, in s.as_bytes())
+}
+
+fn fail_with(inout o: Options, in message: Str) -> u8 {
+    o.error.extend(in message.as_bytes());
+    PARSED_ERROR
+}
+
+fn positional(in o: Options, i: u64) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    if i != 0 {
+        start = match o.ends.try_get(wrapping_sub(i, 1)) {
+            Option::Some(e) => e,
+            Option::None => 0,
+        };
+    }
+    let end = match o.ends.try_get(i) {
+        Option::Some(e) => e,
+        Option::None => start,
+    };
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in o.positional[start..end]);
+    r#out
+}
+
+fn operation_name(op: u8) -> Str {
+    if op == OP_PUT_BLOB {
+        OPERATION_PUT_BLOB
+    } else if op == OP_PUT_TREE {
+        OPERATION_PUT_TREE
+    } else if op == OP_VERIFY {
+        OPERATION_VERIFY
+    } else {
+        OPERATION_MATERIALIZE
+    }
+}
+
+// The flags and paths after the operation. `PARSED_HELP` when `--help` or
+// `-h` came before `--`.
+fn parse(in args: Arguments, inout o: Options) -> u8 {
+    let count = argument_count(in args);
+    let mut positional_only = false;
+    let mut i: u64 = 1;
+    loop {
+        if i >= count {
+            break;
+        }
+        let arg = argument(in args, i);
+        i = wrapping_add(i, 1);
+        if !positional_only {
+            if is(in arg.as_slice(), FLAG_HELP_LONG) || is(in arg.as_slice(), FLAG_HELP_SHORT) {
+                return PARSED_HELP;
+            }
+            if is(in arg.as_slice(), FLAG_ONLY_POSITIONAL) {
+                positional_only = true;
+                continue;
+            }
+            if is(in arg.as_slice(), FLAG_STORE) {
+                if o.has_store {
+                    return fail_with(inout o, in "--store may only be supplied once");
+                }
+                if i >= count {
+                    return fail_with(inout o, in "--store requires a directory");
+                }
+                let store_arg = argument(in args, i);
+                o.store.extend(in store_arg.as_slice());
+                o.has_store = true;
+                i = wrapping_add(i, 1);
+                continue;
+            }
+            if is(in arg.as_slice(), FLAG_DOMAIN) {
+                if o.domain != TAG_NONE {
+                    return fail_with(inout o, in "--domain may only be supplied once");
+                }
+                let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if i < count {
+                    let domain_arg = argument(in args, i);
+                    value.extend(in domain_arg.as_slice());
+                    i = wrapping_add(i, 1);
+                }
+                if is(in value.as_slice(), DOMAIN_SOURCE) {
+                    o.domain = TAG_SOURCE;
+                } else if is(in value.as_slice(), DOMAIN_INTERFACE) {
+                    o.domain = TAG_INTERFACE;
+                } else if is(in value.as_slice(), DOMAIN_ARTIFACT) {
+                    o.domain = TAG_ARTIFACT;
+                } else {
+                    return fail_with(inout o, in "--domain requires source, interface or artifact");
+                }
+                continue;
+            }
+            if is(in arg.as_slice(), FLAG_COPY) {
+                if o.copy {
+                    return fail_with(inout o, in "--copy may only be supplied once");
+                }
+                o.copy = true;
+                continue;
+            }
+            if is(in arg.as_slice(), FLAG_JSON) {
+                if o.json {
+                    return fail_with(inout o, in "--json may only be supplied once");
+                }
+                o.json = true;
+                continue;
+            }
+            if byte(in arg.as_slice(), 0) == DASH {
+                put_text(inout o.error, in "unknown cas option '");
+                o.error.extend(in arg.as_slice());
+                o.error.push(QUOTE);
+                return PARSED_ERROR;
+            }
+        }
+        o.positional.extend(in arg.as_slice());
+        o.ends.push(o.positional.len());
+    }
+    PARSED
+}
+
+fn failed(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    report_error(in message);
+    EXIT_FAILED
+}
+
+fn failed_text(in message: Str) -> u64 eff [Ffi[StdFs]] {
+    report_error(in message.as_bytes());
+    EXIT_FAILED
+}
+
+// Print `text`; the Rust tool panics (101) when the write fails.
+fn finish(in text: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    if print(in text) { EXIT_OK } else { EXIT_PANIC }
+}
+
+// The message of an error reply, as the failure of the tool.
+fn failed_reply(in reply: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let message = error_text_of(in reply);
+    failed(in message.as_slice())
+}
+
+// `Path::components` of an absolute or relative path, for `starts_with`:
+// the next component of `path` at `at` (an empty one, and `.` after the
+// start, are skipped): its end, with its start in `start`; `at` when none
+// is left.
+fn next_component(in path: Slice[u8], at: u64, inout start: u64) -> u64 {
+    let mut i = at;
+    loop {
+        if i >= path.len() {
+            start = path.len();
+            return path.len();
+        }
+        if byte(in path, i) != SLASH {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    start = i;
+    loop {
+        if i >= path.len() || byte(in path, i) == SLASH {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+// `Path::starts_with` of two canonical paths: whole components.
+fn path_starts_with(in path: Slice[u8], in base: Slice[u8]) -> bool {
+    let path_absolute = byte(in path, 0) == SLASH;
+    let base_absolute = byte(in base, 0) == SLASH;
+    if path_absolute != base_absolute {
+        return false;
+    }
+    let mut p: u64 = 0;
+    let mut b: u64 = 0;
+    loop {
+        let mut base_start: u64 = 0;
+        let base_end = next_component(in base, b, inout base_start);
+        if base_start >= base.len() {
+            return true;
+        }
+        let mut path_start: u64 = 0;
+        let path_end = next_component(in path, p, inout path_start);
+        if path_start >= path.len() {
+            return false;
+        }
+        if !same(in path[path_start..path_end], in base[base_start..base_end]) {
+            return false;
+        }
+        p = path_end;
+        b = base_end;
+    }
+}
+
+// `Path::file_name` of `dest` is Some when its last component is a name
+// (not `..`, not a root, not empty). The end of that name goes to `end`
+// and where it starts to `start`.
+fn file_name(in dest: Slice[u8], inout start: u64, inout end: u64) -> bool {
+    let mut at: u64 = 0;
+    let mut last_start: u64 = 0;
+    let mut last_end: u64 = 0;
+    let mut any = false;
+    loop {
+        let mut s: u64 = 0;
+        let e = next_component(in dest, at, inout s);
+        if s >= dest.len() {
+            break;
+        }
+        // `.` is a component only first in a path (`./a` is `.`, `a`).
+        let name = dest[s..e];
+        if !(name.len() == 1 && byte(in name, 0) == DOT && any) {
+            last_start = s;
+            last_end = e;
+            any = true;
+        }
+        at = e;
+    }
+    if !any {
+        return false;
+    }
+    let name = dest[last_start..last_end];
+    if name.len() == 1 && byte(in name, 0) == DOT {
+        return false;
+    }
+    if name.len() == 2 && byte(in name, 0) == DOT && byte(in name, 1) == DOT {
+        return false;
+    }
+    start = last_start;
+    end = last_end;
+    true
+}
+
+// `Path::parent` of `dest` for the store's call: the directory the
+// workspace is staged in, `.` for a bare name.
+fn parent_of(in dest: Slice[u8], name_start: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut cut = name_start;
+    // Drop the separators before the name.
+    loop {
+        if cut == 0 || byte(in dest, wrapping_sub(cut, 1)) != SLASH {
+            break;
+        }
+        cut = wrapping_sub(cut, 1);
+    }
+    if cut == 0 {
+        if name_start != 0 {
+            r#out.push(SLASH);
+        } else {
+            put_text(inout r#out, in CURRENT_DIRECTORY);
+        }
+        return r#out;
+    }
+    r#out.extend(in dest[0..cut]);
+    r#out
+}
+
+// What `put-blob` and `put-tree` print: the id, or the report.
+fn put_report(in o: Options, in id: Slice[u8], size: u64, newly: bool) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !o.json {
+        push_id(inout r#out, in id);
+        r#out.push(LINE_FEED);
+        return r#out;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_id(inout text, in id);
+    r#out.push(OBJECT_START);
+    json_member(inout r#out, in "cache_eligible", true);
+    json_bool(inout r#out, false);
+    json_member(inout r#out, in "domain", false);
+    json_string(inout r#out, in domain_name(byte(in id, 0)).as_bytes());
+    json_member(inout r#out, in "id", false);
+    json_string(inout r#out, in text.as_slice());
+    json_member(inout r#out, in "kind", false);
+    json_string(inout r#out, in kind_name(byte(in id, 1)).as_bytes());
+    json_member(inout r#out, in "newly_stored", false);
+    json_bool(inout r#out, newly);
+    json_member(inout r#out, in "object_bytes", false);
+    kit_decimal(inout r#out, size);
+    json_member(inout r#out, in "operation", false);
+    json_string(inout r#out, in operation_name(o.operation).as_bytes());
+    json_member(inout r#out, in "schema_version", false);
+    kit_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "verification_basis", false);
+    json_string(inout r#out, in BASIS.as_bytes());
+    r#out.push(LINE_FEED);
+    r#out.push(OBJECT_END);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn verify_report(in o: Options, in id: Slice[u8], size: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_id(inout text, in id);
+    if !o.json {
+        r#out.extend(in text.as_slice());
+        r#out.push(LINE_FEED);
+        return r#out;
+    }
+    r#out.push(OBJECT_START);
+    json_member(inout r#out, in "cache_eligible", true);
+    json_bool(inout r#out, false);
+    json_member(inout r#out, in "id", false);
+    json_string(inout r#out, in text.as_slice());
+    json_member(inout r#out, in "object_bytes", false);
+    kit_decimal(inout r#out, size);
+    json_member(inout r#out, in "operation", false);
+    json_string(inout r#out, in OPERATION_VERIFY.as_bytes());
+    json_member(inout r#out, in "schema_version", false);
+    kit_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "scope", false);
+    json_string(inout r#out, in SCOPE_OBJECT_ONLY.as_bytes());
+    json_member(inout r#out, in "verification_basis", false);
+    json_string(inout r#out, in BASIS.as_bytes());
+    r#out.push(LINE_FEED);
+    r#out.push(OBJECT_END);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn materialize_report(
+    in o: Options,
+    in id: Slice[u8],
+    directories: u64,
+    files: u64,
+    bytes: u64,
+    reflinked: u64,
+    copied: u64
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !o.json {
+        put_text(inout r#out, in "materialized ");
+        kit_decimal(inout r#out, files);
+        put_text(inout r#out, in " files (");
+        kit_decimal(inout r#out, bytes);
+        put_text(inout r#out, in " bytes)");
+        r#out.push(LINE_FEED);
+        return r#out;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_id(inout text, in id);
+    r#out.push(OBJECT_START);
+    json_member(inout r#out, in "bytes", true);
+    kit_decimal(inout r#out, bytes);
+    json_member(inout r#out, in "cache_eligible", false);
+    json_bool(inout r#out, false);
+    json_member(inout r#out, in "copied", false);
+    kit_decimal(inout r#out, copied);
+    json_member(inout r#out, in "directories", false);
+    kit_decimal(inout r#out, directories);
+    json_member(inout r#out, in "files", false);
+    kit_decimal(inout r#out, files);
+    json_member(inout r#out, in "id", false);
+    json_string(inout r#out, in text.as_slice());
+    json_member(inout r#out, in "operation", false);
+    json_string(inout r#out, in OPERATION_MATERIALIZE.as_bytes());
+    json_member(inout r#out, in "reflinked", false);
+    kit_decimal(inout r#out, reflinked);
+    json_member(inout r#out, in "schema_version", false);
+    kit_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "verification_basis", false);
+    json_string(inout r#out, in BASIS.as_bytes());
+    r#out.push(LINE_FEED);
+    r#out.push(OBJECT_END);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+// `ObjectId::from_str`: the 34-byte id of `text`, or false.
+fn parse_object_id(in text: Slice[u8], inout id: ChunkSeq[u8]) -> bool {
+    let parsed: Option[ChunkSeq[u8]] = handle Fail[IdErr] in {
+        Option::Some(parse_id(in text))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    match parsed {
+        Option::Some(bytes) => {
+            id.extend(in bytes.as_slice());
+            true
+        }
+        Option::None => false,
+    }
+}
+
+// The path of `<store>/LAYOUT` (`Path::join`).
+fn layout_path(in store: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in store);
+    if store.len() != 0 && byte(in store, wrapping_sub(store.len(), 1)) != SLASH {
+        r#out.push(SLASH);
+    }
+    put_text(inout r#out, in LAYOUT_FILE);
+    r#out
+}
+
+// Ingest `path` (`put-blob`: a file; `put-tree`: a directory).
+fn ingest(in o: Options, in root: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let path = positional(in o, 0);
+    if o.operation == OP_PUT_TREE {
+        let mut err: u64 = 0;
+        let source = cfs_canonicalize(in path.as_slice(), inout err);
+        if err != 0 {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_io(inout message, err);
+            return failed(in message.as_slice());
+        }
+        if path_starts_with(in root, in source.as_slice()) {
+            return failed_text(in "CAS store must be outside the directory being ingested");
+        }
+    }
+    let reply = if o.operation == OP_PUT_BLOB {
+        store_put_file(in root, true, o.domain, in path.as_slice())
+    } else {
+        store_ingest_dir(in root, true, o.domain, in path.as_slice())
+    };
+    if !is_ok(in reply.as_slice()) {
+        return failed_reply(in reply.as_slice());
+    }
+    let size = word_at(in reply.as_slice(), ID_BYTES);
+    let newly = byte(in reply.as_slice(), wrapping_add(ID_BYTES, WORD_BYTES)) == 1;
+    let report = put_report(in o, in reply[0..ID_BYTES], size, newly);
+    finish(in report.as_slice())
+}
+
+fn verify(
+    in o: Options,
+    in root: Slice[u8],
+    in id: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let reply = store_verify(in root, in id);
+    if !is_ok(in reply.as_slice()) {
+        return failed_reply(in reply.as_slice());
+    }
+    let size = word_at(in reply.as_slice(), 0);
+    if byte(in id, 1) == KIND_TREE {
+        let read = store_read(in root, in id, KIND_TREE);
+        if !is_ok(in read.as_slice()) {
+            return failed_reply(in read.as_slice());
+        }
+        let words = tree_scan(in read[0..wrapping_sub(read.len(), 1)]);
+        let status = word_at_u64(in words.as_slice(), wrapping_sub(words.len(), 3));
+        if status != 0 {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout message, in "invalid tree: ");
+            let reason = tree_error(in read[0..wrapping_sub(read.len(), 1)]);
+            message.extend(in reason.as_slice());
+            return failed(in message.as_slice());
+        }
+    }
+    let report = verify_report(in o, in id, size);
+    finish(in report.as_slice())
+}
+
+fn word_at_u64(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// `Tree::decode`'s message for a tree object that does not decode.
+fn tree_error(in enc: Slice[u8]) -> ChunkSeq[u8] {
+    tree_error_text(in enc)
+}
+
+fn materialize(
+    in o: Options,
+    in root: Slice[u8],
+    in id: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let dest = positional(in o, 1);
+    let mut name_start: u64 = 0;
+    let mut name_end: u64 = 0;
+    if !file_name(in dest.as_slice(), inout name_start, inout name_end) {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout message, in "cannot store ");
+        push_lossy(inout message, in dest.as_slice());
+        put_text(inout message, in ": `.` and `..` are not entry names");
+        return failed(in message.as_slice());
+    }
+    let parent = parent_of(in dest.as_slice(), name_start);
+    let mut strategy = STRATEGY_REFLINK_OR_COPY;
+    if o.copy {
+        strategy = STRATEGY_COPY_ONLY;
+    }
+    let reply = store_materialize(
+        in root,
+        true,
+        in id,
+        in dest.as_slice(),
+        in parent.as_slice(),
+        strategy,
+        true
+    );
+    if !is_ok(in reply.as_slice()) {
+        return failed_reply(in reply.as_slice());
+    }
+    let report = materialize_report(
+        in o,
+        in id,
+        word_at(in reply.as_slice(), 0),
+        word_at(in reply.as_slice(), WORD_BYTES),
+        word_at(in reply.as_slice(), wrapping_mul(WORD_BYTES, 2)),
+        word_at(in reply.as_slice(), wrapping_mul(WORD_BYTES, 3)),
+        word_at(in reply.as_slice(), wrapping_mul(WORD_BYTES, 4))
+    );
+    finish(in report.as_slice())
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut o = Options {
+        operation: OP_NONE,
+        store: ChunkSeq::new[u8](),
+        has_store: false,
+        domain: TAG_NONE,
+        copy: false,
+        json: false,
+        positional: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        error: ChunkSeq::new[u8](),
+    };
+    if argument_count(in args) != 0 {
+        let first = argument(in args, 0);
+        if is(in first.as_slice(), FLAG_HELP_LONG) || is(in first.as_slice(), FLAG_HELP_SHORT) {
+            return finish(in HELP.as_bytes());
+        }
+        if is(in first.as_slice(), OPERATION_PUT_BLOB) {
+            o.operation = OP_PUT_BLOB;
+        } else if is(in first.as_slice(), OPERATION_PUT_TREE) {
+            o.operation = OP_PUT_TREE;
+        } else if is(in first.as_slice(), OPERATION_VERIFY) {
+            o.operation = OP_VERIFY;
+        } else if is(in first.as_slice(), OPERATION_MATERIALIZE) {
+            o.operation = OP_MATERIALIZE;
+        }
+    }
+    if o.operation == OP_NONE {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout message, in EXPECTED_OPERATION);
+        put_text(inout message, in HELP);
+        return failed(in message.as_slice());
+    }
+    let parsed = parse(in args, inout o);
+    if parsed == PARSED_HELP {
+        return finish(in HELP.as_bytes());
+    }
+    if parsed == PARSED_ERROR {
+        return failed(in o.error.as_slice());
+    }
+    if !o.has_store {
+        return failed_text(in "cas requires --store <directory>");
+    }
+    let ingestion = o.operation == OP_PUT_BLOB || o.operation == OP_PUT_TREE;
+    if (o.domain != TAG_NONE) != ingestion {
+        return failed_text(in "--domain is required for ingestion and only valid for ingestion");
+    }
+    if o.copy && o.operation != OP_MATERIALIZE {
+        return failed_text(in "--copy requires materialize");
+    }
+    let mut wanted: u64 = 1;
+    if o.operation == OP_MATERIALIZE {
+        wanted = 2;
+    }
+    if o.ends.len() != wanted {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout message, in "wrong number of paths/identities for cas ");
+        put_text(inout message, in operation_name(o.operation));
+        return failed(in message.as_slice());
+    }
+    let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !ingestion {
+        let text = positional(in o, 0);
+        if !parse_object_id(in text.as_slice(), inout id) {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout message, in "invalid object id ");
+            push_debug(inout message, in text.as_slice());
+            return failed(in message.as_slice());
+        }
+        if o.operation == OP_MATERIALIZE && byte(in id.as_slice(), 1) != KIND_TREE {
+            return failed_text(in "cas materialize requires a tree identity");
+        }
+        let layout = layout_path(in o.store.as_slice());
+        if !is_file_path(in layout.as_slice()) {
+            return failed_text(
+                in "cas verification/materialization requires an existing initialized store"
+            );
+        }
+    }
+    let opened = store_open(in o.store.as_slice(), true);
+    if !is_ok(in opened.as_slice()) {
+        return failed_reply(in opened.as_slice());
+    }
+    let root = opened[0..wrapping_sub(opened.len(), 1)];
+    if ingestion {
+        return ingest(in o, in root);
+    }
+    if o.operation == OP_VERIFY {
+        return verify(in o, in root, in id.as_slice());
+    }
+    materialize(in o, in root, in id.as_slice())
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3]] {
+    let args = arguments();
+    run(in args)
+}

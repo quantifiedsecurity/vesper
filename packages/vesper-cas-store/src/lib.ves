@@ -1,0 +1,205 @@
+// @vesper/cas-store: the Vesper loom CAS store for programs written in
+// Vesper (#6808). The layout, the staging and no-replace publication, the
+// verification and repair rules are crates/vesper-loom-cas/vesper's
+// (`@vesper/loom-cas`); the file system calls are `self::cfs`, Vesper over
+// @vesper-std/fs and the C library, where @vesper/loom-cas's are a Rust
+// library (`CasFs`) that only a Rust program can link. A Vesper
+// executable can therefore open a store, ingest files, directories and
+// bytes, verify and read objects and materialize trees.
+//
+// Each call answers a reply, as @vesper/loom-cas's `store_*` do: the
+// payload and then a 0, or an error's fields and then its code (the last
+// byte). `report::error_text` turns an error reply into the message of the
+// Rust `CasError`, and `is_ok` tells the two apart. An object id is its 34
+// bytes (domain tag, kind tag, digest), written with `report::push_id`.
+// `root` is the store's canonical root (from `store_open`), `durable`
+// whether writes are flushed to stable storage, `domain` 1 source, 2
+// interface or 3 artifact.
+//
+// Not here yet (the Rust store has them): derivations, `sweep`,
+// `verify_all`, pack transfer and streaming ingestion; Windows and macOS
+// (src/cfs.ves needs its `CasSys` import per OS).
+use self::store::CasStoreErr;
+
+pub const REPLY_OK: u8 = 0;
+
+fn reply_of(code: u8) -> ChunkSeq[u8] {
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r.push(code);
+    r
+}
+
+// Whether a reply is a payload (its last byte is 0).
+pub fn is_ok(in reply: Slice[u8]) -> bool {
+    if reply.len() == 0 {
+        return false;
+    }
+    match reply.try_get(wrapping_sub(reply.len(), 1)) {
+        Option::Some(code) => code == REPLY_OK,
+        Option::None => false,
+    }
+}
+
+// `Store::open_with`: answers the canonical root.
+pub fn store_open(
+    in root: Slice[u8],
+    durable: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::open(inout r, in root, durable);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::contains`: answers 1 or 0.
+pub fn store_contains(
+    in root: Slice[u8],
+    in id: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::contains_reply(inout r, in root, in id);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::put_blob`: answers the id, the size (8 bytes, little endian) and
+// the newly-stored byte (also for the calls below).
+pub fn store_put_blob(
+    in root: Slice[u8],
+    durable: bool,
+    domain: u8,
+    in bytes: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::put_blob(inout r, in root, durable, domain, in bytes);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::put_blob_expected` over `bytes`: nothing is stored unless they
+// hash to the blob id `expected`.
+pub fn store_put_blob_expected(
+    in root: Slice[u8],
+    durable: bool,
+    in bytes: Slice[u8],
+    in expected: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::put_blob_expected(inout r, in root, durable, in bytes, in expected);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::verify_object`: answers the size.
+pub fn store_verify(
+    in root: Slice[u8],
+    in id: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::verify_object(inout r, in root, in id);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::read_blob` (`kind` 1) and `read_tree`'s read (`kind` 2): answers
+// the verified bytes.
+pub fn store_read(
+    in root: Slice[u8],
+    in id: Slice[u8],
+    kind: u8
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::read_verified(inout r, in root, in id, kind);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::put_file`.
+pub fn store_put_file(
+    in root: Slice[u8],
+    durable: bool,
+    domain: u8,
+    in path: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::put_file(inout r, in root, durable, domain, in path);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::ingest_dir`.
+pub fn store_ingest_dir(
+    in root: Slice[u8],
+    durable: bool,
+    domain: u8,
+    in path: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::ingest_dir(inout r, in root, durable, domain, in path);
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}
+
+// `Store::materialize` into `dest` (whose parent is `parent`), with the
+// `CopyStrategy` code `strategy` (0 ReflinkOrCopy, 1 CopyOnly, 2
+// ReflinkOnly): the `MaterializeReport` words (directories, files, bytes,
+// reflinked, copied).
+pub fn store_materialize(
+    in root: Slice[u8],
+    durable: bool,
+    in tree: Slice[u8],
+    in dest: Slice[u8],
+    in parent: Slice[u8],
+    strategy: u8,
+    verify_reflinks: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut r = reply_of(0);
+    handle Fail[CasStoreErr] in {
+        self::store::materialize(
+            inout r,
+            in root,
+            durable,
+            in tree,
+            in dest,
+            in parent,
+            strategy,
+            verify_reflinks
+        );
+    } with {
+        return v => v,
+        raise(_e, _k) => {},
+    };
+    r
+}

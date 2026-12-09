@@ -1,0 +1,593 @@
+// @vesper/cas-store::cfs: the store's file system calls, one system
+// operation each, in Vesper over @vesper-std/fs's `sys` layer and the C
+// library (`StdFs`, `CasSys`). They answer what `crates/vesper-loom-cas/src/
+// port_fs.rs` answers to the Rust-built store, so src/store.ves (a fork of
+// that package's store) runs on them unchanged but for the names.
+//
+// Errors: a failing call writes an error word to `err`, as @vesper-std/fs
+// does: the kind in the low 8 bits (`KIND_NOT_FOUND`, `KIND_EXISTS`, the
+// kinds of `IoError`) and the OS error number in the high 32 bits. The
+// store's callers carry the word to the reply, whose reader gives it to
+// `@vesper-std/fs::error_text`. `KIND_NOT_REGULAR` is this package's own:
+// `std`'s "not a regular file" error, which has no OS number.
+use @vesper-std/fs::sys::{
+    os_canonicalize, os_close, os_create_dir, os_create_private, os_error_word, os_list, os_open,
+    os_open_nofollow, os_remove_dir, os_remove_file, os_rename, os_set_file_perm,
+    os_set_permissions, os_sync, os_sync_dir, os_write
+};
+
+pub const KIND_NOT_FOUND: u64 = 1;
+pub const KIND_EXISTS: u64 = 3;
+pub const KIND_UNSUPPORTED: u64 = 11;
+pub const KIND_NOT_REGULAR: u64 = 200;
+pub const KIND_MASK: u64 = 255;
+// The error word of a path that holds a NUL byte (`invalid_input()`, no OS
+// error): @vesper-std/fs's `bad_path`.
+const WORD_BAD_PATH: u64 = 7;
+
+// `StoreMeta.kind`: the store's `file_kind` names.
+pub const META_FILE: u32 = 1;
+pub const META_DIR: u32 = 2;
+pub const META_SYMLINK: u32 = 3;
+pub const META_FIFO: u32 = 4;
+pub const META_SOCKET: u32 = 5;
+pub const META_DEVICE: u32 = 6;
+pub const META_SPECIAL: u32 = 7;
+// `mtime_ns` when the modification time is unknown (or before the epoch).
+const MTIME_UNKNOWN: u32 = 4294967295;
+
+// `st_mode`: the file type bits and the type each one names.
+const S_IFMT: u64 = 61440;
+const S_IFSOCK: u64 = 49152;
+const S_IFLNK: u64 = 40960;
+const S_IFREG: u64 = 32768;
+const S_IFBLK: u64 = 24576;
+const S_IFDIR: u64 = 16384;
+const S_IFCHR: u64 = 8192;
+const S_IFIFO: u64 = 4096;
+const MODE_EXEC_BITS: u64 = 73;
+const MODE_PERMISSION_BITS: u64 = 4095;
+
+// Permission bits: a published object, a materialized file (plain and
+// executable) and the creation mode of files `std` creates (before the
+// umask).
+pub const MODE_READONLY: u32 = 292;
+pub const MODE_WORKSPACE_FILE: u32 = 420;
+pub const MODE_WORKSPACE_EXECUTABLE: u32 = 493;
+const MODE_NEW_FILE: u32 = 438;
+
+// `cfs::publish`'s answers.
+pub const PUBLISHED: u32 = 0;
+pub const EXISTS: u32 = 1;
+pub const FAILED: u32 = 2;
+
+const EINTR: u32 = 4;
+const EEXIST: u32 = 17;
+const NANOS_PER_SECOND: u64 = 1000000000;
+// The words of a unique name: process, sequence and nanoseconds.
+pub const UNIQUE_PID: u64 = 0;
+pub const UNIQUE_SEQ: u64 = 1;
+pub const UNIQUE_NANOS: u64 = 2;
+
+// An open file.
+pub copy struct StoreFile {
+    pub fd: i32,
+}
+
+// What `symlink_metadata` says of a path.
+pub copy struct StoreMeta {
+    pub size: u64,
+    pub mtime_s: i64,
+    pub mtime_ns: u32,
+    pub kind: u32,
+}
+
+// A directory listing: the entry names in the order the OS gave them, and
+// the next one to answer.
+pub struct StoreDir {
+    pub bytes: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64],
+    pub next: u64,
+}
+
+// The path separator.
+pub fn cfs_sep() -> u8 {
+    47
+}
+
+// The words of `fsutil::unique_name`: the process id, a sequence number
+// (always 0: names are made exclusively and retried) and the nanoseconds
+// since the Unix epoch.
+pub fn cfs_unique_parts(inout parts: ChunkSeq[u64]) eff [Ffi[StdFs], Ffi[CasSys]] {
+    parts.push(widen_u64(wrapping_u32(StdFs::getpid())));
+    parts.push(0);
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    let (r, _e) = CasSys::clock_gettime(CasSys::CLOCK_REALTIME, inout ts);
+    let mut nanos: u64 = 0;
+    if r == 0 {
+        nanos = wrapping_add(
+            wrapping_mul(wrapping_u64(ts.sec), NANOS_PER_SECOND),
+            wrapping_u64(ts.nsec)
+        );
+    }
+    parts.push(nanos);
+}
+
+fn new_stat() -> Stat {
+    Stat {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+        w16: 0,
+        w17: 0,
+    }
+}
+
+fn stat_word(in st: Stat, i: u64) -> u64 {
+    match i {
+        0 => st.w0,
+        1 => st.w1,
+        2 => st.w2,
+        3 => st.w3,
+        4 => st.w4,
+        5 => st.w5,
+        6 => st.w6,
+        7 => st.w7,
+        8 => st.w8,
+        9 => st.w9,
+        10 => st.w10,
+        11 => st.w11,
+        12 => st.w12,
+        13 => st.w13,
+        14 => st.w14,
+        15 => st.w15,
+        16 => st.w16,
+        _ => st.w17,
+    }
+}
+
+fn mode_of(in st: Stat) -> u64 {
+    wrapping_shr_u64(stat_word(in st, StdFs::STAT_MODE_WORD), wrapping_u32(StdFs::STAT_MODE_SHIFT))
+}
+
+// The `StoreMeta.kind` of a `st_mode`, in the order `std`'s `FileType`
+// asks.
+fn kind_of(mode: u64) -> u32 {
+    let t = mode & S_IFMT;
+    if t == S_IFLNK {
+        return META_SYMLINK;
+    }
+    if t == S_IFDIR {
+        return META_DIR;
+    }
+    if t == S_IFREG {
+        return META_FILE;
+    }
+    if t == S_IFIFO {
+        return META_FIFO;
+    }
+    if t == S_IFSOCK {
+        return META_SOCKET;
+    }
+    if t == S_IFBLK || t == S_IFCHR {
+        return META_DEVICE;
+    }
+    META_SPECIAL
+}
+
+// `fs::symlink_metadata`: 0 with `m` set, or 1 with `err` set.
+pub fn cfs_meta(in path: Slice[u8], inout m: StoreMeta, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let mut st = new_stat();
+    match StdFs::lstat(in path, inout st) {
+        Result::Ok((r, e)) => {
+            if r < 0 {
+                err = os_error_word(e);
+                return 1;
+            }
+            let secs = wrapping_i64(stat_word(in st, StdFs::STAT_MTIME_WORD));
+            let mut s: i64 = 0;
+            let mut ns: u32 = MTIME_UNKNOWN;
+            if secs >= 0 {
+                s = secs;
+                ns = wrapping_u32(stat_word(in st, wrapping_add(StdFs::STAT_MTIME_WORD, 1)));
+            }
+            m = StoreMeta {
+                size: stat_word(in st, StdFs::STAT_SIZE_WORD),
+                mtime_s: s,
+                mtime_ns: ns,
+                kind: kind_of(mode_of(in st)),
+            };
+            err = 0;
+            0
+        },
+        Result::Err(_) => {
+            err = WORD_BAD_PATH;
+            1
+        },
+    }
+}
+
+// `open` retried on `EINTR`, as `OpenOptions::open`: the descriptor, or -1
+// with `err` set.
+fn open_with(in path: Slice[u8], flags: i32, perm: u32, inout err: u64) -> i32 eff [Ffi[StdFs]] {
+    loop {
+        match StdFs::open(in path, flags, widen_i64(perm)) {
+            Result::Ok((fd, e)) => {
+                if fd >= 0 {
+                    err = 0;
+                    return fd;
+                }
+                if e != EINTR {
+                    err = os_error_word(e);
+                    return -1;
+                }
+            },
+            Result::Err(_) => {
+                err = WORD_BAD_PATH;
+                return -1;
+            },
+        }
+    }
+}
+
+// `fsutil::open_regular_nofollow`: None when it fails; a file that is not
+// a regular one is `KIND_NOT_REGULAR`.
+pub fn cfs_open_regular(in path: Slice[u8], inout err: u64) -> Option[StoreFile] eff [Ffi[StdFs]] {
+    let none: Option[StoreFile] = Option::None;
+    let fd = os_open_nofollow(in path, inout err);
+    if fd < 0 {
+        return none;
+    }
+    let mut st = new_stat();
+    let (r, e) = StdFs::fstat(fd, inout st);
+    if r < 0 {
+        err = os_error_word(e);
+        os_close(fd);
+        return none;
+    }
+    if kind_of(mode_of(in st)) != META_FILE {
+        err = KIND_NOT_REGULAR;
+        os_close(fd);
+        return none;
+    }
+    err = 0;
+    Option::Some(StoreFile { fd: fd })
+}
+
+// `fsutil::create_new`: None when it fails.
+pub fn cfs_create_new(in path: Slice[u8], inout err: u64) -> Option[StoreFile] eff [Ffi[StdFs]] {
+    let fd = os_create_private(in path, inout err);
+    if fd < 0 {
+        let none: Option[StoreFile] = Option::None;
+        return none;
+    }
+    Option::Some(StoreFile { fd: fd })
+}
+
+// Open (creating) the repair lock at `path` and take it exclusively; the
+// lock is released when the file is closed. None on failure, with the
+// failed step in `stage`: 0 open, 1 lock.
+pub fn cfs_open_lock(
+    in path: Slice[u8],
+    inout stage: u64,
+    inout err: u64
+) -> Option[StoreFile] eff [Ffi[StdFs], Ffi[CasSys]] {
+    let none: Option[StoreFile] = Option::None;
+    stage = 0;
+    let fd = open_with(
+        in path,
+        StdFs::O_WRONLY | StdFs::O_CREAT | StdFs::O_CLOEXEC,
+        MODE_NEW_FILE,
+        inout err
+    );
+    if fd < 0 {
+        return none;
+    }
+    stage = 1;
+    let (r, e) = CasSys::flock(fd, CasSys::LOCK_EX);
+    if r < 0 {
+        err = os_error_word(e);
+        os_close(fd);
+        return none;
+    }
+    err = 0;
+    Option::Some(StoreFile { fd: fd })
+}
+
+// The open file's length: 0 with `err` set when it cannot be read.
+pub fn cfs_file_len(in f: StoreFile, inout err: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut st = new_stat();
+    let (r, e) = StdFs::fstat(f.fd, inout st);
+    if r < 0 {
+        err = os_error_word(e);
+        return 0;
+    }
+    err = 0;
+    stat_word(in st, StdFs::STAT_SIZE_WORD)
+}
+
+// Whether the open file has an execute bit (`fsutil::is_executable`).
+pub fn cfs_file_exec(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let mut st = new_stat();
+    let (r, e) = StdFs::fstat(f.fd, inout st);
+    if r < 0 {
+        err = os_error_word(e);
+        return 0;
+    }
+    err = 0;
+    if (mode_of(in st) & MODE_EXEC_BITS) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// One read into `buf`, retried on `EINTR`: the bytes read, 0 at the end of
+// the file.
+pub fn cfs_read(inout f: StoreFile, inout buf: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
+    loop {
+        let (n, e) = StdFs::read(f.fd, inout buf);
+        if n >= 0 {
+            err = 0;
+            return wrapping_u64(n);
+        }
+        if e != EINTR {
+            err = os_error_word(e);
+            return 0;
+        }
+    }
+}
+
+// Write all of `buf`: 0, or 1 with `err` set.
+pub fn cfs_write(inout f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_write(f.fd, in buf, inout err)
+}
+
+// `File::sync_all`.
+pub fn cfs_sync(inout f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_sync(f.fd, inout err)
+}
+
+// `fsutil::make_readonly`: mode 0o444.
+pub fn cfs_make_readonly(inout f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_set_file_perm(f.fd, MODE_READONLY, inout err)
+}
+
+pub fn cfs_close(sink f: StoreFile) eff [Ffi[StdFs]] {
+    os_close(f.fd);
+}
+
+// Whether `e` says the file system lacks the primitive (`is_unsupported`).
+fn is_unsupported(e: u32) -> bool {
+    e == CasSys::EINVAL || e == CasSys::ENOSYS || e == CasSys::EOPNOTSUPP
+}
+
+// `fsutil::publish_noreplace` (`dir` false) or `publish_dir_noreplace`:
+// `PUBLISHED`, `EXISTS` when something exists at `dest`, or `FAILED`.
+// `renameat2(RENAME_NOREPLACE)` first; where the file system lacks it, a
+// file is linked and its staged name unlinked, and a directory is renamed
+// unless something is there.
+pub fn cfs_publish(
+    in staged: Slice[u8],
+    in dest: Slice[u8],
+    dir: bool,
+    inout err: u64
+) -> u32 eff [Ffi[StdFs], Ffi[CasSys]] {
+    err = 0;
+    match CasSys::renameat2(
+        CasSys::AT_FDCWD,
+        in staged,
+        CasSys::AT_FDCWD,
+        in dest,
+        CasSys::RENAME_NOREPLACE
+    ) {
+        Result::Ok((r, e)) => {
+            if r == 0 {
+                return PUBLISHED;
+            }
+            if e == EEXIST {
+                return EXISTS;
+            }
+            if !is_unsupported(e) {
+                err = os_error_word(e);
+                return FAILED;
+            }
+        },
+        Result::Err(_) => {
+            err = WORD_BAD_PATH;
+            return FAILED;
+        },
+    }
+    if dir {
+        let mut m = StoreMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 };
+        if cfs_meta(in dest, inout m, inout err) == 0 {
+            return EXISTS;
+        }
+        if (err & KIND_MASK) != KIND_NOT_FOUND {
+            return FAILED;
+        }
+        if os_rename(in staged, in dest, inout err) != 0 {
+            return FAILED;
+        }
+        return PUBLISHED;
+    }
+    match CasSys::link(in staged, in dest) {
+        Result::Ok((r, e)) => {
+            if r == 0 {
+                if os_remove_file(in staged, inout err) != 0 {
+                    return FAILED;
+                }
+                return PUBLISHED;
+            }
+            if e == EEXIST {
+                return EXISTS;
+            }
+            if is_unsupported(e) || e == CasSys::EPERM {
+                // `std` says why: no RENAME_NOREPLACE and no hard links.
+                err = KIND_UNSUPPORTED;
+                return FAILED;
+            }
+            err = os_error_word(e);
+            FAILED
+        },
+        Result::Err(_) => {
+            err = WORD_BAD_PATH;
+            FAILED
+        },
+    }
+}
+
+// `fsutil::remove_staged_file`: unlink a discarded staging file.
+pub fn cfs_remove_staged(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_remove_file(in path, inout err)
+}
+
+pub fn cfs_remove_file(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_remove_file(in path, inout err)
+}
+
+pub fn cfs_remove_dir_all(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_remove_dir(in path, true, inout err)
+}
+
+pub fn cfs_rename(in from: Slice[u8], in to: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_rename(in from, in to, inout err)
+}
+
+// `fsutil::sync_dir`.
+pub fn cfs_sync_dir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_sync_dir(in path, inout err)
+}
+
+// `fsutil::set_workspace_mode`: 0o755 or 0o644.
+pub fn cfs_set_workspace_mode(
+    in path: Slice[u8],
+    exec: bool,
+    inout err: u64
+) -> u32 eff [Ffi[StdFs]] {
+    let mode = if exec {
+        MODE_WORKSPACE_EXECUTABLE
+    } else {
+        MODE_WORKSPACE_FILE
+    };
+    os_set_permissions(in path, mode, inout err)
+}
+
+// `reflink_copy::reflink`: create `dst` exclusively, clone `src` into it
+// (`FICLONE`) and give it `src`'s permission bits; a failure removes what
+// it created.
+pub fn cfs_reflink(
+    in src: Slice[u8],
+    in dst: Slice[u8],
+    inout err: u64
+) -> u32 eff [Ffi[StdFs], Ffi[CasSys]] {
+    let from = os_open(in src, 0, inout err);
+    if from < 0 {
+        return 1;
+    }
+    let to = open_with(
+        in dst,
+        StdFs::O_WRONLY | StdFs::O_CREAT | StdFs::O_EXCL | StdFs::O_CLOEXEC,
+        MODE_NEW_FILE,
+        inout err
+    );
+    if to < 0 {
+        os_close(from);
+        return 1;
+    }
+    let mut failed = false;
+    let (r, e) = CasSys::ioctl(to, CasSys::FICLONE, widen_i64(from));
+    if r < 0 {
+        err = os_error_word(e);
+        failed = true;
+    }
+    if !failed {
+        let mut st = new_stat();
+        let (s, se) = StdFs::fstat(from, inout st);
+        if s < 0 {
+            err = os_error_word(se);
+            failed = true;
+        } else if os_set_file_perm(
+            to,
+            wrapping_u32(mode_of(in st) & MODE_PERMISSION_BITS),
+            inout err
+        )
+            != 0
+        {
+            failed = true;
+        }
+    }
+    os_close(to);
+    os_close(from);
+    if failed {
+        let mut ignored: u64 = 0;
+        let _ = os_remove_file(in dst, inout ignored);
+        return 1;
+    }
+    err = 0;
+    0
+}
+
+// `fs::create_dir_all`.
+pub fn cfs_create_dir_all(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_create_dir(in path, true, inout err)
+}
+
+// `fs::create_dir`.
+pub fn cfs_create_dir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    os_create_dir(in path, false, inout err)
+}
+
+// `Path::canonicalize`: empty with `err` set on failure.
+pub fn cfs_canonicalize(in path: Slice[u8], inout err: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    os_canonicalize(in path, inout err)
+}
+
+// List the directory at `path`: None when it cannot be opened.
+pub fn cfs_read_dir(in path: Slice[u8], inout err: u64) -> Option[StoreDir] eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kinds: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if os_list(in path, in "".as_bytes(), inout bytes, inout ends, inout kinds, inout err) != 0 {
+        let none: Option[StoreDir] = Option::None;
+        return none;
+    }
+    Option::Some(StoreDir { bytes: bytes, ends: ends, next: 0 })
+}
+
+// The next name of the listing into `name`: false at the end.
+pub fn cfs_dir_next(inout d: StoreDir, inout name: ChunkSeq[u8]) -> bool {
+    if d.next >= d.ends.len() {
+        return false;
+    }
+    let mut start: u64 = 0;
+    if d.next != 0 {
+        start = match d.ends.try_get(wrapping_sub(d.next, 1)) {
+            Option::Some(e) => e,
+            Option::None => 0,
+        };
+    }
+    let end = match d.ends.try_get(d.next) {
+        Option::Some(e) => e,
+        Option::None => start,
+    };
+    name.truncate(0);
+    name.extend(in d.bytes[start..end]);
+    d.next = wrapping_add(d.next, 1);
+    true
+}
+
+pub fn cfs_dir_close(sink d: StoreDir) {}

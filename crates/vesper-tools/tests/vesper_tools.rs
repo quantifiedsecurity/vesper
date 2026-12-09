@@ -16,10 +16,16 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// One way of running a tool: in a fresh directory holding `files`, with
-/// these arguments and standard input. The bytes of every file in `outputs`
-/// afterwards (or that it is missing) are compared too.
+/// The argument that stands for what the last `setup` command printed
+/// (trimmed): the identity a `vesper-cas` ingestion reported.
+const SETUP_OUTPUT: &str = "@SETUP_OUTPUT@";
+
+/// One way of running a tool: in a fresh directory holding `files`, after
+/// the `setup` runs (each a list of arguments, run first, their output not
+/// compared), with these arguments and standard input. The bytes of every file
+/// in `outputs` afterwards (or that it is missing) are compared too.
 struct Case {
+    setup: &'static [&'static [&'static str]],
     args: &'static [&'static str],
     stdin: &'static [u8],
     files: &'static [(&'static str, &'static [u8])],
@@ -28,6 +34,7 @@ struct Case {
 
 const fn args(args: &'static [&'static str]) -> Case {
     Case {
+        setup: &[],
         args,
         stdin: b"",
         files: &[],
@@ -42,6 +49,23 @@ const fn with_files(
     outputs: &'static [&'static str],
 ) -> Case {
     Case {
+        setup: &[],
+        args,
+        stdin: b"",
+        files,
+        outputs,
+    }
+}
+
+/// A run of `args` over `files` after the `setup` runs.
+const fn after(
+    setup: &'static [&'static [&'static str]],
+    args: &'static [&'static str],
+    files: &'static [(&'static str, &'static [u8])],
+    outputs: &'static [&'static str],
+) -> Case {
+    Case {
+        setup,
         args,
         stdin: b"",
         files,
@@ -831,6 +855,535 @@ const SBOM_CASES: &[Case] = &[
     with_files(&[], &[(LOCK, b"\xff")], &[]),
 ];
 
+const STORE: &str = "store";
+const SOURCE_FILE: &str = "a.txt";
+const SOURCE_BYTES: &[u8] = b"hello\n";
+const TREE_FILES: &[(&str, &[u8])] = &[
+    ("tree/a.txt", b"alpha\n"),
+    ("tree/sub/b.bin", &[0, 1, 2, 255, 254]),
+    ("tree/sub/deeper/c.txt", b"gamma"),
+    ("tree/empty.txt", b""),
+    ("tree/\u{e9}t\u{e9}.txt", b"accent"),
+];
+const COLLIDING_TREE_FILES: &[(&str, &[u8])] =
+    &[("tree/Name.txt", b"one"), ("tree/name.txt", b"two")];
+/// More than one 64 KiB read, so the ingestion streams.
+const LARGE_BYTES: &[u8] = &[0x5c; 200_000];
+const ZERO_BLOB_ID: &str =
+    "b3v1:source:blob:0000000000000000000000000000000000000000000000000000000000000000";
+const ZERO_TREE_ID: &str =
+    "b3v1:source:tree:0000000000000000000000000000000000000000000000000000000000000000";
+const PUT_SOURCE_BLOB: &[&str] = &[
+    "put-blob",
+    SOURCE_FILE,
+    "--domain",
+    "source",
+    "--store",
+    STORE,
+];
+const PUT_SOURCE_TREE: &[&str] = &["put-tree", "tree", "--domain", "source", "--store", STORE];
+const MATERIALIZED_FILES: &[&str] = &[
+    "dest/a.txt",
+    "dest/sub/b.bin",
+    "dest/sub/deeper/c.txt",
+    "dest/empty.txt",
+    "dest/\u{e9}t\u{e9}.txt",
+];
+
+const STORE_LAYOUT: &[u8] = b"vesper-loom-cas layout 1\n";
+const HELLO_ID: &str =
+    "b3v1:source:blob:5f24e5d57479f94f4891d9b41a920e0831148323a1f2d429d054fa9ada50349d";
+const HELLO_OBJECT: &str = "store/objects/v1/source/blob/5f/5f24e5d57479f94f4891d9b41a920e0831148323a1f2d429d054fa9ada50349d";
+/// A store whose one object holds other bytes than its name says.
+const CORRUPT_STORE: &[(&str, &[u8])] = &[
+    ("store/LAYOUT", STORE_LAYOUT),
+    (HELLO_OBJECT, b"not hello"),
+    (SOURCE_FILE, SOURCE_BYTES),
+];
+const EMPTY_STORE: &[(&str, &[u8])] =
+    &[("store/LAYOUT", STORE_LAYOUT), (SOURCE_FILE, SOURCE_BYTES)];
+
+const CAS_CASES: &[Case] = &[
+    with_files(
+        &["verify", HELLO_ID, "--store", STORE],
+        CORRUPT_STORE,
+        &[HELLO_OBJECT],
+    ),
+    with_files(&["verify", HELLO_ID, "--store", STORE], EMPTY_STORE, &[]),
+    with_files(PUT_SOURCE_BLOB, CORRUPT_STORE, &[HELLO_OBJECT]),
+    with_files(PUT_SOURCE_BLOB, EMPTY_STORE, &[HELLO_OBJECT]),
+    with_files(
+        &["verify", HELLO_ID, "--store", STORE],
+        &[("store/LAYOUT", b"vesper-loom-cas layout 2\n")],
+        &[],
+    ),
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["put-blob", "--help"]),
+    args(&["--help", "put-blob"]),
+    args(&[]),
+    args(&["bogus"]),
+    args(&["--store"]),
+    args(&["--store", STORE]),
+    args(&["--bogus"]),
+    args(&["--"]),
+    args(&["put-blob", "--domain"]),
+    args(&["put-blob", SOURCE_FILE, "--store", STORE]),
+    args(&["put-blob", SOURCE_FILE, "--domain", "source"]),
+    args(&[
+        "put-blob",
+        SOURCE_FILE,
+        "--domain",
+        "bogus",
+        "--store",
+        STORE,
+    ]),
+    args(&["put-blob", "--domain", "source", "--store", STORE]),
+    args(&["put-blob", "a", "b", "--domain", "source", "--store", STORE]),
+    args(&[
+        "put-blob",
+        SOURCE_FILE,
+        "--domain",
+        "source",
+        "--store",
+        STORE,
+        "--copy",
+    ]),
+    args(&[
+        "put-blob",
+        SOURCE_FILE,
+        "--domain",
+        "source",
+        "--store",
+        STORE,
+        "--store",
+        "other",
+    ]),
+    with_files(PUT_SOURCE_BLOB, &[(SOURCE_FILE, SOURCE_BYTES)], &[]),
+    with_files(
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "source",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "interface",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "artifact",
+            "--store",
+            STORE,
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-blob",
+            "--store",
+            STORE,
+            SOURCE_FILE,
+            "--domain",
+            "source",
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    with_files(
+        &["put-blob", SOURCE_FILE, "--domain=source", "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-blob", "--", "-dash", "--domain", "source", "--store", STORE,
+        ],
+        &[("-dash", SOURCE_BYTES)],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "source",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        &[(SOURCE_FILE, b"")],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "source",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        &[(SOURCE_FILE, LARGE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "source",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "artifact",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    with_files(PUT_SOURCE_BLOB, &[], &[]),
+    with_files(PUT_SOURCE_BLOB, &[("a.txt/inner", b"x")], &[]),
+    with_files(
+        &["put-blob", "store", "--domain", "source", "--store", STORE],
+        &[("store/LAYOUT", b"not a store")],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-blob",
+            SOURCE_FILE,
+            "--domain",
+            "source",
+            "--store",
+            "plain",
+        ],
+        &[
+            (SOURCE_FILE, SOURCE_BYTES),
+            ("plain", b"a file, not a directory"),
+        ],
+        &[],
+    ),
+    with_files(PUT_SOURCE_TREE, TREE_FILES, &[]),
+    with_files(
+        &[
+            "put-tree",
+            "tree",
+            "--domain",
+            "interface",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        TREE_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "put-tree", "./tree/", "--domain", "source", "--store", STORE, "--json",
+        ],
+        TREE_FILES,
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &[
+            "put-tree", "tree", "--domain", "source", "--store", STORE, "--json",
+        ],
+        TREE_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "put-tree",
+            "tree",
+            "--domain",
+            "source",
+            "--store",
+            "tree/store",
+        ],
+        TREE_FILES,
+        &[],
+    ),
+    with_files(
+        &["put-tree", ".", "--domain", "source", "--store", STORE],
+        TREE_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "put-tree",
+            "tree",
+            "--domain",
+            "source",
+            "--store",
+            "tree/../store",
+        ],
+        TREE_FILES,
+        &[],
+    ),
+    with_files(PUT_SOURCE_TREE, COLLIDING_TREE_FILES, &[]),
+    with_files(PUT_SOURCE_TREE, &[("tree/placeholder", b"")], &[]),
+    with_files(
+        &[
+            "put-tree", "missing", "--domain", "source", "--store", STORE,
+        ],
+        &[],
+        &[],
+    ),
+    with_files(
+        &[
+            "put-tree",
+            SOURCE_FILE,
+            "--domain",
+            "source",
+            "--store",
+            STORE,
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", SETUP_OUTPUT, "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", SETUP_OUTPUT, "--store", STORE, "--json"],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["verify", SETUP_OUTPUT, "--store", STORE, "--json"],
+        TREE_FILES,
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", ZERO_BLOB_ID, "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", ZERO_TREE_ID, "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", "not-an-id", "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", "b3v1:source:blob:abcd", "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", "b3v2:source:blob:00", "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", "b3v1:other:blob:00", "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &[
+            "verify",
+            SETUP_OUTPUT,
+            "--store",
+            STORE,
+            "--domain",
+            "source",
+        ],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", SETUP_OUTPUT, "--store", "missing"],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", SETUP_OUTPUT],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", SETUP_OUTPUT, "extra", "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["verify", SETUP_OUTPUT, "--store", STORE, "--copy"],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["materialize", SETUP_OUTPUT, "dest", "--store", STORE],
+        TREE_FILES,
+        MATERIALIZED_FILES,
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &[
+            "materialize",
+            SETUP_OUTPUT,
+            "dest",
+            "--store",
+            STORE,
+            "--json",
+        ],
+        TREE_FILES,
+        MATERIALIZED_FILES,
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &[
+            "materialize",
+            SETUP_OUTPUT,
+            "dest",
+            "--store",
+            STORE,
+            "--copy",
+            "--json",
+        ],
+        TREE_FILES,
+        MATERIALIZED_FILES,
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &[
+            "materialize",
+            SETUP_OUTPUT,
+            "deep/er/dest",
+            "--store",
+            STORE,
+        ],
+        TREE_FILES,
+        &["deep/er/dest/a.txt"],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["materialize", SETUP_OUTPUT, "dest", "--store", STORE],
+        &[("tree/a.txt", b"alpha\n"), ("dest/old", b"kept")],
+        &["dest/old", "dest/a.txt"],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["materialize", SETUP_OUTPUT, "tree", "--store", STORE],
+        &[("tree/a.txt", b"alpha\n")],
+        &["tree/a.txt"],
+    ),
+    after(
+        &[PUT_SOURCE_BLOB],
+        &["materialize", SETUP_OUTPUT, "dest", "--store", STORE],
+        &[(SOURCE_FILE, SOURCE_BYTES)],
+        &["dest"],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["materialize", ZERO_TREE_ID, "dest", "--store", STORE],
+        &[("tree/a.txt", b"alpha\n")],
+        &["dest"],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["materialize", SETUP_OUTPUT, "--store", STORE],
+        &[("tree/a.txt", b"alpha\n")],
+        &[],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &[
+            "materialize",
+            SETUP_OUTPUT,
+            "dest",
+            "extra",
+            "--store",
+            STORE,
+        ],
+        &[("tree/a.txt", b"alpha\n")],
+        &["dest"],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["materialize", SETUP_OUTPUT, "dest", "--store", "missing"],
+        &[("tree/a.txt", b"alpha\n")],
+        &["dest"],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &[
+            "materialize",
+            SETUP_OUTPUT,
+            "dest",
+            "--store",
+            STORE,
+            "--domain",
+            "source",
+        ],
+        &[("tree/a.txt", b"alpha\n")],
+        &["dest"],
+    ),
+    after(
+        &[PUT_SOURCE_TREE],
+        &["materialize", "garbage", "dest", "--store", STORE],
+        &[("tree/a.txt", b"alpha\n")],
+        &["dest"],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "traceparent",
@@ -861,6 +1414,12 @@ const TOOLS: &[Tool] = &[
         rust: env!("CARGO_BIN_EXE_vesper-sbom"),
         package: "vesper-tool-sbom",
         cases: SBOM_CASES,
+    },
+    Tool {
+        name: "cas",
+        rust: env!("CARGO_BIN_EXE_vesper-cas"),
+        package: "vesper-tool-cas",
+        cases: CAS_CASES,
     },
 ];
 
@@ -896,6 +1455,33 @@ struct Outcome {
     outputs: Vec<Option<Vec<u8>>>,
 }
 
+/// The prefix of the staging names `vesper-cas` gives its temporary
+/// directories: process, sequence and clock in hexadecimal after it.
+const STAGING_PREFIX: &[u8] = b".vesper-staging-";
+const STAGING_UNIQUE: &[u8] = b"<unique>";
+
+/// `bytes` with what follows each [`STAGING_PREFIX`] (the name differs every
+/// run) replaced by [`STAGING_UNIQUE`].
+fn without_staging_names(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut rest = bytes;
+    while let Some(at) = rest
+        .windows(STAGING_PREFIX.len())
+        .position(|window| window == STAGING_PREFIX)
+    {
+        let end = at + STAGING_PREFIX.len();
+        out.extend_from_slice(&rest[..end]);
+        out.extend_from_slice(STAGING_UNIQUE);
+        let unique = rest[end..]
+            .iter()
+            .take_while(|b| b.is_ascii_hexdigit() || **b == b'-')
+            .count();
+        rest = &rest[end + unique..];
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 /// Run `exe` on `case` inside the fresh directory `dir`.
 fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
     let _ = fs::remove_dir_all(dir);
@@ -905,8 +1491,22 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
+    let mut setup_output = String::new();
+    for setup in case.setup {
+        let done = Command::new(exe)
+            .args(*setup)
+            .current_dir(dir)
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+        setup_output = String::from_utf8_lossy(&done.stdout).trim().to_string();
+    }
+    let args: Vec<String> = case
+        .args
+        .iter()
+        .map(|arg| arg.replace(SETUP_OUTPUT, &setup_output))
+        .collect();
     let mut child = Command::new(exe)
-        .args(case.args)
+        .args(&args)
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -918,7 +1518,7 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
     Outcome {
         status: output.status.code(),
         stdout: output.stdout,
-        stderr: output.stderr,
+        stderr: without_staging_names(&output.stderr),
         outputs: case
             .outputs
             .iter()
@@ -963,8 +1563,10 @@ fn vesper_tools_match_their_rust_twins() {
             String::from_utf8_lossy(&built.stderr)
         );
         for case in tool.cases {
-            let rust = run(Path::new(tool.rust), case, &dir.join("rust"));
-            let vesper = run(&exe, case, &dir.join("vesper"));
+            // Both run in the same directory, one after the other: some
+            // messages name it.
+            let rust = run(Path::new(tool.rust), case, &dir.join("run"));
+            let vesper = run(&exe, case, &dir.join("run"));
             if rust != vesper {
                 differences.push(format!(
                     "vesper-{} {:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}",

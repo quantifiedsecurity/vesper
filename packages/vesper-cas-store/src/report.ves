@@ -1,0 +1,507 @@
+// @vesper/cas-store::report: the message the Rust store's `CasError` shows
+// (`Display`), written from an error reply of src/store.ves. The reply's
+// fields are crates/vesper-loom-cas/src/port_store.rs's `cas_error` reads.
+use @vesper-std/fs::{error_of, error_text};
+use @vesper/loom-cas-codec::id::hex_into;
+use @vesper/loom-cas-codec::name::{is_utf8, seq_len};
+use self::tree::tree_scan;
+use self::cfs::{KIND_MASK, KIND_NOT_REGULAR};
+use self::store::{
+    E_CONTENTION, E_CORRUPT, E_DESTINATION_EXISTS, E_DIGEST_MISMATCH, E_DOMAIN_MISMATCH,
+    E_INVALID_NAME, E_INVALID_TREE, E_IO, E_NOT_FOUND, E_REFLINK_UNAVAILABLE, E_SIZE_MISMATCH,
+    E_UNSAFE_LAYOUT, E_UNSUPPORTED_TYPE, E_WRONG_KIND, MAX_TREE_DEPTH, R_MARKER_NOT_FILE,
+    R_NOT_PLAIN_DIR, R_UNKNOWN_MARKER, T_CASE_COLLISION, T_TOO_DEEP
+};
+
+const ID_BYTES: u64 = 34;
+const DIGEST_BYTES: u64 = 32;
+const WORD_BYTES: u64 = 8;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const SPACE: u8 = 32;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const LETTER_A_LESS_TEN: u8 = 87;
+// `tree::MAX_TREE_ENTRIES`.
+const MAX_TREE_ENTRIES: u64 = 1048576;
+// The replacement character U+FFFD, in UTF-8.
+const REPLACEMENT_FIRST: u8 = 239;
+const REPLACEMENT_SECOND: u8 = 191;
+const REPLACEMENT_THIRD: u8 = 189;
+// The word an I/O error carries when the store read a marker that is not
+// UTF-8: `read_to_string`'s `InvalidData`, which has no OS error.
+const WORD_INVALID_UTF8: u64 = 0;
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn text(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+pub fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut n = value;
+    loop {
+        digits.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
+        n = n / DECIMAL_BASE;
+        if n == 0 {
+            break;
+        }
+    }
+    let len = digits.len();
+    for i in 0..len {
+        r#out.push(byte(in digits.as_slice(), wrapping_sub(wrapping_sub(len, 1), i)));
+    }
+}
+
+// `String::from_utf8_lossy` of `bytes`, for a valid sequence copied and
+// for each byte that starts none U+FFFD.
+pub fn push_lossy(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    if is_utf8(in bytes) {
+        r#out.extend(in bytes);
+        return;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        let n = seq_len(in bytes, i);
+        let end = wrapping_add(i, n);
+        if n != 0 && end <= bytes.len() && is_utf8(in bytes[i..end]) {
+            r#out.extend(in bytes[i..end]);
+            i = end;
+        } else {
+            r#out.push(REPLACEMENT_FIRST);
+            r#out.push(REPLACEMENT_SECOND);
+            r#out.push(REPLACEMENT_THIRD);
+            i = wrapping_add(i, 1);
+        }
+    }
+}
+
+// `{name:?}`: a `str`'s `Debug`. The characters `str` escapes are the
+// quotes, the backslash and the controls; every other one (also a
+// non-ASCII one) is written as it is.
+pub fn push_debug(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let mut lossy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_lossy(inout lossy, in bytes);
+    r#out.push(QUOTE);
+    for i in 0..lossy.len() {
+        let b = byte(in lossy.as_slice(), i);
+        if b == QUOTE {
+            r#out.push(BACKSLASH);
+            r#out.push(QUOTE);
+        } else if b == BACKSLASH {
+            r#out.push(BACKSLASH);
+            r#out.push(BACKSLASH);
+        } else if b == 9 {
+            text(inout r#out, in "\\t");
+        } else if b == 10 {
+            text(inout r#out, in "\\n");
+        } else if b == 13 {
+            text(inout r#out, in "\\r");
+        } else if b == 0 {
+            text(inout r#out, in "\\0");
+        } else if b < SPACE || b == 127 {
+            text(inout r#out, in "\\u{");
+            push_hex(inout r#out, wrapping_u64(b));
+            r#out.push(125);
+        } else {
+            r#out.push(b);
+        }
+    }
+    r#out.push(QUOTE);
+}
+
+// `{:x}`.
+fn push_hex(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut n = value;
+    loop {
+        let d = wrapping_u8(n & 15);
+        if d < 10 {
+            digits.push(wrapping_add(DIGIT_ZERO, d));
+        } else {
+            digits.push(wrapping_add(LETTER_A_LESS_TEN, d));
+        }
+        n = wrapping_shr_u64(n, 4);
+        if n == 0 {
+            break;
+        }
+    }
+    let len = digits.len();
+    for i in 0..len {
+        r#out.push(byte(in digits.as_slice(), wrapping_sub(wrapping_sub(len, 1), i)));
+    }
+}
+
+pub fn domain_name(tag: u8) -> Str {
+    if tag == 1 {
+        "source"
+    } else if tag == 2 {
+        "interface"
+    } else {
+        "artifact"
+    }
+}
+
+pub fn kind_name(tag: u8) -> Str {
+    if tag == 1 { "blob" } else { "tree" }
+}
+
+// `ObjectId`'s `Display`: `b3v1:<domain>:<kind>:<hex>` of its 34 bytes.
+pub fn push_id(inout r#out: ChunkSeq[u8], in id: Slice[u8]) {
+    text(inout r#out, in "b3v1:");
+    text(inout r#out, in domain_name(byte(in id, 0)));
+    r#out.push(COLON);
+    text(inout r#out, in kind_name(byte(in id, 1)));
+    r#out.push(COLON);
+    hex_into(in id[2..ID_BYTES], inout r#out);
+}
+
+// The operation of a `CasError::Io` by its code (`OP_*` in src/store.ves).
+fn op_name(code: u8) -> Str {
+    match code {
+        0 => "create store root",
+        1 => "resolve store root",
+        2 => "create store directory",
+        3 => "inspect store directory",
+        4 => "publish layout marker",
+        5 => "inspect layout marker",
+        6 => "read layout marker",
+        7 => "write staging file",
+        8 => "create staging file",
+        9 => "read ingestion input",
+        10 => "flush staging file",
+        11 => "create shard",
+        12 => "publish object",
+        13 => "sync shard",
+        14 => "inspect occupied object",
+        15 => "read occupied object",
+        16 => "open repair lock",
+        17 => "acquire repair lock",
+        18 => "quarantine",
+        19 => "read",
+        20 => "inspect object",
+        21 => "open object",
+        22 => "read object",
+        23 => "inspect tree child",
+        24 => "publish derivation",
+        25 => "inspect derivation",
+        26 => "read derivation",
+        27 => "read directory",
+        28 => "remove staging file",
+        29 => "inspect file",
+        30 => "open file",
+        31 => "inspect directory",
+        32 => "inspect entry",
+        33 => "inspect destination",
+        34 => "create staging directory",
+        35 => "publish workspace",
+        36 => "sync",
+        37 => "create directory",
+        38 => "set permissions",
+        39 => "write",
+        40 => "create file",
+        _ => "open",
+    }
+}
+
+// `UnsupportedFileType`'s kind by its code.
+fn file_kind(code: u8) -> Str {
+    match code {
+        1 => "regular file",
+        2 => "directory",
+        3 => "symlink",
+        4 => "FIFO",
+        5 => "socket",
+        6 => "device",
+        7 => "special file",
+        8 => "non-regular file",
+        _ => "",
+    }
+}
+
+// `NameError`'s `Display` by its position (0 `Empty` ..).
+fn name_reason(code: u64) -> Str {
+    match code {
+        0 => "empty name",
+        1 => "name longer than 255 bytes",
+        2 => "`.` and `..` are not entry names",
+        3 => "name contains a path separator",
+        4 => "name contains a character that is not portable (`:<>\"|?*`)",
+        5 => "name contains NUL or a control character",
+        6 => "name is a reserved Windows device name",
+        7 => "name ends with `.` or a space",
+        _ => "name is not valid UTF-8",
+    }
+}
+
+// The `Display` of the `io::Error` an error word stands for.
+pub fn push_io(inout r#out: ChunkSeq[u8], err: u64) eff [Ffi[StdFs]] {
+    if err == WORD_INVALID_UTF8 {
+        text(inout r#out, in "stream did not contain valid UTF-8");
+        return;
+    }
+    if (err & KIND_MASK) == KIND_NOT_REGULAR {
+        text(inout r#out, in "not a regular file");
+        return;
+    }
+    let message = error_text(error_of(err));
+    r#out.extend(in message.as_slice());
+}
+
+// A reply being read.
+struct Reader {
+    at: u64,
+}
+
+fn read_u8(in b: Slice[u8], inout rd: Reader) -> u8 {
+    let v = byte(in b, rd.at);
+    rd.at = wrapping_add(rd.at, 1);
+    v
+}
+
+fn read_u64(in b: Slice[u8], inout rd: Reader) -> u64 {
+    let v = match b.try_read_u64_le(rd.at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    rd.at = wrapping_add(rd.at, WORD_BYTES);
+    v
+}
+
+// The length-prefixed bytes at the cursor: where they end (they start 8
+// bytes after the cursor).
+fn read_span(in b: Slice[u8], inout rd: Reader, inout start: u64) -> u64 {
+    let n = read_u64(in b, inout rd);
+    start = rd.at;
+    rd.at = wrapping_add(rd.at, n);
+    rd.at
+}
+
+fn push_id_at(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout rd: Reader) {
+    let end = wrapping_add(rd.at, ID_BYTES);
+    push_id(inout r#out, in b[rd.at..end]);
+    rd.at = end;
+}
+
+fn push_path_at(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout rd: Reader) {
+    let mut start: u64 = 0;
+    let end = read_span(in b, inout rd, inout start);
+    push_lossy(inout r#out, in b[start..end]);
+}
+
+fn push_debug_at(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout rd: Reader) {
+    let mut start: u64 = 0;
+    let end = read_span(in b, inout rd, inout start);
+    push_debug(inout r#out, in b[start..end]);
+}
+
+// `TreeError`'s `Display` of the first failure `tree_scan` reports for
+// `enc`. The Rust decoder also replays the entries for the case-collision
+// check, which this does not: a tree that only collides is reported by
+// `T_CASE_COLLISION` replies instead.
+pub fn push_undecodable(inout r#out: ChunkSeq[u8], in enc: Slice[u8]) {
+    let words = tree_scan(in enc);
+    let n = words.len();
+    let end = wrapping_sub(n, 3);
+    let entries = wrapping_sub(end, 0) / 5;
+    let mut previous_at: u64 = 0;
+    let mut previous_len: u64 = 0;
+    for k in 0..entries {
+        let base = wrapping_mul(k, 5);
+        let at = word(in words.as_slice(), base);
+        let len = word(in words.as_slice(), wrapping_add(base, 1));
+        let size = word(in words.as_slice(), wrapping_add(base, 3));
+        let local = word(in words.as_slice(), wrapping_add(base, 4));
+        if local == 1 {
+            text(inout r#out, in "entries are not in strictly ascending byte order (");
+            push_debug(inout r#out, in enc[previous_at..wrapping_add(previous_at, previous_len)]);
+            text(inout r#out, in " then ");
+            push_debug(inout r#out, in enc[at..wrapping_add(at, len)]);
+            r#out.push(41);
+            return;
+        }
+        if local == 2 {
+            text(inout r#out, in "directory entry ");
+            push_debug(inout r#out, in enc[at..wrapping_add(at, len)]);
+            text(inout r#out, in " carries a nonzero size");
+            return;
+        }
+        if local != 0 {
+            text(inout r#out, in "invalid entry name ");
+            push_debug(inout r#out, in enc[at..wrapping_add(at, len)]);
+            text(inout r#out, in ": ");
+            text(inout r#out, in name_reason(wrapping_sub(local, 16)));
+            return;
+        }
+        previous_at = at;
+        previous_len = len;
+        let _ = size;
+    }
+    let status = word(in words.as_slice(), end);
+    let d1 = word(in words.as_slice(), wrapping_add(end, 1));
+    let d2 = word(in words.as_slice(), wrapping_add(end, 2));
+    match status {
+        1 => text(inout r#out, in "not a tree encoding (bad magic)"),
+        2 => {
+            text(inout r#out, in "unsupported tree schema version ");
+            push_decimal(inout r#out, d1);
+        },
+        3 => text(inout r#out, in "truncated tree encoding"),
+        4 => text(inout r#out, in "trailing bytes after tree encoding"),
+        5 => {
+            text(inout r#out, in "tree has ");
+            push_decimal(inout r#out, d1);
+            text(inout r#out, in " entries; limit is ");
+            push_decimal(inout r#out, MAX_TREE_ENTRIES);
+        },
+        6 => {
+            text(inout r#out, in "unknown tree entry kind tag ");
+            push_decimal(inout r#out, d1);
+        },
+        _ => {
+            text(inout r#out, in "invalid entry name ");
+            push_debug(inout r#out, in enc[d1..wrapping_add(d1, d2)]);
+            text(inout r#out, in ": name is not valid UTF-8");
+        },
+    }
+}
+
+// The message of an error reply (`CasError`'s `Display`): the reply's
+// fields and then its code, the last byte.
+pub fn error_text_of(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let code = byte(in reply, wrapping_sub(reply.len(), 1));
+    let b = reply[0..wrapping_sub(reply.len(), 1)];
+    let mut rd = Reader { at: 0 };
+    if code == E_IO {
+        let op = read_u8(in b, inout rd);
+        text(inout r#out, in op_name(op));
+        r#out.push(SPACE);
+        push_path_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ": ");
+        let err = read_u64(in b, inout rd);
+        push_io(inout r#out, err);
+    } else if code == E_CORRUPT {
+        text(inout r#out, in "corrupt object ");
+        push_id_at(inout r#out, in b, inout rd);
+        text(inout r#out, in " at ");
+        let mut actual: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_id_at(inout actual, in b, inout rd);
+        push_path_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ": contents hash to ");
+        r#out.extend(in actual.as_slice());
+    } else if code == E_DIGEST_MISMATCH {
+        text(inout r#out, in "expected ");
+        push_id_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ", ingested contents hash to ");
+        push_id_at(inout r#out, in b, inout rd);
+    } else if code == E_SIZE_MISMATCH {
+        text(inout r#out, in "object ");
+        push_id_at(inout r#out, in b, inout rd);
+        let expected = read_u64(in b, inout rd);
+        let actual = read_u64(in b, inout rd);
+        text(inout r#out, in " has size ");
+        push_decimal(inout r#out, actual);
+        text(inout r#out, in ", expected ");
+        push_decimal(inout r#out, expected);
+    } else if code == E_NOT_FOUND {
+        text(inout r#out, in "object ");
+        push_id_at(inout r#out, in b, inout rd);
+        text(inout r#out, in " is not in the store");
+    } else if code == E_WRONG_KIND {
+        text(inout r#out, in "object ");
+        push_id_at(inout r#out, in b, inout rd);
+        text(inout r#out, in " is not a ");
+        text(inout r#out, in kind_name(read_u8(in b, inout rd)));
+    } else if code == E_DOMAIN_MISMATCH {
+        text(inout r#out, in "expected a ");
+        text(inout r#out, in domain_name(read_u8(in b, inout rd)));
+        text(inout r#out, in " object, found ");
+        text(inout r#out, in domain_name(read_u8(in b, inout rd)));
+    } else if code == E_INVALID_NAME {
+        text(inout r#out, in "cannot store ");
+        push_path_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ": ");
+        text(inout r#out, in name_reason(wrapping_u64(read_u8(in b, inout rd))));
+    } else if code == E_INVALID_TREE {
+        text(inout r#out, in "invalid tree: ");
+        let sub = read_u8(in b, inout rd);
+        if sub == T_TOO_DEEP {
+            text(inout r#out, in "tree nesting exceeds ");
+            push_decimal(inout r#out, MAX_TREE_DEPTH);
+            text(inout r#out, in " levels");
+        } else if sub == T_CASE_COLLISION {
+            text(inout r#out, in "entries ");
+            push_debug_at(inout r#out, in b, inout rd);
+            text(inout r#out, in " and ");
+            push_debug_at(inout r#out, in b, inout rd);
+            text(inout r#out, in " collide on case-insensitive file systems");
+        } else {
+            let _domain = read_u8(in b, inout rd);
+            let mut start: u64 = 0;
+            let end = read_span(in b, inout rd, inout start);
+            push_undecodable(inout r#out, in b[start..end]);
+        }
+    } else if code == E_UNSAFE_LAYOUT {
+        text(inout r#out, in "unsafe store layout at ");
+        push_path_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ": ");
+        let reason = read_u8(in b, inout rd);
+        if reason == R_NOT_PLAIN_DIR {
+            text(inout r#out, in "expected a plain directory (symlinks are not followed)");
+        } else if reason == R_MARKER_NOT_FILE {
+            text(inout r#out, in "layout marker is not a regular file");
+        } else if reason == R_UNKNOWN_MARKER {
+            text(inout r#out, in "unknown layout marker ");
+            push_debug_at(inout r#out, in b, inout rd);
+        } else {
+            text(inout r#out, in "object is not a regular file");
+        }
+    } else if code == E_UNSUPPORTED_TYPE {
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_path_at(inout path, in b, inout rd);
+        r#out.extend(in path.as_slice());
+        text(inout r#out, in " is a ");
+        text(inout r#out, in file_kind(read_u8(in b, inout rd)));
+        text(inout r#out, in "; only regular files and directories are supported");
+    } else if code == E_DESTINATION_EXISTS {
+        text(inout r#out, in "materialization destination ");
+        push_path_at(inout r#out, in b, inout rd);
+        text(inout r#out, in " already exists");
+    } else if code == E_REFLINK_UNAVAILABLE {
+        text(inout r#out, in "reflink to ");
+        push_path_at(inout r#out, in b, inout rd);
+        text(inout r#out, in " failed: ");
+        let err = read_u64(in b, inout rd);
+        push_io(inout r#out, err);
+    } else if code == E_CONTENTION {
+        text(inout r#out, in "could not publish ");
+        push_id_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ": repeated concurrent corruption");
+    }
+    r#out
+}
+
+// `TreeError`'s text for the encoded tree `enc`.
+pub fn tree_error_text(in enc: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_undecodable(inout r#out, in enc);
+    r#out
+}
