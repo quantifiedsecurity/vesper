@@ -22,9 +22,20 @@ fn manifest_dir() -> std::path::PathBuf {
         .into()
 }
 
+/// The swapped modules that live in packages outside this crate (#6811),
+/// which other packages use: module name and the package's directory,
+/// relative to this crate. Library `hybrid_<name>` and binding
+/// `port/<name>.rs` are as for a directory of `modules/`. Keep it in step
+/// with `external_modules` in BUILD.bazel.
+const EXTERNAL_MODULES: &[(&str, &str)] = &[
+    ("native_backend", "../../packages/vesper-native-backend"),
+    ("parse", "../../packages/vesper-parse-words"),
+];
+
 /// The swapped modules, one per directory of `modules/` (#1897): library
 /// `hybrid_<dir>`, Vesper package `modules/<dir>`, committed binding
 /// `port/<dir>.rs`. A new module is a new directory; nothing here lists it.
+/// The [`EXTERNAL_MODULES`] follow, in name order.
 fn modules() -> Vec<(String, String, String)> {
     let mut dirs: Vec<String> = std::fs::read_dir(manifest_dir().join("modules"))
         .expect("read modules/")
@@ -33,7 +44,8 @@ fn modules() -> Vec<(String, String, String)> {
         .map(|e| e.file_name().into_string().expect("a UTF-8 module name"))
         .collect();
     dirs.sort();
-    dirs.into_iter()
+    let mut modules: Vec<(String, String, String)> = dirs
+        .into_iter()
         .map(|d| {
             (
                 format!("hybrid_{d}"),
@@ -41,7 +53,15 @@ fn modules() -> Vec<(String, String, String)> {
                 format!("port/{d}.rs"),
             )
         })
-        .collect()
+        .collect();
+    modules.extend(EXTERNAL_MODULES.iter().map(|(name, package)| {
+        (
+            format!("hybrid_{name}"),
+            (*package).to_owned(),
+            format!("port/{name}.rs"),
+        )
+    }));
+    modules
 }
 
 /// Writes `$OUT_DIR/swap_registry.rs` (#1897): `mod <file>` for every file
@@ -238,6 +258,9 @@ const DIVERGENT_PARSE_EDIT: (&str, &str) = (
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=modules");
+    for (_, package) in EXTERNAL_MODULES {
+        println!("cargo:rerun-if-changed={package}");
+    }
     swap_registry();
     let mut ports = Vec::new();
     for (library, package, binding) in &modules() {

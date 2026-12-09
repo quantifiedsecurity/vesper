@@ -665,6 +665,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "standalone Stage 2 native objects (SH7, #2209): the stage2_native_objects test uses a wide Stage 2 compiler to build it, then checks the objects and runs the C caller on x86-64 Linux",
     ),
     (
+        "vesper-native-backend",
+        "the x86-64, AArch64, ELF, COFF and Mach-O machine encoders (SH7, #3607; moved from crates/vesper-hybrid/modules/native_backend, #6811): built under Stage 2 as a dependency of @vesper/stage2-native (the stage2_native_objects test) and as the `hybrid_native_backend` object of crates/vesper-port-harness/tests/stage2_builder.rs",
+    ),
+    (
+        "vesper-parse-words",
+        "the `parse_words` stream of the parser (#1155; moved from crates/vesper-hybrid/modules/parse, #6811): built under Stage 2 as a dependency of @vesper/driver-front and as the `hybrid_parse` object of crates/vesper-port-harness/tests/stage2_builder.rs, compared with the Rust parser by crates/vesper-hybrid/tests/parse.rs",
+    ),
+    (
         "vesper-std",
         "standard library packages, built as dependencies of the probes",
     ),

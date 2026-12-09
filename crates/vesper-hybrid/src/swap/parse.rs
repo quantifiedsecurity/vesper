@@ -1,4 +1,4 @@
-// The parser (#1155), from `modules/parse`: the front end v2 and the
+// The parser (#1155), from `packages/vesper-parse-words`: the front end v2 and the
 // AST of `@vesper/ast`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -19,7 +19,7 @@ static PARSE_CALLS: AtomicU64 = AtomicU64::new(0);
 /// The parse swap's costs.
 static COST: stats::Cost = stats::Cost::new("parse");
 
-/// `vesper_syntax::parser::ParseTable` from `modules/parse`: the front end
+/// `vesper_syntax::parser::ParseTable` from `packages/vesper-parse-words`: the front end
 /// v2 and the AST of `@vesper/ast`, read back by `parse_words::decode`.
 const VESPER_PARSE: vesper_syntax::parser::ParseTable = vesper_syntax::parser::ParseTable {
     parse: |source| {

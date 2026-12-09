@@ -1,5 +1,5 @@
 //! Self-hosting SH1 lane 12 (#1155): the parse swap. `parse_words` of the
-//! Vesper module (modules/parse, linked by build.rs) read back by
+//! Vesper module (packages/vesper-parse-words, linked by build.rs) read back by
 //! `parse_words::decode` must equal `vesper_syntax::parser::rust_parse`
 //! exactly: the rowan CST, every diagnostic and the whole
 //! `vesper_core::ast::Module` (`Parse: PartialEq`).

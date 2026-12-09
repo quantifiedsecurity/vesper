@@ -1,5 +1,5 @@
 //! The Rust side of the parse swap (self-hosting SH1 lane 12, #1155): reads
-//! the word stream of `parse_words` (modules/parse/src/lib.ves, which
+//! the word stream of `parse_words` (packages/vesper-parse-words/src/lib.ves, which
 //! documents the layout) back into a `vesper_syntax::parser::Parse`: the
 //! rowan `GreenNode` from the CST builder events, the diagnostics, and the
 //! `vesper_core::ast::Module` from the AST arenas of `@vesper/ast`.

@@ -3,7 +3,7 @@
 Two pull requests that are each green alone can break `hybrid_driver` once
 both land (a duplicated enum variant, an include flag, a type that moved).
 This task is the compile `crates/vesper-hybrid/build.rs` runs for every
-module of `crates/vesper-hybrid/modules/`, without the rest of the Cargo
+module of `crates/vesper-hybrid/modules/` and `_EXTERNAL_MODULES`, without the rest of the Cargo
 build: `vesper check` and `vesper build --lib` with the Rust `vesper`, and
 the committed `port/<module>.rs` binding compared with the generated one
 (the harness's stale-binding check). Run it on the merged tree before a
@@ -38,6 +38,13 @@ load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path
 _MODULES = "crates/vesper-hybrid/modules"
 _BINDINGS = "crates/vesper-hybrid/port"
 
+# The hybrid modules that live in packages (crates/vesper-hybrid/build.rs
+# EXTERNAL_MODULES, #6811): module name to package directory.
+_EXTERNAL_MODULES = {
+    "native_backend": "packages/vesper-native-backend",
+    "parse": "packages/vesper-parse-words",
+}
+
 # The module that takes the most memory and time; it runs alone, first.
 _DRIVER = "driver"
 _DEFAULT_JOBS = 3
@@ -59,6 +66,10 @@ def _host(ctx: TaskContext, root: str) -> str:
             return line.removeprefix(_HOST_PREFIX).strip()
     ctx.std.process.exit(2, "rustc -vV names no host triple")
 
+def _module_dir(root: str, name: str) -> str:
+    """The directory of a module's package."""
+    return root + "/" + _EXTERNAL_MODULES.get(name, _MODULES + "/" + name)
+
 def _modules(ctx: TaskContext, root: str) -> list[str]:
     selected = (ctx.std.env.var("HYBRID_MERGE_CHECK_MODULES") or "").split()
     found = []
@@ -66,7 +77,7 @@ def _modules(ctx: TaskContext, root: str) -> list[str]:
         name = entry.path.rpartition("/")[2]
         if not entry.is_file and ctx.std.fs.exists(root + "/" + _MODULES + "/" + name + "/Loom.toml"):
             found.append(name)
-    found = sorted(found)
+    found = sorted(found + list(_EXTERNAL_MODULES))
     for name in selected:
         if name not in found:
             ctx.std.process.exit(2, "No hybrid module named " + name)
@@ -82,7 +93,7 @@ def _start(ctx: TaskContext, root: str, compiler: str, host: str, scratch: str, 
         "hybrid_" + name,
         "--target",
         host,
-        root + "/" + _MODULES + "/" + name,
+        _module_dir(root, name),
         "-o",
         out + "/object.o",
         "--interface",
@@ -106,7 +117,7 @@ def _finish(ctx: TaskContext, root: str, scratch: str, name: str, child) -> str:
 def _check_sources(ctx: TaskContext, root: str, compiler: str, modules: list[str]) -> list[str]:
     failed = []
     for name in modules:
-        result = command(ctx, compiler, ["check", root + "/" + _MODULES + "/" + name], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+        result = command(ctx, compiler, ["check", _module_dir(root, name)], root).stdout("piped").stderr("piped").spawn().wait_with_output()
         if not result.status.success:
             ctx.std.io.stdout.write("FAIL check %s\n%s%s" % (name, result.stdout, result.stderr))
             failed.append(name)

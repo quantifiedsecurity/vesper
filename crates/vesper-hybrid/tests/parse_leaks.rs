@@ -17,8 +17,7 @@ fn root() -> PathBuf {
 #[test]
 fn parse_frees_its_allocations() {
     let source =
-        std::fs::read_to_string(root().join("crates/vesper-hybrid/modules/parse/src/lib.ves"))
-            .unwrap();
+        std::fs::read_to_string(root().join("packages/vesper-parse-words/src/lib.ves")).unwrap();
     let _ = binding::parse_words(&source);
     let before = binding::live_allocations();
     for _ in 0..3 {

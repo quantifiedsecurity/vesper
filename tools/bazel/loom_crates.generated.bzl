@@ -430,11 +430,6 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-lean-extract:package"],
         ),
         struct(
-            name = "hybrid_native_backend_package",
-            directory = "modules/native_backend",
-            deps = ["//packages/vesper-codegen-freestanding:package"],
-        ),
-        struct(
             name = "hybrid_optimize_package",
             directory = "modules/optimize",
             deps = ["//packages/vesper-optimize:package"],
@@ -446,15 +441,6 @@ LOOM_CRATES = {
                 "//packages/vesper-check-data:package",
                 "//packages/vesper-check-layout:package",
                 "//packages/vesper-check-pact:package",
-            ],
-        ),
-        struct(
-            name = "hybrid_parse_package",
-            directory = "modules/parse",
-            deps = [
-                "//packages/vesper-ast:package",
-                "//packages/vesper-front:package",
-                "//packages/vesper-std/intern:package",
             ],
         ),
         struct(
@@ -784,7 +770,7 @@ LOOM_CRATES = {
             name = "hybrid_native_package",
             directory = "modules/native",
             deps = [
-                "//crates/vesper-hybrid:hybrid_native_backend_package",
+                "//packages/vesper-native-backend:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],

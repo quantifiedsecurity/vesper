@@ -50,6 +50,12 @@ use vesper::native::export::{LibraryOptions, LibraryStage, compile_source, libra
 const PACKAGE: &str = "packages/vesper-library-ir";
 /// The port libraries of the hybrid build.
 const MODULES: &str = "crates/vesper-hybrid/modules";
+/// The port libraries that live in packages (crates/vesper-hybrid/build.rs
+/// EXTERNAL_MODULES, #6811).
+const EXTERNAL_MODULES: &[&str] = &[
+    "packages/vesper-native-backend",
+    "packages/vesper-parse-words",
+];
 /// Port libraries the test cannot check, and why.
 const UNCHECKED_MODULES: &[(&str, &str)] = &[(
     "driver",
@@ -796,6 +802,7 @@ fn port_package_programs_match_rust() {
                 .then(|| format!("{MODULES}/{}", e.file_name().to_string_lossy()))
         })
         .collect();
+    dirs.extend(EXTERNAL_MODULES.iter().map(|dir| dir.to_string()));
     dirs.sort();
     let mut total = Tally::default();
     let mut covered = 0;

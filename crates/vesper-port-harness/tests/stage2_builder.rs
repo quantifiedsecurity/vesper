@@ -1,7 +1,8 @@
 //! The Stage 2 port builder against `vesper build --lib` (bootstrap switch
 //! slice 3, lane E, #2666): every library a port crate links
 //! (tests/self_host_codegen_export/ports.rs), and every hybrid module
-//! (crates/vesper-hybrid/modules/*, slice 4d, #2902), is built by the Rust compiler
+//! (crates/vesper-hybrid/modules/*, slice 4d, #2902, and the two that moved
+//! to packages, #6811), is built by the Rust compiler
 //! and by `vesper-port-builder.wasm` under the pinned wasmtime CLI, as the
 //! harness builds it, and the test counts, per output, the libraries whose
 //! file is byte-identical, differs, or was declined (with why).
@@ -122,6 +123,13 @@ const HYBRID_CRATE: &str = "vesper-hybrid";
 const HYBRID_MODULES: &str = "modules";
 const HYBRID_BINDINGS: &str = "port";
 const HYBRID_PREFIX: &str = "hybrid_";
+/// The hybrid modules that live in packages (crates/vesper-hybrid/build.rs's
+/// EXTERNAL_MODULES, #6811): module name and package directory, relative to
+/// the hybrid crate. Their bindings are `port/<name>.rs` like the others.
+const HYBRID_EXTERNAL_MODULES: &[(&str, &str)] = &[
+    ("native_backend", "../../packages/vesper-native-backend"),
+    ("parse", "../../packages/vesper-parse-words"),
+];
 const MANIFEST: &str = "Loom.toml";
 /// Why @vesper/port-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
@@ -158,7 +166,17 @@ fn all_ports(repo: &Path) -> Vec<Port> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     dirs.sort();
-    for dir in dirs {
+    let mut modules: Vec<(String, String)> = dirs
+        .into_iter()
+        .map(|dir| (dir.clone(), format!("{HYBRID_MODULES}/{dir}")))
+        .collect();
+    modules.extend(
+        HYBRID_EXTERNAL_MODULES
+            .iter()
+            .map(|(name, package)| (name.to_string(), package.to_string())),
+    );
+    modules.sort();
+    for (dir, package) in modules {
         let library = format!("{HYBRID_PREFIX}{dir}");
         if all.iter().any(|p| p.1 == library) {
             continue;
@@ -167,7 +185,7 @@ fn all_ports(repo: &Path) -> Vec<Port> {
         all.push((
             HYBRID_CRATE,
             leak(library),
-            ports::Source::Path(leak(format!("{HYBRID_MODULES}/{dir}"))),
+            ports::Source::Path(leak(package)),
             None,
             leak(format!("{HYBRID_BINDINGS}/{dir}.rs")),
         ));

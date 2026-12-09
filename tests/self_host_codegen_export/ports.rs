@@ -60,7 +60,7 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-hybrid",
         "hybrid_parse",
-        Source::Path("modules/parse"),
+        Source::Path("../../packages/vesper-parse-words"),
         None,
         "port/parse.rs",
     ),

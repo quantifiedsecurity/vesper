@@ -29,14 +29,14 @@ _HEAVY_LIBRARIES = ["hybrid_driver"]
 # targets" filters it out of what it builds and runs.
 _HYBRID_TESTS_TAG = "hybrid_tests"
 
-def _port_object(name, library, heavy, tags = [], **kwargs):
+def _port_object(name, library, heavy, package, tags = [], **kwargs):
     """One module's object; a heavy one is compiled once, in the exec configuration."""
     compile_name = name + "_exec_build" if heavy else name
     vesper_port_object(
         name = compile_name,
         heavy = heavy,
         library = library,
-        package = ":" + library + "_package",
+        package = package,
         tags = ["manual"] if heavy else [],
         target = VESPER_TARGET,
         **kwargs
@@ -44,14 +44,19 @@ def _port_object(name, library, heavy, tags = [], **kwargs):
     if heavy:
         vesper_exec_object(name = name, src = ":" + compile_name, tags = tags)
 
-def vesper_hybrid(divergent = {}, **kwargs):
+def vesper_hybrid(divergent = {}, external_modules = {}, **kwargs):
     """The hybrid compiler crate in this package.
 
     Every directory of `modules/` with a Loom.toml is a module: library
     `hybrid_<dir>` (`vesper_<library>_<fn>` symbols), package
-    `modules/<dir>`, as build.rs's `modules()` derives them (#1897).
+    `modules/<dir>`, as build.rs's `modules()` derives them (#1897). The
+    modules named by `external_modules` are linked the same way from
+    packages outside the crate (build.rs's EXTERNAL_MODULES, #6811).
 
     Args:
+      external_modules: dict from library name (`hybrid_<dir>`) to the label
+        of its `vesper_package` outside this crate; keep it in step with
+        build.rs's EXTERNAL_MODULES.
       divergent: dict from library name to a struct-like dict
         `{"edit_src": <file>, "edits": {old: new}}` for its divergent object.
       **kwargs: passed to `vesper_crate`.
@@ -62,12 +67,16 @@ def vesper_hybrid(divergent = {}, **kwargs):
     heavy_divergent = []
     for manifest in native.glob(["modules/*/Loom.toml"]):
         package = manifest[:-len("/Loom.toml")]
-        modules["hybrid_" + package[len("modules/"):]] = package
+        modules["hybrid_" + package[len("modules/"):]] = ":hybrid_" + package[len("modules/"):] + "_package"
+    for library, label in external_modules.items():
+        if library in modules:
+            fail("%s is both a directory of modules/ and an external module" % library)
+        modules[library] = label
     for name in divergent:
         if name not in modules:
-            fail("%s names no directory of modules/ with a Loom.toml" % name)
+            fail("%s names no module" % name)
     for library in modules:
-        _port_object(library + "_vesper", library, library in _HEAVY_LIBRARIES)
+        _port_object(library + "_vesper", library, library in _HEAVY_LIBRARIES, modules[library])
         native.filegroup(
             name = library + "_vesper_binding",
             srcs = [":" + library + "_vesper"],
@@ -84,6 +93,7 @@ def vesper_hybrid(divergent = {}, **kwargs):
                 library + "_vesper_divergent",
                 library,
                 library in _HEAVY_LIBRARIES,
+                modules[library],
                 # A heavy divergent object is a second 12 GiB compile that no
                 # test reads, so it builds in the hybrid check, not in "Test all
                 # targets", where it ran an extra ~1000 s (#5905).

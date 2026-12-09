@@ -47,7 +47,7 @@ pub(super) fn enabled(triple: &target_lexicon::Triple) -> bool {
         && triple.binary_format == target_lexicon::BinaryFormat::Elf
 }
 
-// The request tags are shared with modules/native_backend/src/elf.ves.
+// The request tags are shared with packages/vesper-native-backend/src/elf.ves.
 #[repr(u64)]
 enum SymbolType {
     Local = 0,

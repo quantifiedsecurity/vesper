@@ -1,6 +1,6 @@
 //! The checker AST crossing (front-end wiring slice 3, #1910): a Rust
 //! `vesper_core::ast::Module` written as the `ast` section of the
-//! `parse_words` stream (crates/vesper-hybrid/modules/parse/src/lib.ves
+//! `parse_words` stream (packages/vesper-parse-words/src/lib.ves
 //! documents the layout; crates/vesper-hybrid/src/parse_words.rs reads it
 //! back), so a Vesper port can read any module the Rust checker holds, not
 //! only the parse of a source: `read_words` in
