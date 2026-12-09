@@ -25,6 +25,16 @@ use @vesper/json-doc::json::{
 use @vesper/proof-audit::text::{put_io, utf8_valid};
 use @vesper-std/fs::{IoError, kind_file, read_nofollow_limit, symlink_metadata_path};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-collect::{checked_collected};
+use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
+use @vesper/check-lower-input::{checked_complete, post_checks_from_source};
+use @vesper/editor-guard::{GUARD_UNKNOWN, ast_trip, editor_limits, lexical_trip, trip_message};
+use self::classify::{
+    V_PASS, V_UNKNOWN, bind_verdict, derive_verdict, function_names, verdict_is_authority,
+    verdict_message
+};
+use self::report::{DEFAULT_PACKAGE, put_rejection, put_success};
 
 // `CompileLimits::default()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
@@ -562,7 +572,7 @@ fn policy_stage(
 // What `macro_source::parse` makes of the source, as `compile_macros` reads
 // it: the run ends in a rejection, or the source parsed (and the identifier
 // limit held).
-fn parse_stage(check: bool, in source: Slice[u8]) -> PolicyStage {
+fn macro_words(in source: Slice[u8]) -> ChunkSeq[u64] {
     let mut limits: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](9);
     limits.push(MAX_SOURCE_BYTES);
     limits.push(MAX_MACRO_TOKENS);
@@ -573,7 +583,11 @@ fn parse_stage(check: bool, in source: Slice[u8]) -> PolicyStage {
     limits.push(MAX_DEPTH);
     limits.push(MAX_METADATA_BYTES);
     limits.push(STAGE_WORK);
-    let words = macro_source_compiler_rows(in source, in limits.as_slice());
+    macro_source_compiler_rows(in source, in limits.as_slice())
+}
+
+fn parse_stage(check: bool, in source: Slice[u8]) -> PolicyStage {
+    let words = macro_words(in source);
     if words.len() == ERROR_WORDS {
         let code = words.try_get(0).unwrap_or(0);
         let start = words.try_get(1).unwrap_or(NO_SPAN);
@@ -686,9 +700,249 @@ pub fn forge_source(
     }
     match parse_stage(check, in source) {
         PolicyStage::StageStop(run) => run,
-        PolicyStage::StageGo => declined_run(),
+        PolicyStage::StageGo => {
+            // A source with no macro: the rest of `compile_macros` has
+            // nothing to expand.
+            if has_policy || !same_bytes(in package, in DEFAULT_PACKAGE.as_bytes()) {
+                return declined_run();
+            }
+            let words = macro_words(in source);
+            let definitions = words.try_get(HEADER_DEFINITIONS).unwrap_or(1);
+            let invocations = words.try_get(HEADER_INVOCATIONS).unwrap_or(1);
+            if definitions != 0 || invocations != 0 {
+                return declined_run();
+            }
+            zero_macro_run(action, in source)
+        },
     }
 }
+
+// The entries of the parse header that count definitions and invocations.
+const HEADER_DEFINITIONS: u64 = 1;
+const HEADER_INVOCATIONS: u64 = 5;
+// The longest source a zero-macro run answers: the metadata and type budgets
+// of the editor check are not computed, and stay far below their limits
+// for a source this small.
+const ZERO_MACRO_MAX_BYTES: u64 = 8192;
+// The most check errors a zero-macro run writes (the budget of the
+// diagnostics is not computed, and stays far below its limit for these).
+const MAX_ANSWER_DIAGNOSTICS: u64 = 16;
+const STAGE_CHECK: Str = "check";
+const STAGE_RESOURCE: Str = "resource";
+const STAGE_UNSUPPORTED: Str = "unsupported";
+const STAGE_AUTHORITY: Str = "authority";
+
+// What the editor check says of a source.
+enum Found {
+    FoundClean,
+    FoundErrors(u64, ChunkSeq[u8]),
+    FoundUnknown,
+}
+
+fn found_of(count: u64, sink fields: ChunkSeq[u8]) -> Found {
+    if count == 0 {
+        return Found::FoundClean;
+    }
+    if count > MAX_ANSWER_DIAGNOSTICS {
+        return Found::FoundUnknown;
+    }
+    Found::FoundErrors(count, fields)
+}
+
+// The check errors of `text` from the Vesper checker (the front end's, then
+// the post-checks when it is clean).
+fn checked_found(in text: Str) -> Found {
+    match checked_complete(in text) {
+        CheckedFields::Fields(count, fields) => return found_of(count, sink fields),
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return Found::FoundUnknown;
+            }
+        },
+    }
+    match post_checks_from_source(in text) {
+        CheckedFields::Fields(count, fields) => found_of(count, sink fields),
+        CheckedFields::Declined(_) => Found::FoundUnknown,
+    }
+}
+
+// Whether `text` holds `needle`.
+fn has_text(in text: Slice[u8], in needle: Str) -> bool {
+    let n = needle.as_bytes();
+    if text.len() < n.len() {
+        return false;
+    }
+    let last = wrapping_sub(text.len(), n.len());
+    for at in 0..wrapping_add(last, 1) {
+        if same_bytes(in text[at..wrapping_add(at, n.len())], in n) {
+            return true;
+        }
+    }
+    false
+}
+
+// `guard_failure`: a reason about a budget, depth or limit is a resource
+// failure, any other an unsupported one.
+fn guard_stage(in reason: Slice[u8]) -> Str {
+    if has_text(in reason, in "budget")
+        || has_text(in reason, in "depth")
+        || has_text(in reason, in "limit")
+    {
+        return STAGE_RESOURCE;
+    }
+    STAGE_UNSUPPORTED
+}
+
+// The stage of a derive rejection: a mapping error is an `authority` one.
+fn derive_stage(code: u64) -> Str {
+    if verdict_is_authority(code) {
+        return STAGE_AUTHORITY;
+    }
+    STAGE_UNSUPPORTED
+}
+
+// A rejection `check` writes as a line and every action ends with as its
+// error.
+fn reject_with(
+    check: bool,
+    in stage: Str,
+    in message: Slice[u8],
+    in source: Slice[u8],
+    expanded: bool,
+    in fields: Slice[u8],
+    count: u64
+) -> ForgeRun {
+    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if check {
+        put_rejection(inout stdout, in stage, in message, in source, expanded, in fields, count);
+    }
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.extend(in message);
+    ForgeRun { declined: false, stdout: stdout, error: error }
+}
+
+fn reject_plain(
+    check: bool,
+    in stage: Str,
+    in message: Slice[u8],
+    in source: Slice[u8],
+    expanded: bool
+) -> ForgeRun {
+    reject_with(check, in stage, in message, in source, expanded, in "".as_bytes(), 0)
+}
+
+// "semantic check failed (N diagnostics)".
+fn check_failed_message(count: u64) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "semantic check failed (".as_bytes());
+    put_u64(inout message, count);
+    message.extend(in " diagnostics)".as_bytes());
+    message
+}
+
+// The rest of `compile_macros` for a source with no macro, no sugar, the
+// default policy and package: the binding of the source's names, the editor
+// check (guards, then the checker), the derivation of the authority graph.
+fn zero_macro_run(action: u32, in source: Slice[u8]) -> ForgeRun {
+    let check = action == ACTION_CHECK;
+    if source.len() > ZERO_MACRO_MAX_BYTES {
+        return declined_run();
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return declined_run(),
+    };
+    let lowered = lower_source(in text.as_str());
+    // A source the front end finds syntax errors in is not decided here.
+    if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
+        return declined_run();
+    }
+    let bound = bind_verdict(in lowered.ast);
+    if bound == V_UNKNOWN {
+        return declined_run();
+    }
+    if bound != V_PASS {
+        return reject_plain(
+            check,
+            in STAGE_UNSUPPORTED,
+            in verdict_message(bound).as_bytes(),
+            in source,
+            false
+        );
+    }
+    let lexical = lexical_trip(in text.as_str(), editor_limits());
+    if lexical == GUARD_UNKNOWN {
+        return declined_run();
+    }
+    if lexical != 0 {
+        let reason = trip_message(lexical);
+        return reject_plain(
+            check,
+            in guard_stage(in reason.as_bytes()),
+            in reason.as_bytes(),
+            in source,
+            true
+        );
+    }
+    let guarded = ast_trip(in text.as_str(), editor_limits());
+    if guarded == GUARD_UNKNOWN {
+        return declined_run();
+    }
+    if guarded != 0 {
+        let reason = trip_message(guarded);
+        return reject_plain(
+            check,
+            in guard_stage(in reason.as_bytes()),
+            in reason.as_bytes(),
+            in source,
+            true
+        );
+    }
+    match checked_found(in text.as_str()) {
+        Found::FoundUnknown => return declined_run(),
+        Found::FoundErrors(count, fields) => {
+            let message = check_failed_message(count);
+            return reject_with(
+                check,
+                in STAGE_CHECK,
+                in message.as_slice(),
+                in source,
+                true,
+                in fields.as_slice(),
+                count
+            );
+        },
+        Found::FoundClean => {},
+    }
+    let world = checked_collected(in text.as_str());
+    let derived = derive_verdict(in lowered.ast, in world);
+    if derived == V_UNKNOWN {
+        return declined_run();
+    }
+    if derived != V_PASS {
+        return reject_plain(
+            check,
+            in derive_stage(derived),
+            in verdict_message(derived).as_bytes(),
+            in source,
+            false
+        );
+    }
+    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if action == ACTION_CHECK {
+        let names = function_names(in lowered.ast);
+        put_success(inout stdout, in source, in names.as_slice());
+    } else if action == ACTION_EXPAND || action == ACTION_MIGRATE {
+        stdout.extend(in source);
+    } else {
+        // `lean` extracts the program: a later slice.
+        return declined_run();
+    }
+    ForgeRun { declined: false, stdout: stdout, error: ChunkSeq::new[u8]() }
+}
+
+const ACTION_EXPAND: u32 = 1;
+const ACTION_MIGRATE: u32 = 3;
 
 const ACTION_CHECK: u32 = 0;
 

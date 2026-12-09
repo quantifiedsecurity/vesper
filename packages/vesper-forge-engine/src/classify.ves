@@ -1,0 +1,1221 @@
+// `vesper forge` of a source with no macro, no sugar and the default policy
+// (#6623, slice 2): the stages of `compile_macros` after the macro parse,
+// decided on the module's AST and the checker's collected world instead of
+// running Rust's frontend.
+//
+//   `bind_verdict`   `authority::bind_source`: reserved and duplicate names;
+//   `derive_verdict` `authority::derive_expanded` over the checked module:
+//                    `compare_mapping` against the collected world, then
+//                    `ast_walk` in the profile that refuses closures,
+//                    handlers, `?` and non-static calls.
+//
+// A verdict is `V_PASS`, a rejection (the message and stage of the code), or
+// `V_UNKNOWN`: the source needs a decision this port does not make, and the
+// caller declines it. A rejection is only ever answered when every earlier
+// check of Rust's order is known to pass.
+use @vesper/ast::{
+    AdtNode, Ast, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode,
+    ItemNode, ParamNode, PatNode, StmtNode, TypeNode, VariantNode, ClauseNode, ArgNode, expr_at,
+    list_at, list_len, none, pat_at, type_at
+};
+use @vesper/check-collect::{Collected, Table, key_text, name_text, sorted_keys};
+use @vesper-std/arena::{idx_from_raw};
+
+// ----------------------------------------------------------------- verdicts
+
+pub const V_PASS: u64 = 0;
+pub const V_UNKNOWN: u64 = 1;
+// `bind_source` (stage `unsupported`).
+pub const V_RESERVED_DEFINITION: u64 = 2;
+pub const V_DUPLICATE_DEFINITION: u64 = 3;
+pub const V_DUPLICATE_OR_RESERVED_TYPE: u64 = 4;
+pub const V_RESERVED_EFFECT: u64 = 5;
+// `derive` (stage `unsupported`).
+pub const V_GENERIC_DATA_CONTEXT: u64 = 6;
+pub const V_GENERIC_OR_MISSING_BODY: u64 = 7;
+pub const V_HIGHER_ORDER_TYPE: u64 = 8;
+pub const V_ROW_TYPE: u64 = 9;
+pub const V_UNRESOLVED_TYPE: u64 = 10;
+pub const V_OPEN_EFFECT_ROW: u64 = 11;
+pub const V_NON_STATIC_CALL: u64 = 12;
+pub const V_TRY: u64 = 13;
+pub const V_CLOSURE: u64 = 14;
+pub const V_HANDLER: u64 = 15;
+pub const V_OPERATION_LOCAL_GENERIC: u64 = 16;
+// `derive` (stage `authority`).
+pub const V_FUNCTION_MAPPING: u64 = 17;
+pub const V_TYPE_MAPPING: u64 = 18;
+pub const V_EFFECT_MAPPING: u64 = 19;
+
+// The `AuthorityFailure` text of a rejection.
+pub fn verdict_message(code: u64) -> Str {
+    match code {
+        V_RESERVED_DEFINITION => "reserved_definition",
+        V_DUPLICATE_DEFINITION => "duplicate_definition",
+        V_DUPLICATE_OR_RESERVED_TYPE => "duplicate_or_reserved_type",
+        V_RESERVED_EFFECT => "reserved_effect",
+        V_GENERIC_DATA_CONTEXT => "generic_data_context",
+        V_GENERIC_OR_MISSING_BODY => "generic_or_missing_function_body",
+        V_HIGHER_ORDER_TYPE => "higher_order_type",
+        V_ROW_TYPE => "row_type",
+        V_UNRESOLVED_TYPE => "unresolved_type",
+        V_OPEN_EFFECT_ROW => "open_effect_row",
+        V_NON_STATIC_CALL => "non_static_call_syntax",
+        V_TRY => "try_authority_not_supported",
+        V_CLOSURE => "closure_authority_not_supported",
+        V_HANDLER => "handler_authority_not_supported",
+        V_OPERATION_LOCAL_GENERIC => "operation_local_generic_context",
+        V_FUNCTION_MAPPING => "checked_function_mapping",
+        V_TYPE_MAPPING => "checked_type_mapping",
+        _ => "checked_effect_mapping",
+    }
+}
+
+// Whether the rejection is a `Mapping` error of the derive (stage
+// `authority`) rather than an `Unsupported` one (stage `unsupported`).
+pub fn verdict_is_authority(code: u64) -> bool {
+    code == V_FUNCTION_MAPPING || code == V_TYPE_MAPPING || code == V_EFFECT_MAPPING
+}
+
+// ------------------------------------------------------------------- limits
+
+// `AuthorityLimits::default()`.
+const MAX_DEFINITIONS: u64 = 512;
+const MAX_DEPTH: u64 = 48;
+// Definitions `bind_source` adds beyond the source's: the builtin five.
+const BUILTIN_DEFINITIONS: u64 = 5;
+// A source whose derive budgets this port bounds without Rust's types: the
+// AST nodes, bindings and branches the walk counts must stay below these, so
+// that the lowering, scope and type allowances of `derive_inner` (which scale
+// with them) fit the authority budgets whatever the types print as.
+const MAX_WALK_NODES: u64 = 120;
+const MAX_WALK_BINDINGS: u64 = 40;
+const MAX_WALK_ALLOWANCE: u64 = 2400;
+const MAX_WALK_NAME_BYTES: u64 = 64;
+const ALLOWANCE_NODE_FACTOR: u64 = 16;
+const ALLOWANCE_BRANCH_FACTOR: u64 = 8;
+const ALLOWANCE_FUNCTION_FACTOR: u64 = 8;
+
+// ------------------------------------------------------------ AST accessors
+
+// `ItemNode` kinds.
+const ITEM_ADT: u8 = 1;
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
+// `ExprNode` kinds (the header of @vesper/ast).
+const X_LITERAL: u8 = 1;
+const X_NAME: u8 = 2;
+const X_TUPLE: u8 = 3;
+const X_STRUCT: u8 = 4;
+const X_BLOCK: u8 = 5;
+const X_CALL: u8 = 6;
+const X_FIELD: u8 = 7;
+const X_INDEX: u8 = 8;
+const X_TRY: u8 = 9;
+const X_UNARY: u8 = 10;
+const X_BINARY: u8 = 11;
+const X_ASSIGN: u8 = 12;
+const X_IF: u8 = 13;
+const X_MATCH: u8 = 14;
+const X_CLOSURE: u8 = 15;
+const X_HANDLE: u8 = 16;
+const X_LOOP: u8 = 17;
+const X_FOR: u8 = 18;
+const X_RANGE: u8 = 19;
+const X_BREAK: u8 = 20;
+const X_RETURN: u8 = 21;
+const X_CONTINUE: u8 = 22;
+// `PatNode` kinds.
+const P_BIND: u8 = 2;
+const P_TUPLE: u8 = 4;
+const P_CONSTRUCTOR: u8 = 5;
+// `TypeNode` kinds.
+const T_NAMED: u8 = 1;
+const T_TUPLE: u8 = 2;
+const T_FUNCTION: u8 = 3;
+const T_ROW: u8 = 4;
+const T_INFER: u8 = 5;
+// `StmtNode` kinds.
+const S_LET: u8 = 1;
+// Words per element of a list of pairs, and the second word.
+const PAIR_WORDS: u64 = 2;
+const PAIR_SECOND: u64 = 1;
+// The unit a stack entry occupies: the expression and its depth.
+const FRAME_WORDS: u64 = 2;
+
+fn item_node(in a: Ast, i: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
+}
+
+fn adt_node(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: none(),
+            variants: none(),
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn variant_node(in a: Ast, i: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: none(), fields: none(), named: false }
+    )
+}
+
+fn field_node(in a: Ast, i: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 }
+    )
+}
+
+fn fn_node(in a: Ast, i: u32) -> FnNode {
+    a.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: none(),
+            params: none(),
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn param_node(in a: Ast, i: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](i),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: none(),
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
+    a.effect_decls.get_or(
+        idx_from_raw[EffectDeclNode](i),
+        EffectDeclNode {
+            name: none(),
+            linear: false,
+            generics: none(),
+            ops: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn effects_node(in a: Ast, i: u32) -> EffectsNode {
+    a.effects.get_or(idx_from_raw[EffectsNode](i), EffectsNode { instances: none(), tail: none() })
+}
+
+fn effect_node(in a: Ast, i: u32) -> EffectNode {
+    a.effect_nodes.get_or(
+        idx_from_raw[EffectNode](i),
+        EffectNode { label: none(), name: none(), args: none() }
+    )
+}
+
+fn stmt_node(in a: Ast, i: u32) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](i),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn arg_node(in a: Ast, i: u32) -> ArgNode {
+    a.args.get_or(
+        idx_from_raw[ArgNode](i),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: none() }
+    )
+}
+
+fn clause_node(in a: Ast, i: u32) -> ClauseNode {
+    a.clauses.get_or(
+        idx_from_raw[ClauseNode](i),
+        ClauseNode { name: none(), pats: none(), body: none() }
+    )
+}
+
+// The length of a list that may be absent.
+fn count_of(in a: Ast, list: u32) -> u64 {
+    if list == none() {
+        return 0;
+    }
+    list_len(in a, list)
+}
+
+// Whether the name symbol spells `text`.
+fn name_is(in a: Ast, sym: u32, in text: Str) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let t = name_text(in a, sym);
+    same_bytes(in t.as_bytes(), in text.as_bytes())
+}
+
+fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Byte order of two texts (a `String` key order).
+fn bytes_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    let n = if x.len() < y.len() { x.len() } else { y.len() };
+    for i in 0..n {
+        let p = x.try_get(i).unwrap_or(0);
+        let q = y.try_get(i).unwrap_or(0);
+        if p != q {
+            return p < q;
+        }
+    }
+    x.len() < y.len()
+}
+
+// Whether the symbol is among `set`.
+fn has_sym(in set: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..set.len() {
+        if set.try_get(i).unwrap_or(none()) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+// ----------------------------------------------------------------- reserved
+
+// `reserved` of src/forge_frontend/authority.rs: the builtin type names,
+// `Fail` and the wrapping intrinsics.
+fn reserved(in a: Ast, sym: u32) -> bool {
+    let t = name_text(in a, sym);
+    let b = t.as_bytes();
+    same_bytes(in b, in "u8".as_bytes())
+        || same_bytes(in b, in "u32".as_bytes())
+        || same_bytes(in b, in "u64".as_bytes())
+        || same_bytes(in b, in "i64".as_bytes())
+        || same_bytes(in b, in "f64".as_bytes())
+        || same_bytes(in b, in "bool".as_bytes())
+        || same_bytes(in b, in "Unit".as_bytes())
+        || same_bytes(in b, in "Never".as_bytes())
+        || same_bytes(in b, in "String".as_bytes())
+        || same_bytes(in b, in "Fail".as_bytes())
+        || builtin_adt(in b)
+        || is_wrapping(in b)
+}
+
+// The `Option`, `Result`, `RuntimeError` and `ArithOverflow` types `derive`
+// leaves out of the user's types.
+fn builtin_adt(in text: Slice[u8]) -> bool {
+    same_bytes(in text, in "Option".as_bytes())
+        || same_bytes(in text, in "Result".as_bytes())
+        || same_bytes(in text, in "RuntimeError".as_bytes())
+        || same_bytes(in text, in "ArithOverflow".as_bytes())
+}
+
+// The source's declarations, in source order.
+struct Decls {
+    fns: ChunkSeq[u32],
+    adts: ChunkSeq[u32],
+    effects: ChunkSeq[u32],
+}
+
+fn declarations(in a: Ast) -> Decls {
+    let mut d = Decls {
+        fns: ChunkSeq::new[u32](),
+        adts: ChunkSeq::new[u32](),
+        effects: ChunkSeq::new[u32](),
+    };
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind == ITEM_FUNCTION {
+            d.fns.push(item.node);
+        } else if item.kind == ITEM_ADT {
+            d.adts.push(item.node);
+        } else if item.kind == ITEM_EFFECT {
+            d.effects.push(item.node);
+        }
+    }
+    d
+}
+
+// `bind_source`: the first refusal of the registration, in Rust's order.
+pub fn bind_verdict(in a: Ast) -> u64 {
+    if a.m_model_uses.len() != 0 || a.m_bounds.len() != 0 || a.m_uses.len() != 0 {
+        return V_UNKNOWN;
+    }
+    let d = declarations(in a);
+    if wrapping_add(wrapping_add(d.fns.len(), d.adts.len()), d.effects.len()) != a.m_items.len() {
+        return V_UNKNOWN;
+    }
+    // The functions are listed twice (the inventory and the support items).
+    let mut listed = wrapping_add(wrapping_mul(d.fns.len(), 2), d.adts.len());
+    listed = wrapping_add(listed, d.effects.len());
+    if listed > MAX_DEFINITIONS {
+        return V_UNKNOWN;
+    }
+    // Functions first: reserved names and duplicates.
+    let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..d.fns.len() {
+        let f = fn_node(in a, d.fns.try_get(i).unwrap_or(none()));
+        if reserved(in a, f.name) {
+            return V_RESERVED_DEFINITION;
+        }
+        if has_sym(in defs, f.name) {
+            return V_DUPLICATE_DEFINITION;
+        }
+        defs.push(f.name);
+    }
+    // Then the support items in source order.
+    let mut adts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind == ITEM_ADT {
+            let adt = adt_node(in a, item.node);
+            if reserved(in a, adt.name)
+                || has_sym(in defs, adt.name)
+                || has_sym(in adts, adt.name)
+            {
+                return V_DUPLICATE_OR_RESERVED_TYPE;
+            }
+            adts.push(adt.name);
+        } else if item.kind == ITEM_EFFECT {
+            let e = effect_decl_node(in a, item.node);
+            if reserved(in a, e.name) || has_sym(in adts, e.name) {
+                return V_RESERVED_EFFECT;
+            }
+            if has_sym(in defs, e.name) {
+                return V_DUPLICATE_DEFINITION;
+            }
+            defs.push(e.name);
+            // The operations are `Effect::op` definitions: duplicates only
+            // among themselves, since no other definition has a `::`.
+            let ops = count_of(in a, e.ops);
+            for x in 0..ops {
+                let opx = fn_node(in a, list_at(in a, e.ops, x));
+                for y in 0..x {
+                    let opy = fn_node(in a, list_at(in a, e.ops, y));
+                    if opx.name == opy.name {
+                        return V_DUPLICATE_DEFINITION;
+                    }
+                }
+            }
+        }
+    }
+    if wrapping_add(defs.len(), BUILTIN_DEFINITIONS) > MAX_DEFINITIONS {
+        return V_UNKNOWN;
+    }
+    V_PASS
+}
+
+// ------------------------------------------------------------------ the walk
+
+// The counts of `Budget` the walk keeps, and what it could not decide.
+struct Walk {
+    nodes: u64,
+    bindings: u64,
+    branches: u64,
+    longest_name: u64,
+    // The source needs a decision the walk does not make (a name that may be
+    // a function value, a function-typed annotation, a callee it does not
+    // know): the derive passes only if none of it matters, so the caller
+    // declines.
+    unsure: bool,
+}
+
+fn note_name(in a: Ast, inout w: Walk, sym: u32) {
+    if sym == none() {
+        return;
+    }
+    let t = name_text(in a, sym);
+    if t.len() > w.longest_name {
+        w.longest_name = t.len();
+    }
+}
+
+// `effect_walk` over the effects `row` (absent is empty) in the closed
+// profile: the refusal code or 0.
+fn effects_closed(in a: Ast, row: u32, inout w: Walk, depth: u64) -> u64 {
+    let mut instances = none();
+    let mut tail = none();
+    if row != none() {
+        let r = effects_node(in a, row);
+        instances = r.instances;
+        tail = r.tail;
+    }
+    if tail != none() {
+        return V_OPEN_EFFECT_ROW;
+    }
+    w.nodes = wrapping_add(w.nodes, 1);
+    for i in 0..count_of(in a, instances) {
+        let e = effect_node(in a, list_at(in a, instances, i));
+        note_name(in a, inout w, e.name);
+        for j in 0..count_of(in a, e.args) {
+            let code = type_closed(in a, list_at(in a, e.args, j), inout w, wrapping_add(depth, 1));
+            if code != 0 {
+                return code;
+            }
+        }
+    }
+    0
+}
+
+// `type_walk` with `closed` set: the refusal code or 0.
+fn type_closed(in a: Ast, t: u32, inout w: Walk, depth: u64) -> u64 {
+    if depth > MAX_DEPTH {
+        w.unsure = true;
+        return 0;
+    }
+    let n = type_at(in a, t);
+    if n.kind == T_NAMED {
+        note_name(in a, inout w, n.a);
+        for i in 0..count_of(in a, n.b) {
+            let code = type_closed(in a, list_at(in a, n.b, i), inout w, wrapping_add(depth, 1));
+            if code != 0 {
+                return code;
+            }
+        }
+    } else if n.kind == T_TUPLE {
+        for i in 0..count_of(in a, n.a) {
+            let code = type_closed(in a, list_at(in a, n.a, i), inout w, wrapping_add(depth, 1));
+            if code != 0 {
+                return code;
+            }
+        }
+    } else if n.kind == T_FUNCTION {
+        return V_HIGHER_ORDER_TYPE;
+    } else if n.kind == T_ROW {
+        return V_ROW_TYPE;
+    } else if n.kind == T_INFER {
+        return V_UNRESOLVED_TYPE;
+    }
+    0
+}
+
+// Whether the type holds a function or row type (a value of it is not a
+// callee the derive exempts).
+fn type_has_function(in a: Ast, t: u32, depth: u64) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    let n = type_at(in a, t);
+    if n.kind == T_FUNCTION || n.kind == T_ROW {
+        return true;
+    }
+    if n.kind == T_NAMED {
+        for i in 0..count_of(in a, n.b) {
+            if type_has_function(in a, list_at(in a, n.b, i), wrapping_add(depth, 1)) {
+                return true;
+            }
+        }
+    } else if n.kind == T_TUPLE {
+        for i in 0..count_of(in a, n.a) {
+            if type_has_function(in a, list_at(in a, n.a, i), wrapping_add(depth, 1)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `pattern_walk`: the nodes and bindings it counts.
+fn pattern_walk(in a: Ast, p: u32, inout w: Walk, depth: u64) {
+    if depth > MAX_DEPTH {
+        w.unsure = true;
+        return;
+    }
+    w.nodes = wrapping_add(w.nodes, 1);
+    let n = pat_at(in a, p);
+    if n.kind == P_BIND {
+        w.bindings = wrapping_add(w.bindings, 1);
+        note_name(in a, inout w, n.a);
+    } else if n.kind == P_TUPLE {
+        for i in 0..count_of(in a, n.a) {
+            pattern_walk(in a, list_at(in a, n.a, i), inout w, wrapping_add(depth, 1));
+        }
+    } else if n.kind == P_CONSTRUCTOR {
+        note_name(in a, inout w, n.a);
+        let words = count_of(in a, n.b);
+        let mut k: u64 = 0;
+        loop {
+            if k >= words {
+                break;
+            }
+            pattern_walk(
+                in a,
+                list_at(in a, n.b, wrapping_add(k, PAIR_SECOND)),
+                inout w,
+                wrapping_add(depth, 1)
+            );
+            k = wrapping_add(k, PAIR_WORDS);
+        }
+    }
+}
+
+// What the names of the module let an expression be.
+struct Names {
+    // Functions, types, variants and effect operations the source declares
+    // (as symbols), and the names every pattern and parameter binds.
+    fns: ChunkSeq[u32],
+    adts: ChunkSeq[u32],
+    variants: ChunkSeq[u32],
+    effects: ChunkSeq[u32],
+    ops: ChunkSeq[u32],
+    bound: ChunkSeq[u32],
+    // A closure appears somewhere.
+    closure: bool,
+}
+
+fn names_new() -> Names {
+    Names {
+        fns: ChunkSeq::new[u32](),
+        adts: ChunkSeq::new[u32](),
+        variants: ChunkSeq::new[u32](),
+        effects: ChunkSeq::new[u32](),
+        ops: ChunkSeq::new[u32](),
+        bound: ChunkSeq::new[u32](),
+        closure: false,
+    }
+}
+
+// The names a pattern binds.
+fn bind_pattern(in a: Ast, p: u32, inout names: Names, depth: u64) {
+    if depth > MAX_DEPTH || p == none() {
+        return;
+    }
+    let n = pat_at(in a, p);
+    if n.kind == P_BIND {
+        names.bound.push(n.a);
+    } else if n.kind == P_TUPLE {
+        for i in 0..count_of(in a, n.a) {
+            bind_pattern(in a, list_at(in a, n.a, i), inout names, wrapping_add(depth, 1));
+        }
+    } else if n.kind == P_CONSTRUCTOR {
+        let words = count_of(in a, n.b);
+        let mut k: u64 = 0;
+        loop {
+            if k >= words {
+                break;
+            }
+            bind_pattern(
+                in a,
+                list_at(in a, n.b, wrapping_add(k, PAIR_SECOND)),
+                inout names,
+                wrapping_add(depth, 1)
+            );
+            k = wrapping_add(k, PAIR_WORDS);
+        }
+    }
+}
+
+// Every expression of a body, in any order, to find the closures and the
+// names bound anywhere.
+fn scan_body(in a: Ast, body: u32, inout names: Names) {
+    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    stack.push(body);
+    loop {
+        let top = match stack.pop() {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        if top == none() {
+            continue;
+        }
+        let e = expr_at(in a, top);
+        if e.kind == X_TUPLE {
+            for i in 0..count_of(in a, e.a) {
+                stack.push(list_at(in a, e.a, i));
+            }
+        } else if e.kind == X_STRUCT {
+            let words = count_of(in a, e.b);
+            let mut k: u64 = 0;
+            loop {
+                if k >= words {
+                    break;
+                }
+                stack.push(list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)));
+                k = wrapping_add(k, PAIR_WORDS);
+            }
+        } else if e.kind == X_BLOCK {
+            for i in 0..count_of(in a, e.a) {
+                let s = stmt_node(in a, list_at(in a, e.a, i));
+                if s.kind == S_LET {
+                    bind_pattern(in a, s.pat, inout names, 0);
+                }
+                stack.push(s.value);
+            }
+            stack.push(e.b);
+        } else if e.kind == X_CALL {
+            stack.push(e.a);
+            for i in 0..count_of(in a, e.c) {
+                stack.push(arg_node(in a, list_at(in a, e.c, i)).expr);
+            }
+        } else if e.kind == X_FIELD || e.kind == X_TRY {
+            stack.push(e.a);
+        } else if e.kind == X_UNARY {
+            stack.push(e.b);
+        } else if e.kind == X_INDEX {
+            stack.push(e.a);
+            stack.push(e.b);
+        } else if e.kind == X_BINARY || e.kind == X_ASSIGN {
+            stack.push(e.b);
+            stack.push(e.c);
+        } else if e.kind == X_IF {
+            stack.push(e.a);
+            stack.push(e.b);
+            stack.push(e.c);
+        } else if e.kind == X_MATCH {
+            stack.push(e.a);
+            let words = count_of(in a, e.b);
+            let mut k: u64 = 0;
+            loop {
+                if k >= words {
+                    break;
+                }
+                bind_pattern(in a, list_at(in a, e.b, k), inout names, 0);
+                stack.push(list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)));
+                k = wrapping_add(k, PAIR_WORDS);
+            }
+        } else if e.kind == X_CLOSURE {
+            names.closure = true;
+        } else if e.kind == X_HANDLE {
+            bind_pattern(in a, e.b, inout names, 0);
+            stack.push(e.c);
+            stack.push(e.d);
+            for i in 0..count_of(in a, e.e) {
+                let c = clause_node(in a, list_at(in a, e.e, i));
+                for j in 0..count_of(in a, c.pats) {
+                    bind_pattern(in a, list_at(in a, c.pats, j), inout names, 0);
+                }
+                stack.push(c.body);
+            }
+        } else if e.kind == X_LOOP {
+            stack.push(e.a);
+        } else if e.kind == X_FOR {
+            bind_pattern(in a, e.a, inout names, 0);
+            stack.push(e.b);
+            stack.push(e.c);
+        } else if e.kind == X_RANGE {
+            stack.push(e.a);
+            stack.push(e.b);
+        } else if e.kind == X_BREAK || e.kind == X_RETURN {
+            stack.push(e.a);
+        }
+    }
+}
+
+// The declared names and the bound names of the module.
+fn module_names(in a: Ast, in d: Decls) -> Names {
+    let mut names = names_new();
+    for i in 0..d.fns.len() {
+        let f = fn_node(in a, d.fns.try_get(i).unwrap_or(none()));
+        names.fns.push(f.name);
+        for j in 0..count_of(in a, f.params) {
+            names.bound.push(param_node(in a, list_at(in a, f.params, j)).name);
+        }
+        scan_body(in a, f.body, inout names);
+    }
+    for i in 0..d.adts.len() {
+        let adt = adt_node(in a, d.adts.try_get(i).unwrap_or(none()));
+        names.adts.push(adt.name);
+        for v in 0..count_of(in a, adt.variants) {
+            names.variants.push(variant_node(in a, list_at(in a, adt.variants, v)).name);
+        }
+    }
+    for i in 0..d.effects.len() {
+        let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
+        names.effects.push(e.name);
+    }
+    names
+}
+
+// Whether the text is `head::tail` with both halves among the declared
+// names `heads` and `tails`.
+fn qualified_in(
+    in text: Slice[u8],
+    in a: Ast,
+    in heads: ChunkSeq[u32],
+    in tails: ChunkSeq[u32]
+) -> bool {
+    let mut at: u64 = 0;
+    let mut found = false;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(0) == COLON
+            && text.try_get(wrapping_add(i, 1)).unwrap_or(0) == COLON
+        {
+            at = i;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return false;
+    }
+    let head = text[0..at];
+    let tail = text[wrapping_add(at, 2)..text.len()];
+    let mut head_ok = false;
+    for i in 0..heads.len() {
+        let h = name_text(in a, heads.try_get(i).unwrap_or(none()));
+        if same_bytes(in h.as_bytes(), in head) {
+            head_ok = true;
+        }
+    }
+    if !head_ok {
+        return false;
+    }
+    for i in 0..tails.len() {
+        let t = name_text(in a, tails.try_get(i).unwrap_or(none()));
+        if same_bytes(in t.as_bytes(), in tail) {
+            return true;
+        }
+    }
+    false
+}
+
+const COLON: u8 = 58;
+
+fn text_in(in a: Ast, in set: ChunkSeq[u32], in text: Slice[u8]) -> bool {
+    for i in 0..set.len() {
+        let t = name_text(in a, set.try_get(i).unwrap_or(none()));
+        if same_bytes(in t.as_bytes(), in text) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_constructor_name(in text: Slice[u8]) -> bool {
+    same_bytes(in text, in "Some".as_bytes())
+        || same_bytes(in text, in "Ok".as_bytes())
+        || same_bytes(in text, in "Err".as_bytes())
+}
+
+fn is_wrapping(in text: Slice[u8]) -> bool {
+    same_bytes(in text, in "wrapping_add".as_bytes())
+        || same_bytes(in text, in "wrapping_sub".as_bytes())
+        || same_bytes(in text, in "wrapping_mul".as_bytes())
+}
+
+// Whether the call of `callee` is one the IR phase of `derive` accepts
+// without a graph edge to look up: a declared function, a wrapping
+// intrinsic, a constructor, or an operation of a declared effect.
+fn known_callee(in a: Ast, in names: Names, in text: Slice[u8], in d: Decls) -> bool {
+    if text_in(in a, in names.fns, in text)
+        || text_in(in a, in names.adts, in text)
+        || text_in(in a, in names.variants, in text)
+        || is_wrapping(in text)
+        || is_constructor_name(in text)
+    {
+        return true;
+    }
+    if qualified_in(in text, in a, in names.adts, in names.variants) {
+        return true;
+    }
+    // `Effect::op` of a declared effect.
+    for i in 0..d.effects.len() {
+        let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
+        let head = name_text(in a, e.name);
+        let mut full = String::new();
+        full.push_str(in head.as_str());
+        full.push_str(in "::");
+        for x in 0..count_of(in a, e.ops) {
+            let op = fn_node(in a, list_at(in a, e.ops, x));
+            let mut candidate = String::new();
+            candidate.push_str(in full.as_str());
+            candidate.push_str(in name_text(in a, op.name).as_str());
+            if same_bytes(in candidate.as_bytes(), in text) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a name used as a value is a variable, a unit variant or a
+// qualified one (so not a function value).
+fn known_value(in a: Ast, in names: Names, in text: Slice[u8]) -> bool {
+    if text_in(in a, in names.bound, in text)
+        || text_in(in a, in names.variants, in text)
+        || same_bytes(in text, in "None".as_bytes())
+    {
+        return true;
+    }
+    qualified_in(in text, in a, in names.adts, in names.variants)
+}
+
+// `ast_walk` of one function in the closed profile: the refusal code or 0;
+// the counts and `unsure` go to `w`.
+fn walk_function(in a: Ast, f: FnNode, in names: Names, in d: Decls, inout w: Walk) -> u64 {
+    if count_of(in a, f.generics) != 0 || f.body == none() {
+        return V_GENERIC_OR_MISSING_BODY;
+    }
+    w.bindings = wrapping_add(w.bindings, count_of(in a, f.params));
+    for i in 0..count_of(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        note_name(in a, inout w, p.name);
+        let code = type_closed(in a, p.ty, inout w, 0);
+        if code != 0 {
+            return code;
+        }
+    }
+    let code = type_closed(in a, f.result, inout w, 0);
+    if code != 0 {
+        return code;
+    }
+    let code = effects_closed(in a, f.effects, inout w, 0);
+    if code != 0 {
+        return code;
+    }
+    // The stack holds an expression and its depth, last in first out.
+    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    stack.push(widen_u64(f.body));
+    stack.push(0);
+    let mut callees: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    loop {
+        let depth = match stack.pop() {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        let index = wrapping_u32(match stack.pop() {
+            Option::Some(v) => v,
+            Option::None => break,
+        });
+        if index == none() {
+            continue;
+        }
+        if depth > MAX_DEPTH {
+            w.unsure = true;
+            return 0;
+        }
+        w.nodes = wrapping_add(w.nodes, 1);
+        let next = wrapping_add(depth, 1);
+        let e = expr_at(in a, index);
+        if e.kind == X_NAME {
+            if !has_sym(in callees, index) {
+                note_name(in a, inout w, e.a);
+                let t = name_text(in a, e.a);
+                if !known_value(in a, in names, in t.as_bytes()) {
+                    w.unsure = true;
+                }
+            }
+        } else if e.kind == X_TUPLE {
+            for i in 0..count_of(in a, e.a) {
+                push_frame(inout stack, list_at(in a, e.a, i), next);
+            }
+        } else if e.kind == X_STRUCT {
+            let words = count_of(in a, e.b);
+            let mut k: u64 = 0;
+            loop {
+                if k >= words {
+                    break;
+                }
+                push_frame(inout stack, list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)), next);
+                k = wrapping_add(k, PAIR_WORDS);
+            }
+        } else if e.kind == X_BLOCK {
+            for i in 0..count_of(in a, e.a) {
+                let s = stmt_node(in a, list_at(in a, e.a, i));
+                if s.kind == S_LET {
+                    if type_has_function(in a, s.ty, 0) {
+                        w.unsure = true;
+                    }
+                    pattern_walk(in a, s.pat, inout w, next);
+                }
+                push_frame(inout stack, s.value, next);
+            }
+            push_frame(inout stack, e.b, next);
+        } else if e.kind == X_CALL {
+            let callee = expr_at(in a, e.a);
+            if callee.kind != X_NAME {
+                return V_NON_STATIC_CALL;
+            }
+            callees.push(e.a);
+            let callee_text = name_text(in a, callee.a);
+            note_name(in a, inout w, callee.a);
+            if !known_callee(in a, in names, in callee_text.as_bytes(), in d) {
+                w.unsure = true;
+            }
+            push_frame(inout stack, e.a, next);
+            for i in 0..count_of(in a, e.b) {
+                let code = type_closed(in a, list_at(in a, e.b, i), inout w, next);
+                if code != 0 {
+                    return code;
+                }
+            }
+            for i in 0..count_of(in a, e.c) {
+                push_frame(inout stack, arg_node(in a, list_at(in a, e.c, i)).expr, next);
+            }
+        } else if e.kind == X_FIELD {
+            push_frame(inout stack, e.a, next);
+        } else if e.kind == X_UNARY {
+            push_frame(inout stack, e.b, next);
+        } else if e.kind == X_TRY {
+            return V_TRY;
+        } else if e.kind == X_INDEX {
+            push_frame(inout stack, e.a, next);
+            push_frame(inout stack, e.b, next);
+        } else if e.kind == X_BINARY || e.kind == X_ASSIGN {
+            push_frame(inout stack, e.b, next);
+            push_frame(inout stack, e.c, next);
+        } else if e.kind == X_IF {
+            w.branches = wrapping_add(w.branches, 1);
+            push_frame(inout stack, e.a, next);
+            push_frame(inout stack, e.b, next);
+            push_frame(inout stack, e.c, next);
+        } else if e.kind == X_MATCH {
+            w.branches = wrapping_add(w.branches, count_of(in a, e.b) / PAIR_WORDS);
+            push_frame(inout stack, e.a, next);
+            let words = count_of(in a, e.b);
+            let mut k: u64 = 0;
+            loop {
+                if k >= words {
+                    break;
+                }
+                pattern_walk(in a, list_at(in a, e.b, k), inout w, next);
+                push_frame(inout stack, list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)), next);
+                k = wrapping_add(k, PAIR_WORDS);
+            }
+        } else if e.kind == X_LOOP {
+            w.branches = wrapping_add(w.branches, 1);
+            push_frame(inout stack, e.a, next);
+        } else if e.kind == X_FOR {
+            pattern_walk(in a, e.a, inout w, next);
+            w.branches = wrapping_add(w.branches, 1);
+            push_frame(inout stack, e.b, next);
+            push_frame(inout stack, e.c, next);
+        } else if e.kind == X_RANGE {
+            push_frame(inout stack, e.a, next);
+            push_frame(inout stack, e.b, next);
+        } else if e.kind == X_BREAK || e.kind == X_RETURN {
+            push_frame(inout stack, e.a, next);
+        } else if e.kind == X_CLOSURE {
+            return V_CLOSURE;
+        } else if e.kind == X_HANDLE {
+            return V_HANDLER;
+        } else if e.kind != X_LITERAL && e.kind != X_CONTINUE {
+            w.unsure = true;
+            return 0;
+        }
+    }
+    0
+}
+
+// Pushes an expression (an absent one is skipped) and its depth.
+fn push_frame(inout stack: ChunkSeq[u64], e: u32, depth: u64) {
+    if e == none() {
+        return;
+    }
+    stack.push(widen_u64(e));
+    stack.push(depth);
+}
+
+// ------------------------------------------------------------------ derive
+
+// The live keys of a collected table, in byte order.
+fn table_keys(in t: Table) -> ChunkSeq[u32] {
+    let all = sorted_keys(in t);
+    let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..all.len() {
+        let id = all.try_get(i).unwrap_or(none());
+        if t.present.try_get(widen_u64(id)).unwrap_or(false) {
+            keys.push(id);
+        }
+    }
+    keys
+}
+
+// The user functions' names in byte order: the indices into `d.fns`.
+fn sorted_functions(in a: Ast, in d: Decls) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..d.fns.len() {
+        let f = fn_node(in a, d.fns.try_get(i).unwrap_or(none()));
+        let name = name_text(in a, f.name);
+        let mut at = order.len();
+        order.push(i);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let prev = order.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+            let other = fn_node(in a, d.fns.try_get(prev).unwrap_or(none()));
+            let other_name = name_text(in a, other.name);
+            if !bytes_less(in name.as_bytes(), in other_name.as_bytes()) {
+                break;
+            }
+            let ok = order.try_set(at, prev);
+            at = wrapping_sub(at, 1);
+        }
+        let ok = order.try_set(at, i);
+    }
+    order
+}
+
+// `derive_expanded` of a source that checked: `compare_mapping` against the
+// collected world `w`, then the walk of every function in name order.
+pub fn derive_verdict(in a: Ast, in w: Collected) -> u64 {
+    let d = declarations(in a);
+    let names = module_names(in a, in d);
+    // A closure is lifted into a function of the checked world, which the
+    // collected world does not hold yet.
+    if names.closure {
+        return V_UNKNOWN;
+    }
+    // The function mapping: the same names, in the same order.
+    let world_fns = table_keys(in w.c.functions);
+    let order = sorted_functions(in a, in d);
+    let mut mapped = world_fns.len() == order.len();
+    if mapped {
+        for i in 0..order.len() {
+            let f = fn_node(in a, d.fns.try_get(order.try_get(i).unwrap_or(0)).unwrap_or(none()));
+            let user = name_text(in a, f.name);
+            let world = key_text(in w.c.functions, world_fns.try_get(i).unwrap_or(none()));
+            if !same_bytes(in user.as_bytes(), in world.as_bytes()) {
+                mapped = false;
+            }
+        }
+    }
+    if !mapped {
+        return V_FUNCTION_MAPPING;
+    }
+    // The types: every collected type but the four builtins is the source's.
+    let world_adts = table_keys(in w.c.adts);
+    let mut world_user_adts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..world_adts.len() {
+        let id = world_adts.try_get(i).unwrap_or(none());
+        let text = key_text(in w.c.adts, id);
+        if !builtin_adt(in text.as_bytes()) {
+            world_user_adts.push(id);
+        }
+    }
+    if world_user_adts.len() != d.adts.len() {
+        return V_TYPE_MAPPING;
+    }
+    // In name order, the first generic type refuses.
+    for i in 0..world_user_adts.len() {
+        let id = world_user_adts.try_get(i).unwrap_or(none());
+        let text = key_text(in w.c.adts, id);
+        for j in 0..d.adts.len() {
+            let adt = adt_node(in a, d.adts.try_get(j).unwrap_or(none()));
+            let adt_name = name_text(in a, adt.name);
+            if same_bytes(in adt_name.as_bytes(), in text.as_bytes())
+                && count_of(in a, adt.generics) != 0
+            {
+                return V_GENERIC_DATA_CONTEXT;
+            }
+        }
+    }
+    // The effects: the source's and `Fail`.
+    let world_effects = table_keys(in w.c.effects);
+    if world_effects.len() != wrapping_add(d.effects.len(), 1) {
+        return V_EFFECT_MAPPING;
+    }
+    // Effects with generics, or operations with their own generics or a
+    // body, are refused in an order this port does not follow.
+    for i in 0..d.effects.len() {
+        let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
+        if count_of(in a, e.generics) != 0 {
+            return V_UNKNOWN;
+        }
+        for x in 0..count_of(in a, e.ops) {
+            let op = fn_node(in a, list_at(in a, e.ops, x));
+            if count_of(in a, op.generics) != 0 || op.body != none() {
+                return V_UNKNOWN;
+            }
+        }
+    }
+    let mut walk = Walk { nodes: 0, bindings: 0, branches: 0, longest_name: 0, unsure: false };
+    for i in 0..order.len() {
+        let f = fn_node(in a, d.fns.try_get(order.try_get(i).unwrap_or(0)).unwrap_or(none()));
+        let code = walk_function(in a, f, in names, in d, inout walk);
+        if code != 0 {
+            return code;
+        }
+        if walk.unsure {
+            return V_UNKNOWN;
+        }
+    }
+    // A type that is a function or a row anywhere else makes a value the
+    // derive refuses unless it is a callee.
+    for i in 0..d.adts.len() {
+        let adt = adt_node(in a, d.adts.try_get(i).unwrap_or(none()));
+        for v in 0..count_of(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, v));
+            for k in 0..count_of(in a, variant.fields) {
+                let field = field_node(in a, list_at(in a, variant.fields, k));
+                if type_has_function(in a, field.ty, 0) {
+                    return V_UNKNOWN;
+                }
+            }
+        }
+    }
+    for i in 0..d.effects.len() {
+        let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
+        for x in 0..count_of(in a, e.ops) {
+            let op = fn_node(in a, list_at(in a, e.ops, x));
+            if type_has_function(in a, op.result, 0) {
+                return V_UNKNOWN;
+            }
+            for k in 0..count_of(in a, op.params) {
+                if type_has_function(in a, param_node(in a, list_at(in a, op.params, k)).ty, 0) {
+                    return V_UNKNOWN;
+                }
+            }
+        }
+    }
+    // The budgets the allowances of `derive_inner` charge, bounded here by
+    // the counts of the walk.
+    let mut allowance = wrapping_mul(walk.nodes, ALLOWANCE_NODE_FACTOR);
+    allowance = wrapping_add(
+        allowance,
+        wrapping_mul(wrapping_mul(walk.bindings, walk.branches), ALLOWANCE_BRANCH_FACTOR)
+    );
+    allowance = wrapping_add(allowance, wrapping_mul(world_fns.len(), ALLOWANCE_FUNCTION_FACTOR));
+    if walk.nodes > MAX_WALK_NODES
+        || walk.bindings > MAX_WALK_BINDINGS
+        || allowance > MAX_WALK_ALLOWANCE
+        || walk.longest_name > MAX_WALK_NAME_BYTES
+    {
+        return V_UNKNOWN;
+    }
+    V_PASS
+}
+
+// The user functions' names in byte order, each followed by a NUL byte: the
+// functions of the provenance table.
+pub fn function_names(in a: Ast) -> ChunkSeq[u8] {
+    let d = declarations(in a);
+    let order = sorted_functions(in a, in d);
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..order.len() {
+        let f = fn_node(in a, d.fns.try_get(order.try_get(i).unwrap_or(0)).unwrap_or(none()));
+        names.extend(in name_text(in a, f.name).as_bytes());
+        names.push(0);
+    }
+    names
+}

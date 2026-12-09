@@ -1,0 +1,300 @@
+// The documents of a zero-macro run (#6623, slice 2): the success line of
+// `forge check` (the source map, the empty audits and the provenance table
+// with its digests), and the rejection line with the checker's diagnostics
+// and their origins.
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+const SOURCE_SCHEMA: Str = "vesper.forge.source/1";
+// `provenance::SCHEMA`, the domain of every digest.
+const PROVENANCE_SCHEMA: Str = "vesper.forge.provenance/1";
+// The one package a zero-macro run answers.
+pub const DEFAULT_PACKAGE: Str = "@local/source";
+// The codes whose origin is `null`: sugar authority errors that point into
+// the original use and definition documents.
+const SUGAR_CODE_USE: Str = "E0143";
+const SUGAR_CODE_DEFINITION: Str = "E0144";
+
+// The words of `push_diag_fields`: a count first, then for each diagnostic
+// its code and message (a length word and the bytes), the span, the number
+// of related labels with, for each, a span and a text, and a help flag word
+// with the help text after it when set.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        value = value
+            | wrapping_shl_u64(
+                widen_u64(f.try_get(wrapping_add(pos, k)).unwrap_or(0)),
+                wrapping_u32(k * BYTE_BITS)
+            );
+    }
+    pos = wrapping_add(pos, WORD_BYTES);
+    value
+}
+
+// The text at `pos` (a length word, then the bytes): its start and length.
+fn read_text(in f: Slice[u8], inout pos: u64, inout len: u64) -> u64 {
+    len = read_word(in f, inout pos);
+    let at = pos;
+    pos = wrapping_add(pos, len);
+    at
+}
+
+fn put_span(inout out_: ChunkSeq[u8], start: u64, end: u64) {
+    put(inout out_, in "{\"start\":");
+    put_u64(inout out_, start);
+    put(inout out_, in ",\"end\":");
+    put_u64(inout out_, end);
+    put(inout out_, in "}");
+}
+
+fn text_is(in f: Slice[u8], at: u64, len: u64, in text: Str) -> bool {
+    if len != text.len() {
+        return false;
+    }
+    let t = text.as_bytes();
+    for i in 0..len {
+        if f.try_get(wrapping_add(at, i)).unwrap_or(0) != t.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// `"diagnostics":[...]` of the fields of `count` diagnostics, then, aligned
+// with them, `"origins":[...]` (left out when there are none): a zero-macro
+// expansion maps every span to itself.
+pub fn put_diagnostics(inout out_: ChunkSeq[u8], in f: Slice[u8], count: u64) {
+    put(inout out_, in "\"diagnostics\":[");
+    let mut origins: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // The bytes lead with the count.
+    let mut p: u64 = WORD_BYTES;
+    for d in 0..count {
+        if d > 0 {
+            put(inout out_, in ",");
+            put(inout origins, in ",");
+        }
+        let mut code_len: u64 = 0;
+        let code_at = read_text(in f, inout p, inout code_len);
+        let mut message_len: u64 = 0;
+        let message_at = read_text(in f, inout p, inout message_len);
+        let start = read_word(in f, inout p);
+        let end = read_word(in f, inout p);
+        put(inout out_, in "{\"code\":");
+        put_string(inout out_, in f[code_at..wrapping_add(code_at, code_len)]);
+        put(inout out_, in ",\"message\":");
+        put_string(inout out_, in f[message_at..wrapping_add(message_at, message_len)]);
+        put(inout out_, in ",\"span\":");
+        put_span(inout out_, start, end);
+        let related = read_word(in f, inout p);
+        if related > 0 {
+            put(inout out_, in ",\"related\":[");
+            for r in 0..related {
+                if r > 0 {
+                    put(inout out_, in ",");
+                }
+                let label_start = read_word(in f, inout p);
+                let label_end = read_word(in f, inout p);
+                let mut label_len: u64 = 0;
+                let label_at = read_text(in f, inout p, inout label_len);
+                put(inout out_, in "{\"span\":");
+                put_span(inout out_, label_start, label_end);
+                put(inout out_, in ",\"message\":");
+                put_string(inout out_, in f[label_at..wrapping_add(label_at, label_len)]);
+                put(inout out_, in "}");
+            }
+            put(inout out_, in "]");
+        }
+        if read_word(in f, inout p) != 0 {
+            let mut help_len: u64 = 0;
+            let help_at = read_text(in f, inout p, inout help_len);
+            put(inout out_, in ",\"help\":");
+            put_string(inout out_, in f[help_at..wrapping_add(help_at, help_len)]);
+        }
+        put(inout out_, in "}");
+        if text_is(in f, code_at, code_len, in SUGAR_CODE_USE)
+            || text_is(in f, code_at, code_len, in SUGAR_CODE_DEFINITION)
+        {
+            put(inout origins, in "null");
+        } else {
+            put(inout origins, in "{\"expanded\":");
+            put_span(inout origins, start, end);
+            put(inout origins, in ",\"original\":");
+            put_span(inout origins, start, end);
+            put(inout origins, in ",\"kind\":\"source\",\"macro\":null}");
+        }
+    }
+    put(inout out_, in "]");
+    if count > 0 {
+        put(inout out_, in ",\"origins\":[");
+        out_.extend(in origins.as_slice());
+        put(inout out_, in "]");
+    }
+}
+
+// The rejection line of a zero-macro run: no diagnostics when `fields` is
+// empty. `expanded` says whether the expanded source (the source itself) is
+// in it.
+pub fn put_rejection(
+    inout out_: ChunkSeq[u8],
+    in stage: Str,
+    in message: Slice[u8],
+    in source: Slice[u8],
+    expanded: bool,
+    in fields: Slice[u8],
+    count: u64
+) {
+    put(inout out_, in "{\"schema\":");
+    put_string(inout out_, in SOURCE_SCHEMA.as_bytes());
+    put(inout out_, in ",\"status\":\"rejected\",\"stage\":");
+    put_string(inout out_, in stage.as_bytes());
+    put(inout out_, in ",\"message\":");
+    put_string(inout out_, in message);
+    put(inout out_, in ",\"source_blake3\":\"");
+    put_hash(inout out_, in source);
+    put(inout out_, in "\",\"expanded_source\":");
+    if expanded {
+        put_string(inout out_, in source);
+    } else {
+        put(inout out_, in "null");
+    }
+    put(inout out_, in ",");
+    if count > 0 {
+        put_diagnostics(inout out_, in fields, count);
+    } else {
+        put(inout out_, in "\"diagnostics\":[]");
+    }
+    put(inout out_, in ",\"source_map\":[]}\n");
+}
+
+// The lowercase hex BLAKE3 digest of `bytes`.
+pub fn put_hash(inout out_: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let mut hex = String::new();
+    digest_hex(blake3(in bytes), inout hex);
+    out_.extend(in hex.as_bytes());
+}
+
+// The digest of `provenance::canonical_digest`: BLAKE3 over the schema, a
+// zero byte and the record's JSON.
+fn put_canonical_digest(inout out_: ChunkSeq[u8], in json: Slice[u8]) {
+    let mut domain: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    domain.extend(in PROVENANCE_SCHEMA.as_bytes());
+    domain.push(0);
+    domain.extend(in json);
+    put_hash(inout out_, in domain.as_slice());
+}
+
+// `FunctionDigestInput` of a source function.
+fn function_digest(
+    inout out_: ChunkSeq[u8],
+    in source_hash: Slice[u8],
+    in expanded_hash: Slice[u8],
+    in function: Slice[u8]
+) {
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout json, in "{\"source_blake3\":\"");
+    json.extend(in source_hash);
+    put(inout json, in "\",\"expanded_blake3\":\"");
+    json.extend(in expanded_hash);
+    put(inout json, in "\",\"function\":");
+    put_string(inout json, in function);
+    put(inout json, in ",\"origin\":\"source\",\"expansions\":[]}");
+    put_canonical_digest(inout out_, in json.as_slice());
+}
+
+// The provenance table of a source with no macro: its functions (`names`
+// separated by NUL bytes), each a source function. `digest` is the table's
+// digest when set, else the empty string the digest is computed over.
+fn put_table(
+    inout out_: ChunkSeq[u8],
+    in source_hash: Slice[u8],
+    in expanded_hash: Slice[u8],
+    in names: Slice[u8],
+    in digest: Slice[u8]
+) {
+    put(inout out_, in "{\"schema\":");
+    put_string(inout out_, in PROVENANCE_SCHEMA.as_bytes());
+    put(inout out_, in ",\"package\":");
+    put_string(inout out_, in DEFAULT_PACKAGE.as_bytes());
+    put(inout out_, in ",\"source_blake3\":\"");
+    out_.extend(in source_hash);
+    put(inout out_, in "\",\"expanded_blake3\":\"");
+    out_.extend(in expanded_hash);
+    put(inout out_, in "\",\"expansions\":[],\"functions\":[");
+    let mut first = true;
+    let mut at: u64 = 0;
+    for i in 0..wrapping_add(names.len(), 1) {
+        let end = i == names.len() || names.try_get(i).unwrap_or(0) == 0;
+        if !end {
+            continue;
+        }
+        if i > at {
+            let name = names[at..i];
+            if !first {
+                put(inout out_, in ",");
+            }
+            first = false;
+            put(inout out_, in "{\"function\":");
+            put_string(inout out_, in name);
+            put(inout out_, in ",\"origin\":\"source\",\"expansions\":[],\"digest\":\"");
+            function_digest(inout out_, in source_hash, in expanded_hash, in name);
+            put(inout out_, in "\"}");
+        }
+        at = wrapping_add(i, 1);
+    }
+    put(inout out_, in "],\"digest\":\"");
+    out_.extend(in digest);
+    put(inout out_, in "\"}");
+}
+
+// The success line of `forge check`.
+pub fn put_success(inout out_: ChunkSeq[u8], in source: Slice[u8], in names: Slice[u8]) {
+    let mut source_hash: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_hash(inout source_hash, in source);
+    // Nothing expands: the expanded source is the source.
+    let expanded_hash = source_hash.as_slice();
+    let mut unsigned: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_table(
+        inout unsigned,
+        in source_hash.as_slice(),
+        in expanded_hash,
+        in names,
+        in "".as_bytes()
+    );
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_canonical_digest(inout digest, in unsigned.as_slice());
+    put(inout out_, in "{\"schema\":");
+    put_string(inout out_, in SOURCE_SCHEMA.as_bytes());
+    put(inout out_, in ",\"status\":\"expanded_checked\",\"scope\":\"tier1_source\",\"package\":");
+    put_string(inout out_, in DEFAULT_PACKAGE.as_bytes());
+    put(inout out_, in ",\"source_blake3\":\"");
+    out_.extend(in source_hash.as_slice());
+    put(inout out_, in "\",\"expanded_blake3\":\"");
+    out_.extend(in expanded_hash);
+    put(inout out_, in "\",\"source_bytes\":");
+    put_u64(inout out_, source.len());
+    put(inout out_, in ",\"expanded_bytes\":");
+    put_u64(inout out_, source.len());
+    put(inout out_, in ",\"macro_definitions\":0,\"invocations\":0,\"expanded_source\":");
+    put_string(inout out_, in source);
+    put(inout out_, in ",\"source_map\":[");
+    if source.len() > 0 {
+        put(inout out_, in "{\"expanded\":");
+        put_span(inout out_, 0, source.len());
+        put(inout out_, in ",\"original\":");
+        put_span(inout out_, 0, source.len());
+        put(inout out_, in ",\"kind\":\"source\",\"macro\":null}");
+    }
+    put(inout out_, in "],\"audits\":[],\"provenance\":");
+    put_table(
+        inout out_,
+        in source_hash.as_slice(),
+        in expanded_hash,
+        in names,
+        in digest.as_slice()
+    );
+    put(inout out_, in "}\n");
+}

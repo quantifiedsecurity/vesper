@@ -173,7 +173,7 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 15199;
+const MIN_ANSWERED: usize = 16430;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -345,8 +345,104 @@ const FORGE_LONG_IDENTIFIER: usize = 300;
 /// The most bytes a source or policy file may hold, and one more.
 const FORGE_MAX_SOURCE_BYTES: usize = 131072;
 const FORGE_MAX_POLICY_BYTES: usize = 65536;
+/// Sources with no macro that `forge` binds, checks and derives itself (#6623
+/// slice 2): each outcome of the stages after the macro parse, by name.
+const FORGE_PLAIN_SOURCES: &[(&str, &str)] = &[
+    ("plain_ok", "fn main() -> i64 { 42 }\n"),
+    ("plain_blank", "\n\n  \n"),
+    (
+        "plain_types",
+        "struct Point { x: i64, y: i64 }\nenum Shape { Dot, Line(i64) }\neffect Log { fn note(n: i64); }\nfn norm(p: Point) -> i64 { wrapping_add(p.x, p.y) }\nfn main() -> i64 eff [Log] { Log::note(1); norm(Point { x: 1, y: 2 }) }\n",
+    ),
+    (
+        "plain_overflow",
+        "fn add(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a + b }\nfn main() -> i64 eff [Fail[ArithOverflow]] { add(1, 2) }\n",
+    ),
+    (
+        "plain_quote",
+        "fn main() -> String { \"a\\\"b\\n\\tc\\\\\" }\n",
+    ),
+    (
+        "bind_reserved_fn",
+        "fn Option() -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_reserved_wrapping",
+        "fn wrapping_add(a: i64, b: i64) -> i64 { a }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_duplicate_fn",
+        "fn twice() -> i64 { 1 }\nfn twice() -> i64 { 2 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_type_fn",
+        "struct taken { x: i64 }\nfn taken() -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_reserved_type",
+        "struct u64 { x: i64 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_duplicate_type",
+        "struct Twin { x: i64 }\nstruct Twin { y: i64 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_reserved_effect",
+        "effect Option { fn f(); }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_effect_type",
+        "struct Same { x: i64 }\neffect Same { fn f(); }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_effect_fn",
+        "effect same { fn f(); }\nfn same() -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_duplicate_op",
+        "effect E { fn f(); fn f(); }\nfn main() -> i64 { 1 }\n",
+    ),
+    ("check_unknown_type", "fn main(x: Absent) {}\n"),
+    (
+        "check_moved",
+        "fn take(x: i64) {}\nfn bad(sink f: fn() -> i64) {\n    take(f());\n    take(f());\n}\n",
+    ),
+    (
+        "check_two",
+        "fn main() -> i64 { missing_one() + missing_two() }\n",
+    ),
+    ("syntax_body", "fn main() -> i64 { 1 + }\n"),
+    (
+        "derive_generic_data",
+        "struct Pair[T] { a: T, b: T }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_generic_fn",
+        "fn same[T](sink x: T) -> T { x }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_higher_order",
+        "fn apply(sink f: fn @copy(i64) -> i64) -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_try",
+        "fn first() -> Result[i64, i64] { Ok(1) }\nfn second() -> Result[i64, i64] { Ok(first()? + 1) }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_handler",
+        "fn risky(a: i64) -> i64 eff [Fail[i64]] { Fail::raise(a) }\nfn main() -> i64 {\n    handle Fail[i64] in { risky(1) } with {\n        return value => value,\n        raise(error, resume) => error,\n    }\n}\n",
+    ),
+    (
+        "derive_closure",
+        "fn apply(sink f: fn @copy(i64) -> i64, x: i64) -> i64 { f(x) }\nfn main() -> i64 { apply(|v| v, 1) }\n",
+    ),
+    (
+        "derive_order",
+        "fn zeta() -> i64 { Ok(1)? }\nfn alpha(sink f: fn @copy(i64) -> i64) -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 150;
+const MIN_FORGE_INPUT_ANSWERS: usize = 290;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The reference compiler already built by the scheduled bootstrap job.
@@ -782,6 +878,10 @@ fn forge_input_cases(repo: &Path, dir: &Path) -> Vec<Vec<String>> {
         "sugar.ves",
         b"sugar s: call { rule (s!()) => {1} }\nfn main() -> i64 { 1 }\n",
     );
+    let plain: Vec<String> = FORGE_PLAIN_SOURCES
+        .iter()
+        .map(|(name, text)| write(&format!("{name}.ves"), text.as_bytes()))
+        .collect();
     let directory = dir.to_string_lossy().into_owned();
     let missing = dir.join("missing.ves").to_string_lossy().into_owned();
     let link = dir.join("link.ves");
@@ -810,6 +910,10 @@ fn forge_input_cases(repo: &Path, dir: &Path) -> Vec<Vec<String>> {
             &source,
         ] {
             add(action, &[input]);
+        }
+        for input in &plain {
+            add(action, &[input]);
+            add(action, &[input, "--package", "@demo/forged"]);
         }
         add(action, &[&source, "--package", ""]);
         add(action, &[&unsupported, "--package", ""]);
