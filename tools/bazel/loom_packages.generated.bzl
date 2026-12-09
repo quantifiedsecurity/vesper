@@ -140,6 +140,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-schema-protobuf-contract",
     "packages/vesper-schema-scheduler",
     "packages/vesper-schema-stage2",
+    "packages/vesper-sim-host",
     "packages/vesper-stage2",
     "packages/vesper-stage2-native",
     "packages/vesper-std/arena",

@@ -1,0 +1,801 @@
+// @vesper/sim-host: `vesper sim-host` of the Rust-free vesper (#6622), the
+// JSON line protocol of src/sim_host.rs that `crates/vesper-sim-session`
+// drives over a long-lived process. Every request and every reply is one
+// JSON object on one line:
+//
+// - `{"load":{"source":S}}`: the checked world's facts (`{"loaded":W}`) or
+//   every diagnostic of the source (`{"rejected":[D...]}`).
+// - `{"begin":{...}}`, `{"write":{...}}`, `{"resume":{...}}`: a machine on
+//   the evaluator, suspended at external linear operations. The evaluator
+//   does not suspend there yet (#2053), so a request that would start or
+//   continue one is declined (`SimDeclined`); the requests the host answers
+//   before it touches a machine (a missing member, a malformed value, no
+//   machine to write to) are answered as Rust answers them.
+// - `{"drop":{"machine":N}}`: no reply.
+//
+// `handle_line` answers one line against the host's state; `sim_host_serve`
+// is the whole loop over a byte stream (`BufRead::lines`), which the
+// executable drives live over standard input and output.
+use @vesper/check-collect::{facts_bytes};
+use @vesper/check-data::{pack_text};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/json-doc::json::{
+    ARRAY, BOOL, Doc, NONE, NUMBER, OBJECT, STRING, entries, entry_key, entry_value, failed, field,
+    is_true, item, items, kind, parse, put, put_error, put_str_of, put_string, put_u64, root,
+    str_is, u64_value
+};
+
+// How `sim_host_serve` ended.
+pub const SERVE_OK: u64 = 0;
+pub const SERVE_FAILED: u64 = 1;
+pub const SERVE_DECLINED: u64 = 2;
+
+// The requests, and the members of their bodies.
+const REQUEST_LOAD: Str = "load";
+const REQUEST_BEGIN: Str = "begin";
+const REQUEST_WRITE: Str = "write";
+const REQUEST_RESUME: Str = "resume";
+const REQUEST_DROP: Str = "drop";
+const MEMBER_SOURCE: Str = "source";
+const MEMBER_MACHINE: Str = "machine";
+const MEMBER_ENTRY: Str = "entry";
+const MEMBER_ARGUMENTS: Str = "arguments";
+const MEMBER_INDEX: Str = "index";
+const MEMBER_VALUE: Str = "value";
+
+// The tags of the value wire form (`value_json`).
+const TAG_INT: Str = "i";
+const TAG_UINT: Str = "u";
+const TAG_SINT: Str = "s";
+const TAG_FLOAT: Str = "f";
+const TAG_BOOL: Str = "b";
+const TAG_STRING: Str = "str";
+const TAG_TUPLE: Str = "t";
+const TAG_DATA: Str = "d";
+
+// The shapes of a tagged value's body: a width pair, and `d`'s four items
+// (type, constructor, fields, tracked).
+const PAIR_ITEMS: u64 = 2;
+const DATA_ITEMS: u64 = 4;
+const DATA_TYPE: u64 = 0;
+const DATA_CONSTRUCTOR: u64 = 1;
+const DATA_FIELDS: u64 = 2;
+const DATA_TRACKED: u64 = 3;
+const PAIR_VALUE: u64 = 0;
+const PAIR_BITS: u64 = 1;
+// `i64::MAX` and `u32::MAX`: the largest values of the integer slots.
+const I64_MAX: u64 = 9223372036854775807;
+const U64_MAX_VALUE: u64 = 18446744073709551615;
+const U32_MAX: u64 = 4294967295;
+
+// The messages of the host, as src/sim_host.rs words them.
+const MSG_ONE_MEMBER: Str = "a request is an object with one member";
+const MSG_UNKNOWN_REQUEST: Str = "unknown sim-host request ";
+const MSG_LOADS_ONE: Str = "a sim-host loads one program";
+const MSG_LOAD_SOURCE: Str = "load needs a source string";
+const MSG_BEGIN_FIRST: Str = "begin before load";
+const MSG_BEGIN_MEMBERS: Str = "begin needs a machine, an entry and arguments";
+const MSG_NO_WRITE_MACHINE: Str = "no suspended machine to write to";
+const MSG_RESUME_MACHINE: Str = "resume needs a machine";
+const MSG_NO_RESUME_MACHINE: Str = "no suspended machine to resume";
+const MSG_MALFORMED_VALUE: Str = "malformed sim-host value ";
+const MSG_TRACKED: Str = "a tracked resource cannot cross the sim-host boundary";
+// The fatal errors `serve` returns, which `vesper` prints after `vesper: `.
+const FATAL_INPUT: Str = "sim-host input: stream did not contain valid UTF-8";
+const FATAL_REQUEST: Str = "sim-host request: ";
+
+// The bytes of the lines and of the reply.
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// The words that open a diagnostic's fields: its code and message lengths.
+const NO_RELATED: u64 = 0;
+
+// What a line asks of the host's caller.
+pub enum SimStep {
+    // The reply line (without its newline).
+    SimReply(ChunkSeq[u8]),
+    // A request with no reply.
+    SimSilent,
+    // The error that ends the host (`vesper: ` then this text).
+    SimFatal(ChunkSeq[u8]),
+    // A request only the Rust compiler's host answers yet.
+    SimDeclined
+}
+
+// The host's state: whether a program is loaded (`Host::world`).
+pub struct SimHost {
+    loaded: bool
+}
+
+pub fn sim_host_new() -> SimHost {
+    SimHost { loaded: false }
+}
+
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    match b.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+fn put_text(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+// `{"error":MESSAGE}`.
+fn error_reply(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout r#out, "{\"error\":");
+    put_string(inout r#out, in message);
+    r#out.push(CLOSE_BRACE);
+    r#out
+}
+
+fn error_text(in message: Str) -> SimStep {
+    SimStep::SimReply(error_reply(in message.as_bytes()))
+}
+
+// ------------------------------------------------------------ blank lines
+
+// Whether the `char::is_whitespace` character that starts at `at` of `b` is
+// one of the non-ASCII ones; its length in `len`.
+fn wide_space(in b: Slice[u8], at: u64, inout len: u64) -> bool {
+    let first = byte_at(in b, at);
+    let second = byte_at(in b, wrapping_add(at, 1));
+    let third = byte_at(in b, wrapping_add(at, 2));
+    // U+0085 and U+00A0.
+    if first == 194 && (second == 133 || second == 160) {
+        len = 2;
+        return true;
+    }
+    // U+1680.
+    if first == 225 && second == 154 && third == 128 {
+        len = 3;
+        return true;
+    }
+    if first == 226 {
+        // U+2000 to U+200A, U+2028, U+2029, U+202F and U+205F.
+        let range = second == 128
+            && ((third >= 128 && third <= 138) || third == 168 || third == 169 || third == 175);
+        if range || (second == 129 && third == 159) {
+            len = 3;
+            return true;
+        }
+    }
+    // U+3000.
+    if first == 227 && second == 128 && third == 128 {
+        len = 3;
+        return true;
+    }
+    false
+}
+
+// `line.trim().is_empty()`.
+fn is_blank(in line: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= line.len() {
+            return true;
+        }
+        let c = byte_at(in line, at);
+        if c == SPACE || (c >= TAB && c <= CARRIAGE_RETURN) {
+            at = wrapping_add(at, 1);
+        } else {
+            let mut len: u64 = 0;
+            if !wide_space(in line, at, inout len) {
+                return false;
+            }
+            at = wrapping_add(at, len);
+        }
+    }
+}
+
+// ----------------------------------------------------------- JSON values
+
+// `value.as_str()`: the string's bytes, or None.
+fn string_of(in doc: Doc, node: u64) -> Option[ChunkSeq[u8]] {
+    if kind(in doc, node) != STRING {
+        return Option::None;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout bytes, in doc, node);
+    Option::Some(bytes)
+}
+
+// Whether `node` is a number that is not a `u64`: a negative or fractional
+// number, which this document model does not read further.
+fn is_other_number(in doc: Doc, node: u64) -> bool {
+    kind(in doc, node) == NUMBER && u64_value(in doc, node).is_none()
+}
+
+// Whether the key node `a` orders before `b` (`String`'s order).
+fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
+    let mut left: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut right: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout left, in doc, a);
+    put_str_of(inout right, in doc, b);
+    let shared = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for i in 0..shared {
+        let x = byte_at(in left.as_slice(), i);
+        let y = byte_at(in right.as_slice(), i);
+        if x != y {
+            return x < y;
+        }
+    }
+    left.len() < right.len()
+}
+
+fn same_key(in doc: Doc, a: u64, b: u64) -> bool {
+    !key_before(in doc, a, b) && !key_before(in doc, b, a)
+}
+
+// The members of an object as a `serde_json::Map` holds them: one per key
+// (the last value of a repeated key wins), in key order. Pairs of (key node,
+// value node).
+fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
+    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..entries(in doc, object) {
+        let key = entry_key(in doc, object, i);
+        let value = entry_value(in doc, object, i);
+        let mut placed = false;
+        let mut at: u64 = 0;
+        // The pairs before `at` order before `key`.
+        let count = sorted.len() / PAIR_ITEMS;
+        loop {
+            if at >= count {
+                break;
+            }
+            let other = sorted.try_get(wrapping_mul(at, PAIR_ITEMS)).unwrap_or(NONE);
+            if same_key(in doc, other, key) {
+                let _ = sorted.try_set(wrapping_add(wrapping_mul(at, PAIR_ITEMS), 1), value);
+                placed = true;
+                break;
+            }
+            if !key_before(in doc, other, key) {
+                break;
+            }
+            at = wrapping_add(at, 1);
+        }
+        if !placed {
+            let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for j in 0..wrapping_mul(at, PAIR_ITEMS) {
+                next.push(sorted.try_get(j).unwrap_or(NONE));
+            }
+            next.push(key);
+            next.push(value);
+            for j in wrapping_mul(at, PAIR_ITEMS)..sorted.len() {
+                next.push(sorted.try_get(j).unwrap_or(NONE));
+            }
+            sorted = next;
+        }
+    }
+    sorted
+}
+
+// `value.to_string()`: the compact JSON of `node`, false for a number this
+// document model cannot print.
+fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
+    let k = kind(in doc, node);
+    if k == BOOL {
+        if is_true(in doc, node) {
+            put_text(inout r#out, "true");
+        } else {
+            put_text(inout r#out, "false");
+        }
+        return true;
+    }
+    if k == NUMBER {
+        return match u64_value(in doc, node) {
+            Option::Some(n) => {
+                put_u64(inout r#out, n);
+                true
+            },
+            Option::None => false,
+        };
+    }
+    if k == STRING {
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout bytes, in doc, node);
+        put_string(inout r#out, in bytes.as_slice());
+        return true;
+    }
+    if k == ARRAY {
+        r#out.push(OPEN_BRACKET);
+        for i in 0..items(in doc, node) {
+            if i != 0 {
+                r#out.push(COMMA);
+            }
+            if !put_json(inout r#out, in doc, item(in doc, node, i)) {
+                return false;
+            }
+        }
+        r#out.push(CLOSE_BRACKET);
+        return true;
+    }
+    if k == OBJECT {
+        let pairs = members(in doc, node);
+        r#out.push(OPEN_BRACE);
+        for i in 0..pairs.len() / PAIR_ITEMS {
+            if i != 0 {
+                r#out.push(COMMA);
+            }
+            let key = pairs.try_get(wrapping_mul(i, PAIR_ITEMS)).unwrap_or(NONE);
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_str_of(inout name, in doc, key);
+            put_string(inout r#out, in name.as_slice());
+            r#out.push(COLON);
+            let value = pairs.try_get(wrapping_add(wrapping_mul(i, PAIR_ITEMS), 1)).unwrap_or(NONE);
+            if !put_json(inout r#out, in doc, value) {
+                return false;
+            }
+        }
+        r#out.push(CLOSE_BRACE);
+        return true;
+    }
+    put_text(inout r#out, "null");
+    true
+}
+
+// ------------------------------------------------------------ wire values
+
+// What `json_value` of src/sim_host.rs makes of a node.
+enum Wire {
+    // A value the host can rebuild.
+    WireOk,
+    // `malformed sim-host value` of this node.
+    WireBad(u64),
+    // The tracked-resource error.
+    WireTracked,
+    // A number this document model cannot read, so the answer is Rust's.
+    WireUnsupported
+}
+
+// `value.as_i64()` of a node known to be in a slot that takes one: whether
+// it is one, or this document model cannot tell.
+enum Slot {
+    SlotOk,
+    SlotBad,
+    SlotUnknown
+}
+
+fn int_slot(in doc: Doc, node: u64) -> Slot {
+    if kind(in doc, node) != NUMBER {
+        return Slot::SlotBad;
+    }
+    match u64_value(in doc, node) {
+        Option::Some(n) => if n <= I64_MAX {
+            Slot::SlotOk
+        } else {
+            Slot::SlotBad
+        },
+        Option::None => Slot::SlotUnknown,
+    }
+}
+
+// `value.as_u64()` fitting `limit`.
+fn uint_slot(in doc: Doc, node: u64, limit: u64) -> bool {
+    match u64_value(in doc, node) {
+        Option::Some(n) => n <= limit,
+        Option::None => false,
+    }
+}
+
+// The `(value, bits)` pair of a `u` or `s` body: whether its width is a
+// `u32` and the body an array of two.
+fn pair_ok(in doc: Doc, body: u64) -> bool {
+    kind(in doc, body) == ARRAY
+        && items(in doc, body) == PAIR_ITEMS
+        && uint_slot(in doc, item(in doc, body, PAIR_BITS), U32_MAX)
+}
+
+fn wire_value(in doc: Doc, node: u64) -> Wire {
+    let pairs = members(in doc, node);
+    if kind(in doc, node) != OBJECT || pairs.len() != PAIR_ITEMS {
+        return Wire::WireBad(node);
+    }
+    let tag = pairs.try_get(0).unwrap_or(NONE);
+    let body = pairs.try_get(1).unwrap_or(NONE);
+    if str_is(in doc, tag, in TAG_INT.as_bytes()) {
+        return match int_slot(in doc, body) {
+            Slot::SlotOk => Wire::WireOk,
+            Slot::SlotBad => Wire::WireBad(node),
+            Slot::SlotUnknown => Wire::WireUnsupported,
+        };
+    }
+    if str_is(in doc, tag, in TAG_UINT.as_bytes()) {
+        if !pair_ok(in doc, body)
+            || !uint_slot(in doc, item(in doc, body, PAIR_VALUE), U64_MAX_VALUE)
+        {
+            return Wire::WireBad(node);
+        }
+        return Wire::WireOk;
+    }
+    if str_is(in doc, tag, in TAG_SINT.as_bytes()) {
+        if !pair_ok(in doc, body) {
+            return Wire::WireBad(node);
+        }
+        return match int_slot(in doc, item(in doc, body, PAIR_VALUE)) {
+            Slot::SlotOk => Wire::WireOk,
+            Slot::SlotBad => Wire::WireBad(node),
+            Slot::SlotUnknown => Wire::WireUnsupported,
+        };
+    }
+    if str_is(in doc, tag, in TAG_FLOAT.as_bytes()) {
+        if uint_slot(in doc, body, U64_MAX_VALUE) {
+            return Wire::WireOk;
+        }
+        return Wire::WireBad(node);
+    }
+    if str_is(in doc, tag, in TAG_BOOL.as_bytes()) {
+        if kind(in doc, body) == BOOL {
+            return Wire::WireOk;
+        }
+        return Wire::WireBad(node);
+    }
+    if str_is(in doc, tag, in TAG_STRING.as_bytes()) {
+        if kind(in doc, body) == STRING {
+            return Wire::WireOk;
+        }
+        return Wire::WireBad(node);
+    }
+    if str_is(in doc, tag, in TAG_TUPLE.as_bytes()) {
+        if kind(in doc, body) != ARRAY {
+            return Wire::WireBad(node);
+        }
+        for i in 0..items(in doc, body) {
+            match wire_value(in doc, item(in doc, body, i)) {
+                Wire::WireOk => {},
+                other => return other,
+            }
+        }
+        return Wire::WireOk;
+    }
+    if str_is(in doc, tag, in TAG_DATA.as_bytes()) {
+        if kind(in doc, body) != ARRAY || items(in doc, body) != DATA_ITEMS {
+            return Wire::WireBad(node);
+        }
+        // `items[3].as_bool() != Some(false)`.
+        let tracked = item(in doc, body, DATA_TRACKED);
+        if kind(in doc, tracked) != BOOL || is_true(in doc, tracked) {
+            return Wire::WireTracked;
+        }
+        let fields = item(in doc, body, DATA_FIELDS);
+        if kind(in doc, fields) != OBJECT {
+            return Wire::WireBad(node);
+        }
+        let named = members(in doc, fields);
+        for i in 0..named.len() / PAIR_ITEMS {
+            match wire_value(
+                in doc,
+                named.try_get(wrapping_add(wrapping_mul(i, PAIR_ITEMS), 1)).unwrap_or(NONE)
+            ) {
+                Wire::WireOk => {},
+                other => return other,
+            }
+        }
+        if kind(in doc, item(in doc, body, DATA_TYPE)) != STRING
+            || kind(in doc, item(in doc, body, DATA_CONSTRUCTOR)) != STRING
+        {
+            return Wire::WireBad(node);
+        }
+        return Wire::WireOk;
+    }
+    Wire::WireBad(node)
+}
+
+// The step a value that is not `WireOk` ends a request with.
+fn wire_step(in doc: Doc, wire: Wire) -> SimStep {
+    match wire {
+        Wire::WireOk => SimStep::SimDeclined,
+        Wire::WireTracked => error_text(MSG_TRACKED),
+        Wire::WireUnsupported => SimStep::SimDeclined,
+        Wire::WireBad(node) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout message, MSG_MALFORMED_VALUE);
+            if !put_json(inout message, in doc, node) {
+                return SimStep::SimDeclined;
+            }
+            SimStep::SimReply(error_reply(in message.as_slice()))
+        },
+    }
+}
+
+// ----------------------------------------------------------- diagnostics
+
+fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        value = value
+            | wrapping_shl_u64(
+                widen_u64(byte_at(in f, wrapping_add(pos, k))),
+                wrapping_u32(wrapping_mul(k, BYTE_BITS))
+            );
+    }
+    pos = wrapping_add(pos, WORD_BYTES);
+    value
+}
+
+// The diagnostics of `fields` (`push_diag_fields`' bytes after their count
+// leads) as `"code: message"` strings.
+fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
+    let mut pos: u64 = 0;
+    let count = read_word(in fields, inout pos);
+    put_text(inout r#out, "{\"rejected\":[");
+    for i in 0..count {
+        if i != 0 {
+            r#out.push(COMMA);
+        }
+        let code_len = read_word(in fields, inout pos);
+        let code_at = pos;
+        pos = wrapping_add(pos, code_len);
+        let message_len = read_word(in fields, inout pos);
+        let message_at = pos;
+        pos = wrapping_add(pos, message_len);
+        // The span, then the related labels and the help.
+        read_word(in fields, inout pos);
+        read_word(in fields, inout pos);
+        let related = read_word(in fields, inout pos);
+        for _ in 0..related {
+            read_word(in fields, inout pos);
+            read_word(in fields, inout pos);
+            let label_len = read_word(in fields, inout pos);
+            pos = wrapping_add(pos, label_len);
+        }
+        if read_word(in fields, inout pos) != NO_RELATED {
+            let help_len = read_word(in fields, inout pos);
+            pos = wrapping_add(pos, help_len);
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.extend(in fields[code_at..wrapping_add(code_at, code_len)]);
+        put_text(inout text, ": ");
+        text.extend(in fields[message_at..wrapping_add(message_at, message_len)]);
+        put_string(inout r#out, in text.as_slice());
+    }
+    put_text(inout r#out, "]}");
+}
+
+// ---------------------------------------------------------------- requests
+
+// `Host::load`.
+fn load(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
+    if host.loaded {
+        return error_text(MSG_LOADS_ONE);
+    }
+    let source = match string_of(in doc, field(in doc, body, MEMBER_SOURCE)) {
+        Option::Some(s) => s,
+        Option::None => return error_text(MSG_LOAD_SOURCE),
+    };
+    let text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return SimStep::SimDeclined,
+    };
+    let words = parse_for(in text.as_str(), false);
+    if diagnostic_count(in words) != 0 {
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let fields = syntax_fields(in words);
+        put_rejected(inout r#out, in fields.as_slice());
+        return SimStep::SimReply(r#out);
+    }
+    match checked_all(in text.as_str()) {
+        CheckedFields::Fields(count, fields) => {
+            if count != 0 {
+                let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_rejected(inout r#out, in fields.as_slice());
+                return SimStep::SimReply(r#out);
+            }
+        },
+        CheckedFields::Declined(_) => return SimStep::SimDeclined,
+    }
+    match facts_bytes(in text.as_str()) {
+        Option::Some(facts) => {
+            host.loaded = true;
+            let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_text(inout r#out, "{\"loaded\":");
+            r#out.extend(in facts.as_slice());
+            r#out.push(CLOSE_BRACE);
+            SimStep::SimReply(r#out)
+        },
+        Option::None => SimStep::SimDeclined,
+    }
+}
+
+// `Host::begin`: the members and the arguments are checked as Rust checks
+// them; starting the machine is the evaluator's, which does not suspend yet.
+fn begin(in host: SimHost, in doc: Doc, body: u64) -> SimStep {
+    if !host.loaded {
+        return error_text(MSG_BEGIN_FIRST);
+    }
+    let arguments = field(in doc, body, MEMBER_ARGUMENTS);
+    let has_machine = u64_value(in doc, field(in doc, body, MEMBER_MACHINE)).is_some();
+    let has_entry = kind(in doc, field(in doc, body, MEMBER_ENTRY)) == STRING;
+    if !has_machine || !has_entry || kind(in doc, arguments) != ARRAY {
+        return error_text(MSG_BEGIN_MEMBERS);
+    }
+    for i in 0..items(in doc, arguments) {
+        match wire_value(in doc, item(in doc, arguments, i)) {
+            Wire::WireOk => {},
+            other => return wire_step(in doc, other),
+        }
+    }
+    SimStep::SimDeclined
+}
+
+// `Host::write`: this host holds no suspended machine (a request that would
+// start one is declined), so a write has none to reach.
+fn write(in doc: Doc, body: u64) -> SimStep {
+    let _ = field(in doc, body, MEMBER_INDEX);
+    error_text(MSG_NO_WRITE_MACHINE)
+}
+
+// `Host::resume`.
+fn resume(in doc: Doc, body: u64) -> SimStep {
+    if u64_value(in doc, field(in doc, body, MEMBER_MACHINE)).is_none() {
+        return error_text(MSG_RESUME_MACHINE);
+    }
+    match wire_value(in doc, field(in doc, body, MEMBER_VALUE)) {
+        Wire::WireOk => error_text(MSG_NO_RESUME_MACHINE),
+        other => wire_step(in doc, other),
+    }
+}
+
+// `Host::handle` over a parsed request.
+fn handle(inout host: SimHost, in doc: Doc) -> SimStep {
+    let request = root(in doc);
+    let pairs = members(in doc, request);
+    if kind(in doc, request) != OBJECT || pairs.len() == 0 {
+        return error_text(MSG_ONE_MEMBER);
+    }
+    let name = pairs.try_get(0).unwrap_or(NONE);
+    let body = pairs.try_get(1).unwrap_or(NONE);
+    if str_is(in doc, name, in REQUEST_LOAD.as_bytes()) {
+        return load(inout host, in doc, body);
+    }
+    if str_is(in doc, name, in REQUEST_BEGIN.as_bytes()) {
+        return begin(in host, in doc, body);
+    }
+    if str_is(in doc, name, in REQUEST_WRITE.as_bytes()) {
+        return write(in doc, body);
+    }
+    if str_is(in doc, name, in REQUEST_RESUME.as_bytes()) {
+        return resume(in doc, body);
+    }
+    if str_is(in doc, name, in REQUEST_DROP.as_bytes()) {
+        return SimStep::SimSilent;
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout message, MSG_UNKNOWN_REQUEST);
+    put_str_of(inout message, in doc, name);
+    SimStep::SimReply(error_reply(in message.as_slice()))
+}
+
+// One line of the request stream (`line` has no line terminator): a blank
+// line is skipped, a line that is not a JSON value ends the host.
+pub fn handle_line(inout host: SimHost, in line: Slice[u8]) -> SimStep {
+    if is_blank(in line) {
+        return SimStep::SimSilent;
+    }
+    let doc = parse(in line);
+    if failed(in doc) {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout message, FATAL_REQUEST);
+        put_error(inout message, in doc, in line);
+        return SimStep::SimFatal(message);
+    }
+    handle(inout host, in doc)
+}
+
+// The text a line that is not UTF-8 ends the host with.
+pub fn input_error() -> Str {
+    FATAL_INPUT
+}
+
+// ------------------------------------------------------------------- lines
+
+// A line of `stream` starting at `start` (`BufRead::lines`): its end and
+// the offset after its terminator. A line is cut at `\n`; the `\r` before
+// it goes too. The text after the last `\n` is a line when it is not empty.
+// False when no line is left.
+pub struct SimLine {
+    found: bool,
+    // Whether a `\n` ends it (else it ends the stream).
+    terminated: bool,
+    end: u64,
+    next: u64,
+    // Whether the segment, terminator included, is UTF-8.
+    text: bool
+}
+
+pub fn next_line(in stream: Slice[u8], start: u64) -> SimLine {
+    if start >= stream.len() {
+        return SimLine { found: false, terminated: false, end: start, next: start, text: true };
+    }
+    let mut at = start;
+    let mut terminated = false;
+    loop {
+        if at >= stream.len() {
+            break;
+        }
+        if byte_at(in stream, at) == NEWLINE {
+            terminated = true;
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    let next = if terminated { wrapping_add(at, 1) } else { at };
+    let mut end = at;
+    if terminated && end > start && byte_at(in stream, wrapping_sub(end, 1)) == CARRIAGE_RETURN {
+        end = wrapping_sub(end, 1);
+    }
+    let valid = match String::from_utf8(in stream[start..next]) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    SimLine { found: true, terminated: terminated, end: end, next: next, text: valid }
+}
+
+// The whole host over `stream`: every reply line in `out`, and the error
+// that ended it in `error`. `SERVE_DECLINED` leaves the replies of the lines
+// before the one it declined.
+pub fn sim_host_serve(
+    in stream: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 {
+    let mut host = sim_host_new();
+    let mut at: u64 = 0;
+    loop {
+        let line = next_line(in stream, at);
+        if !line.found {
+            return SERVE_OK;
+        }
+        let start = at;
+        at = line.next;
+        if !line.text {
+            put_text(inout error, FATAL_INPUT);
+            return SERVE_FAILED;
+        }
+        match handle_line(inout host, in stream[start..line.end]) {
+            SimStep::SimDeclined => return SERVE_DECLINED,
+            SimStep::SimFatal(message) => {
+                error.extend(in message.as_slice());
+                return SERVE_FAILED;
+            },
+            SimStep::SimSilent => {},
+            SimStep::SimReply(reply) => {
+                r#out.extend(in reply.as_slice());
+                r#out.push(NEWLINE);
+            },
+        }
+    }
+}
+
+// Task "serve": the input is the request stream. The result is the status,
+// then the replies and the error as `pack_text` packs them.
+pub fn sim_host_run(in input: Str) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = sim_host_serve(in input.as_bytes(), inout r#out, inout error);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(status);
+    let packed_out = pack_text(in r#out);
+    let packed_error = pack_text(in error);
+    words.extend(in packed_out.as_slice());
+    words.extend(in packed_error.as_slice());
+    words
+}

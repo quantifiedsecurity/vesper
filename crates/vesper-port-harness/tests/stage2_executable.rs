@@ -1103,6 +1103,66 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
+/// The request streams `vesper sim-host` serves in `check_sim_host`: a
+/// program, the protocol's errors, malformed lines and framing.
+const SIM_HOST_STREAMS: &[&str] = &[
+    "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n",
+    "{\"load\":{\"source\":\"fn main() -> u64 { nope }\"}}\n{\"load\":{\"source\":\"fn main() -> u64 { 7 }\"}}\n",
+    "{\"load\":{\"source\":\"fn main( {\"}}\n",
+    "{\"begin\":{\"machine\":1,\"entry\":\"main\",\"arguments\":[]}}\n{\"zz\":1}\n[]\n{}\n",
+    "\n  \n{\"drop\":{\"machine\":1}}\r\n{\"write\":{\"machine\":1,\"index\":0,\"value\":{\"u\":[1,64]}}}\r\n",
+    "{\"resume\":{\"machine\":1,\"value\":{\"d\":[\"T\",\"C\",{},true]}}}\n{\"resume\":{\"machine\":1,\"value\":{\"q\":1}}}",
+    "{\"zz\":1}\nnot json\n{\"zz\":2}\n",
+    "",
+];
+/// The fewest streams the Rust-free `vesper sim-host` must answer.
+const SIM_HOST_MIN_COMPARED: usize = 6;
+
+/// Runs `command` with `stream` on its standard input.
+fn run_with_input(command: &mut Command, stream: &str) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    let mut input = child.stdin.take().ok_or("no standard input")?;
+    input
+        .write_all(stream.as_bytes())
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    drop(input);
+    child
+        .wait_with_output()
+        .map_err(|e| format!("{command:?}: {e}"))
+}
+
+/// `vesper sim-host` (#6622): the native Rust-free `vesper` reads its
+/// requests from standard input and answers each as the Rust compiler's host
+/// does; a stream it declines (a request that needs a machine) is skipped.
+fn check_sim_host(exe: &Path, compiler: &Path) {
+    let mut compared = 0;
+    for stream in SIM_HOST_STREAMS {
+        let ours = run_with_input(Command::new(exe).arg("sim-host"), stream).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run_with_input(Command::new(compiler).arg("sim-host"), stream).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper sim-host answers {stream:?} differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= SIM_HOST_MIN_COMPARED,
+        "only {compared} of {} sim-host streams ran in the Rust-free vesper",
+        SIM_HOST_STREAMS.len()
+    );
+}
+
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
     let builder = env_path(stage2::EXE_BUILDER_ENV);
@@ -1177,6 +1237,7 @@ fn stage2_builds_the_rust_free_vesper() {
     }
     check_ebpf_load(&exe, &compiler, scratch);
     check_verify_extract(&exe, &compiler, scratch);
+    check_sim_host(&exe, &compiler);
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
     std::fs::write(&input, source).unwrap();

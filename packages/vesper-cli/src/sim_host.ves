@@ -1,0 +1,103 @@
+// `vesper sim-host` of the Rust-free vesper (#6622): the hidden command that
+// `crates/vesper-sim-session` starts once per checked program and drives
+// over standard input and output, one JSON request and one reply a line, as
+// src/sim_host.rs does. The protocol is @vesper/sim-host's; this is its
+// stream: it reads the requests as they arrive, answers each one before it
+// reads the next, and ends at the end of the input.
+use @vesper/sim-host::{SimStep, handle_line, input_error, next_line, sim_host_new};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ERROR_PREFIX: Str = "vesper: ";
+const OUTPUT_ERROR: Str = "sim-host output";
+// The most one read takes, and `read_wait`'s no limit and end of stream.
+const READ_CHUNK: u64 = 65536;
+const WAIT_FOREVER: i64 = -1;
+const READ_END: i64 = 0;
+const NEWLINE: u8 = 10;
+
+// How the command ended.
+pub enum SimRun {
+    // The exit status.
+    SimExit(u64),
+    // A request, or a stream, that only the Rust compiler's host handles yet.
+    SimNotYet
+}
+
+// `vesper: MESSAGE` on stderr and the failed status.
+fn failed(in message: Slice[u8]) -> SimRun eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in ERROR_PREFIX.as_bytes());
+    line.extend(in message);
+    line.push(NEWLINE);
+    write_stderr(in line.as_slice());
+    SimRun::SimExit(EXIT_FAILED)
+}
+
+// Serve standard input until it ends.
+pub fn run_sim_host() -> SimRun eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut host = sim_host_new();
+    let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    let mut ended = false;
+    let input = stdin_handle();
+    let output = stdout_handle();
+    loop {
+        let line = next_line(in pending[start..pending.len()], 0);
+        if line.found && (line.terminated || ended) {
+            let from = start;
+            start = wrapping_add(start, line.next);
+            if !line.text {
+                return failed(in input_error().as_bytes());
+            }
+            match handle_line(inout host, in pending[from..wrapping_add(from, line.end)]) {
+                SimStep::SimDeclined => return SimRun::SimNotYet,
+                SimStep::SimFatal(message) => return failed(in message.as_slice()),
+                SimStep::SimSilent => {},
+                SimStep::SimReply(reply) => {
+                    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    text.extend(in reply.as_slice());
+                    text.push(NEWLINE);
+                    match write_all(output, in text.as_slice()) {
+                        Result::Ok(_) => {},
+                        Result::Err(_) => {
+                            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                            message.extend(in OUTPUT_ERROR.as_bytes());
+                            return failed(in message.as_slice());
+                        },
+                    }
+                },
+            }
+        } else if ended {
+            return SimRun::SimExit(EXIT_OK);
+        } else {
+            // Drop what the lines already read consumed, then read more.
+            if start >= READ_CHUNK || start == pending.len() {
+                let mut rest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                rest.extend(in pending[start..pending.len()]);
+                pending = rest;
+                start = 0;
+            }
+            let at = pending.len();
+            pending.resize(wrapping_add(at, READ_CHUNK), 0);
+            match read_wait(input, inout pending[at..pending.len()], WAIT_FOREVER) {
+                Result::Ok(n) => {
+                    if n > READ_END {
+                        pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                    } else {
+                        pending.truncate(at);
+                        ended = true;
+                    }
+                },
+                Result::Err(_) => {
+                    // No input to read (a WASI component has no standard
+                    // input to wait on): the Rust host reports the OS error.
+                    pending.truncate(at);
+                    return SimRun::SimNotYet;
+                },
+            }
+        }
+    }
+}
