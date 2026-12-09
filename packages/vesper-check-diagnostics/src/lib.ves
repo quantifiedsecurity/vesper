@@ -43,6 +43,7 @@ use @vesper/ast::{
     ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
+use @vesper/ast::try_option::{desugar_option_tries, functions_end};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
 };
@@ -227,13 +228,10 @@ const E_NAME: u8 = 5;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_ASSIGN: u8 = 16;
-const E_TRY: u8 = 23;
 const E_ARRAY_WRITE: u8 = 25;
 const E_INDEX: u8 = 40;
 // `Ex.y` of an index expression that is not an interval `base[lo..hi]`.
 const NO_INTERVAL: u32 = 0;
-
-const OPTION_NAME: Str = "Option";
 
 // `pass_word(Pass::Inout)` of the stream.
 const PASS_IN: u8 = 0;
@@ -820,13 +818,68 @@ fn ex_at(in ck: Ck, i: u64) -> Ex {
     ck.ex(wrapping_u32(i))
 }
 
-fn named_option(inout ck: Ck, ty: u32) -> bool {
-    if ty == NONE32 {
-        return false;
+// The `Try` expression kind of `@vesper/ast`.
+const AST_EX_TRY: u8 = 9;
+
+// Whether `a` has a `?` anywhere.
+fn has_try(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        match a.exprs.at(i) {
+            Option::Some(node) => {
+                if node.kind == AST_EX_TRY {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
     }
-    let option = ck.ctx.names.intern(in OPTION_NAME.as_bytes());
-    let node = ck.ctx.types.node(ty);
-    node.kind == TyKind::Named && node.name == option
+    false
+}
+
+// The module Rust checks in place of `a`, where `a` has a `?` on `Option` that
+// returns early (`try_option::desugar`): every such `?` as a match and return.
+// None when there is none, or when the rewrite is not taken (a module with
+// bounds or boxed objects, a view rewrite first, or a violation of the
+// original expansion).
+pub fn option_try_module(in source: Str, in a: Ast) -> Option[Ast] {
+    if !has_try(in a) || a.m_bounds.len() != 0 {
+        return Option::None;
+    }
+    let words = checked_typing_input_words_of(in source, in a);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return Option::None;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let answers = ChunkSeq::new[u64]();
+    let texts = ChunkSeq::new[u8]();
+    let (ck, _) = typed_run(in bytes, in answers, in texts);
+    if ck.option_tries.len() == 0 || !option_try_rewritable(in ck) {
+        return Option::None;
+    }
+    let after = option_try_after(in a, in ck);
+    Option::Some(desugar_option_tries(in a, in ck.option_tries, after))
+}
+
+// Whether Rust rewrites the `?` core typing recorded: a view rewrite comes
+// first, and E0143/E0144 end the check before it.
+fn option_try_rewritable(in ck: Ck) -> bool {
+    !ck.view_rewrite
+        && ck.box_coercions.len() == 0
+        && !has_word(in ck.r#out.as_slice(), "E0143")
+        && !has_word(in ck.r#out.as_slice(), "E0144")
+}
+
+// The first span past every function and typed expression of `a`, the
+// `after` of Rust's `try_option::desugar`.
+fn option_try_after(in a: Ast, in ck: Ck) -> u64 {
+    let mut end = functions_end(in a);
+    for i in 0..ck.exs.len() {
+        let e = ex_at(in ck, i).end;
+        if e > end {
+            end = e;
+        }
+    }
+    wrapping_add(end, 1)
 }
 
 // The rewrite `check_core` checks again after the core checker, if the
@@ -840,14 +893,14 @@ fn rewrite_reason(inout ck: Ck) -> Str {
     if ck.early_try {
         return REASON_EARLY_TRY;
     }
+    // A `?` on `Option` that returns early is rewritten before this
+    // (`checked_typed`); one left is in a module the rewrite does not take.
+    if ck.option_tries.len() != 0 {
+        return REASON_OPTION_TRY;
+    }
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
-        if ex.kind == E_TRY {
-            let operand = u32_at(in ck.ex_types, widen_u64(ex.x));
-            if named_option(inout ck, operand) {
-                return REASON_OPTION_TRY;
-            }
-        } else if ex.kind == E_FIELD && widen_u64(ex.x) < ck.exs.len() {
+        if ex.kind == E_FIELD && widen_u64(ex.x) < ck.exs.len() {
             // A slice interval (`xs[a..b].f`) is no element (`interval`).
             let base = ex_at(in ck, widen_u64(ex.x));
             if base.kind == E_INDEX && base.y == NO_INTERVAL {
@@ -3142,6 +3195,24 @@ fn checked_typed(
             }
             let (next, _) = typed_run(in bytes, in answers, in texts);
             ck = next;
+        }
+    }
+    if ck.option_tries.len() != 0 && option_try_rewritable(in ck) {
+        // Rust checks the module again with each early-returning `?` as a
+        // match and return; its first round's diagnostics are dropped.
+        if !plain && !resolving && !second {
+            let after = option_try_after(in a, in ck);
+            let rewritten = desugar_option_tries(in a, in ck.option_tries, after);
+            return checked_typed(
+                in source,
+                in rewritten,
+                false,
+                in rewritten,
+                false,
+                scan_len,
+                false,
+                inout d
+            );
         }
     }
     if !marked_receivers_supported(in a, inout ck) {

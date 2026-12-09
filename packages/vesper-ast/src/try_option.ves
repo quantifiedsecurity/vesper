@@ -1,0 +1,400 @@
+// `?` on `Option[T]` as an ordinary match and return (`src/loops/try_option.rs`,
+// P3b gaps lane 7, #1092; manuscript `TryExpr`).
+//
+// The checker records which `?` expressions return from the enclosing function
+// (core typing's `option_tries`, by span). Rust then checks a module in which
+// each of them is `match e { Option::Some($tryK) => $tryK, Option::None =>
+// return Option::None }`, so the early exit receives the same ownership and
+// control checks as handwritten code, and every later stage (typing words,
+// fip, the IR check) reads that module. `desugar_option_tries` is the same
+// rewrite over the `Ast`: the same traversal order, so the `$tryK` names and
+// the fresh spans (past every span the checked world uses, two apart)
+// agree with Rust's.
+
+use self::{
+    Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ListRef, PatNode,
+    StmtNode, TraitNode, ast_clone_in_heap, expr_at, list_at, list_len, none, EX_NAME,
+    PAT_CONSTRUCTOR
+};
+use self::lower::{push_decimal};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper/check-data::util::{n32, u64_at};
+
+const EX_TUPLE: u8 = 3;
+const EX_STRUCT: u8 = 4;
+const EX_BLOCK: u8 = 5;
+const EX_CALL: u8 = 6;
+const EX_FIELD: u8 = 7;
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_UNARY: u8 = 10;
+const EX_BINARY: u8 = 11;
+const EX_ASSIGN: u8 = 12;
+const EX_IF: u8 = 13;
+const EX_MATCH: u8 = 14;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const EX_LOOP: u8 = 17;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const EX_BREAK: u8 = 20;
+const EX_RETURN: u8 = 21;
+
+const PAT_BIND: u8 = 2;
+
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONFORMANCE: u8 = 6;
+
+// Lists of pairs (struct fields, match arms, constructor fields) hold two
+// words per element.
+const PAIR_WORDS: u64 = 2;
+// A span `fresh` hands out is one byte wide, and the next starts a byte later.
+const FRESH_STRIDE: u64 = 2;
+const FRESH_WIDTH: u64 = 1;
+// The words of one recorded `?`: the span's start and end.
+const TRY_WORDS: u64 = 2;
+
+const OPTION_SOME: Str = "Option::Some";
+const OPTION_NONE: Str = "Option::None";
+// The field a tuple variant's payload is bound by.
+const PAYLOAD_FIELD: Str = "0";
+// The name bound to the payload of the `k`th rewritten `?`.
+const PAYLOAD_PREFIX: Str = "$try";
+
+struct Rewrite {
+    ast: Ast,
+    tries: ChunkSeq[u64],
+    next: u64,
+    count: u64,
+    some: u32,
+    absent: u32,
+    field: u32
+}
+
+fn registered(in r: Rewrite, start: u32, end: u32) -> bool {
+    let n = r.tries.len() / TRY_WORDS;
+    for i in 0..n {
+        let at = wrapping_mul(i, TRY_WORDS);
+        if u64_at(in r.tries, at) == widen_u64(start)
+            && u64_at(in r.tries, wrapping_add(at, 1)) == widen_u64(end)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn fresh(inout r: Rewrite) -> u64 {
+    let at = r.next;
+    r.next = wrapping_add(at, FRESH_STRIDE);
+    at
+}
+
+fn alloc_expr(inout r: Rewrite, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) -> u32 {
+    let i = r.ast.exprs.alloc(ExprNode {
+        kind: kind,
+        start: n32(start),
+        end: n32(end),
+        a: a,
+        b: b,
+        c: c,
+        d: none(),
+        e: none()
+    });
+    i.raw()
+}
+
+fn alloc_pat(inout r: Rewrite, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) -> u32 {
+    let i = r.ast
+        .pats
+        .alloc(PatNode { kind: kind, start: n32(start), end: n32(end), a: a, b: b, c: c });
+    i.raw()
+}
+
+fn alloc_list(inout r: Rewrite, in words: ChunkSeq[u32]) -> u32 {
+    let n = words.len();
+    if n == 0 {
+        return 0;
+    }
+    let first = n32(r.ast.pool.len());
+    for i in 0..n {
+        match words.try_get(i) {
+            Option::Some(v) => r.ast.pool.push(v),
+            Option::None => {},
+        }
+    }
+    let list = r.ast.lists.alloc(ListRef { first: first, len: n32(n) });
+    list.raw()
+}
+
+// The name `PAYLOAD_PREFIX` followed by `k`.
+fn payload_name(inout r: Rewrite, k: u64) -> u32 {
+    let mut text = String::new();
+    text.push_str(in PAYLOAD_PREFIX);
+    push_decimal(inout text, k);
+    r.ast.names.intern(in text).id()
+}
+
+fn rewrite_list(inout r: Rewrite, list: u32, paired: bool) {
+    let len = list_len(in r.ast, list);
+    let count = if paired { len / PAIR_WORDS } else { len };
+    for i in 0..count {
+        let at = if paired {
+            wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)
+        } else {
+            i
+        };
+        let expr = list_at(in r.ast, list, at);
+        rewrite_expr(inout r, expr);
+    }
+}
+
+fn rewrite_statement(inout r: Rewrite, id: u32) {
+    if let Option::Some(stmt) = r.ast.stmts.get(idx_from_raw[StmtNode](id)) {
+        rewrite_expr(inout r, stmt.value);
+    }
+}
+
+// The children of `node` in `children`'s order.
+fn rewrite_children(inout r: Rewrite, node: ExprNode) {
+    let a = node.a;
+    let b = node.b;
+    let c = node.c;
+    match node.kind {
+        EX_TUPLE => rewrite_list(inout r, a, false),
+        EX_STRUCT => rewrite_list(inout r, b, true),
+        EX_BLOCK => {
+            for i in 0..list_len(in r.ast, a) {
+                let stmt = list_at(in r.ast, a, i);
+                rewrite_statement(inout r, stmt);
+            }
+            rewrite_expr(inout r, b);
+        },
+        EX_CALL => {
+            rewrite_expr(inout r, a);
+            for i in 0..list_len(in r.ast, c) {
+                let arg = list_at(in r.ast, c, i);
+                if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](arg)) {
+                    rewrite_expr(inout r, arg.expr);
+                }
+            }
+        },
+        EX_FIELD | EX_TRY | EX_LOOP | EX_BREAK | EX_RETURN => rewrite_expr(inout r, a),
+        EX_UNARY => rewrite_expr(inout r, b),
+        EX_INDEX | EX_RANGE => {
+            rewrite_expr(inout r, a);
+            rewrite_expr(inout r, b);
+        },
+        EX_BINARY | EX_ASSIGN | EX_FOR => {
+            rewrite_expr(inout r, b);
+            rewrite_expr(inout r, c);
+        },
+        EX_IF => {
+            rewrite_expr(inout r, a);
+            rewrite_expr(inout r, b);
+            rewrite_expr(inout r, c);
+        },
+        EX_MATCH => {
+            rewrite_expr(inout r, a);
+            rewrite_list(inout r, b, true);
+        },
+        EX_CLOSURE => rewrite_expr(inout r, node.e),
+        EX_HANDLE => {
+            if b != none() {
+                rewrite_expr(inout r, c);
+            }
+            rewrite_expr(inout r, node.d);
+            for i in 0..list_len(in r.ast, node.e) {
+                let clause = list_at(in r.ast, node.e, i);
+                if let Option::Some(clause) = r.ast.clauses.get(idx_from_raw[ClauseNode](clause)) {
+                    rewrite_expr(inout r, clause.body);
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+// The match that replaces the `?` at `id`.
+fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode) {
+    let name = payload_name(inout r, r.count);
+    r.count = wrapping_add(r.count, 1);
+    let question_start = if node.end == 0 {
+        0
+    } else {
+        wrapping_sub(node.end, 1)
+    };
+    let question_end = widen_u64(node.end);
+    let question = widen_u64(question_start);
+    // `Option::None`'s value is allocated before the payload's use.
+    let exit_at = fresh(inout r);
+    let exit_value = alloc_expr(
+        inout r,
+        EX_NAME,
+        exit_at,
+        wrapping_add(exit_at, FRESH_WIDTH),
+        r.absent,
+        none(),
+        none()
+    );
+    let exit = alloc_expr(inout r, EX_RETURN, question, question_end, exit_value, none(), none());
+    let use_at = fresh(inout r);
+    let use_payload = alloc_expr(
+        inout r,
+        EX_NAME,
+        use_at,
+        wrapping_add(use_at, FRESH_WIDTH),
+        name,
+        none(),
+        none()
+    );
+    let binder = alloc_pat(inout r, PAT_BIND, question, question_end, name, none(), none());
+    let mut fields = ChunkSeq::new[u32]();
+    fields.push(r.field);
+    fields.push(binder);
+    let field_list = alloc_list(inout r, in fields);
+    let success = alloc_pat(
+        inout r,
+        PAT_CONSTRUCTOR,
+        widen_u64(node.start),
+        widen_u64(node.end),
+        r.some,
+        field_list,
+        0
+    );
+    let failure = alloc_pat(inout r, PAT_CONSTRUCTOR, question, question_end, r.absent, 0, 0);
+    let mut arms = ChunkSeq::new[u32]();
+    arms.push(success);
+    arms.push(use_payload);
+    arms.push(failure);
+    arms.push(exit);
+    let arm_list = alloc_list(inout r, in arms);
+    let rewritten = ExprNode {
+        kind: EX_MATCH,
+        start: node.start,
+        end: node.end,
+        a: node.a,
+        b: arm_list,
+        c: none(),
+        d: none(),
+        e: none()
+    };
+    let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), rewritten);
+}
+
+fn rewrite_expr(inout r: Rewrite, id: u32) {
+    if id == none() {
+        return;
+    }
+    let node = expr_at(in r.ast, id);
+    rewrite_children(inout r, node);
+    if node.kind == EX_TRY && registered(in r, node.start, node.end) {
+        rewrite_try(inout r, id, node);
+    }
+}
+
+fn rewrite_function(inout r: Rewrite, id: u32) {
+    if let Option::Some(f) = r.ast.fns.get(idx_from_raw[FnNode](id)) {
+        rewrite_expr(inout r, f.body);
+    }
+}
+
+fn rewrite_methods(inout r: Rewrite, list: u32) {
+    for k in 0..list_len(in r.ast, list) {
+        let method = list_at(in r.ast, list, k);
+        rewrite_function(inout r, method);
+    }
+}
+
+// A copy of `a` in which every `?` whose span is in `tries` (start and end,
+// two words each) is the match above. `after` is past every span the
+// module's checked world uses.
+pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> Ast {
+    let mut scratch = String::new();
+    let mut ast = ast_clone_in_heap(in a, inout scratch);
+    let some = ast.names.intern(in OPTION_SOME).id();
+    let absent = ast.names.intern(in OPTION_NONE).id();
+    let field = ast.names.intern(in PAYLOAD_FIELD).id();
+    let mut copied = ChunkSeq::new[u64]();
+    copied.extend(in tries.as_slice());
+    let mut r = Rewrite {
+        ast: ast,
+        tries: copied,
+        next: after,
+        count: 0,
+        some: some,
+        absent: absent,
+        field: field
+    };
+    for i in 0..r.ast.m_items.len() {
+        let id = r.ast.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = r.ast.items.get(idx_from_raw[ItemNode](id)) {
+            if item.kind == ITEM_FUNCTION {
+                rewrite_function(inout r, item.node);
+            } else if item.kind == ITEM_IMPL {
+                if let Option::Some(imp) = r.ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+                    rewrite_methods(inout r, imp.methods);
+                }
+            } else if item.kind == ITEM_TRAIT {
+                if let Option::Some(t) = r.ast.traits.get(idx_from_raw[TraitNode](item.node)) {
+                    rewrite_methods(inout r, t.methods);
+                }
+            } else if item.kind == ITEM_CONFORMANCE {
+                if let Option::Some(c) = r.ast.confs.get(idx_from_raw[ConfNode](item.node)) {
+                    rewrite_methods(inout r, c.methods);
+                }
+            }
+        }
+    }
+    r.ast
+}
+
+fn method_ends(in a: Ast, list: u32, from: u64) -> u64 {
+    let mut end = from;
+    for k in 0..list_len(in a, list) {
+        let id = list_at(in a, list, k);
+        if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](id)) {
+            if widen_u64(f.end) > end {
+                end = widen_u64(f.end);
+            }
+        }
+    }
+    end
+}
+
+// The greatest end of a function span of `a` (`world.functions`' spans).
+pub fn functions_end(in a: Ast) -> u64 {
+    let mut end: u64 = 0;
+    for i in 0..a.m_items.len() {
+        let id = a.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = a.items.get(idx_from_raw[ItemNode](id)) {
+            if item.kind == ITEM_FUNCTION {
+                end = method_ends_of(in a, item.node, end);
+            } else if item.kind == ITEM_IMPL {
+                if let Option::Some(imp) = a.impls.get(idx_from_raw[ImplNode](item.node)) {
+                    end = method_ends(in a, imp.methods, end);
+                }
+            } else if item.kind == ITEM_TRAIT {
+                if let Option::Some(t) = a.traits.get(idx_from_raw[TraitNode](item.node)) {
+                    end = method_ends(in a, t.methods, end);
+                }
+            } else if item.kind == ITEM_CONFORMANCE {
+                if let Option::Some(c) = a.confs.get(idx_from_raw[ConfNode](item.node)) {
+                    end = method_ends(in a, c.methods, end);
+                }
+            }
+        }
+    }
+    end
+}
+
+fn method_ends_of(in a: Ast, id: u32, from: u64) -> u64 {
+    if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](id)) {
+        if widen_u64(f.end) > from {
+            return widen_u64(f.end);
+        }
+    }
+    from
+}

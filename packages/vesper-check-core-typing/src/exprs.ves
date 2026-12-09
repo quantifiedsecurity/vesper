@@ -604,6 +604,13 @@ pub struct Ck {
     // Set when a `?` on `Result` returns the error early (`EarlyTry::Result`):
     // Rust rewrites the module to a match and checks that again.
     early_try: bool,
+    // The spans (start, end) of each `?` on `Option` that returns `None`
+    // early (`EarlyTry::Option`): Rust rewrites the module to a match and
+    // checks that again.
+    option_tries: ChunkSeq[u64],
+    // `inout` arguments of the calls being checked whose loans are open: a
+    // `return` (the rewrite of `?`) inside a later argument crosses one (E0402).
+    inout_loans: u64,
     // Loops entered before the innermost handler: a `break` or `continue`
     // that would leave a handler is not ported.
     loop_floor: u64,
@@ -812,6 +819,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         view_base_start: NONE64,
         view_base_end: NONE64,
         early_try: false,
+        option_tries: ChunkSeq::new[u64](),
+        inout_loans: 0,
         loop_floor: 0,
         floor_kind: FLOOR_CLOSURE,
         fn_floor: 0,
@@ -4743,7 +4752,48 @@ fn try_option(inout ck: Ck, ex: Ex, payload: u32) -> u32 {
         );
         return hole;
     }
+    if !option_try_rewrite_is_clean(inout ck, result) {
+        ck.skip = true;
+        return hole;
+    }
+    ck.option_tries.push(ex.start);
+    ck.option_tries.push(ex.end);
     payload
+}
+
+// Whether the `return None` Rust's rewrite of this `?` (`try_option::desugar`,
+// checked again as ordinary code) adds no diagnostic this port does not
+// compute: the result is declared (an inferred one joins every return), no
+// clause, region, handled body or closure sits between the `?` and its
+// function (E0213, E0402, the closure's own result), no `inout` argument loan
+// is open (E0402 'return' crosses an active inout argument loan), and no
+// owned linear binding is live (E0302: it must be consumed on every
+// returning path).
+fn option_try_rewrite_is_clean(inout ck: Ck, result: u32) -> bool {
+    let hole = ck.ctx.types.infer;
+    if result == hole || result == NONE32 {
+        return false;
+    }
+    if ck.no_return != 0 || ck.handlers != 0 || ck.frames.len() != 0 || ck.inout_loans != 0 {
+        return false;
+    }
+    let barrier = match ck.barriers.try_get(wrapping_sub(ck.barriers.len(), 1)) {
+        Option::Some(kind) => kind,
+        Option::None => BARRIER_FUNCTION,
+    };
+    if barrier != BARRIER_FUNCTION {
+        return false;
+    }
+    for i in 0..ck.env.len() {
+        let local = binding(in ck, n32(i));
+        if local.pass != P_IN
+            && local.pass != P_INOUT
+            && mode(inout ck, local.ty) == TyMode::Linear
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // `Checker::constrain_literals`.
@@ -7218,6 +7268,21 @@ fn apply_args(
     in types: ChunkSeq[u32],
     inout vars: Vars
 ) -> u32 {
+    // The loans this call's `inout` arguments open end with the call.
+    let loans = ck.inout_loans;
+    let result = apply_args_loaned(inout ck, sig, ex, receiver, in types, inout vars);
+    ck.inout_loans = loans;
+    result
+}
+
+fn apply_args_loaned(
+    inout ck: Ck,
+    sig: FnSig,
+    ex: Ex,
+    receiver: u32,
+    in types: ChunkSeq[u32],
+    inout vars: Vars
+) -> u32 {
     // This call's own flag: calls in the arguments are not value calls.
     let value_callee = ck.value_callee;
     ck.value_callee = false;
@@ -7417,6 +7482,9 @@ fn apply_args(
             );
         }
         actuals.push(actual);
+        if param.pass == P_INOUT {
+            ck.inout_loans = inc(ck.inout_loans);
+        }
         let want = if has_row_type(in ck, param.ty) {
             capability_target(inout ck, sig, param.ty, in vars)
         } else {
@@ -7612,6 +7680,7 @@ fn run_body(
     probe: bool
 ) {
     ck.skip = sig_index == NONE32;
+    ck.inout_loans = 0;
     begin_run(inout ck.facts, body);
     ck.env.truncate(0);
     ck.r#out.truncate(body_mark);
