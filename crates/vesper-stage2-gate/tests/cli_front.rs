@@ -2342,3 +2342,85 @@ fn cli_front_answers_as_the_shipped_compiler() {
         );
     });
 }
+
+/// The valid corpus sources (the shipped compiler's `check` exits 0) whose
+/// `check` the Rust-free `vesper` still declines, each owned by a checker lane
+/// (`VALID_DECLINES` of tests/self_host_check_post_checks.rs gives the cause).
+/// A valid program must never decline: the list only shrinks, and the test
+/// fails both when a source joins it and when one leaves it without being
+/// removed.
+const CHECK_VALID_DECLINES: &[&str] = &[
+    // by-value `for` over a linear generator (#6554)
+    "tests/fixtures/lean_extract/linear_generator.ves",
+];
+
+#[test]
+fn cli_check_certifies_every_valid_program() {
+    with_large_stack(|| {
+        let Some(exe) = std::env::var_os(REFERENCE_ENV)
+            .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
+            .map(PathBuf::from)
+        else {
+            assert!(
+                !bazel(),
+                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
+            );
+            eprintln!(
+                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
+            );
+            return;
+        };
+        let exe = std::path::absolute(&exe).unwrap();
+        let repo = repo();
+        let dir = fresh("cli-check-valid");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let (mut valid, mut declined, mut mismatches) = (0usize, Vec::new(), Vec::new());
+        for rel in corpus(&repo) {
+            let args = vec!["check".to_string(), rel.clone()];
+            let theirs = reference(&exe, &args, &repo);
+            if theirs.code != 0 {
+                continue;
+            }
+            valid += 1;
+            let mut argv = vec!["vesper".to_string()];
+            argv.extend(args.iter().cloned());
+            let ours = cli
+                .prepared
+                .answer(&argv, &repo)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            if is_decline(&ours, &args) {
+                declined.push(rel);
+            } else if ours != theirs {
+                mismatches.push(format!(
+                    "{rel}\n=== ours\n{}=== shipped\n{}",
+                    show(&ours),
+                    show(&theirs)
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("{valid} valid sources, {} declined", declined.len());
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        let unexpected: Vec<_> = declined
+            .iter()
+            .filter(|rel| !CHECK_VALID_DECLINES.contains(&rel.as_str()))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "valid programs decline `check`: {unexpected:#?}"
+        );
+        let fixed: Vec<_> = CHECK_VALID_DECLINES
+            .iter()
+            .filter(|rel| !declined.iter().any(|d| d == *rel))
+            .collect();
+        assert!(
+            fixed.is_empty(),
+            "now certify, remove from CHECK_VALID_DECLINES: {fixed:#?}"
+        );
+    });
+}

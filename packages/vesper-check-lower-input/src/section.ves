@@ -23,6 +23,7 @@ use @vesper/check-collect::{
     region_active, shift_of, sorted_keys, source_name, word32
 };
 use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::names::{RECEIVER_MARKER_PREFIX};
 use @vesper/check-data::types::{EffNode, TyKind};
 use @vesper-std/arena::{idx_from_raw};
 use self::intrinsics::{intrinsic_class};
@@ -183,7 +184,10 @@ pub struct Facts {
     firsts: ChunkSeq[u64],
     counts: ChunkSeq[u64],
     names: ChunkSeq[u32],
-    rows: ChunkSeq[u32]
+    rows: ChunkSeq[u32],
+    // Whether a handler's names are exactly the whole bindings it moves (the
+    // linear walk followed every move), not the outer ones it could.
+    known: ChunkSeq[bool]
 }
 
 pub fn facts_new() -> Facts {
@@ -194,7 +198,8 @@ pub fn facts_new() -> Facts {
         firsts: ChunkSeq::new[u64](),
         counts: ChunkSeq::new[u64](),
         names: ChunkSeq::new[u32](),
-        rows: ChunkSeq::new[u32]()
+        rows: ChunkSeq::new[u32](),
+        known: ChunkSeq::new[bool]()
     }
 }
 
@@ -214,6 +219,13 @@ pub fn add_fact(
     f.counts.push(names.len());
     f.names.extend(in names.as_slice());
     f.rows.push(row);
+    f.known.push(false);
+}
+
+// Marks the facts last added as a handler's exact moves.
+pub fn mark_known(inout f: Facts) {
+    let last = wrapping_sub(f.known.len(), 1);
+    let _ok = f.known.try_set(last, true);
 }
 
 // The index of the facts at `start..end` (the last added), or NONE64.
@@ -239,6 +251,13 @@ fn u32_or(in s: ChunkSeq[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => NONE32,
+    }
+}
+
+fn fact_known(in f: Facts, i: u64) -> bool {
+    match f.known.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => false,
     }
 }
 
@@ -729,6 +748,35 @@ fn element_view_scrutinee(in ctx: Ctx, in a: Ast, x: u32, shift: u32) -> bool {
     !(element.kind == TyKind::Named && element.n == 0 && known.is_scalar(element.name))
 }
 
+// The operand of a receiver written with a pass (`(inout x).next()`), or `x`
+// itself: `check_core` strips the marker from the method call's base
+// (`extract_receiver_modes`), so the lowering reads the call as `x.next()` and
+// takes the receiver's pass from the method.
+fn unmarked_receiver(in a: Ast, x: u32) -> u32 {
+    let n = expr_at(in a, x);
+    if n.kind != A_UNARY {
+        return x;
+    }
+    let marker = name_text(in a, n.a);
+    if starts_with_bytes(in marker.as_bytes(), in RECEIVER_MARKER_PREFIX.as_bytes()) {
+        n.b
+    } else {
+        x
+    }
+}
+
+fn starts_with_bytes(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
 // An expression row, children first; its index (`Lw::expr`).
 fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
     let n = expr_at(in a, x);
@@ -772,7 +820,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         w.extend(in kids.as_slice());
         kind = X_STRUCT;
     } else if n.kind == A_FIELD {
-        let b = expr(inout lw, inout ctx, in a, n.a, shift);
+        let b = expr(inout lw, inout ctx, in a, unmarked_receiver(in a, n.a), shift);
         w.push(b);
         w.push(name(inout ctx, in a, n.b));
         kind = X_FIELD;
@@ -1146,13 +1194,22 @@ fn handler(
     }
     let first = u64_or(in lw.facts.firsts, at);
     let count = u64_or(in lw.facts.counts, at);
+    let outgoing = ctx.types.node(row).r2;
+    w.push(widen_u64(ctx.types.row_type(outgoing)));
+    if fact_known(in lw.facts, at) {
+        // Each move is a whole binding (root, empty path), as a closure's.
+        w.push(count);
+        for i in 0..count {
+            w.push(widen_u64(u32_or(in lw.facts.names, wrapping_add(first, i))));
+            w.push(0);
+        }
+        return;
+    }
     if mentions(in lw, in ctx, in a, n.c, first, count)
         || mentions(in lw, in ctx, in a, n.d, first, count)
     {
         lw.foreign = true;
     }
-    let outgoing = ctx.types.node(row).r2;
-    w.push(widen_u64(ctx.types.row_type(outgoing)));
     w.push(0);
 }
 

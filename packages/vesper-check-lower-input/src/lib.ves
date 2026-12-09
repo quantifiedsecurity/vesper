@@ -67,6 +67,10 @@ use @vesper/check-diagnostics::{
     checked_fields_of_deferred, injected_answers, names_beacon_types, source_params,
     telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
 };
+use @vesper/check-diagnostics::linear::{
+    HandlerMoves, handler_moves_find, handler_moves_names, handler_moves_new, handler_moves_of,
+    row_spans, span_count, span_end, span_start
+};
 use @vesper/check-diagnostics::telemetry::{telemetry_rows};
 use @vesper/check-data::diag::{diags_new};
 use @vesper/check-diagnostics::trace::{
@@ -84,7 +88,7 @@ use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_modul
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
     checked_typing_input_words_of, plain_conformance_input_words_of, typing_input_words,
-    typing_input_words_of, verification_typing_input_words
+    typing_input_words_of, verification_typing_input_words, without_generated_bodies
 };
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -96,7 +100,7 @@ use self::atomics::{
 use self::consts::{const_diagnostics};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
-use self::ircheck::{ir_body, name_ranks};
+use self::ircheck::{ir_body, name_ranks, sorted_syms};
 use self::isa::{isa_input};
 pub use self::lint_input::{
     LintFacts, LintWorld, lint_body_start, lint_effect_count, lint_effect_json, lint_facts,
@@ -112,7 +116,7 @@ use self::regions::{
 use self::post::{mentions_any, post_new};
 use self::rewind::{rewind_rows};
 use self::rows::{read_rows, set_world_rows};
-use self::section::{Facts, add_fact, facts_new, lowering_section};
+use self::section::{Facts, add_fact, facts_new, lowering_section, mark_known};
 
 // The first word of `lower_input_words`: the stream follows `PRODUCED`;
 // any other value names why the module is declined.
@@ -303,9 +307,22 @@ fn declined(code: u64) -> LowerInput {
     }
 }
 
+const NONE64: u64 = 18446744073709551615;
+
+// The row kind of a checked function (`F`): its span is where the linear walk
+// follows the handlers' moves.
+const ROW_FUNCTION: u8 = 70;
+
 // Core typing's moves of every closure and handler (moves.ves of
-// @vesper/check-core-typing) and each handler's outgoing effects.
-fn closure_facts(in ck: Ck) -> Facts {
+// @vesper/check-core-typing) and each handler's outgoing effects. A handler's
+// moves come from the linear walk of its function when it follows them all;
+// else only the outer bindings it could move are known.
+fn closure_facts(inout ck: Ck) -> Facts {
+    let mut handled = handler_moves_new();
+    let spans = row_spans(in ck, ROW_FUNCTION);
+    for k in 0..span_count(in spans) {
+        handler_moves_of(inout ck, span_start(in spans, k), span_end(in spans, k), inout handled);
+    }
     let mut facts = facts_new();
     for i in 0..moves_len(in ck.moves) {
         let start = moves_start(in ck.moves, i);
@@ -313,6 +330,17 @@ fn closure_facts(in ck: Ck) -> Facts {
         let exact = moves_exact(in ck.moves, i);
         let names = moves_names(in ck.moves, i);
         let row = handler_row(in ck, start, end);
+        if !exact {
+            let at = handler_moves_find(in handled, start, end);
+            if at != NONE64 {
+                let moved = handler_moves_names(in handled, at);
+                // `world.moves` lists a handler's bindings in name order.
+                let sorted = sorted_syms(in ck.ctx.names, in moved);
+                add_fact(inout facts, start, end, exact, in sorted, row);
+                mark_known(inout facts);
+                continue;
+            }
+        }
         add_fact(inout facts, start, end, exact, in names, row);
     }
     facts
@@ -515,7 +543,7 @@ fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
 
 // `lower_input` of a typed world.
 fn lower_typed(inout t: Typed) -> LowerInput {
-    let facts = closure_facts(in t.ck);
+    let facts = closure_facts(inout t.ck);
     let section = lowering_section(inout t.ck.ctx, in t.w, sink facts);
     if section.foreign {
         return declined(DECLINED_FOREIGN);
@@ -1050,6 +1078,11 @@ const REWIND_WORDS: Str = " rewind ";
 const REASON_TRACE: Str = "post-checks trace";
 // A lowered tensor module whose post-checks report a diagnostic.
 const REASON_TENSOR: Str = "post-checks tensor";
+// A module of pass 2 (instances of bounded functions) whose post-checks report
+// a diagnostic: its spans belong to the instances' text, not the source.
+const REASON_MONOMORPHIZED: Str = "post-checks monomorphized";
+// `checked_fields`' decline for a clean front end.
+const REASON_CLEAN: Str = "post-checks";
 // A module with `use` imports that was appended to (its spans do not index
 // the user's text).
 const REASON_USE_INJECTED: Str = "post-checks use";
@@ -1199,7 +1232,19 @@ fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
     }
     let w = checked_collected_of(in m.module);
     let (answers, answer_texts) = injected_answers(in m, in typing);
-    typed_from(sink w, in typing, false, false, in answers, in answer_texts, inout code)
+    // The front end found the module clean: the rows it dropped (coverage rows
+    // of generated code, `generated_coverage`) are not diagnostics.
+    typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )
 }
 
 // The post-checks of a source the `Telemetrable` prelude is appended to: the
@@ -1435,6 +1480,8 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
 
 // The front end's answer with the world checks' rows after the errors
 // (`checked_fields`, which declines such a source): `Fields`, or the reason.
+// A source the front end finds clean answers `REASON_CLEAN`: its post-checks
+// are `checked_all`'s.
 pub fn checked_complete(in source: Str) -> CheckedFields {
     completed(in source, checked_fields_deferred(in source))
 }
@@ -1447,6 +1494,7 @@ pub fn completed(in source: Str, sink deferred: DeferredFields) -> CheckedFields
             let a = lower_source(in source).ast;
             world_after(in source, in a, count, sink bytes, sink why)
         },
+        DeferredFields::CleanModule(_) => post_declined(REASON_CLEAN),
     }
 }
 
@@ -1457,6 +1505,60 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
+        DeferredFields::CleanModule(_) => post_declined(REASON_CLEAN),
+    }
+}
+
+// `check::check(source).diagnostics`: the front end's rows, with the world
+// checks' rows after errors, or for a clean front end the post-checks over
+// the module the front end typed (the pass 2 module of a bounded program,
+// the generator-lowered module of a `gen fn`). Declines with the reason when
+// a rule is not ported.
+pub fn checked_all(in source: Str) -> CheckedFields {
+    match checked_fields_deferred(in source) {
+        DeferredFields::Complete(fields) => fields,
+        DeferredFields::WorldPending(count, bytes, why) => {
+            let a = lower_source(in source).ast;
+            world_after(in source, in a, count, sink bytes, sink why)
+        },
+        DeferredFields::CleanModule(m) => post_checks_module(sink m),
+    }
+}
+
+// `checked_all` over the module `a` the caller lowered (a package graph's
+// merged module), `source` being the text its spans index.
+pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
+    match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::Complete(fields) => fields,
+        DeferredFields::WorldPending(count, bytes, why) => {
+            world_after(in source, in a, count, sink bytes, sink why)
+        },
+        DeferredFields::CleanModule(m) => post_checks_module(sink m),
+    }
+}
+
+// The post-checks over the module a clean front end typed. A row of a module
+// whose spans are not the source's (pass 2's instances, the tensor lowering)
+// is not relocated here: only a clean answer is carried over.
+fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
+    let mut m = module;
+    let lowered_generators = without_generated_bodies(inout m.module);
+    let mut code = PRODUCED;
+    let t = match typed_injected(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return post_declined_code(code),
+    };
+    match post_checks_typed(in m.text.as_str(), in m.module, in m.original, sink t, m.injected) {
+        CheckedFields::Fields(count, bytes) => {
+            if count != 0 && m.second {
+                return post_declined(REASON_MONOMORPHIZED);
+            }
+            if count != 0 && m.tensor {
+                return post_declined(REASON_TENSOR);
+            }
+            CheckedFields::Fields(count, bytes)
+        },
+        CheckedFields::Declined(reason) => CheckedFields::Declined(reason),
     }
 }
 
@@ -1478,6 +1580,12 @@ pub fn world_after(
 ) -> CheckedFields {
     match error_world_rows(in source, in a) {
         CheckedFields::Fields(more, extra) => {
+            // The front end wrote the E0110 of each `use` import among its
+            // rows; Rust adds them after every other row, these checks' too.
+            let imports = use_spans(in a);
+            if more != 0 && imports.len() != 0 {
+                return CheckedFields::Declined(why);
+            }
             // Each byte string starts with its count (a u64 LE).
             let total = wrapping_add(count, more);
             let mut joined = ChunkSeq::new[u8]();
@@ -1506,6 +1614,23 @@ pub fn checked_markers_text(in source: Str) -> ChunkSeq[u64] {
 pub fn checked_complete_packed(in source: Str) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
     match checked_complete(in source) {
+        CheckedFields::Fields(count, bytes) => {
+            r#out.push(POST_FIELDS_TAG);
+            r#out.extend(in bytes.as_slice());
+        },
+        CheckedFields::Declined(reason) => {
+            r#out.push(POST_DECLINED_TAG);
+            r#out.extend(in reason.as_slice());
+        },
+    }
+    pack_text(in r#out)
+}
+
+// `checked_all` for the differential (the answer the Rust-free CLI's `check`
+// gives), laid out as `post_checks_packed`.
+pub fn checked_all_packed(in source: Str) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u8]();
+    match checked_all(in source) {
         CheckedFields::Fields(count, bytes) => {
             r#out.push(POST_FIELDS_TAG);
             r#out.extend(in bytes.as_slice());

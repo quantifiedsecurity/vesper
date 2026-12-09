@@ -104,6 +104,23 @@ fn complete(source: &str) -> Result<Vec<u8>, String> {
     unpacked(&complete_entry().words(source.as_bytes()))
 }
 
+fn all_entry() -> &'static Entry {
+    static PACKAGE: OnceLock<Package> = OnceLock::new();
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        PACKAGE
+            .get_or_init(|| Package::load("packages/vesper-check-lower-input"))
+            .entry("checked_all_packed", true)
+    })
+}
+
+/// `checked_all`'s answer for `source`: what the Rust-free CLI's `check`
+/// answers (the front end's rows, the world checks after errors, or the
+/// post-checks over the module the front end typed).
+fn all(source: &str) -> Result<Vec<u8>, String> {
+    unpacked(&all_entry().words(source.as_bytes()))
+}
+
 fn post(source: &str) -> Result<Vec<u8>, String> {
     unpacked(&post_entry().words(source.as_bytes()))
 }
@@ -178,8 +195,15 @@ fn single_files() -> Vec<(String, String)> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1usize)
         .max(1);
+    // `CHECK_HARNESS_OFFSET` starts the sampling that many files in, so the
+    // chunks of one stride can run side by side.
+    let offset = std::env::var("CHECK_HARNESS_OFFSET")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0usize);
     paths
         .into_iter()
+        .skip(offset)
         .step_by(stride)
         .filter_map(|p| {
             let source = std::fs::read_to_string(&p).ok()?;
@@ -376,6 +400,44 @@ fn small_sources_match_rust() {
         let r = rust(source).expect("parses");
         assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
         assert_eq!(post(source), Ok(hybrid_fields(&r)), "{source}");
+    }
+}
+
+/// `yield from` generators: the lowered `next` polls its delegate through a
+/// receiver written with a pass (`(inout $delegate).next()`). The lowering reads
+/// the call as `$delegate.next()` (`check_core` strips the marker), so the
+/// delegate is borrowed, not moved, and the IR check is clean as Rust's is.
+const YIELD_FROM_SOURCES: [&str; 3] = [
+    "gen fn values() -> u64 { yield 20; yield 21; }
+gen fn delegated() -> u64 { yield from values(); yield 100; }
+fn main() -> u64 {
+    let mut source = delegated();
+    match (inout source).next() { Option::Some(v) => v, Option::None => 0 }
+}",
+    "gen fn values() -> u64 { yield 1; }
+gen fn twice() -> u64 { yield from values(); yield from values(); }
+fn main() -> u64 {
+    let mut source = twice();
+    let first = (inout source).next();
+    let second = (inout source).next();
+    match second { Option::Some(v) => v, Option::None => 0 }
+}",
+    "gen fn values() -> u64 { yield 7; }
+gen fn nested() -> u64 { yield from values(); yield 8; }
+gen fn outer() -> u64 { yield from nested(); yield 9; }
+fn main() -> u64 {
+    let mut source = outer();
+    match (inout source).next() { Option::Some(v) => v, Option::None => 0 }
+}",
+];
+
+#[test]
+fn yield_from_generators_answer_rust_rows() {
+    let _quiet = quiet_panics();
+    for source in YIELD_FROM_SOURCES {
+        let r = rust(source).expect("parses");
+        assert!(r.is_empty(), "{source}");
+        assert_eq!(all(source), Ok(hybrid_fields(&r)), "{source}");
     }
 }
 
@@ -696,6 +758,100 @@ fn error_world_sources_match_rust_or_decline() {
     tally.report("error world sources");
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(tally.matched >= 3, "{} match", tally.matched);
+}
+
+/// The valid corpus files the CLI's `check` still declines, each with the
+/// cause and the lane that owns it. The test fails when a file leaves the list
+/// (delete its line) or joins it, so the list only shrinks.
+const VALID_DECLINES: &[&str] = &[
+    // by-value `for` over a linear generator (#6554)
+    "tests/fixtures/lean_extract/linear_generator.ves",
+];
+
+/// Every valid program (Rust finds no diagnostic) certifies on the path the
+/// CLI's `check` takes, and whatever that path answers for any corpus file
+/// or mutant equals Rust's rows. A valid program must never decline.
+#[test]
+fn valid_programs_certify_on_the_cli_path() {
+    let _quiet = quiet_panics();
+    let only = std::env::var("CHECK_HARNESS_ONLY").unwrap_or_default();
+    let files: Vec<_> = single_files()
+        .into_iter()
+        .filter(|(name, _)| name.contains(&only))
+        .collect();
+    let mut declined: Vec<String> = vec![];
+    let mut certified = 0usize;
+    let mut differ: Vec<String> = vec![];
+    let mut compare = |name: &str, source: &str, valid_only: bool| {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            return;
+        };
+        let valid = r.is_empty();
+        if valid_only && !valid {
+            return;
+        }
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => {
+                if valid {
+                    certified += 1;
+                }
+            }
+            Ok(Ok(fields)) => {
+                eprintln!(
+                    "  ours {:?}\n  rust {:?}",
+                    String::from_utf8_lossy(&fields),
+                    String::from_utf8_lossy(&hybrid_fields(&r))
+                );
+                differ.push(format!("{name}: rust has {} rows", r.len()))
+            }
+            Ok(Err(reason)) => {
+                if valid {
+                    declined.push(format!("{name} | {reason}"));
+                }
+            }
+            Err(_) => differ.push(format!("{name}: the Vesper chain failed")),
+        }
+    };
+    for (name, source) in &files {
+        compare(name, source, false);
+    }
+    for (i, (name, source)) in files.iter().enumerate() {
+        let mutant = MUTANTS[i % MUTANTS.len()];
+        compare(
+            &format!("{name} + {mutant}"),
+            &format!("{source}\n{mutant}\n"),
+            false,
+        );
+    }
+    eprintln!(
+        "{certified} valid programs certify, {} decline",
+        declined.len()
+    );
+    for d in &declined {
+        eprintln!("  declined {d}");
+    }
+    for d in &differ {
+        eprintln!("  differs {d}");
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
+    let unexpected: Vec<_> = declined
+        .iter()
+        .filter(|d| !VALID_DECLINES.iter().any(|known| d.starts_with(known)))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "valid programs decline: {unexpected:#?}"
+    );
+    if !sampled() && only.is_empty() {
+        let fixed: Vec<_> = VALID_DECLINES
+            .iter()
+            .filter(|known| !declined.iter().any(|d| d.starts_with(**known)))
+            .collect();
+        assert!(
+            fixed.is_empty(),
+            "now certify, remove from VALID_DECLINES: {fixed:#?}"
+        );
+    }
 }
 
 /// The shapes Rust's check rejected in the `@vesper/cli` and

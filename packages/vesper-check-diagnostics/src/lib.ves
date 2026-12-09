@@ -40,7 +40,7 @@
 
 use @vesper/ast::{
     Ast, ArgNode, ExprNode, ItemNode, ParamNode, PatNode, StmtNode, TraitNode, UseNode,
-    ast_clone_in_heap, expr_at, list_at, list_len, none
+    ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/check-collect::{
@@ -369,6 +369,11 @@ struct Diags {
     // chain would otherwise decline.
     defer_world: bool,
     world_pending: ChunkSeq[u8],
+    // The module a clean front end typed last (at most one), for the post-checks
+    // to run over: `checked_typed` leaves it when it answers "post-checks".
+    clean: ChunkSeq[InjectedModule],
+    // The module core typing sees is the one `tensor_types` lowered.
+    tensor_lowered: bool,
     // The missing passing markers core typing recorded, as `Ck::markers`
     // rows (`MARKER_WIDTH` words each), over every run of the chain.
     markers: ChunkSeq[u64]
@@ -385,6 +390,8 @@ fn diags_new() -> Diags {
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         world_pending: ChunkSeq::new[u8](),
+        clean: ChunkSeq::new[InjectedModule](),
+        tensor_lowered: false,
         markers: ChunkSeq::new[u64]()
     }
 }
@@ -2280,7 +2287,15 @@ pub struct InjectedModule {
     original: Ast,
     plain: bool,
     // Trait calls are answered by the Pact session of `original` (the pass 1 module).
-    resolving: bool
+    resolving: bool,
+    // The module a `Telemetrable` prelude was appended to: the rules E0756-E0758
+    // run once the other checks are clean.
+    injected: bool,
+    // The module is pass 2's: instances in place of the bounded functions, its
+    // text the source with each instance's copy of its origin.
+    second: bool,
+    // The module is the one `tensor_types` lowers the source to.
+    tensor: bool
 }
 
 // What a `Telemetrable` source's post-checks need, or None for a source that is
@@ -2317,7 +2332,10 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 module: plain,
                 original: a,
                 plain: true,
-                resolving: false
+                resolving: false,
+                injected: true,
+                second: false,
+                tensor: false
             }),
         Option::None => (),
     }
@@ -2328,7 +2346,10 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 module: first,
                 original: a,
                 plain: true,
-                resolving: true
+                resolving: true,
+                injected: true,
+                second: false,
+                tensor: false
             }),
         Option::None => (),
     }
@@ -2340,7 +2361,10 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
         module: copy,
         original: a,
         plain: false,
-        resolving: false
+        resolving: false,
+        injected: true,
+        second: false,
+        tensor: false
     })
 }
 
@@ -2477,6 +2501,7 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
     if standalone {
         match elaborate_module(in a) {
             TensorStage::TensorLowered(lowered) => {
+                d.tensor_lowered = true;
                 let reason = checked_core(
                     in source,
                     in lowered.ast,
@@ -3246,6 +3271,7 @@ fn checked_typed(
     // The rows of the functions' declarations and of the ownership proof
     // go where `check::check` writes them among core typing's.
     let mut placed_unwinds = false;
+    let mut telemetry_module = false;
     if !clean && found.len() == 0 && unwinds.len() != 0 && !mismatch_precedes(in d, in unwinds) {
         // The ownership walk runs separately from core typing. Mixed diagnostics
         // need their original evaluation order before the driver can print them.
@@ -3287,6 +3313,7 @@ fn checked_typed(
             if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }
+            telemetry_module = telemetrable;
             match trace_rows(in ck, in a, in user) {
                 Option::Some(_) => {},
                 // The walk needs the `Trace` operations in the module; one that
@@ -3309,6 +3336,24 @@ fn checked_typed(
         // The E0110 rows of `use` imports come after the post-checks' rows
         // (`use_spans`, asked for by @vesper/check-lower-input).
         if unwinds.len() == 0 && d.rows.len() == 0 {
+            // The post-checks run over the module typed here.
+            let mut scratch = String::new();
+            let typed = ast_clone_in_heap(in a, inout scratch);
+            // The first pass's module: its `use` imports and the injected
+            // prelude's tail are read from it.
+            let first = ast_clone_in_heap(in original, inout scratch);
+            let mut text_copy = String::new();
+            text_copy.push_str(in source);
+            d.clean.push(InjectedModule {
+                text: text_copy,
+                module: typed,
+                original: first,
+                plain: plain,
+                resolving: resolving,
+                injected: telemetry_module,
+                second: second,
+                tensor: d.tensor_lowered
+            });
             return reason_text(in REASON_CLEAN);
         }
     }
@@ -3554,7 +3599,10 @@ pub enum DeferredFields {
     // The rows before the world checks (count and bytes, as `Fields`), and
     // the reason `checked_fields` declines with: the caller appends the rows
     // of `seq`, `strings`, `atomics` and `arrays` `check_world`, or declines.
-    WorldPending(u64, ChunkSeq[u8], ChunkSeq[u8])
+    WorldPending(u64, ChunkSeq[u8], ChunkSeq[u8]),
+    // The front end found nothing: the module it typed last, whose post-checks
+    // decide (`checked_fields`' "post-checks" decline, with the module).
+    CleanModule(InjectedModule)
 }
 
 // `checked_fields`, but a source whose world checks may add rows after the
@@ -3687,8 +3735,16 @@ fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {
                 DeferredFields::Complete(CheckedFields::Fields(count, bytes))
             }
         },
-        CheckedFields::Declined(why_not) =>
-            DeferredFields::Complete(CheckedFields::Declined(why_not)),
+        CheckedFields::Declined(why_not) => {
+            if is_clean_decline(in why_not.as_slice()) {
+                let mut owned = d;
+                match owned.clean.pop() {
+                    Option::Some(module) => return DeferredFields::CleanModule(module),
+                    Option::None => {},
+                }
+            }
+            DeferredFields::Complete(CheckedFields::Declined(why_not))
+        },
     }
 }
 

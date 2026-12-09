@@ -245,7 +245,70 @@ struct Proof {
     // handled bodies the walk is inside (no jump out of one is followed).
     args: u64,
     // How many `if` branches and `match` arms the walk is inside.
-    branches: u64
+    branches: u64,
+    // The handlers whose state or body the walk is inside, innermost last: each
+    // one's id, span, the binding count below which bindings are outside it,
+    // and whether its moves are followed (`exact`).
+    frame_ids: ChunkSeq[u64],
+    frame_starts: ChunkSeq[u64],
+    frame_ends: ChunkSeq[u64],
+    frame_floors: ChunkSeq[u64],
+    frame_exact: ChunkSeq[bool],
+    frame_counter: u64,
+    // The moves noted so far: (frame id, name) pairs.
+    frame_moves: ChunkSeq[u64],
+    // The handlers the walk has left.
+    done: HandlerMoves
+}
+
+// What each handler's state and handled body move out of the bindings outside
+// it (`world.moves` of the handler at `starts[k]..ends[k]`, `Checker::expr`):
+// the names of the whole bindings moved, `names[firsts[k]..firsts[k] +
+// counts[k]]`. `exact[k]` is false when a move could not be followed (a part
+// of a binding, a closure, a type not known): the names are then not the
+// handler's moves.
+pub struct HandlerMoves {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    exact: ChunkSeq[bool],
+    firsts: ChunkSeq[u64],
+    counts: ChunkSeq[u64],
+    names: ChunkSeq[u32]
+}
+
+pub fn handler_moves_new() -> HandlerMoves {
+    HandlerMoves {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        exact: ChunkSeq::new[bool](),
+        firsts: ChunkSeq::new[u64](),
+        counts: ChunkSeq::new[u64](),
+        names: ChunkSeq::new[u32]()
+    }
+}
+
+// The index of the handler at `start..end` whose moves the walk followed
+// exactly, or NONE64.
+pub fn handler_moves_find(in m: HandlerMoves, start: u64, end: u64) -> u64 {
+    for k in 0..m.starts.len() {
+        if u64_at(in m.starts, k) == start
+            && u64_at(in m.ends, k) == end
+            && m.exact.try_get(k).unwrap_or(false)
+        {
+            return k;
+        }
+    }
+    NONE64
+}
+
+// The whole bindings handler `k` moves (symbols).
+pub fn handler_moves_names(in m: HandlerMoves, k: u64) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    let first = u64_at(in m.firsts, k);
+    for j in 0..u64_at(in m.counts, k) {
+        names.push(u32_at(in m.names, wrapping_add(first, j)));
+    }
+    names
 }
 
 pub fn ex_type(in ck: Ck, e: u32) -> u32 {
@@ -1249,6 +1312,41 @@ fn names_binding_inside(in ck: Ck, root: u32, site: u64, start: u64, end: u64) -
     false
 }
 
+// The handlers the walk is inside that the binding at `i` is outside of: a
+// move of it is theirs. A binding of a type that is `copy` is not moved.
+fn note_move(inout ck: Ck, inout st: Proof, i: u64, e: u32) {
+    if st.frame_ids.len() == 0 {
+        return;
+    }
+    let ty = ex_type(in ck, e);
+    if ty != NONE32 && mode_at(inout ck, ty, st.scope) == TyMode::Copy {
+        return;
+    }
+    let name = ck.ex(e).x;
+    for k in 0..st.frame_ids.len() {
+        if i >= u64_at(in st.frame_floors, k) {
+            continue;
+        }
+        if ty == NONE32 {
+            let _ok = st.frame_exact.try_set(k, false);
+        } else {
+            st.frame_moves.push(u64_at(in st.frame_ids, k));
+            st.frame_moves.push(widen_u64(name));
+        }
+    }
+}
+
+// A move out of part of the binding at `i` (NONE64: of a closure's captures or
+// of something no binding names): the handlers it is outside of cannot name it
+// as a whole binding.
+fn note_part_move(inout st: Proof, i: u64) {
+    for k in 0..st.frame_ids.len() {
+        if i == NONE64 || i < u64_at(in st.frame_floors, k) {
+            let _ok = st.frame_exact.try_set(k, false);
+        }
+    }
+}
+
 // A use of the name `e`: a move when `own`, else a borrow.
 fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     let ex = ck.ex(e);
@@ -1267,6 +1365,9 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             return;
         }
         set_bound(inout st, i, b);
+    }
+    if own {
+        note_move(inout ck, inout st, i, e);
     }
     if b.lin == LIN_NO {
         return;
@@ -1346,9 +1447,13 @@ fn borrowed_parameter(in ck: Ck, b: Bound) -> bool {
 fn part_move(inout ck: Ck, inout st: Proof, e: u32) {
     let root = place_root(in ck, e);
     if root == NONE32 {
+        note_part_move(inout st, NONE64);
         return;
     }
     let i = find(in st, root);
+    if i != NONE64 {
+        note_part_move(inout st, i);
+    }
     if i != NONE64 && bound_at(in st, i).lin != LIN_NO {
         st.ok = false;
     }
@@ -2191,6 +2296,8 @@ fn back_edge(inout ck: Ck, inout st: Proof, start: u64, end: u64) {
 // A closure or handler: followed only when nothing linear is inside it
 // or reaches into it from the bindings in scope.
 fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
+    // A closure takes the bindings it names (`closure_moves`): not followed here.
+    note_part_move(inout st, NONE64);
     for i in 0..st.binds.len() {
         let b = bound_at(in st, i);
         // A linear binding the body does not name is not captured.
@@ -2377,9 +2484,52 @@ fn known_scalar(in ck: Ck, ty: u32) -> bool {
         || (node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name))
 }
 
+// The handler `frame`'s state and body are walked: its moves are recorded.
+fn leave_handler(inout st: Proof, frame: u64) {
+    let _id = st.frame_ids.pop();
+    let start = st.frame_starts.pop().unwrap_or(0);
+    let end = st.frame_ends.pop().unwrap_or(0);
+    let _floor = st.frame_floors.pop();
+    let exact = st.frame_exact.pop().unwrap_or(false);
+    st.done.starts.push(start);
+    st.done.ends.push(end);
+    st.done.exact.push(exact);
+    st.done.firsts.push(st.done.names.len());
+    let names_first = st.done.names.len();
+    let mut count: u64 = 0;
+    let mut k: u64 = 0;
+    for _n in 0..st.frame_moves.len() {
+        if k >= st.frame_moves.len() {
+            break;
+        }
+        if u64_at(in st.frame_moves, k) == frame {
+            let name = wrapping_u32(u64_at(in st.frame_moves, wrapping_add(k, 1)));
+            let mut seen = false;
+            for j in 0..count {
+                if u32_at(in st.done.names, wrapping_add(names_first, j)) == name {
+                    seen = true;
+                }
+            }
+            if !seen {
+                st.done.names.push(name);
+                count = wrapping_add(count, 1);
+            }
+        }
+        k = wrapping_add(k, 2);
+    }
+    st.done.counts.push(count);
+}
+
 // A `handle` evaluates its state before installation. Scalar state is copy
 // and needs no linear state guard. Other state still requires its own proof.
 fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let frame = st.frame_counter;
+    st.frame_counter = wrapping_add(st.frame_counter, 1);
+    st.frame_ids.push(frame);
+    st.frame_starts.push(ex.start);
+    st.frame_ends.push(ex.end);
+    st.frame_floors.push(st.binds.len());
+    st.frame_exact.push(true);
     if ex.z != NONE32 {
         if !known_scalar(in ck, ex_type(in ck, ex.z)) {
             st.ok = false;
@@ -2400,6 +2550,7 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.frame_floor.push(st.binds.len());
     st.frame_id.push(id);
     walk(inout ck, inout st, ex.x, true);
+    leave_handler(inout st, frame);
     let depth = wrapping_sub(st.frame_start.len(), 1);
     st.frame_start.truncate(depth);
     st.frame_floor.truncate(depth);
@@ -2662,6 +2813,50 @@ pub fn linear_proof(
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind]
 ) -> bool {
+    let mut moves = handler_moves_new();
+    proof_run(inout ck, in user, lo, hi, inout unwinds, inout moves)
+}
+
+// Appends to `moves` what each handler in the function at `lo..hi` moves out
+// of the bindings outside it. A function the walk cannot follow (or has no
+// body) records nothing, so its handlers have no exact moves. Writes no rows.
+pub fn handler_moves_of(inout ck: Ck, lo: u64, hi: u64, inout moves: HandlerMoves) {
+    let mut user = ChunkSeq::new[u8]();
+    for _i in 0..ck.params.len() {
+        user.push(1);
+    }
+    let mut unwinds = ChunkSeq::new[FailUnwind]();
+    let mut found = handler_moves_new();
+    let rows = ck.r#out.len();
+    if proof_run(inout ck, in user, lo, hi, inout unwinds, inout found) {
+        append_moves(inout moves, in found);
+    }
+    ck.r#out.truncate(rows);
+}
+
+fn append_moves(inout into: HandlerMoves, in from: HandlerMoves) {
+    for k in 0..from.starts.len() {
+        into.starts.push(u64_at(in from.starts, k));
+        into.ends.push(u64_at(in from.ends, k));
+        into.exact.push(from.exact.try_get(k).unwrap_or(false));
+        into.firsts.push(into.names.len());
+        let count = u64_at(in from.counts, k);
+        into.counts.push(count);
+        let first = u64_at(in from.firsts, k);
+        for j in 0..count {
+            into.names.push(u32_at(in from.names, wrapping_add(first, j)));
+        }
+    }
+}
+
+fn proof_run(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    lo: u64,
+    hi: u64,
+    inout unwinds: ChunkSeq[FailUnwind],
+    inout moves: HandlerMoves
+) -> bool {
     // The body: the one core typing checked for this span, else the last
     // expression read inside it.
     let mut body = NONE32;
@@ -2708,7 +2903,15 @@ pub fn linear_proof(
         branch_floor: 0,
         ops: ops,
         args: 0,
-        branches: 0
+        branches: 0,
+        frame_ids: ChunkSeq::new[u64](),
+        frame_starts: ChunkSeq::new[u64](),
+        frame_ends: ChunkSeq::new[u64](),
+        frame_floors: ChunkSeq::new[u64](),
+        frame_exact: ChunkSeq::new[bool](),
+        frame_counter: 0,
+        frame_moves: ChunkSeq::new[u64](),
+        done: handler_moves_new()
     };
     for i in 0..ck.params.len() {
         let p = ck.param(i);
@@ -2743,6 +2946,7 @@ pub fn linear_proof(
     exhaust_report(inout ck, inout st, 0, root.start, root.end);
     if st.ok {
         unwinds.extend(in st.unwinds.as_slice());
+        append_moves(inout moves, in st.done);
     }
     st.ok
 }
