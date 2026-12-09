@@ -15,6 +15,41 @@ use cranelift_codegen::{
 use cranelift_module::{DataId, Linkage, ModuleDeclarations, ModuleReloc, ModuleRelocTarget};
 use std::{collections::BTreeSet, sync::OnceLock};
 
+/// How a function is defined: in a relocatable object, or in JIT memory.
+#[derive(Clone, Copy)]
+pub enum DefinitionLinkage {
+    Object,
+    Jit,
+}
+impl DefinitionLinkage {
+    /// JIT code, generated helper bodies and data need not share an allocation.
+    /// Apply after instrumentation and before observers or machine-code lowering.
+    pub fn normalize_references(self, function: &mut Function) {
+        if matches!(self, Self::Object) {
+            return;
+        }
+        for target in function.dfg.ext_funcs.values_mut() {
+            target.colocated = false;
+        }
+        for global in function.global_values.values_mut() {
+            if let GlobalValueData::Symbol { colocated, .. } = global {
+                *colocated = false;
+            }
+        }
+    }
+    pub fn function(self, entry: bool) -> Linkage {
+        match self {
+            Self::Object if entry => Linkage::Export,
+            Self::Object => Linkage::Local,
+            // JIT allocations need not be within a signed 32-bit displacement
+            // of one another. A final linkage makes Cranelift assume they are
+            // colocated; Preemptible is definable without that assumption.
+            // The host linker resolves defined functions to their compiled addresses.
+            Self::Jit => Linkage::Preemptible,
+        }
+    }
+}
+
 /// Opcodes in the architecture-independent integer block format.
 #[repr(u64)]
 #[derive(Clone, Copy)]
@@ -263,7 +298,7 @@ static RELOCATION_ENCODER: OnceLock<Encoder> = OnceLock::new();
 static AARCH64_ENCODER: OnceLock<Encoder> = OnceLock::new();
 static WINDOWS_ENCODER: OnceLock<Encoder> = OnceLock::new();
 
-pub(super) fn has_encoder() -> bool {
+pub fn has_encoder() -> bool {
     ENCODER.get().is_some() || RELOCATION_ENCODER.get().is_some() || AARCH64_ENCODER.get().is_some()
 }
 
@@ -327,8 +362,8 @@ const X86_SWIZZLE_ZERO_INDEX: u8 = 0x80;
 const MAX_LINEARIZED_BRANCHES: usize = 32;
 // Keep small joins linear. Compare tape sizes once repeated bodies are substantial.
 const MIN_DUPLICATED_INSTRUCTIONS_FOR_CFG: usize = 32;
-pub(super) const FUNCTION_NAMESPACE: u32 = 0;
-pub(super) const DATA_NAMESPACE: u32 = 1;
+pub const FUNCTION_NAMESPACE: u32 = 0;
+pub const DATA_NAMESPACE: u32 = 1;
 const REL32_BYTES: i64 = size_of::<i32>() as i64;
 const PLT_CALL: u64 = 0;
 const RELATIVE_DATA: u64 = 1;
@@ -4109,13 +4144,23 @@ fn windows_signature(signature: &Signature) -> bool {
             .all(windows_scalar)
 }
 
+/// Whether `triple` is exactly `x86_64-*-windows-msvc`, the only target the
+/// Win64 encoder serves.
+pub fn is_x86_64_windows_msvc(triple: &target_lexicon::Triple) -> bool {
+    use target_lexicon::{Architecture, BinaryFormat, Environment, OperatingSystem};
+    triple.architecture == Architecture::X86_64
+        && triple.environment == Environment::Msvc
+        && triple.binary_format == BinaryFormat::Coff
+        && triple.operating_system == OperatingSystem::Windows
+}
+
 fn windows_program(
     function: &Function,
     isa: &dyn TargetIsa,
     declarations: Option<&ModuleDeclarations>,
 ) -> Option<(IntegerProgram, Option<IntegerProgram>)> {
     let signature = &function.signature;
-    if super::windows::check_target(isa.triple()).is_err()
+    if !is_x86_64_windows_msvc(isa.triple())
         || isa.flags().preserve_frame_pointers()
         || isa.flags().enable_pinned_reg()
         || !windows_signature(signature)
@@ -4138,13 +4183,13 @@ fn windows_program(
     Some((primary, fallback))
 }
 
-pub(super) struct WindowsCode {
+pub struct WindowsCode {
     pub code: MachineCode,
     pub unwind: Option<Vec<u8>>,
 }
 
 /// Windows functions include their relocations and an unwind record for any frame.
-pub(super) fn encode_windows_function(
+pub fn encode_windows_function(
     isa: &dyn TargetIsa,
     function: &Function,
     declarations: &ModuleDeclarations,
@@ -4403,7 +4448,7 @@ fn integer_program(
     Some((linear, None))
 }
 
-pub(super) struct MachineCode {
+pub struct MachineCode {
     pub bytes: Vec<u8>,
     pub relocations: Vec<ModuleReloc>,
 }
@@ -4639,7 +4684,7 @@ fn encode_integer_block(
     isa: &dyn TargetIsa,
     function: &Function,
     declarations: Option<&ModuleDeclarations>,
-    linkage: super::DefinitionLinkage,
+    linkage: DefinitionLinkage,
 ) -> Option<MachineCode> {
     use target_lexicon::{Aarch64Architecture, Architecture, BinaryFormat, OperatingSystem};
 
@@ -4647,7 +4692,7 @@ fn encode_integer_block(
         return None;
     }
     let triple = isa.triple();
-    let object = matches!(linkage, super::DefinitionLinkage::Object);
+    let object = matches!(linkage, DefinitionLinkage::Object);
     let hosted = matches!(
         (triple.operating_system, triple.binary_format),
         (OperatingSystem::Linux, BinaryFormat::Elf)
@@ -4732,14 +4777,14 @@ pub fn define_object_if_supported(
     id: cranelift_module::FuncId,
     context: &cranelift_codegen::Context,
 ) -> Option<Result<usize, String>> {
-    define_if_supported(module, id, context, super::DefinitionLinkage::Object)
+    define_if_supported(module, id, context, DefinitionLinkage::Object)
 }
 
 fn define_if_supported(
     module: &mut dyn cranelift_module::Module,
     id: cranelift_module::FuncId,
     context: &cranelift_codegen::Context,
-    linkage: super::DefinitionLinkage,
+    linkage: DefinitionLinkage,
 ) -> Option<Result<usize, String>> {
     let code = encode_integer_block(
         module.isa(),
@@ -4759,11 +4804,11 @@ fn define_if_supported(
 
 /// Defines one already-lowered function. Instrumented and observed
 /// compilation need the original code generator's metadata.
-pub(super) fn define(
+pub fn define(
     module: &mut impl cranelift_module::Module,
     id: cranelift_module::FuncId,
     context: &mut cranelift_codegen::Context,
-    linkage: Option<super::DefinitionLinkage>,
+    linkage: Option<DefinitionLinkage>,
 ) -> Result<(), String> {
     if let Some(result) =
         linkage.and_then(|linkage| define_if_supported(module, id, context, linkage))

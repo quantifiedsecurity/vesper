@@ -1,9 +1,6 @@
 //! Mach-O writer differentials for the native backend.
 
-#[rustfmt::skip]
-#[allow(clippy::all)]
-#[path = "../port/native_backend.rs"]
-mod binding;
+use vesper_native_encoder_tests::binding;
 
 use object::{
     Architecture, FileFlags, Object, ObjectSection, ObjectSymbol, SectionFlags, SymbolScope, macho,

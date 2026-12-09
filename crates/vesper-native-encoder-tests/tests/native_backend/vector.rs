@@ -12,8 +12,8 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
-use vesper::native::machine::x86_64_block_words;
 use vesper_cranelift_sys::host_jit::Jit;
+use vesper_native_machine::x86_64_block_words;
 
 const VECTOR_BYTES: usize = 16;
 const UNALIGNED: i32 = 1;

@@ -131,12 +131,7 @@ pub fn is_windows(triple: &target_lexicon::Triple) -> bool {
 
 /// Accept exactly `x86_64-*-windows-msvc`.
 pub fn check_target(triple: &target_lexicon::Triple) -> Result<(), WindowsNativeError> {
-    use target_lexicon::{Architecture, BinaryFormat, Environment};
-    if triple.architecture == Architecture::X86_64
-        && triple.environment == Environment::Msvc
-        && triple.binary_format == BinaryFormat::Coff
-        && is_windows(triple)
-    {
+    if vesper_native_machine::is_x86_64_windows_msvc(triple) {
         Ok(())
     } else {
         Err(WindowsNativeError::UnsupportedTarget(triple.to_string()))

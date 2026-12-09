@@ -4,14 +4,10 @@
 #[path = "support/host_jit.rs"]
 mod host_jit;
 
-#[rustfmt::skip]
-#[allow(clippy::all)]
-#[path = "../port/native_backend.rs"]
-mod binding;
+use vesper_native_encoder_tests::binding;
 
 use object::{
-    Architecture, LittleEndian as LE, Object, ObjectSection, ObjectSymbol, RelocationTarget, pe,
-    read::coff::ImageSymbol,
+    Architecture, LittleEndian as LE, Object, ObjectSection, pe, read::coff::ImageSymbol,
 };
 use std::collections::HashMap;
 
@@ -105,193 +101,12 @@ pub(crate) fn candidate(words: &[u64], bytes: &[u8]) -> Vec<u8> {
     binding::x86_64_coff_object(words, bytes)
 }
 
-pub(crate) fn fixture(source: &str, optimize: bool) -> Vec<u8> {
-    let parsed = vesper::parser::parse(source);
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let checked = vesper::check::check(&parsed.module);
-    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    vesper::native::object_with_options(&checked.world, "main", Some(TARGET), optimize)
-        .unwrap()
-        .0
-}
-
 fn windows_packet(packet: &[u8]) -> (&[u8], &[u8], &[u8]) {
     let (length, body) = packet.split_first_chunk::<MACHINE_WORD_BYTES>().unwrap();
     let (code, rest) = body.split_at(u64::from_le_bytes(*length) as usize);
     let (length, body) = rest.split_first_chunk::<MACHINE_WORD_BYTES>().unwrap();
     let (unwind, relocations) = body.split_at(u64::from_le_bytes(*length) as usize);
     (code, unwind, relocations)
-}
-
-fn swapped_fixture(source: &str, optimize: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
-    use std::{cell::RefCell, sync::Once};
-
-    thread_local! {
-        static CAPTURE: RefCell<Option<Vec<Vec<u8>>>> = const { RefCell::new(None) };
-    }
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        vesper::native::machine::install_windows_encoder(|words| {
-            CAPTURE.with_borrow_mut(|capture| {
-                let packets = capture.as_mut()?;
-                let packet = binding::x86_64_windows_function(words);
-                if packet.is_empty() {
-                    return None;
-                }
-                packets.push(packet.clone());
-                Some(packet)
-            })
-        })
-        .unwrap();
-    });
-    CAPTURE.set(Some(Vec::new()));
-    let object = fixture(source, optimize);
-    let packets = CAPTURE.with(|capture| capture.take()).unwrap();
-    (object, packets)
-}
-
-#[test]
-fn coff_swap_uses_win64_leaves_and_preserves_unwind_rows() {
-    const LEAF_SUFFIX: &str = "_weighted";
-    const CALLER: &str = "main";
-    const UNWIND_TABLE: &str = ".pdata";
-    const UNWIND_DATA: &str = ".xdata";
-    const UNWIND_RVA_FIELD: usize = 2 * size_of::<u32>();
-    const PROGRAM: &str = "
-fn weighted(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-    wrapping_add(wrapping_add(wrapping_add(a, b), wrapping_sub(c, d)), wrapping_mul(e, f))
-}
-fn sum(n: u64) -> u64 {
-    if n == 0 { weighted(3, 5, 7, 11, 13, 17) }
-    else { wrapping_add(sum(wrapping_sub(n, 1)), n) }
-}
-fn main() -> u64 { wrapping_add(sum(7), 1) }
-";
-
-    for optimize in [true, false] {
-        let baseline = fixture(PROGRAM, optimize);
-        let (swapped, packets) = swapped_fixture(PROGRAM, optimize);
-        assert!(
-            packets
-                .iter()
-                .any(|packet| !windows_packet(packet).2.is_empty())
-        );
-        let emitted = packets
-            .iter()
-            .rev()
-            .find(|packet| windows_packet(packet).2.is_empty())
-            .unwrap();
-        for (bytes, packet) in [(baseline, None), (swapped, Some(emitted))] {
-            let file = object::File::parse(bytes.as_slice()).unwrap();
-            let leaf = file
-                .symbols()
-                .find(|symbol| symbol.name().is_ok_and(|name| name.ends_with(LEAF_SUFFIX)))
-                .unwrap();
-            let pdata = file.section_by_name(UNWIND_TABLE).unwrap();
-            let starts: HashMap<_, _> = pdata
-                .relocations()
-                .filter(|(offset, _)| {
-                    offset.is_multiple_of(vesper::native::windows::RUNTIME_FUNCTION_SIZE as u64)
-                })
-                .filter_map(|(offset, relocation)| match relocation.target() {
-                    RelocationTarget::Symbol(symbol) => {
-                        Some((offset, file.symbol_by_index(symbol).ok()?))
-                    }
-                    _ => None,
-                })
-                .filter_map(|(offset, symbol)| Some((symbol.name().ok()?, offset as usize)))
-                .collect();
-            assert!(starts.contains_key(CALLER), "{starts:?}");
-            let Some(packet) = packet else { continue };
-            let (code, unwind, _) = windows_packet(packet);
-            let section = file
-                .section_by_index(leaf.section_index().unwrap())
-                .unwrap();
-            let start = (leaf.address() - section.address()) as usize;
-            assert_eq!(&section.data().unwrap()[start..start + code.len()], code);
-            assert!(section.relocations().any(|(_, relocation)| {
-                relocation.flags()
-                    == object::RelocationFlags::Coff {
-                        typ: pe::IMAGE_REL_AMD64_REL32,
-                    }
-            }));
-            let row = starts.get(leaf.name().unwrap()).copied();
-            if optimize {
-                assert!(row.is_none());
-                assert!(unwind.is_empty());
-            } else {
-                let field = row.unwrap() + UNWIND_RVA_FIELD;
-                let offset =
-                    u32::from_le_bytes(*pdata.data().unwrap()[field..].first_chunk().unwrap())
-                        as usize;
-                let xdata = file.section_by_name(UNWIND_DATA).unwrap();
-                assert!(!unwind.is_empty());
-                assert_eq!(
-                    &xdata.data().unwrap()[offset..offset + unwind.len()],
-                    unwind
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn coff_imported_calls_retain_reference_pointer_relocations() {
-    const PROGRAM: &str = include_str!("../../../tests/fixtures/regions/accounting.ves");
-    const IMPORT: &str = "free";
-    const REFERENCE_POINTER: &str = ".refptr.free";
-    const REFERENCE_CALL: [u8; 2] = [0xff, 0x15];
-    const FUNCTION_REFERENCE_RELOCATION: u64 = 10;
-    let baseline = fixture(PROGRAM, true);
-    let (swapped, packets) = swapped_fixture(PROGRAM, true);
-    assert!(packets.iter().any(|packet| {
-        let (code, _, relocations) = windows_packet(packet);
-        let (records, _) = relocations.as_chunks::<{ 3 * MACHINE_WORD_BYTES }>();
-        records.iter().any(|record| {
-            let ([offset, kind, _], _) = record.as_chunks::<MACHINE_WORD_BYTES>() else {
-                unreachable!()
-            };
-            let offset = u64::from_le_bytes(*offset) as usize;
-            u64::from_le_bytes(*kind) == FUNCTION_REFERENCE_RELOCATION
-                && code.get(offset.saturating_sub(REFERENCE_CALL.len())..offset)
-                    == Some(REFERENCE_CALL.as_slice())
-        })
-    }));
-    for bytes in [&baseline, &swapped] {
-        let file = object::File::parse(bytes.as_slice()).unwrap();
-        let imported = file
-            .symbols()
-            .find(|symbol| symbol.name() == Ok(IMPORT))
-            .unwrap();
-        assert!(imported.is_undefined());
-        let reference = file
-            .symbols()
-            .find(|symbol| symbol.name() == Ok(REFERENCE_POINTER))
-            .unwrap();
-        let section = file
-            .section_by_index(reference.section_index().unwrap())
-            .unwrap();
-        let absolute = object::RelocationFlags::Coff {
-            typ: pe::IMAGE_REL_AMD64_ADDR64,
-        };
-        assert!(section.relocations().any(|(offset, relocation)| {
-            offset == reference.address() - section.address()
-                && relocation.flags() == absolute
-                && relocation.target() == RelocationTarget::Symbol(imported.index())
-        }));
-        let relative = object::RelocationFlags::Coff {
-            typ: pe::IMAGE_REL_AMD64_REL32,
-        };
-        assert!(
-            file.section_by_name(".text")
-                .unwrap()
-                .relocations()
-                .any(|(_, relocation)| {
-                    relocation.flags() == relative
-                        && relocation.target() == RelocationTarget::Symbol(reference.index())
-                })
-        );
-    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -310,8 +125,7 @@ fn win64_function_pair(
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    let tape =
-        vesper::native::machine::x86_64_block_words(&context.func, windows.as_ref()).unwrap();
+    let tape = vesper_native_machine::x86_64_block_words(&context.func, windows.as_ref()).unwrap();
     let packet = binding::x86_64_windows_function(&tape);
     assert!(!packet.is_empty(), "{tape:?}");
     let (code, _, relocations) = windows_packet(&packet);
@@ -1009,27 +823,6 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
         }
     }
     drop(jit);
-}
-
-#[test]
-fn coff_matches_cranelift_sections_relocations_and_windows_unwind() {
-    let baseline = fixture(include_str!("../../../examples/fibonacci.ves"), true);
-    let (mut words, bytes) = request(&baseline).unwrap();
-    let generated = candidate(&words, &bytes);
-    assert_eq!(request(&generated), Some((words.clone(), bytes.clone())));
-    let file = object::File::parse(generated.as_slice()).unwrap();
-    for name in [".text", ".pdata", ".xdata"] {
-        assert!(file.section_by_name(name).is_some(), "{name}");
-    }
-    let pdata = file.section_by_name(".pdata").unwrap();
-    assert!(pdata.relocations().any(|(_, relocation)| {
-        relocation.flags()
-            == object::RelocationFlags::Coff {
-                typ: pe::IMAGE_REL_AMD64_ADDR32NB,
-            }
-    }));
-    words[RELOC_COUNT] += 1;
-    assert!(candidate(&words, &bytes).is_empty());
 }
 
 #[test]

@@ -5,10 +5,7 @@
 #[path = "support/host_jit.rs"]
 mod host_jit;
 
-#[rustfmt::skip]
-#[allow(clippy::all)]
-#[path = "../port/native_backend.rs"]
-mod binding;
+use vesper_native_encoder_tests::binding;
 #[path = "native_backend/atomic.rs"]
 mod atomic;
 #[path = "native_backend/bit_ops.rs"]
@@ -17,8 +14,6 @@ mod bit_ops;
 mod division;
 #[path = "native_backend/elf.rs"]
 mod elf;
-#[path = "native_backend/elf_host.rs"]
-mod elf_host;
 #[path = "native_backend/floating.rs"]
 mod floating;
 #[path = "native_backend/vector.rs"]
@@ -32,8 +27,8 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
-use vesper::native::machine::{aarch64_leaf_words, integer_block_words};
 use vesper_cranelift_sys::host_jit::Jit;
+use vesper_native_machine::{aarch64_leaf_words, integer_block_words};
 
 const ABI_ARGS: usize = 6;
 const MACHINE_HEADER_WORDS: usize = 2;

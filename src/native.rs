@@ -71,9 +71,11 @@ use vesper_cranelift_sys::host_jit as host;
 #[path = "native_function_cache.rs"]
 mod function_cache;
 pub use function_cache::code_cache_root;
-/// Experimental machine-code swap downstream of CLIF construction.
-#[path = "native_machine.rs"]
-pub mod machine;
+/// Experimental machine-code swap downstream of CLIF construction. The
+/// lowering lives in `vesper-native-machine`, which the encoder's tests use
+/// without this package.
+pub use vesper_native_machine as machine;
+pub(crate) use vesper_native_machine::DefinitionLinkage;
 /// Cranelift SIMD lowering of `Op::Vector` (lane 28).
 #[path = "native_vector.rs"]
 mod native_vector;
@@ -2259,39 +2261,6 @@ impl EmittedFunction {
     /// Source byte offset of instruction `inst` ([`source_offset`]).
     pub fn source_offset(&self, inst: ir::Inst) -> Option<usize> {
         source_offset(&self.function, inst)
-    }
-}
-#[derive(Clone, Copy)]
-enum DefinitionLinkage {
-    Object,
-    Jit,
-}
-impl DefinitionLinkage {
-    /// JIT code, generated helper bodies and data need not share an allocation.
-    /// Apply after instrumentation and before observers or machine-code lowering.
-    fn normalize_references(self, function: &mut ir::Function) {
-        if matches!(self, Self::Object) {
-            return;
-        }
-        for target in function.dfg.ext_funcs.values_mut() {
-            target.colocated = false;
-        }
-        for global in function.global_values.values_mut() {
-            if let ir::GlobalValueData::Symbol { colocated, .. } = global {
-                *colocated = false;
-            }
-        }
-    }
-    fn function(self, entry: bool) -> Linkage {
-        match self {
-            Self::Object if entry => Linkage::Export,
-            Self::Object => Linkage::Local,
-            // JIT allocations need not be within a signed 32-bit displacement
-            // of one another. A final linkage makes Cranelift assume they are
-            // colocated; Preemptible is definable without that assumption.
-            // The host linker resolves defined functions to their compiled addresses.
-            Self::Jit => Linkage::Preemptible,
-        }
     }
 }
 /// Declare every monomorphized ordinary function. Object entries are exported

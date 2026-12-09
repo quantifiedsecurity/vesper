@@ -1,4 +1,17 @@
-use super::binding;
+//! The opt-in Vesper ELF writer inside the Rust compiler's native pipeline.
+//!
+//! These cases build whole programs with the Rust parser, checker and native
+//! backend (`vesper::native`), so they are Rust differentials: they go with
+//! the Rust compiler. The encoder-against-Cranelift tests moved to
+//! crates/vesper-native-encoder-tests (#6812).
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+#[rustfmt::skip]
+#[allow(clippy::all)]
+#[path = "../port/native_backend.rs"]
+mod binding;
+
 use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, elf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::{fs, process::Command};
@@ -25,7 +38,7 @@ fn ordinary_native_objects_use_opt_in_elf_with_strings_and_vtables() {
         fn main() -> i64 { let value: i64 = 42; take(in value) }
     ",
     );
-    let growth = checked(include_str!("../../../../tests/fixtures/seq/growth.ves"));
+    let growth = checked(include_str!("../../../tests/fixtures/seq/growth.ves"));
     let object = |checked: &check::Checked| {
         native::object_with_options(&checked.world, "main", None, false)
             .unwrap()

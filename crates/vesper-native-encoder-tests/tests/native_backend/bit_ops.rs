@@ -6,8 +6,8 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
-use vesper::native::machine::x86_64_block_words;
 use vesper_cranelift_sys::host_jit::Jit;
+use vesper_native_machine::x86_64_block_words;
 
 fn store_bits(b: &mut FunctionBuilder<'_>, ty: Type, output: Value, index: usize, value: Value) {
     let [low, high] = if ty == types::I128 {

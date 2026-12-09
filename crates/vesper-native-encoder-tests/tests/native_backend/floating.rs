@@ -11,8 +11,8 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
-use vesper::native::machine::x86_64_block_words;
 use vesper_cranelift_sys::host_jit::Jit;
+use vesper_native_machine::x86_64_block_words;
 
 fn module() -> Jit {
     let isa = cranelift_native::builder()
@@ -884,7 +884,7 @@ fn labeled_float_edges_preserve_parallel_values_and_copy_sign_bits() {
 #[test]
 fn floating_result_keeps_its_abi_with_a_terminal_trap() {
     use cranelift_codegen::ir::TrapCode;
-    use vesper::native::machine::hosted_program_words;
+    use vesper_native_machine::hosted_program_words;
 
     let mut module = module();
     let mut ctx = module.make_context();
