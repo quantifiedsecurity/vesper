@@ -506,3 +506,36 @@ fn static_text_loop_types_match_rust() {
          }",
     );
 }
+
+/// An array literal of unsuffixed integers takes the kind of the loop
+/// variable's uses, else the default kind (`Checker::for_sequence`).
+#[test]
+fn literal_array_loop_types_match_rust() {
+    assert_types_match_rust(
+        "fn sum() -> u64 {
+             let mut n: u64 = 0;
+             for b in [97, 255, 195] { n = wrapping_add(n, b); }
+             n
+         }
+         fn signed() -> i64 {
+             let mut n: i64 = 0;
+             for i in [1, 0, 0, -1, 0] { n = wrapping_add(n, i); }
+             n
+         }
+         fn count() -> u64 {
+             let mut n: u64 = 0;
+             for b in [1, 2, 3] { n = wrapping_add(n, 1); }
+             n
+         }
+         fn pick(x: u8) -> u8 {
+             let mut m: u8 = 0;
+             for b in [97, 255] { if b == x { m = b; } }
+             m
+         }
+         fn single() -> u32 {
+             let mut m: u32 = 0;
+             for b in [7] { m = b; }
+             m
+         }",
+    );
+}

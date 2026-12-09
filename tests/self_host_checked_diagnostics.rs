@@ -6714,3 +6714,107 @@ fn missing_markers_match_rust() {
     assert!(differ.is_empty(), "{} markers differ", differ.len());
     assert!(with_markers > 0, "no source exercised a marker");
 }
+
+/// `for b in [97, 255]`: unsuffixed elements take the kind of the loop
+/// variable's uses, else the default kind.
+const LITERAL_ARRAY_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn sum() -> u64 {
+    let mut n: u64 = 0;
+    for b in [97, 255, 195] { n = wrapping_add(n, b); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn signed() -> i64 {
+    let mut n: i64 = 0;
+    for i in [1, 0, 0, -1, 0] { n = wrapping_add(n, i); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn count() -> u64 {
+    let mut n: u64 = 0;
+    for b in [1, 2, 3] { n = wrapping_add(n, 1); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn pick(x: u8) -> u8 {
+    let mut m: u8 = 0;
+    for b in [97, 255] { if b == x { m = b; } }
+    m
+}",
+        true,
+    ),
+    // A literal outside the use's kind, and a negative one for an unsigned
+    // use (Rust rejects both).
+    (
+        "fn wide() -> u8 {
+    let mut m: u8 = 0;
+    for b in [97, 300] { m = b; }
+    m
+}",
+        false,
+    ),
+    (
+        "fn negative() -> u64 {
+    let mut m: u64 = 0;
+    for b in [1, -1] { m = b; }
+    m
+}",
+        false,
+    ),
+    // A linear value consumed in the body repeats (E0312).
+    (
+        "linear struct Token { n: u64 }
+fn take(sink t: Token) -> u64 { t.n }
+fn run() -> u64 {
+    let t = Token { n: 1 };
+    let mut n: u64 = 0;
+    for a in [1, 2] { n = wrapping_add(n, take(t)); }
+    n
+}",
+        false,
+    ),
+];
+
+const MIN_LITERAL_ARRAY_CERTIFIED: usize = 4;
+
+#[test]
+fn literal_array_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in LITERAL_ARRAY_SOURCES.iter().enumerate() {
+        let name = format!("literal array for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("literal array for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LITERAL_ARRAY_CERTIFIED,
+        "{certified} certified"
+    );
+}

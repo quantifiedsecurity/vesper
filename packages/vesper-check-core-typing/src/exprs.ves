@@ -5136,6 +5136,18 @@ fn for_view(inout ck: Ck, ex: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
+// Whether every item of the tuple literal `iter` is an unsuffixed integer
+// literal (its recorded type is a literal range).
+fn literal_tuple(in ck: Ck, iter: Ex) -> bool {
+    for i in 0..w(iter.n) {
+        let ty = u32_at(in ck.ex_types, w(ck.kid(add(w(iter.a), i))));
+        if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Lit {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether the tuple literal `iter` holds only string literals
 // (`Plan::StaticText`: literals only, so selecting one per iteration delays
 // no effect).
@@ -5146,6 +5158,39 @@ fn static_text_items(in ck: Ck, iter: Ex) -> bool {
         }
     }
     true
+}
+
+// `for b in [97, 255]`: unsuffixed elements take the kind of the loop
+// variable's uses (`literal_element`), as a range's bounds do, else their
+// default kind (`Checker::for_sequence`).
+fn for_literal_array(inout ck: Ck, ex: Ex, iter: Ex, actual: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let first = u32_at(in ck.ex_types, w(ck.kid(w(iter.a))));
+    let hinted = literal_element(in ck, ex.y);
+    if hinted == NONE32 {
+        open_literal_bindings(inout ck, ex.y, first);
+    }
+    let element = if hinted != NONE32 {
+        hinted
+    } else {
+        default_type(inout ck.ctx.types, first)
+    };
+    if int_kind(in ck, element) == NONE32 || unresolved(in ck.ctx.types, element) {
+        ck.skip = true;
+        return hole;
+    }
+    let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(iter.n) {
+        parts.push(element);
+    }
+    let array_ty = ck.ctx.types.tuple(in parts);
+    // The whole literal is checked against the array of that kind.
+    expect_type(inout ck, array_ty, actual, iter.start, iter.end);
+    for i in 0..w(iter.n) {
+        constrain_literals(inout ck, ck.kid(add(w(iter.a), i)), element);
+    }
+    record(inout ck, ex.x, array_ty);
+    for_body(inout ck, ex, element)
 }
 
 // `for t in ["a", "bc"]`: the loop variable is `Str`, each item a static
@@ -5173,6 +5218,9 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     }
     if iter.kind == E_TUPLE && iter.n > 0 {
         let actual = expr(inout ck, ex.x);
+        if !ck.skip && literal_tuple(in ck, iter) {
+            return for_literal_array(inout ck, ex, iter, actual);
+        }
         let element = if ck.skip {
             NONE32
         } else {
