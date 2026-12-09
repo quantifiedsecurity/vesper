@@ -2603,7 +2603,4 @@ fn record_cli_front_goldens() {
 const CHECK_VALID_DECLINES: &[&str] = &[
     // by-value `for` over a linear generator (#6554)
     "tests/fixtures/lean_extract/linear_generator.ves",
-    // a method on a slice interval after `?` and field paths (#6770, the
-    // package checks answer it since #6777; the CLI's `check` still declines)
-    "tests/fixtures/seq/interval_methods.ves",
 ];
