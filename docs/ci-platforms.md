@@ -334,32 +334,63 @@ it `lean_replay` only if those inputs are in the trigger list.
 
 Branch protection requires one status, `CI gate` (#6189). The `CI gate`
 workflow (`.github/workflows/ci-gate.yml`, `aspect ci gate` in
-`.aspect/ci-gate.axl`) runs on every BuildBuddy status and every finished
+`.aspect/ci-gate.axl`) runs on every commit status and every finished
 run of a workflow that checks a pull request, and posts `CI gate` on the
 commit:
 
-- It waits for every action in that commit's own `buildbuddy.yaml`, so a pull
-  request that adds, splits or removes a BuildBuddy check changes what its
-  gate waits for, with no ruleset change.
 - It waits for every GitHub Actions run of the commit started by a
   `pull_request` or `push` event, and for Platforms runs dispatched for it.
+  `Linux checks` is one of them, so a pull request that adds, splits or
+  removes a Linux job changes what its gate waits for, with no ruleset change.
   Only the newest run of each workflow counts, so a rerun replaces a
   cancelled run.
+- A commit from before BuildBuddy was retired (#6781) still has a
+  `buildbuddy.yaml`; the gate also waits for each of its actions, which report
+  commit statuses. A commit without the file expects none.
 - It fails as soon as any of them fails, stays pending while any is unfinished,
   and passes when all have passed. Its description names the checks it is
   waiting for or that failed.
 
-It runs from main's copy of the workflow and task, and reads the commit's
+It runs from main's copy of the workflow and task, and reads a legacy commit's
 `buildbuddy.yaml` only as data. `workflow_run` must name the workflows it
 follows. Add a new workflow with a `pull_request` or `push` trigger to that
-list; `aspect ci tests workflows` fails until you do. `Native platform
-checks` and release validation read the same statuses: the dispatcher skips
-the gate's own status, and release validation requires `CI gate` on the
-candidate SHA.
+list; `aspect ci tests workflows` fails until you do. Release validation
+requires `CI gate` on the candidate SHA. A run reports as one workflow, so the
+gate stays pending until every job of `Linux checks` has finished; each job's
+own check run shows its result sooner.
+
+## Linux checks on GitHub runners
+
+The Linux test checks run in `.github/workflows/linux-checks.yml` on
+GitHub-hosted `ubuntu-24.04` runners (#6781). They ran on BuildBuddy Workflows
+until its hosted runner quota ran out and its self-hosted executors went
+offline (#6759), and each job keeps its BuildBuddy action's name:
+`Test all targets`, the `Self-host differentials` and `Self-host codegen
+differentials` splits, the `Stage 2` checks, `Hybrid driver tests`, `Aura GTK
+tests`, `Lean replay` and `Lean replay 2`, and `Native and acceptance scripts`.
+
+- A runner has 4 vCPUs and 16 GB, against 8 vCPUs, 25 to 32 GB and remote
+  execution on BuildBuddy, so `--config=gha` gives local tests 4 CPUs and
+  11 GiB and nothing runs remotely. `aspect ci prepare-runner` frees about
+  30 GB of disk and swaps the image's 4 GB swap file for one as large as `/mnt`
+  holds (about 13 GB), so a test that peaks past 11 GiB pages instead of being
+  killed. A test that reserves more than 11 GiB runs alone.
+- A job may run 6 hours, GitHub's cap, where BuildBuddy cut a run at one hour.
+  Per-target times print with `--test_summary=short`; split a job when it
+  nears the cap.
+- Bazel reads and writes BuildBuddy's remote cache when the repository secret
+  `BUILDBUDDY_API_KEY` is set, and falls back to the GitHub Actions disk
+  cache without it (`.github/actions/bazel`). Nothing executes on BuildBuddy.
+- The merge gate is the first step of every job: a pull request that cannot
+  merge yet runs no CI. Drafts do not run; marking one ready does. Main is
+  checked every two hours, not per merge. A newer push cancels the older run.
+- `Native and acceptance scripts` ends by starting Platforms (macOS and
+  Windows) for the pull request, as `Native platform checks` did from BuildBuddy
+  statuses (#1479): once acceptance passes and no other Linux job has failed.
 
 ## Affected targets on pull requests
 
-On a pull request branch, each BuildBuddy test lane (`aspect ci bazel-tests`,
+On a pull request branch, each Linux test job (`aspect ci bazel-tests`,
 `.aspect/affected-tests.axl`) runs only the targets in its patterns that
 depend on a file the branch changed, found with `bazel query rdeps` from
 the merge base with `origin/main`. The lane's tag filters still apply. A lane
@@ -373,7 +404,7 @@ The whole lane runs instead:
 - when a commit message on the branch has `[ci full]`;
 - when the branch changes something every target can see: `MODULE.bazel`,
   a `.bazelrc`, any `.bzl` file, `tools/bazel/`, a `Cargo.toml` or
-  `Cargo.lock`, `buildbuddy.yaml`, `lean-toolchain`, or the runner's own
+  `Cargo.lock`, `linux-checks.yml`, `lean-toolchain`, or the runner's own
   tasks (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`);
 - when the selection cannot be worked out: no merge base, a failed query, or
   a changed BUILD file whose package does not load.

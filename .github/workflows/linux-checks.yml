@@ -1,0 +1,750 @@
+name: Linux checks
+# The Linux test checks of every pull request and of main, on GitHub-hosted
+# runners (#6781). They ran on BuildBuddy Workflows (buildbuddy.yaml) until its
+# hosted runner quota ran out and its self-hosted executors went offline
+# (#6759); each job keeps its BuildBuddy action's name, so the checks read the
+# same. Every build and test runs through Bazel (docs/bazel.md) on the runner:
+# 4 vCPUs and 16 GB of RAM, so `--config=gha` budgets 11 GiB for local tests,
+# `aspect ci prepare-runner` adds swap and frees disk, and a job may run for
+# the 6 hours GitHub allows. Nothing executes remotely; with the optional
+# BUILDBUDDY_API_KEY secret Bazel also uses BuildBuddy's remote cache.
+#
+# CI gate (ci-gate.yml) sums this workflow's run up, so the ruleset needs no
+# entry per job. Main is checked by a scheduled run every two hours, not by a
+# run per merge (#5809). A newer push cancels the older run for the same pull
+# request. Drafts do not run; marking one ready does.
+
+on:
+  pull_request:
+    branches:
+      - "*"
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "17 */2 * * *"
+
+permissions:
+  contents: read
+  # The merge gate reads open pull requests and cancels blocked runs.
+  actions: write
+  pull-requests: read
+
+concurrency:
+  group: linux-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# aspect ci bazel-tests runs only the targets a pull request's changes can
+# affect, and needs the branch names to find them.
+env:
+  GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
+  GIT_BASE_BRANCH: ${{ github.base_ref }}
+
+jobs:
+  # Everything the other checks leave out: core builds, tests, Clippy and
+  # rustfmt. The build filter keeps replay test binaries and their runfiles off
+  # this runner. On a pull request only the targets a changed file can affect
+  # run (aspect ci bazel-tests, .aspect/affected-tests.axl).
+  test-all-targets:
+    name: Test all targets
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: test-all-targets
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect maintenance bazel sync-build-files -- --check
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --config=gha_all --build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests --test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests -- //... -//crates/vesper-aura-gtk/...
+
+  # The corpus differentials (test/self_host_*, tagged `self_host` by
+  # tools/bazel/defs.bzl) on their own runner: with the rest of the suite they
+  # outgrew one check (#1519). `--test_summary=short` prints each target's
+  # time, which the split is balanced on. Tests reserve their measured memory
+  # (#6567); `--config=gha` runs them one or two at a time.
+  self-host-differentials:
+    name: Self-host differentials
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: self-host-differentials
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-lean_replay //...
+
+  # The `self_host_part2` differentials (#1882).
+  self-host-differentials-2:
+    name: Self-host differentials 2
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: self-host-differentials-2
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=self_host_part2,-lean_replay //...
+
+  # The `self_host_part3` differentials: the proof, verify, Lean extraction and
+  # Stage 2 input ones (2026-12-06). self_host_proof_lens runs nightly in
+  # self-host-scheduled.yml.
+  self-host-differentials-3:
+    name: Self-host differentials 3
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: self-host-differentials-3
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=self_host_part3,-lean_replay //...
+
+  # The codegen swap point and backend differentials (`self_host_codegen`).
+  self-host-codegen-differentials:
+    name: Self-host codegen differentials
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: self-host-codegen-differentials
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=self_host_codegen,-self_host_codegen2,-lean_replay //...
+
+  # Half of the codegen differentials (`self_host_codegen2`, #6691).
+  self-host-codegen-differentials-2:
+    name: Self-host codegen differentials 2
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: self-host-codegen-differentials-2
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=self_host_codegen2,-lean_replay //...
+
+  # The Stage 2 builder differential, whose shards ran past 50 minutes in
+  # "Test all targets". hybrid_driver's Rust and Stage 2 builds take an hour
+  # together, so the check skips it and stage2-builder-scheduled.yml runs it
+  # nightly.
+  stage-2-builder-differentials:
+    name: Stage 2 builder differentials
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: stage-2-builder-differentials
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_env=VESPER_PORT_SKIP=hybrid_driver --test_tag_filters=stage2_builder,-lean_replay //...
+
+  # The Stage 2 gate tests (`stage2_gate`).
+  stage-2-gate-tests:
+    name: Stage 2 gate tests
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: stage-2-gate-tests
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=stage2_gate,-stage2_runner,-lean_replay //...
+
+  # seed_runner and the other `stage2_runner` tests.
+  stage-2-runner-tests:
+    name: Stage 2 runner tests
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: stage-2-runner-tests
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=stage2_runner,-lean_replay //...
+
+  # The 64-bit executable builder test (`stage2_executable`): 12.7 GiB resident
+  # on @vesper/cli, the largest test here.
+  stage-2-executable-test:
+    name: Stage 2 executable test
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: stage-2-executable-test
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=stage2_executable,-lean_replay //...
+
+  # The hybrid driver tests (`hybrid_tests`).
+  hybrid-driver-tests:
+    name: Hybrid driver tests
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: hybrid-driver-tests
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --build_tests_only --test_summary=short --test_tag_filters=hybrid_tests,-lean_replay //...
+
+  # crates/vesper-aura-gtk on its own: building GTK 4 from source was the tail
+  # of "Test all targets" (#5809).
+  aura-gtk-tests:
+    name: Aura GTK tests
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: aura-gtk-tests
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci bazel-tests -- --config=ci --config=gha --config=ci_opt --test_summary=short --test_tag_filters=-lean_replay //crates/vesper-aura-gtk/...
+
+  # The Lean model validation and half of the replay targets (#6216). Replay
+  # tests reserve 6 to 9 GiB each, so `memory=11264` runs one at a time where
+  # the 32 GB BuildBuddy runner ran four.
+  lean-replay:
+    name: Lean replay
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BAZEL_FLAGS: "--config=ci --config=gha --config=ci_opt --//tools/bazel:stage2_default_objects=false"
+      VESPER_REPLAY_LOCAL_RESOURCES: "cpu=4 memory=11264"
+      VESPER_REPLAY_PART: "1/2"
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: lean-replay
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci check-lean-models
+      - run: aspect ci verify-source-receipt-export
+      - run: aspect ci test-certificate-replay
+      - run: aspect ci test-lean-replay
+
+  # The other half of the Lean replay targets (#6216).
+  lean-replay-2:
+    name: Lean replay 2
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BAZEL_FLAGS: "--config=ci --config=gha --config=ci_opt --//tools/bazel:stage2_default_objects=false"
+      VESPER_REPLAY_LOCAL_RESOURCES: "cpu=4 memory=11264"
+      VESPER_REPLAY_PART: "2/2"
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: lean-replay-2
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci test-lean-replay
+
+  # The acceptance scripts on optimized executables built with Bazel. Starting
+  # macOS and Windows waits only for this job (native-checks.yml).
+  native-and-acceptance-scripts:
+    name: Native and acceptance scripts
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BAZEL_FLAGS: "--config=ci --config=gha --config=ci_opt --//tools/bazel:stage2_default_objects=false"
+      VESPER_BAZEL_EXECUTABLES: ".ci-bazel-executables"
+    steps:
+      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: native-and-acceptance-scripts
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+          packages: "qemu-user binutils-aarch64-linux-gnu"
+      - run: aspect ci prebuild-acceptance -- .ci-bazel-executables
+      - run: aspect acceptance test-aarch64
+      - run: aspect acceptance test-simd-aarch64
+      - run: aspect acceptance test-native-host
+      - run: aspect acceptance test-canonical-protocols
+      - run: aspect acceptance test-loom-protocol-codegen
+      - run: aspect acceptance test-diagnostics
+      - run: aspect acceptance test-fmt
+      - run: aspect acceptance test-editor
+      - run: aspect acceptance test-expansion-foundations
+      - run: aspect acceptance test-recovery
+      - run: aspect acceptance test-source-tooling
+      - run: aspect acceptance test-source-macros
+      - run: aspect acceptance test-format-proof
+      - run: aspect acceptance test-macro-preview
+      - run: aspect acceptance test-source-macro-parameters
+      - run: aspect acceptance test-source-macro-tuples
+      - run: aspect acceptance test-doc-links
+      - run: aspect maintenance certificate-inventory -- --check-reached-limit
+      - run: aspect ci verify-native-source
+      # Starts the required `macOS (AArch64)` and `Windows (x86_64 MSVC)` checks
+      # once acceptance has passed and no other Linux check has failed (#1479):
+      # waiting for every Linux check added about 40 minutes before macOS and
+      # Windows started, and before #1479 every push queued for one of the
+      # account's 5 macOS runners at once. Platforms runs on GitHub's merge of
+      # the head into main and reports on the head commit under the required
+      # names; until it does those checks show as expected, so the pull request
+      # cannot merge. To start them by hand, run Platforms from the Actions tab
+      # on the branch with profile `pr`, `checkout_ref` refs/pull/<n>/merge and
+      # `pull_request` <n>.
+      - name: Find the pull request whose macOS and Windows checks can start
+        id: pr
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: aspect ci find-native-dispatch
+      - name: Start Platforms on the pull request branch
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: aspect ci dispatch-native-checks

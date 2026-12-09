@@ -225,30 +225,18 @@ Every pull request also needs `vesper fmt --check`, `rustfmt +1.100.0
 --edition 2024 --check` and `cargo +1.100.0 clippy -D warnings` on what it
 touches (`AGENTS.md`).
 
-## CI and BuildBuddy
+## CI
 
 | Where | What |
 | --- | --- |
-| [BuildBuddy Workflows](https://www.buildbuddy.io/docs/workflows-config) (`buildbuddy.yaml`) | Linux: `bazel test //...` (all tests, Clippy, rustfmt), Lean models, AArch64 QEMU checks, native executables, every acceptance script |
+| GitHub Actions (`.github/workflows/linux-checks.yml`) | Linux: `bazel test //...` (all tests, Clippy, rustfmt), Lean models, AArch64 QEMU checks, native executables, every acceptance script, on GitHub-hosted runners (`--config=gha`, #6781). Ran on BuildBuddy Workflows until #6781 |
 | GitHub Actions (`.github/workflows/platforms.yml`) | macOS: `bazel test //...`, Lean models, acceptance scripts. Windows: `cargo clippy`, `cargo test`, Lean models (see above). BuildBuddy's hosted workflows are Linux-only |
 
-### Self-hosted executors
-
-The BuildBuddy organization defaults to our own executors (set 2026-12-08,
-#6759), so `buildbuddy.yaml` actions run on them without naming a pool. The
-hosted tier ran out of runner quota (`quota exceeded for
-"remote_runners.execute.fixed_compute_nanos"`, every check `Failed to start`) and
-capped a run at 1h. Do not add `self_hosted: true` or `pool: "workflows"` to an
-action: the executors are in the default pool, and a named `workflows` pool has
-none (`No registered executors in pool "workflows"`). Each run reserves what its
-`resource_requests` ask for (8 CPU, 25 to 32 GB, 60 GB disk), and a push starts 15
-of them, so the hosts need room for several at once. The per-action `timeout` is
-120m, a backstop.
-
-On BuildBuddy, compile actions and audited hermetic tests run on remote
-executors (`--config=rbe_build`). Host-dependent tests run in the workflow VM,
-which has Lean and QEMU installed. BuildBuddy adds its API key to workflow
-invocations itself.
+The Linux jobs run on GitHub-hosted runners (4 vCPUs, 16 GB, about 30 GB of
+freed disk and a swap file; `aspect ci prepare-runner`), and every action
+executes there: BuildBuddy's hosted runners ran out of quota and its
+self-hosted executors went offline (#6759), so `rbe` and `rbe_build` are no
+longer used by CI. Each job installs Lean and QEMU where it needs them.
 
 The GitHub lanes use BuildBuddy's remote cache when the repository secret
 `BUILDBUDDY_API_KEY` is set (`.github/actions/bazel`), and fall back to a
@@ -262,7 +250,8 @@ GitHub Actions disk cache otherwise, for example on pull requests from forks.
 | `buildbuddy` | BuildBuddy remote cache and build event upload |
 | `rbe` | also execute every action on BuildBuddy's Linux executors |
 | `rbe_build` | remote builds and audited tests, other Rust tests local |
-| `ci_tests` | resource-based local test scheduling for the 8 CPU / 28GB workflow; `Self-host codegen differentials` raises its memory budget to 20,480 MiB on its 25GB VM |
+| `ci_tests` | resource-based local test scheduling for an 8 CPU / 28GB VM (the Lean replay step and `aspect ci test-lean-replay` still pass it, then override it with `VESPER_REPLAY_LOCAL_RESOURCES`) |
+| `gha` | resource-based local test scheduling for a GitHub-hosted runner: 4 CPUs, 11 GiB, one test at a time past that; nothing remote (#6781) |
 | `cloud` | resource-based local scheduling and mirrored GitHub archives for 4 CPU / 15.7 GiB cloud sessions (see "Testing in a cloud session") |
 | `ci_opt` | optimized Rust builds with debug assertions and overflow checks on, for `Test all targets`, the three `Self-host ...` checks, `Stage 2 builder differentials` and the executables `Native and acceptance scripts` runs |
 
@@ -291,16 +280,19 @@ would conflict constantly. Bazel regenerates it locally.
 
 ## Test throughput and cache keys
 
-`Test all targets` and the Lean replay step use `--config=ci_tests`. Local tests share a six-CPU,
-18,432 MiB scheduling budget on the 8 CPU / 28GB VM (32GB for the three self-host
-checks, whose runs reached 30.88GB of 30.06GB; the two Lean replay checks run on 32GB
-too and pass `memory=24576` through `VESPER_REPLAY_LOCAL_RESOURCES`). The remaining capacity is
-for Bazel, downloads and other workflow processes. `--local_test_jobs=0` lets
-Bazel use test resource estimates; a positive test-count limit bypasses those
-estimates. Unclassified tests reserve 4,096 MiB, while the large Lean replays
-and CLI audits reserve 9,216 MiB. These are scheduling estimates, not enforced
-process memory limits. The first hosted runs must confirm VM peak memory and
-suite duration before reducing these reservations.
+The Linux jobs use `--config=gha` (#6781): local tests share a four-CPU, 11,264 MiB
+scheduling budget on the 4 CPU / 16 GB runner, and the remaining 5 GiB is for
+Bazel (its server alone is about 5 GiB), downloads and the runner agent. The
+Lean replay jobs pass `cpu=4 memory=11264` through `VESPER_REPLAY_LOCAL_RESOURCES`,
+over `ci_tests`' defaults. `--local_test_jobs=0` lets Bazel use test resource
+estimates; a positive test-count limit bypasses those estimates. Unclassified
+tests reserve 3,072 MiB, and the large Lean replays and CLI audits reserve 9,216
+MiB. A test that reserves more than the budget runs alone, and the swap file
+`aspect ci prepare-runner` adds is what lets one that peaks past the runner's
+16 GB finish. These are scheduling estimates, not enforced process memory
+limits. The first GitHub runs must confirm each job's peak memory and duration
+before the splits change; the `memory:` lines `aspect ci bazel-tests` prints
+every 30 seconds name the processes that held it.
 
 `rbe_build` allows remote test execution with a local fallback. Rust test
 wrappers and doctests default to `no-remote-exec`. `remote_tests` in

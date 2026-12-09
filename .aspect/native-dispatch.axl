@@ -1,25 +1,24 @@
-"""Dispatch Platforms once acceptance passes and BuildBuddy reports no failures."""
+"""Dispatch Platforms once acceptance passes and no other Linux check has failed."""
 
-load("./ci-gate.axl", "GATE_CONTEXT")
 load("./lib/process.axl", "capture", "command")
 
-_ACCEPTANCE = "Native and acceptance scripts"
-_STATUS_FAILED = ["failure", "error"]
+# The Linux checks job that runs this task, and the job conclusions that count
+# as a failure of another Linux check.
+_JOB_FAILED = ["failure", "timed_out", "cancelled", "action_required"]
 
-def find_dispatch(repo, sha, get, tell):
-    statuses = {}
-    for entry in get("/commits/" + sha + "/status")["statuses"]:
-        if entry["context"] not in statuses:
-            statuses[entry["context"]] = entry["state"]
-    acceptance = statuses.get(_ACCEPTANCE, "absent")
-    if acceptance != "success":
-        tell("%s is %s\n" % (_ACCEPTANCE, acceptance))
-        return None
-    # Commit statuses come from BuildBuddy, whose actions are listed only in
-    # buildbuddy.yaml, and from the CI gate, which sums them up.
-    failed = [name for name, state in statuses.items() if name != GATE_CONTEXT and state in _STATUS_FAILED]
+def find_dispatch(repo, sha, run_id, get, tell):
+    """The pull request to start macOS and Windows for, from the Linux checks job that passed acceptance.
+
+    `run_id` is the Linux checks run this task runs in: it is running its
+    `Native and acceptance scripts` job, which reached this step because
+    acceptance passed. Another job of the run that has already failed holds
+    the platform checks back; jobs still running do not (starting them once
+    acceptance is green is #1479's point).
+    """
+    jobs = get("/actions/runs/" + run_id + "/jobs?per_page=100")["jobs"]
+    failed = [job["name"] for job in jobs if job["conclusion"] in _JOB_FAILED]
     if failed:
-        tell("BuildBuddy failed: " + ", ".join(failed) + "\n")
+        tell("Linux checks failed: " + ", ".join(failed) + "\n")
         return None
     for pr in get("/commits/" + sha + "/pulls"):
         head = pr["head"]
@@ -35,7 +34,7 @@ def find_dispatch(repo, sha, get, tell):
 def dispatch(repo, sha, number, branch, get, run, tell):
     head = get("/pulls/" + number)["head"]["sha"]
     if head != sha:
-        tell("PR #%s moved on to %s; its own BuildBuddy results start it\n" % (number, head))
+        tell("PR #%s moved on to %s; its own Linux checks start it\n" % (number, head))
         return ""
     argv = [
         "workflow", "run", "platforms.yml", "--repo", repo, "--ref", branch,
@@ -63,7 +62,7 @@ def _append(ctx, variable, text):
 def _find(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     repo = _required(ctx, "REPO")
-    selected = find_dispatch(repo, _required(ctx, "SHA"), lambda path: _get(ctx, root, repo, path), ctx.std.io.stdout.write)
+    selected = find_dispatch(repo, _required(ctx, "SHA"), _required(ctx, "RUN_ID"), lambda path: _get(ctx, root, repo, path), ctx.std.io.stdout.write)
     if selected:
         _append(ctx, "GITHUB_OUTPUT", "".join(["%s=%s\n" % (key, value) for key, value in selected.items()]))
     return 0

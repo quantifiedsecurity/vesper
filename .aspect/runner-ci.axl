@@ -1,0 +1,80 @@
+"""Prepare a GitHub-hosted Linux runner for the Bazel test checks (#6781).
+
+A standard runner has 4 vCPUs, 16 GB of RAM, about 14 GB free on /mnt and a
+root disk the preinstalled toolchains fill. The Linux checks need more of both
+than that, so this removes toolchains no check uses, and replaces the
+runner's 4 GB swap file with the largest one /mnt can hold, so a test that
+peaks past the 11 GiB `--config=gha` gives local tests pages out instead of
+being killed.
+"""
+
+load("./lib/process.axl", "capture", "command")
+
+# Toolchains and caches that come with the runner image and that no Linux
+# check uses; removing them frees about 30 GB of the root disk.
+_PREINSTALLED = [
+    "/usr/share/dotnet",
+    "/usr/local/lib/android",
+    "/opt/ghc",
+    "/usr/local/.ghcup",
+    "/opt/hostedtoolcache/CodeQL",
+    "/usr/local/share/boost",
+    "/usr/local/graalvm",
+    "/usr/local/share/powershell",
+    "/usr/share/swift",
+]
+
+# The scratch disk, the swap file the runner image creates on it, and the one
+# this task makes in its place.
+_SWAP_DISK = "/mnt"
+_IMAGE_SWAP_FILE = "/mnt/swapfile"
+_SWAP_FILE = "/mnt/vesper-swap"
+
+# Free space left on the scratch disk after the swap file, and the swap size
+# below and above which no swap file is made or it stops growing.
+_RESERVE_GB = 1
+_MIN_SWAP_GB = 2
+_MAX_SWAP_GB = 24
+_KIB_PER_GB = 1048576
+_SWAP_FILE_MODE = "600"
+
+def swap_gigabytes(free_gb: int) -> int:
+    """The swap file size for a scratch disk with `free_gb` free; 0 means none."""
+    size = min(free_gb - _RESERVE_GB, _MAX_SWAP_GB)
+    return size if size >= _MIN_SWAP_GB else 0
+
+def _free_gb(ctx: TaskContext, root: str, path: str) -> int:
+    rows = capture(ctx, "df", ["-Pk", path], root).splitlines()
+    return int(rows[1].split()[3]) // _KIB_PER_GB
+
+def _sudo(ctx: TaskContext, root: str, argv: list[str]) -> bool:
+    return command(ctx, "sudo", ["-n"] + argv, root).stderr("null").status().success
+
+def _prepare(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if not ctx.std.process.which("sudo"):
+        ctx.std.io.stdout.write("prepare-runner: no sudo, leaving the runner as it is\n")
+        return 0
+    for path in _PREINSTALLED:
+        _sudo(ctx, root, ["rm", "-rf", path])
+    _sudo(ctx, root, ["swapoff", _IMAGE_SWAP_FILE])
+    _sudo(ctx, root, ["rm", "-f", _IMAGE_SWAP_FILE])
+    size = swap_gigabytes(_free_gb(ctx, root, _SWAP_DISK))
+    if size:
+        made = (
+            _sudo(ctx, root, ["fallocate", "-l", "%dG" % size, _SWAP_FILE]) and
+            _sudo(ctx, root, ["chmod", _SWAP_FILE_MODE, _SWAP_FILE]) and
+            _sudo(ctx, root, ["mkswap", _SWAP_FILE]) and
+            _sudo(ctx, root, ["swapon", _SWAP_FILE])
+        )
+        ctx.std.io.stdout.write("prepare-runner: %s swap file of %d GB\n" % ("made a" if made else "could not make a", size))
+    command(ctx, "free", ["-g"], root).status()
+    command(ctx, "df", ["-h", "/", _SWAP_DISK], root).status()
+    return 0
+
+prepare_runner = task(
+    kind = "prepare-runner",
+    group = ["ci"],
+    summary = "Free disk and add swap on a GitHub-hosted Linux runner",
+    implementation = _prepare,
+)

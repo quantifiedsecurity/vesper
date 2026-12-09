@@ -79,8 +79,8 @@ def _platform_workflow_checks_identity_and_plans_before_test_lanes(h):
 def _required_check_names_and_events_are_preserved(h):
     _require(all([event in h.platforms["on"] for event in ["push", "merge_group", "schedule",
                      "workflow_dispatch", "workflow_call"]]))
-    # Pull requests get Platforms from native-checks.yml once they can
-    # merge and BuildBuddy is green (#1479), not on every push.
+    # Pull requests get Platforms from the acceptance job of linux-checks.yml
+    # once they can merge and acceptance is green (#1479), not on every push.
     _absent("pull_request", h.platforms["on"])
     _contains("pull_request", h.platforms["on"]["workflow_dispatch"]["inputs"])
     mac = h.platforms["jobs"]["platform"]
@@ -150,12 +150,9 @@ def _required_check_names_and_events_are_preserved(h):
         _contains("--test drivers", commands)
         _contains("--test pool", commands)
 
-def _buildbuddy_reclaims_disk_and_runs_bazel_via_aspect(h):
-    config = h.yaml("buildbuddy.yaml")
-    launcher = "./.git/vesper-aspect/aspect"
-    checksum = h.read(".aspect/launcher-linux-x86_64.sha256").split()
-    _equal(checksum[1:], [launcher])
-    _require(len(checksum[0]) == 64 and all([char in "abcdef0123456789" for char in checksum[0].elems()]))
+def _linux_checks_run_bazel_via_aspect(h):
+    flow = h.workflow("linux-checks.yml")
+    jobs = flow["jobs"]
     lanes = {
         "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests",
         "Self-host differentials": "--test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-lean_replay",
@@ -173,22 +170,59 @@ def _buildbuddy_reclaims_disk_and_runs_bazel_via_aspect(h):
         "Lean replay 2": "",
         "Native and acceptance scripts": "",
     }
-    _equal(sorted([action["name"] for action in config["actions"]]), sorted(lanes))
-    for action in config["actions"]:
-        steps = [step["run"] for step in action["steps"]]
-        _require(all(["\n" not in step for step in steps]))
-        _equal(steps[0], "mkdir -p ./.git/vesper-aspect")
-        _require(steps[1].startswith("curl --fail "))
-        _require(steps[1].endswith((" -o %s" % launcher)))
-        _equal(steps[2:5], [
-            "sha256sum --check .aspect/launcher-linux-x86_64.sha256",
-            ("chmod +x %s" % launcher), ("%s ci reclaim-disk" % launcher),
-        ])
-        lane = lanes[action["name"]]
+    # Every BuildBuddy action became a job of the same name, so the checks
+    # read the same (#6781).
+    _equal(sorted([job["name"] for job in jobs.values()]), sorted(lanes))
+    # Pull requests (not drafts) and a schedule on main, never a push per merge
+    # (about 8 merges an hour each started 15 jobs, #5809), and a newer push
+    # cancels the older run.
+    _equal(sorted(flow["on"]), ["pull_request", "schedule"])
+    _contains("ready_for_review", flow["on"]["pull_request"]["types"])
+    _equal(flow["on"]["schedule"], [{"cron": "17 */2 * * *"}])
+    _equal(flow["concurrency"]["cancel-in-progress"], True)
+    _equal(flow["env"]["GIT_BRANCH"], "${{ github.head_ref || github.ref_name }}")
+    _equal(flow["env"]["GIT_BASE_BRANCH"], "${{ github.base_ref }}")
+    _equal(flow["permissions"]["contents"], "read")
+    # The composite action sets the runner up in order: Bazel, disk and swap,
+    # Lean, packages, the Stage 2 seed.
+    action = h.yaml(".github/actions/linux-check/action.yml")
+    setup = [step.get("uses") or step["run"] for step in action["runs"]["steps"]]
+    _equal(setup[0], "./.github/actions/bazel")
+    for first, second in [
+        ("aspect ci prepare-runner", "aspect ci reclaim-disk"),
+        ("aspect ci reclaim-disk", "aspect ci install-lean"),
+        ("aspect ci install-lean", "aspect ci apt-update"),
+        ("aspect ci apt-update", "sudo apt-get install -y build-essential ${{ inputs.packages }}"),
+        ("sudo apt-get install -y build-essential ${{ inputs.packages }}", "aspect ci fetch-stage2-seed"),
+    ]:
+        _lower(setup.index(first), setup.index(second))
+    for key, job in jobs.items():
+        name = job["name"]
+        steps = job["steps"]
+        _equal(job["runs-on"], "ubuntu-24.04", name)
+        # The 6 hours GitHub allows a job; the BuildBuddy hosted tier cut runs at 1h.
+        _equal(job["timeout-minutes"], 360, name)
+        # Drafts do not run; marking one ready does. The job runs on a schedule too.
+        _equal(job["if"], "${{ !github.event.pull_request.draft }}", name)
+        # The merge gate's checkout into .gate comes first (the merge-gate test
+        # checks it); this one is the workspace's.
+        checkout = _unique([i for i, step in enumerate(steps) if step.get("uses") == "actions/checkout@v4" and "path" not in step["with"]])
+        _equal(steps[checkout]["with"]["fetch-depth"], 0, name)
+        _equal(steps[checkout + 1]["uses"], "./.github/actions/linux-check", name)
+        _equal(steps[checkout + 1]["with"]["cache-name"], key, name)
+        _equal(steps[checkout + 1]["with"]["buildbuddy-api-key"], "${{ secrets.BUILDBUDDY_API_KEY }}", name)
+        commands = [step["run"] for step in steps if "run" in step]
+        _require(all(["\n" not in command for command in commands]), name)
+        _require(all([not command.startswith("./.git/vesper-aspect") for command in commands]), name)
+        lane = lanes[name]
         if lane:
-            tests = _first([step for step in steps if step.startswith(("%s ci bazel-tests -- " % launcher))])
-            _contains("--config=ci --config=rbe_build --config=ci_tests", tests)
-            _contains("--remote_download_outputs=minimal", tests)
+            tests = _unique([command for command in commands if command.startswith("aspect ci bazel-tests -- ")])
+            _contains("--config=ci --config=gha --config=ci_opt", tests)
+            # Nothing runs remotely: no BuildBuddy executors, no ci_tests budget
+            # (which assumes 18 GiB), no local-resource override over gha's.
+            _absent("rbe_build", tests)
+            _absent("--config=ci_tests", tests)
+            _absent("--local_resources=memory=", tests)
             _contains(lane, tests.split())
             # Every lane selects //..., except that the main lane leaves out the
             # Aura GTK crate, which has a lane of its own (its GTK 4 source build
@@ -196,28 +230,25 @@ def _buildbuddy_reclaims_disk_and_runs_bazel_via_aspect(h):
             _require(tests.endswith(" //...") or
                      tests.endswith(" -- //... -//crates/vesper-aura-gtk/...") or
                      tests.endswith(" //crates/vesper-aura-gtk/..."))
-            _lower(steps.index("%s ci install-lean" % launcher), steps.index(tests))
-        elif action["name"] in ("Lean replay", "Lean replay 2"):
+        elif name in ("Lean replay", "Lean replay 2"):
             # The model validation and replays that "Native and acceptance
             # scripts" ran past the hour (#6216), split over two checks: each
             # runs its tasks in this order after Lean is installed, and half
             # of the replay targets ("I/2" of the sorted list).
-            first = action["name"] == "Lean replay"
+            first = name == "Lean replay"
             tasks = ("check-lean-models", "verify-source-receipt-export", "test-certificate-replay", "test-lean-replay") if first else (
                 "test-lean-replay",)
-            replay = [("%s ci %s" % (launcher, task)) for task in tasks]
-            _lower(steps.index("%s ci install-lean" % launcher), steps.index(replay[0]))
-            _equal([steps.index(step) for step in replay], list(range(steps.index(replay[0]), steps.index(replay[0]) + len(replay))))
-            _equal(action["timeout"], _WORKFLOW_ACTION_TIMEOUT)
-            # The hosted tier caps a runner at 32 GiB: four 6 GiB Lean slots
-            # (24576 MiB) fit it, where ci_tests' 18 GiB ran three.
-            _equal(action["resource_requests"]["memory"], "32GB")
-            _equal(action["env"]["VESPER_REPLAY_LOCAL_RESOURCES"], "memory=24576")
-            _equal(action["env"]["VESPER_REPLAY_PART"], "1/2" if first else "2/2")
+            replay = [("aspect ci %s" % task) for task in tasks]
+            _equal([commands.index(command) for command in replay], list(range(commands.index(replay[0]), commands.index(replay[0]) + len(replay))))
+            # Replay tests reserve 6 to 9 GiB each: gha's 11 GiB budget runs one at a time.
+            _equal(job["env"]["VESPER_REPLAY_LOCAL_RESOURCES"], "cpu=4 memory=11264")
+            _equal(job["env"]["VESPER_REPLAY_PART"], "1/2" if first else "2/2")
+            _contains("--config=gha", job["env"]["BAZEL_FLAGS"].split())
+            _absent("--config=rbe_build", job["env"]["BAZEL_FLAGS"].split())
         else:
-            _contains(("%s acceptance test-format-proof" % launcher), steps)
+            _contains("aspect acceptance test-format-proof", commands)
             for task in ("check-lean-models", "test-certificate-replay", "verify-source-receipt-export", "test-lean-replay"):
-                _absent("%s ci %s" % (launcher, task), steps)
+                _absent("aspect ci %s" % task, commands)
 
 def _bazel_setup_selects_native_configuration_by_host(h):
     action = h.yaml(".github/actions/bazel/action.yml")
@@ -359,132 +390,86 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
     _contains("website.yml:build", guarded)
     _require(len(guarded) >= 10)
 
-def _self_host_differentials_run_as_their_own_buildbuddy_check(h):
+def _linux_check_budgets_fit_a_github_runner(h):
     # #1519: on one runner the corpus differentials pushed "Test all
-    # targets" past BuildBuddy's one-hour limit.
-    config = h.yaml("buildbuddy.yaml")
-    actions = {a["name"]: a for a in config["actions"]}
-    command = lambda name: actions[name]["steps"][-1]["run"]
+    # targets" past the limit of its time, so they run as checks of their own.
+    jobs = {job["name"]: job for job in h.workflow("linux-checks.yml")["jobs"].values()}
+    command = lambda name: _unique([step["run"] for step in jobs[name]["steps"] if step.get("run", "").startswith("aspect ci bazel-tests -- ")])
     everything = command("Test all targets")
+    # #6782: building everything four actions at a time starved the runner.
+    _contains("--config=gha_all", everything)
     _contains("--test_tag_filters=-lean_replay,-self_host", everything)
     _contains("--build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests", everything)
     _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests", everything)
     self_host = command("Self-host differentials")
     _contains("--build_tests_only", self_host)
     _contains("--test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-lean_replay", self_host)
-    # 25GB killed self_host_verified_codegen (#2418, #2448); the 28GB VM
-    # reached 30.88GB of 30.06GB (#6137).
-    _equal(actions["Self-host differentials"]["resource_requests"]["memory"], "32GB")
-    # #6567: their tests reserve measured sizes, so the local budget is 22 GiB.
-    _contains("--local_resources=memory=22528", self_host)
     # #1882: the non-codegen differentials neared the hour on one runner.
     part2 = command("Self-host differentials 2")
     _contains("--build_tests_only", part2)
     _contains("--test_tag_filters=self_host_part2,-lean_replay", part2)
-    # 25GB killed self_host_check_pact and self_host_check_fip shards (#2385).
-    _equal(actions["Self-host differentials 2"]["resource_requests"]["memory"], "32GB")
-    _contains("--local_resources=memory=22528", part2)
-    # 2026-12-06: the proof differentials took about 30 minutes each and the
-    # first check asked for more than its 32GB VM and ran past the hour.
+    # 2026-12-06: the proof differentials took about 30 minutes each.
     part3 = command("Self-host differentials 3")
     _contains("--build_tests_only", part3)
     _contains("--test_tag_filters=self_host_part3,-lean_replay", part3)
-    _equal(actions["Self-host differentials 3"]["resource_requests"]["memory"], "32GB")
-    # 2026-12-08: at 22 GiB the kernel killed self_host_ir_lower after `ir_`
-    # moved here (#6692), so this check keeps ci_tests' 18 GiB.
-    _absent("--local_resources=memory=", part3)
     # self_host_proof_lens needs more than an hour even alone with eight
     # shards (2026-12-07), so it runs nightly in self-host-scheduled.yml.
-    _require("Self-host differentials 4" not in actions)
+    _require("Self-host differentials 4" not in jobs)
     codegen = command("Self-host codegen differentials")
     _contains("--build_tests_only", codegen)
     _contains("--test_tag_filters=self_host_codegen,-self_host_codegen2,-lean_replay", codegen)
-    # ci_tests' 18GiB budget: 20GiB ran the 25GB VM out of memory (#2047),
-    # and self_host_codegen peaked at 27.56GB on the 25GB VM (#2306).
-    _absent("--local_resources=memory=", codegen)
-    _equal(actions["Self-host codegen differentials"]["resource_requests"]["memory"], "32GB")
     # 2026-12-08: the one codegen check took 3397 s and was cut off at the hour
-    # (#6691), so half of it runs in a second check with the same VM and budget.
+    # (#6691), so half of it runs in a second check.
     codegen2 = command("Self-host codegen differentials 2")
     _contains("--build_tests_only", codegen2)
     _contains("--test_tag_filters=self_host_codegen2,-lean_replay", codegen2)
-    _absent("--local_resources=memory=", codegen2)
-    _equal(actions["Self-host codegen differentials 2"]["resource_requests"]["memory"], "32GB")
     # The Stage 2 builder differential alone ran past 50 minutes in "Test all
-    # targets"; its shards run three at a time on a runner of their own.
+    # targets"; its shards run on a runner of their own.
     stage2 = command("Stage 2 builder differentials")
     _contains("--build_tests_only", stage2)
     _contains("--test_tag_filters=stage2_builder,-lean_replay", stage2)
     # hybrid_driver's Rust and Stage 2 builds take an hour together, so the
     # check skips it and stage2-builder-scheduled.yml runs it nightly.
     _contains("--test_env=VESPER_PORT_SKIP=hybrid_driver", stage2)
-    _equal(actions["Stage 2 builder differentials"]["resource_requests"]["memory"], "28GB")
     # The Stage 2 gate, seed_runner and stage2_executable were the tail that
-    # took "Test all targets" past the hour on 2026-12-06; their reservations
-    # run them one or two at a time, so they take three runners.
+    # took "Test all targets" past the hour on 2026-12-06; they take three runners.
     gate = command("Stage 2 gate tests")
     _contains("--build_tests_only", gate)
     _contains("--test_tag_filters=stage2_gate,-stage2_runner,-lean_replay", gate)
-    _equal(actions["Stage 2 gate tests"]["resource_requests"]["memory"], "28GB")
     runner = command("Stage 2 runner tests")
     _contains("--build_tests_only", runner)
     _contains("--test_tag_filters=stage2_runner,-lean_replay", runner)
-    _equal(actions["Stage 2 runner tests"]["resource_requests"]["memory"], "28GB")
     executable = command("Stage 2 executable test")
     _contains("--build_tests_only", executable)
     _contains("--test_tag_filters=stage2_executable,-lean_replay", executable)
-    _equal(actions["Stage 2 executable test"]["resource_requests"]["memory"], "28GB")
     # The hybrid tests were the tail that took "Test all targets" past the hour.
     hybrid = command("Hybrid driver tests")
     _contains("--build_tests_only", hybrid)
     _contains("--test_tag_filters=hybrid_tests,-lean_replay", hybrid)
-    _equal(actions["Hybrid driver tests"]["resource_requests"]["memory"], "28GB")
     # Building GTK 4 from source was the tail of "Test all targets" (#5809): its
     # crate runs as its own check and the main check leaves it out.
     aura_gtk = command("Aura GTK tests")
     _contains("//crates/vesper-aura-gtk/...", aura_gtk)
-    _equal(actions["Aura GTK tests"]["resource_requests"]["memory"], "28GB")
     _contains("-//crates/vesper-aura-gtk/...", everything)
     for name in ("Self-host differentials", "Self-host differentials 2", "Self-host differentials 3", "Self-host codegen differentials", "Self-host codegen differentials 2", "Stage 2 builder differentials", "Stage 2 gate tests", "Stage 2 runner tests", "Stage 2 executable test", "Hybrid driver tests", "Aura GTK tests"):
-        _equal(actions[name]["timeout"], _WORKFLOW_ACTION_TIMEOUT)
         # Per-target times, to balance the split on.
         _contains("--test_summary=short", command(name))
         _contains("--config=ci_opt", command(name).split())
     _contains("--config=ci_opt", everything.split())
-    _contains("--config=ci_opt", actions["Native and acceptance scripts"]["env"]["BAZEL_FLAGS"].split())
-    _contains("--//tools/bazel:stage2_default_objects=false", actions["Native and acceptance scripts"]["env"]["BAZEL_FLAGS"].split())
-    # A newer push cancels the older run of the same action on every branch.
-    for name in actions:
-        _equal(actions[name]["allow_concurrent_runs_on_branches"], [])
-    # The organization defaults to the self-hosted executors, so no action names a
-    # pool: the executors are in the default pool and a named `workflows` pool
-    # has none (#6759).
-    for name in actions:
-        _absent("self_hosted", actions[name])
-        _absent("pool", actions[name])
-    # Drafts don't run, but marking one ready starts the run (the default
-    # trigger types leave ready_for_review out).
-    for name in actions:
-        pull_request = actions[name]["triggers"]["pull_request"]
-        _equal(pull_request["skip_drafts"], True)
-        _contains("ready_for_review", pull_request["types"])
-    # Main is checked on a schedule, not per merge: about 8 merges an hour each
-    # started 7 workflows that queued the other checks on the executors.
-    for name in actions:
-        _absent("push", actions[name]["triggers"])
-        _equal(actions[name]["triggers"]["schedule"]["crons"], ["17 */2 * * *"])
+    native_flags = jobs["Native and acceptance scripts"]["env"]["BAZEL_FLAGS"].split()
+    _contains("--config=ci_opt", native_flags)
+    _contains("--config=gha", native_flags)
+    _contains("--//tools/bazel:stage2_default_objects=false", native_flags)
     bazelrc = h.read(".bazelrc").splitlines()
     for option in ["--compilation_mode=opt",
                    "--@rules_rust//rust/settings:extra_rustc_flag=-Cdebug-assertions=on",
                    "--@rules_rust//rust/settings:extra_rustc_flag=-Coverflow-checks=on"]:
         _contains("common:ci_opt " + option, bazelrc)
-    # The serial Stage 2 chain runs in the check's VM, not behind the executor
-    # queue (#5847).
-    for mnemonic in ["Stage2Self", "Stage2SelfB", "WasmtimePrecompile", "Stage2PortBuilder", "WacPlug"]:
-        _contains("common:rbe_build --strategy=%s=sandboxed,local" % mnemonic, bazelrc)
-    # Cargo build scripts run in the check's VM too: one starved executor action
-    # held Native to the cap (#5893).
-    _contains("common:rbe_build --strategy=CargoBuildScriptRun=sandboxed,local", bazelrc)
+    # A GitHub runner has 4 vCPUs and 16 GB: local tests get 4 CPUs and 11 GiB,
+    # and tests that reserve more run alone (#6781).
+    for option in ["common:gha --local_resources=cpu=4", "common:gha --local_resources=memory=11264",
+                   "test:gha --local_test_jobs=0", "test:gha --default_test_resources=memory=3072"]:
+        _contains(option, bazelrc)
     defs = h.read("tools/bazel/defs.bzl")
     _contains('startswith("self_host_")', defs)
     _contains('"self_host_codegen"', defs)
@@ -502,13 +487,13 @@ def _self_host_differentials_run_as_their_own_buildbuddy_check(h):
 
 def _ci_gate_sums_up_every_result_for_branch_protection(h):
     # #6189: branch protection requires the one `CI gate` status instead of a
-    # hand-kept list of BuildBuddy contexts.
+    # hand-kept list of check contexts.
     gate = h.workflow("ci-gate.yml")
     _equal(sorted(gate["on"]), ["status", "workflow_run"])
     _equal(gate["on"]["workflow_run"]["types"], ["completed"])
     _equal(gate["permissions"]["statuses"], "write")
     # It waits on every workflow that checks a commit: each one with a
-    # pull_request or push trigger, and Platforms, which native-checks.yml
+    # pull_request or push trigger, and Platforms, which linux-checks.yml
     # dispatches for a pull request head.
     checking = ["Platforms"]
     for path in h.ctx.std.fs.read_dir(h.root + "/.github/workflows"):
@@ -523,34 +508,41 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
     job = gate["jobs"]["gate"]
     _contains("github.event.context != 'CI gate'", job["if"])
     tools, aspect, post = job["steps"]
-    # Main's task code runs; the commit only supplies buildbuddy.yaml as data.
+    # Main's task code runs; a legacy commit only supplies buildbuddy.yaml as data
+    # (an empty list now, #6781: no BuildBuddy action runs any check).
+    _equal(h.yaml("buildbuddy.yaml")["actions"], [])
     _equal(tools["with"]["ref"], "${{ github.workflow_sha }}")
     _equal(post["run"], "aspect ci gate")
     _contains("github.event.workflow_run.head_sha", post["env"]["SHA"])
     _contains('load("./ci-gate.axl", "GATE_CONTEXT")', h.read(".aspect/release-validation.axl"))
-    _contains('load("./ci-gate.axl", "GATE_CONTEXT")', h.read(".aspect/native-dispatch.axl"))
 
-def _native_checks_start_only_after_the_gate_and_buildbuddy(h):
-    native = h.workflow("native-checks.yml")
-    _equal(sorted(native["on"]), ["status"])
-    job = native["jobs"]["start"]
-    _contains("github.event.state == 'success'", job["if"])
-    _equal(job["runs-on"], "ubuntu-latest")
+def _native_platform_checks_start_from_the_acceptance_job(h):
+    # The dispatcher used to be its own workflow, woken by every BuildBuddy
+    # status; it is the last two steps of the acceptance job now (#6781).
+    _require(not h.ctx.std.fs.exists(h.root + "/.github/workflows/native-checks.yml"))
+    flow = h.workflow("linux-checks.yml")
+    _equal(flow["permissions"]["actions"], "write")
+    _equal(flow["permissions"]["pull-requests"], "read")
+    job = flow["jobs"]["native-and-acceptance-scripts"]
+    _equal(job["name"], "Native and acceptance scripts")
     steps = job["steps"]
-    # Any BuildBuddy status may complete the picture; find-native-dispatch
-    # reads the rest from the commit (no list of check names, #6189).
-    _contains("github.event.context != 'CI gate'", job["if"])
-    _absent("Test all targets", job["if"])
-    names = [s.get("uses") or s.get("name") for s in steps]
-    gate = names.index("./.gate/.github/actions/merge-gate")
     find = _first([i for i, s in enumerate(steps) if s.get("run") == "aspect ci find-native-dispatch"])
     dispatch = _first([i for i, s in enumerate(steps) if s.get("run") == "aspect ci dispatch-native-checks"])
-    _lower(find, gate)
-    _lower(gate, dispatch)
-    _require(steps[gate - 1]["uses"].startswith("aspect-build/setup-aspect@"))
-    _equal(steps[gate - 1]["if"], steps[gate]["if"])
+    # Last, so acceptance has passed (a failed step skips them); the merge gate
+    # ran first and cancelled the run if the pull request could not merge.
+    _equal(dispatch, len(steps) - 1)
+    _equal(find, dispatch - 1)
+    last_acceptance = _first([i for i, s in enumerate(steps) if s.get("run") == "aspect ci verify-native-source"])
+    _lower(last_acceptance, find)
+    _equal(steps[find]["id"], "pr")
+    _equal(steps[find]["if"], "github.event_name == 'pull_request'")
+    _equal(steps[find]["env"]["RUN_ID"], "${{ github.run_id }}")
+    _equal(steps[find]["env"]["SHA"], "${{ github.event.pull_request.head.sha }}")
+    _equal(steps[dispatch]["if"], "steps.pr.outputs.number != ''")
+    _equal(steps[dispatch]["env"]["NUMBER"], "${{ steps.pr.outputs.number }}")
+    _equal(steps[dispatch]["env"]["BRANCH"], "${{ steps.pr.outputs.branch }}")
     for index in (find, dispatch):
-        _equal(steps[index]["working-directory"], ".native-checks-tools")
+        _equal(steps[index]["env"]["GH_TOKEN"], "${{ github.token }}")
     verify = _first([s for s in h.platforms["jobs"]["plan"]["steps"]
                   if s.get("name") == "Verify the dispatched pull request commit"])
     _contains("inputs.pull_request != ''", verify["if"])
@@ -629,9 +621,6 @@ def _completion_rules(h):
         _equal(h.run(run.split(), env) == 0, expected, "Completion after skipped native jobs")
         _equal(h.ctx.std.fs.exists(output), expected)
 
-# The run limit of every BuildBuddy action (#6759).
-_WORKFLOW_ACTION_TIMEOUT = "120m"
-
 # Divergent rebuilds per Hybrid compiler divergent job (#2174).
 _HYBRID_REBUILDS_PER_GROUP = 3
 
@@ -667,7 +656,7 @@ def _hybrid_and_ports_skip_pull_requests(h):
     _equal(h.ctx.std.fs.read_to_string(output), "crates=none\n", "PR dispatch defers port jobs")
 
 def _automation_entry_points(h):
-    files = capture(h.ctx, "git", ["ls-files", ".github/workflows", ".github/actions", "buildbuddy.yaml"], h.root).splitlines()
+    files = capture(h.ctx, "git", ["ls-files", ".github/workflows", ".github/actions"], h.root).splitlines()
     for path in files:
         if not path.endswith(".yml") and not path.endswith(".yaml"):
             continue
@@ -807,7 +796,7 @@ def _run(ctx):
         _platform_workflow_selects_ports_natively_with_historical_fallback,
         _platform_workflow_checks_identity_and_plans_before_test_lanes,
         _required_check_names_and_events_are_preserved,
-        _buildbuddy_reclaims_disk_and_runs_bazel_via_aspect,
+        _linux_checks_run_bazel_via_aspect,
         _bazel_setup_selects_native_configuration_by_host,
         _bootstrap_workflows_invoke_native_tasks,
         _port_harness_runs_once_on_linux,
@@ -818,9 +807,9 @@ def _run(ctx):
         _merge_gate_is_the_first_step_of_every_pull_request_job,
         _anvil_workflow_requires_live_oci,
         _interop_workflows_select_after_merge_gate,
-        _self_host_differentials_run_as_their_own_buildbuddy_check,
+        _linux_check_budgets_fit_a_github_runner,
         _ci_gate_sums_up_every_result_for_branch_protection,
-        _native_checks_start_only_after_the_gate_and_buildbuddy,
+        _native_platform_checks_start_from_the_acceptance_job,
         _dedup_retains_distinct_features_and_moves_stdio_checks,
         _release_is_read_only_full_validation_before_ready,
     ]:

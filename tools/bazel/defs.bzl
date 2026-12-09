@@ -137,8 +137,9 @@ _SELF_HOST_PART4 = (
 _SELF_HOST_MEMORY = "resources:memory:6144"
 
 # The reservation of an untagged test in "Self-host differentials" and
-# "Self-host differentials 2", which run on a 22 GiB local budget (buildbuddy.yaml)
-# and, measured by the CI watcher, hold 5 to 7 GiB each (#6567). Three fit.
+# "Self-host differentials 2", which ran three at a time on BuildBuddy's 22 GiB
+# local budget and, measured by the CI watcher, hold 5 to 7 GiB each (#6567).
+# On a GitHub runner (`--config=gha`, 11 GiB for local tests) one runs at a time.
 _SELF_HOST_MEMORY_RAISED = "resources:memory:7168"
 
 # Test threads for each "Self-host differentials" test unless its target sets

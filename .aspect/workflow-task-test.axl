@@ -6,11 +6,13 @@ def _equal(actual, expected):
     if actual != expected:
         fail("Expected %r, got %r" % (expected, actual))
 
-def _find(statuses, requests, runs, expected, message = ""):
+_RUN = "4242"
+
+def _find(jobs, requests, runs, expected, message = ""):
     calls = []
     output = []
     data = {
-        "/commits/head/status": {"statuses": [{"context": key, "state": value} for key, value in statuses]},
+        "/actions/runs/" + _RUN + "/jobs?per_page=100": {"jobs": [{"name": name, "conclusion": conclusion} for name, conclusion in jobs]},
         "/commits/head/pulls": requests,
         "/actions/workflows/platforms.yml/runs?event=workflow_dispatch&head_sha=head&per_page=100": {"workflow_runs": runs},
     }
@@ -19,7 +21,7 @@ def _find(statuses, requests, runs, expected, message = ""):
         calls.append(path)
         return data[path]
 
-    _equal(find_dispatch("owner/repo", "head", get, lambda text: output.append(text)), expected)
+    _equal(find_dispatch("owner/repo", "head", _RUN, get, lambda text: output.append(text)), expected)
     _equal("".join(output), message)
 
 def _dispatch(head, status, expected):
@@ -37,7 +39,7 @@ def _dispatch(head, status, expected):
     _equal(dispatch("owner/repo", "head", "13", "branch", get, run, lambda text: output.append(text)), expected)
     if head != "head":
         _equal(calls, [])
-        _equal(output, ["PR #13 moved on to later; its own BuildBuddy results start it\n"])
+        _equal(output, ["PR #13 moved on to later; its own Linux checks start it\n"])
     else:
         _equal(calls, [[
             "workflow", "run", "platforms.yml", "--repo", "owner/repo", "--ref", "branch",
@@ -46,20 +48,27 @@ def _dispatch(head, status, expected):
         _equal(output, [] if status else ["::warning::could not dispatch Platforms on branch; merge main into it\n"])
 
 def _test(ctx: TaskContext) -> int:
-    statuses = [(name, "success") for name in ["Test all targets", "Self-host differentials", "Native and acceptance scripts"]]
-    _find(statuses[:2], [], [], None, "Native and acceptance scripts is absent\n")
+    # The job running the task is in progress; the others have finished or not.
+    mine = ("Native and acceptance scripts", None)
+    passed = [("Test all targets", "success"), ("Self-host differentials", "success"), mine]
+    allowed = {"number": 13, "state": "open", "head": {"sha": "head", "ref": "branch", "repo": {"full_name": "owner/repo"}}, "base": {"ref": "main"}}
+    selected = {"number": "13", "base": "main", "branch": "branch"}
+
+    # Checks still running do not hold the platform checks back; one that failed does.
+    _find(passed + [("Lean replay", None)], [allowed], [], selected)
     for split in ["Self-host codegen differentials", "Self-host codegen differentials 2", "Self-host differentials 2", "Self-host differentials 3", "Stage 2 builder differentials", "Stage 2 gate tests", "Stage 2 runner tests", "Stage 2 executable test", "Hybrid driver tests", "Aura GTK tests", "Lean replay", "Lean replay 2"]:
-        _find(statuses + [(split, "pending")], [], [], None, "no open pull request has head as its head\n")
-        _find(statuses + [(split, "error")], [], [], None, "BuildBuddy failed: " + split + "\n")
-    _find([("Test all targets", "failure"), statuses[2]], [], [], None, "BuildBuddy failed: Test all targets\n")
+        for conclusion in ["failure", "timed_out", "cancelled"]:
+            _find(passed + [(split, conclusion)], [allowed], [], None, "Linux checks failed: " + split + "\n")
+        _find(passed + [(split, "skipped")], [allowed], [], selected)
+    _find([("Test all targets", "failure"), mine], [allowed], [], None, "Linux checks failed: Test all targets\n")
+
+    # Only an open pull request of this repository whose head is the commit.
     fork = {"state": "open", "head": {"sha": "head", "repo": {"full_name": "fork/repo"}}}
     stale = {"state": "open", "head": {"sha": "old", "repo": {"full_name": "owner/repo"}}}
     closed = {"state": "closed", "head": {"sha": "head", "repo": {"full_name": "owner/repo"}}}
-    _find(statuses, [fork, stale, closed], [], None, "no open pull request has head as its head\n")
-    allowed = {"number": 13, "state": "open", "head": {"sha": "head", "ref": "branch", "repo": {"full_name": "owner/repo"}}, "base": {"ref": "main"}}
-    _find([statuses[2], ("Test all targets", "pending")], [allowed], [], {"number": "13", "base": "main", "branch": "branch"})
-    _find(statuses, [allowed], [{"conclusion": None}], None, "Platforms already started for PR #13 at head\n")
-    _find(statuses, [fork, allowed], [{"conclusion": "cancelled"}], {"number": "13", "base": "main", "branch": "branch"})
+    _find(passed, [fork, stale, closed], [], None, "no open pull request has head as its head\n")
+    _find(passed, [allowed], [{"conclusion": None}], None, "Platforms already started for PR #13 at head\n")
+    _find(passed, [fork, allowed], [{"conclusion": "cancelled"}], selected)
     _dispatch("later", True, "")
     _dispatch("head", False, "")
     _dispatch("head", True, "started macOS and Windows for PR #13 at head\n")
