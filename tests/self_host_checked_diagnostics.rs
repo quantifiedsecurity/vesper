@@ -54,7 +54,7 @@ const DECLINED_TAG: u8 = b'X';
 
 /// The fewest inputs whose every diagnostic matches Rust's, over the whole
 /// corpus (failing files and mutants).
-const MIN_MATCHED: usize = 119;
+const MIN_MATCHED: usize = 340;
 
 /// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
 /// counts the whole corpus.
@@ -1902,7 +1902,7 @@ const LINEAR_ACCEPTED: &[&str] = &[
 ];
 
 /// How many of `LINEAR_REJECTED` match Rust's rows exactly.
-const LINEAR_REJECTED_MATCHED: usize = 1;
+const LINEAR_REJECTED_MATCHED: usize = 3;
 
 /// How many of `LINEAR_ACCEPTED` the linear proof follows to a match.
 const LINEAR_MIN_MATCHED: usize = 11;
@@ -1917,7 +1917,8 @@ fn linear_sources_match_or_decline() {
     rejected.report("linear rule broken");
     assert_eq!(rejected.unparsed, 0);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
-    // Only the lent linear temporary (core typing's own row) answers.
+    // Only sources whose every row is core typing's own (the lent linear
+    // temporary) answer; the rest decline.
     assert_eq!(rejected.matched, LINEAR_REJECTED_MATCHED);
     let mut accepted = Tally::default();
     for (i, source) in LINEAR_ACCEPTED.iter().enumerate() {
@@ -5960,6 +5961,31 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+
+/// The fixtures checked without their `.vsys`: unknown effects, handles and
+/// types make Rust's rows a cascade (E0400 for `Ffi`, an E0201/E0206 pair per
+/// call, E0211/E0212, E0208, E0202 and E0302) interleaved with typing and
+/// ownership rows per function. Each must answer with Rust's exact rows.
+const FFI_CASCADE_FIXTURES: &[&str] = &[
+    "tests/fixtures/ffi_handles/aead.ves",
+    "tests/fixtures/ffi_lowering/bridge.ves",
+    "tests/fixtures/ffi_lowering/sandbox.ves",
+    "tests/fixtures/foreign_memory/xsk.ves",
+];
+
+#[test]
+fn ffi_cascade_fixtures_match_rust() {
+    let mut tally = Tally::default();
+    for file in FFI_CASCADE_FIXTURES {
+        let source = std::fs::read_to_string(repo().join(file)).unwrap();
+        tally.compare(file, &source);
+    }
+    tally.report("ffi cascade fixtures");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert_eq!(tally.matched, FFI_CASCADE_FIXTURES.len());
+}
+
 /// A field with a modality beside no declaration error is the ownership
 /// walk's: a `@@linear` field makes its struct linear (E0302 when dropped),
 /// and an argument past a callee's parameters (E0207) is never typed, so it

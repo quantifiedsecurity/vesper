@@ -8,8 +8,8 @@ use @vesper/ast::{AdtNode, Ast, FieldNode, FnNode, ParamNode, VariantNode, list_
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{Ck};
 use self::unknown_types::{
-    FINDING_REGION_ARITY, FINDING_REGION_LABEL, TypeFinding, effect_decl_node, fn_node,
-    is_effect_op, row_names, type_names
+    FINDING_REGION_ARITY, FINDING_REGION_LABEL, FINDING_UNKNOWN_EFFECT, FINDING_UNREAD, TypeFinding,
+    effect_decl_node, fn_node, is_effect_op, row_names, type_names
 };
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD};
 use @vesper/check-data::types::{TyMode};
@@ -159,6 +159,11 @@ pub const DECL_UNKNOWN_TYPE: u8 = 4;
 // arguments, or one whose label `other` names no region capability.
 pub const DECL_REGION_ARITY: u8 = 5;
 pub const DECL_REGION_LABEL: u8 = 6;
+// `valid_effects`'s E0400 for an effect (`name`) of a function's row that no
+// declaration holds.
+pub const DECL_UNKNOWN_EFFECT: u8 = 7;
+// The `owner` of a row that belongs to no function.
+pub const NO_OWNER: u64 = 18446744073709551615;
 
 // One diagnostic. `name` is the AST symbol of the field of a `DECL_RELAX`
 // row; `from` is the mode of its type and `to` the modality it claims.
@@ -170,7 +175,11 @@ pub copy struct DeclRow {
     from: u8,
     to: u8,
     other: u32,
-    count: u64
+    count: u64,
+    // The start of the function whose check writes the row, or NO_OWNER: a
+    // function's rows come at its place in the order the functions are
+    // checked.
+    owner: u64
 }
 
 fn row(kind: u8, start: u64, end: u64) -> DeclRow {
@@ -182,7 +191,8 @@ fn row(kind: u8, start: u64, end: u64) -> DeclRow {
         from: 0,
         to: 0,
         other: none(),
-        count: 0
+        count: 0,
+        owner: NO_OWNER
     }
 }
 
@@ -219,10 +229,15 @@ fn push_unknown(
         let finding = names
             .try_get(i)
             .unwrap_or(TypeFinding { kind: 0, name: none(), other: none(), count: 0 });
+        if finding.kind == FINDING_UNREAD {
+            continue;
+        }
         let kind = if finding.kind == FINDING_REGION_ARITY {
             DECL_REGION_ARITY
         } else if finding.kind == FINDING_REGION_LABEL {
             DECL_REGION_LABEL
+        } else if finding.kind == FINDING_UNKNOWN_EFFECT {
+            DECL_UNKNOWN_EFFECT
         } else {
             DECL_UNKNOWN_TYPE
         };
@@ -442,7 +457,6 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
             return Option::None;
         }
     }
-    let mut broken_fns = 0;
     for i in 0..a.fns.len() {
         let f = fn_at(in a, i);
         let mut param_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -476,13 +490,11 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
             }
             push_unknown(in names, widen_u64(f.start), widen_u64(f.end), inout found);
         }
-        if found.len() != 0 {
-            broken_fns = wrapping_add(broken_fns, 1);
-            rows.extend(in found.as_slice());
+        for r in 0..found.len() {
+            let mut owned = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
+            owned.owner = widen_u64(f.start);
+            rows.push(owned);
         }
-    }
-    if broken_fns > 1 {
-        return Option::None;
     }
     Option::Some(rows)
 }

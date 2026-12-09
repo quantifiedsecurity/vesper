@@ -3,7 +3,7 @@
 // argument bounds, capability entries), which core typing does not write:
 // whether a declared row of the checked world may hold one of them.
 
-use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, fn_index, mode};
+use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, fn_index, is_capability_effect, mode};
 use @vesper/check-core-typing::methods::{is_qualified};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at, u8_at};
@@ -107,6 +107,29 @@ fn maybe_invalid_instance(inout ck: Ck, name: u32, in args: ChunkSeq[u32], model
     false
 }
 
+// Whether an effect named `name` in a row is one no declaration holds and
+// no capability: `valid_effects` reports it (E0400) and reads no argument.
+fn unknown_effect(inout ck: Ck, name: u32) -> bool {
+    !capability_effect(inout ck, name)
+        && !is_capability_effect(in ck, name)
+        && effect_decl(in ck, name).name == NONE32
+}
+
+// How many unknown effects the declared rows of the functions hold.
+pub fn unknown_signature_effects(inout ck: Ck) -> u64 {
+    let mut count: u64 = 0;
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        for i in 0..widen_u64(sig.inst_count) {
+            let inst = inst_at(in ck, wrapping_add(widen_u64(sig.inst_start), i));
+            if unknown_effect(inout ck, inst.name) {
+                count = wrapping_add(count, 1);
+            }
+        }
+    }
+    count
+}
+
 fn inst_at(in ck: Ck, i: u64) -> Inst {
     ck.inst(i)
 }
@@ -126,7 +149,7 @@ fn function_checked(in ck: Ck, sig_index: u32) -> bool {
 
 // Whether a function's (or closure's or operation's) declared row may be
 // one `valid_effects` rejects.
-fn sig_rows(inout ck: Ck) -> bool {
+fn sig_rows(inout ck: Ck, unknown_ok: bool) -> bool {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
         let checked = function_checked(in ck, wrapping_u32(f));
@@ -156,6 +179,10 @@ fn sig_rows(inout ck: Ck) -> bool {
             let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for j in 0..widen_u64(inst.arg_count) {
                 args.push(u32_at(in ck.inst_args, wrapping_add(widen_u64(inst.arg_start), j)));
+            }
+            // The declaration rows hold an unknown effect's E0400.
+            if unknown_ok && unknown_effect(inout ck, inst.name) {
+                continue;
             }
             if maybe_invalid_instance(inout ck, inst.name, in args, checked) {
                 return true;
@@ -263,6 +290,12 @@ pub fn isa_profile_nodes(inout ck: Ck, input_types: u64) -> ChunkSeq[u32] {
             if inst.arg_count == 1 && names_text(inout ck, inst.name, ISA_EFFECT) {
                 r#out.push(u32_at(in ck.inst_args, widen_u64(inst.arg_start)));
             }
+            // An unknown effect's arguments are never read as types.
+            if unknown_effect(inout ck, inst.name) {
+                for j in 0..widen_u64(inst.arg_count) {
+                    r#out.push(u32_at(in ck.inst_args, wrapping_add(widen_u64(inst.arg_start), j)));
+                }
+            }
         }
     }
     for t in 0..input_types {
@@ -282,8 +315,8 @@ pub fn isa_profile_nodes(inout ck: Ck, input_types: u64) -> ChunkSeq[u32] {
 }
 
 // Whether a declared row of the checked world may be invalid.
-pub fn maybe_invalid_rows(inout ck: Ck, input_types: u64) -> bool {
-    sig_rows(inout ck) || type_rows(inout ck, input_types)
+pub fn maybe_invalid_rows(inout ck: Ck, input_types: u64, unknown_ok: bool) -> bool {
+    sig_rows(inout ck, unknown_ok) || type_rows(inout ck, input_types)
 }
 
 fn byte_of(in s: Slice[u8], i: u64) -> u8 {

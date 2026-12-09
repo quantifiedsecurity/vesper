@@ -16,14 +16,21 @@
 // `O` rows) is an abortable checkpoint.
 
 use @vesper/check-core-typing::exprs::{
-    Ck, Ex, answered_diagnostic, answered_function, checked_mode_at, effect_decl, ex_site, fn_index,
-    is_capability_effect, place_of, region_call_at
+    Ck, Ex, FROZEN_UNTYPED_CALLEE, answered_diagnostic, answered_function, checked_mode_at,
+    effect_decl, ex_site, fn_index, frozen_fact, is_capability_effect, place_of, region_call_at
 };
-use @vesper/check-core-typing::methods::shared_view_base;
-use @vesper/check-core-typing::methods::{conversion_of, is_conversion, is_seq_or_slice};
+use @vesper/check-core-typing::methods::{
+    conversion_of,
+    is_conversion,
+    is_seq_or_slice,
+    shared_view_base,
+};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
+
+// `world::constructor` packs the variant index in its low 32 bits.
+const CTOR_LOW_HALF: u64 = 4294967295;
 
 const NONE8: u8 = 255;
 const NONE32: u32 = 4294967295;
@@ -37,6 +44,10 @@ const E_STRING: u8 = 4;
 const E_NAME: u8 = 5;
 const E_TUPLE: u8 = 6;
 const E_STRUCT: u8 = 7;
+const E_OTHER: u8 = 0;
+// The comparison operators `==` through `>=` of an `E_BINARY` (`B_EQ`..`B_GE` of core typing).
+const BINARY_EQ: u32 = 6;
+const BINARY_GE: u32 = 11;
 const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
@@ -1516,7 +1527,11 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     // operands, so none is consumed.
     let reported = answered_diagnostic(in ck, ex.start, ex.end);
     st.args = wrapping_add(st.args, 1);
-    if callee.kind == E_FIELD {
+    if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
+        // A method of a place whose type has no such field: core typing read
+        // the callee as an unknown field (E0202) and checked no argument.
+        effectful = false;
+    } else if callee.kind == E_FIELD {
         let receiver_ty = ex_type(in ck, callee.x);
         f = method_fn(inout ck, receiver_ty, callee.y);
         if f == NONE32 {
@@ -1593,6 +1608,17 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                 } else if constructor(in ck.ctx.world, NONE32, callee.z) != NONE64 {
                     by_value = true;
                     effectful = false;
+                } else if frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
+                    // Core typing found no function to call and checked no
+                    // argument: nothing is consumed and nothing aborts.
+                    effectful = false;
+                } else if is_conversion(conversion_of(in ck, callee.x)) {
+                    // A conversion aborts only where core typing marked the
+                    // operation (`narrow_k`): the call itself is no checkpoint.
+                    // Its operand is a value, moved even where core typing
+                    // rejected it.
+                    effectful = false;
+                    by_value = true;
                 } else if wrapping_intrinsic(inout ck, callee.x)
                     || is_conversion(conversion_of(in ck, callee.x))
                     || name_is(inout ck, callee.x, SEQ_NEW)
@@ -1601,6 +1627,9 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     || name_is(inout ck, callee.x, PLACE_SWAP)
                 {
                     effectful = false;
+                    // The operands of `wrapping_add` and the rest are values, moved
+                    // even where core typing rejected them.
+                    by_value = wrapping_intrinsic(inout ck, callee.x);
                 }
             }
         }
@@ -1674,6 +1703,50 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
 }
 
+// Whether `ty` is the inference hole.
+fn is_infer(in ck: Ck, ty: u32) -> bool {
+    ty != NONE32 && ty == ck.ctx.types.infer
+}
+
+// Whether the constructor pattern `pat` names no declared constructor.
+fn unknown_constructor(in ck: Ck, pat: u32, variant: u32) -> bool {
+    let qualifier = ck.patx(pat).qualifier;
+    if qualifier == NONE32 {
+        return false;
+    }
+    let qualifier_sym = if qualifier == 0 {
+        NONE32
+    } else {
+        wrapping_sub(qualifier, 1)
+    };
+    constructor(in ck.ctx.world, qualifier_sym, variant) == NONE64
+}
+
+// The declared type of field `field` of the constructor a pattern names,
+// its generic names unsubstituted: what `bind_mode` binds the payload at
+// when the scrutinee has no type (`vars` stays empty), or NONE32.
+fn declared_field_type(in ck: Ck, pat: u32, variant: u32, field: u32) -> u32 {
+    let qualifier = ck.patx(pat).qualifier;
+    if qualifier == NONE32 {
+        return NONE32;
+    }
+    let qualifier_sym = if qualifier == 0 {
+        NONE32
+    } else {
+        wrapping_sub(qualifier, 1)
+    };
+    let ctor = constructor(in ck.ctx.world, qualifier_sym, variant);
+    if ctor == NONE64 {
+        return NONE32;
+    }
+    let found = ck.ctx.world.variant(ctor & CTOR_LOW_HALF);
+    let fi = ck.ctx.world.find_field(found, field);
+    if fi == NONE32 {
+        return NONE32;
+    }
+    ck.ctx.world.field(widen_u64(fi)).ty
+}
+
 // The type of field `field` of the variant `variant` of `ty`, or NONE32.
 fn ctor_field_type(inout ck: Ck, ty: u32, variant: u32, field: u32) -> u32 {
     if ty == NONE32 {
@@ -1714,8 +1787,9 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         LIN_NO
     };
     if p.kind == PAT_WILD {
-        // A wildcard cannot discard a linear value (E0302).
-        if owned && lin != LIN_NO {
+        // A wildcard cannot discard a linear value: core typing writes the
+        // row (E0302) for a known linear type and the proof goes on.
+        if owned && lin == LIN_UNKNOWN {
             st.ok = false;
         }
     } else if p.kind == PAT_BIND {
@@ -1778,11 +1852,23 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
             bind_pattern(inout ck, inout st, kid, sub, lin != LIN_NO, owned);
         }
     } else if p.kind == PAT_CTOR {
+        // Over a scrutinee with no type the checker binds each payload at the
+        // constructor's generic field type, which owns what it holds.
+        let may = lin != LIN_NO || is_infer(in ck, ty);
         for j in 0..widen_u64(p.kid_count) {
             let at = wrapping_add(widen_u64(p.kid_start), j);
             let kid = ck.pats.kid(at);
-            let sub = ctor_field_type(inout ck, ty, p.name, ck.pats.kname(at));
-            bind_pattern(inout ck, inout st, kid, sub, lin != LIN_NO, owned);
+            // A constructor no declaration holds (E0211 by core typing) binds
+            // its payloads at no type.
+            if unknown_constructor(in ck, pat, p.name) {
+                bind_pattern(inout ck, inout st, kid, ck.ctx.types.infer, false, owned);
+                continue;
+            }
+            let mut sub = ctor_field_type(inout ck, ty, p.name, ck.pats.kname(at));
+            if is_infer(in ck, ty) {
+                sub = declared_field_type(in ck, pat, p.name, ck.pats.kname(at));
+            }
+            bind_pattern(inout ck, inout st, kid, sub, may, owned);
         }
     } else if p.kind != PAT_TRUE && p.kind != PAT_FALSE && p.kind != PAT_LIT {
         st.ok = false;
@@ -2364,9 +2450,12 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             part_move(inout ck, inout st, e);
         }
         walk(inout ck, inout st, ex.x, false);
-        walk(inout ck, inout st, ex.z, true);
-        if ex.y != 0 {
-            walk(inout ck, inout st, ex.b, true);
+        // The bounds of a view of a value of no type are never checked.
+        if ck.ex(ex.z).kind != E_OTHER {
+            walk(inout ck, inout st, ex.z, true);
+            if ex.y != 0 {
+                walk(inout ck, inout st, ex.b, true);
+            }
         }
     } else if k == E_INT || k == E_FLOAT || k == E_BOOL || k == E_STRING {} else if k == E_TUPLE
         || k == E_STRUCT
@@ -2389,8 +2478,12 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         if (ex.y == BINARY_AND || ex.y == BINARY_OR) && consumed_count(in st) != before {
             st.ok = false;
         }
-        if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO
-            || lin_of(inout ck, st.scope, ex_type(in ck, ex.z)) != LIN_NO
+        // Comparing linear values is E0302 or E0200 (core typing); the
+        // operands are moved as any operand is.
+        let equality = ex.y >= BINARY_EQ && ex.y <= BINARY_GE;
+        if !equality
+            && (lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO
+                || lin_of(inout ck, st.scope, ex_type(in ck, ex.z)) != LIN_NO)
         {
             st.ok = false;
         }
@@ -2429,12 +2522,26 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             back_edge(inout ck, inout st, ex.start, ex.end);
         }
     } else if k == E_ASSIGN || k == E_ARRAY_WRITE {
-        walk(inout ck, inout st, ex.z, true);
-        if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
-            st.ok = false;
+        // Assigning to an owned linear binding is E0302 (core typing); the
+        // binding keeps the state it had (a moved one is not restored). The
+        // place is read (E0303 when moved) before the value is.
+        let target = ck.ex(ex.x);
+        let held = if k == E_ASSIGN && target.kind == E_NAME && target.y == 0 {
+            find(in st, target.x)
+        } else {
+            NONE64
+        };
+        if held != NONE64 && bound_at(in st, held).lin == LIN_YES && bound_at(in st, held).owned {
+            walk(inout ck, inout st, ex.x, false);
+            walk(inout ck, inout st, ex.z, true);
+        } else {
+            walk(inout ck, inout st, ex.z, true);
+            if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
+                st.ok = false;
+            }
+            part_move(inout ck, inout st, ex.x);
+            walk(inout ck, inout st, ex.x, false);
         }
-        part_move(inout ck, inout st, ex.x);
-        walk(inout ck, inout st, ex.x, false);
     } else if k == E_RANGE {
         walk(inout ck, inout st, ex.x, true);
         walk(inout ck, inout st, ex.z, true);
@@ -2504,6 +2611,11 @@ pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
         }
         let ty = ex_type(in ck, wrapping_u32(i));
         if ty != NONE32 && lin_of(inout ck, lo, ty) == LIN_YES {
+            return true;
+        }
+        // A `match` of a value with no type binds its payloads at generic
+        // (linear) types.
+        if ex.kind == E_MATCH && is_infer(in ck, ex_type(in ck, ex.x)) {
             return true;
         }
     }

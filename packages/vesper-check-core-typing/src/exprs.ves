@@ -102,6 +102,12 @@ const DECIMAL_BASE: u64 = 10;
 const ASCII_ZERO: u8 = 48;
 const FUNCTION_ORIGIN: u8 = 102;
 const COLON: u8 = 58;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
 const DOLLAR: u8 = 36;
 const UNDERSCORE: u8 = 95;
 // `relabel` modes.
@@ -232,6 +238,12 @@ const BOX_NEW_IN_CALLER: Str = "Box::new_in_caller";
 // The prefix of a `dyn` parameter's hidden type parameter
 // (`dyn_trait::DYN_GENERIC`).
 const DYN_GENERIC: Str = "__dyn__";
+
+// The heads of the intrinsic paths `tiled_call`, `seq_call` and the fip
+// prelude answer.
+const TILED_SEQ_HEAD: Str = "TiledSeq";
+const SEQ_HEAD: Str = "ChunkSeq";
+const BOX_HEAD: Str = "Box";
 
 // The length of `::` in an `Eff::op` name.
 const PATH_SEPARATOR_LEN: u64 = 2;
@@ -1676,6 +1688,9 @@ pub const FROZEN_OWNED_CALLEE: u8 = 2;
 // The callee `label.op` of an effect operation call: its base is a capability,
 // not a place.
 pub const FROZEN_CAPABILITY_CALLEE: u8 = 3;
+// The callee of a call that no rule answered (E0201, E0206): the call keeps no
+// argument, takes none and cannot abort.
+pub const FROZEN_UNTYPED_CALLEE: u8 = 4;
 
 pub fn frozen_fact(in ck: Ck, e: u32) -> u8 {
     ck.frozen_facts.try_get(w(e)).unwrap_or(FROZEN_UNKNOWN)
@@ -1876,7 +1891,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     } else if ex.kind == E_BLOCK {
         block_expr(inout ck, e, ex, expected)
     } else if ex.kind == E_CALL {
-        call_expr(inout ck, ex, expected)
+        call_expr(inout ck, e, ex, expected)
     } else if ex.kind == E_UNARY {
         unary_expr(inout ck, ex, expected)
     } else if ex.kind == E_BINARY {
@@ -3338,6 +3353,13 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
     let extra = ck.patx(pat_id);
     let known = ck.ctx.world.k;
     if pat.kind == P_WILD {
+        // `Checker::bind_mode`: a wildcard cannot discard a linear value.
+        if pass == P_SINK
+            && ck.ctx.types.kind(ty) != TyKind::Infer
+            && mode(inout ck, ty) == TyMode::Linear
+        {
+            error(inout ck, "E0302 wildcard cannot discard a linear value", extra.start, extra.end);
+        }
         return;
     }
     if pat.kind == P_BIND {
@@ -6028,6 +6050,79 @@ fn table_function(inout ck: Ck, name: u32) -> u32 {
     fn_index(in ck, constant)
 }
 
+// Whether `name` is a callee no call rule of `Checker::dispatch_call` can
+// know: a plain identifier (every intrinsic the checker answers has been
+// tried by now), or a path `Head::rest` whose head is a capitalized name that
+// is no declared effect and none of the intrinsic namespaces. Such a call
+// types its callee as a name (E0201) and then finds no function to call
+// (E0206): a foreign library's `Lib::op` when its `.vsys` is not loaded.
+fn unknown_callee(inout ck: Ck, name: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    let mut head = ChunkSeq::new[u8]();
+    let mut separated = false;
+    let mut previous_colon = false;
+    for i in 0..text.len() {
+        let byte = u8_at(in text, i);
+        if byte == COLON {
+            if previous_colon {
+                separated = true;
+                break;
+            }
+            previous_colon = true;
+        } else {
+            if previous_colon {
+                return false;
+            }
+            head.push(byte);
+        }
+    }
+    if head.len() == 0 {
+        return false;
+    }
+    let first = u8_at(in head, 0);
+    for i in 0..head.len() {
+        let byte = u8_at(in head, i);
+        let alnum = (byte >= UPPER_A && byte <= UPPER_Z)
+            || (byte >= LOWER_A && byte <= LOWER_Z)
+            || (byte >= DIGIT_ZERO && byte <= DIGIT_NINE)
+            || byte == UNDERSCORE;
+        if !alnum {
+            return false;
+        }
+    }
+    if !separated {
+        // The whole text is one identifier.
+        return head.len() == text.len() && (first < DIGIT_ZERO || first > DIGIT_NINE);
+    }
+    if first < UPPER_A || first > UPPER_Z {
+        return false;
+    }
+    let known = ck.ctx.names.lookup(in head.as_slice());
+    if known != NONE32 && effect_decl(in ck, known).name != NONE32 {
+        return false;
+    }
+    // `Trait::method(..)`: a trait method the driver answers (or queries).
+    let mut rest = ChunkSeq::new[u8]();
+    let mut last = 0;
+    for i in 0..text.len() {
+        if u8_at(in text, i) == COLON {
+            last = wrapping_add(i, 1);
+        }
+    }
+    for i in last..text.len() {
+        rest.push(u8_at(in text, i));
+    }
+    let method = ck.ctx.names.lookup(in rest.as_slice());
+    if method != NONE32 && trait_method(in ck, method) {
+        return false;
+    }
+    ! text_is(in head, REGION_EFFECT)
+        && !text_is(in head, TILED_SEQ_HEAD)
+        && !text_is(in head, SEQ_HEAD)
+        && !text_is(in head, BOX_HEAD)
+}
+
 // Whether the path `name` has `REGION_EFFECT` before its first `::`.
 fn is_region_path(inout ck: Ck, name: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
@@ -6035,11 +6130,106 @@ fn is_region_path(inout ck: Ck, name: u32) -> bool {
     starts_with(in text, REGION_PATH)
 }
 
-fn call_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+// The arguments of a call whose callee has no type are never checked: every
+// expression inside them becomes `E_OTHER`, so no walk over the whole
+// expression table reads them as part of the function.
+fn drop_unchecked_arguments(inout ck: Ck, ex: Ex) {
+    for k in 0..w(ex.n) {
+        let arg = ck.arg(add(w(ex.a), k));
+        drop_unchecked_expr(inout ck, arg.expr);
+    }
+}
+
+// Every expression inside `e` becomes `E_OTHER` (see above).
+pub fn drop_unchecked_expr(inout ck: Ck, e: u32) {
+    let inner = ck.ex(e);
+    for j in 0..ck.exs.len() {
+        let node = ck.ex(n32(j));
+        if node.start >= inner.start && node.end <= inner.end && node.kind != E_OTHER {
+            let mut gone = node;
+            gone.kind = E_OTHER;
+            let dropped = ck.exs.try_set(j, gone);
+        }
+    }
+}
+
+// A call the checker cannot resolve: the callee is checked as a value (an
+// unknown name or field, E0201 or E0202) and is not callable (E0206). The
+// arguments are never checked, so the ownership walks must not see them
+// either: the call keeps none.
+fn untyped_call(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD {
-        return method_call(inout ck, ex, callee, expected);
+        // A view of a value of no type is a receiver, not a call argument
+        // (`Checker::slice_view`).
+        let view = ck.ex(callee.x);
+        if view.kind == E_INDEX && view.y != 0 {
+            error(
+                inout ck,
+                "E1521 a slice is a second-class borrow: write it directly as an 'in' or 'inout' call argument",
+                view.start,
+                view.end
+            );
+        }
+    }
+    let callee_ty = expr(inout ck, ex.x);
+    if ck.skip {
+        return hole;
+    }
+    drop_unchecked_arguments(inout ck, ex);
+    let mut unchecked = ex;
+    unchecked.n = 0;
+    let kept = ck.exs.try_set(w(e), unchecked);
+    let owned = ck.frozen_facts.try_set(w(ex.x), FROZEN_UNTYPED_CALLEE);
+    error(inout ck, "E0206 _ is not callable", ex.start, ex.end);
+    hole
+}
+
+// Whether the callee of the method call `ex` is a place of a bound root
+// whose field path (the method included) names no field of a named type: a
+// method of no trait, so the checker reads the callee as an unknown field.
+fn unknown_place_method(inout ck: Ck, ex: Ex) -> bool {
+    let callee = ck.ex(ex.x);
+    if trait_method(in ck, callee.y) {
+        return false;
+    }
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, ex.x, inout path);
+    if root == NONE32 {
+        // A view `x[a..b]` of a binding of no type: the checker reads the
+        // callee as an unknown field of the view.
+        let view = ck.ex(callee.x);
+        if view.kind != E_INDEX || view.y == 0 {
+            return false;
+        }
+        let base = ck.ex(view.x);
+        if base.kind != E_NAME || base.y != 0 {
+            return false;
+        }
+        let at = lookup(in ck, base.x);
+        return at != NONE32 && binding(in ck, at).ty == ck.ctx.types.infer;
+    }
+    if path.len() == 0 {
+        return false;
+    }
+    let bind = lookup(in ck, root);
+    if bind == NONE32 {
+        return false;
+    }
+    let root_ty = binding(in ck, bind).ty;
+    let root_kind = ck.ctx.types.kind(root_ty);
+    if root_kind != TyKind::Named && root_kind != TyKind::Infer {
+        return false;
+    }
+    field_path(inout ck, root_ty, in path) == NONE32
+}
+
+fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD {
+        return method_call(inout ck, e, ex, callee, expected);
     }
     if callee.kind == E_NAME
         && lookup(in ck, callee.x) == NONE32
@@ -6200,6 +6390,12 @@ fn call_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 }
             }
         }
+        if unknown_callee(inout ck, callee.x) {
+            // The callee is typed as a name (E0201) and has no type to call
+            // (E0206); the arguments are never checked, so the ownership
+            // walks must not see them either: the call keeps none.
+            return untyped_call(inout ck, e, ex);
+        }
         // Other intrinsics, effect operations and unanswered trait calls.
         ck.skip = true;
         return hole;
@@ -6341,7 +6537,7 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
 // the place's, or for a literal or call receiver `receiver_type`.
 // Region and capability operations, the sequence, tiled and array methods
 // and trait methods are not ported yet and skip the function.
-fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
+fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let root = place_of(in ck, callee.x, inout path);
@@ -6412,6 +6608,9 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
             || (receiver_ty == hole && root == NONE32))
     {
         return to_bits_method(inout ck, ex, callee);
+    }
+    if !ck.skip && receiver_ty == hole && unknown_place_method(inout ck, ex) {
+        return untyped_call(inout ck, e, ex);
     }
     // Rust resolves a method on a receiver that is not a place only through
     // `receiver_type`'s declared type; a call's result it cannot name (a
