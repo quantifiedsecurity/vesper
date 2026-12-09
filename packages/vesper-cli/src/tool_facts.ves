@@ -23,7 +23,8 @@ use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
 use @vesper/editor-guard::{
     GUARD_UNKNOWN, GuardLimits, ast_trip, editor_limits, hard_limits, lexical_trip, trip_message
 };
-use @vesper/check-lower-input::{checked_complete, post_checks_from_source};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{checked_complete, editor_chroma_facts, post_checks_from_source};
 use @vesper/loom-calculus::{lock_graph_focus_error};
 use @vesper-std/fs::{IoError, read_path, write_path};
 
@@ -463,7 +464,9 @@ enum Analysis {
     AnalysisSemantic(ChunkSeq[u8]),
     // A guard of the front end refused the source: its reason.
     AnalysisBudget(Str),
-    // The snippet checks, or this build does not tell.
+    // The snippet parses and checks clean.
+    AnalysisChecked,
+    // This build does not tell.
     AnalysisUnanswered,
 }
 
@@ -540,7 +543,10 @@ fn diagnostic_at(in f: Slice[u8], pos: u64) -> Diagnostic {
 // or unanswered when there are none (the facts) or too many (a budget
 // fallback of the guarded front end).
 fn found(count: u64, sink fields: ChunkSeq[u8]) -> Analysis {
-    if count == 0 || count > CHROMA_MAX_DIAGNOSTICS {
+    if count == 0 {
+        return Analysis::AnalysisChecked;
+    }
+    if count > CHROMA_MAX_DIAGNOSTICS {
         return Analysis::AnalysisUnanswered;
     }
     // The bytes lead with the count `Fields` returns.
@@ -566,6 +572,19 @@ fn semantic(in text: Str) -> Analysis {
         CheckedFields::Fields(count, fields) => found(count, sink fields),
         CheckedFields::Declined(_) => Analysis::AnalysisUnanswered,
     }
+}
+
+// The `{"facts":{...}}` object of a snippet that checks clean: Chroma's
+// semantic facts over the Vesper checker's world (chroma.ves of
+// @vesper/check-lower-input), or None when it does not tell.
+fn checked_facts(in source: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
+    let text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let lowered = lower_source(in text.as_str());
+    let mut code: u64 = 0;
+    editor_chroma_facts(in text.as_str(), in lowered.ast, inout code)
 }
 
 // `check_source` of src/tooling/frontend.rs under `limits`: the lexical
@@ -659,9 +678,13 @@ fn chroma(in source: ChunkSeq[u8]) -> Facts {
             put_first(inout document, in FALLBACK_CHECK, in fields.as_slice());
         },
         Analysis::AnalysisBudget(message) => put_budget_fallback(inout document, in message),
+        Analysis::AnalysisChecked => match checked_facts(in source) {
+            Option::Some(facts) => document.extend(in facts.as_slice()),
+            Option::None => return Facts::FactsDeclined,
+        },
         Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
     }
-    // The fallback object is closed; the document continues.
+    // The object is closed; the document continues.
     document.truncate(wrapping_sub(document.len(), 1));
     facts_header(inout document, in KIND_CHROMA);
     Facts::FactsDocument(document)
@@ -797,6 +820,8 @@ fn shot(
     answers.extend(in "[".as_bytes());
     match analysis {
         Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
+        // The callout answers of a clean snippet are the hover's facts.
+        Analysis::AnalysisChecked => return Facts::FactsDeclined,
         // The hover runs under the editor profile, whose guards refuse
         // whatever the hard maxima refuse: no answer for any span.
         Analysis::AnalysisBudget(message) => {
@@ -812,6 +837,7 @@ fn shot(
             // The hover's own analysis is the editor profile's.
             match analyze(in source, in editor_limits()) {
                 Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
+                Analysis::AnalysisChecked => return Facts::FactsDeclined,
                 Analysis::AnalysisBudget(_) => put_null_answers(inout answers, span_starts.len()),
                 Analysis::AnalysisSyntax(_) => put_null_answers(inout answers, span_starts.len()),
                 Analysis::AnalysisSemantic(hover_fields) => {

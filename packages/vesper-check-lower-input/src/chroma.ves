@@ -1,0 +1,1211 @@
+// Chroma's Tier 1 semantic facts (design §43, src/highlight_facts.rs) over
+// the word AST and the Vesper checker's facts: the hover text of every
+// parameter and `let` binding, the linear bindings with their uses, the
+// FieldTree leaves, and the world's effects, as the JSON `vesper tool-facts
+// chroma` prints under `"facts"` (src/tool_facts/chroma.rs; keys in the
+// order serde_json writes a `Value`).
+//
+// The collector walks the module the way `Collector` does, with the types the
+// checker recorded by expression span (`world.types`, the typed world's
+// `expr_types`), `World::mode` (`mode_of`) and the declared functions
+// (`World::functions`, the typed world's function table). A construct whose
+// declared type this port cannot spell yet (function types, effect rows,
+// integer literals) makes the whole collection decline.
+
+use @vesper/ast::{Ast, ArgNode, ClauseNode, ConfNode, EffectNode, EffectsNode, FnNode, GenericNode};
+use @vesper/ast::{ImplNode, ItemNode};
+use @vesper/ast::{ParamNode, StmtNode, expr_at, list_at, list_len, none, pat_at, type_at};
+use @vesper/check-collect::{name_text};
+use @vesper/check-core-typing::exprs::{Ck, fn_index};
+use @vesper/check-data::types::{EffNode, TyKind, display, substitute, vars_new};
+use @vesper/check-data::util::{n32, w};
+use @vesper/check-data::world::{Bounds, bounds_new, constructor, mode_of};
+use @vesper-std/arena::{idx_from_raw};
+
+const NONE: u32 = 4294967295;
+const NOT_FOUND: u64 = 18446744073709551615;
+const NO_CONSTRUCTOR: u64 = 18446744073709551615;
+const HALF_WORD_BITS: u32 = 32;
+const HALF_WORD_MASK: u64 = 4294967295;
+const PAIR_WORDS: u64 = 2;
+
+const MODE_COPY: u8 = 0;
+const MODE_AFFINE: u8 = 1;
+const MODE_LINEAR: u8 = 2;
+const PASS_IN: u8 = 0;
+const PASS_INOUT: u8 = 1;
+const PASS_SINK: u8 = 2;
+const PASS_IN_LEN: u64 = 2;
+const PASS_INOUT_LEN: u64 = 5;
+const PASS_SINK_LEN: u64 = 4;
+
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_IMPL: u8 = 4;
+const ITEM_CONFORMANCE: u8 = 6;
+const AST_TYPE_NAMED: u8 = 1;
+const AST_TYPE_TUPLE: u8 = 2;
+const AST_TYPE_FUNCTION: u8 = 3;
+const AST_TYPE_ROW: u8 = 4;
+const FUNCTION_PARAM_WORDS: u64 = 2;
+const AST_TYPE_INFER: u8 = 5;
+const STMT_LET: u8 = 1;
+
+const EX_LITERAL: u8 = 1;
+const EX_NAME: u8 = 2;
+const EX_TUPLE: u8 = 3;
+const EX_STRUCT: u8 = 4;
+const EX_BLOCK: u8 = 5;
+const EX_CALL: u8 = 6;
+const EX_FIELD: u8 = 7;
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_UNARY: u8 = 10;
+const EX_BINARY: u8 = 11;
+const EX_ASSIGN: u8 = 12;
+const EX_IF: u8 = 13;
+const EX_MATCH: u8 = 14;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const EX_LOOP: u8 = 17;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const EX_BREAK: u8 = 20;
+const EX_RETURN: u8 = 21;
+const EX_CONTINUE: u8 = 22;
+
+const PAT_BIND: u8 = 2;
+const PAT_TUPLE: u8 = 4;
+const PAT_CONSTRUCTOR: u8 = 5;
+
+const SELF_NAME: Str = "self";
+const PATH_SEPARATOR: Str = "::";
+const PATH_SEPARATOR_LEN: u64 = 2;
+const UNDERSCORE: u8 = 95;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const COLON: u8 = 58;
+const SPACE_BYTE: u8 = 32;
+const DECIMAL_BASE: u64 = 10;
+const HEX_BASE: u8 = 16;
+const HEX_LETTER_OFFSET: u8 = 87;
+
+// The collector's state: the source, the typed world, the facts so far and
+// the bindings of the function being walked.
+struct Col {
+    src: ChunkSeq[u8],
+    ck: Ck,
+    // The generic bounds of the function being walked.
+    bounds: Bounds,
+    declined: bool,
+    // Hover rows: span, and the text's place in `texts`.
+    hover_start: ChunkSeq[u64],
+    hover_end: ChunkSeq[u64],
+    hover_at: ChunkSeq[u64],
+    hover_len: ChunkSeq[u64],
+    texts: ChunkSeq[u8],
+    // FieldTree leaves: span and whether written.
+    leaf_start: ChunkSeq[u64],
+    leaf_end: ChunkSeq[u64],
+    leaf_written: ChunkSeq[bool],
+    // The function's bindings (all of them, by id), their uses, and the ids
+    // whose lexical scope is open.
+    b_name: ChunkSeq[u32],
+    b_start: ChunkSeq[u64],
+    b_end: ChunkSeq[u64],
+    b_linear: ChunkSeq[bool],
+    b_hover: ChunkSeq[u32],
+    occ_owner: ChunkSeq[u32],
+    occ_start: ChunkSeq[u64],
+    occ_end: ChunkSeq[u64],
+    active: ChunkSeq[u32],
+    // The finished linear binding facts, comma separated.
+    linear_json: ChunkSeq[u8],
+    linear_any: bool,
+}
+
+fn byte(in bytes: ChunkSeq[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= ASCII_ZERO && b <= ASCII_NINE)
+        || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
+        || (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
+        || b == UNDERSCORE
+}
+
+fn text_bytes(in text: String) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+// Whether `src[at..at + word.len()]` is `word`.
+fn spells_at(in src: ChunkSeq[u8], at: u64, in word: ChunkSeq[u8]) -> bool {
+    let len = word.len();
+    if wrapping_add(at, len) > src.len() {
+        return false;
+    }
+    for k in 0..len {
+        if byte(in src, wrapping_add(at, k)) != byte(in word, k) {
+            return false;
+        }
+    }
+    true
+}
+
+// The start of the first whole-word occurrence of `word` in `src[start..end]`
+// (the range's edges count as boundaries), or NOT_FOUND.
+fn find_word(in src: ChunkSeq[u8], start: u64, end: u64, in word: ChunkSeq[u8]) -> u64 {
+    let len = word.len();
+    if end > src.len() || start > end || len == 0 || len > wrapping_sub(end, start) {
+        return NOT_FOUND;
+    }
+    let last = wrapping_sub(end, len);
+    let mut at = start;
+    loop {
+        if at > last {
+            return NOT_FOUND;
+        }
+        if spells_at(in src, at, in word) {
+            let after = wrapping_add(at, len);
+            let before_ok = at == start || !is_ident_byte(byte(in src, wrapping_sub(at, 1)));
+            let after_ok = after == end || !is_ident_byte(byte(in src, after));
+            if before_ok && after_ok {
+                return at;
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+}
+
+fn is_self(in name: ChunkSeq[u8]) -> bool {
+    let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    want.extend(in SELF_NAME.as_bytes());
+    name.len() == want.len() && spells_at(in name, 0, in want)
+}
+
+fn put_text(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+fn put_decimal(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        put_decimal(inout r#out, n / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, widen_u64(ASCII_ZERO))));
+}
+
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 {
+        wrapping_add(ASCII_ZERO, d)
+    } else {
+        wrapping_add(HEX_LETTER_OFFSET, d)
+    }
+}
+
+// A JSON string as serde_json writes it.
+fn put_json_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    r#out.push(QUOTE);
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        if b == QUOTE || b == BACKSLASH {
+            r#out.push(BACKSLASH);
+            r#out.push(b);
+        } else if b == 8 {
+            put_text(inout r#out, "\\b");
+        } else if b == 12 {
+            put_text(inout r#out, "\\f");
+        } else if b == 10 {
+            put_text(inout r#out, "\\n");
+        } else if b == 13 {
+            put_text(inout r#out, "\\r");
+        } else if b == 9 {
+            put_text(inout r#out, "\\t");
+        } else if b < SPACE_BYTE {
+            put_text(inout r#out, "\\u00");
+            r#out.push(hex_digit(b / HEX_BASE));
+            r#out.push(hex_digit(b % HEX_BASE));
+        } else {
+            r#out.push(b);
+        }
+    }
+    r#out.push(QUOTE);
+}
+
+// `{"end":e,"start":s}`.
+fn put_range(inout r#out: ChunkSeq[u8], start: u64, end: u64) {
+    put_text(inout r#out, "{\"end\":");
+    put_decimal(inout r#out, end);
+    put_text(inout r#out, ",\"start\":");
+    put_decimal(inout r#out, start);
+    put_text(inout r#out, "}");
+}
+
+fn mode_name(mode: u8) -> Str {
+    if mode == MODE_COPY {
+        "copy"
+    } else if mode == MODE_AFFINE {
+        "affine"
+    } else {
+        "linear"
+    }
+}
+
+fn pass_name(pass: u8) -> Str {
+    if pass == PASS_IN {
+        "in"
+    } else if pass == PASS_INOUT {
+        "inout"
+    } else {
+        "sink"
+    }
+}
+
+fn pass_len(pass: u8) -> u64 {
+    if pass == PASS_IN {
+        PASS_IN_LEN
+    } else if pass == PASS_INOUT {
+        PASS_INOUT_LEN
+    } else {
+        PASS_SINK_LEN
+    }
+}
+
+// ------------------------------------------------------------------ types
+
+fn infer_type(in c: Col) -> u32 {
+    c.ck.ctx.types.infer
+}
+
+fn is_known(in c: Col, ty: u32) -> bool {
+    ty != NONE && c.ck.ctx.types.node(ty).kind != TyKind::Infer
+}
+
+// The checker type spelled by the AST type `ty` (`NONE` or an Infer node is
+// `Type::Infer`). A form this port cannot spell declines the collection.
+fn from_ast(inout c: Col, in ast: Ast, ty: u32) -> u32 {
+    if ty == NONE {
+        return infer_type(in c);
+    }
+    let node = type_at(in ast, ty);
+    if node.kind == AST_TYPE_INFER {
+        return infer_type(in c);
+    }
+    if node.kind == AST_TYPE_NAMED || node.kind == AST_TYPE_TUPLE {
+        let list = if node.kind == AST_TYPE_NAMED {
+            node.b
+        } else {
+            node.a
+        };
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..list_len(in ast, list) {
+            let arg = from_ast(inout c, in ast, list_at(in ast, list, i));
+            args.push(arg);
+        }
+        if node.kind == AST_TYPE_TUPLE {
+            return c.ck.ctx.types.tuple(in args);
+        }
+        let spelled = text_bytes(name_text(in ast, node.a));
+        let sym = c.ck.ctx.names.intern(in spelled.as_slice());
+        return c.ck.ctx.types.named(sym, in args);
+    }
+    if node.kind == AST_TYPE_FUNCTION {
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..(list_len(in ast, node.a) / FUNCTION_PARAM_WORDS) {
+            let at = wrapping_mul(i, FUNCTION_PARAM_WORDS);
+            passes.push(wrapping_u8(widen_u64(list_at(in ast, node.a, at))));
+            let arg = from_ast(inout c, in ast, list_at(in ast, node.a, wrapping_add(at, 1)));
+            args.push(arg);
+        }
+        let result = from_ast(inout c, in ast, node.b);
+        let row = from_ast_effects(inout c, in ast, node.c);
+        return c.ck.ctx.types.mk_with(
+            TyKind::Fn,
+            wrapping_u8(widen_u64(node.d)),
+            0,
+            in args,
+            in passes,
+            result,
+            row,
+            0
+        );
+    }
+    if node.kind == AST_TYPE_ROW {
+        let row = from_ast_effects(inout c, in ast, node.a);
+        return c.ck.ctx.types.row_type(row);
+    }
+    c.declined = true;
+    infer_type(in c)
+}
+
+// The checker row of the AST effects `effects` (`none()` is the empty row).
+fn from_ast_effects(inout c: Col, in ast: Ast, effects: u32) -> u32 {
+    let node = effects_at(in ast, effects);
+    let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
+    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..list_len(in ast, node.instances) {
+        let eff = effect_at(in ast, list_at(in ast, node.instances, i));
+        let mut label: u32 = 0;
+        if eff.label != none() {
+            let spelled = text_bytes(name_text(in ast, eff.label));
+            label = wrapping_add(c.ck.ctx.names.intern(in spelled.as_slice()), 1);
+        }
+        let spelled = text_bytes(name_text(in ast, eff.name));
+        let name = c.ck.ctx.names.intern(in spelled.as_slice());
+        let first = n32(args.len());
+        let count = list_len(in ast, eff.args);
+        for j in 0..count {
+            let arg = from_ast(inout c, in ast, list_at(in ast, eff.args, j));
+            args.push(arg);
+        }
+        effs.push(EffNode { label: label, name: name, a: first, n: n32(count) });
+    }
+    let mut tail: u32 = 0;
+    if node.tail != none() {
+        let spelled = text_bytes(name_text(in ast, node.tail));
+        tail = wrapping_add(c.ck.ctx.names.intern(in spelled.as_slice()), 1);
+    }
+    c.ck.ctx.types.mk_row(in effs, in args, tail)
+}
+
+fn effects_at(in ast: Ast, i: u32) -> EffectsNode {
+    ast.effects
+        .get_or(idx_from_raw[EffectsNode](i), EffectsNode { instances: none(), tail: none() })
+}
+
+fn effect_at(in ast: Ast, i: u32) -> EffectNode {
+    ast.effect_nodes
+        .get_or(idx_from_raw[EffectNode](i), EffectNode { label: none(), name: 0, args: none() })
+}
+
+fn mode(inout c: Col, ty: u32) -> u8 {
+    mode_of(inout c.ck.ctx.types, in c.ck.ctx.names, in c.ck.ctx.world, ty, in c.bounds)
+}
+
+fn put_type(in c: Col, ty: u32, inout r#out: ChunkSeq[u8]) {
+    display(in c.ck.ctx.types, in c.ck.ctx.names, ty, inout r#out);
+}
+
+// The type the checker recorded for expression `e`, or Infer.
+fn expr_type(in c: Col, e_start: u32, e_end: u32) -> u32 {
+    let t = c.ck.ctx.world.expr_type(widen_u64(e_start), widen_u64(e_end));
+    if t == NONE { infer_type(in c) } else { t }
+}
+
+// ----------------------------------------------------------------- facts
+
+// Adds a hover row; its index.
+fn hover(inout c: Col, start: u64, end: u64, in text: ChunkSeq[u8]) -> u32 {
+    let id = n32(c.hover_start.len());
+    c.hover_start.push(start);
+    c.hover_end.push(end);
+    c.hover_at.push(c.texts.len());
+    c.hover_len.push(text.len());
+    c.texts.extend(in text.as_slice());
+    id
+}
+
+fn add_binding(inout c: Col, name: u32, start: u64, end: u64, linear: bool, hover_id: u32) {
+    let id = n32(c.b_name.len());
+    c.b_name.push(name);
+    c.b_start.push(start);
+    c.b_end.push(end);
+    c.b_linear.push(linear);
+    c.b_hover.push(hover_id);
+    c.active.push(id);
+}
+
+// `Collector::bind`: the binding of `name` minted in `start..end` with type
+// `ty` (Infer when the checker did not record one).
+fn bind(inout c: Col, in ast: Ast, name: u32, start: u64, end: u64, ty: u32) {
+    let spelled = text_bytes(name_text(in ast, name));
+    let at = find_word(in c.src, start, end, in spelled);
+    if at == NOT_FOUND {
+        return;
+    }
+    let mint_end = wrapping_add(at, spelled.len());
+    let m = mode(inout c, ty);
+    let known = is_known(in c, ty);
+    let mut hover_id = NONE;
+    if known {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.extend(in spelled.as_slice());
+        put_text(inout text, " : ");
+        put_type(in c, ty, inout text);
+        put_text(inout text, " (mod ");
+        put_text(inout text, mode_name(m));
+        put_text(inout text, ")");
+        hover_id = hover(inout c, at, mint_end, in text);
+    }
+    add_binding(inout c, name, at, mint_end, known && m == MODE_LINEAR, hover_id);
+}
+
+// The constructor `name` names, as `World::constructor` finds it: the ADT
+// index in the high half, the variant's index in the low half, or
+// NO_CONSTRUCTOR.
+fn find_constructor(in c: Col, in name: ChunkSeq[u8]) -> u64 {
+    let mut sep: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    sep.extend(in PATH_SEPARATOR.as_bytes());
+    let mut first = NOT_FOUND;
+    let mut last = NOT_FOUND;
+    let mut count: u64 = 0;
+    let limit = if name.len() >= 1 {
+        wrapping_sub(name.len(), 1)
+    } else {
+        0
+    };
+    for i in 0..limit {
+        if spells_at(in name, i, in sep) {
+            if first == NOT_FOUND {
+                first = i;
+            }
+            last = i;
+            count = wrapping_add(count, 1);
+        }
+    }
+    // The checker has no namespace resolution for longer paths.
+    if count > 1 {
+        return NO_CONSTRUCTOR;
+    }
+    let mut short_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut qual = NONE;
+    if count == 1 {
+        let mut qual_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..last {
+            qual_bytes.push(byte(in name, i));
+        }
+        qual = c.ck.ctx.names.lookup(in qual_bytes.as_slice());
+        if qual == NONE {
+            return NO_CONSTRUCTOR;
+        }
+        for i in wrapping_add(last, PATH_SEPARATOR_LEN)..name.len() {
+            short_bytes.push(byte(in name, i));
+        }
+    } else {
+        short_bytes.extend(in name.as_slice());
+    }
+    let short = c.ck.ctx.names.lookup(in short_bytes.as_slice());
+    if short == NONE {
+        return NO_CONSTRUCTOR;
+    }
+    constructor(in c.ck.ctx.world, qual, short)
+}
+
+// `Collector::bind_pattern`: binds every name pattern `pat` introduces.
+fn bind_pattern(inout c: Col, in ast: Ast, pat: u32, ty: u32) {
+    let p = pat_at(in ast, pat);
+    if p.kind == PAT_BIND {
+        bind(inout c, in ast, p.a, widen_u64(p.start), widen_u64(p.end), ty);
+    } else if p.kind == PAT_TUPLE {
+        let node = c.ck.ctx.types.node(ty);
+        for i in 0..list_len(in ast, p.a) {
+            let mut part = infer_type(in c);
+            if node.kind == TyKind::Tuple && i < w(node.n) {
+                part = c.ck.ctx.types.arg(ty, i);
+            }
+            bind_pattern(inout c, in ast, list_at(in ast, p.a, i), part);
+        }
+    } else if p.kind == PAT_CONSTRUCTOR {
+        let spelled = text_bytes(name_text(in ast, p.a));
+        let found = find_constructor(in c, in spelled);
+        let mut vars = vars_new();
+        let mut variant_index: u64 = 0;
+        if found != NO_CONSTRUCTOR {
+            let adt = c.ck.ctx.world.adt(n32(found >> HALF_WORD_BITS));
+            variant_index = found & HALF_WORD_MASK;
+            let node = c.ck.ctx.types.node(ty);
+            if node.kind == TyKind::Named && node.name == adt.name {
+                vars = c.ck.ctx.world.vars_of(in c.ck.ctx.types, adt, ty);
+            }
+        }
+        let fields = (list_len(in ast, p.b) / PAIR_WORDS);
+        for i in 0..fields {
+            let field_name = list_at(in ast, p.b, wrapping_mul(i, PAIR_WORDS));
+            let q = list_at(in ast, p.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+            let mut part = infer_type(in c);
+            if found != NO_CONSTRUCTOR {
+                let variant = c.ck.ctx.world.variant(variant_index);
+                let field_bytes = text_bytes(name_text(in ast, field_name));
+                let sym = c.ck.ctx.names.lookup(in field_bytes.as_slice());
+                if sym != NONE {
+                    let field_index = c.ck.ctx.world.find_field(variant, sym);
+                    if field_index != NONE {
+                        let field = c.ck.ctx.world.field(w(field_index));
+                        part = substitute(inout c.ck.ctx.types, field.ty, in vars);
+                    }
+                }
+            }
+            bind_pattern(inout c, in ast, q, part);
+        }
+    }
+}
+
+// Ends a lexical scope opened when `active` had `mark` entries.
+fn close(inout c: Col, mark: u64) {
+    c.active.truncate(mark);
+}
+
+// Marks each field identifier of a chain rooted at a name as a leaf, written
+// when `write`; whether the chain is rooted at a name.
+fn leaves(inout c: Col, in ast: Ast, e_id: u32, write: bool) -> bool {
+    let e = expr_at(in ast, e_id);
+    if e.kind == EX_FIELD {
+        if !leaves(inout c, in ast, e.a, write) {
+            return false;
+        }
+        let spelled = text_bytes(name_text(in ast, e.b));
+        let end = widen_u64(e.end);
+        let len = spelled.len();
+        if end >= len {
+            let start = wrapping_sub(end, len);
+            if spells_at(in c.src, start, in spelled) {
+                c.leaf_start.push(start);
+                c.leaf_end.push(end);
+                c.leaf_written.push(write);
+            }
+        }
+        true
+    } else {
+        e.kind == EX_NAME
+    }
+}
+
+// The function a call resolves to (its `fns` index, NONE when unresolved) and
+// the index of the parameter its first argument binds.
+struct Callee {
+    function: u32,
+    offset: u64,
+}
+
+fn callee_of(inout c: Col, in ast: Ast, callee_id: u32) -> Callee {
+    let callee = expr_at(in ast, callee_id);
+    if callee.kind == EX_NAME {
+        let spelled = text_bytes(name_text(in ast, callee.a));
+        let sym = c.ck.ctx.names.lookup(in spelled.as_slice());
+        if sym == NONE {
+            return Callee { function: NONE, offset: 0 };
+        }
+        return Callee { function: fn_index(in c.ck, sym), offset: 0 };
+    }
+    if callee.kind == EX_FIELD {
+        let receiver = expr_at(in ast, callee.a);
+        let ty = expr_type(in c, receiver.start, receiver.end);
+        let node = c.ck.ctx.types.node(ty);
+        if node.kind != TyKind::Named {
+            return Callee { function: NONE, offset: 0 };
+        }
+        let mut method: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        c.ck.ctx.names.write(node.name, inout method);
+        put_text(inout method, PATH_SEPARATOR);
+        let method_name = text_bytes(name_text(in ast, callee.b));
+        method.extend(in method_name.as_slice());
+        let sym = c.ck.ctx.names.lookup(in method.as_slice());
+        if sym == NONE {
+            return Callee { function: NONE, offset: 1 };
+        }
+        return Callee { function: fn_index(in c.ck, sym), offset: 1 };
+    }
+    Callee { function: NONE, offset: 0 }
+}
+
+// The passing mode of parameter `index` of function `function`, or 255.
+fn param_pass(in c: Col, function: u32, index: u64) -> u8 {
+    if function == NONE {
+        return 255;
+    }
+    let sig = match c.ck.fns.try_get(w(function)) {
+        Option::Some(s) => s,
+        Option::None => return 255,
+    };
+    if index >= w(sig.param_count) {
+        return 255;
+    }
+    match c.ck.params.try_get(wrapping_add(w(sig.param_start), index)) {
+        Option::Some(p) => p.pass,
+        Option::None => 255,
+    }
+}
+
+fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
+    let e = expr_at(in ast, e_id);
+    if e.kind == EX_NAME {
+        let spelled = text_bytes(name_text(in ast, e.a));
+        let mut i = c.active.len();
+        loop {
+            if i == 0 {
+                break;
+            }
+            i = wrapping_sub(i, 1);
+            let id = c.active.try_get(i).unwrap_or(NONE);
+            let at = w(id);
+            if c.b_name.try_get(at).unwrap_or(NONE) == e.a
+                && c.b_start.try_get(at).unwrap_or(0) <= widen_u64(e.start)
+            {
+                if spells_at(in c.src, widen_u64(e.start), in spelled)
+                    && wrapping_add(widen_u64(e.start), spelled.len()) == widen_u64(e.end)
+                {
+                    c.occ_owner.push(id);
+                    c.occ_start.push(widen_u64(e.start));
+                    c.occ_end.push(widen_u64(e.end));
+                }
+                break;
+            }
+        }
+    } else if e.kind == EX_FIELD {
+        let _ = leaves(inout c, in ast, e_id, write);
+        let mut root = e.a;
+        loop {
+            let r = expr_at(in ast, root);
+            if r.kind != EX_FIELD {
+                break;
+            }
+            root = r.a;
+        }
+        expr(inout c, in ast, root, false);
+    } else if e.kind == EX_LITERAL {
+        // Nothing.
+    } else if e.kind == EX_TUPLE {
+        for i in 0..list_len(in ast, e.a) {
+            expr(inout c, in ast, list_at(in ast, e.a, i), false);
+        }
+    } else if e.kind == EX_STRUCT {
+        for i in 0..(list_len(in ast, e.b) / PAIR_WORDS) {
+            expr(
+                inout c,
+                in ast,
+                list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)),
+                false
+            );
+        }
+    } else if e.kind == EX_BLOCK {
+        let mark = c.active.len();
+        for i in 0..list_len(in ast, e.a) {
+            let s = stmt_at(in ast, list_at(in ast, e.a, i));
+            if s.kind == STMT_LET {
+                expr(inout c, in ast, s.value, false);
+                let mut ty = from_ast(inout c, in ast, s.ty);
+                if !is_known(in c, ty) {
+                    let value = expr_at(in ast, s.value);
+                    ty = expr_type(in c, value.start, value.end);
+                }
+                bind_pattern(inout c, in ast, s.pat, ty);
+            } else {
+                expr(inout c, in ast, s.value, false);
+            }
+        }
+        if e.b != none() {
+            expr(inout c, in ast, e.b, false);
+        }
+        close(inout c, mark);
+    } else if e.kind == EX_CALL {
+        let resolved = callee_of(inout c, in ast, e.a);
+        let callee = expr_at(in ast, e.a);
+        if callee.kind == EX_FIELD {
+            let receiver_pass = param_pass(in c, resolved.function, 0);
+            let writes = receiver_pass != 255 && receiver_pass != PASS_IN;
+            expr(inout c, in ast, callee.a, writes);
+        } else {
+            expr(inout c, in ast, e.a, false);
+        }
+        for i in 0..list_len(in ast, e.c) {
+            let a = arg_at(in ast, list_at(in ast, e.c, i));
+            // An argument without a mode keyword takes its parameter's mode.
+            let mut pass: u8 = 255;
+            if a.explicit {
+                pass = a.pass;
+            } else {
+                pass = param_pass(in c, resolved.function, wrapping_add(resolved.offset, i));
+            }
+            expr(inout c, in ast, a.expr, pass == PASS_INOUT || pass == PASS_SINK);
+        }
+    } else if e.kind == EX_INDEX {
+        expr(inout c, in ast, e.a, write);
+        expr(inout c, in ast, e.b, false);
+    } else if e.kind == EX_TRY {
+        expr(inout c, in ast, e.a, false);
+    } else if e.kind == EX_UNARY {
+        expr(inout c, in ast, e.b, false);
+    } else if e.kind == EX_BINARY {
+        expr(inout c, in ast, e.b, false);
+        expr(inout c, in ast, e.c, false);
+    } else if e.kind == EX_ASSIGN {
+        expr(inout c, in ast, e.c, false);
+        expr(inout c, in ast, e.b, true);
+    } else if e.kind == EX_IF {
+        expr(inout c, in ast, e.a, false);
+        expr(inout c, in ast, e.b, false);
+        if e.c != none() {
+            expr(inout c, in ast, e.c, false);
+        }
+    } else if e.kind == EX_MATCH {
+        expr(inout c, in ast, e.a, false);
+        let value = expr_at(in ast, e.a);
+        let ty = expr_type(in c, value.start, value.end);
+        for i in 0..(list_len(in ast, e.b) / PAIR_WORDS) {
+            let mark = c.active.len();
+            bind_pattern(inout c, in ast, list_at(in ast, e.b, wrapping_mul(i, PAIR_WORDS)), ty);
+            expr(
+                inout c,
+                in ast,
+                list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)),
+                false
+            );
+            close(inout c, mark);
+        }
+    } else if e.kind == EX_FOR {
+        expr(inout c, in ast, e.b, false);
+        let iter = expr_at(in ast, e.b);
+        let mut ty = infer_type(in c);
+        if iter.kind == EX_RANGE {
+            let start = expr_at(in ast, iter.a);
+            ty = expr_type(in c, start.start, start.end);
+        }
+        let mark = c.active.len();
+        bind_pattern(inout c, in ast, e.a, ty);
+        expr(inout c, in ast, e.c, false);
+        close(inout c, mark);
+    } else if e.kind == EX_LOOP {
+        expr(inout c, in ast, e.a, false);
+    } else if e.kind == EX_RANGE {
+        expr(inout c, in ast, e.a, false);
+        expr(inout c, in ast, e.b, false);
+    } else if e.kind == EX_BREAK || e.kind == EX_RETURN {
+        if e.a != none() {
+            expr(inout c, in ast, e.a, false);
+        }
+    } else if e.kind == EX_CONTINUE {
+        // Nothing.
+    } else if e.kind == EX_CLOSURE {
+        let mark = c.active.len();
+        for i in 0..list_len(in ast, e.a) {
+            let p = param_at(in ast, list_at(in ast, e.a, i));
+            let ty = from_ast(inout c, in ast, p.ty);
+            bind(inout c, in ast, p.name, widen_u64(p.start), widen_u64(p.end), ty);
+            // Only an owned (`sink`) parameter carries an obligation.
+            if p.pass != PASS_SINK && c.active.len() > 0 {
+                let last = c.active.try_get(wrapping_sub(c.active.len(), 1)).unwrap_or(NONE);
+                let _ = c.b_linear.try_set(w(last), false);
+            }
+        }
+        expr(inout c, in ast, e.e, false);
+        close(inout c, mark);
+    } else if e.kind == EX_HANDLE {
+        let outer = c.active.len();
+        if e.b != none() {
+            expr(inout c, in ast, e.c, false);
+            let init = expr_at(in ast, e.c);
+            let ty = expr_type(in c, init.start, init.end);
+            bind_pattern(inout c, in ast, e.b, ty);
+        }
+        expr(inout c, in ast, e.d, false);
+        for i in 0..list_len(in ast, e.e) {
+            let clause = clause_at(in ast, list_at(in ast, e.e, i));
+            let mark = c.active.len();
+            for j in 0..list_len(in ast, clause.pats) {
+                // Clause parameter types are not in the checker's expression
+                // map: shadow only.
+                let unknown = infer_type(in c);
+                bind_pattern(inout c, in ast, list_at(in ast, clause.pats, j), unknown);
+            }
+            expr(inout c, in ast, clause.body, false);
+            close(inout c, mark);
+        }
+        close(inout c, outer);
+    }
+}
+
+// ------------------------------------------------------------- functions
+
+fn function(inout c: Col, in ast: Ast, fn_id: u32, self_ty: u32) {
+    let f = fn_at(in ast, fn_id);
+    c.bounds = bounds_new();
+    for i in 0..list_len(in ast, f.generics) {
+        let g = generic_at(in ast, list_at(in ast, f.generics, i));
+        let spelled = text_bytes(name_text(in ast, g.name));
+        let sym = c.ck.ctx.names.intern(in spelled.as_slice());
+        c.bounds.set(sym, g.bound);
+    }
+    c.b_name.truncate(0);
+    c.b_start.truncate(0);
+    c.b_end.truncate(0);
+    c.b_linear.truncate(0);
+    c.b_hover.truncate(0);
+    c.occ_owner.truncate(0);
+    c.occ_start.truncate(0);
+    c.occ_end.truncate(0);
+    c.active.truncate(0);
+    for i in 0..list_len(in ast, f.params) {
+        let p = param_at(in ast, list_at(in ast, f.params, i));
+        let name = text_bytes(name_text(in ast, p.name));
+        let mut ty = from_ast(inout c, in ast, p.ty);
+        if self_ty != NONE && is_self(in name) && !is_known(in c, ty) {
+            ty = from_ast(inout c, in ast, self_ty);
+        }
+        let m = mode(inout c, ty);
+        // Skip the pass keyword before searching for the name.
+        let span = wrapping_sub(widen_u64(p.end), widen_u64(p.start));
+        let keyword = if pass_len(p.pass) < span {
+            pass_len(p.pass)
+        } else {
+            span
+        };
+        let search = wrapping_add(widen_u64(p.start), keyword);
+        let mut at = find_word(in c.src, search, widen_u64(p.end), in name);
+        if at == NOT_FOUND {
+            at = find_word(in c.src, widen_u64(p.start), widen_u64(p.end), in name);
+        }
+        if at == NOT_FOUND {
+            continue;
+        }
+        let mint_end = wrapping_add(at, name.len());
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout text, pass_name(p.pass));
+        text.push(SPACE_BYTE);
+        text.extend(in name.as_slice());
+        text.push(COLON);
+        text.push(SPACE_BYTE);
+        put_type(in c, ty, inout text);
+        put_text(inout text, " (mod ");
+        put_text(inout text, mode_name(m));
+        put_text(inout text, ")");
+        let hover_id = hover(inout c, at, mint_end, in text);
+        add_binding(
+            inout c,
+            p.name,
+            at,
+            mint_end,
+            p.pass == PASS_SINK && m == MODE_LINEAR,
+            hover_id
+        );
+    }
+    if f.body != none() {
+        expr(inout c, in ast, f.body, false);
+    }
+    emit_linear(inout c, in ast);
+}
+
+// The linear bindings of the function just walked, by where they are minted.
+fn emit_linear(inout c: Col, in ast: Ast) {
+    let count = c.b_name.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let start = c.b_start.try_get(i).unwrap_or(0);
+        let mut at = order.len();
+        order.push(i);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let prev = order.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+            if c.b_start.try_get(prev).unwrap_or(0) <= start {
+                break;
+            }
+            let _ = order.try_set(at, prev);
+            let _ = order.try_set(wrapping_sub(at, 1), i);
+            at = wrapping_sub(at, 1);
+        }
+    }
+    for k in 0..count {
+        let id = order.try_get(k).unwrap_or(0);
+        if !c.b_linear.try_get(id).unwrap_or(false) {
+            continue;
+        }
+        if c.linear_any {
+            c.linear_json.push(44);
+        }
+        c.linear_any = true;
+        let mut discharge = NOT_FOUND;
+        let mut uses: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut first = true;
+        for o in 0..c.occ_owner.len() {
+            if w(c.occ_owner.try_get(o).unwrap_or(NONE)) == id {
+                if !first {
+                    uses.push(44);
+                }
+                first = false;
+                put_range(
+                    inout uses,
+                    c.occ_start.try_get(o).unwrap_or(0),
+                    c.occ_end.try_get(o).unwrap_or(0)
+                );
+                discharge = o;
+            }
+        }
+        put_text(inout c.linear_json, "{\"discharge\":");
+        if discharge == NOT_FOUND {
+            put_text(inout c.linear_json, "null");
+        } else {
+            put_range(
+                inout c.linear_json,
+                c.occ_start.try_get(discharge).unwrap_or(0),
+                c.occ_end.try_get(discharge).unwrap_or(0)
+            );
+        }
+        put_text(inout c.linear_json, ",\"hover\":");
+        let hover_id = c.b_hover.try_get(id).unwrap_or(NONE);
+        if hover_id == NONE {
+            put_text(inout c.linear_json, "null");
+        } else {
+            put_decimal(inout c.linear_json, w(hover_id));
+        }
+        put_text(inout c.linear_json, ",\"mint\":");
+        put_range(
+            inout c.linear_json,
+            c.b_start.try_get(id).unwrap_or(0),
+            c.b_end.try_get(id).unwrap_or(0)
+        );
+        put_text(inout c.linear_json, ",\"name\":");
+        let name = text_bytes(name_text(in ast, c.b_name.try_get(id).unwrap_or(NONE)));
+        put_json_string(inout c.linear_json, in name.as_slice());
+        put_text(inout c.linear_json, ",\"occurrences\":[");
+        c.linear_json.extend(in uses.as_slice());
+        put_text(inout c.linear_json, "]}");
+    }
+}
+
+// ---------------------------------------------------------------- module
+
+fn fn_at(in ast: Ast, i: u32) -> FnNode {
+    ast.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: 0,
+            fip: false,
+            generics: none(),
+            params: none(),
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn param_at(in ast: Ast, i: u32) -> ParamNode {
+    ast.params.get_or(
+        idx_from_raw[ParamNode](i),
+        ParamNode {
+            name: 0,
+            pass: 0,
+            projections: none(),
+            projection_passes: none(),
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn generic_at(in ast: Ast, i: u32) -> GenericNode {
+    ast.generics.get_or(idx_from_raw[GenericNode](i), GenericNode { name: 0, bound: 0, row: false })
+}
+
+fn stmt_at(in ast: Ast, i: u32) -> StmtNode {
+    ast.stmts.get_or(
+        idx_from_raw[StmtNode](i),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn arg_at(in ast: Ast, i: u32) -> ArgNode {
+    ast.args.get_or(
+        idx_from_raw[ArgNode](i),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+    )
+}
+
+fn clause_at(in ast: Ast, i: u32) -> ClauseNode {
+    ast.clauses
+        .get_or(idx_from_raw[ClauseNode](i), ClauseNode { name: 0, pats: none(), body: none() })
+}
+
+fn impl_at(in ast: Ast, i: u32) -> ImplNode {
+    ast.impls.get_or(
+        idx_from_raw[ImplNode](i),
+        ImplNode { ty: none(), generics: none(), methods: none() }
+    )
+}
+
+fn conf_at(in ast: Ast, i: u32) -> ConfNode {
+    ast.confs.get_or(
+        idx_from_raw[ConfNode](i),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: none(),
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: none(),
+            assoc: none(),
+            methods: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+// The effects of the world, by name, as `{"linear":l,"name":n}` rows.
+fn effects_json(in c: Col) -> ChunkSeq[u8] {
+    let count = c.ck.ctx.world.effects.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let mut mine: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        c.ck.ctx.names.write(c.ck.ctx.world.effect_row(n32(i)).name, inout mine);
+        let mut at = order.len();
+        order.push(i);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let prev = order.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+            let mut theirs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            c.ck.ctx.names.write(c.ck.ctx.world.effect_row(n32(prev)).name, inout theirs);
+            if !bytes_less(in mine, in theirs) {
+                break;
+            }
+            let _ = order.try_set(at, prev);
+            let _ = order.try_set(wrapping_sub(at, 1), i);
+            at = wrapping_sub(at, 1);
+        }
+    }
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..count {
+        let row = c.ck.ctx.world.effect_row(n32(order.try_get(k).unwrap_or(0)));
+        if k > 0 {
+            json.push(44);
+        }
+        put_text(inout json, "{\"linear\":");
+        if row.linear {
+            put_text(inout json, "true");
+        } else {
+            put_text(inout json, "false");
+        }
+        put_text(inout json, ",\"name\":");
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        c.ck.ctx.names.write(row.name, inout name);
+        put_json_string(inout json, in name.as_slice());
+        put_text(inout json, "}");
+    }
+    json
+}
+
+// Byte-wise `a < b`.
+fn bytes_less(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let x = byte(in a, i);
+        let y = byte(in b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+// The `"facts"` object of `vesper tool-facts chroma` for the module `ast`
+// parsed from `source` and typed as `ck`, or None when this port cannot spell
+// the module's types yet.
+pub fn collect_chroma(in source: Str, in ast: Ast, sink ck: Ck) -> Option[ChunkSeq[u8]] {
+    let mut src: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    src.extend(in source.as_bytes());
+    let mut c = Col {
+        src: src,
+        ck: ck,
+        bounds: bounds_new(),
+        declined: false,
+        hover_start: ChunkSeq::new[u64](),
+        hover_end: ChunkSeq::new[u64](),
+        hover_at: ChunkSeq::new[u64](),
+        hover_len: ChunkSeq::new[u64](),
+        texts: ChunkSeq::new[u8](),
+        leaf_start: ChunkSeq::new[u64](),
+        leaf_end: ChunkSeq::new[u64](),
+        leaf_written: ChunkSeq::new[bool](),
+        b_name: ChunkSeq::new[u32](),
+        b_start: ChunkSeq::new[u64](),
+        b_end: ChunkSeq::new[u64](),
+        b_linear: ChunkSeq::new[bool](),
+        b_hover: ChunkSeq::new[u32](),
+        occ_owner: ChunkSeq::new[u32](),
+        occ_start: ChunkSeq::new[u64](),
+        occ_end: ChunkSeq::new[u64](),
+        active: ChunkSeq::new[u32](),
+        linear_json: ChunkSeq::new[u8](),
+        linear_any: false,
+    };
+    for i in 0..ast.m_items.len() {
+        let item = ast.items.get_or(
+            idx_from_raw[ItemNode](ast.m_items.try_get(i).unwrap_or(none())),
+            ItemNode { kind: 0, node: 0 }
+        );
+        if item.kind == ITEM_FUNCTION {
+            function(inout c, in ast, item.node, NONE);
+        } else if item.kind == ITEM_IMPL {
+            let imp = impl_at(in ast, item.node);
+            for j in 0..list_len(in ast, imp.methods) {
+                function(inout c, in ast, list_at(in ast, imp.methods, j), imp.ty);
+            }
+        } else if item.kind == ITEM_CONFORMANCE {
+            let conf = conf_at(in ast, item.node);
+            for j in 0..list_len(in ast, conf.methods) {
+                function(inout c, in ast, list_at(in ast, conf.methods, j), conf.self_ty);
+            }
+        }
+        if c.declined {
+            return Option::None;
+        }
+    }
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout json, "{\"facts\":{\"effects\":[");
+    let effects = effects_json(in c);
+    json.extend(in effects.as_slice());
+    put_text(inout json, "],\"field_leaves\":[");
+    for i in 0..c.leaf_start.len() {
+        if i > 0 {
+            json.push(44);
+        }
+        put_text(inout json, "{\"mutated\":");
+        if c.leaf_written.try_get(i).unwrap_or(false) {
+            put_text(inout json, "true");
+        } else {
+            put_text(inout json, "false");
+        }
+        put_text(inout json, ",\"span\":");
+        put_range(
+            inout json,
+            c.leaf_start.try_get(i).unwrap_or(0),
+            c.leaf_end.try_get(i).unwrap_or(0)
+        );
+        put_text(inout json, "}");
+    }
+    put_text(inout json, "],\"hovers\":[");
+    for i in 0..c.hover_start.len() {
+        if i > 0 {
+            json.push(44);
+        }
+        put_text(inout json, "{\"span\":");
+        put_range(
+            inout json,
+            c.hover_start.try_get(i).unwrap_or(0),
+            c.hover_end.try_get(i).unwrap_or(0)
+        );
+        put_text(inout json, ",\"text\":");
+        let at = c.hover_at.try_get(i).unwrap_or(0);
+        let len = c.hover_len.try_get(i).unwrap_or(0);
+        put_json_string(inout json, in c.texts[at..wrapping_add(at, len)]);
+        put_text(inout json, "}");
+    }
+    put_text(inout json, "],\"linear_bindings\":[");
+    json.extend(in c.linear_json.as_slice());
+    put_text(inout json, "]}}");
+    Option::Some(json)
+}
