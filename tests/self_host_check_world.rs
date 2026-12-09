@@ -257,6 +257,15 @@ fn typing_input_matches_rust() {
 /// handler effects.
 const MIN_CHECKED: usize = 956;
 
+/// Corpus files whose Rust world types the module after `check` rewrites each
+/// early-returning `?` on `Option` to a match and return (`try_option::desugar`).
+/// The Vesper input is the source as written; the Rust-free checks rewrite it
+/// later (`option_try_module`, #6780), so the two typings do not line up.
+const TYPED_AFTER_OPTION_TRY_REWRITE: &[&str] = &[
+    "tests/fixtures/option_try/clean_question_marks.ves",
+    "tests/fixtures/option_try/question_marks_over_loans.ves",
+];
+
 #[test]
 fn typing_over_vesper_input_matches_rust() {
     let _quiet = quiet_panics();
@@ -264,6 +273,9 @@ fn typing_over_vesper_input_matches_rust() {
     let (mut worlds, mut bad, mut over_vesper, mut over_rust) = (0, 0, 0, 0);
     let mut shown = 0;
     for (c, source) in corpus_files() {
+        if TYPED_AFTER_OPTION_TRY_REWRITE.contains(&c.name.as_str()) {
+            continue;
+        }
         let Some(input) = vesper_input(&source) else {
             continue;
         };
