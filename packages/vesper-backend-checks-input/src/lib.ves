@@ -1,0 +1,68 @@
+// @vesper/backend-checks-input: the input of @vesper/backend-checks written
+// from SH7's tables (#6829, part of #6828), so the verifiers need no
+// Cranelift function.
+//
+// - clif.ves: a function's CLIF section of the harness input
+//   (tests/common/backend_checks_input.rs `clif`), from the
+//   @vesper/cranelift-native `Func` it built.
+// - opcodes.ves: the Cranelift opcode and properties of each instruction
+//   shape.
+//
+// The entries are for the differentials of
+// crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs.
+
+use @vesper/check-data::names::{names_new};
+use @vesper/check-data::util::{n32};
+use @vesper/cranelift-native::replay::{REPLAYED, replay_built};
+use self::clif::{clif_section};
+use self::opcodes::{opcode};
+
+const WORD_BYTES: u64 = 8;
+// A (shape, op) pair of `opcode_rows`' input is two words.
+const PAIR_WORDS: u64 = 2;
+
+// A shim trace (little-endian u64 words) in. The answer is `REPLAYED` and
+// the harness input's string table and the function's CLIF section as
+// `Enc::finish` writes them (the string count and the strings as
+// `put_text_words`, then the word count and the words), or the replay's
+// failure (`@vesper/cranelift-native::replay`).
+pub fn clif_trace(in trace: Str) -> ChunkSeq[u64] {
+    let bytes = trace.as_bytes();
+    let built = replay_built(in bytes, bytes.len() / WORD_BYTES);
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(built.status);
+    if built.status != REPLAYED {
+        r#out.extend(in built.rest.as_slice());
+        return r#out;
+    }
+    let mut names = names_new();
+    let mut section = ChunkSeq::new[u64]();
+    clif_section(in built.func, inout names, inout section);
+    r#out.push(names.len());
+    for sym in 0..names.len() {
+        names.put_words(n32(sym), inout r#out);
+    }
+    r#out.push(section.len());
+    r#out.extend(in section.as_slice());
+    r#out
+}
+
+// (shape, op) pairs in. For each: the opcode's name as `put_text_words`
+// writes it, then its code, properties and format.
+pub fn opcode_rows(in input: Str) -> ChunkSeq[u64] {
+    let bytes = input.as_bytes();
+    let pairs = bytes.len() / WORD_BYTES / PAIR_WORDS;
+    let mut names = names_new();
+    let mut r#out = ChunkSeq::new[u64]();
+    for k in 0..pairs {
+        let at = wrapping_mul(wrapping_mul(k, PAIR_WORDS), WORD_BYTES);
+        let cat = n32(bytes.try_read_u64_le(at).unwrap_or(0));
+        let op = n32(bytes.try_read_u64_le(wrapping_add(at, WORD_BYTES)).unwrap_or(0));
+        let row = opcode(inout names, cat, op);
+        names.put_words(row.symbol, inout r#out);
+        r#out.push(row.code);
+        r#out.push(row.flags);
+        r#out.push(row.format);
+    }
+    r#out
+}

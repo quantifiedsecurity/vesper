@@ -10,13 +10,13 @@
 //! and `verify_function`'s verdict. The verifiers' own logic is not.
 #![allow(dead_code)]
 
-use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::entity::EntityRef;
-use cranelift_codegen::ir::{
+use crate::cranelift_codegen::control::ControlPlane;
+use crate::cranelift_codegen::entity::EntityRef;
+use crate::cranelift_codegen::ir::{
     self, BlockArg, ExternalName, Function, InstructionData as D, Opcode, Value, ValueDef,
     instructions::CallInfo,
 };
-use cranelift_codegen::{Context, FinalizedRelocTarget};
+use crate::cranelift_codegen::{Context, FinalizedRelocTarget};
 use std::collections::{BTreeSet, HashMap};
 use vesper::capability_effects::{self, Capability};
 use vesper::check::World;
@@ -161,14 +161,23 @@ pub const OPS: &[Opcode] = &[
     Opcode::Return,
 ];
 
-fn op_code(op: Opcode) -> u64 {
+pub fn op_code(op: Opcode) -> u64 {
     OPS.iter()
         .position(|o| *o == op)
         .map_or(0, |i| i as u64 + 1)
 }
 
+/// The opcode properties the verifiers read: bit 0 `is_call`, 1 `can_load`,
+/// 2 `can_store`, 3 `can_trap` (mirrored by `IS_CALL`..`CAN_TRAP` of input.ves).
+pub fn op_flags(op: Opcode) -> u64 {
+    u64::from(op.is_call())
+        | u64::from(op.can_load()) << 1
+        | u64::from(op.can_store()) << 2
+        | u64::from(op.can_trap()) << 3
+}
+
 /// Instruction formats the verifiers match on (mirrored by `FMT_*`).
-fn format_code(d: &D) -> u64 {
+pub fn format_code(d: &D) -> u64 {
     match d {
         D::Load { .. } => 1,
         D::LoadNoOffset { .. } => 2,
@@ -278,10 +287,7 @@ pub fn clif(e: &mut Enc, func: &Function) {
         for inst in insts {
             let d = &dfg.insts[inst];
             let op = d.opcode();
-            let flags = u64::from(op.is_call())
-                | u64::from(op.can_load()) << 1
-                | u64::from(op.can_store()) << 2
-                | u64::from(op.can_trap()) << 3;
+            let flags = op_flags(op);
             e.w.extend([inst.as_u32() as u64, op_code(op), flags, format_code(d)]);
             e.str(&op.to_string());
             let args: Vec<u64> = dfg
@@ -311,7 +317,7 @@ pub fn clif(e: &mut Enc, func: &Function) {
             };
             let cond = match d {
                 D::FloatCompare { cond, .. } => {
-                    use cranelift_codegen::ir::condcodes::FloatCC;
+                    use crate::cranelift_codegen::ir::condcodes::FloatCC;
                     match cond {
                         FloatCC::Unordered => 1,
                         FloatCC::NotEqual => 2,
@@ -563,12 +569,15 @@ pub fn encode(
     match &isa {
         Ok(isa) => {
             e.put(0);
-            match isa.triple().architecture {
-                target_lexicon::Architecture::X86_64 => e.put(0),
-                target_lexicon::Architecture::Aarch64(_) => e.put(1),
+            // The names of `Architecture::X86_64` and `Architecture::Aarch64(_)`
+            // (not `x86_64h`, not an `aarch64` with a variant's suffix).
+            let arch = isa.triple().architecture.to_string();
+            match arch.as_str() {
+                "x86_64" => e.put(0),
+                a if a == "aarch64" || a.starts_with("aarch64_") => e.put(1),
                 _ => e.put(2),
             }
-            e.str(&isa.triple().architecture.to_string());
+            e.str(&arch);
         }
         Err(msg) => {
             e.put(1);
@@ -657,9 +666,10 @@ pub fn encode(
         }
         // Cranelift's verdict on the function (Kinetic's audit runs it).
         if audited(&f.key) {
-            let flags =
-                cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
-            match cranelift_codegen::verify_function(&f.function, &flags) {
+            let flags = crate::cranelift_codegen::settings::Flags::new(
+                crate::cranelift_codegen::settings::builder(),
+            );
+            match crate::cranelift_codegen::verify_function(&f.function, &flags) {
                 Ok(()) => {
                     e.put(VERDICT_OK);
                     e.str("");

@@ -1,0 +1,346 @@
+// Module clif of @vesper/backend-checks-input (see lib.ves): one function's
+// CLIF section of the harness input (`clif` of
+// tests/common/backend_checks_input.rs, decoded by `read_fn` of
+// @vesper/backend-checks::input from the function's name on), written from
+// @vesper/cranelift-native's tables.
+//
+// Strings are symbols of `names`, interned in the order the Rust encoder
+// interns them, so the string tables match.
+
+use @vesper/backend-checks::input::{EXT_LIBCALL, EXT_USER};
+use @vesper/backend-checks::ops::{BA_VALUE, CALL_DIRECT, CALL_INDIRECT, CALL_NONE};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::util::{push_decimal};
+use @vesper/cranelift-native::func::{
+    Bytes, Cat, ExtFunc, Func, LibCall, NONE, NameKind, SlotData, ValKind, n32, u32_at, w
+};
+use @vesper/cranelift-native::types::{is_float_lane, lane, lane_bits, lanes_log2};
+use self::opcodes::{opcode};
+
+// A type word: the lane's bits, the lane count from bit 16, and from bit
+// 40 whether the lane is a float.
+const TYPE_LANES_SHIFT: u32 = 16;
+const TYPE_FLOAT_SHIFT: u32 = 40;
+
+// `FloatCC` codes of @vesper/cranelift (codes.ves `FLOATCC`) the verifiers
+// read, and what `I_COND` holds for them.
+const FLOATCC_ORD: u32 = 0;
+const FLOATCC_UNO: u32 = 1;
+const FLOATCC_EQ: u32 = 2;
+const FLOATCC_NE: u32 = 3;
+const COND_UNORDERED: u64 = 1;
+const COND_NOT_EQUAL: u64 = 2;
+const COND_ORDERED: u64 = 3;
+const COND_EQUAL: u64 = 4;
+
+// A constant's bytes are words of this many bytes of this many bits.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// The immediate of a lane index (a u8) and of a 32-bit float constant.
+const LANE_MASK: u64 = 255;
+const F32_BITS_MASK: u64 = 4294967295;
+
+// The text of the names Cranelift displays.
+const USER_PREFIX: u8 = 117;
+const NAME_SEPARATOR: u8 = 58;
+const MEMSET_DISPLAY: Str = "%Memset";
+const MEMSET_NAME: Str = "Memset";
+const MEMMOVE_DISPLAY: Str = "%Memmove";
+const MEMMOVE_NAME: Str = "Memmove";
+
+fn type_word(ty: u32) -> u64 {
+    let l = lane(ty);
+    let float: u64 = if is_float_lane(l) { 1 } else { 0 };
+    lane_bits(l)
+        | wrapping_shl_u64(wrapping_shl_u64(1, lanes_log2(ty)), TYPE_LANES_SHIFT)
+        | wrapping_shl_u64(float, TYPE_FLOAT_SHIFT)
+}
+
+// `u{namespace}:{index}`: how Cranelift displays a user name.
+fn user_name(inout names: Names, namespace: u64, index: u64) -> u64 {
+    let mut text = ChunkSeq::new[u8]();
+    text.push(USER_PREFIX);
+    push_decimal(inout text, namespace);
+    text.push(NAME_SEPARATOR);
+    push_decimal(inout text, index);
+    widen_u64(names.intern(in text.as_slice()))
+}
+
+fn symbol(inout names: Names, in text: Str) -> u64 {
+    widen_u64(names.intern(in text.as_bytes()))
+}
+
+// An external name record (`ext_name`): kind, namespace, index, then its
+// display and two more spellings.
+fn push_ext(e: ExtFunc, inout names: Names, inout r#out: ChunkSeq[u64]) {
+    if e.kind == NameKind::User {
+        r#out.push(EXT_USER);
+        r#out.push(w(e.ns));
+        r#out.push(w(e.index));
+        r#out.push(user_name(inout names, w(e.ns), w(e.index)));
+        r#out.push(0);
+        r#out.push(0);
+        return;
+    }
+    r#out.push(EXT_LIBCALL);
+    r#out.push(0);
+    r#out.push(0);
+    if e.index == LibCall::Memset {
+        r#out.push(symbol(inout names, in MEMSET_DISPLAY));
+        r#out.push(symbol(inout names, in MEMSET_NAME));
+    } else if e.index == LibCall::Memmove {
+        r#out.push(symbol(inout names, in MEMMOVE_DISPLAY));
+        r#out.push(symbol(inout names, in MEMMOVE_NAME));
+    } else {
+        r#out.push(0);
+        r#out.push(0);
+    }
+    r#out.push(0);
+}
+
+// Whether a signature passes or returns a float lane.
+fn sig_has_float(in f: Func, s: u32) -> bool {
+    let row = f.sig_data(s);
+    for k in 0..w(row.pn) {
+        if is_float_lane(lane(f.sig_param_abi(s, n32(k)).ty)) {
+            return true;
+        }
+    }
+    for k in 0..w(row.rn) {
+        if is_float_lane(lane(f.sig_return_abi(s, n32(k)).ty)) {
+            return true;
+        }
+    }
+    false
+}
+
+// An absent layout position.
+const NONE_WORD: u64 = 18446744073709551615;
+
+// The layout position of each block (NONE for a block not in the layout).
+fn layout_positions(in f: Func) -> ChunkSeq[u64] {
+    let mut positions = ChunkSeq::new[u64]();
+    positions.resize(f.nblocks(), NONE_WORD);
+    let mut position: u64 = 0;
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let ok = positions.try_set(w(b), position);
+        position = wrapping_add(position, 1);
+        b = f.next_block(b);
+    }
+    positions
+}
+
+// The condition code the verifiers read of a float comparison.
+fn float_condition(code: u32) -> u64 {
+    if code == FLOATCC_UNO {
+        COND_UNORDERED
+    } else if code == FLOATCC_NE {
+        COND_NOT_EQUAL
+    } else if code == FLOATCC_ORD {
+        COND_ORDERED
+    } else if code == FLOATCC_EQ {
+        COND_EQUAL
+    } else {
+        0
+    }
+}
+
+// A list: its length, then its values, from `at` in `seq`.
+fn push_values(in seq: ChunkSeq[u32], at: u64, n: u64, inout r#out: ChunkSeq[u64]) {
+    r#out.push(n);
+    for k in 0..n {
+        r#out.push(w(u32_at(in seq, wrapping_add(at, k))));
+    }
+}
+
+fn push_instruction(
+    in f: Func,
+    i: u32,
+    in positions: ChunkSeq[u64],
+    inout names: Names,
+    inout r#out: ChunkSeq[u64]
+) {
+    let row = f.inst(i);
+    let op = opcode(inout names, row.cat, row.op);
+    r#out.push(w(i));
+    r#out.push(op.code);
+    r#out.push(op.flags);
+    r#out.push(op.format);
+    r#out.push(widen_u64(op.symbol));
+    push_values(in f.args, w(row.a0), w(row.an), inout r#out);
+    push_values(in f.results, w(row.r0), w(row.rn), inout r#out);
+    // The extras: the stack slot, an immediate, the float condition and
+    // the constant's bytes.
+    let is_slot = row.cat == Cat::StackAddr
+        || row.cat == Cat::StackLoad
+        || row.cat == Cat::StackStore;
+    r#out.push(if is_slot { w(row.ent) } else { 0 });
+    if row.cat == Cat::Extractlane {
+        r#out.push(row.imm & LANE_MASK);
+    } else if row.cat == Cat::F32const {
+        r#out.push(row.imm & F32_BITS_MASK);
+    } else if row.cat == Cat::F64const {
+        r#out.push(row.imm);
+    } else {
+        r#out.push(0);
+    }
+    r#out.push(
+        if row.cat == Cat::Fcmp {
+            float_condition(row.flags)
+        } else {
+            0
+        }
+    );
+    if row.cat == Cat::Vconst {
+        push_constant(in f, w(row.ent), inout r#out);
+    } else {
+        r#out.push(0);
+        r#out.push(0);
+    }
+    // `analyze_call`.
+    if row.cat == Cat::Call || row.cat == Cat::ReturnCall {
+        let callee = f.ext_func(row.ent);
+        r#out.push(CALL_DIRECT);
+        push_values(in f.args, w(row.a0), w(row.an), inout r#out);
+        r#out.push(flag(sig_has_float(in f, callee.sig)));
+        push_ext(callee, inout names, inout r#out);
+    } else if row.cat == Cat::CallIndirect {
+        r#out.push(CALL_INDIRECT);
+        // The arguments after the callee.
+        let rest = if row.an == 0 {
+            0
+        } else {
+            wrapping_sub(w(row.an), 1)
+        };
+        push_values(in f.args, wrapping_add(w(row.a0), 1), rest, inout r#out);
+        r#out.push(flag(sig_has_float(in f, row.ent)));
+    } else {
+        r#out.push(CALL_NONE);
+    }
+    // The callee Silicon reads from the data of a `call`.
+    if row.cat == Cat::Call {
+        r#out.push(1);
+        push_ext(f.ext_func(row.ent), inout names, inout r#out);
+    } else {
+        r#out.push(0);
+    }
+    let dests = f.ndests(i);
+    r#out.push(w(dests));
+    for k in 0..w(dests) {
+        let dest = f.dest(f.dest_id(i, n32(k)));
+        r#out.push(positions.try_get(w(dest.block)).unwrap_or(NONE_WORD));
+        r#out.push(w(dest.an));
+        for j in 0..w(dest.an) {
+            r#out.push(BA_VALUE);
+            r#out.push(w(u32_at(in f.args, wrapping_add(w(dest.a0), j))));
+        }
+    }
+    if row.srcloc == NONE {
+        r#out.push(0);
+        r#out.push(0);
+    } else {
+        r#out.push(1);
+        r#out.push(w(row.srcloc));
+    }
+}
+
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+// A vector constant: its byte length, then its bytes as little-endian words
+// (the last zero-padded).
+fn push_constant(in f: Func, ent: u64, inout r#out: ChunkSeq[u64]) {
+    let row = f.constants.try_get(ent).unwrap_or(Bytes { b0: 0, bn: 0 });
+    let len = w(row.bn);
+    r#out.push(len);
+    let words = wrapping_add(len, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES;
+    r#out.push(words);
+    for k in 0..words {
+        let mut word: u64 = 0;
+        for j in 0..WORD_BYTES {
+            let at = wrapping_add(wrapping_mul(k, WORD_BYTES), j);
+            if at < len {
+                let byte = widen_u64(f.bytes.try_get(wrapping_add(w(row.b0), at)).unwrap_or(0));
+                word = word | wrapping_shl_u64(byte, wrapping_u32(wrapping_mul(j, BYTE_BITS)));
+            }
+        }
+        r#out.push(word);
+    }
+}
+
+// One function's CLIF section: its name, values, stack slots, then each
+// block of the layout with its parameters and instructions, and the
+// function's instruction count.
+pub fn clif_section(in f: Func, inout names: Names, inout r#out: ChunkSeq[u64]) {
+    if f.name_ns == NONE {
+        r#out.push(user_name(inout names, 0, 0));
+    } else {
+        r#out.push(user_name(inout names, w(f.name_ns), w(f.name_index)));
+    }
+    r#out.push(f.nvalues());
+    for k in 0..f.nvalues() {
+        let v = n32(k);
+        let resolved = f.resolve(v);
+        let origin = f.val(resolved);
+        r#out.push(w(resolved));
+        r#out.push(type_word(f.value_type(v)));
+        r#out.push(
+            if origin.kind == ValKind::Result {
+                wrapping_add(w(origin.a), 1)
+            } else {
+                0
+            }
+        );
+    }
+    r#out.push(f.slots.len());
+    for k in 0..f.slots.len() {
+        let slot = f.slots.try_get(k).unwrap_or(SlotData { size: 0, align_shift: 0 });
+        r#out.push(w(slot.size));
+    }
+    let positions = layout_positions(in f);
+    let mut placed: u64 = 0;
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        placed = wrapping_add(placed, 1);
+        b = f.next_block(b);
+    }
+    r#out.push(placed);
+    b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        r#out.push(w(f.nparams(b)));
+        for k in 0..w(f.nparams(b)) {
+            r#out.push(w(f.param(b, n32(k))));
+        }
+        let mut count: u64 = 0;
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            count = wrapping_add(count, 1);
+            i = f.next_inst(i);
+        }
+        r#out.push(count);
+        i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            push_instruction(in f, i, in positions, inout names, inout r#out);
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+    r#out.push(f.ninsts());
+}

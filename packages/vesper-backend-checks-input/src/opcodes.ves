@@ -1,0 +1,222 @@
+// Module opcodes of @vesper/backend-checks-input (see lib.ves): the
+// Cranelift opcode each of @vesper/cranelift-native's instruction shapes
+// (`Cat`) makes, and what the verifiers read of it: the opcode's code
+// (`OPS` of tests/common/backend_checks_input.rs), its properties
+// (`op_flags`) and its instruction format (`format_code`).
+//
+// The names are those of the shim's code tables
+// (crates/vesper-cranelift-sys/src/codes.rs): a shape with a table names its
+// op by the position of its code in the table, `NO_NAME` where a code is
+// unused. The tests check every shape and op against Cranelift's own.
+
+use @vesper/backend-checks::input::{CAN_LOAD, CAN_STORE, CAN_TRAP, IS_CALL};
+use @vesper/backend-checks::ops::{
+    FMT_BINARY, FMT_BINARY_IMM8, FMT_CALL, FMT_CALL_INDIRECT, FMT_FLOAT_COMPARE, FMT_LOAD,
+    FMT_LOAD_NO_OFFSET, FMT_STACK_LOAD, FMT_STACK_STORE, FMT_STORE, FMT_STORE_NO_OFFSET, FMT_UNARY,
+    FMT_UNARY_CONST, FMT_UNARY_IEEE32, FMT_UNARY_IEEE64
+};
+use @vesper/check-data::names::{Names};
+use @vesper/cranelift-native::func::{Cat};
+
+// The opcode names of each shape's table, by code minus one.
+const BINARY_NAMES: Str = "iadd isub imul udiv sdiv urem srem umulhi smulhi band bor bxor band_not bor_not bxor_not ishl ushr sshr rotl rotr umin umax smin smax fadd fsub fmul fdiv fmin fmax fcopysign swizzle iadd_pairwise avg_round uadd_sat sadd_sat usub_sat ssub_sat";
+const BINARY_IMM_NAMES: Str = "iadd_imm imul_imm udiv_imm sdiv_imm urem_imm srem_imm irsub_imm _ _ band_imm bor_imm bxor_imm _ _ _ ishl_imm ushr_imm sshr_imm rotl_imm rotr_imm";
+const UNARY_NAMES: Str = "ineg bnot clz ctz popcnt bswap bitrev cls iabs fneg fabs sqrt ceil floor trunc nearest _ vany_true vall_true fvpromote_low fvdemote";
+const CONVERT_NAMES: Str = "uextend sextend ireduce bitcast fpromote fdemote fcvt_to_uint fcvt_to_sint fcvt_to_uint_sat fcvt_to_sint_sat fcvt_from_uint fcvt_from_sint splat vhigh_bits bitcast";
+const TERNARY_NAMES: Str = "select bitselect fma select_spectre_guard";
+const OVERFLOW_NAMES: Str = "uadd_overflow sadd_overflow usub_overflow ssub_overflow umul_overflow smul_overflow";
+const LOAD_NAMES: Str = "load uload8 sload8 uload16 sload16 uload32 sload32";
+const STORE_NAMES: Str = "store istore8 istore16 istore32";
+// Every `atomic_rmw` op is the one opcode.
+const ATOMIC_RMW_NAME: Str = "atomic_rmw";
+// The opcode of each shape without a table, by `Cat` minus one.
+const SHAPE_NAMES: Str = "iconst f32const f64const _ _ _ _ _ _ icmp icmp_imm fcmp _ _ stack_addr stack_load stack_store extractlane insertlane vconst shuffle atomic_rmw atomic_load atomic_store atomic_cas isplit iconcat func_addr symbol_value global_value get_stack_pointer call call_indirect return_call jump brif br_table return trap trapz trapnz";
+
+// The opcodes the verifiers tell apart, by code minus one
+// (`@vesper/backend-checks::ops`' `OP_*`).
+const VERIFIER_OPS: Str = "brif br_table udiv sdiv urem srem stack_addr stack_load stack_store atomic_rmw atomic_cas fma fadd fsub fmul fdiv sqrt fmin fmax ceil floor trunc nearest fpromote fdemote fvdemote fvpromote_low extractlane select select_spectre_guard bitselect splat scalar_to_vector vconst bitcast store atomic_store return";
+
+// The opcodes with each property of `op_flags`.
+const CALL_OPS: Str = "call call_indirect return_call return_call_indirect";
+const LOAD_OPS: Str = "load uload8 sload8 uload16 sload16 uload32 sload32 stack_load atomic_load atomic_rmw atomic_cas";
+const STORE_OPS: Str = "store istore8 istore16 istore32 stack_store atomic_store atomic_rmw atomic_cas";
+const TRAP_OPS: Str = "udiv sdiv urem srem fcvt_to_uint fcvt_to_sint trap trapz trapnz";
+const BITCAST: Str = "bitcast";
+
+const SEPARATOR: u8 = 32;
+
+// The opcode of one instruction as the harness input names it.
+pub struct Opcode {
+    // The code in `VERIFIER_OPS`, 0 for any other opcode.
+    code: u64,
+    flags: u64,
+    format: u64,
+    // The opcode's name in the string table.
+    symbol: u32,
+}
+
+// The byte range of word `n` of `text`; empty past its last word.
+fn word_range(in text: Str, n: u64) -> (u64, u64) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut start: u64 = 0;
+    let mut index: u64 = 0;
+    for at in 0..len {
+        if bytes.try_get(at).unwrap_or(SEPARATOR) == SEPARATOR {
+            if index == n {
+                return (start, at);
+            }
+            index = wrapping_add(index, 1);
+            start = wrapping_add(at, 1);
+        }
+    }
+    if index == n {
+        return (start, len);
+    }
+    (len, len)
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        if a.try_get(k).unwrap_or(0) != b.try_get(k).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// One more than the position of `name` among the words of `list`, or 0.
+fn word_index(in list: Str, in name: Slice[u8]) -> u64 {
+    let bytes = list.as_bytes();
+    let mut n: u64 = 0;
+    loop {
+        let (start, end) = word_range(in list, n);
+        if start >= end {
+            return 0;
+        }
+        n = wrapping_add(n, 1);
+        if same_bytes(in bytes[start..end], in name) {
+            return n;
+        }
+    }
+}
+
+// The names of `cat`'s table and the position of `op` in it.
+fn table_of(cat: u32) -> Str {
+    if cat == Cat::Binary {
+        BINARY_NAMES
+    } else if cat == Cat::BinaryImm {
+        BINARY_IMM_NAMES
+    } else if cat == Cat::Unary {
+        UNARY_NAMES
+    } else if cat == Cat::Convert {
+        CONVERT_NAMES
+    } else if cat == Cat::Ternary {
+        TERNARY_NAMES
+    } else if cat == Cat::Overflow {
+        OVERFLOW_NAMES
+    } else if cat == Cat::Load {
+        LOAD_NAMES
+    } else if cat == Cat::Store {
+        STORE_NAMES
+    } else if cat == Cat::AtomicRmw {
+        ATOMIC_RMW_NAME
+    } else {
+        SHAPE_NAMES
+    }
+}
+
+fn position_of(cat: u32, op: u32) -> u64 {
+    let table_shape = cat == Cat::Binary
+        || cat == Cat::BinaryImm
+        || cat == Cat::Unary
+        || cat == Cat::Convert
+        || cat == Cat::Ternary
+        || cat == Cat::Overflow
+        || cat == Cat::Load
+        || cat == Cat::Store;
+    if table_shape {
+        return wrapping_sub(widen_u64(op), 1);
+    }
+    if cat == Cat::AtomicRmw {
+        return 0;
+    }
+    wrapping_sub(widen_u64(cat), 1)
+}
+
+// The instruction format the verifiers match on, by shape.
+fn format_of(cat: u32, in name: Slice[u8]) -> u64 {
+    if cat == Cat::Load {
+        FMT_LOAD
+    } else if cat == Cat::AtomicLoad {
+        FMT_LOAD_NO_OFFSET
+    } else if cat == Cat::Store {
+        FMT_STORE
+    } else if cat == Cat::AtomicStore {
+        FMT_STORE_NO_OFFSET
+    } else if cat == Cat::StackAddr || cat == Cat::StackLoad {
+        FMT_STACK_LOAD
+    } else if cat == Cat::StackStore {
+        FMT_STACK_STORE
+    } else if cat == Cat::Call || cat == Cat::ReturnCall {
+        FMT_CALL
+    } else if cat == Cat::CallIndirect {
+        FMT_CALL_INDIRECT
+    } else if cat == Cat::Binary || cat == Cat::Overflow || cat == Cat::Iconcat {
+        FMT_BINARY
+    } else if cat == Cat::Extractlane {
+        FMT_BINARY_IMM8
+    } else if cat == Cat::F32const {
+        FMT_UNARY_IEEE32
+    } else if cat == Cat::F64const {
+        FMT_UNARY_IEEE64
+    } else if cat == Cat::Vconst {
+        FMT_UNARY_CONST
+    } else if cat == Cat::Fcmp {
+        FMT_FLOAT_COMPARE
+    } else if cat == Cat::Convert {
+        // A bitcast has memory flags, so its format is the loads'.
+        if same_bytes(in name, in BITCAST.as_bytes()) {
+            FMT_LOAD_NO_OFFSET
+        } else {
+            FMT_UNARY
+        }
+    } else if cat == Cat::Unary || cat == Cat::Isplit {
+        FMT_UNARY
+    } else {
+        0
+    }
+}
+
+fn flags_of(in name: Slice[u8]) -> u64 {
+    let mut flags: u64 = 0;
+    if word_index(in CALL_OPS, in name) != 0 {
+        flags = flags | IS_CALL;
+    }
+    if word_index(in LOAD_OPS, in name) != 0 {
+        flags = flags | CAN_LOAD;
+    }
+    if word_index(in STORE_OPS, in name) != 0 {
+        flags = flags | CAN_STORE;
+    }
+    if word_index(in TRAP_OPS, in name) != 0 {
+        flags = flags | CAN_TRAP;
+    }
+    flags
+}
+
+// The opcode shape `cat` makes with op `op` (0 for a shape without ops).
+pub fn opcode(inout names: Names, cat: u32, op: u32) -> Opcode {
+    let table = table_of(cat);
+    let (start, end) = word_range(in table, position_of(cat, op));
+    let spelled = table.as_bytes();
+    Opcode {
+        code: word_index(in VERIFIER_OPS, in spelled[start..end]),
+        flags: flags_of(in spelled[start..end]),
+        format: format_of(cat, in spelled[start..end]),
+        symbol: names.intern(in spelled[start..end])
+    }
+}

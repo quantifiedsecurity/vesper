@@ -761,3 +761,153 @@ pub fn rebuild(words: &[u64]) -> Result<Function, String> {
     }
     Ok(func)
 }
+
+/// The instruction shapes, in `func.ves`'s numbering: every `Cat`.
+pub const CATS: std::ops::RangeInclusive<u64> = cat::ICONST..=cat::TRAPNZ;
+
+/// The `(shape, op)` pairs the builder can make: each shape with its op
+/// table (`codes::BINARY` and the others), or op 0 for a shape without one.
+/// The tables come from the shim's code tables, not from the Vesper builder.
+pub fn shape_ops() -> Vec<(u64, u64)> {
+    let tables: [(u64, &[(u32, &str)]); 9] = [
+        (cat::BINARY, codes::BINARY),
+        (cat::BINARY_IMM, codes::BINARY_IMM),
+        (cat::UNARY, codes::UNARY),
+        (cat::CONVERT, codes::CONVERT),
+        (cat::TERNARY, codes::TERNARY),
+        (cat::OVERFLOW, codes::OVERFLOW),
+        (cat::LOAD, codes::LOAD),
+        (cat::STORE, codes::STORE),
+        (cat::ATOMIC_RMW, codes::ATOMIC_RMW),
+    ];
+    let mut pairs = Vec::new();
+    for c in CATS {
+        match tables.iter().find(|(t, _)| *t == c) {
+            Some((_, table)) => pairs.extend(table.iter().map(|(op, _)| (c, u64::from(*op)))),
+            None => pairs.push((c, 0)),
+        }
+    }
+    pairs
+}
+
+/// A function holding one instruction of shape `c` and op `op`, made with
+/// the builder calls `rebuild` makes, over entities every shape can name:
+/// signature 0 and function 0 (`i64 -> i64`), global value 0, stack slot 0,
+/// constant 0, immediate 0 and jump table 0. Its values 0 to 3 are `i64`
+/// block parameters. The instruction is not in the layout.
+pub fn single_instruction(c: u64, op: u64) -> Result<(Function, ir::Inst), String> {
+    use vesper_cranelift_sys::cranelift_codegen::ir::types;
+    const VECTOR_BYTES: usize = 16;
+    const ARGS: u32 = 4;
+    let mut sig = Signature::new(CallConv::SystemV);
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let mut func = Function::with_name_signature(UserFuncName::default(), sig.clone());
+    let sig_ref = func.import_signature(sig);
+    let name = ExternalName::user(func.declare_imported_user_function(UserExternalName {
+        namespace: 0,
+        index: 1,
+    }));
+    func.import_function(ExtFuncData {
+        name,
+        signature: sig_ref,
+        colocated: false,
+    });
+    let global = ExternalName::user(func.declare_imported_user_function(UserExternalName {
+        namespace: 0,
+        index: 2,
+    }));
+    func.create_global_value(GlobalValueData::Symbol {
+        name: global,
+        offset: Imm64::new(0),
+        colocated: false,
+        tls: false,
+    });
+    func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0));
+    func.dfg
+        .constants
+        .insert(ConstantData::from(vec![0u8; VECTOR_BYTES]));
+    func.dfg
+        .immediates
+        .push(ConstantData::from(vec![0u8; VECTOR_BYTES]));
+    let entry = func.dfg.make_block();
+    let target = func.dfg.make_block();
+    for _ in 0..ARGS {
+        func.dfg.append_block_param(entry, types::I64);
+    }
+    let table_default = func.dfg.block_call(target, &[]);
+    func.create_jump_table(JumpTableData::new(table_default, &[]));
+    let inst = func.dfg.make_inst(InstructionData::NullAry {
+        opcode: Opcode::Nop,
+    });
+    let args: Vec<u32> = match c {
+        cat::ICONST
+        | cat::F32CONST
+        | cat::F64CONST
+        | cat::VCONST
+        | cat::STACK_ADDR
+        | cat::STACK_LOAD
+        | cat::FUNC_ADDR
+        | cat::SYMBOL_VALUE
+        | cat::GLOBAL_VALUE
+        | cat::GET_STACK_POINTER
+        | cat::JUMP
+        | cat::TRAP
+        | cat::RETURN => vec![],
+        cat::BINARY
+        | cat::OVERFLOW
+        | cat::ICMP
+        | cat::FCMP
+        | cat::STORE
+        | cat::INSERTLANE
+        | cat::SHUFFLE
+        | cat::ATOMIC_RMW
+        | cat::ATOMIC_STORE
+        | cat::ICONCAT => vec![0, 1],
+        cat::TERNARY | cat::ATOMIC_CAS => vec![0, 1, 2],
+        // The callee, then the one argument of signature 0.
+        cat::CALL_INDIRECT => vec![0, 1],
+        cat::CALL | cat::RETURN_CALL => vec![0],
+        _ => vec![0],
+    };
+    let dests = if c == cat::JUMP {
+        vec![Dest {
+            block: target.as_u32(),
+            args: vec![],
+        }]
+    } else if c == cat::BRIF {
+        vec![
+            Dest {
+                block: target.as_u32(),
+                args: vec![],
+            },
+            Dest {
+                block: target.as_u32(),
+                args: vec![],
+            },
+        ]
+    } else {
+        vec![]
+    };
+    // The condition code 0 is `eq` for both comparisons; memory flags 0.
+    let i = Inst {
+        cat: c,
+        op,
+        ty: u64::from(codes::ty_code(types::I64)),
+        // A trap needs a trap code in its immediate.
+        imm: if matches!(c, cat::TRAP | cat::TRAPZ | cat::TRAPNZ) {
+            u64::from(codes::trap::STACK_OVERFLOW)
+        } else {
+            0
+        },
+        offset: 0,
+        flags: 0,
+        ent: 0,
+        srcloc: NONE,
+        args,
+        results: vec![],
+        dests,
+    };
+    place(&mut func, inst, &i)?;
+    Ok((func, inst))
+}

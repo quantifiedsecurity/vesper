@@ -8,7 +8,7 @@
 // `REFUSED`, the call's position and the builder's error bytes.
 
 use self::builder::{Builder, new_builder, sign_extend_32};
-use self::func::{AbiParam, NONE, SigData, n32, w};
+use self::func::{AbiParam, Func, NONE, SigData, n32, new_func, w};
 use self::machine_cfg::{machine_answer};
 use self::words::{function_words};
 
@@ -187,6 +187,40 @@ pub fn replay(in trace: Slice[u8]) -> ChunkSeq[u64] {
 // function's machine program for the `target` bits (machine_cfg.ves)
 // instead of its words.
 pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64) -> ChunkSeq[u64] {
+    let built = replay_built(in trace, nwords);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
+    }
+    if machine {
+        let answer = machine_answer(in built.func, target);
+        return done(REPLAYED, in answer);
+    }
+    let fw = function_words(in built.func);
+    done(REPLAYED, in fw)
+}
+
+// What replaying a trace made: `REPLAYED` and the function, or the
+// failure's status and its words (`func` is then empty).
+pub struct Built {
+    status: u64,
+    rest: ChunkSeq[u64],
+    func: Func,
+}
+
+fn failed(status: u64, in rest: ChunkSeq[u64]) -> Built {
+    let none = ChunkSeq::new[AbiParam]();
+    let sig = SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 };
+    Built { status: status, rest: copy_words(in rest), func: new_func(sig, in none.as_slice()) }
+}
+
+fn copy_words(in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in words.as_slice());
+    copy
+}
+
+// Replays the first `nwords` words and keeps the function built.
+pub fn replay_built(in trace: Slice[u8], nwords: u64) -> Built {
     let mut pos: u64 = 0;
     let mut args = ChunkSeq::new[u64]();
     let mut params = ChunkSeq::new[AbiParam]();
@@ -203,7 +237,7 @@ pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64)
     // The first call makes the builder.
     let code0 = word_at(in trace, 0);
     if code0 != BUILDER_NEW {
-        return done(MALFORMED, in rest);
+        return failed(MALFORMED, in rest);
     }
     let n0 = word_at(in trace, 1);
     for k in 0..n0 {
@@ -261,14 +295,14 @@ pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64)
         if got == UNKNOWN_CALL {
             rest.push(index);
             rest.push(code);
-            return done(MALFORMED, in rest);
+            return failed(MALFORMED, in rest);
         }
         if got != NO_ANSWER && got != expected {
             rest.push(index);
             rest.push(code);
             rest.push(expected);
             rest.push(got);
-            return done(DIVERGED, in rest);
+            return failed(DIVERGED, in rest);
         }
         if !b.ok() {
             rest.push(index);
@@ -276,7 +310,7 @@ pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64)
             for k in 0..e.len() {
                 rest.push(widen_u64(e.try_get(k).unwrap_or(0)));
             }
-            return done(REFUSED, in rest);
+            return failed(REFUSED, in rest);
         }
         index = wrapping_add(index, 1);
     }
@@ -286,15 +320,9 @@ pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64)
         for k in 0..e.len() {
             rest.push(widen_u64(e.try_get(k).unwrap_or(0)));
         }
-        return done(REFUSED, in rest);
+        return failed(REFUSED, in rest);
     }
-    let f = b.into_func();
-    if machine {
-        let answer = machine_answer(in f, target);
-        return done(REPLAYED, in answer);
-    }
-    let fw = function_words(in f);
-    done(REPLAYED, in fw)
+    Built { status: REPLAYED, rest: ChunkSeq::new[u64](), func: b.into_func() }
 }
 
 fn step_0(

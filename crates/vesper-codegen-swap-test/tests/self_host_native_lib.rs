@@ -29,6 +29,8 @@
 //! the comparison covers them.
 #[path = "../../../tests/common/aggregate_facts.rs"]
 mod aggregate_facts;
+#[path = "../../../tests/common/backend_checks_input.rs"]
+mod backend_checks_input;
 #[path = "../../../tests/common/check_harness.rs"]
 mod check_harness;
 #[path = "../../../tests/common/check_words.rs"]
@@ -55,6 +57,8 @@ use vesper::native::export::{
     AbiType, ExportedFunction, LibraryInterface, LibraryOptions, compile_source,
 };
 use vesper_codegen_swap_test::foreign_package;
+// The harness input names Cranelift through the crate root.
+use vesper_cranelift_sys::cranelift_codegen;
 use vesper_cranelift_sys::cranelift_codegen::ir::{self, ArgumentExtension, ArgumentPurpose};
 use vesper_cranelift_sys::cranelift_module::{Linkage, Module};
 
@@ -979,5 +983,134 @@ fn cranelift_native_lowers_the_same_machine_words() {
             );
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The package that writes @vesper/backend-checks' input from the builder's
+/// tables (#6829).
+const BACKEND_CHECKS_INPUT: &str = "packages/vesper-backend-checks-input";
+
+/// `put_text_words`' layout: the byte length, then the bytes eight to a
+/// word, the last zero-padded.
+fn text_words(text: &str) -> Vec<u64> {
+    let mut words = vec![text.len() as u64];
+    for chunk in text.as_bytes().chunks(WORD_BYTES) {
+        let mut word = [0u8; WORD_BYTES];
+        word[..chunk.len()].copy_from_slice(chunk);
+        words.push(u64::from_le_bytes(word));
+    }
+    words
+}
+
+/// Every opcode the builder can make has the name, code, properties and
+/// instruction format Cranelift gives it. Each (shape, op) pair is made
+/// with the builder calls `rebuild` makes, so the pairs do not depend on
+/// what the driver happens to emit.
+#[test]
+fn backend_checks_input_opcodes_match_cranelift() {
+    use cranelift_codegen::ir::InstructionData;
+    let rows = check_harness::Package::load(BACKEND_CHECKS_INPUT).entry("opcode_rows", true);
+    let pairs = cranelift_native::shape_ops();
+    let input: Vec<u8> = pairs
+        .iter()
+        .flat_map(|&(shape, op)| [shape, op])
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let got = rows.words(&input);
+    let mut at = 0;
+    let mut failures = vec![];
+    for (shape, op) in pairs {
+        let (func, inst) = cranelift_native::single_instruction(shape, op)
+            .unwrap_or_else(|e| panic!("shape {shape} op {op}: {e}"));
+        let data: &InstructionData = &func.dfg.insts[inst];
+        let opcode = data.opcode();
+        let mut want = text_words(&opcode.to_string());
+        want.extend([
+            backend_checks_input::op_code(opcode),
+            backend_checks_input::op_flags(opcode),
+            backend_checks_input::format_code(data),
+        ]);
+        let have = got.get(at..at + want.len()).unwrap_or(&[]);
+        if have != want.as_slice() {
+            failures.push(format!(
+                "shape {shape} op {op} ({opcode}): Rust {want:?}, Vesper {have:?}"
+            ));
+        }
+        at += want.len();
+    }
+    assert_eq!(at, got.len(), "Vesper answered more rows than were asked");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every function the driver built through the shim, replayed through
+/// @vesper/cranelift-native's builder: the CLIF section of the harness
+/// input written from its tables is the one `backend_checks_input::clif`
+/// writes for the function Cranelift holds (the replay's words, rebuilt),
+/// string table and words.
+#[test]
+fn backend_checks_input_clif_matches_the_cranelift_encoder() {
+    let replay = check_harness::Package::load(CRANELIFT_NATIVE).entry("replay_trace", true);
+    let section = check_harness::Package::load(BACKEND_CHECKS_INPUT).entry("clif_trace", true);
+    let mut functions = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            let bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let words = replay.words(&bytes);
+            if words.first() != Some(&cranelift_native::REPLAYED) {
+                // `cranelift_native_builds_the_same_functions` reports it.
+                continue;
+            }
+            functions += 1;
+            let fail = |why: String| format!("{library} function {n}: {why}");
+            let Ok(func) = cranelift_native::rebuild(&words[1..]) else {
+                continue;
+            };
+            let mut encoder = backend_checks_input::Enc::new();
+            backend_checks_input::clif(&mut encoder, &func);
+            let want: Vec<u64> = encoder
+                .finish()
+                .chunks(WORD_BYTES)
+                .map(|c| u64::from_le_bytes(c.try_into().expect("whole words")))
+                .collect();
+            let got = section.words(&bytes);
+            if got.first() != Some(&cranelift_native::REPLAYED) {
+                failures.push(fail(format!(
+                    "the section replay answered {:?}",
+                    got.first()
+                )));
+                continue;
+            }
+            if got[1..] != want[..] {
+                let at = got[1..]
+                    .iter()
+                    .zip(&want)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(got.len().min(want.len() + 1) - 1);
+                failures.push(fail(format!(
+                    "word {at} of {} (Rust) / {} (Vesper): Rust {:?}, Vesper {:?}",
+                    want.len(),
+                    got.len() - 1,
+                    want.get(at),
+                    got.get(at + 1)
+                )));
+            }
+        }
+    }
+    eprintln!(
+        "backend-checks-input: {} of {functions} functions the same",
+        functions - failures.len()
+    );
+    assert!(
+        functions > 0,
+        "the driver built no functions through the shim"
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

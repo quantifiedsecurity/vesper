@@ -28,6 +28,10 @@ mod commands;
 #[path = "lsp_engine.rs"]
 mod lsp_engine;
 
+// The backend verifiers' shared encoder (tests/common/backend_checks_input.rs,
+// through `swap::backend_checks`) names Cranelift through the crate root.
+extern crate cranelift_codegen;
+
 /// The C entry point: the Vesper driver.
 #[unsafe(export_name = "main")]
 extern "C" fn hybrid_main(

@@ -15,6 +15,9 @@
 #[path = "common/check_harness.rs"]
 mod check_harness;
 
+// The harness input names Cranelift through the crate root.
+extern crate cranelift_codegen;
+
 #[path = "common/backend_checks_input.rs"]
 mod backend_checks_input;
 
