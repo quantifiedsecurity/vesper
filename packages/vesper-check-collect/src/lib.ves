@@ -24,7 +24,7 @@ use @vesper/ast::{
     Ast, AdtNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode, GenericNode, ImplNode,
     ConfNode, ItemNode, ParamNode, TraitNode, TraitRefNode, TypeNode, VariantNode, EX_BLOCK,
     EX_FIELD, EX_LITERAL, EX_NAME, LIT_INT, ast_clone_in_heap, expr_at, list_at, list_len, lit_at,
-    none, type_at, type_name
+    none, pat_at, type_at, type_name
 };
 use @vesper/ast::generators::{GeneratorShell, generator_shells};
 use @vesper/ast::lower::{lower_source};
@@ -47,7 +47,7 @@ use self::secret::{secret_source};
 use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
 use self::codes::{
-    APOSTROPHE, CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, DECIMAL, DIGIT_NINE,
+    AP_CTOR, APOSTROPHE, CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, DECIMAL, DIGIT_NINE,
     DIGIT_ZERO, DOT, EX_STRUCT, I_ADT, I_CONFORMANCE, I_EFFECT, I_FN, I_IMPL, I_TRAIT, MINUS,
     MODE_AFFINE, MODE_COPY, MODE_LINEAR, MODE_NONE, NEWLINE, NO_MODALITY, OPEN_BRACE, OPEN_BRACKET,
     OPEN_PAREN, PAIR, PIPE, SPACE, T_FN, T_INFER, T_NAMED, T_ROW, T_TUPLE, U32_BITS, U64_BITS,
@@ -2045,23 +2045,73 @@ fn tensor_gated_name(in a: Ast, sym: u32) -> bool {
         || head_is(in a, sym, "i64be")
 }
 
+// Whether a type, an expression path, a constructor pattern or an effect of
+// `a` names the tensor prelude (`tensor_types::infer::mentions_tensors`):
+// the names of those nodes, not the string literal values the name table also
+// holds, which Rust's walk never reads.
+fn mentions_tensor_names(in a: Ast) -> bool {
+    for t in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(t));
+        if n.kind == T_NAMED && tensor_gated_name(in a, n.a) {
+            return true;
+        }
+    }
+    for e in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(e));
+        if (x.kind == EX_NAME || x.kind == EX_STRUCT) && tensor_gated_name(in a, x.a) {
+            return true;
+        }
+    }
+    for p in 0..a.pats.len() {
+        let x = pat_at(in a, wrapping_u32(p));
+        if x.kind == AP_CTOR && tensor_gated_name(in a, x.a) {
+            return true;
+        }
+    }
+    for k in 0..a.effect_nodes.len() {
+        if tensor_gated_name(in a, effect_node(in a, wrapping_u32(k)).name) {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether `sym` is a path under `lit` (`lit::rest`), not `lit` itself.
 fn path_head(in a: Ast, sym: u32, in lit: Str) -> bool {
     head_is(in a, sym, lit) && !name_is(in a, sym, lit)
 }
 
-// Whether a name or decoded string literal value of `a` (both interned in
-// `a.names`) contains one of `builtin_traits::wanted`'s needles: an escape
-// in the source (a Unicode escape for a letter) can spell one the text scan
-// misses.
+// The needles of `builtin_traits::wanted`, which scans the JSON of the
+// module's items for a string that is exactly `Ordering` or starts with one
+// of the trait paths. Comments and the text between tokens are not in that
+// JSON, so only the module's names (identifiers and decoded string literal
+// values, interned alike in `a.names`) can hold one.
+const NEEDLE_ORDERING: Str = "Ordering";
+const NEEDLE_EQ_PATH: Str = "Eq::";
+const NEEDLE_ORD_PATH: Str = "Ord::";
+const NEEDLE_HASH_PATH: Str = "Hash::";
+// The same four as they read inside a JSON string: an escaped quote in a
+// string literal value starts a match mid-string.
+const NEEDLE_ORDERING_QUOTED: Str = "\"Ordering\"";
+const NEEDLE_EQ_PATH_QUOTED: Str = "\"Eq::";
+const NEEDLE_ORD_PATH_QUOTED: Str = "\"Ord::";
+const NEEDLE_HASH_PATH_QUOTED: Str = "\"Hash::";
+
+// Whether a name or decoded string literal value of `a` is one of
+// `builtin_traits::wanted`'s needles, or holds one after a quote.
 fn names_hold_needle(in a: Ast) -> bool {
     for i in 0..a.names.len() {
-        let t = name_text(in a, wrapping_u32(i));
+        let sym = wrapping_u32(i);
+        let t = name_text(in a, sym);
         let b = t.as_bytes();
-        if has_text(in b, "Ordering")
-            || has_text(in b, "Eq::")
-            || has_text(in b, "Ord::")
-            || has_text(in b, "Hash::")
+        if name_is(in a, sym, NEEDLE_ORDERING)
+            || starts_with_text(in b, in NEEDLE_EQ_PATH.as_bytes())
+            || starts_with_text(in b, in NEEDLE_ORD_PATH.as_bytes())
+            || starts_with_text(in b, in NEEDLE_HASH_PATH.as_bytes())
+            || has_text(in b, NEEDLE_ORDERING_QUOTED)
+            || has_text(in b, NEEDLE_EQ_PATH_QUOTED)
+            || has_text(in b, NEEDLE_ORD_PATH_QUOTED)
+            || has_text(in b, NEEDLE_HASH_PATH_QUOTED)
         {
             return true;
         }
@@ -2789,12 +2839,14 @@ fn other_frontend(
     if !tensor_declared && declares_wire_struct(in a) {
         return true;
     }
-    for i in 0..a.names.len() {
-        let sym = wrapping_u32(i);
-        if (!builtins_injected && gated_name(in a, sym))
-            || (!tensor_declared && tensor_gated_name(in a, sym))
-        {
-            return true;
+    if !tensor_declared && mentions_tensor_names(in a) {
+        return true;
+    }
+    if !builtins_injected {
+        for i in 0..a.names.len() {
+            if gated_name(in a, wrapping_u32(i)) {
+                return true;
+            }
         }
     }
     // The Beacon prelude (`trace_effects::with_prelude`): its
@@ -2806,17 +2858,12 @@ fn other_frontend(
     {
         return true;
     }
-    // String literals reach `builtin_traits::wanted`'s needles too, and an
-    // escape can spell them in a decoded one.
+    // String literals reach `builtin_traits::wanted`'s needles too, as the
+    // decoded values the names hold.
     if builtins_injected {
         return false;
     }
-    let b = source.as_bytes();
-    has_text(in b, "Ordering")
-        || has_text(in b, "Eq::")
-        || has_text(in b, "Ord::")
-        || has_text(in b, "Hash::")
-        || names_hold_needle(in a)
+    names_hold_needle(in a)
 }
 
 // The text of the `Telemetrable` prelude (`trace_effects::TELEMETRABLE_PRELUDE`).
@@ -2879,12 +2926,7 @@ pub fn may_name_builtins(in source: Str) -> bool {
 // `builtin_traits::wanted`'s needles (`Ordering`, `Eq::`, `Ord::`, `Hash::`):
 // a superset of the modules the builtin prelude is injected into.
 pub fn builtin_needle(in source: Str, in a: Ast) -> bool {
-    let b = source.as_bytes();
-    has_text(in b, "Ordering")
-        || has_text(in b, "Eq::")
-        || has_text(in b, "Ord::")
-        || has_text(in b, "Hash::")
-        || names_hold_needle(in a)
+    names_hold_needle(in a)
 }
 
 const CONST_PREFIX: Str = "const$";
