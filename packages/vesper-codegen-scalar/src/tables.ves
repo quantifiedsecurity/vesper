@@ -9,8 +9,9 @@
 // where the checker recorded a possible failure, else a trap), then the
 // element loaded at `base + i * stride`.
 //
-// The table planner covers flat tuples and structs of integer, `bool`
-// or `f64` literals. Wide integers occupy two consecutive words.
+// The table planner covers tuples and structs of integer, `bool` or `f64`
+// literals, and such products nested in one another (an array of tuples).
+// Wide integers occupy two consecutive words.
 // For an array index, the check's
 // `index_below` elision reads the Cranelift values that define the index,
 // so an index the walk may prove in bounds (a constant, a mask, a
@@ -155,8 +156,11 @@ impl Gen {
         {
             return false;
         }
+        // The literals, and the tuples and structs built from them that a
+        // nested constant (an array of tuples) names as fields.
         for at in row.i0..constructor_at {
-            if self.program.inst(at).op != Op::Const {
+            let op = self.program.inst(at).op;
+            if op != Op::Const && op != Op::Tuple && op != Op::Data {
                 return false;
             }
         }
@@ -217,8 +221,22 @@ impl Gen {
                 at = inc(at);
             }
             let value = self.program.op(at);
-            let lane = self.table_scalar_lane(field.ty);
             let offset = wrapping_u64(widen_i64(field.offset));
+            let field_layout = self.layouts.node(field.layout);
+            if field_layout.kind == L_PRODUCT {
+                // A nested constant: the words of the tuple or struct that
+                // defines the field, at the field's offset.
+                if offset % WORD_BYTES != 0
+                    || offset >= size
+                    || w(field_layout.size) > wrapping_sub(size, offset)
+                    || !self
+                        .table_nested_words(start, end, value, field.layout, offset, inout words)
+                {
+                    return false;
+                }
+                continue;
+            }
+            let lane = self.table_scalar_lane(field.ty);
             let width = if lane == LANE_I128 {
                 WIDE_BYTES
             } else {
@@ -235,6 +253,43 @@ impl Gen {
             if !self
                 .table_literal_words(start, end, value, lane, offset / WORD_BYTES, inout words)
             {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The words of the nested constant `value` (a tuple or struct defined
+    // before `end`) of layout `layout`, stored at byte `offset` of `words`.
+    fn table_nested_words(
+        inout self,
+        start: u64,
+        end: u64,
+        value: u64,
+        layout: u32,
+        offset: u64,
+        inout words: ChunkSeq[u64]
+    ) -> bool {
+        let mut at = NONE64;
+        for x in start..end {
+            if w(self.program.inst(x).dest) == value {
+                at = x;
+            }
+        }
+        if at == NONE64 {
+            return false;
+        }
+        let inner = self.program.inst(at);
+        if inner.op != Op::Tuple && inner.op != Op::Data {
+            return false;
+        }
+        let mut inner_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !self.table_product_words(start, at, inner, layout, inout inner_words) {
+            return false;
+        }
+        let first = offset / WORD_BYTES;
+        for k in 0..inner_words.len() {
+            if !words.try_set(add(first, k), u64_at(in inner_words, k)) {
                 return false;
             }
         }
