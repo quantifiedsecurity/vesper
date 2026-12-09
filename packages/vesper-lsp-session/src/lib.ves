@@ -1,0 +1,75 @@
+// @vesper/lsp-session: the gates the Rust-free `vesper lsp` session applies
+// to an analysis (#6625 slice 2a), ported from src/tooling/frontend.rs.
+//
+// - `lsp_diagnostics_budget`: `diagnostic_parts_with_origins`, the count,
+//   byte and span budgets every diagnostic list passes before it is
+//   published, with the reason text `AnalysisFailure::Resource` carries.
+// - `lsp_analysis_fits`: whether the post-checker metadata and type-node
+//   budgets provably hold for a document (see `ANALYSIS_BOUND_BYTES`).
+// - `lsp_source_blake3`: the `source_blake3` of the `vesper` metadata object,
+//   the BLAKE3 digest of a document's text in lowercase hex.
+//
+// The pre-checker guards (lexical limits, doc preflight, `editor_ast_guard`)
+// are @vesper/editor-guard's (#6657).
+use self::budget::{diagnostics_verdict, verdict_reason};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+const BYTE_BITS: u32 = 8;
+// The budgets after the checker (`max_metadata_bytes` 524,288 of serialized
+// AST and world, `max_type_nodes` 2,048) are measured over Rust values the
+// session does not have. Over the corpus and generated sources that pass
+// the editor guards, the metadata is at most 21.4 bytes and the type nodes
+// at most 0.22 per source byte (tests/self_host_lsp_session.rs,
+// `analysis_bound_holds`), so a document of up to 4,096 bytes stays under
+// both with a factor of two or more. The session declines a larger one
+// rather than guess.
+const ANALYSIS_BOUND_BYTES: u64 = 4096;
+
+// The packing the harness reads (`unpack_text`): the byte length, then the
+// bytes eight per word, little-endian.
+fn pack(in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let n = bytes.len();
+    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(n >> 3, 2));
+    r#out.push(n);
+    let mut word: u64 = 0;
+    let mut byte_count: u32 = 0;
+    for i in 0..n {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        word = word | wrapping_shl_u64(widen_u64(byte), wrapping_mul(byte_count, BYTE_BITS));
+        byte_count = wrapping_add(byte_count, 1);
+        if byte_count == 8 {
+            r#out.push(word);
+            word = 0;
+            byte_count = 0;
+        }
+    }
+    if byte_count != 0 {
+        r#out.push(word);
+    }
+    r#out
+}
+
+// The reason `diagnostic_parts_with_origins` refuses the diagnostics in
+// `input` with (empty when they pass), or the decline of a case the session
+// leaves to the Rust server. `input`: the words of `budget::read_header`,
+// the source's bytes, then the diagnostics in `push_diag_fields`' layout.
+pub fn lsp_diagnostics_budget(in input: Str) -> ChunkSeq[u64] {
+    let verdict = diagnostics_verdict(in input.as_bytes());
+    pack(in verdict_reason(verdict).as_bytes())
+}
+
+// 1 when the document is within `ANALYSIS_BOUND_BYTES`, else 0.
+pub fn lsp_analysis_fits(in input: Str) -> u64 {
+    if input.as_bytes().len() <= ANALYSIS_BOUND_BYTES {
+        1
+    } else {
+        0
+    }
+}
+
+// The 64 lowercase hex digits of the BLAKE3 digest of `input`.
+pub fn lsp_source_blake3(in input: Str) -> ChunkSeq[u64] {
+    let mut hex = String::new();
+    digest_hex(blake3(in input.as_bytes()), inout hex);
+    pack(in hex.as_bytes())
+}

@@ -1,0 +1,195 @@
+// `diagnostic_parts_with_origins` of src/tooling/frontend.rs: the aggregate
+// count, byte and span budgets of a diagnostic list, over the list in
+// `push_diag_fields`' layout (packages/vesper-check-diagnostics fields_of).
+//
+// The Rust checks run in this order, and the first to fail names the
+// reason: the count, then for each diagnostic its related count, its
+// record, code and message bytes, its span, its labels' bytes, each label's
+// message and span, and its help. The overflow reasons of the checked
+// additions cannot fire: every addend is a length of text the caller holds
+// or a related count already bounded by `RELATED_PER_DIAGNOSTIC`.
+//
+// A diagnostic of `E0143`/`E0144` is checked against the sugar expansion's
+// origin regions, which this port does not have: the verdict declines there.
+
+const WORD_BYTES: u64 = 8;
+// `MAX_RELATED_LABELS_PER_DIAGNOSTIC`.
+const RELATED_PER_DIAGNOSTIC: u64 = 8;
+// A UTF-8 continuation byte is `10xxxxxx`.
+const CONTINUATION_MASK: u8 = 0xC0;
+const CONTINUATION_TAG: u8 = 0x80;
+// `push_diag_fields`' help flag: 1 when a length and text follow.
+const HELP_PRESENT: u64 = 1;
+// The sugar authority errors.
+const SUGAR_CALL_CODE: Str = "E0143";
+const SUGAR_RULE_CODE: Str = "E0144";
+
+pub enum Verdict: _ {
+    Within = 0,
+    Count = 1,
+    Related = 2,
+    Metadata = 3,
+    Span = 4,
+    DeclineSugar = 5
+}
+
+// `AnalysisFailure::Resource`'s reasons, by verdict.
+const REASON_COUNT: Str = "analysis diagnostic count exceeded";
+const REASON_RELATED: Str = "analysis related diagnostic count exceeded";
+const REASON_METADATA: Str = "analysis diagnostic metadata exceeded";
+const REASON_SPAN: Str = "analysis diagnostic span metadata exceeded";
+const DECLINE_SUGAR_REASON: Str = "declined: a sugar authority diagnostic needs the expansion's origins";
+
+pub fn verdict_reason(verdict: u64) -> Str {
+    if verdict == Verdict::Count {
+        REASON_COUNT
+    } else if verdict == Verdict::Related {
+        REASON_RELATED
+    } else if verdict == Verdict::Metadata {
+        REASON_METADATA
+    } else if verdict == Verdict::Span {
+        REASON_SPAN
+    } else if verdict == Verdict::DeclineSugar {
+        DECLINE_SUGAR_REASON
+    } else {
+        ""
+    }
+}
+
+// The cursor over the input's words and text.
+copy struct Reader {
+    pos: u64
+}
+
+fn next(in b: Slice[u8], inout r: Reader) -> u64 {
+    let value = b.try_read_u64_le(r.pos).unwrap_or(0);
+    r.pos = wrapping_add(r.pos, WORD_BYTES);
+    value
+}
+
+// A length-prefixed text: its offset, after which the reader is past it.
+fn text(in b: Slice[u8], inout r: Reader) -> (u64, u64) {
+    let len = next(in b, inout r);
+    let at = r.pos;
+    r.pos = wrapping_add(r.pos, len);
+    (at, len)
+}
+
+// Whether two byte runs are equal.
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `String::is_char_boundary(index)` of `source`.
+fn is_char_boundary(in source: Slice[u8], index: u64) -> bool {
+    if index == 0 {
+        return true;
+    }
+    if index >= source.len() {
+        return index == source.len();
+    }
+    let byte = source.try_get(index).unwrap_or(0);
+    (byte & CONTINUATION_MASK) != CONTINUATION_TAG
+}
+
+// `diagnostic_span_bounded`: the span is ordered, inside the source and on
+// character boundaries.
+fn span_bounded(in source: Slice[u8], start: u64, end: u64) -> bool {
+    !(start > end
+        || end > source.len()
+        || !is_char_boundary(in source, start)
+        || !is_char_boundary(in source, end))
+}
+
+// `charge_diagnostic_bytes`: whether `bytes` stays within `limit` after
+// adding `amount`.
+fn charge(inout bytes: u64, amount: u64, limit: u64) -> bool {
+    bytes = wrapping_add(bytes, amount);
+    bytes <= limit
+}
+
+// The verdict for `input`: eight words (`max_diagnostics`,
+// `max_diagnostic_bytes`, `size_of::<Diagnostic>()`,
+// `size_of::<DiagnosticLabel>()`, the source's length, the diagnostic
+// count, the fields' length, then the source and the fields' bytes).
+pub fn diagnostics_verdict(in input: Slice[u8]) -> u64 {
+    let mut header = Reader { pos: 0 };
+    let max_diagnostics = next(in input, inout header);
+    let max_bytes = next(in input, inout header);
+    let diagnostic_size = next(in input, inout header);
+    let label_size = next(in input, inout header);
+    let source_len = next(in input, inout header);
+    let count = next(in input, inout header);
+    let fields_len = next(in input, inout header);
+    let source_at = header.pos;
+    let source = input[source_at..wrapping_add(source_at, source_len)];
+    let fields_at = wrapping_add(source_at, source_len);
+    let fields = input[fields_at..wrapping_add(fields_at, fields_len)];
+    if count > max_diagnostics {
+        return Verdict::Count;
+    }
+    let max_related = wrapping_mul(max_diagnostics, RELATED_PER_DIAGNOSTIC);
+    let mut related_count: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut r = Reader { pos: 0 };
+    // The count word `push_diag_fields` writes first.
+    next(in fields, inout r);
+    for _ in 0..count {
+        let (code_at, code_len) = text(in fields, inout r);
+        let (_, message_len) = text(in fields, inout r);
+        let start = next(in fields, inout r);
+        let end = next(in fields, inout r);
+        let related = next(in fields, inout r);
+        let code = fields[code_at..wrapping_add(code_at, code_len)];
+        if related > RELATED_PER_DIAGNOSTIC {
+            return Verdict::Related;
+        }
+        related_count = wrapping_add(related_count, related);
+        if related_count > max_related {
+            return Verdict::Related;
+        }
+        if !charge(inout bytes, diagnostic_size, max_bytes)
+            || !charge(inout bytes, code_len, max_bytes)
+            || !charge(inout bytes, message_len, max_bytes)
+        {
+            return Verdict::Metadata;
+        }
+        if same(in code, in SUGAR_CALL_CODE.as_bytes())
+            || same(in code, in SUGAR_RULE_CODE.as_bytes())
+        {
+            return Verdict::DeclineSugar;
+        }
+        if !span_bounded(in source, start, end) {
+            return Verdict::Span;
+        }
+        if !charge(inout bytes, wrapping_mul(related, label_size), max_bytes) {
+            return Verdict::Metadata;
+        }
+        for _ in 0..related {
+            let label_start = next(in fields, inout r);
+            let label_end = next(in fields, inout r);
+            let (_, label_len) = text(in fields, inout r);
+            if !charge(inout bytes, label_len, max_bytes) {
+                return Verdict::Metadata;
+            }
+            if !span_bounded(in source, label_start, label_end) {
+                return Verdict::Span;
+            }
+        }
+        if next(in fields, inout r) == HELP_PRESENT {
+            let (_, help_len) = text(in fields, inout r);
+            if !charge(inout bytes, help_len, max_bytes) {
+                return Verdict::Metadata;
+            }
+        }
+    }
+    Verdict::Within
+}

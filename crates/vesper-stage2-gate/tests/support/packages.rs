@@ -28,6 +28,13 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::Exact(1),
     ),
     (
+        "lsp-session",
+        "@vesper/lsp-session",
+        "packages/vesper-lsp-session",
+        "lsp_analysis_fits(in zero_input().as_str())",
+        CompilerExecCheck::Exact(1),
+    ),
+    (
         "front",
         "@vesper/front",
         "packages/vesper-front",

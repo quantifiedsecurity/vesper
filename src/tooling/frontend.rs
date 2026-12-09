@@ -168,6 +168,22 @@ pub(super) fn diagnostic_parts_bounded(
     diagnostic_parts_with_origins(parts, source, limits, &[])
 }
 
+/// The diagnostic budgets of `check_source` over a given list, for the
+/// differential of `@vesper/lsp-session` (#6625): the refusal's reason, or
+/// `None` when the diagnostics are within `limits`.
+#[doc(hidden)]
+pub fn diagnostics_budget_reason(
+    diagnostics: &[Diagnostic],
+    source: &str,
+    limits: AnalysisLimits,
+) -> Option<String> {
+    match diagnostics_bounded(diagnostics, source, limits) {
+        Ok(()) => None,
+        Err(AnalysisFailure::Resource { reason }) => Some(reason),
+        Err(other) => Some(other.to_string()),
+    }
+}
+
 fn diagnostic_parts_with_origins(
     parts: &[&[Diagnostic]],
     source: &str,

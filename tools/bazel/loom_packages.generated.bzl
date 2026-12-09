@@ -102,6 +102,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-lsp-proof-run/integration",
     "packages/vesper-lsp-publish",
     "packages/vesper-lsp-server",
+    "packages/vesper-lsp-session",
     "packages/vesper-lsp/documents",
     "packages/vesper-lsp/framing",
     "packages/vesper-memo",
