@@ -1,0 +1,750 @@
+// Module lock_sbom of @vesper/loom-calculus (see lib.ves): `vesper sbom`
+// after option parsing (crates/vesper-tools/src/sbom.rs): read the Loom.lock
+// JSON (lock_json), validate it (lock_words into `validate_solution`'s
+// tables and solver), and write the deterministic CycloneDX 1.6 inventory of
+// the validated graph as pretty-printed JSON. Every object is written with
+// its keys in order (a `json!` map is a `BTreeMap`); components and
+// dependencies are in the order of their package URLs. Strings are read
+// from the solver's pool by id; ids order like the strings.
+use self::{GNode, GraphRun, L};
+use self::check::{alnum};
+use self::util::{dep, diag, gnode, man, min, none, req, sbool, sedge, ssel, soff, slen, sw};
+use self::lock_json::{solution_from_json};
+use self::lock_words::{Licenses, selection_licenses};
+use self::lock_graph::{
+    GRAPH_BAD_LOCKFILE, GRAPH_OK, GRAPH_SEMANTIC, close, code_name, indent, json_id, json_lit, key,
+    put_ver, snap, solve_lock, sort_dedup, sorted
+};
+use self::manifest_toml::{json_str, put_dec};
+
+const NEWLINE: u8 = 10;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const SLASH: u8 = 47;
+const AT_SIGN: u8 = 64;
+const PERCENT: u8 = 37;
+const HYPHEN: u8 = 45;
+const DOT: u8 = 46;
+const UNDERSCORE: u8 = 95;
+const TILDE: u8 = 126;
+// `char::is_ascii_digit`'s upper bound and the letters' offsets in a hex digit.
+const DECIMAL_DIGITS: u64 = 10;
+const ZERO: u64 = 48;
+const UPPER_A_LESS_TEN: u64 = 55;
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u64 = 15;
+
+// Indentation depths of the document: the top-level members, the items of
+// `components` and `dependencies`, an item's members, a component's property
+// objects and their members. The metadata's property objects sit one level
+// above a component's.
+const DEPTH_MEMBER: u64 = 1;
+const DEPTH_ITEM: u64 = 2;
+const DEPTH_FIELD: u64 = 3;
+const DEPTH_COMPONENT_PROPERTY: u64 = 4;
+const DEPTH_METADATA_PROPERTY: u64 = 3;
+
+const BOM_SCHEMA: Str = "http://cyclonedx.org/schema/bom-1.6.schema.json";
+const BOM_FORMAT: Str = "CycloneDX";
+const SPEC_VERSION: Str = "1.6";
+const BOM_VERSION: u64 = 1;
+const TYPE_APPLICATION: Str = "application";
+const TYPE_LIBRARY: Str = "library";
+const PACKAGE_PURL: Str = "pkg:generic/vesper/";
+const NATIVE_PURL: Str = "pkg:generic/vesper-native/";
+
+const PROP_QUALIFIED_NAME: Str = "vesper:qualified-name";
+const PROP_FEATURES: Str = "vesper:features";
+const PROP_CAPABILITY_CEILING: Str = "vesper:capability-ceiling";
+const PROP_REQUIRED_CAPABILITIES: Str = "vesper:required-capabilities";
+const PROP_FORBID_UNSAFE_FFI: Str = "vesper:forbid-unsafe-ffi";
+const PROP_DEPENDENCY_CONTRACTS: Str = "vesper:dependency-contracts";
+const PROP_NATIVE_REQUIREMENTS: Str = "vesper:native-requirements";
+const PROP_DECLARED_LICENSE: Str = "vesper:declared-license";
+const PROP_IDENTITY_MODEL: Str = "vesper:identity-model";
+const PROP_INVENTORY_BASIS: Str = "vesper:inventory-basis";
+const PROP_SNAPSHOT_ROOTS: Str = "vesper:snapshot-roots";
+const PROP_UNUSED_PACKAGES: Str = "vesper:unused-packages";
+const PROP_UNUSED_NATIVE: Str = "vesper:unused-native-packages";
+const PROP_VERIFICATION: Str = "vesper:source-and-installation-verification";
+const IDENTITY_MODEL: Str = "local-catalog-native-semver";
+const INVENTORY_BASIS: Str = "declared_metadata";
+const VERIFICATION_NOT_PERFORMED: Str = "not_performed";
+
+const ERROR_INVALID_SNAPSHOT: Str = "invalid snapshot: ";
+const ERROR_NO_GRAPH: Str = "snapshot validation produced no graph";
+const ERROR_NO_ROOTS: Str = "SBOM requires a nonempty root graph";
+const ERROR_NO_PACKAGE_EDGE: Str = "validated graph has an unresolved package edge";
+const ERROR_NO_NATIVE_EDGE: Str = "validated graph has an unresolved native edge";
+
+// The package URLs, components and dependency items of the entries: entry
+// `i`'s bytes are `refs[ref_start[i]..ref_end[i]]` and likewise for the
+// others. Package nodes come first, then the native packages.
+struct Parts {
+    refs: ChunkSeq[u8],
+    ref_start: ChunkSeq[u64],
+    ref_end: ChunkSeq[u64],
+    comps: ChunkSeq[u8],
+    comp_start: ChunkSeq[u64],
+    comp_end: ChunkSeq[u64],
+    deps: ChunkSeq[u8],
+    dep_start: ChunkSeq[u64],
+    dep_end: ChunkSeq[u64]
+}
+
+fn put(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+fn byte_at(in t: Slice[u8], i: u64) -> u64 {
+    match t.try_get(i) {
+        Option::Some(b) => widen_u64(b),
+        Option::None => 0,
+    }
+}
+
+fn hex_upper(nibble: u64) -> u8 {
+    if nibble < DECIMAL_DIGITS {
+        wrapping_u8(wrapping_add(nibble, ZERO))
+    } else {
+        wrapping_u8(wrapping_add(nibble, UPPER_A_LESS_TEN))
+    }
+}
+
+// `encode` of src/sbom.rs on t[a..b]: ASCII letters, digits and `-._~` stay,
+// every other byte is `%` and two uppercase hex digits.
+fn put_encoded(inout r#out: ChunkSeq[u8], in t: Slice[u8], a: u64, b: u64) {
+    for i in a..b {
+        let c = byte_at(in t, i);
+        let plain = wrapping_u8(c);
+        if alnum(plain)
+            || plain == HYPHEN
+            || plain == DOT
+            || plain == UNDERSCORE
+            || plain == TILDE
+        {
+            r#out.push(plain);
+        } else {
+            r#out.push(PERCENT);
+            r#out.push(hex_upper(wrapping_shr_u64(c, NIBBLE_BITS)));
+            r#out.push(hex_upper(c & NIBBLE_MASK));
+        }
+    }
+}
+
+// `package_ref`: the package's namespace (with its leading `@`) and name
+// around the `/` of its qualified name, then `@` and the version.
+fn package_ref(inout r#out: ChunkSeq[u8], in l: L, name: u64, vi: u64) {
+    let a = soff(in l, name);
+    let b = wrapping_add(a, slen(in l, name));
+    let mut slash = a;
+    loop {
+        if slash >= b || byte_at(in l.pool.as_slice(), slash) == widen_u64(SLASH) {
+            break;
+        }
+        slash = wrapping_add(slash, 1);
+    }
+    put(inout r#out, PACKAGE_PURL);
+    put_encoded(inout r#out, in l.pool.as_slice(), a, slash);
+    r#out.push(SLASH);
+    put_encoded(inout r#out, in l.pool.as_slice(), wrapping_add(slash, 1), b);
+    r#out.push(AT_SIGN);
+    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_ver(inout version, in l, vi);
+    put_encoded(inout r#out, in version.as_slice(), 0, version.len());
+}
+
+// `native_ref`.
+fn native_ref(inout r#out: ChunkSeq[u8], in l: L, name: u64, vi: u64) {
+    let a = soff(in l, name);
+    put(inout r#out, NATIVE_PURL);
+    put_encoded(inout r#out, in l.pool.as_slice(), a, wrapping_add(a, slen(in l, name)));
+    r#out.push(AT_SIGN);
+    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_ver(inout version, in l, vi);
+    put_encoded(inout r#out, in version.as_slice(), 0, version.len());
+}
+
+// Entry `a`'s package URL sorts before entry `b`'s: byte order, a prefix
+// first (`String`'s `Ord`).
+fn ref_before(in p: Parts, a: u64, b: u64) -> bool {
+    let a0 = sw(in p.ref_start, a);
+    let b0 = sw(in p.ref_start, b);
+    let na = wrapping_sub(sw(in p.ref_end, a), a0);
+    let nb = wrapping_sub(sw(in p.ref_end, b), b0);
+    let common = min(na, nb);
+    for k in 0..common {
+        let x = byte_at(in p.refs.as_slice(), wrapping_add(a0, k));
+        let y = byte_at(in p.refs.as_slice(), wrapping_add(b0, k));
+        if x != y {
+            return x < y;
+        }
+    }
+    na < nb
+}
+
+// The entries `v` in package URL order (insertion sort: the nodes already
+// come in name order, which is close to it).
+fn sort_entries(in p: Parts, inout v: ChunkSeq[u64]) {
+    for i in 1..v.len() {
+        let x = sw(in v, i);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let y = sw(in v, wrapping_sub(j, 1));
+            if !ref_before(in p, x, y) {
+                break;
+            }
+            let _ = v.try_set(j, y);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = v.try_set(j, x);
+    }
+}
+
+fn add_ref(inout p: Parts, in r: ChunkSeq[u8]) -> u64 {
+    let i = p.ref_start.len();
+    p.ref_start.push(p.refs.len());
+    p.refs.extend(in r.as_slice());
+    p.ref_end.push(p.refs.len());
+    i
+}
+
+// ------------------------------------------------------------ compact JSON
+
+// `"k":`, after the previous member's comma.
+fn compact_key(inout r#out: ChunkSeq[u8], in k: Str, first: bool) {
+    if !first {
+        r#out.push(COMMA);
+    }
+    json_lit(inout r#out, k);
+    r#out.push(COLON);
+}
+
+// A set of string ids as `serde_json::to_string` writes it.
+fn compact_ids(inout r#out: ChunkSeq[u8], in l: L, in ids: ChunkSeq[u64]) {
+    r#out.push(LEFT_BRACKET);
+    for i in 0..ids.len() {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        json_id(inout r#out, in l, sw(in ids, i));
+    }
+    r#out.push(RIGHT_BRACKET);
+}
+
+// `Vec<DependencyEdge>` of a node, in the order of its edges.
+fn compact_edges(inout r#out: ChunkSeq[u8], in l: L, n: GNode) {
+    r#out.push(LEFT_BRACKET);
+    for e in 0..n.e_n {
+        let d = dep(in l, sw(in l.ge, wrapping_add(n.e_at, e)));
+        if e > 0 {
+            r#out.push(COMMA);
+        }
+        r#out.push(LEFT_BRACE);
+        compact_key(inout r#out, "package", true);
+        json_id(inout r#out, in l, d.name);
+        compact_key(inout r#out, "requirement", false);
+        json_id(inout r#out, in l, req(in l, d.req).text);
+        compact_key(inout r#out, "allowed_capabilities", false);
+        compact_ids(inout r#out, in l, in sorted(in l.ids, d.eff_at, d.eff_n));
+        compact_key(inout r#out, "requested_features", false);
+        compact_ids(inout r#out, in l, in sorted(in l.ids, d.feat_at, d.feat_n));
+        r#out.push(RIGHT_BRACE);
+    }
+    r#out.push(RIGHT_BRACKET);
+}
+
+// `Vec<SystemEdge>` of a node.
+fn compact_native_edges(inout r#out: ChunkSeq[u8], in l: L, n: GNode) {
+    r#out.push(LEFT_BRACKET);
+    for j in 0..n.s_n {
+        let e = sedge(in l.gs, wrapping_add(n.s_at, j));
+        if j > 0 {
+            r#out.push(COMMA);
+        }
+        r#out.push(LEFT_BRACE);
+        compact_key(inout r#out, "name", true);
+        json_id(inout r#out, in l, e.name);
+        compact_key(inout r#out, "requirement", false);
+        json_id(inout r#out, in l, e.text);
+        r#out.push(RIGHT_BRACE);
+    }
+    r#out.push(RIGHT_BRACKET);
+}
+
+// The validation diagnostics: `serde_json::to_string` of `Vec<Diagnostic>`.
+fn compact_diagnostics(inout r#out: ChunkSeq[u8], in l: L, at: u64, n: u64) {
+    r#out.push(LEFT_BRACKET);
+    for i in 0..n {
+        let d = diag(in l.diags, wrapping_add(at, i));
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        r#out.push(LEFT_BRACE);
+        compact_key(inout r#out, "code", true);
+        json_lit(inout r#out, code_name(d.code));
+        compact_key(inout r#out, "package", false);
+        if d.pkg == none() {
+            put(inout r#out, "null");
+        } else {
+            json_id(inout r#out, in l, d.pkg);
+        }
+        compact_key(inout r#out, "subject", false);
+        json_str(inout r#out, in l.pool.as_slice(), d.so, wrapping_add(d.so, d.sl));
+        compact_key(inout r#out, "message", false);
+        json_str(inout r#out, in l.pool.as_slice(), d.mo, wrapping_add(d.mo, d.ml));
+        r#out.push(RIGHT_BRACE);
+    }
+    r#out.push(RIGHT_BRACKET);
+}
+
+// ------------------------------------------------------- pretty-printed JSON
+
+// One `{"name":..,"value":..}` property at `depth`; `value` is the string.
+fn put_property(
+    inout r#out: ChunkSeq[u8],
+    depth: u64,
+    first: bool,
+    in name: Str,
+    in value: Slice[u8]
+) {
+    if !first {
+        r#out.push(COMMA);
+    }
+    r#out.push(NEWLINE);
+    indent(inout r#out, depth);
+    r#out.push(LEFT_BRACE);
+    key(inout r#out, wrapping_add(depth, 1), "name", true);
+    json_lit(inout r#out, name);
+    key(inout r#out, wrapping_add(depth, 1), "value", false);
+    json_str(inout r#out, in value, 0, value.len());
+    close(inout r#out, depth, "}");
+}
+
+fn put_text_property(
+    inout r#out: ChunkSeq[u8],
+    depth: u64,
+    first: bool,
+    in name: Str,
+    in value: Str
+) {
+    put_property(inout r#out, depth, first, in name, in value.as_bytes());
+}
+
+// A `json!` string array of package URLs (entries) at `depth`.
+fn put_refs(inout r#out: ChunkSeq[u8], in p: Parts, in entries: ChunkSeq[u64], depth: u64) {
+    if entries.len() == 0 {
+        put(inout r#out, "[]");
+        return;
+    }
+    r#out.push(LEFT_BRACKET);
+    for i in 0..entries.len() {
+        let e = sw(in entries, i);
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        r#out.push(NEWLINE);
+        indent(inout r#out, wrapping_add(depth, 1));
+        json_str(inout r#out, in p.refs.as_slice(), sw(in p.ref_start, e), sw(in p.ref_end, e));
+    }
+    close(inout r#out, depth, "]");
+}
+
+// The component of a package node.
+fn package_component(
+    inout c: ChunkSeq[u8],
+    in l: L,
+    n: GNode,
+    is_root: bool,
+    in r: ChunkSeq[u8],
+    in lic: Licenses,
+    sel: u64
+) {
+    let m = man(in l, n.man);
+    put(inout c, "{");
+    key(inout c, DEPTH_FIELD, "bom-ref", true);
+    json_str(inout c, in r.as_slice(), 0, r.len());
+    key(inout c, DEPTH_FIELD, "name", false);
+    json_id(inout c, in l, n.name);
+    key(inout c, DEPTH_FIELD, "properties", false);
+    c.push(LEFT_BRACKET);
+    let a = soff(in l, n.name);
+    put_property(
+        inout c,
+        DEPTH_COMPONENT_PROPERTY,
+        true,
+        in PROP_QUALIFIED_NAME,
+        in l.pool[a..wrapping_add(a, slen(in l, n.name))]
+    );
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    compact_ids(inout text, in l, in sorted(in l.gids, n.feat_at, n.feat_n));
+    put_property(inout c, DEPTH_COMPONENT_PROPERTY, false, in PROP_FEATURES, in text.as_slice());
+    text = ChunkSeq::new[u8]();
+    compact_ids(inout text, in l, in sorted(in l.ids, m.ceil_at, m.ceil_n));
+    put_property(
+        inout c,
+        DEPTH_COMPONENT_PROPERTY,
+        false,
+        in PROP_CAPABILITY_CEILING,
+        in text.as_slice()
+    );
+    text = ChunkSeq::new[u8]();
+    compact_ids(inout text, in l, in sorted(in l.gids, n.req_at, n.req_n));
+    put_property(
+        inout c,
+        DEPTH_COMPONENT_PROPERTY,
+        false,
+        in PROP_REQUIRED_CAPABILITIES,
+        in text.as_slice()
+    );
+    let forbid_text = if m.forbid { "true" } else { "false" };
+    put_text_property(
+        inout c,
+        DEPTH_COMPONENT_PROPERTY,
+        false,
+        in PROP_FORBID_UNSAFE_FFI,
+        in forbid_text
+    );
+    text = ChunkSeq::new[u8]();
+    compact_edges(inout text, in l, n);
+    put_property(
+        inout c,
+        DEPTH_COMPONENT_PROPERTY,
+        false,
+        in PROP_DEPENDENCY_CONTRACTS,
+        in text.as_slice()
+    );
+    text = ChunkSeq::new[u8]();
+    compact_native_edges(inout text, in l, n);
+    put_property(
+        inout c,
+        DEPTH_COMPONENT_PROPERTY,
+        false,
+        in PROP_NATIVE_REQUIREMENTS,
+        in text.as_slice()
+    );
+    if sbool(in lic.present, sel) {
+        put_property(
+            inout c,
+            DEPTH_COMPONENT_PROPERTY,
+            false,
+            in PROP_DECLARED_LICENSE,
+            in lic.text[sw(in lic.start, sel)..sw(in lic.end, sel)]
+        );
+    }
+    close(inout c, DEPTH_FIELD, "]");
+    key(inout c, DEPTH_FIELD, "purl", false);
+    json_str(inout c, in r.as_slice(), 0, r.len());
+    key(inout c, DEPTH_FIELD, "type", false);
+    json_lit(
+        inout c,
+        if is_root {
+            TYPE_APPLICATION
+        } else {
+            TYPE_LIBRARY
+        }
+    );
+    key(inout c, DEPTH_FIELD, "version", false);
+    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_ver(inout version, in l, m.ver);
+    json_str(inout c, in version.as_slice(), 0, version.len());
+    close(inout c, DEPTH_ITEM, "}");
+}
+
+// The component of a native package.
+fn native_component(inout c: ChunkSeq[u8], in l: L, name: u64, vi: u64, in r: ChunkSeq[u8]) {
+    put(inout c, "{");
+    key(inout c, DEPTH_FIELD, "bom-ref", true);
+    json_str(inout c, in r.as_slice(), 0, r.len());
+    key(inout c, DEPTH_FIELD, "name", false);
+    json_id(inout c, in l, name);
+    key(inout c, DEPTH_FIELD, "properties", false);
+    c.push(LEFT_BRACKET);
+    put_text_property(
+        inout c,
+        DEPTH_COMPONENT_PROPERTY,
+        true,
+        in PROP_IDENTITY_MODEL,
+        in IDENTITY_MODEL
+    );
+    close(inout c, DEPTH_FIELD, "]");
+    key(inout c, DEPTH_FIELD, "purl", false);
+    json_str(inout c, in r.as_slice(), 0, r.len());
+    key(inout c, DEPTH_FIELD, "type", false);
+    json_lit(inout c, TYPE_LIBRARY);
+    key(inout c, DEPTH_FIELD, "version", false);
+    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_ver(inout version, in l, vi);
+    json_str(inout c, in version.as_slice(), 0, version.len());
+    close(inout c, DEPTH_ITEM, "}");
+}
+
+// A dependency item: the entry's package URL and the sorted targets.
+fn dependency_item(inout c: ChunkSeq[u8], in p: Parts, e: u64, in targets: ChunkSeq[u64]) {
+    put(inout c, "{");
+    key(inout c, DEPTH_FIELD, "dependsOn", true);
+    put_refs(inout c, in p, in targets, DEPTH_FIELD);
+    key(inout c, DEPTH_FIELD, "ref", false);
+    json_str(inout c, in p.refs.as_slice(), sw(in p.ref_start, e), sw(in p.ref_end, e));
+    close(inout c, DEPTH_ITEM, "}");
+}
+
+fn fail(inout run: GraphRun, in message: Str) {
+    run.status = GRAPH_SEMANTIC;
+    run.err.extend(in message.as_bytes());
+}
+
+// The items of a `components` or `dependencies` array, in package URL order.
+fn put_items(
+    inout r#out: ChunkSeq[u8],
+    in order: ChunkSeq[u64],
+    in text: ChunkSeq[u8],
+    in start: ChunkSeq[u64],
+    in end: ChunkSeq[u64]
+) {
+    if order.len() == 0 {
+        put(inout r#out, "[]");
+        return;
+    }
+    r#out.push(LEFT_BRACKET);
+    for i in 0..order.len() {
+        let e = sw(in order, i);
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        r#out.push(NEWLINE);
+        indent(inout r#out, DEPTH_ITEM);
+        r#out.extend(in text[sw(in start, e)..sw(in end, e)]);
+    }
+    close(inout r#out, DEPTH_MEMBER, "]");
+}
+
+// `vesper sbom` on the bytes of a Loom.lock, after the option checks and the
+// file read. `GRAPH_BAD_LOCKFILE`: `err` is serde_json's message (the caller
+// adds "{input}: invalid snapshot: "); `GRAPH_SEMANTIC`: `err` is the message.
+pub fn sbom_run(in lock: Slice[u8]) -> GraphRun {
+    let mut run = GraphRun {
+        status: GRAPH_OK,
+        r#out: ChunkSeq::new[u8](),
+        err: ChunkSeq::new[u8]()
+    };
+    let (ok, canonical) = solution_from_json(in lock);
+    if !ok {
+        run.status = GRAPH_BAD_LOCKFILE;
+        run.err.extend(in canonical.as_slice());
+        return run;
+    }
+    let (l, nroots) = solve_lock(in canonical.as_slice());
+    let s = snap(in l);
+    if s.diag_n != 0 {
+        put(inout run.err, ERROR_INVALID_SNAPSHOT);
+        compact_diagnostics(inout run.err, in l, s.diag_at, s.diag_n);
+        run.status = GRAPH_SEMANTIC;
+        return run;
+    }
+    if !s.graph {
+        fail(inout run, ERROR_NO_GRAPH);
+        return run;
+    }
+    if nroots == 0 {
+        fail(inout run, ERROR_NO_ROOTS);
+        return run;
+    }
+    let licenses = selection_licenses(in canonical.as_slice());
+    let roots = sorted(in l.gl, s.root_at, s.root_n);
+    let mut is_root: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    is_root.resize(l.k, false);
+    for i in 0..roots.len() {
+        let _ = is_root.try_set(sw(in roots, i), true);
+    }
+    let mut sysver: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sysver.resize(l.k, none());
+    for i in 0..s.sys_n {
+        let b = wrapping_add(s.sys_at, wrapping_mul(i, 2));
+        let _ = sysver.try_set(sw(in l.gl, b), sw(in l.gl, wrapping_add(b, 1)));
+    }
+    let mut p = Parts {
+        refs: ChunkSeq::new[u8](),
+        ref_start: ChunkSeq::new[u64](),
+        ref_end: ChunkSeq::new[u64](),
+        comps: ChunkSeq::new[u8](),
+        comp_start: ChunkSeq::new[u64](),
+        comp_end: ChunkSeq::new[u64](),
+        deps: ChunkSeq::new[u8](),
+        dep_start: ChunkSeq::new[u64](),
+        dep_end: ChunkSeq::new[u64]()
+    };
+    // The entry of each package and native name.
+    let mut package_entry: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    package_entry.resize(l.k, none());
+    let mut native_entry: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    native_entry.resize(l.k, none());
+    let mut native_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..s.node_n {
+        let n = gnode(in l, wrapping_add(s.node_at, i));
+        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        package_ref(inout r, in l, n.name, man(in l, n.man).ver);
+        let e = add_ref(inout p, in r);
+        let _ = package_entry.try_set(n.name, e);
+    }
+    for i in 0..s.sys_n {
+        let name = sw(in l.gl, wrapping_add(s.sys_at, wrapping_mul(i, 2)));
+        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        native_ref(inout r, in l, name, sw(in sysver, name));
+        let e = add_ref(inout p, in r);
+        let _ = native_entry.try_set(name, e);
+        native_names.push(name);
+    }
+    // The components and dependency items, in the entries' order.
+    for i in 0..s.node_n {
+        let n = gnode(in l, wrapping_add(s.node_at, i));
+        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        r.extend(in p.refs[sw(in p.ref_start, i)..sw(in p.ref_end, i)]);
+        let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        package_component(
+            inout c,
+            in l,
+            n,
+            sbool(in is_root, n.name),
+            in r,
+            in licenses,
+            wrapping_sub(n.man, l.sel_at)
+        );
+        p.comp_start.push(p.comps.len());
+        p.comps.extend(in c.as_slice());
+        p.comp_end.push(p.comps.len());
+        let mut targets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for e in 0..n.e_n {
+            let t = sw(in package_entry, dep(in l, sw(in l.ge, wrapping_add(n.e_at, e))).name);
+            if t == none() {
+                fail(inout run, ERROR_NO_PACKAGE_EDGE);
+                return run;
+            }
+            targets.push(t);
+        }
+        for j in 0..n.s_n {
+            let t = sw(in native_entry, sedge(in l.gs, wrapping_add(n.s_at, j)).name);
+            if t == none() {
+                fail(inout run, ERROR_NO_NATIVE_EDGE);
+                return run;
+            }
+            targets.push(t);
+        }
+        sort_entries(in p, inout targets);
+        let mut unique: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..targets.len() {
+            let t = sw(in targets, k);
+            if unique.len() == 0 || sw(in unique, wrapping_sub(unique.len(), 1)) != t {
+                unique.push(t);
+            }
+        }
+        let mut d: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        dependency_item(inout d, in p, i, in unique);
+        p.dep_start.push(p.deps.len());
+        p.deps.extend(in d.as_slice());
+        p.dep_end.push(p.deps.len());
+    }
+    let no_targets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..native_names.len() {
+        let name = sw(in native_names, i);
+        let e = wrapping_add(s.node_n, i);
+        let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        r.extend(in p.refs[sw(in p.ref_start, e)..sw(in p.ref_end, e)]);
+        let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        native_component(inout c, in l, name, sw(in sysver, name), in r);
+        p.comp_start.push(p.comps.len());
+        p.comps.extend(in c.as_slice());
+        p.comp_end.push(p.comps.len());
+        let mut d: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        dependency_item(inout d, in p, e, in no_targets);
+        p.dep_start.push(p.deps.len());
+        p.deps.extend(in d.as_slice());
+        p.dep_end.push(p.deps.len());
+    }
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for e in 0..p.ref_start.len() {
+        order.push(e);
+    }
+    sort_entries(in p, inout order);
+    // Native selections that the graph does not use.
+    let mut unused_native: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..l.ss_n {
+        let id = ssel(in l, wrapping_add(l.ss_at, i)).name;
+        if sw(in sysver, id) == none() {
+            unused_native.push(id);
+        }
+    }
+    sort_dedup(inout unused_native);
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, "{");
+    key(inout o, DEPTH_MEMBER, "$schema", true);
+    json_lit(inout o, BOM_SCHEMA);
+    key(inout o, DEPTH_MEMBER, "bomFormat", false);
+    json_lit(inout o, BOM_FORMAT);
+    key(inout o, DEPTH_MEMBER, "components", false);
+    put_items(inout o, in order, in p.comps, in p.comp_start, in p.comp_end);
+    key(inout o, DEPTH_MEMBER, "dependencies", false);
+    put_items(inout o, in order, in p.deps, in p.dep_start, in p.dep_end);
+    key(inout o, DEPTH_MEMBER, "metadata", false);
+    put(inout o, "{");
+    key(inout o, DEPTH_ITEM, "properties", true);
+    o.push(LEFT_BRACKET);
+    put_text_property(
+        inout o,
+        DEPTH_METADATA_PROPERTY,
+        true,
+        in PROP_INVENTORY_BASIS,
+        in INVENTORY_BASIS
+    );
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    compact_ids(inout text, in l, in roots);
+    put_property(
+        inout o,
+        DEPTH_METADATA_PROPERTY,
+        false,
+        in PROP_SNAPSHOT_ROOTS,
+        in text.as_slice()
+    );
+    text = ChunkSeq::new[u8]();
+    compact_ids(inout text, in l, in sorted(in l.gl, s.unused_at, s.unused_n));
+    put_property(
+        inout o,
+        DEPTH_METADATA_PROPERTY,
+        false,
+        in PROP_UNUSED_PACKAGES,
+        in text.as_slice()
+    );
+    text = ChunkSeq::new[u8]();
+    compact_ids(inout text, in l, in unused_native);
+    put_property(
+        inout o,
+        DEPTH_METADATA_PROPERTY,
+        false,
+        in PROP_UNUSED_NATIVE,
+        in text.as_slice()
+    );
+    put_text_property(
+        inout o,
+        DEPTH_METADATA_PROPERTY,
+        false,
+        in PROP_VERIFICATION,
+        in VERIFICATION_NOT_PERFORMED
+    );
+    close(inout o, DEPTH_ITEM, "]");
+    close(inout o, DEPTH_MEMBER, "}");
+    key(inout o, DEPTH_MEMBER, "specVersion", false);
+    json_lit(inout o, SPEC_VERSION);
+    key(inout o, DEPTH_MEMBER, "version", false);
+    put_dec(inout o, BOM_VERSION);
+    close(inout o, 0, "}");
+    o.push(NEWLINE);
+    run.r#out.extend(in o.as_slice());
+    run
+}

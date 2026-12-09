@@ -1,0 +1,130 @@
+// `vesper-sbom [Loom.lock]`: emit the CycloneDX 1.6 inventory of a validated
+// Loom.lock snapshot (crates/vesper-tools/src/sbom.rs). @vesper/loom-calculus
+// reads the snapshot, validates it and writes the document (`sbom_run`).
+use @vesper-std/fs::{IoError, error_text, read_path};
+use @vesper/loom-calculus::lock_graph::{GRAPH_OK, GRAPH_BAD_LOCKFILE};
+use @vesper/loom-calculus::lock_sbom::{sbom_run};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, print,
+    report_error, same, starts_with_byte
+};
+
+const HELP: Str = "Usage: vesper sbom [Loom.lock]\n\nEmit CycloneDX 1.6 JSON for the reachable Vesper/native package graph.\nThe entire snapshot is validated first. This inventories declared metadata,\nnot authenticated sources, compiler authority, actual native installations or CVEs.\nNo files are written and no package/build code executes.\n";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const DEFAULT_INPUT: Str = "Loom.lock";
+const UNKNOWN_OPTION: Str = "unknown sbom option '";
+const EXTRA_SNAPSHOT: Str = "sbom accepts one solution snapshot";
+const INVALID_SNAPSHOT: Str = ": invalid snapshot: ";
+const OPTION_START: u8 = 45;
+const QUOTE: u8 = 39;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+
+// What the arguments ask for.
+enum Request {
+    Help,
+    File(ChunkSeq[u8]),
+    Rejected(ChunkSeq[u8]),
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+// The arguments in order, as the Rust tool takes them: a help flag ends the
+// scan, an unknown option or a second file is an error where it is met.
+fn parse_arguments(in args: Arguments) -> Request {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut have_path = false;
+    for i in 0..argument_count(in args) {
+        let a = argument(in args, i);
+        let text = a.as_slice();
+        if same(in text, in HELP_LONG.as_bytes()) || same(in text, in HELP_SHORT.as_bytes()) {
+            return Request::Help;
+        }
+        if starts_with_byte(in text, OPTION_START) {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in UNKNOWN_OPTION.as_bytes());
+            message.extend(in text);
+            message.push(QUOTE);
+            return Request::Rejected(message);
+        }
+        if have_path {
+            return Request::Rejected(copy_of(EXTRA_SNAPSHOT));
+        }
+        path.extend(in text);
+        have_path = true;
+    }
+    if !have_path {
+        path.extend(in DEFAULT_INPUT.as_bytes());
+    }
+    Request::File(path)
+}
+
+// Read the file; the I/O error otherwise.
+fn read_file(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        data = read_path(in path);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn failed(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    report_error(in message);
+    EXIT_FAILED
+}
+
+fn sbom(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_file(in path, inout data) {
+        Option::Some(e) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in path);
+            message.push(COLON);
+            message.push(SPACE);
+            let detail = error_text(e);
+            message.extend(in detail.as_slice());
+            return failed(in message.as_slice());
+        },
+        Option::None => (),
+    }
+    let run = sbom_run(in data.as_slice());
+    if run.status != GRAPH_OK {
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if run.status == GRAPH_BAD_LOCKFILE {
+            line.extend(in path);
+            line.extend(in INVALID_SNAPSHOT.as_bytes());
+        }
+        line.extend(in run.err.as_slice());
+        return failed(in line.as_slice());
+    }
+    if print(in run.r#out.as_slice()) {
+        EXIT_OK
+    } else {
+        EXIT_PANIC
+    }
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    match parse_arguments(in args) {
+        Request::Help => if print(in HELP.as_bytes()) {
+            EXIT_OK
+        } else {
+            EXIT_PANIC
+        },
+        Request::Rejected(message) => failed(in message.as_slice()),
+        Request::File(path) => sbom(in path.as_slice()),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

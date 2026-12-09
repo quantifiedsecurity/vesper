@@ -756,6 +756,81 @@ const SEMVER_CASES: &[Case] = &[
     semver_case!(&[SEMVER_OLD, SEMVER_NEW], b"[1,2,{\"api::f\":{\"declaration\":\"function\",\"signature\":{\"generics\":[],\"mode\":\"copy\",\"parameters\":[],\"result\":{\"kind\":\"primitive\",\"name\":\"unit\"},\"result_mode\":\"copy\",\"effects\":{\"capabilities\":[],\"row_variables\":[]}}}},{}]", SV_F_U64),
 ];
 
+const LOCK: &str = "Loom.lock";
+const CUSTOM_LOCK: &str = "custom.lock";
+/// The CLI test snapshot: a root with an escaped license, a feature that
+/// brings a native requirement, a dependency cycle, reserved and third-party
+/// `std/lib` names, an unused package and an unused native selection.
+const FULL_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@test/app","version":"^1"}],"packages":[{"manifest":{"package":{"name":"@test/app","version":"1.0.0+build","edition":"2026","license":"custom \"license\"\nnotes","capability_ceiling":["Storage"]},"dependencies":{"@test/a":{"version":"^1","effects":["Storage"],"features":["native"]},"@test/b":{"version":"^1","effects":[]},"@std/lib":{"version":"^1","effects":[]},"std/lib":{"version":"^1","effects":[]}}}},{"manifest":{"package":{"name":"@test/a","version":"1.0.0+build","edition":"2026","capability_ceiling":["Storage"]},"features":{"native":{"sys_deps":["libstdc++ ^2"]}},"dependencies":{"@test/c":{"version":"^1","effects":[]}}},"features":["native"]},{"manifest":{"package":{"name":"@test/b","version":"1.0.0+build","edition":"2026"},"dependencies":{"@test/c":{"version":"^1","effects":[]}}}},{"manifest":{"package":{"name":"@test/c","version":"1.0.0+build","edition":"2026"},"dependencies":{"@test/b":{"version":"^1","effects":[]}}}},{"manifest":{"package":{"name":"@std/lib","version":"1.0.0+build","edition":"2026"}}},{"manifest":{"package":{"name":"std/lib","version":"1.0.0+build","edition":"2026"}}},{"manifest":{"package":{"name":"@test/unused","version":"1.0.0+build","edition":"2026","capability_ceiling":["Net"]}}}],"system_packages":[{"name":"libstdc++","version":"2.1.0+abi"},{"name":"unused_sys","version":"9.0.0"}]}"#;
+/// The smallest valid snapshot.
+const MINIMAL_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1"}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0.0","edition":"2026"}}}]}"#;
+/// The same snapshot pretty-printed, with the members in another order.
+const PRETTY_SNAPSHOT: &[u8] = b"{\n  \"packages\": [\n    {\n      \"manifest\": {\n        \"package\": {\n          \"edition\": \"2026\",\n          \"version\": \"1.0.0\",\n          \"name\": \"@t/app\"\n        }\n      }\n    }\n  ],\n  \"roots\": [{\"version\": \"^1\", \"name\": \"@t/app\"}],\n  \"schema_version\": 1\n}\n";
+/// Two roots (one asks for a feature), pre-release and build versions, a
+/// license with a control character and non-ASCII text, a native name that
+/// needs percent-encoding, features that enable dependencies and effects.
+const RICH_SNAPSHOT: &[u8] = "{\"schema_version\":1,\"roots\":[{\"name\":\"@acme/tool\",\"version\":\"^1.2.3-alpha\",\"features\":[\"extra\"]},{\"name\":\"@acme/other\",\"version\":\"~2.1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@acme/tool\",\"version\":\"1.2.3-alpha.1+build.5\",\"edition\":\"2026\",\"license\":\"日本 \\u0001 tab\\t \\\\ MIT\",\"capability_ceiling\":[\"Net\",\"Storage\"],\"forbid_unsafe_ffi\":false},\"features\":{\"extra\":{\"enables_effects\":[\"Net\"],\"deps\":[\"@acme/opt\"],\"sys_deps\":[\"libc++ >=1\",\"zlib ^1.2\"]}},\"dependencies\":{\"@acme/opt\":{\"version\":\"*\",\"effects\":[\"Net\"],\"optional\":true},\"@acme/other\":{\"version\":\"^2\",\"effects\":[\"Storage\"],\"features\":[\"b\",\"a\"]}}},\"features\":[\"extra\"]},{\"manifest\":{\"package\":{\"name\":\"@acme/other\",\"version\":\"2.1.9\",\"edition\":\"2026\",\"capability_ceiling\":[\"Storage\"]},\"features\":{\"a\":{},\"b\":{}}}},{\"manifest\":{\"package\":{\"name\":\"@acme/opt\",\"version\":\"0.0.1\",\"edition\":\"2026\",\"capability_ceiling\":[\"Net\"]}}}],\"system_packages\":[{\"name\":\"zlib\",\"version\":\"1.2.13\"},{\"name\":\"libc++\",\"version\":\"17.0.6+x\"}]}".as_bytes();
+const EMPTY_ROOTS_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[],"packages":[]}"#;
+const MISSING_DEPENDENCY_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1"}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0.0","edition":"2026"},"dependencies":{"@t/gone":{"version":"^1"}}}}]}"#;
+const MISSING_ROOT_SNAPSHOT: &[u8] =
+    br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1"}],"packages":[]}"#;
+const VERSION_MISMATCH_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^2"}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0.0","edition":"2026"}}}]}"#;
+const ESCALATION_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1"}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0.0","edition":"2026"},"dependencies":{"@t/lib":{"version":"^1","effects":[]}}}},{"manifest":{"package":{"name":"@t/lib","version":"1.0.0","edition":"2026","capability_ceiling":["Net"]}}}]}"#;
+const DUPLICATE_PACKAGE_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1"}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0.0","edition":"2026"}}},{"manifest":{"package":{"name":"@t/app","version":"1.0.1","edition":"2026"}}}]}"#;
+const MISSING_NATIVE_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1","features":["n"]}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0.0","edition":"2026"},"features":{"n":{"sys_deps":["ssl ^3"]}}},"features":["n"]}]}"#;
+const UNSAFE_FFI_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1"}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0.0","edition":"2026"},"dependencies":{"@t/ffi":{"version":"^1"}}}},{"manifest":{"package":{"name":"@t/ffi","version":"1.0.0","edition":"2026","forbid_unsafe_ffi":false}}}]}"#;
+const BAD_NAME_SNAPSHOT: &[u8] =
+    br#"{"schema_version":1,"roots":[{"name":"bad","version":"^1"}],"packages":[]}"#;
+const BAD_VERSION_SNAPSHOT: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@t/app","version":"^1"}],"packages":[{"manifest":{"package":{"name":"@t/app","version":"1.0","edition":"2026"}}}]}"#;
+const UNKNOWN_FIELD_SNAPSHOT: &[u8] =
+    br#"{"schema_version":1,"roots":[],"packages":[],"extra":true}"#;
+const MISSING_FIELD_SNAPSHOT: &[u8] = br#"{"schema_version":1,"packages":[]}"#;
+const WRONG_TYPE_SNAPSHOT: &[u8] = br#"{"schema_version":"1","roots":[],"packages":[]}"#;
+
+const SBOM_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&["-x"]),
+    args(&["-"]),
+    args(&["a", "b"]),
+    args(&["a", "--help"]),
+    args(&["a", "b", "--help"]),
+    args(&["--bogus", "a", "b"]),
+    args(&["--quote\"back\\slash"]),
+    args(&["missing.lock"]),
+    args(&[""]),
+    args(&[]),
+    with_files(&["dir"], &[("dir/file", b"1")], &[]),
+    with_files(&[], &[(LOCK, FULL_SNAPSHOT)], &[]),
+    with_files(&[LOCK], &[(LOCK, FULL_SNAPSHOT)], &[]),
+    with_files(&[CUSTOM_LOCK], &[(CUSTOM_LOCK, FULL_SNAPSHOT)], &[]),
+    with_files(&["sub/Loom.lock"], &[("sub/Loom.lock", FULL_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, MINIMAL_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, PRETTY_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, RICH_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, EMPTY_ROOTS_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, MISSING_DEPENDENCY_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, MISSING_ROOT_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, VERSION_MISMATCH_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, ESCALATION_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, DUPLICATE_PACKAGE_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, MISSING_NATIVE_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, UNSAFE_FFI_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, BAD_NAME_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, BAD_VERSION_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, UNKNOWN_FIELD_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, MISSING_FIELD_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, WRONG_TYPE_SNAPSHOT)], &[]),
+    with_files(&[], &[(LOCK, b"")], &[]),
+    with_files(&[], &[(LOCK, b"{")], &[]),
+    with_files(&[], &[(LOCK, b"[]")], &[]),
+    with_files(&[], &[(LOCK, b"null")], &[]),
+    with_files(&[], &[(LOCK, b"{} x")], &[]),
+    with_files(&[], &[(LOCK, b"\xff")], &[]),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "traceparent",
@@ -780,6 +855,12 @@ const TOOLS: &[Tool] = &[
         rust: env!("CARGO_BIN_EXE_vesper-semver"),
         package: "vesper-tool-semver",
         cases: SEMVER_CASES,
+    },
+    Tool {
+        name: "sbom",
+        rust: env!("CARGO_BIN_EXE_vesper-sbom"),
+        package: "vesper-tool-sbom",
+        cases: SBOM_CASES,
     },
 ];
 

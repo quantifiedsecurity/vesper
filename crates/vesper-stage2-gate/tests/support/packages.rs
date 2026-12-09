@@ -633,6 +633,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-semver, `vesper-semver` in Vesper (#6647, #6800): serde_json's reader (texts and positions) over the Interface schema, the word-stream encoder and @vesper/semver's checker; built by the shipped compiler and compared with the Rust tool on 157 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-tool-sbom",
+        "@vesper/tool-sbom, `vesper-sbom` in Vesper (#6806, part of #6647): the CycloneDX inventory of a Loom.lock written by @vesper/loom-calculus's lock_sbom, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-tee",
         "@vesper/tool-tee, `vesper-tee` in Vesper (#6647): BLAKE3 from @vesper-std/hash, SHA-384 and SHA-512 in its src/sha512.ves; built by the shipped compiler and compared with the Rust tool on 16 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
