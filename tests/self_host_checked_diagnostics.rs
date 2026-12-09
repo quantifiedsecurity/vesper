@@ -6903,3 +6903,76 @@ fn literal_array_for_loops_match_rust_or_decline() {
         "{certified} certified"
     );
 }
+
+/// Calls with an `inout` field argument and another argument that evaluates a
+/// read of the same binding: Rust reserves the loan, so reads (`in`, copy
+/// field reads) are accepted and a write, move or `inout` lend is E0301.
+const READ_IN_ARGUMENT_PRELUDE: &str = "pub struct Db { pub a: ChunkSeq[u64], pub b: ChunkSeq[u64], pub rev: u64 } fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 { match s.try_get(i) { Option::Some(x) => x, Option::None => 0 } } fn set_word(inout s: ChunkSeq[u64], i: u64, x: u64) { } fn bump(inout db: Db) -> u64 { 1 } fn eat(sink db: Db) -> u64 { 1 } fn peek(in db: Db) -> u64 { db.rev }";
+
+const READ_IN_ARGUMENT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn t(inout db: Db, r: u64) { set_word(inout db.a, r, db.rev); }",
+        true,
+    ),
+    (
+        "fn t(inout db: Db, r: u64) { set_word(inout db.a, r, wrapping_add(word_at(in db.a, r), 1)); }",
+        true,
+    ),
+    (
+        "fn t(inout db: Db, r: u64) { set_word(inout db.a, r, word_at(in db.b, r)); }",
+        true,
+    ),
+    (
+        "fn t(inout db: Db, r: u64) { set_word(inout db.a, r, peek(in db)); }",
+        true,
+    ),
+    (
+        "fn t(inout db: Db, r: u64) { set_word(inout db.a, r, wrapping_add(peek(in db), word_at(in db.b, r))); }",
+        true,
+    ),
+    (
+        "fn t(inout db: Db, r: u64) { set_word(inout db.a, r, bump(inout db)); }",
+        false,
+    ),
+    (
+        "fn t(sink db: Db, r: u64) { set_word(inout db.a, r, eat(sink db)); }",
+        false,
+    ),
+    (
+        "fn t(inout db: Db, r: u64) { set_word(inout db.a, r, wrapping_add(bump(inout db), 1)); }",
+        false,
+    ),
+];
+
+/// How many of `READ_IN_ARGUMENT_SOURCES` must certify (valid ones).
+const READ_IN_ARGUMENT_MIN_CERTIFIED: usize = 3;
+
+#[test]
+fn reads_in_arguments_of_an_inout_call_match_rust_or_decline() {
+    let mut certified = 0;
+    for (i, (body, valid)) in READ_IN_ARGUMENT_SOURCES.iter().enumerate() {
+        let source = format!("{READ_IN_ARGUMENT_PRELUDE} {body}");
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "read {i}: Rust rejects {body}: {rows:?}");
+            if answer == Answer::Declined(CERTIFIED.into()) {
+                certified += 1;
+            }
+        } else if rows.is_empty() {
+            assert!(
+                matches!(answer, Answer::Declined(_)),
+                "read {i}: {answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "read {i}: {answer:?} for {body}: {rows:?}"
+            );
+        }
+    }
+    assert!(
+        certified >= READ_IN_ARGUMENT_MIN_CERTIFIED,
+        "{certified} certified"
+    );
+}

@@ -685,8 +685,48 @@ fn disjoint_args(
     disjoint_views(inout ck, call, i, j) || !loans_overlap(inout ck, in proj, call_id, i, j)
 }
 
+// Whether evaluating the expression `e` only reads `root`: every call on the
+// way to a mention passes it `in` (a place, or a nested expression with the
+// same property). Rust reserves the loan of an `inout` argument, so a later
+// argument that only reads the place does not conflict with it; a move, an
+// `inout` lend or a method receiver does, and answers false.
+fn reads_only(inout ck: Ck, root: u32, e: u32) -> bool {
+    let ex = ck.ex(e);
+    if !names_inside(in ck, root, ex.start, ex.end) {
+        return true;
+    }
+    if ex.kind != E_CALL {
+        return false;
+    }
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_NAME || names_inside(in ck, root, callee.start, callee.end) {
+        return false;
+    }
+    for k in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), k));
+        if widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        let a = ck.ex(arg.expr);
+        if !names_inside(in ck, root, a.start, a.end) {
+            continue;
+        }
+        if arg_pass(inout ck, ex, k, arg) != P_IN {
+            return false;
+        }
+        let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        if field_chain(in ck, arg.expr, inout chain) == NONE32
+            && !reads_only(inout ck, root, arg.expr)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether an expression inside `start..end` names `root` other than within an
-// argument of `call` that is a view disjoint from argument `i`.
+// argument of `call` that is a view disjoint from argument `i`, or that only
+// reads it.
 fn names_outside_views(
     inout ck: Ck,
     in proj: Projections,
@@ -714,7 +754,8 @@ fn names_outside_views(
             let inside = ck.ex(arg.expr);
             if name.start >= inside.start
                 && name.end <= inside.end
-                && disjoint_args(inout ck, in proj, call, call_id, i, j)
+                && (disjoint_args(inout ck, in proj, call, call_id, i, j)
+                    || reads_only(inout ck, root, arg.expr))
             {
                 covered = true;
             }
