@@ -81,6 +81,17 @@ impl Mode {
     }
 }
 
+/// What an answer must equal in its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    /// Exit status, stdout and stderr.
+    Whole,
+    /// Exit status and stderr only: a case whose stdout the Rust-free
+    /// `vesper` may legitimately spell differently (an equal-cost tie of the
+    /// AST optimizer).
+    StatusAndStderr,
+}
+
 /// One stream of a recorded answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stream {
@@ -176,8 +187,12 @@ impl Row {
     }
 
     pub fn matches(&self, answer: &Answer) -> bool {
+        self.matches_as(answer, Compare::Whole)
+    }
+
+    pub fn matches_as(&self, answer: &Answer, compare: Compare) -> bool {
         self.code == answer.code
-            && self.stdout.matches(&answer.stdout)
+            && (compare == Compare::StatusAndStderr || self.stdout.matches(&answer.stdout))
             && self.stderr.matches(&answer.stderr)
     }
 }
@@ -281,14 +296,30 @@ impl Goldens {
         self.rows.len()
     }
 
+    /// The recorded row of `case`.
+    pub fn row(&self, case: &str) -> Option<&Row> {
+        self.rows.get(case)
+    }
+
+    /// Every recorded case, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.rows.keys().map(String::as_str)
+    }
+
     /// Compares `ours` with the recorded row of `case`. `Some(report)` is a
     /// mismatch; in bless mode a differing or missing row is rewritten
     /// instead and the answer is `None`.
     pub fn expect(&mut self, case: &str, ours: &Answer) -> Option<String> {
+        self.expect_as(case, ours, Compare::Whole)
+    }
+
+    /// [`Goldens::expect`] with a weaker comparison. Bless mode keeps a row
+    /// that matches under `compare`.
+    pub fn expect_as(&mut self, case: &str, ours: &Answer, compare: Compare) -> Option<String> {
         self.seen.insert(case.to_string());
         let fresh = Row::of(ours);
         match self.rows.get(case) {
-            Some(row) if row.matches(ours) => None,
+            Some(row) if row.matches_as(ours, compare) => None,
             known if self.mode == Mode::Bless => {
                 if known.is_some() {
                     self.changed += 1;
