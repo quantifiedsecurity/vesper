@@ -7307,3 +7307,101 @@ fn for_body_writes_of_iterated_field_and_view_places_match_rust_or_decline() {
         tally.matched
     );
 }
+
+/// Element writes `a[i] op= v` on an array place type like Rust: the
+/// bounds failure, the value's type and a compound operator's overflow.
+/// `true` sources are valid; the others must match Rust or decline.
+const ARRAY_WRITE_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f() -> u64 { let mut a = [1_u64, 2_u64]; a[0] = 5; a[1] }",
+        true,
+    ),
+    (
+        "fn f(i: u64) -> u64 eff [Fail[RuntimeError]] { let mut a = [1_u64, 2_u64]; a[i] = 5; a[0] }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut a = [1_u64, 2_u64]; let mut i: u64 = 0; while i < 2 { a[i] = i; i = wrapping_add(i, 1); } a[0] }",
+        true,
+    ),
+    (
+        "pub struct G { pub a: (u64, u64) } fn f() -> u64 { let mut g = G { a: (1, 2) }; g.a[0] = 3; g.a[1] }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut a = [1_u64, 2_u64]; a[0] = a[1]; a[0] <<= 2; a[1] }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut a = [1_u64, 2_u64]; a[1] += 5; a[1] }",
+        false,
+    ),
+    (
+        "fn f(i: u64) -> u64 { let mut a = [1_u64, 2_u64]; a[i] = 5; a[0] }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut a = [1_u64, 2_u64]; a[2] = 5; a[0] }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut a = [1_u64, 2_u64]; a[0] = true; a[0] }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let a = [1_u64, 2_u64]; a[0] = 5; a[1] }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut a = [[1_u64, 2_u64], [3_u64, 4_u64]]; a[0][1] = 9; a[1][0] }",
+        false,
+    ),
+];
+
+/// The valid sources of [`ARRAY_WRITE_SOURCES`] and how many answer Rust's rows.
+const MIN_ARRAY_WRITE_CERTIFIED: usize = 5;
+const MIN_ARRAY_WRITE_MATCHED: usize = 3;
+
+#[test]
+fn array_element_writes_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in ARRAY_WRITE_SOURCES.iter().enumerate() {
+        let name = format!("array write {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("array write sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_ARRAY_WRITE_CERTIFIED,
+        "{certified} certified"
+    );
+    assert!(
+        tally.matched >= MIN_ARRAY_WRITE_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
