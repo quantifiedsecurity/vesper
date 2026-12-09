@@ -9,7 +9,7 @@
 // `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{
-    Arg, Ck, Ex, answered_diagnostic, answered_function, ex_site, fn_index
+    Arg, Ck, Ex, answered_diagnostic, answered_function, ex_site, fn_index, place_of
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::methods::{
@@ -27,9 +27,9 @@ use self::projections::{
 use self::linear::{
     FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_PLACE, FINDING_MOVED, FINDING_NESTED_LOAN,
     FINDING_SHARED_WRITE, FailUnwind, builtin_receiver, copy_slice_iter, ex_type, iterated_place,
-    lent_iter, linear_function, linear_proof, loop_place_touched, marked, mode_at, names_inside,
-    names_method, place_root, row_spans, seq_place_iter, span_count, span_end, span_start,
-    streams_iter
+    lent_iter, linear_function, linear_proof, loop_place_touched, marked, mention_place, mode_at,
+    names_inside, names_method, paths_overlap, place_root, row_spans, seq_place_iter, span_count,
+    span_end, span_start, streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -94,9 +94,12 @@ copy struct Write {
     moved: bool
 }
 
-// A sequence name a `for` iterates in place, whose body names it.
+// A sequence place (a name or a field path) a `for` iterates, whose body
+// names its binding.
 copy struct LoopPlace {
     root: u32,
+    // The expression of the place.
+    place: u32,
     iter_start: u64,
     iter_end: u64,
     body_start: u64,
@@ -1084,9 +1087,40 @@ fn in_assign_target(in ck: Ck, idx: u32) -> bool {
     false
 }
 
-// The writes, `inout` loans and moves of a sequence in the body of the
-// `for` that iterates it (E0301 each, at the name). Other mentions must be
-// reads; a move, an assignment or a mention not known to read declines.
+// Records the sequence place `place` a `for` iterates for the findings of
+// its body, or declines: the place is a name or a field path of a
+// `ChunkSeq` or an array.
+fn push_loop_place(
+    inout ck: Ck,
+    place: u32,
+    body: Ex,
+    inout loop_places: ChunkSeq[LoopPlace]
+) -> bool {
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, place, inout path);
+    let ty = ex_type(in ck, place);
+    if root == NONE32 || ty == NONE32 {
+        return false;
+    }
+    if !is_chunk_seq(inout ck, ty) && ck.ctx.types.node(ty).kind != TyKind::Tuple {
+        return false;
+    }
+    let iter = ck.ex(place);
+    loop_places.push(LoopPlace {
+        root: root,
+        place: place,
+        iter_start: iter.start,
+        iter_end: iter.end,
+        body_start: body.start,
+        body_end: body.end
+    });
+    true
+}
+
+// The writes, `inout` loans and moves of a sequence place in the body of the
+// `for` that iterates it (E0301 each, at the place the body names). Other
+// mentions of an overlapping place must be reads; a move, an assignment or a
+// mention not known to read declines.
 fn loop_place_findings(
     inout ck: Ck,
     in place: LoopPlace,
@@ -1095,6 +1129,7 @@ fn loop_place_findings(
     inout found: ChunkSeq[FailUnwind]
 ) -> bool {
     let mut covered: ChunkSeq[Write] = ChunkSeq::new[Write]();
+    let mut moves: ChunkSeq[Write] = ChunkSeq::new[Write]();
     for i in 0..writes.len() {
         let wr = match writes.try_get(i) {
             Option::Some(x) => x,
@@ -1104,11 +1139,15 @@ fn loop_place_findings(
             continue;
         }
         if wr.moved {
-            return false;
+            moves.push(wr);
+        } else {
+            covered.push(wr);
         }
-        covered.push(wr);
     }
+    let mut iterated: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    place_of(in ck, place.place, inout iterated);
     let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut accessed: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..ck.exs.len() {
         let name = ck.ex(wrapping_u32(i));
         if name.kind != E_NAME
@@ -1118,6 +1157,22 @@ fn loop_place_findings(
             || name.end > place.body_end
         {
             continue;
+        }
+        // A disjoint field of the binding is no access of the place.
+        let mention = mention_place(in ck, wrapping_u32(i));
+        let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        place_of(in ck, mention, inout path);
+        if !paths_overlap(in path, in iterated) {
+            continue;
+        }
+        for k in 0..moves.len() {
+            let wr = match moves.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if name.start >= wr.start && name.end <= wr.end {
+                return false;
+            }
         }
         let mut write = false;
         for k in 0..covered.len() {
@@ -1130,30 +1185,31 @@ fn loop_place_findings(
             }
         }
         if write {
-            spans.push(name.start);
-            spans.push(name.end);
+            let at = ck.ex(mention);
+            spans.push(at.start);
+            spans.push(at.end);
+            accessed.push(mention);
             continue;
         }
         if in_assign_target(in ck, wrapping_u32(i)) || !marked(in borrowed, wrapping_u32(i)) {
             return false;
         }
     }
-    let mut at: u64 = 0;
-    while at < spans.len() {
-        let start = spans.try_get(at).unwrap_or(NONE64);
-        let end = spans.try_get(wrapping_add(at, 1)).unwrap_or(NONE64);
+    for k in 0..accessed.len() {
+        let start = spans.try_get(wrapping_mul(k, 2)).unwrap_or(NONE64);
+        let end = spans.try_get(wrapping_add(wrapping_mul(k, 2), 1)).unwrap_or(NONE64);
         found.push(FailUnwind {
             kind: FINDING_LOOP_PLACE,
-            effect: NONE32,
+            // The place the loop iterates; the place accessed is `name`.
+            effect: place.place,
             start: start,
             end: end,
-            name: place.root,
+            name: u32_at(in accessed, k),
             binding_start: place.iter_start,
             binding_end: place.iter_end,
             use_start: place.iter_start,
             use_end: place.iter_end
         });
-        at = wrapping_add(at, 2);
     }
     true
 }
@@ -1898,6 +1954,8 @@ pub fn maybe_ownership_error(
         } else if ex.kind == E_FOR && lent_iter(inout ck, ex.x, ex.y) {
             // The loop lends each element as an `in` view of the place.
             let body = ck.ex(ex.z);
+            // Rust lends the place to a hidden match as well, which adds a
+            // second E0301 row at a span past the source: not modelled.
             if loop_place_touched(in ck, ex.x, body.start, body.end) {
                 return OWNERSHIP_LOOP_PLACE;
             }
@@ -1908,20 +1966,11 @@ pub fn maybe_ownership_error(
         } else if ex.kind == E_FOR && copy_slice_iter(inout ck, ex.x) {
             if seq_place_iter(inout ck, ex.x) {
                 let body = ck.ex(ex.z);
-                if loop_place_touched(in ck, iterated_place(in ck, ex.x), body.start, body.end) {
-                    // A `ChunkSeq` name is classified once every write and
-                    // borrow is known; any other place declines.
-                    let iter = ck.ex(ex.x);
-                    if iter.kind != E_NAME || !is_chunk_seq(inout ck, ex_type(in ck, ex.x)) {
-                        return OWNERSHIP_LOOP_PLACE;
-                    }
-                    loop_places.push(LoopPlace {
-                        root: iter.x,
-                        iter_start: iter.start,
-                        iter_end: iter.end,
-                        body_start: body.start,
-                        body_end: body.end
-                    });
+                let place = iterated_place(in ck, ex.x);
+                if loop_place_touched(in ck, place, body.start, body.end)
+                    && !push_loop_place(inout ck, place, body, inout loop_places)
+                {
+                    return OWNERSHIP_LOOP_PLACE;
                 }
             }
             mark(inout borrowed, ex.x);

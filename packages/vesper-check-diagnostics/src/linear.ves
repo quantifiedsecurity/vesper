@@ -366,6 +366,18 @@ pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
     } else {
         iter
     };
+    // An interval view of a field path (`g.operations[a..b]`) is a slice.
+    if iter.kind == E_INDEX && iter.y != 0 && base.kind == E_FIELD {
+        let ty = ex_type(in ck, e);
+        if ty == NONE32 {
+            return false;
+        }
+        let node = ck.ctx.types.node(ty);
+        return node.kind == TyKind::Named
+            && node.name == ck.ctx.world.k.slice
+            && node.n == 1
+            && mode_at(inout ck, ck.ctx.types.arg(ty, 0), iter.start) == TyMode::Copy;
+    }
     // A field path of a binding (`g.operations`) is a place as well.
     let field = iter.kind == E_FIELD;
     if base.kind != E_NAME && !field {
@@ -432,13 +444,44 @@ pub fn seq_place_iter(inout ck: Ck, e: u32) -> bool {
     node.kind == TyKind::Tuple || node.name == ck.ctx.world.k.chunk_seq
 }
 
-// The place a `for` iterates: the receiver of a whole view, else `e`.
+// The place a `for` iterates: the receiver of a whole view or the base of an
+// interval view (`Place`'s `view_base`), else `e`.
 pub fn iterated_place(in ck: Ck, e: u32) -> u32 {
     let view = shared_view_base(in ck, e);
     if view != NONE32 {
         return view;
     }
+    let iter = ck.ex(e);
+    if iter.kind == E_INDEX && iter.y != 0 {
+        return iter.x;
+    }
     e
+}
+
+// The place a mention of a binding belongs to: the name `e` extended by the
+// field accesses around it, up to a method name (`g.ops` in `g.ops.push(1)`).
+pub fn mention_place(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    loop {
+        let parent = field_parent(in ck, at);
+        if parent == NONE32 || is_callee(in ck, parent) {
+            return at;
+        }
+        at = parent;
+    }
+    at
+}
+
+// Whether the field paths `a` and `b` of one binding overlap: one is a
+// prefix of the other.
+pub fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        if u32_at(in a, i) != u32_at(in b, i) {
+            return false;
+        }
+    }
+    true
 }
 
 // The expression whose field `x` is `e` (an `E_FIELD`), or NONE32.

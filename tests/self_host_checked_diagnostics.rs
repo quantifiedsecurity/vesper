@@ -7155,3 +7155,140 @@ fn for_body_writes_of_the_iterated_sequence_match_rust_or_decline() {
         tally.matched
     );
 }
+
+const LOOP_PLACE_PRELUDE: &str = "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 }
+fn grow(inout w: ChunkSeq[u64]) { w.push(1); }
+fn bump(inout g: G) { g.n = 1; }
+fn peek(in g: G) -> u64 { g.n }
+fn fresh() -> ChunkSeq[u64] { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); v }
+fn mk() -> G { G { ops: fresh(), n: 0 } }
+";
+
+/// A `for` over a field path, a view or an array place whose body writes,
+/// lends `inout` or moves an overlapping place is Rust's E0301 at that
+/// place; a disjoint field and reads are fine. `true` sources are valid;
+/// the others must match Rust or decline, never certify.
+const LOOP_PLACE_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops { g.n = x; t = x; } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let g = mk(); let mut t: u64 = 0; for x in g.ops { t = wrapping_add(wrapping_add(t, x), widen_u64(g.ops.len())); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let g = mk(); let mut t: u64 = 0; for x in g.ops { t = wrapping_add(x, peek(g)); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v[0..1] { t = wrapping_add(x, widen_u64(v.len())); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops[0..1] { g.n = x; t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let g = mk(); let mut t: u64 = 0; for x in g.ops.as_slice() { t = wrapping_add(x, peek(g)); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops { g.ops.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops { grow(inout g.ops); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops { g.ops = fresh(); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops { bump(inout g); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops { g.n = 1; g.ops.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v[0..1] { v.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut v = fresh(); let mut t: u64 = 0; for x in v.as_slice() { v.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops[0..1] { g.ops.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops.as_slice() { g.ops.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut a = [1_u64, 2_u64]; let mut t: u64 = 0; for x in a { a[0] = x; t = x; } t }",
+        false,
+    ),
+    (
+        "fn f(inout g: G) -> u64 { let mut t: u64 = 0; for x in g.ops { g.ops.push(x); t = x; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+];
+
+/// The valid sources of [`LOOP_PLACE_SOURCES`] and how many answer Rust's rows.
+const MIN_LOOP_PLACE_CERTIFIED: usize = 5;
+const MIN_LOOP_PLACE_MATCHED: usize = 8;
+
+#[test]
+fn for_body_writes_of_iterated_field_and_view_places_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in LOOP_PLACE_SOURCES.iter().enumerate() {
+        let source = format!("{LOOP_PLACE_PRELUDE}{body}");
+        let name = format!("loop place {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        eprintln!("{name}: {answer:?} rust {rows:?}");
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("loop place sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LOOP_PLACE_CERTIFIED,
+        "{certified} certified"
+    );
+    assert!(
+        tally.matched >= MIN_LOOP_PLACE_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
