@@ -1,7 +1,6 @@
 //! The libraries every port crate links (the `Port::new` calls of
 //! crates/*/build.rs), shared by tests/self_host_codegen_export.rs and the
-//! hybrid's export glue differential
-//! (crates/vesper-hybrid/tests/codegen_export.rs).
+//! Stage 2 port builder differential (crates/vesper-port-harness).
 use std::path::{Path, PathBuf};
 
 /// How a port's build script assembles its Vesper source.
@@ -50,34 +49,6 @@ pub const PORTS: &[Port] = &[
     ("vesper-forge", "forge", VESPER, None, B),
     ("vesper-grammar", "grammar", VESPER, None, B),
     ("vesper-highlight", "highlight", VESPER, CRATE_PORT, B),
-    (
-        "vesper-hybrid",
-        "hybrid_layout",
-        Source::Path("modules/layout"),
-        None,
-        "port/layout.rs",
-    ),
-    (
-        "vesper-hybrid",
-        "hybrid_parse",
-        Source::Path("../../packages/vesper-parse-words"),
-        None,
-        "port/parse.rs",
-    ),
-    (
-        "vesper-hybrid",
-        "hybrid_check_layout",
-        Source::Path("modules/check_layout"),
-        None,
-        "port/check_layout.rs",
-    ),
-    (
-        "vesper-hybrid",
-        "hybrid_ir_check",
-        Source::Path("modules/ir_check"),
-        None,
-        "port/ir_check.rs",
-    ),
     (
         "vesper-ignis",
         "ignis",

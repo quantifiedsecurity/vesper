@@ -1020,9 +1020,10 @@ const DECLINE_REASONS: &[&str] = &[
     "a target without .vsys support",
 ];
 
-/// The libraries Stage 2's front end must build byte-identically today, so
-/// a regression that declines more of them fails.
-const MIN_STAGE2_EXPORTS: usize = 52;
+/// The libraries Stage 2's front end must build byte-identically today (every
+/// port in `PORTS` since the hybrid's four left), so a regression that declines
+/// more of them fails.
+const MIN_STAGE2_EXPORTS: usize = 49;
 
 fn build_export_driver(dir: &Path) -> PathBuf {
     let package = dir.join("driver");

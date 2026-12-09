@@ -1,7 +1,7 @@
 //! The Stage 2 port builder, judged without the Rust compiler (S5 of #6801;
 //! it began as bootstrap switch slice 3, lane E, #2666). Every library a port
-//! crate links (tests/self_host_codegen_export/ports.rs), and every hybrid
-//! module (crates/vesper-hybrid/modules/*, slice 4d, #2902), is built by
+//! crate links (tests/self_host_codegen_export/ports.rs), and the machine
+//! encoders of packages/vesper-native-backend ([`NATIVE_BACKEND_LIBRARY`]), is built by
 //! `vesper-port-builder.wasm` under the pinned wasmtime CLI, as the harness
 //! builds it. The test compiles no Rust and runs no Rust compiler.
 //!
@@ -45,13 +45,12 @@
 //!
 //! Under Bazel the test runs in shards (`TEST_SHARD_INDEX` of
 //! `TEST_TOTAL_SHARDS`): library `i` of the list belongs to shard
-//! `i % total`, so the large hybrid modules spread over the shards. A shard
+//! `i % total`, so the large libraries spread over the shards. A shard
 //! checks every library it owns exactly as the unsharded run does. The
 //! counts that span the whole list ([`MIN_EXPORTS`], [`MIN_OBJECTS`]) are
 //! checked per shard as a share of the misses they allow; `MIN_OBJECTS` is
 //! also the size of both lists of stage2_objects.bzl, so the listed-library
-//! check of each shard covers it exactly (the hosted check skips the
-//! scheduled `hybrid_driver`, which stage2-builder-scheduled.yml checks).
+//! check of each shard covers it exactly.
 #[allow(dead_code)]
 #[path = "../../../tests/common/corpus_shard.rs"]
 mod corpus_shard;
@@ -67,18 +66,18 @@ use vesper_port_harness::stage2;
 use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend, COVERAGE_REPORT_ENV, Coverage};
 
 /// Libraries whose interface and binding must be written.
-const MIN_EXPORTS: usize = 87;
+const MIN_EXPORTS: usize = 48;
 /// Libraries whose object must be written: `STAGE2_OBJECTS` and
 /// `STAGE2_SCHEDULED_OBJECTS` together.
-const MIN_OBJECTS: usize = 87;
+const MIN_OBJECTS: usize = 50;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
 /// The older name of [`ONLY_ENV`].
 const ONLY_ENV_LEGACY: &str = "STAGE2_BUILDER_PORTS";
 /// Leaves the libraries of a comma-separated list out of the run. The
-/// hosted "Stage 2 builder differentials" check skips `hybrid_driver`, whose
-/// two builds together outgrow the hour; .github/workflows/
-/// stage2-builder-scheduled.yml runs it nightly with [`ONLY_ENV`].
+/// hosted "Stage 2 builder differentials" check skips the libraries whose two
+/// builds together outgrow the hour (none are left since `hybrid_driver` went
+/// with the hybrid, #6798).
 const SKIP_ENV: &str = "VESPER_PORT_SKIP";
 /// The `.vsys` target every library is built for (an explicit triple with
 /// no extra CPU features, so objects do not depend on the machine).
@@ -102,21 +101,14 @@ const OBJECT_NATIVE_LIB_ERROR: u64 = 2;
 /// `OBJECT_DECLINES`' trapped object step, whose reason the scratch directory
 /// holds ([`stage2::trap_message`]).
 const OBJECT_TRAPPED: u64 = stage2::OBJECT_TRAPPED;
-/// The hybrid crate, its module directory, and its committed bindings, as
-/// crates/vesper-hybrid/build.rs's `modules()` and tools/bazel/vesper_hybrid.bzl
-/// name them (library `hybrid_<dir>`).
-const HYBRID_CRATE: &str = "vesper-hybrid";
-const HYBRID_MODULES: &str = "modules";
-const HYBRID_BINDINGS: &str = "port";
-const HYBRID_PREFIX: &str = "hybrid_";
-/// The hybrid modules that live in packages (crates/vesper-hybrid/build.rs's
-/// EXTERNAL_MODULES, #6811): module name and package directory, relative to
-/// the hybrid crate. Their bindings are `port/<name>.rs` like the others.
-const HYBRID_EXTERNAL_MODULES: &[(&str, &str)] = &[
-    ("native_backend", "../../packages/vesper-native-backend"),
-    ("parse", "../../packages/vesper-parse-words"),
-];
-const MANIFEST: &str = "Loom.toml";
+/// The one library that is not a port crate's: the machine encoders
+/// (packages/vesper-native-backend) that crates/vesper-native-encoder-tests
+/// links, with its committed binding. The name keeps the `hybrid_` prefix of
+/// the hybrid modules it was built as (the binding's symbols carry it, #6798).
+const NATIVE_BACKEND_CRATE: &str = "vesper-native-encoder-tests";
+const NATIVE_BACKEND_LIBRARY: &str = "hybrid_native_backend";
+const NATIVE_BACKEND_PACKAGE: &str = "../../packages/vesper-native-backend";
+const NATIVE_BACKEND_BINDING: &str = "src/binding.rs";
 /// Why @vesper/port-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
     "",
@@ -169,40 +161,16 @@ fn repo() -> PathBuf {
     panic!("no repository root above the test")
 }
 
-/// Every library a port crate links, then each hybrid module that
-/// [`PORTS`] does not list (in directory order).
-fn all_ports(repo: &Path) -> Vec<Port> {
+/// Every library a port crate links, then the native backend's.
+fn all_ports(_repo: &Path) -> Vec<Port> {
     let mut all: Vec<Port> = PORTS.to_vec();
-    let modules = repo.join("crates").join(HYBRID_CRATE).join(HYBRID_MODULES);
-    let mut dirs: Vec<String> = std::fs::read_dir(&modules)
-        .unwrap_or_else(|e| panic!("{}: {e}", modules.display()))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().join(MANIFEST).exists())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    dirs.sort();
-    let mut modules: Vec<(String, String)> = dirs
-        .into_iter()
-        .map(|dir| (dir.clone(), format!("{HYBRID_MODULES}/{dir}")))
-        .collect();
-    modules.extend(
-        HYBRID_EXTERNAL_MODULES
-            .iter()
-            .map(|(name, package)| (name.to_string(), package.to_string())),
-    );
-    modules.sort();
-    for (dir, package) in modules {
-        let library = format!("{HYBRID_PREFIX}{dir}");
-        if all.iter().any(|p| p.1 == library) {
-            continue;
-        }
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    if !all.iter().any(|p| p.1 == NATIVE_BACKEND_LIBRARY) {
         all.push((
-            HYBRID_CRATE,
-            leak(library),
-            ports::Source::Path(leak(package)),
+            NATIVE_BACKEND_CRATE,
+            NATIVE_BACKEND_LIBRARY,
+            ports::Source::Path(NATIVE_BACKEND_PACKAGE),
             None,
-            leak(format!("{HYBRID_BINDINGS}/{dir}.rs")),
+            NATIVE_BACKEND_BINDING,
         ));
     }
     all
@@ -767,7 +735,7 @@ fn precompiled_builder_builds_a_listed_port() {
 }
 
 /// Every library tools/bazel/vesper_port.bzl builds with the builder by
-/// default is a port library or a hybrid module, so a typo cannot leave a
+/// default is a port library or the native backend, so a typo cannot leave a
 /// port on Rust.
 #[test]
 fn default_objects_are_port_libraries() {

@@ -134,15 +134,6 @@ def _required_check_names_and_events_are_preserved(h):
     _equal(backup["with"]["ref"], "${{ github.workflow_sha }}")
     for path in ["/scripts/windows/", "/scripts/native-example-cases.txt", "/scripts/port-abi-plan.json"]:
         _contains(path, backup["with"]["sparse-checkout"].splitlines())
-    hybrid = h.workflow("hybrid.yml")["jobs"]["hybrid"]
-    hybrid_step = _first([s for s in hybrid["steps"]
-                       if s.get("name") == "The CLI suites on the hybrid (Windows)"])
-    _equal(hybrid_step["shell"], "pwsh")
-    _equal(hybrid_step["run"], "./scripts/windows/test-hybrid-cli.ps1")
-    _equal({row["os"]: row["compiler"] for row in hybrid["strategy"]["matrix"]["include"]},
-                     {"ubuntu-latest": "vesper", "macos-latest": "vesper", "windows-latest": "vesper.exe"})
-    for variable in ("VESPER_PORT_COMPILER", "VESPER_DEFAULT_COMPILER"):
-        _equal(hybrid["env"][variable], "${{ github.workspace }}/target/debug/${{ matrix.compiler }}")
     _contains("--test platform", mac_commands)
     _contains("--test windows_platform", windows_commands)
     _contains("--test windows", windows_commands)
@@ -346,7 +337,7 @@ def _plan_failure_fails_required_jobs(h):
     _equal(compiler_gate["if"], "needs.ports-compiler.result != 'success'")
 
 def _main_runs_of_pr_skipped_jobs_are_never_cancelled(h):
-    # Ports and hybrid run only on main, so a later merge must not cancel
+    # Ports run only on main, so a later merge must not cancel
     # the run that would catch a regression (#1479).
     cancel = h.platforms["concurrency"]["cancel-in-progress"]
     _absent("'push'", cancel)
@@ -356,9 +347,6 @@ def _main_runs_of_pr_skipped_jobs_are_never_cancelled(h):
     group = h.platforms["concurrency"]["group"]
     _contains(cancel.removeprefix("${{ ").removesuffix(" }}") + " && github.ref", group)
     _contains("'main'", group)
-    hybrid = h.workflow("hybrid.yml")["concurrency"]
-    _equal(hybrid["cancel-in-progress"], False)
-    _contains("'main'", hybrid["group"])
 
 def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
     # The gate runs inside the jobs it guards, not as a job of its own
@@ -449,9 +437,6 @@ def _linux_check_budgets_fit_a_github_runner(h):
     stage2 = command("Stage 2 builder differentials")
     _contains("--build_tests_only", stage2)
     _contains("--test_tag_filters=stage2_builder,-lean_replay", stage2)
-    # hybrid_driver's Rust and Stage 2 builds take an hour together, so the
-    # check skips it and stage2-builder-scheduled.yml runs it nightly.
-    _contains("--test_env=VESPER_PORT_SKIP=hybrid_driver", stage2)
     # The Stage 2 gate, seed_runner and stage2_executable were the tail that
     # took "Test all targets" past the hour on 2026-12-06; they take three runners.
     gate = command("Stage 2 gate tests")
@@ -653,34 +638,7 @@ def _completion_rules(h):
         _equal(h.run(run.split(), env) == 0, expected, "Completion after skipped native jobs")
         _equal(h.ctx.std.fs.exists(output), expected)
 
-# Divergent rebuilds per Hybrid compiler divergent job (#2174).
-_HYBRID_REBUILDS_PER_GROUP = 3
-
-# Every nth corpus input the macOS and Windows hybrid jobs check (#2395).
-_HYBRID_HOST_SAMPLE = 8
-
-def _hybrid_and_ports_skip_pull_requests(h):
-    hybrid = h.workflow("hybrid.yml")
-    _absent("pull_request", hybrid["on"])
-    for event in ["push", "schedule", "workflow_dispatch"]:
-        _contains(event, hybrid["on"])
-    include = hybrid["jobs"]["hybrid"]["strategy"]["matrix"]["include"]
-    # The divergent rebuilds run in four Linux jobs of their own, three
-    # rebuilds each (#2147, #2174).
-    _equal([row["os"] for row in include if not row.get("divergent")], ["ubuntu-latest", "macos-latest", "windows-latest"])
-    # Linux sweeps the whole corpus; macOS and Windows sample it (#2395).
-    _equal({row["os"]: row.get("sample") for row in include if not row.get("divergent")},
-           {"ubuntu-latest": None, "macos-latest": _HYBRID_HOST_SAMPLE, "windows-latest": _HYBRID_HOST_SAMPLE})
-    groups = [row["divergent"] for row in include if row.get("divergent")]
-    _equal(groups, list(range(1, len(groups) + 1)))
-    _equal([row["os"] for row in include if row.get("divergent")], ["ubuntu-latest"] * len(groups))
-    hybrid_steps = hybrid["jobs"]["hybrid"]["steps"]
-    divergent = [step for step in hybrid_steps if " catches a divergent " in step.get("name", "")]
-    _equal(len(divergent), len(groups) * _HYBRID_REBUILDS_PER_GROUP)
-    for index, step in enumerate(divergent):
-        _equal(step.get("if"), "${{ matrix.divergent == %d }}" % (index // _HYBRID_REBUILDS_PER_GROUP + 1))
-    _equal(_first([step for step in hybrid_steps if step.get("name") == "Build and test the hybrid compiler"])["if"],
-           "${{ !matrix.divergent }}")
+def _ports_skip_pull_requests(h):
     step = _ids(h.platforms["jobs"]["plan"]["steps"])["ports"]
     output = scratch_dir(h.ctx, "vesper-workflow-ports-") + "/outputs"
     env = {"PULL_REQUEST": "1311", "GITHUB_OUTPUT": output, "REQUESTED_PROFILE": "pr", "EVENT": "workflow_dispatch", "BASE_SHA": ""}
@@ -834,7 +792,7 @@ def _run(ctx):
         _port_harness_runs_once_on_linux,
         _plan_failure_fails_required_jobs,
         _completion_rules,
-        _hybrid_and_ports_skip_pull_requests,
+        _ports_skip_pull_requests,
         _main_runs_of_pr_skipped_jobs_are_never_cancelled,
         _merge_gate_is_the_first_step_of_every_pull_request_job,
         _anvil_workflow_requires_live_oci,

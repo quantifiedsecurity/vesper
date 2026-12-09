@@ -3,8 +3,8 @@
 //! `@vesper/native-backend` (packages/vesper-native-backend, #6811), built as
 //! library `hybrid_native_backend`.
 //! Bazel builds the object with `vesper_port_object` and passes it in
-//! `VESPER_PORT_OBJECT`. The binding the tests include is checked by the
-//! hybrid's build script, so none is checked here.
+//! `VESPER_PORT_OBJECT`. The committed binding (src/binding.rs) is not
+//! checked against the object here.
 use vesper_port_harness::Port;
 
 /// The library the encoder's exported symbols are named after.

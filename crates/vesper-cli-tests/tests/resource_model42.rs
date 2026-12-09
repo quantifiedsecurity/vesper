@@ -865,7 +865,6 @@ impl Fixture {
         assert!(!roots.is_empty() && roots.len() <= 128);
         let mut command = Command::new(&self.vesper);
         command.env_clear();
-        support::shipped_swaps(&mut command, &self.vesper);
         command
             .current_dir(&self.root)
             .args(["proof-audit", module, "--root"])

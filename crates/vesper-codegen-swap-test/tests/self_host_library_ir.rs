@@ -20,8 +20,8 @@
 //!   pilot's `Box` libraries (kit, widen), built optimized and unoptimized;
 //!   the first lowering is recorded by an
 //!   `export_plans` hook during `compile_source`.
-//! - `port_package_programs_match_rust`: the first lowering of the hybrid's
-//!   port libraries (crates/vesper-hybrid/modules), every
+//! - `port_package_programs_match_rust`: the first lowering of the port
+//!   libraries that live in packages ([`PORT_PACKAGES`]), every
 //!   `LIBRARY_IR_MODULE_STEP`-th one (default [`DEFAULT_MODULE_STEP`]).
 #[path = "../../../tests/common/check_harness.rs"]
 mod check_harness;
@@ -48,21 +48,14 @@ use vesper::ir_inline::Budget;
 use vesper::native::export::{LibraryOptions, LibraryStage, compile_source, library_program};
 
 const PACKAGE: &str = "packages/vesper-library-ir";
-/// The port libraries of the hybrid build.
-const MODULES: &str = "crates/vesper-hybrid/modules";
-/// The port libraries that live in packages (crates/vesper-hybrid/build.rs
-/// EXTERNAL_MODULES, #6811).
-const EXTERNAL_MODULES: &[&str] = &[
+/// The port libraries that live in packages (the encoders and the parse
+/// stream the hybrid's modules wrapped; the hybrid itself is gone, #6798).
+const PORT_PACKAGES: &[&str] = &[
     "packages/vesper-native-backend",
     "packages/vesper-parse-words",
 ];
-/// Port libraries the test cannot check, and why.
-const UNCHECKED_MODULES: &[(&str, &str)] = &[(
-    "driver",
-    "binds Ffi[HybridDriver], which only the hybrid's host provides",
-)];
 /// Every how-many-th port library the default run covers.
-const DEFAULT_MODULE_STEP: usize = 4;
+const DEFAULT_MODULE_STEP: usize = 1;
 /// The target the fixtures build for (as tests/self_host_native_lib.rs).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 /// The calls task flags of a library's first root and of its other roots
@@ -792,27 +785,11 @@ fn checked_world(dir: &str) -> Result<World, String> {
 #[test]
 fn port_package_programs_match_rust() {
     entry();
-    let mut dirs: Vec<String> = std::fs::read_dir(check_harness::repo().join(MODULES))
-        .expect("read the port libraries")
-        .filter_map(|e| {
-            let e = e.ok()?;
-            e.path()
-                .join("Loom.toml")
-                .is_file()
-                .then(|| format!("{MODULES}/{}", e.file_name().to_string_lossy()))
-        })
-        .collect();
-    dirs.extend(EXTERNAL_MODULES.iter().map(|dir| dir.to_string()));
+    let mut dirs: Vec<String> = PORT_PACKAGES.iter().map(|dir| dir.to_string()).collect();
     dirs.sort();
     let mut total = Tally::default();
     let mut covered = 0;
     for dir in dirs.iter().step_by(module_step()) {
-        if UNCHECKED_MODULES
-            .iter()
-            .any(|(m, _)| dir.ends_with(&format!("/{m}")))
-        {
-            continue;
-        }
         let world = match checked_world(dir) {
             Ok(w) => w,
             Err(e) => {

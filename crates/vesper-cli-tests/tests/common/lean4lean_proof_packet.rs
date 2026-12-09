@@ -1655,8 +1655,6 @@ impl Fixture {
             .arg(&self.lean)
             .args(["--timeout", "300", "--json"]);
         windows_environment(&mut command);
-        // The cleared environment drops the hybrid's swap set.
-        crate::support::shipped_swaps(&mut command, &self.vesper);
         for root in roots {
             command.args(["--theorem", root]);
         }

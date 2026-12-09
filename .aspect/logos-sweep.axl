@@ -111,7 +111,25 @@ _SHARED_PROOFS = {
     "generator_captured_callback": "generator_residual_callback",
 }
 
-def _extract(ctx, repository, compiler, destination):
+# The fixtures whose Lean the Stage 2 `vesper` still declines, each with the
+# issue that closes it (#6944). The list only shrinks: a fixture that answers
+# must leave it, and any other fixture that declines fails the sweep.
+_UNANSWERED = {
+    "linear_generator": "#6972",
+    "owned_effect_branch": "#6972",
+    "owned_effect_nested": "#6972",
+    "owned_effect_trace": "#6972",
+    "generator_captured_callback": "#6973",
+    "generator_residual_callback": "#6973",
+    "generator_residual_helper": "#6974",
+}
+_NOT_YET = "not yet in the Rust-free vesper"
+
+def _emit_lean(ctx, cwd, compiler, source):
+    child = _command(ctx, cwd, [compiler, "emit", source, "--emit", "lean"], {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
+    return struct(code = exit_code(child.status), stdout = child.stdout, stderr = child.stderr)
+
+def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
     ctx.std.fs.create_dir_all(package)
@@ -124,7 +142,13 @@ def _extract(ctx, repository, compiler, destination):
         proofs = fixtures + "/" + proof_name + ".proofs.lean"
         if not ctx.std.fs.exists(proofs) or not ctx.std.fs.metadata(proofs).is_file:
             continue
-        extracted = _run(ctx, repository, [compiler, "emit", path + ".ves", "--emit", "lean"])
+        answer = _emit_lean(ctx, repository, compiler, path + ".ves")
+        if name in unanswered:
+            _require(answer.code and _NOT_YET in answer.stderr, "%s now answers `emit --emit lean`: remove it from _UNANSWERED (%s)" % (name, unanswered[name]))
+            _log(ctx, "skipping %s: Stage 2 does not emit its Lean yet (%s)" % (name, unanswered[name]))
+            continue
+        _checked(answer, answer.code, "vesper")
+        extracted = answer.stdout
         module = "".join([part[:1].upper() + part[1:].lower() for part in name.split("_")])
         parts = [extracted]
         if ticket:
@@ -454,13 +478,15 @@ def _test_extract(ctx):
     # A fixture without proofs is skipped before the compiler runs.
     ctx.std.fs.write(fixtures + "/unproved.ves", source)
     # `echo` stands in for the compiler: its Lean output is its arguments.
-    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted")
+    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {})
     _require(sorted(modules.keys()) == [BOUNDS_MODEL, "VesperExtracted.OwnedEffectTrace"], "only proved fixtures and the bounds model are extracted")
     bounds = ctx.std.fs.read_to_string(repository + "/extracted/" + BOUNDS_MODEL + ".lean")
     _require(repository + "/" + BOUNDS_SOURCE in bounds, "the bounds model comes from the production source")
     module = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/OwnedEffectTrace.lean")
     for fragment in ["def ownedInput : String := " + json.encode(source), "-- proofs", "-- abort proofs"]:
         _require(fragment in module, "ticket module is missing " + fragment)
+    # A fixture on the unanswered list that now answers must leave the list.
+    _test_error(_extract, "now answers", ctx, repository, "/bin/echo", repository + "/listed", {_TICKET_FIXTURE: "#0"})
 
 def _test(ctx):
     graph = {

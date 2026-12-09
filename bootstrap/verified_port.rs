@@ -1,6 +1,6 @@
 //! Stage 1's safe adapter for the native @vesper/verified-codegen export.
 
-#[path = "../crates/vesper-hybrid/port/verified_codegen.rs"]
+#[path = "../bootstrap/verified_codegen_binding.rs"]
 mod binding;
 #[path = "../tests/common/check_words.rs"]
 mod check_words;

@@ -86,11 +86,7 @@ pub struct Case {
 /// 14 GB, more than a 15 GB cloud session has. Adding
 /// `packages/vesper-tempest` (#3031) moved them onto overlapping workers.
 /// Remove an entry once the Rust checker accepts that package.
-const RUST_CHECKER_REJECTS: &[&str] = &[
-    "crates/vesper-hybrid/modules/driver",
-    "packages/vesper-cli",
-    "packages/vesper-driver-passes",
-];
+const RUST_CHECKER_REJECTS: &[&str] = &["packages/vesper-cli", "packages/vesper-driver-passes"];
 
 /// The corpus files and package directories, in path order.
 fn corpus_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
