@@ -4,12 +4,14 @@
 // when it may break one, so the front end answers "post-checks" only for
 // a world these rules accept.
 
-use @vesper/ast::{AdtNode, Ast, FieldNode, FnNode, ParamNode, VariantNode, list_at, list_len, none};
+use @vesper/ast::{
+    AdtNode, Ast, FieldNode, FnNode, ParamNode, VariantNode, expr_at, list_at, list_len, none
+};
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{Ck};
 use self::unknown_types::{
     FINDING_REGION_ARITY, FINDING_REGION_LABEL, FINDING_UNKNOWN_EFFECT, FINDING_UNREAD, TypeFinding,
-    effect_decl_node, fn_node, is_effect_op, row_names, type_names
+    annotated_lets, effect_decl_node, fn_node, is_effect_op, row_names, stmt_node, type_names
 };
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD};
 use @vesper/check-data::types::{TyMode};
@@ -179,7 +181,11 @@ pub copy struct DeclRow {
     // The start of the function whose check writes the row, or NO_OWNER: a
     // function's rows come at its place in the order the functions are
     // checked.
-    owner: u64
+    owner: u64,
+    // A row of a `let` annotation in the function's body: its span is the
+    // value's, and it comes where core typing checked the annotation
+    // (`AnnotMark`), not at the start of the function.
+    body: bool
 }
 
 fn row(kind: u8, start: u64, end: u64) -> DeclRow {
@@ -192,7 +198,8 @@ fn row(kind: u8, start: u64, end: u64) -> DeclRow {
         to: 0,
         other: none(),
         count: 0,
-        owner: NO_OWNER
+        owner: NO_OWNER,
+        body: false
     }
 }
 
@@ -489,6 +496,24 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
                 return Option::None;
             }
             push_unknown(in names, widen_u64(f.start), widen_u64(f.end), inout found);
+        }
+        if types && !operation {
+            let lets = annotated_lets(in a, f);
+            for l in 0..lets.len() {
+                let st = stmt_node(in a, lets.try_get(l).unwrap_or(0));
+                let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+                if !type_names(in a, in ck, st.ty, f.generics, inout names) {
+                    return Option::None;
+                }
+                let value = expr_at(in a, st.value);
+                let before = found.len();
+                push_unknown(in names, widen_u64(value.start), widen_u64(value.end), inout found);
+                for r in before..found.len() {
+                    let mut site = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
+                    site.body = true;
+                    let _ = found.try_set(r, site);
+                }
+            }
         }
         for r in 0..found.len() {
             let mut owned = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));

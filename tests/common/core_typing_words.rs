@@ -1049,6 +1049,10 @@ pub fn rust_calls(w: &World, checked: &[(usize, usize)]) -> Vec<CallRow> {
 /// (`U effect`, unhandled.ves).
 pub const UNHANDLED_ROW: &str = "U";
 
+/// Where a `let` with a written annotation is typed (`A start end`, the
+/// value's span, report.ves): the place its annotation's rows go.
+pub const ANNOTATION_ROW: &str = "A";
+
 /// Vesper's text: `F start end` then `T start end type` rows in insertion
 /// order (a later row for a span replaces an earlier one, as
 /// `types.insert` does), `S start end` for a skipped function and `D code
@@ -1090,9 +1094,9 @@ pub fn vesper_types(text: &str) -> (String, Vec<(usize, usize)>, usize) {
             // effects (`vesper_handler_effects`), its failing operations
             // (`vesper_failure_ops`), a diagnostic's related labels and
             // help (report.ves), and an effect requirement left to Rust
-            // (unhandled.ves).
+            // (unhandled.ves), and where an annotated `let` is typed.
             "R" | "H" | CALL_ROW | PARTIAL_ROW | OVERFLOW_ROW | RELATED_ROW | HELP_ROW
-            | UNHANDLED_ROW => {}
+            | UNHANDLED_ROW | ANNOTATION_ROW => {}
             _ => panic!("unexpected line {line}"),
         }
     }

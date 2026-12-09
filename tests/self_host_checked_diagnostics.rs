@@ -2505,12 +2505,27 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
         true,
     ),
     // The name is also written at a site the declared types do not model.
-    ("fn main() { let x: Absent = 1; }", false),
+    ("fn main() { let x: Absent = 1; }", true),
+    // Rows of `let` annotations come where the body is typed.
+    ("fn main() { let x: Absent = 1; let y: Missing = 2; }", true),
+    (
+        "fn f(a: Gone) -> i64 { let x: Absent = 1; let y: u64 = 2; 0 } fn g(b: Gone2) { let z: Absent2 = 3; }",
+        true,
+    ),
+    (
+        "fn f[T](a: T) -> i64 { let x: T = a; let y: Absent = 3; 0 }",
+        true,
+    ),
     ("fn main() { let f = |q: Absent| 1; }", false),
     ("fn main() -> i64 { let x = Absent { a: 1 }; 0 }", false),
-    ("fn main(y: Absent) -> i64 { let z: Absent = y; 0 }", false),
+    ("fn main(y: Absent) -> i64 { let z: Absent = y; 0 }", true),
     // A generic of another declaration, a wrong arity or shape.
-    ("fn id[T](x: T) -> T { x } fn main(y: T) {}", false),
+    ("fn id[T](x: T) -> T { x } fn main(y: T) {}", true),
+    // A generic name a body error leaves outside its declaration (`T` is also
+    // the generic of the builtin `Option`), and one declared by another item.
+    ("fn bad(in x: T) -> u64 { true }", true),
+    ("enum O[T] { S(T) } fn bad(in x: T) -> u64 { true }", true),
+    ("fn bad(in x: Option[T]) -> u64 { true }", true),
     ("fn main(x: ChunkSeq[Absent, i64]) {}", false),
     ("fn main(x: i64[u8]) {}", false),
     ("fn main(x: Vec[u8, 3]) {}", false),
@@ -2525,7 +2540,7 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
 ];
 
 /// The least of [`UNKNOWN_TYPE_SOURCES`] the chain answers.
-const MIN_UNKNOWN_TYPE_ANSWERED: usize = 14;
+const MIN_UNKNOWN_TYPE_ANSWERED: usize = 27;
 
 #[test]
 fn unknown_type_rows_match_rust_or_decline() {

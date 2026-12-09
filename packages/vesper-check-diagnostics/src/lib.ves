@@ -155,6 +155,8 @@ const ROW_HELP: u8 = 78;
 const ROW_SKIPPED: u8 = 83;
 // `F start end`: a checked function's rows follow.
 const ROW_FUNCTION: u8 = 70;
+// `A start end`: a `let` annotation is checked here (`AnnotMark`).
+const ROW_ANNOTATION: u8 = 65;
 const ROW_UNHANDLED: u8 = 85;
 
 // The dump lines of check-collect (`diag CODE start..end message | help`).
@@ -356,11 +358,22 @@ copy struct FnMark {
     at: u64
 }
 
+// Where core typing checked a `let` annotation: the span of the value (the key
+// of the rows `Checker::valid_type` writes there), the index of the first row
+// after it, and the function (an index of `Diags::marks`) it belongs to.
+copy struct AnnotMark {
+    start: u64,
+    end: u64,
+    at: u64,
+    function: u64
+}
+
 struct Diags {
     text: ChunkSeq[u8],
     rows: ChunkSeq[Diag],
     rels: ChunkSeq[Rel],
     marks: ChunkSeq[FnMark],
+    annots: ChunkSeq[AnnotMark],
     // A core typing row whose message is not ported yet.
     unported: bool,
     // A `U` row: an effect requirement core typing did not follow.
@@ -390,6 +403,7 @@ fn diags_new() -> Diags {
         rows: ChunkSeq::new[Diag](),
         rels: ChunkSeq::new[Rel](),
         marks: ChunkSeq::new[FnMark](),
+        annots: ChunkSeq::new[AnnotMark](),
         unported: false,
         unhandled: false,
         dyn_forwards: ChunkSeq::new[u64](),
@@ -694,6 +708,19 @@ fn typing_rows(in text: Slice[u8], source_len: u64, inout d: Diags) -> bool {
             let (start, past_start) = number_at(in text, body);
             let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
             d.marks.push(FnMark { start: start, end: end, at: d.rows.len() });
+        } else if tag == ROW_ANNOTATION {
+            if open {
+                d.rows.push(pending);
+                open = false;
+            }
+            let (start, past_start) = number_at(in text, body);
+            let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            d.annots.push(AnnotMark {
+                start: start,
+                end: end,
+                at: d.rows.len(),
+                function: d.marks.len()
+            });
         } else if tag == ROW_UNHANDLED {
             d.unhandled = true;
         } else if tag == ROW_DIAGNOSTIC {
@@ -1896,7 +1923,8 @@ fn no_decl_row() -> DeclRow {
         to: 0,
         other: none(),
         count: 0,
-        owner: NO_OWNER
+        owner: NO_OWNER,
+        body: false
     }
 }
 
@@ -2051,7 +2079,7 @@ fn assemble_rows(
         let mut group: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
         for i in 0..found.len() {
             let row = found.try_get(i).unwrap_or(no_decl_row());
-            if row.owner == mark.start {
+            if row.owner == mark.start && !row.body {
                 group.push(declaration_diag(inout d, in a, row));
                 placed = wrapping_add(placed, 1);
             }
@@ -2061,8 +2089,30 @@ fn assemble_rows(
         } else {
             d.rows.len()
         };
-        for i in mark.at..until {
-            group.push(d.rows.try_get(i).unwrap_or(no_diag()));
+        // The rows of a `let` annotation come where core typing checked it.
+        for i in mark.at..wrapping_add(until, 1) {
+            for k in 0..d.annots.len() {
+                let site = d.annots
+                    .try_get(k)
+                    .unwrap_or(AnnotMark { start: 0, end: 0, at: 0, function: 0 });
+                if site.function != wrapping_add(m, 1) || site.at != i {
+                    continue;
+                }
+                for r in 0..found.len() {
+                    let row = found.try_get(r).unwrap_or(no_decl_row());
+                    if row.body
+                        && row.owner == mark.start
+                        && row.start == site.start
+                        && row.end == site.end
+                    {
+                        group.push(declaration_diag(inout d, in a, row));
+                        placed = wrapping_add(placed, 1);
+                    }
+                }
+            }
+            if i < until {
+                group.push(d.rows.try_get(i).unwrap_or(no_diag()));
+            }
         }
         for u in 0..closing.len() {
             let unwind = match closing.try_get(u) {
@@ -3324,7 +3374,7 @@ fn checked_typed(
             unscoped_generic(inout ck, in source, scan_len, in a, in a, in explained)
         };
         // A region label the declared sites alone spell is E0797 there.
-        if unscoped && clean && !type_rows {
+        if unscoped && !type_rows {
             match unknown_names(in source, in a, inout ck) {
                 Option::Some(names) => {
                     explained = names;
@@ -3386,7 +3436,7 @@ fn checked_typed(
             Option::Some(rows) => {
                 // A clean world's declaration check may find nothing; the ownership
                 // proof's rows then stand alone, but not beside declaration rows.
-                if (rows.len() == 0 && !clean) || (clean && rows.len() != 0 && unwinds.len() != 0) {
+                if rows.len() == 0 && !clean {
                     return reason_text(in REASON_DECLARATION);
                 }
                 found = rows;
@@ -3420,11 +3470,7 @@ fn checked_typed(
     }
     if found.len() != 0 {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
-        let proof = if clean {
-            no_unwinds
-        } else {
-            copy_unwinds(in unwinds)
-        };
+        let proof = copy_unwinds(in unwinds);
         if !assemble_rows(inout d, in a, in ck, in found, in proof, collect_end) {
             return reason_text(
                 in if found.len() != 0 {
@@ -3434,7 +3480,7 @@ fn checked_typed(
                 }
             );
         }
-        placed_unwinds = !clean;
+        placed_unwinds = true;
     }
     if clean {
         // The trace rules run only under the built-in Beacon prelude; a

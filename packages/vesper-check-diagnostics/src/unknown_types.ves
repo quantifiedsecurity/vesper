@@ -15,14 +15,15 @@
 
 use @vesper/ast::{
     Ast, EffectNode, EffectsNode, FnNode, FieldNode, GenericNode, ParamNode, TypeNode, VariantNode,
-    AdtNode, EffectDeclNode, FUNCTION_PARAM_TYPE, FUNCTION_PARAM_WORDS, TYPE_FUNCTION, TYPE_NAMED,
-    TYPE_ROW, TYPE_TUPLE, list_at, list_len, none
+    AdtNode, EffectDeclNode, FUNCTION_PARAM_TYPE, FUNCTION_PARAM_WORDS, StmtNode, TYPE_FUNCTION,
+    TYPE_NAMED, TYPE_ROW, TYPE_TUPLE, expr_at, list_at, list_len, none
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{Ck, effect_decl, is_capability_effect};
 use @vesper/check-core-typing::regions::{region_declared};
 use @vesper/check-data::world::{constructor};
 use @vesper-std/arena::{idx_from_raw};
+use self::scopes::{type_uses_outside};
 
 const NONE32: u32 = 4294967295;
 // `World::lookup` of a name that no ADT holds.
@@ -500,6 +501,38 @@ pub fn is_effect_op(in a: Ast, index: u64) -> bool {
     false
 }
 
+// `Statement::Let` and the written-out `Type::Infer` of an unannotated `let`.
+const STMT_LET: u8 = 1;
+const TYPE_INFER: u8 = 5;
+
+// The `let` statements of `f`'s body that write a type annotation (the sites
+// `Checker::valid_type` checks at the value), as indices of `Ast::stmts`.
+pub fn annotated_lets(in a: Ast, f: FnNode) -> ChunkSeq[u32] {
+    let mut lets = ChunkSeq::new[u32]();
+    for i in 0..a.stmts.len() {
+        let st = match a.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
+        };
+        if st.kind != STMT_LET || type_at(in a, st.ty).kind == TYPE_INFER {
+            continue;
+        }
+        let value = expr_at(in a, st.value);
+        if value.start >= f.start && value.end <= f.end {
+            lets.push(wrapping_u32(i));
+        }
+    }
+    lets
+}
+
+// The statement `i` of `Ast::stmts`.
+pub fn stmt_node(in a: Ast, i: u32) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](i),
+        StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true }
+    )
+}
+
 // The names of every declared type site of the module, in visit order, and
 // whether every site is walkable.
 fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
@@ -530,6 +563,14 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
         }
         if !signature_names(in a, in ck, fn_node(in a, wrapping_u32(i)), inout found) {
             return false;
+        }
+        let f = fn_node(in a, wrapping_u32(i));
+        let lets = annotated_lets(in a, f);
+        for l in 0..lets.len() {
+            let st = stmt_node(in a, lets.try_get(l).unwrap_or(0));
+            if !type_names(in a, in ck, st.ty, f.generics, inout found) {
+                return false;
+            }
         }
     }
     true
@@ -727,7 +768,7 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
             return Option::None;
         }
         // Each visit is one occurrence the source spells.
-        if word_count(in bytes, in text.as_bytes()) != visits {
+        if type_uses_outside(in a, in bytes, in text.as_bytes(), sym) != visits {
             return Option::None;
         }
         // Interned: a label the checker never met is still the name the
