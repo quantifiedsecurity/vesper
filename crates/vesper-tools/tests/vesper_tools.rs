@@ -1578,3 +1578,583 @@ fn vesper_tools_match_their_rust_twins() {
     let _ = fs::remove_dir_all(&dir);
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+/// The replay tool reads `.vchrono` bundles, which a table of constant bytes
+/// cannot hold: this test makes them with `vesper_chrono`, then runs the Rust
+/// and the Vesper `replay` over the same files and arguments.
+mod replay {
+    use super::*;
+    use vesper_chrono::{
+        Bundle, BundleKey, BundleLimits, FieldRule, FlightRecorder, HopKind, RecorderConfig,
+        RedactionPolicy,
+    };
+
+    const KEY: [u8; 32] = [7; 32];
+    const OTHER_KEY: [u8; 32] = [9; 32];
+    const KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+    const OTHER_KEY_HEX: &str = "0909090909090909090909090909090909090909090909090909090909090909";
+    const PLACE: u64 = 0xab;
+    const MAC_BYTES: usize = 32;
+    const MAGIC_BYTES: usize = 8;
+    const SECRET: &[u8] = b"hunter2-secret";
+    /// How many of the cases succeed and fail in the Rust tool, at least.
+    const MIN_OK_CASES: usize = 40;
+    const MIN_FAILED_CASES: usize = 60;
+    /// Bytes of one wire header of a record.
+    const HEADER_BYTES: usize = 32;
+    /// Offsets in the body, after the magic: version, flags, metadata length.
+    const VERSION_AT: usize = 8;
+    const FLAGS_AT: usize = 12;
+    const METADATA_LEN_AT: usize = 16;
+
+    fn key() -> BundleKey {
+        BundleKey::new(KEY)
+    }
+
+    fn recorder() -> FlightRecorder {
+        FlightRecorder::new(RecorderConfig::small()).unwrap()
+    }
+
+    fn export(rec: &FlightRecorder, policy: &RedactionPolicy, metadata: &[u8]) -> Vec<u8> {
+        Bundle::export(rec, policy, metadata, &key()).unwrap()
+    }
+
+    fn plain() -> Vec<u8> {
+        let mut rec = recorder();
+        rec.record_effect(0, 10, 1, 2, b"first").unwrap();
+        rec.record_effect(1, 20, 3, 4, b"").unwrap();
+        rec.record_effect(300, 20, 0x7fff, 0, b"third payload")
+            .unwrap();
+        export(&rec, &RedactionPolicy::new(), b"meta")
+    }
+
+    fn lineage(finish: Option<HopKind>) -> Vec<u8> {
+        let mut rec = recorder();
+        let txn = rec.mint_obligation(0, 1, 10, None).unwrap();
+        rec.record_inout_write(0, 2, PLACE, 5).unwrap();
+        rec.record_obligation_hop(0, 3, txn, HopKind::SinkMove, 11)
+            .unwrap();
+        let page = rec.mint_obligation(1, 4, 12, Some(txn)).unwrap();
+        rec.record_inout_write(1, 5, PLACE, 6).unwrap();
+        rec.record_inout_write(2, 6, 0x1_0000_0000, 7).unwrap();
+        rec.record_obligation_hop(0, 7, txn, HopKind::Projection { place_hash: 77 }, 13)
+            .unwrap();
+        rec.record_obligation_hop(1, 8, page, HopKind::ChannelHandoff { to_fiber: 9 }, 14)
+            .unwrap();
+        rec.record_obligation_hop(0, 9, txn, HopKind::UnpackDischarge, 15)
+            .unwrap();
+        if let Some(kind) = finish {
+            rec.record_obligation_hop(1, 10, page, kind, 16).unwrap();
+        }
+        export(&rec, &RedactionPolicy::new(), b"")
+    }
+
+    fn snapshots() -> Vec<u8> {
+        let mut rec = recorder();
+        rec.record_effect(0, 1, 1, 0, b"a").unwrap();
+        rec.capture_snapshot(2, b"state after one").unwrap();
+        rec.record_inout_write(0, 3, PLACE, 1).unwrap();
+        rec.capture_snapshot(4, b"state after two").unwrap();
+        rec.record_effect(0, 5, 1, 0, b"b").unwrap();
+        export(&rec, &RedactionPolicy::new(), b"snap")
+    }
+
+    fn truncated() -> Vec<u8> {
+        let mut rec = FlightRecorder::new(RecorderConfig {
+            ring_bytes: 4096,
+            max_records: 8,
+            max_payload: 64,
+            snapshot_slots: 0,
+            snapshot_image_bytes: 0,
+        })
+        .unwrap();
+        let old = rec.mint_obligation(0, 0, 1, None).unwrap();
+        for t in 1..10 {
+            rec.record_effect(0, t, 1, 0, b"filler").unwrap();
+        }
+        let child = rec.mint_obligation(1, 10, 2, Some(old)).unwrap();
+        rec.record_obligation_hop(1, 11, old, HopKind::SinkMove, 3)
+            .unwrap();
+        rec.record_obligation_hop(1, 12, child, HopKind::UnpackDischarge, 4)
+            .unwrap();
+        rec.record_obligation_hop(1, 13, old, HopKind::UnpackDischarge, 5)
+            .unwrap();
+        export(&rec, &RedactionPolicy::new(), b"")
+    }
+
+    fn redacted() -> Vec<u8> {
+        let mut rec = recorder();
+        let mut payload = b"user=".to_vec();
+        payload.extend_from_slice(SECRET);
+        rec.record_effect(0, 1, 5, 6, &payload).unwrap();
+        rec.record_effect(0, 2, 7, 8, b"0123456789").unwrap();
+        rec.capture_snapshot(3, &payload).unwrap();
+        let mut policy = RedactionPolicy::new();
+        policy.secret_value(SECRET).unwrap();
+        policy
+            .pii_field(FieldRule {
+                effect_id: 7,
+                op_tag: 8,
+                offset: 2,
+                len: 3,
+            })
+            .unwrap();
+        let mut metadata = b"token=".to_vec();
+        metadata.extend_from_slice(SECRET);
+        export(&rec, &policy, &metadata)
+    }
+
+    fn digest() -> Vec<u8> {
+        let mut rec = recorder();
+        rec.record_effect_digest(0, 1, 5, 6, b"outcome").unwrap();
+        rec.record_effect(0, 2, 5, 7, b"kept").unwrap();
+        export(&rec, &RedactionPolicy::new(), b"")
+    }
+
+    fn empty() -> Vec<u8> {
+        export(&recorder(), &RedactionPolicy::new(), b"")
+    }
+
+    /// The parsed bundle, changed, sealed again under the same key.
+    fn changed(bytes: &[u8], change: impl FnOnce(&mut Bundle)) -> Vec<u8> {
+        let mut bundle = Bundle::open(bytes, &key(), &BundleLimits::default()).unwrap();
+        change(&mut bundle);
+        bundle.seal(&key()).unwrap()
+    }
+
+    /// The bytes with the body changed in place, the MAC recomputed.
+    fn patched(bytes: &[u8], patch: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut body = bytes[..bytes.len() - MAC_BYTES].to_vec();
+        patch(&mut body);
+        let mac = blake3::keyed_hash(&KEY, &body);
+        body.extend_from_slice(mac.as_bytes());
+        body
+    }
+
+    fn put_u32(body: &mut [u8], at: usize, value: u32) {
+        body[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Where the records start: after the metadata and 28 bytes of counts.
+    fn records_at(body: &[u8]) -> usize {
+        let metadata = u32::from_le_bytes(
+            body[METADATA_LEN_AT..METADATA_LEN_AT + 4]
+                .try_into()
+                .unwrap(),
+        );
+        METADATA_LEN_AT + 4 + metadata as usize + 28
+    }
+
+    /// A name, the bundle it starts from and the change that breaks it.
+    type Damage<'a> = (&'a str, &'a [u8], fn(&mut Bundle));
+
+    fn files() -> Vec<(String, Vec<u8>)> {
+        let lineage_open = lineage(Some(HopKind::SinkMove));
+        let lineage_leak = lineage(Some(HopKind::Leak));
+        let lineage_done = lineage(Some(HopKind::UnpackDischarge));
+        let plain = plain();
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            ("plain.vchrono".into(), plain.clone()),
+            ("empty.vchrono".into(), empty()),
+            ("open.vchrono".into(), lineage_open),
+            ("leak.vchrono".into(), lineage_leak),
+            ("done.vchrono".into(), lineage_done.clone()),
+            ("snapshots.vchrono".into(), snapshots()),
+            ("truncated.vchrono".into(), truncated()),
+            ("redacted.vchrono".into(), redacted()),
+            ("digest.vchrono".into(), digest()),
+            ("key.raw".into(), KEY.to_vec()),
+            ("key.hex".into(), format!("  {KEY_HEX}\n").into_bytes()),
+            ("key.upper".into(), KEY_HEX.to_uppercase().into_bytes()),
+            ("key.short".into(), b"0707".to_vec()),
+            (
+                "key.nbsp".into(),
+                format!("\u{a0}{KEY_HEX}\u{3000}").into_bytes(),
+            ),
+            ("key.latin1".into(), vec![0xff; 40]),
+            ("other.raw".into(), OTHER_KEY.to_vec()),
+        ];
+        // Damage that the MAC catches.
+        let mut flipped = plain.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 1;
+        files.push(("flipped.vchrono".into(), flipped));
+        let mut bad_mac = plain.clone();
+        *bad_mac.last_mut().unwrap() ^= 1;
+        files.push(("badmac.vchrono".into(), bad_mac));
+        files.push((
+            "short.vchrono".into(),
+            plain[..MAGIC_BYTES + MAC_BYTES - 1].to_vec(),
+        ));
+        let mut bad_magic = plain.clone();
+        bad_magic[0] = b'X';
+        files.push(("magic.vchrono".into(), bad_magic));
+        files.push(("garbage.vchrono".into(), vec![0u8; 100]));
+        // Damage under a valid MAC.
+        files.push((
+            "version.vchrono".into(),
+            patched(&plain, |b| put_u32(b, VERSION_AT, 2)),
+        ));
+        files.push((
+            "flags.vchrono".into(),
+            patched(&plain, |b| put_u32(b, FLAGS_AT, 1)),
+        ));
+        files.push((
+            "metadata_limit.vchrono".into(),
+            patched(&plain, |b| put_u32(b, METADATA_LEN_AT, 2 << 20)),
+        ));
+        files.push((
+            "records_limit.vchrono".into(),
+            patched(&plain, |b| {
+                let at = records_at(b) - 4;
+                put_u32(b, at, 5_000_000);
+            }),
+        ));
+        files.push((
+            "payload_limit.vchrono".into(),
+            patched(&plain, |b| {
+                let at = records_at(b) + HEADER_BYTES - 4;
+                put_u32(b, at, 2 << 20);
+            }),
+        ));
+        files.push((
+            "truncated_body.vchrono".into(),
+            patched(&plain, |b| b.truncate(b.len() - 6)),
+        ));
+        files.push((
+            "trailing.vchrono".into(),
+            patched(&plain, |b| b.extend_from_slice(b"xx")),
+        ));
+        files.push((
+            "records_truncated.vchrono".into(),
+            patched(&plain, |b| {
+                let at = records_at(b);
+                b.truncate(at + 4);
+            }),
+        ));
+        // Validation failures of a well-formed encoding.
+        let bundle_cases: &[Damage] = &[
+            ("v_first_seq.vchrono", &plain, |b| b.evicted_records = 5),
+            ("v_range.vchrono", &plain, |b| b.next_seq += 1),
+            ("v_consecutive.vchrono", &plain, |b| {
+                b.records[1].lamport_seq = 9;
+            }),
+            ("v_time.vchrono", &plain, |b| b.records[1].time_ns = 1),
+            ("v_digest_size.vchrono", &plain, |b| {
+                b.records[0].digest = true
+            }),
+            ("v_inout_size.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff0)
+                    .unwrap();
+                b.records[at].payload.pop();
+            }),
+            ("v_obligation_size.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff1)
+                    .unwrap();
+                b.records[at].payload.pop();
+            }),
+            ("v_hop_kind.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff1)
+                    .unwrap();
+                b.records[at].payload[20] = 9;
+            }),
+            ("v_pad.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff0)
+                    .unwrap();
+                b.records[at].payload[13] = 1;
+            }),
+            ("v_reserved.vchrono", &plain, |b| {
+                b.records[0].effect_id = 0xfff9
+            }),
+            ("v_scheduler_digest.vchrono", &plain, |b| {
+                b.records[0].effect_id = 0xfff3;
+                b.records[0].digest = true;
+                b.records[0].payload = vec![0; 32];
+            }),
+            ("v_snapshot_zero.vchrono", &snapshots(), |b| {
+                b.snapshots[0].epoch_id = 0
+            }),
+            ("v_snapshot_after.vchrono", &snapshots(), |b| {
+                b.snapshots[1].start_lamport_seq = 99;
+            }),
+            ("v_snapshot_order.vchrono", &snapshots(), |b| {
+                b.snapshots.swap(0, 1)
+            }),
+            ("v_snapshot_marker.vchrono", &snapshots(), |b| {
+                b.snapshots[0].epoch_id = 9
+            }),
+            ("v_redaction_record.vchrono", &redacted(), |b| {
+                b.redactions[0].target = vesper_chrono::RedactionTarget::Record { lamport_seq: 99 };
+            }),
+            ("v_redaction_snapshot.vchrono", &redacted(), |b| {
+                b.redactions[0].target = vesper_chrono::RedactionTarget::Snapshot { epoch_id: 77 };
+            }),
+            ("v_redaction_range.vchrono", &redacted(), |b| {
+                b.redactions[0].len = 999
+            }),
+            // Replay-time lineage failures behind a valid bundle.
+            ("l_double_mint.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff1)
+                    .unwrap();
+                let copy = b.records[at].clone();
+                let seq = b.records[at + 1].lamport_seq;
+                let mut dup = copy;
+                dup.lamport_seq = seq;
+                b.records[at + 1] = dup;
+            }),
+        ];
+        for (name, base, change) in bundle_cases {
+            files.push(((*name).into(), changed(base, change)));
+        }
+        files
+    }
+
+    fn cases() -> Vec<Vec<String>> {
+        let mut cases: Vec<Vec<String>> = Vec::new();
+        let mut add = |args: &[&str]| cases.push(args.iter().map(|s| (*s).to_owned()).collect());
+        for name in [
+            "plain",
+            "empty",
+            "open",
+            "leak",
+            "done",
+            "snapshots",
+            "truncated",
+            "redacted",
+            "digest",
+        ] {
+            let file = format!("{name}.vchrono");
+            add(&[&file, "--key", KEY_HEX]);
+            add(&[&file, "--key", KEY_HEX, "--timeline"]);
+            add(&["--timeline", "--key-file", "key.raw", &file]);
+            add(&[&file, "--key-file", "key.hex", "--watch", "0xab"]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "171", "--before", "5"]);
+            add(&[
+                &file, "--key", KEY_HEX, "--watch", "0xAB", "--before", "0x2",
+            ]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "4"]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "0xab", "--before", "0"]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "0xab", "--before", "99"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "1"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "2"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "3"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "0"]);
+            add(&[
+                &file,
+                "--key",
+                KEY_HEX,
+                "--timeline",
+                "--watch",
+                "0x1",
+                "--lineage",
+                "2",
+            ]);
+        }
+        for name in [
+            "flipped",
+            "badmac",
+            "short",
+            "magic",
+            "garbage",
+            "version",
+            "flags",
+            "metadata_limit",
+            "records_limit",
+            "payload_limit",
+            "truncated_body",
+            "trailing",
+            "records_truncated",
+            "v_first_seq",
+            "v_range",
+            "v_consecutive",
+            "v_time",
+            "v_digest_size",
+            "v_inout_size",
+            "v_obligation_size",
+            "v_hop_kind",
+            "v_pad",
+            "v_reserved",
+            "v_scheduler_digest",
+            "v_snapshot_zero",
+            "v_snapshot_after",
+            "v_snapshot_order",
+            "v_snapshot_marker",
+            "v_redaction_record",
+            "v_redaction_snapshot",
+            "v_redaction_range",
+            "l_double_mint",
+        ] {
+            let file = format!("{name}.vchrono");
+            add(&[&file, "--key", KEY_HEX]);
+        }
+        // Keys.
+        add(&["plain.vchrono", "--key", OTHER_KEY_HEX]);
+        add(&["plain.vchrono", "--key-file", "other.raw"]);
+        add(&["plain.vchrono", "--key-file", "key.upper"]);
+        add(&["plain.vchrono", "--key-file", "key.nbsp"]);
+        add(&["plain.vchrono", "--key-file", "key.short"]);
+        add(&["plain.vchrono", "--key-file", "key.latin1"]);
+        add(&["plain.vchrono", "--key-file", "missing.key"]);
+        add(&["plain.vchrono", "--key", "0707"]);
+        add(&["plain.vchrono", "--key", &format!(" {KEY_HEX} ")]);
+        add(&["plain.vchrono", "--key", &KEY_HEX.replace("07", "0g")]);
+        add(&["plain.vchrono", "--key", &format!("{KEY_HEX}00")]);
+        add(&["plain.vchrono", "--key", ""]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--key", OTHER_KEY_HEX]);
+        add(&["plain.vchrono", "--key", OTHER_KEY_HEX, "--key", KEY_HEX]);
+        // Arguments.
+        add(&[]);
+        add(&["--help"]);
+        add(&["-h"]);
+        add(&["plain.vchrono", "--help", "--bogus"]);
+        add(&["--bogus", "--help"]);
+        add(&["plain.vchrono"]);
+        add(&["--key", KEY_HEX]);
+        add(&["--key"]);
+        add(&["plain.vchrono", "--key"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "x"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "-1"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "+5"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "0x"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "0x+1"]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "18446744073709551615",
+        ]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "18446744073709551616",
+        ]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "0xffffffffffffffff",
+        ]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "0x10000000000000000",
+        ]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "1_0"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--before", "2"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--before", "bad"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--lineage", "-3"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--bogus"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "-"]);
+        add(&["plain.vchrono", "other.vchrono", "--key", KEY_HEX]);
+        add(&["missing.vchrono", "--key", KEY_HEX]);
+        add(&[".", "--key", KEY_HEX]);
+        cases
+    }
+
+    fn run_owned(exe: &Path, args: &[String], files: &[(String, Vec<u8>)], dir: &Path) -> Outcome {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+        for (name, bytes) in files {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let output = Command::new(exe)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+        Outcome {
+            status: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            outputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn vesper_replay_matches_its_rust_twin() {
+        let compiler = match vesper_tools::compiler::locate() {
+            Ok(path) => path,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("TEST_SRCDIR").is_none(),
+                    "no shipped compiler under Bazel: {e}"
+                );
+                eprintln!("skipped: no shipped compiler ({e})");
+                return;
+            }
+        };
+        let dir = scratch("replay");
+        let exe = dir.join(format!("vesper-replay{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new(&compiler)
+            .arg("build")
+            .arg(packages().join("vesper-tool-replay"))
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "vesper build vesper-tool-replay: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let files = files();
+        let mut differences = vec![];
+        let mut compared = 0;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for args in cases() {
+            let rust = run_owned(
+                Path::new(env!("CARGO_BIN_EXE_vesper-replay")),
+                &args,
+                &files,
+                &dir.join("rust"),
+            );
+            let vesper = run_owned(&exe, &args, &files, &dir.join("vesper"));
+            compared += 1;
+            match rust.status {
+                Some(0) => succeeded += 1,
+                _ => failed += 1,
+            }
+            if rust != vesper {
+                differences.push(format!(
+                    "vesper-replay {args:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}"
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            differences.is_empty(),
+            "{} of {compared} differ:\n{}",
+            differences.len(),
+            differences.join("\n")
+        );
+        // The table must exercise both outcomes, or an empty comparison passes.
+        assert!(
+            succeeded >= MIN_OK_CASES && failed >= MIN_FAILED_CASES,
+            "{succeeded} ok, {failed} failed"
+        );
+    }
+}

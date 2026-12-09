@@ -6,6 +6,7 @@ use super::lineage::{
     chain,
     for_truncated_log,
     hop_from_record,
+    record_error_words,
     new_lineage,
     record as record_lineage,
 };
@@ -84,6 +85,7 @@ fn index_bundle(
     in bundle: ReplayBundle,
     inout timeline: ChronoTimelineIndex,
     inout lineage: ObligationLineage,
+    inout detail: ChunkSeq[u64],
 ) -> u32 {
     let snaps = bundle.snapshots.as_slice();
     let mut si: u64 = 0;
@@ -140,17 +142,23 @@ fn index_bundle(
                     match decode_obligation_record(in rec.payload.as_slice()) {
                         Option::Some(obl) => match hop_from_record(obl) {
                             Option::Some(kind) => {
-                                let err = record_lineage(
-                                    inout lineage,
-                                    obl.obligation_id,
-                                    ObligationHop {
-                                        lamport_seq: rec.lamport_seq,
-                                        fiber_id: rec.fiber_id,
-                                        source_span_id: obl.source_span_id,
-                                        kind: kind,
-                                    },
-                                );
+                                let hop = ObligationHop {
+                                    lamport_seq: rec.lamport_seq,
+                                    fiber_id: rec.fiber_id,
+                                    source_span_id: obl.source_span_id,
+                                    kind: kind,
+                                };
+                                let err = record_lineage(inout lineage, obl.obligation_id, hop);
                                 if err != 0 {
+                                    let (first, second) = record_error_words(
+                                        in lineage,
+                                        obl.obligation_id,
+                                        hop,
+                                        err
+                                    );
+                                    detail.push(widen_u64(err));
+                                    detail.push(first);
+                                    detail.push(second);
                                     return 2;
                                 }
                             }
@@ -167,14 +175,19 @@ fn index_bundle(
     0
 }
 
-pub fn from_bundle(sink bundle: ReplayBundle) -> Result[ReplaySession, u32] {
+// `from_bundle`, and on a lineage failure (code 2) the three words
+// `err, first, second` of `record_error_words` in `detail`.
+pub fn from_bundle_detail(
+    sink bundle: ReplayBundle,
+    inout detail: ChunkSeq[u64],
+) -> Result[ReplaySession, u32] {
     let mut timeline = new_index();
     let mut lineage = if bundle.evicted_records > 0 {
         for_truncated_log()
     } else {
         new_lineage()
     };
-    let err = index_bundle(in bundle, inout timeline, inout lineage);
+    let err = index_bundle(in bundle, inout timeline, inout lineage, inout detail);
     if err != 0 {
         return Result::Err(err);
     }
@@ -336,4 +349,9 @@ pub fn plan_replay_window(
         from_seq: from_seq,
         to_seq: lamport_seq,
     }
+}
+
+pub fn from_bundle(sink bundle: ReplayBundle) -> Result[ReplaySession, u32] {
+    let mut detail: ChunkSeq[u64] = ChunkSeq::new();
+    from_bundle_detail(sink bundle, inout detail)
 }

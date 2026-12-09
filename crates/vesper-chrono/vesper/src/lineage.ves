@@ -8,6 +8,11 @@ use super::wire::ObligationRecord;
 // 3 = UnpackDischarge
 // 4 = Projection { place_hash }
 // 5 = Leak
+const HOP_MINT_TAG: u8 = 0;
+const ERR_UNKNOWN_PARENT: u32 = 6;
+const ERR_NON_MONOTONIC_ID: u32 = 3;
+const ERR_OUT_OF_ORDER: u32 = 7;
+
 pub copy struct HopKind {
     pub tag: u8,
     pub aux: u64,
@@ -461,4 +466,76 @@ pub fn audit_complete(in l: ObligationLineage) -> bool {
         i = wrapping_add(i, 1);
     }
     true
+}
+
+// The fields of the `LineageError` a failed `record` (code `code`) names, as
+// the two words (first, second) of that variant in declaration order:
+// UnknownObligation (1) and DoubleMint (4) and AfterTerminal (5) the
+// obligation id; NonMonotonicId (3) the id the mint had to carry and the one
+// it had; UnknownParent (6) the parent; OutOfOrder (7) the sequence of the
+// record before and of this one. `record` changes nothing when it fails, so
+// `l` still holds the state the check saw.
+pub fn record_error_words(
+    in l: ObligationLineage,
+    id: u64,
+    hop: ObligationHop,
+    code: u32
+) -> (u64, u64) {
+    if code == ERR_NON_MONOTONIC_ID {
+        return (next_mint_id(in l, id), id);
+    }
+    if code == ERR_UNKNOWN_PARENT {
+        return (hop.kind.aux, 0);
+    }
+    if code == ERR_OUT_OF_ORDER {
+        return (l.last_seq, hop.lamport_seq);
+    }
+    (id, 0)
+}
+
+// The ids `Provenance::chains` holds for `id`, newest first (the id, then its
+// parent, and so on) in `ids`; `evicted` is the oldest ancestor whose mint was
+// evicted from a truncated log, or 0. A `LineageError` code when a chain is
+// unanswerable (the one `chain` reports; `evicted` is then the id that failed),
+// else 0.
+pub fn provenance_ids(
+    in l: ObligationLineage,
+    id: u64,
+    inout ids: ChunkSeq[u64],
+    inout evicted: u64
+) -> u32 {
+    evicted = 0;
+    let mut current = id;
+    loop {
+        if current != id
+            && !contains_u64(in l.minted_ids.as_slice(), current)
+            && is_pre_window(in l, current)
+        {
+            evicted = current;
+            break;
+        }
+        let mut parent: u64 = 0;
+        match chain(in l, current) {
+            Result::Err(code) => {
+                evicted = current;
+                return code;
+            }
+            Result::Ok(c) => {
+                ids.push(current);
+                match c.as_slice().try_get(0) {
+                    Option::Some(first) => {
+                        if first.kind.tag == HOP_MINT_TAG {
+                            parent = first.kind.aux;
+                        }
+                    }
+                    Option::None => {}
+                }
+            }
+        }
+        if parent == 0 {
+            break;
+        }
+        current = parent;
+    }
+    0
 }

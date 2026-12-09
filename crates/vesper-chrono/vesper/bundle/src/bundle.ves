@@ -18,12 +18,19 @@ use super::wire::{
     digest_bytes as wire_digest_bytes,
     effect_inout_write,
     effect_obligation,
+    effect_scheduler,
+    effect_snapshot,
     encode_event_header,
     header_bytes,
     inout_write_bytes,
+    obligation_record_bytes,
     op_tag_digest,
     reserved_effect_base,
 };
+
+// The smallest bundle that can be opened: the magic and the 32-byte MAC.
+const MIN_BUNDLE_BYTES: u64 = 40;
+const MAC_BYTES: u64 = 32;
 
 pub copy struct BundleLimits {
     pub max_bytes: u64,
@@ -353,69 +360,253 @@ fn slice_copy(in src: Slice[u8], start: u64, len: u64) -> ChunkSeq[u8] {
     r#out
 }
 
-fn validate_bundle(in b: Bundle) -> u32 {
+// What went wrong in `open_bundle_detail`, written to its `detail` word.
+// Code 4 (UnsupportedVersion) and 5 (UnsupportedFlags): the value read.
+// Code 7 (LimitExceeded): which limit, as one of the `LIMIT_` numbers.
+pub const LIMIT_METADATA: u64 = 1;
+pub const LIMIT_RECORDS: u64 = 2;
+pub const LIMIT_PAYLOAD: u64 = 3;
+pub const LIMIT_SNAPSHOTS: u64 = 4;
+pub const LIMIT_IMAGE: u64 = 5;
+pub const LIMIT_REDACTIONS: u64 = 6;
+// Code 9 (Malformed): which check, as one of the `MALFORMED_` numbers (the
+// Rust `BundleError::Malformed` reasons, in the order `validate` makes them).
+pub const MALFORMED_FIRST_SEQ: u64 = 1;
+pub const MALFORMED_RECORD_RANGE: u64 = 2;
+pub const MALFORMED_NOT_CONSECUTIVE: u64 = 3;
+pub const MALFORMED_TIME_BACKWARDS: u64 = 4;
+pub const MALFORMED_DIGEST_SIZE: u64 = 5;
+pub const MALFORMED_INOUT_SIZE: u64 = 6;
+pub const MALFORMED_INOUT_PAYLOAD: u64 = 7;
+pub const MALFORMED_OBLIGATION_SIZE: u64 = 8;
+pub const MALFORMED_OBLIGATION_PAYLOAD: u64 = 9;
+pub const MALFORMED_HOP_KIND: u64 = 10;
+pub const MALFORMED_SNAPSHOT_MARKER_SIZE: u64 = 11;
+pub const MALFORMED_SCHEDULER_DIGEST: u64 = 12;
+pub const MALFORMED_RESERVED_EFFECT: u64 = 13;
+pub const MALFORMED_SNAPSHOT_ZERO: u64 = 14;
+pub const MALFORMED_SNAPSHOT_AFTER: u64 = 15;
+pub const MALFORMED_SNAPSHOT_ORDER: u64 = 16;
+pub const MALFORMED_SNAPSHOT_MARKER: u64 = 17;
+pub const MALFORMED_REDACTION_RECORD: u64 = 18;
+pub const MALFORMED_REDACTION_SNAPSHOT: u64 = 19;
+pub const MALFORMED_REDACTION_RANGE: u64 = 21;
+pub const MALFORMED_REDACTION_TARGET: u64 = 22;
+
+const CODE_MALFORMED: u32 = 9;
+const HOP_TAG_MINT: u8 = 0;
+const HOP_TAG_SINK_MOVE: u8 = 1;
+const HOP_TAG_CHANNEL_HANDOFF: u8 = 2;
+const HOP_TAG_UNPACK_DISCHARGE: u8 = 3;
+const HOP_TAG_PROJECTION: u8 = 4;
+const HOP_TAG_LEAK: u8 = 5;
+const SNAPSHOT_MARKER_BYTES: u64 = 4;
+const TAG_RECORD: u8 = 0;
+const TAG_SNAPSHOT: u8 = 1;
+const TAG_METADATA: u8 = 2;
+const MASK_BYTE: u64 = 255;
+const BITS_PER_BYTE: u32 = 8;
+
+// `HopKind::from_record` accepts the tag: 0, 2 and 4 carry an `aux`, 1, 3 and 5
+// must have none.
+fn hop_kind_valid(tag: u8, aux: u64) -> bool {
+    if tag == HOP_TAG_MINT || tag == HOP_TAG_CHANNEL_HANDOFF || tag == HOP_TAG_PROJECTION {
+        return true;
+    }
+    (tag == HOP_TAG_SINK_MOVE || tag == HOP_TAG_UNPACK_DISCHARGE || tag == HOP_TAG_LEAK) && aux == 0
+}
+
+fn malformed(inout detail: u64, what: u64) -> u32 {
+    detail = what;
+    CODE_MALFORMED
+}
+
+// The little-endian bytes of `epoch` are exactly the four bytes of `payload`.
+fn marker_payload_is(in payload: Slice[u8], epoch: u32) -> bool {
+    let word = widen_u64(epoch);
+    if payload.len() != SNAPSHOT_MARKER_BYTES {
+        return false;
+    }
+    for i in 0..SNAPSHOT_MARKER_BYTES {
+        let want = wrapping_u8(
+            wrapping_shr_u64(word, wrapping_u32(wrapping_mul(i, widen_u64(BITS_PER_BYTE))))
+                & MASK_BYTE
+        );
+        if byte_at(in payload, i) != want {
+            return false;
+        }
+    }
+    true
+}
+
+// The record with sequence `seq`, if retained.
+fn record_index(in b: Bundle, seq: u64) -> Option[u64] {
+    if seq < b.first_seq {
+        return Option::None;
+    }
+    let index = wrapping_sub(seq, b.first_seq);
+    if index >= b.records.as_slice().len() {
+        return Option::None;
+    }
+    Option::Some(index)
+}
+
+fn validate_bundle(in b: Bundle, inout detail: u64) -> u32 {
     if b.first_seq == 0 || b.evicted_records != wrapping_sub(b.first_seq, 1) {
-        return 9;
+        return malformed(inout detail, MALFORMED_FIRST_SEQ);
     }
     let recs = b.records.as_slice();
     let count = recs.len();
     if wrapping_add(b.first_seq, count) != b.next_seq {
-        return 9;
+        return malformed(inout detail, MALFORMED_RECORD_RANGE);
     }
     let mut last_time: u64 = 0;
-    let mut i: u64 = 0;
-    loop {
-        if i >= count {
-            break;
-        }
+    for i in 0..count {
         match recs.try_get(i) {
             Option::Some(rec) => {
+                let payload = rec.payload.as_slice();
                 if rec.lamport_seq != wrapping_add(b.first_seq, i) {
-                    return 9;
+                    return malformed(inout detail, MALFORMED_NOT_CONSECUTIVE);
                 }
                 if rec.time_ns < last_time {
-                    return 9;
+                    return malformed(inout detail, MALFORMED_TIME_BACKWARDS);
                 }
                 last_time = rec.time_ns;
-                if rec.digest && rec.payload.as_slice().len() != wire_digest_bytes() {
-                    return 9;
+                if rec.digest && payload.len() != wire_digest_bytes() {
+                    return malformed(inout detail, MALFORMED_DIGEST_SIZE);
                 }
                 if rec.effect_id == effect_inout_write() {
-                    if rec.payload.as_slice().len() != inout_write_bytes() || rec.digest {
-                        return 9;
+                    if payload.len() != inout_write_bytes() || rec.digest {
+                        return malformed(inout detail, MALFORMED_INOUT_SIZE);
                     }
-                    match decode_inout_write(in rec.payload.as_slice()) {
+                    match decode_inout_write(in payload) {
                         Option::Some(_) => {}
-                        Option::None => return 9,
+                        Option::None => return malformed(inout detail, MALFORMED_INOUT_PAYLOAD),
                     }
                 } else if rec.effect_id == effect_obligation() {
+                    if payload.len() != obligation_record_bytes() || rec.digest {
+                        return malformed(inout detail, MALFORMED_OBLIGATION_SIZE);
+                    }
+                    match decode_obligation_record(in payload) {
+                        Option::Some(decoded) => {
+                            if !hop_kind_valid(decoded.hop_kind_tag, decoded.aux) {
+                                return malformed(inout detail, MALFORMED_HOP_KIND);
+                            }
+                        }
+                        Option::None =>
+                            return malformed(inout detail, MALFORMED_OBLIGATION_PAYLOAD),
+                    }
+                } else if rec.effect_id == effect_snapshot() {
+                    if payload.len() != SNAPSHOT_MARKER_BYTES || rec.digest {
+                        return malformed(inout detail, MALFORMED_SNAPSHOT_MARKER_SIZE);
+                    }
+                } else if rec.effect_id == effect_scheduler() {
                     if rec.digest {
-                        return 9;
+                        return malformed(inout detail, MALFORMED_SCHEDULER_DIGEST);
                     }
-                    match decode_obligation_record(in rec.payload.as_slice()) {
-                        Option::Some(_) => {}
-                        Option::None => return 9,
-                    }
-                } else if rec.effect_id >= reserved_effect_base() && rec.digest {
-                    return 9;
+                } else if rec.effect_id >= reserved_effect_base() {
+                    return malformed(inout detail, MALFORMED_RESERVED_EFFECT);
                 }
             }
             Option::None => {}
         }
-        i = wrapping_add(i, 1);
+    }
+    let snaps = b.snapshots.as_slice();
+    let mut previous_epoch: u32 = 0;
+    let mut previous_start: u64 = 0;
+    for i in 0..snaps.len() {
+        match snaps.try_get(i) {
+            Option::Some(s) => {
+                if s.epoch_id == 0 || s.start_lamport_seq == 0 {
+                    return malformed(inout detail, MALFORMED_SNAPSHOT_ZERO);
+                }
+                if s.start_lamport_seq >= b.next_seq {
+                    return malformed(inout detail, MALFORMED_SNAPSHOT_AFTER);
+                }
+                if i > 0
+                    && (s.epoch_id <= previous_epoch || s.start_lamport_seq <= previous_start)
+                {
+                    return malformed(inout detail, MALFORMED_SNAPSHOT_ORDER);
+                }
+                match record_index(in b, s.start_lamport_seq) {
+                    Option::Some(at) => match recs.try_get(at) {
+                        Option::Some(marker) => {
+                            if marker.effect_id != effect_snapshot()
+                                || !marker_payload_is(in marker.payload.as_slice(), s.epoch_id)
+                            {
+                                return malformed(inout detail, MALFORMED_SNAPSHOT_MARKER);
+                            }
+                        }
+                        Option::None => {}
+                    },
+                    Option::None => {}
+                }
+                previous_epoch = s.epoch_id;
+                previous_start = s.start_lamport_seq;
+            }
+            Option::None => {}
+        }
+    }
+    let reds = b.redactions.as_slice();
+    for i in 0..reds.len() {
+        match reds.try_get(i) {
+            Option::Some(e) => {
+                let mut target_len: u64 = 0;
+                if e.target_tag == TAG_RECORD {
+                    match record_index(in b, e.target_val) {
+                        Option::Some(at) => match recs.try_get(at) {
+                            Option::Some(r) => {
+                                target_len = r.payload.as_slice().len();
+                            }
+                            Option::None => {}
+                        },
+                        Option::None => return malformed(inout detail, MALFORMED_REDACTION_RECORD),
+                    }
+                } else if e.target_tag == TAG_SNAPSHOT {
+                    let mut found = false;
+                    for k in 0..snaps.len() {
+                        match snaps.try_get(k) {
+                            Option::Some(s) => {
+                                if !found && widen_u64(s.epoch_id) == e.target_val {
+                                    found = true;
+                                    target_len = s.image.as_slice().len();
+                                }
+                            }
+                            Option::None => {}
+                        }
+                    }
+                    if !found {
+                        return malformed(inout detail, MALFORMED_REDACTION_SNAPSHOT);
+                    }
+                } else if e.target_tag == TAG_METADATA {
+                    target_len = b.metadata.as_slice().len();
+                }
+                let end = wrapping_add(widen_u64(e.offset), widen_u64(e.len));
+                if e.len == 0 || end > target_len {
+                    return malformed(inout detail, MALFORMED_REDACTION_RANGE);
+                }
+            }
+            Option::None => {}
+        }
     }
     0
 }
 
-pub fn open_bundle(
+// `open_bundle` and, in `detail`, why it failed: the version or flags read
+// (codes 4 and 5), the `LIMIT_` number (code 7) or the `MALFORMED_` number
+// (code 9); 0 otherwise. The checks run in the order of `Bundle::open` of
+// src/bundle.rs, so the first failure is the same one.
+pub fn open_bundle_detail(
     in bytes: Slice[u8],
     in key: Slice[u8],
     limits: BundleLimits,
+    inout detail: u64,
 ) -> Result[Bundle, u32] {
+    detail = 0;
     if bytes.len() > limits.max_bytes {
         return Result::Err(1);
     }
-    if bytes.len() < 40 {
+    if bytes.len() < MIN_BUNDLE_BYTES {
         return Result::Err(2);
     }
     if byte_at(in bytes, 0) != 86
@@ -429,7 +620,7 @@ pub fn open_bundle(
     {
         return Result::Err(3);
     }
-    let body_len = wrapping_sub(bytes.len(), 32);
+    let body_len = wrapping_sub(bytes.len(), MAC_BYTES);
     let body = slice_copy(in bytes, 0, body_len);
     match blake3_keyed(in key, in body.as_slice()) {
         Option::None => return Result::Err(6),
@@ -438,7 +629,7 @@ pub fn open_bundle(
             digest_bytes(mac, inout mac_bytes);
             let mut mi: u64 = 0;
             loop {
-                if mi >= 32 {
+                if mi >= MAC_BYTES {
                     break;
                 }
                 if byte_at(in mac_bytes.as_slice(), mi)
@@ -453,22 +644,31 @@ pub fn open_bundle(
 
     let bs = body.as_slice();
     let mut at: u64 = 8;
-    if wrapping_sub(body_len, at) < 12 {
+    if wrapping_sub(body_len, at) < 4 {
         return Result::Err(2);
     }
     let version = read_u32_le(in bs, at);
     at = wrapping_add(at, 4);
     if version != 1 {
+        detail = widen_u64(version);
         return Result::Err(4);
+    }
+    if wrapping_sub(body_len, at) < 4 {
+        return Result::Err(2);
     }
     let flags = read_u32_le(in bs, at);
     at = wrapping_add(at, 4);
     if flags != 0 {
+        detail = widen_u64(flags);
         return Result::Err(5);
+    }
+    if wrapping_sub(body_len, at) < 4 {
+        return Result::Err(2);
     }
     let mlen = widen_u64(read_u32_le(in bs, at));
     at = wrapping_add(at, 4);
     if mlen > limits.max_metadata {
+        detail = LIMIT_METADATA;
         return Result::Err(7);
     }
     if wrapping_sub(body_len, at) < mlen {
@@ -486,6 +686,7 @@ pub fn open_bundle(
     let rcount = widen_u64(read_u32_le(in bs, wrapping_add(at, 24)));
     at = wrapping_add(at, 28);
     if rcount > limits.max_records {
+        detail = LIMIT_RECORDS;
         return Result::Err(7);
     }
 
@@ -509,6 +710,7 @@ pub fn open_bundle(
         );
         let plen = widen_u64(read_u32_le(in h_slice.as_slice(), 28));
         if plen > limits.max_payload {
+            detail = LIMIT_PAYLOAD;
             return Result::Err(7);
         }
         if wrapping_sub(body_len, at) < plen {
@@ -535,6 +737,7 @@ pub fn open_bundle(
     let scount = widen_u64(read_u32_le(in bs, at));
     at = wrapping_add(at, 4);
     if scount > limits.max_snapshots {
+        detail = LIMIT_SNAPSHOTS;
         return Result::Err(7);
     }
     let mut snaps: ChunkSeq[SnapshotImage] = ChunkSeq::new();
@@ -552,6 +755,7 @@ pub fn open_bundle(
         let ilen = widen_u64(read_u32_le(in bs, wrapping_add(at, 20)));
         at = wrapping_add(at, 24);
         if ilen > limits.max_image {
+            detail = LIMIT_IMAGE;
             return Result::Err(7);
         }
         if wrapping_sub(body_len, at) < ilen {
@@ -574,6 +778,7 @@ pub fn open_bundle(
     let red_count = widen_u64(read_u32_le(in bs, at));
     at = wrapping_add(at, 4);
     if red_count > limits.max_redactions {
+        detail = LIMIT_REDACTIONS;
         return Result::Err(7);
     }
     let mut reds: ChunkSeq[RedactionEntry] = ChunkSeq::new();
@@ -582,13 +787,17 @@ pub fn open_bundle(
         if rdi >= red_count {
             break;
         }
-        if wrapping_sub(body_len, at) < 17 {
+        if wrapping_sub(body_len, at) < 9 {
             return Result::Err(2);
         }
         let tag = byte_at(in bs, at);
         let val = read_u64_le(in bs, wrapping_add(at, 1));
         if tag > 2 || (tag == 1 && val > 4294967295) || (tag == 2 && val != 0) {
+            detail = MALFORMED_REDACTION_TARGET;
             return Result::Err(9);
+        }
+        if wrapping_sub(body_len, at) < 17 {
+            return Result::Err(2);
         }
         let off = read_u32_le(in bs, wrapping_add(at, 9));
         let len = read_u32_le(in bs, wrapping_add(at, 13));
@@ -614,9 +823,18 @@ pub fn open_bundle(
         snapshots: snaps,
         redactions: reds,
     };
-    let verr = validate_bundle(in bundle);
+    let verr = validate_bundle(in bundle, inout detail);
     if verr != 0 {
         return Result::Err(verr);
     }
     Result::Ok(bundle)
+}
+
+pub fn open_bundle(
+    in bytes: Slice[u8],
+    in key: Slice[u8],
+    limits: BundleLimits,
+) -> Result[Bundle, u32] {
+    let mut detail: u64 = 0;
+    open_bundle_detail(in bytes, in key, limits, inout detail)
 }
