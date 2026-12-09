@@ -5362,6 +5362,93 @@ fn vesper_bodies_with_foreign_calls_match() {
     });
 }
 
+/// Floats and validated results in foreign calls (#6912): floating-point
+/// arguments and results (spilled past the registers too), validated `bool`
+/// and wire enum results (an enum argument is copied, as `foreign_perform`
+/// does), a non-null handle result, and an `errno` pair around a validated
+/// result.
+const FFI_VALUES_VSYS: &str = r#"sys library Values (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "values",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    enum State: u32 { Idle = 3, Busy = 4, Done = 5 }
+    affine extern type Cell;
+    fn mix(a: f64, n: i32, b: f32) -> ForeignVal[f64];
+    fn sum10(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64, j: f64) -> ForeignVal[f64];
+    fn half(x: f32) -> ForeignVal[f32];
+    fn flip(b: bool) -> ForeignVal[bool];
+    fn flip_errno(b: bool) -> ForeignVal[bool] errno;
+    fn next(s: State) -> ForeignVal[State];
+    fn make(v: u64) -> ForeignVal[NonNull[Cell]];
+    fn get(in c: Cell) -> ForeignVal[u64];
+}
+"#;
+
+const FFI_VALUES_SOURCE: &str = r#"
+pub fn floats() -> u64 eff [Ffi[Values]] {
+    let a = to_bits_f64(Values::mix(1.5, 4, 0.25));
+    let b = to_bits_f64(Values::sum10(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5));
+    wrapping_add(a, wrapping_add(b, widen_u64(to_bits_f32(Values::half(3.0)))))
+}
+
+pub fn bools() -> u64 eff [Ffi[Values]] {
+    let a = match Values::flip(true) {
+        Result::Ok(b) => if b { 1 } else { 2 },
+        Result::Err(e) => wrapping_add(e.raw, 100),
+    };
+    let (r, _) = Values::flip_errno(false);
+    let b = match r {
+        Result::Ok(b) => if b { 10 } else { 20 },
+        Result::Err(_) => 30,
+    };
+    wrapping_add(a, b)
+}
+
+pub fn enums() -> u64 eff [Ffi[Values]] {
+    let a = match Values::next(State::Idle) {
+        Result::Ok(State::Busy) => 10,
+        Result::Ok(_) => 20,
+        Result::Err(e) => wrapping_add(e.raw, 300),
+    };
+    let s = State::Done;
+    let b = match Values::next(s) {
+        Result::Ok(_) => 1,
+        Result::Err(_) => 2,
+    };
+    wrapping_add(a, b)
+}
+
+pub fn handles() -> u64 eff [Ffi[Values]] {
+    let c = Values::make(41);
+    wrapping_add(Values::get(in c), 1)
+}
+
+pub fn main() -> u64 eff [Ffi[Values]] {
+    wrapping_add(wrapping_add(floats(), bools()), wrapping_add(enums(), handles()))
+}
+"#;
+
+/// The five functions of `FFI_VALUES_SOURCE` at both optimizer settings.
+const MIN_FFI_VALUES_EMITTED: u64 = 10;
+
+#[test]
+fn vesper_foreign_floats_and_validated_results_match() {
+    big_stack(|| {
+        let (total, emitted) = foreign_bodies(FFI_VALUES_VSYS, FFI_VALUES_SOURCE, "ffi_values");
+        eprintln!(
+            "foreign values: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FFI_VALUES_EMITTED,
+            "only {emitted} foreign value bodies came from Vesper (expected >= {MIN_FFI_VALUES_EMITTED})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// Pinned buffers (#5959): imports taking a `Pinned[u8]` pass its
 /// sequence's `(data, len)`.
 const PINNED_VSYS: &str = r#"sys library Pin (

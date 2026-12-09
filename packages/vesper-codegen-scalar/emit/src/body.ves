@@ -928,7 +928,18 @@ const FOREIGN_SOURCE_SLICE_LOCAL: u64 = 5;
 const FOREIGN_SOURCE_SLICE_TEMP: u64 = 6;
 const FOREIGN_SOURCE_FIELD: u64 = 7;
 const FOREIGN_SOURCE_HANDLE_FIELD: u64 = 8;
+const FOREIGN_RESULT_UNIT: u64 = 0;
 const FOREIGN_RESULT_SCALAR: u64 = 1;
+// A floating-point result: its word is the width.
+const FOREIGN_RESULT_FLOAT: u64 = 5;
+// A validated `bool`, wire enum or non-null handle: `Ok` of the value, else
+// `Err(ForeignInvalid { raw })` (`foreign_validated`).
+const FOREIGN_RESULT_BOOL: u64 = 6;
+const FOREIGN_RESULT_ENUM: u64 = 7;
+const FOREIGN_RESULT_HANDLE: u64 = 9;
+// A handle the library promised: `NULL` traps (`ffi::NULL_HANDLE_TRAP`).
+const FOREIGN_RESULT_NONNULL_HANDLE: u64 = 8;
+const NULL_HANDLE_TRAP: u32 = 6;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
 // A runtime symbol called through the runtime's declaration (`foreign_import`).
 const FOREIGN_CALL_SHARED: u64 = 3;
@@ -948,8 +959,14 @@ const FOREIGN_SOURCE_SPLIT: u64 = 12;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
 const FOREIGN_PARAM_PACKED_U32: u64 = 9;
 const FOREIGN_PARAM_ENUM: u64 = 10;
+// A wire enum's storage: its tag word.
+const FOREIGN_ENUM_BYTES: u64 = 8;
 // A pinned buffer: its sequence's `(data, len)`.
 const FOREIGN_PARAM_PINNED: u64 = 11;
+// A floating-point value: its word is the width.
+const FOREIGN_PARAM_FLOAT: u64 = 12;
+// A float's width, 32 bits or 64.
+const FLOAT_BITS_32: u64 = 32;
 // Or-ed into the first variadic parameter's form on an Apple target
 // (`BODY_PARAM_VARIADIC_FIRST`), over the form's own bits.
 const FOREIGN_PARAM_VARIADIC_FIRST: u64 = 256;
@@ -966,6 +983,8 @@ copy struct PackedU32Argument {
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
+// A validated result's words: the same six, then an enum's table.
+const FOREIGN_VALIDATED: u64 = 2;
 const FOREIGN_REFUSAL_WORDS: u64 = 6;
 const REFUSAL_SIZE: u64 = 0;
 const REFUSAL_ERR: u64 = 1;
@@ -1028,6 +1047,15 @@ fn foreign_carrier(scalar: u64) -> Ty {
         ty_i32()
     } else {
         ty_i64()
+    }
+}
+
+// `float_type`: the C carrier of a float of these bits.
+fn float_carrier(bits: u64) -> Ty {
+    if bits == FLOAT_BITS_32 {
+        ty_f32()
+    } else {
+        ty_f64()
     }
 }
 
@@ -2928,10 +2956,19 @@ impl Body {
                 // `ValueType::Bool`: a `uint8_t` carrier.
                 sig_param_ext(inout m, sig, ty_i8(), ext_uext());
                 args.push(ins_ireduce(inout b, ty_i8(), value).id);
+            } else if form == FOREIGN_PARAM_FLOAT {
+                // `ValueType::Float`: the value itself, in a float register.
+                sig_param_ext(inout m, sig, float_carrier(scalar), ext_none());
+                args.push(value.id);
             } else {
                 let value = if form == FOREIGN_PARAM_ENUM {
                     let count = w.next();
-                    let tag = ins_load(inout b, ty_i64(), PLAIN, value, 0);
+                    // `foreign_perform` evaluates the argument by value, so
+                    // the enum is copied to storage of its own first.
+                    let copy = self.storage(inout b, in m, FOREIGN_ENUM_BYTES);
+                    let word = ins_load(inout b, ty_i64(), PLAIN, value, 0);
+                    ins_store(inout b, PLAIN, word, copy, 0);
+                    let tag = ins_load(inout b, ty_i64(), PLAIN, copy, 0);
                     let mut discriminant = ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()));
                     for ordinal in 1..count {
                         let hit = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(ordinal));
@@ -2988,8 +3025,14 @@ impl Body {
             sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
         } else {
             scalar = w.next();
-            if result == FOREIGN_RESULT_SCALAR {
+            if result == FOREIGN_RESULT_SCALAR || result == FOREIGN_RESULT_ENUM {
                 sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
+            } else if result == FOREIGN_RESULT_FLOAT {
+                sig_return_ext(inout m, sig, float_carrier(scalar), ext_none());
+            } else if result == FOREIGN_RESULT_BOOL {
+                sig_return_ext(inout m, sig, ty_i8(), ext_uext());
+            } else if result == FOREIGN_RESULT_NONNULL_HANDLE || result == FOREIGN_RESULT_HANDLE {
+                sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
             }
         }
         // An `errno` import's `(value, code)` pair: its size, then the
@@ -3001,11 +3044,21 @@ impl Body {
                 pair.push(w.next());
             }
         }
-        let refusable = w.next() == FOREIGN_REFUSAL;
+        let tail = w.next();
+        let refusable = tail == FOREIGN_REFUSAL;
+        let validated = tail == FOREIGN_VALIDATED;
         let mut refusal: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if refusable {
+        if refusable || validated {
             for _ in 0..FOREIGN_REFUSAL_WORDS {
                 refusal.push(w.next());
+            }
+        }
+        // A validated enum's discriminants, by ordinal.
+        let mut variants: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if validated && result == FOREIGN_RESULT_ENUM {
+            let count = w.next();
+            for _ in 0..count {
+                variants.push(w.next());
             }
         }
         // The callee is imported before a refusable call's check
@@ -3067,7 +3120,7 @@ impl Body {
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in args.as_slice());
         }
-        let raw = if option_pointer || result == FOREIGN_RESULT_SCALAR {
+        let raw = if option_pointer || result != FOREIGN_RESULT_UNIT {
             inst_result(inout b, 0)
         } else {
             Value { id: invalid() }
@@ -3138,6 +3191,20 @@ impl Body {
             } else {
                 ins_uextend(inout b, ty_i64(), raw)
             }
+        } else if result == FOREIGN_RESULT_FLOAT {
+            raw
+        } else if result == FOREIGN_RESULT_NONNULL_HANDLE {
+            // The library promised a handle: `NULL` breaks the promise.
+            ins_trapz(inout b, raw, trap_user(NULL_HANDLE_TRAP));
+            if scalar == 0 {
+                raw
+            } else {
+                let ptr = self.zeroed(inout b, in m, scalar);
+                ins_store(inout b, PLAIN, raw, ptr, 0);
+                ptr
+            }
+        } else if validated {
+            self.validated(inout b, in m, result, raw, scalar, in refusal, in variants)
         } else {
             ins_iconst(inout b, ty_i64(), 0)
         };
@@ -3210,6 +3277,59 @@ impl Body {
             let _ = ins_call(inout b, free, in one.as_slice());
         }
         value
+    }
+
+    // `foreign_result` of a validated result: `raw` checked against what
+    // the type allows, then `Ok` of the value or `Err(ForeignInvalid { raw })`
+    // in fresh storage (`foreign_validated`). A `bool` is valid when it is 0
+    // or 1, an enum when it is one of its discriminants (the payload is the
+    // ordinal), a handle when it is not `NULL`.
+    fn validated(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        result: u64,
+        raw: Value,
+        scalar: u64,
+        in refusal: ChunkSeq[u64],
+        in variants: ChunkSeq[u64]
+    ) -> Value eff [Ffi[Cranelift]] {
+        let mut word = raw;
+        let mut valid = Value { id: invalid() };
+        let mut ok = raw;
+        if result == FOREIGN_RESULT_BOOL {
+            word = ins_uextend(inout b, ty_i64(), raw);
+            valid = ins_icmp_imm(inout b, cc_ule(), word, 1);
+            ok = word;
+        } else if result == FOREIGN_RESULT_ENUM {
+            if foreign_bits(scalar) != WORD_BITS {
+                word = ins_uextend(inout b, ty_i64(), raw);
+            }
+            valid = ins_iconst(inout b, ty_i8(), 0);
+            let mut index = ins_iconst(inout b, ty_i64(), 0);
+            for ordinal in 0..variants.len() {
+                let hit = ins_icmp_imm(
+                    inout b,
+                    cc_eq(),
+                    word,
+                    wrapping_i64(at64(in variants, ordinal))
+                );
+                let candidate = ins_iconst(inout b, ty_i64(), wrapping_i64(ordinal));
+                index = ins_select(inout b, hit, candidate, index);
+                valid = ins_bor(inout b, valid, hit);
+            }
+            ok = index;
+        } else {
+            valid = ins_icmp_imm(inout b, cc_ne(), word, 0);
+        }
+        let ptr = self.zeroed(inout b, in m, at64(in refusal, REFUSAL_SIZE));
+        let ok_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(at64(in refusal, REFUSAL_OK)));
+        let err_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(at64(in refusal, REFUSAL_ERR)));
+        let tag = ins_select(inout b, valid, ok_tag, err_tag);
+        ins_store(inout b, PLAIN, tag, ptr, 0);
+        let payload = ins_select(inout b, valid, ok, word);
+        ins_store(inout b, PLAIN, payload, ptr, wrapping_i32(at64(in refusal, REFUSAL_OK_OFFSET)));
+        ptr
     }
 
     // `foreign_os_error`: the calling thread's OS error code as a word,

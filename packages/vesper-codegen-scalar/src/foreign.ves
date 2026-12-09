@@ -49,6 +49,9 @@ const RESULT_ERR: Str = "Err";
 // `Ok` payload's copied size.
 const NO_REFUSAL: u64 = 0;
 const REFUSAL: u64 = 1;
+// A validated result's words, after the call's: the same six, then (for an
+// enum) its ordinal-to-discriminant table.
+const VALIDATED: u64 = 2;
 // A scalar word's bits.
 const SCALAR_BITS: u64 = 255;
 // A pair's value kind word of an aggregate copied whole: this, plus its bytes.
@@ -118,6 +121,8 @@ const PARAM_ENUM: u64 = 10;
 // A pinned buffer (`ParameterType::Pinned`): its sequence's `(data, len)`,
 // from the `Pinned` struct's one handle word as a handle argument's.
 pub const PARAM_PINNED: u64 = 11;
+// A floating-point value (`ValueType::Float`): its word is the width.
+pub const PARAM_FLOAT: u64 = 12;
 // Or-ed into the form of the first variadic parameter of a call on an Apple
 // target (`BODY_PARAM_VARIADIC_FIRST`): the call pads the integer argument
 // registers with zero words before it.
@@ -133,6 +138,16 @@ const RESULT_CWSTR: u64 = 3;
 // A C string (`ValueType::CStr`): an `Option` of a `ChunkSeq[u8]` copy of
 // it, `None` for `NULL`.
 const RESULT_CSTR: u64 = 4;
+// A floating-point value: its word is the width.
+const RESULT_FLOAT: u64 = 5;
+// A validated `bool`, wire enum or non-null handle: `Ok` of the value, or
+// `Err(ForeignInvalid { raw })` when the library returned another word.
+const RESULT_BOOL: u64 = 6;
+const RESULT_ENUM: u64 = 7;
+const RESULT_HANDLE: u64 = 9;
+// A handle the library promised (`NonNull`): `NULL` traps. Its word is the
+// handle struct's bytes when it is kept in memory, else 0.
+const RESULT_NONNULL_HANDLE: u64 = 8;
 // A plan form's words: the form, then its scalar word.
 const FORM_WORDS: u64 = 2;
 // The OS error word after the result's (`body_call`): none, or how an
@@ -450,7 +465,9 @@ impl Gen {
                     return false;
                 }
                 refused = refused || form == PARAM_CSTR || form == PARAM_CWSTR;
-            } else if (form != PARAM_SCALAR && form != PARAM_BOOL) || pass != PASS_IN {
+            } else if (form != PARAM_SCALAR && form != PARAM_BOOL && form != PARAM_FLOAT)
+                || pass != PASS_IN
+            {
                 return false;
             } else if root == 0 {
                 // `ir_temp` of the argument's value.
@@ -540,9 +557,13 @@ impl Gen {
         // The type of the call's own value: the pair's first half for an `errno`
         // import.
         let mut value_ty = ty;
+        // A validated result is `Ok` of the value or `Err(ForeignInvalid)`.
+        let validated = result == RESULT_BOOL || result == RESULT_ENUM || result == RESULT_HANDLE;
         if errno != ERRNO_NONE {
-            pair = self.body_pair(ty, result == RESULT_OPTION_HANDLE);
-            if pair.size == 0 || (result != RESULT_SCALAR && result != RESULT_OPTION_HANDLE) {
+            pair = self.body_pair(ty, result == RESULT_OPTION_HANDLE || validated);
+            if pair.size == 0
+                || (result != RESULT_SCALAR && result != RESULT_OPTION_HANDLE && !validated)
+            {
                 return false;
             }
             value_ty = pair.first.ty;
@@ -550,6 +571,15 @@ impl Gen {
         // The size of the `Ok` payload copied into the `Result` (0 for a
         // word stored whole).
         let mut ok_size: u64 = 0;
+        // A validated result's `Result` layout.
+        let mut validation = TwoVariants {
+            size: 0,
+            first: NONE64,
+            first_offset: 0,
+            first_ty: NONE32,
+            second: NONE64,
+            second_offset: 0
+        };
         if result == RESULT_UNIT && !refused {
             extra.push(result);
             extra.push(0);
@@ -565,6 +595,32 @@ impl Gen {
             }
             extra.push(result);
             extra.push(scalar);
+        } else if result == RESULT_FLOAT && errno == ERRNO_NONE {
+            extra.push(result);
+            extra.push(self.foreign.word(row, inc(at)));
+        } else if result == RESULT_NONNULL_HANDLE && errno == ERRNO_NONE && !refused {
+            // The handle struct is kept in memory (its word stored at 0), or
+            // is the word itself.
+            let lane = self.body_lane(value_ty);
+            let mut size: u64 = 0;
+            if lane == LANE_PRODUCT {
+                size = self.body_product_size(value_ty);
+            } else if lane != LANE_I64 {
+                return false;
+            }
+            extra.push(result);
+            extra.push(size);
+        } else if validated && !refused {
+            let checked = self.body_two_variants(value_ty, in RESULT_OK, in RESULT_ERR);
+            if checked.first == NONE64
+                || checked.second == NONE64
+                || checked.first_offset != checked.second_offset
+            {
+                return false;
+            }
+            extra.push(result);
+            extra.push(self.foreign.word(row, inc(at)));
+            validation = checked;
         } else if result == RESULT_OPTION_HANDLE
             || result == RESULT_CWSTR
             || result == RESULT_CSTR
@@ -597,6 +653,31 @@ impl Gen {
             extra.push(refusal.first);
             extra.push(refusal.first_offset);
             extra.push(ok_size);
+        } else if validated {
+            extra.push(VALIDATED);
+            extra.push(validation.size);
+            extra.push(validation.second);
+            extra.push(validation.second_offset);
+            extra.push(validation.first);
+            extra.push(validation.first_offset);
+            extra.push(0);
+            if result == RESULT_ENUM {
+                // The ordinal-to-discriminant table, after the parameters'.
+                let count = self.foreign.word(row, enum_at);
+                if enum_at >= enum_end
+                    || count == 0
+                    || count > wrapping_sub(enum_end, inc(enum_at))
+                    || !self.body_foreign_enum(validation.first_ty, count)
+                {
+                    return false;
+                }
+                extra.push(count);
+                enum_at = inc(enum_at);
+                for _ in 0..count {
+                    extra.push(self.foreign.word(row, enum_at));
+                    enum_at = inc(enum_at);
+                }
+            }
         } else {
             extra.push(NO_REFUSAL);
         }
