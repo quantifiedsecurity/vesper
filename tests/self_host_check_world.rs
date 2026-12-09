@@ -181,10 +181,28 @@ fn elaborated_sources_decline() {
     }
 }
 
-/// The corpus files the package declines (the checker elaborates them
-/// first): bounded generics, traits and conformances, `dyn`, the
-/// `Telemetrable` trait and the tensor prelude.
-const MAX_DECLINED: usize = 20;
+/// The corpus files the package declines, by path prefix: the checker
+/// elaborates them before core typing (bounded generics, the tensor prelude,
+/// the `Telemetrable` trait, traits and boxed trait objects).
+const ELABORATED_FIRST: &[&str] = &[
+    "tests/fixtures/bounded_generics/",
+    "tests/fixtures/tensor_types/",
+    "tests/fixtures/trace_effects/accept/telemetry.ves",
+    "examples/traits/shapes.ves",
+    "crates/vesper-port-pilot/vesper/widen.ves",
+    // The builtin `Eq`/`Ord`/`Hash` prelude: `builtin_traits::wanted` reads
+    // string values, and this file's `"Ordering"` asks for it (#6740).
+    "tests/fixtures/check_gates/strings_name_gated_words.ves",
+];
+
+/// A generator source, whose shells the checker lowers before core typing
+/// (`typing_declined_with_lowered_generators`): the package declines it too.
+const GENERATOR_KEYWORD: &str = "gen fn";
+
+/// Whether the package may decline the corpus file `name` with text `source`.
+fn elaborated_first(name: &str, source: &str) -> bool {
+    source.contains(GENERATOR_KEYWORD) || ELABORATED_FIRST.iter().any(|p| name.starts_with(p))
+}
 
 /// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floors
 /// count the whole corpus.
@@ -200,9 +218,13 @@ fn typing_input_matches_rust() {
     let _quiet = quiet_panics();
     let (mut matched, mut declined) = (0usize, 0usize);
     let mut differ = vec![];
+    let mut unexpected = vec![];
     for (c, source) in corpus_files() {
         let Some(vesper) = vesper_input(&source) else {
             declined += 1;
+            if !elaborated_first(&c.name, &source) {
+                unexpected.push(c.name.clone());
+            }
             continue;
         };
         let rust = rust_input(&c.module);
@@ -218,11 +240,16 @@ fn typing_input_matches_rust() {
     for d in differ.iter().take(12) {
         eprintln!("  {d}");
     }
+    // The panic message is quiet (`quiet_panics`), so the names go out here.
+    for name in &unexpected {
+        eprintln!("  declined outside the elaborated classes: {name}");
+    }
     assert!(differ.is_empty());
     assert!(matched > declined);
-    if !sampled() {
-        assert!(declined <= MAX_DECLINED, "{declined} declined");
-    }
+    assert!(
+        unexpected.is_empty(),
+        "declined outside the elaborated classes: {unexpected:#?}"
+    );
 }
 
 /// The functions core typing checks over the Vesper input. The Rust input
