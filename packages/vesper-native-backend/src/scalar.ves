@@ -18,6 +18,7 @@ use self::x86_64::{
     WIN64_XMM_RIGHT_SCRATCH, WIN64_NONVOLATILE_XMM_MASK
 };
 use @vesper/codegen-freestanding::util::{push16};
+use self::dwarf::{EVENT_ENTER, EVENT_LEAVE, EVENT_RESUME, EVENT_SAVE, system_v_program};
 
 // Integer block opcodes shared with src/native_machine.rs.
 pub const CONSTANT: u64 = 0;
@@ -2718,7 +2719,8 @@ fn emit_return(
     in low: Location,
     in high: Location,
     in allocation: Allocation,
-    floating: bool
+    floating: bool,
+    inout cfi: ChunkSeq[u64]
 ) {
     // Treat the ABI return registers as a parallel copy. Moving the high
     // result first preserves RAX when it holds that result.
@@ -2735,27 +2737,49 @@ fn emit_return(
         move_return(inout output, in low, RAX);
         move_return(inout output, in high, RDX);
     }
-    emit_frame_leave(inout output, in allocation);
+    emit_frame_leave(inout output, in allocation, inout cfi);
     emit(inout output, in Instruction::Return);
+    cfi_resume(inout cfi, output.len());
 }
 
-fn emit_frame_leave(inout output: ChunkSeq[u8], in allocation: Allocation) {
+fn cfi_event(inout cfi: ChunkSeq[u64], kind: u64, offset: u64, first: u64, second: u64) {
+    cfi.push(kind);
+    cfi.push(offset);
+    cfi.push(first);
+    cfi.push(second);
+}
+
+fn cfi_resume(inout cfi: ChunkSeq[u64], offset: u64) {
+    cfi_event(inout cfi, EVENT_RESUME, offset, 0, 0);
+}
+
+fn emit_frame_leave(
+    inout output: ChunkSeq[u8],
+    in allocation: Allocation,
+    inout cfi: ChunkSeq[u64]
+) {
+    let mut ignored = ChunkSeq::new[u64]();
     let xmm_saves = allocation.callee_save_mask & WIN64_NONVOLATILE_XMM_MASK;
     preserve_registers(
         inout output,
         allocation.callee_save_mask & ~xmm_saves,
         allocation.callee_save_frame,
         SPILL_SLOT_BYTES,
-        true
+        true,
+        inout ignored
     );
     preserve_registers(
         inout output,
         xmm_saves,
         allocation.callee_save_xmm_frame,
         VECTOR_SLOT_BYTES,
-        true
+        true,
+        inout ignored
     );
     emit(inout output, in Instruction::FrameLeave(allocation.frame_size));
+    if allocation.frame_size != 0 {
+        cfi_event(inout cfi, EVENT_LEAVE, output.len(), 0, 0);
+    }
 }
 
 fn call_register(index: u64, floating: bool) -> u8 {
@@ -2908,7 +2932,8 @@ fn emit_tail_call(
     in allocation: Allocation,
     in record: Record,
     index: u64,
-    inout relocations: ChunkSeq[u64]
+    inout relocations: ChunkSeq[u64],
+    inout cfi: ChunkSeq[u64]
 ) {
     let start = wrapping_sub(index, record.right);
     let gp = wrapping_sub(record.right, record.extra);
@@ -2928,8 +2953,9 @@ fn emit_tail_call(
         record.extra,
         in CallRegisters::SystemV(true)
     );
-    emit_frame_leave(inout output, in allocation);
+    emit_frame_leave(inout output, in allocation, inout cfi);
     let offset = emit_direct_jump(inout output);
+    cfi_resume(inout cfi, output.len());
     relocations.push(offset);
     relocations.push(PLT_CALL);
     relocations.push(record.left);
@@ -2993,7 +3019,8 @@ fn preserve_registers(
     saved: u32,
     frame: u64,
     slot_bytes: u64,
-    restoring: bool
+    restoring: bool,
+    inout cfi: ChunkSeq[u64]
 ) {
     if saved == 0 {
         return;
@@ -3019,6 +3046,9 @@ fn preserve_registers(
                 Instruction::Store(reg, RSP, offset, width)
             };
             emit(inout r#out, in instruction);
+            if !restoring {
+                cfi_event(inout cfi, EVENT_SAVE, r#out.len(), widen_u64(reg), slot);
+            }
             slot = wrapping_add(slot, slot_bytes);
         }
     }
@@ -3386,7 +3416,43 @@ pub fn encode_block(
     inout relocations: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
     let mut unwind = ChunkSeq::new[u8]();
-    encode_block_pass(in words, allow_relocations, inout relocations, true, false, inout unwind)
+    let mut cfi = ChunkSeq::new[u64]();
+    encode_block_pass(
+        in words,
+        allow_relocations,
+        inout relocations,
+        true,
+        false,
+        inout unwind,
+        inout cfi
+    )
+}
+
+// A System V x86-64 function with its DWARF call-frame instructions. The
+// program is empty when the function has no frame (the CIE's rules hold for
+// all of it); an empty result declines the block.
+pub fn encode_system_v_function(
+    in words: Slice[u64],
+    inout relocations: ChunkSeq[u64],
+    inout program: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    if (word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) != 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut unwind = ChunkSeq::new[u8]();
+    let mut cfi = ChunkSeq::new[u64]();
+    let code = encode_block_pass(
+        in words,
+        true,
+        inout relocations,
+        true,
+        false,
+        inout unwind,
+        inout cfi
+    );
+    let frame_program = system_v_program(in cfi.as_slice(), code.len());
+    program.extend(in frame_program.as_slice());
+    code
 }
 
 pub fn encode_windows_function(
@@ -3397,7 +3463,8 @@ pub fn encode_windows_function(
     if (word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) == 0 {
         return ChunkSeq::new[u8]();
     }
-    encode_block_pass(in words, true, inout relocations, true, true, inout unwind)
+    let mut cfi = ChunkSeq::new[u64]();
+    encode_block_pass(in words, true, inout relocations, true, true, inout unwind, inout cfi)
 }
 
 fn packed_float_compare_needs_temp(mode: u64) -> bool {
@@ -3779,7 +3846,8 @@ fn encode_block_pass(
     inout relocations: ChunkSeq[u64],
     optimize: bool,
     windows_frames: bool,
-    inout unwind: ChunkSeq[u8]
+    inout unwind: ChunkSeq[u8],
+    inout cfi: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
     if words.len() < HEADER_WORDS {
         return ChunkSeq::new[u8]();
@@ -3899,17 +3967,20 @@ fn encode_block_pass(
         if folded.len() != 0 {
             let mut folded_relocations = ChunkSeq::new[u64]();
             let mut folded_unwind = ChunkSeq::new[u8]();
+            let mut folded_cfi = ChunkSeq::new[u64]();
             let output = encode_block_pass(
                 in folded.as_slice(),
                 allow_relocations,
                 inout folded_relocations,
                 false,
                 windows_frames,
-                inout folded_unwind
+                inout folded_unwind,
+                inout folded_cfi
             );
             if output.len() != 0 {
                 relocations.extend(in folded_relocations.as_slice());
                 unwind.extend(in folded_unwind.as_slice());
+                cfi.extend(in folded_cfi.as_slice());
                 return output;
             }
         }
@@ -3956,17 +4027,22 @@ fn encode_block_pass(
         }
     } else {
         emit(inout output, in Instruction::FrameEnter(frame_size));
+        if frame_size != 0 {
+            cfi_event(inout cfi, EVENT_ENTER, output.len(), widen_u64(frame_size), 0);
+        }
         preserve_registers(
             inout output,
             allocation.callee_save_mask,
             allocation.callee_save_frame,
             SPILL_SLOT_BYTES,
-            false
+            false,
+            inout cfi
         );
     }
     let mut branch_ends = ChunkSeq::new[u64]();
     let mut branch_depth: u64 = 0;
     let mut clobber_index: u64 = 0;
+    let mut ignored_events = ChunkSeq::new[u64]();
     let mut labels = ChunkSeq::new[Label]();
     let mut fixups = ChunkSeq::new[Fixup]();
     let mut table_fixups = ChunkSeq::new[TableFixup]();
@@ -4123,7 +4199,8 @@ fn encode_block_pass(
                 in allocation,
                 in record,
                 index,
-                inout relocations
+                inout relocations,
+                inout cfi
             );
             return output;
         }
@@ -4139,7 +4216,14 @@ fn encode_block_pass(
             } else {
                 SPILL_SLOT_BYTES
             };
-            preserve_registers(inout output, saved, allocation.save_frame, slot_bytes, false);
+            preserve_registers(
+                inout output,
+                saved,
+                allocation.save_frame,
+                slot_bytes,
+                false,
+                inout ignored_events
+            );
             if call {
                 emit_call_relocation(
                     inout output,
@@ -4159,7 +4243,14 @@ fn encode_block_pass(
             } else {
                 emit_fixed_arithmetic(inout output, in allocation, in record, in home);
             }
-            preserve_registers(inout output, saved, allocation.save_frame, slot_bytes, true);
+            preserve_registers(
+                inout output,
+                saved,
+                allocation.save_frame,
+                slot_bytes,
+                true,
+                inout ignored_events
+            );
             clobber_index = wrapping_add(clobber_index, 1);
             continue;
         }
@@ -4181,7 +4272,7 @@ fn encode_block_pass(
                 } else {
                     Location::Absent
                 };
-                emit_return(inout output, in low, in high, in allocation, float_return);
+                emit_return(inout output, in low, in high, in allocation, float_return, inout cfi);
             }
             if record.op == BLOCK_RETURN {
                 continue;
@@ -4487,6 +4578,6 @@ fn encode_block_pass(
     } else {
         Location::Absent
     };
-    emit_return(inout output, in low, in high, in allocation, float_return);
+    emit_return(inout output, in low, in high, in allocation, float_return, inout cfi);
     output
 }
