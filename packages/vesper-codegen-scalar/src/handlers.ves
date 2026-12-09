@@ -17,7 +17,7 @@ use @vesper/check-data::names::{Names};
 use @vesper/check-data::input::{Reader};
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/place-ir::{FnRow, InstRow, Program};
-use @vesper/place-ir::codes::{Op, Term};
+use @vesper/place-ir::codes::{Op, Pat, Term};
 use @vesper/bounds-hoist::hoists::{
     HOIST_NONE, PREHEADER_VIEW, VIEW_STEPS_MASK, VIEW_STEPS_SHIFT, view_tail_words
 };
@@ -545,6 +545,21 @@ impl Gen {
     // the walk inlines them.
     fn inline_call_count(in self, fi: u64, x: u64, depth: u64, in env: ChunkSeq[u64]) -> u64 {
         let callee = self.inline_site(x);
+        if callee == NONE64 && self.program.inst(x).op == Op::Indirect && depth < INLINE_DEPTH {
+            // The calls of the closure an indirect call expands
+            // (`native::graph_calls`), under no bound functions.
+            let target = site_target(in self.program, fi, in env, x);
+            if target < CLOSURE_TARGET {
+                return 0;
+            }
+            let closure = closure_graph_of(
+                in self.program,
+                in self.ctx.names,
+                wrapping_sub(target, inc(CLOSURE_TARGET))
+            );
+            let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            return self.graph_call_count_at(closure, inc(depth), in none);
+        }
         if callee == NONE64 || depth >= INLINE_DEPTH {
             return 0;
         }
@@ -605,6 +620,16 @@ impl Gen {
                     c = inc(c);
                     // The graph an inlined call expands has its calls
                     // listed after the handlers' so far (#5717).
+                    grow_set(inout s.bases, off, n);
+                    n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
+                } else if split
+                    && op == Op::Indirect
+                    && site_target(in self.program, fi, in self.fn_env, x) != 0
+                {
+                    // An indirect call of a known function in the body's own
+                    // graph is listed with its nested calls (#6716).
+                    grow_set(inout s.calls, off, n);
+                    n = inc(n);
                     grow_set(inout s.bases, off, n);
                     n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
                 } else if !split && is_site(in self.program, fi, in self.fn_env, x) {
@@ -722,7 +747,12 @@ impl Gen {
         swap(inout outer_fused, inout self.fused);
         let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         self.nested_depth = inc(self.nested_depth);
+        // A graph that calls what the walk expands in its caller has function
+        // values that are tags, as the top-level graph's (`body_plan`).
+        let outer_lane = self.fn_lane;
+        self.fn_lane = outer_lane || self.graph_inlines(self.program.function(fi));
         let ok = self.body_nested_words(fi, base, in top, inout builtin_calls, inout words);
+        self.fn_lane = outer_lane;
         self.nested_depth = wrapping_sub(self.nested_depth, 1);
         swap(inout outer_fused, inout self.fused);
         swap(inout outer, inout self.sp);
@@ -1655,6 +1685,35 @@ fn env_lookup(in env: ChunkSeq[u64], name: u64) -> u64 {
     0
 }
 
+// A `Bind`'s pattern word, and a `Pat::Bind` pattern's name.
+const BIND_PATTERN: u64 = 1;
+const BIND_NAME: u64 = 4;
+
+// `native::bound_once`: the value the one `let` of local `name` in graph `f`
+// binds, or NONE64 when the graph binds it any other way, more than once, or
+// assigns it.
+pub fn bound_once(in program: Program, f: FnRow, name: u64) -> u64 {
+    let mut found = NONE64;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for ii in 0..row.ic {
+            let x = program.inst(add(row.i0, ii));
+            if x.op == Op::Bind
+                && program.op(add(x.a, BIND_PATTERN)) == Pat::Bind
+                && program.op(add(x.a, BIND_NAME)) == name
+            {
+                if found != NONE64 {
+                    return NONE64;
+                }
+                found = program.op(x.a);
+            } else if x.op == Op::Write && program.op(x.a) == name {
+                return NONE64;
+            }
+        }
+    }
+    found
+}
+
 // `native::static_function`: the name + 1 of the function value `v` of graph
 // `fi` statically is, else 0: a read of a name `env` binds, or of a
 // generic-free top-level function that no local or parameter shadows.
@@ -1677,6 +1736,12 @@ pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v
             let bound = env_lookup(in env, root);
             if bound != 0 {
                 return bound;
+            }
+            // A local bound once to a function value is that function
+            // (#6716): the value its one `let` binds.
+            let once = bound_once(in program, f, root);
+            if once != NONE64 {
+                return static_function_in(in program, fi, in env, once);
             }
             let target = function_named(in program, root);
             if target == 0
@@ -2016,6 +2081,33 @@ pub fn nested_call_insts(
                     NESTED_PARENT_OWN | x,
                     inout r#out
                 );
+            } else if op == Op::Indirect && site_target(in program, fi, in none, x) != 0 {
+                // An indirect call of a known function in the body's own graph
+                // (#6716): a site, then the calls of the closure it expands.
+                let at = r#out.len() / NESTED_SITE_WORDS;
+                let target = site_target(in program, fi, in none, x);
+                r#out.push(x);
+                r#out.push(target);
+                r#out.push(site_bound(in program, fi, in none, x));
+                r#out.push(0);
+                if target >= CLOSURE_TARGET {
+                    let closure = closure_graph_of(
+                        in program,
+                        in names,
+                        wrapping_sub(target, inc(CLOSURE_TARGET))
+                    );
+                    graph_call_insts(
+                        in program,
+                        in names,
+                        in handlers,
+                        in inline,
+                        closure,
+                        1,
+                        in none,
+                        inc(at),
+                        inout r#out
+                    );
+                }
             }
         }
     }

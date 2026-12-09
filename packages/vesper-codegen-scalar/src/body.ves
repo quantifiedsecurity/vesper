@@ -69,8 +69,8 @@ use super::refusals::{
     seq_label_code
 };
 use super::handlers::{
-    CLOSURE_TARGET, CallSlots, HANDLER_BASE, HANDLER_HOME, closure_graph_of, inner_env, site_target,
-    static_function_in
+    CLOSURE_TARGET, CallSlots, HANDLER_BASE, HANDLER_HOME, bound_once, closure_graph_of, inner_env,
+    site_target, static_function_in
 };
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -2141,13 +2141,17 @@ impl Gen {
     }
 
     // Whether graph `f` calls a function the walk expands in its caller
-    // (`inline_callee`): its function values are tags (#5717).
+    // (`inline_callee`), makes a closure or names a function: its function
+    // values are tags (#5717).
     fn graph_inlines(in self, f: FnRow) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
+                if i.op == Op::Closure
+                    || (i.op == Op::Read && self.fn_tag_read(i))
+                    || (i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64)
+                {
                     return true;
                 }
             }
@@ -2160,7 +2164,10 @@ impl Gen {
     // parameters): its tag (#5717).
     fn fn_tag_read(in self, i: InstRow) -> bool {
         let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        static_function_in(in self.program, self.fi, in none, widen_u64(i.dest)) != 0
+        // A local bound once to a function reads as the local (its home's
+        // word), not as the function's name (#6716).
+        bound_once(in self.program, self.program.function(self.fi), self.program.op(i.a)) == NONE64
+            && static_function_in(in self.program, self.fi, in none, widen_u64(i.dest)) != 0
     }
 
     // The function index of the graph a call to `name` inlines (#5717), or
@@ -4808,6 +4815,9 @@ impl Gen {
         // The first operand an indirect call's own block reads again: a
         // `resume` call's callee is only read by the dispatch.
         let mut reread_from: u64 = 0;
+        // The callee value of an indirect call of a known target: the walk
+        // reads it with the dispatch's operands, once.
+        let mut callee_value: u64 = NONE64;
         let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
         // An empty tuple `()` is the unit value, as `Codegen::data_into`
         // makes of a layout with no words (bbr `ack_check`, #2873).
@@ -5486,6 +5496,11 @@ impl Gen {
             // dispatch block, called with scalar arguments read `in`.
             kind = INST_CLOSURE_CALL;
             indirect = true;
+            callee_value = self.body_value(in h, self.program.op(i.a));
+            if callee_value == NONE64 {
+                return false;
+            }
+            reread_from = 1;
             if kept != 0 || self.body_lane(i.ty) == LANE_PRODUCT {
                 return false;
             }
@@ -5498,6 +5513,11 @@ impl Gen {
             // `in`, and it neither fails nor writes a stored result.
             kind = INST_CALL;
             indirect = true;
+            callee_value = self.body_value(in h, self.program.op(i.a));
+            if callee_value == NONE64 {
+                return false;
+            }
+            reread_from = 1;
             let callee = self.body_function(n32(wrapping_sub(self.site_target, 1)));
             if callee == NONE64 || kept != 0 || self.body_lane(i.ty) == LANE_PRODUCT {
                 return false;
@@ -5812,7 +5832,12 @@ impl Gen {
             o.push(dest);
             o.push(post);
             o.push(location);
-            o.push(ops.len());
+            if callee_value == NONE64 {
+                o.push(ops.len());
+            } else {
+                o.push(inc(ops.len()));
+                o.push(callee_value);
+            }
             for k in 0..ops.len() {
                 o.push(u64_at(in ops, k));
             }
@@ -8824,6 +8849,21 @@ impl Gen {
         row.tail == 0 && row.n == 0
     }
 
+    // Whether `name` is one of `f`'s parameters (the header's names).
+    fn body_header_param(in self, f: FnRow, name: u64) -> bool {
+        let mut i = f.ha;
+        let np = self.program.op(i);
+        i = inc(i);
+        for k in 0..np {
+            if self.program.op(i) == name {
+                return true;
+            }
+            let nproj = self.program.op(add(i, 2));
+            i = add(add(add(i, 3), nproj), 3);
+        }
+        false
+    }
+
     // The locals that keep a home slot on the optimize path as well
     // (`register_locals`): those lent `inout` or `sink` to a call with a
     // non-empty effect row, which may fail or perform an effect and so
@@ -8866,6 +8906,22 @@ impl Gen {
                 if i.op == Op::Write {
                     let root = self.body_place_root(n32(self.program.op(i.a)));
                     count_name(inout used, inout uses, widen_u64(root), weight);
+                    continue;
+                }
+                if i.op == Op::Indirect {
+                    // `register_locals` keeps the place of every argument of
+                    // an indirect call in memory (`place_roots`); a parameter
+                    // of an inlined graph stays in its register.
+                    for k in 0..self.program.op(inc(i.a)) {
+                        let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                        let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+                        if root != 0
+                            && !(self.nested_depth != 0
+                                && self.body_header_param(f, wrapping_sub(root, 1)))
+                        {
+                            homed.push(wrapping_sub(root, 1));
+                        }
+                    }
                     continue;
                 }
                 if i.op != Op::Call {
@@ -9687,7 +9743,13 @@ impl Gen {
             // `alloc`; `in_param_registers` leaves an `in` parameter in one).
             let unit_home = self.body_unit(t)
                 && !(is_param && self.body_in_register(f, in h, name));
+            // A function value local is a tag word `register_locals` does
+            // not keep in a register (#6716); a function parameter is one
+            // `in_param_registers` does.
+            let local_def = default_type(inout self.ctx.types, t);
+            let fn_local = !is_param && self.ctx.types.node(local_def).kind == TyKind::Fn;
             let mut home = unit_home
+                || fn_local
                 || (seq && !(is_param && self.body_in_register(f, in h, name)));
             for j in 0..homed.len() {
                 if u64_at(in homed, j) == name {

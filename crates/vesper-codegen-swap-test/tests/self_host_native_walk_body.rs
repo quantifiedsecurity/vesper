@@ -14212,6 +14212,54 @@ fn vesper_closure_body_calls_match() {
     });
 }
 
+/// Closures and function names bound to locals and called in the body's own
+/// graph (#6716): the call is a nested site of the request, listed with the
+/// calls of the closure it expands.
+const LOCAL_CLOSURE_SOURCE: &str = "
+fn bump(x: u64) -> u64 {
+    wrapping_add(x, 1)
+}
+fn scaled(x: u64) -> u64 {
+    let k: u64 = 3;
+    let f = |v: u64| wrapping_mul(bump(v), k);
+    f(x)
+}
+fn named(x: u64) -> u64 {
+    let g = bump;
+    g(g(x))
+}
+fn two(x: u64) -> u64 {
+    let base: u64 = 7;
+    let f = |v: u64| wrapping_add(v, base);
+    let h = |a: u64, b: u64| wrapping_add(a, b);
+    wrapping_add(f(x), h(x, 2))
+}
+fn main() -> u64 {
+    wrapping_add(scaled(2), wrapping_add(named(1), two(5)))
+}
+";
+
+#[test]
+fn vesper_local_closures_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LOCAL_CLOSURE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("local_closures", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("local_closures: {}; emitted {names:?}", total.summary());
+        for function in ["scaled", "named", "two", "main"] {
+            assert!(
+                names.iter().any(|n| n == function),
+                "{function} should come from Vesper: {names:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
 /// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
 const GUARD_NEVER_SOURCE: &str = "

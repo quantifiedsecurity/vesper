@@ -30,7 +30,7 @@ use @vesper/check-data::world::{World};
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, Program, read_program_sized};
-use @vesper/place-ir::codes::{Op};
+use @vesper/place-ir::codes::{Op, Pat};
 use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
@@ -533,6 +533,35 @@ fn has_param(in p: Program, f: FnRow, name: u32) -> bool {
     false
 }
 
+// A `Bind`'s pattern word, and a `Pat::Bind` pattern's name.
+const BIND_PATTERN: u64 = 1;
+const BIND_NAME: u64 = 4;
+
+// `native::bound_once`: the value the one `let` of local `name` in graph `f`
+// binds, or NONE64 when the graph binds it any other way, more than once, or
+// assigns it.
+fn bound_once(in p: Program, f: FnRow, name: u64) -> u64 {
+    let mut found = NONE64;
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let x = p.inst(ii);
+            if x.op == Op::Bind
+                && p.op(add(x.a, BIND_PATTERN)) == Pat::Bind
+                && p.op(add(x.a, BIND_NAME)) == name
+            {
+                if found != NONE64 {
+                    return NONE64;
+                }
+                found = p.op(x.a);
+            } else if x.op == Op::Write && p.op(x.a) == name {
+                return NONE64;
+            }
+        }
+    }
+    found
+}
+
 // `native::static_function` of a function with no bound parameters: the
 // name + 1 of the top-level, generic-free function that value `v` of
 // graph `f` reads whole (a name no local or parameter shadows), else 0.
@@ -551,6 +580,12 @@ fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u
                 return 0;
             }
             let root = n32(p.op(inst.a));
+            // A local bound once to a function value is that function
+            // (#6716): the value its one `let` binds.
+            let once = bound_once(in p, f, widen_u64(root));
+            if once != NONE64 {
+                return static_function(in d, in p, f, in locals, once);
+            }
             let source = d.function(root);
             if source == NONE32
                 || w(d.fn_info(source).generic_count) != 0

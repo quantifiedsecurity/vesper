@@ -478,6 +478,11 @@ fn static_function(
     if let Some(function) = env.get(root) {
         return Some(function.clone());
     }
+    // A local bound once to a function value is that function (#6716): its
+    // tag is the one `let` defined, and nothing assigns it again.
+    if let Some(bound) = bound_once(f, root) {
+        return static_function(world, f, env, bound);
+    }
     (world
         .functions
         .get(root)
@@ -485,6 +490,30 @@ fn static_function(
         && !f.locals.contains_key(root)
         && f.params.iter().all(|p| &p.name != root))
     .then(|| root.clone())
+}
+/// The value the one `let` of local `name` in graph `f` binds, or `None` when
+/// the graph binds it any other way or more than once, or assigns it.
+fn bound_once(f: &crate::ir::FunctionIr, name: &str) -> Option<crate::ir::ValueId> {
+    let mut found = None;
+    for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
+        match &inst.op {
+            crate::ir::Op::Bind { pattern, value } => {
+                let mut names = BTreeSet::new();
+                bound_names(pattern, &mut names);
+                if names.contains(name) {
+                    let simple = matches!(&pattern.kind, PatternKind::Bind(n) if n == name);
+                    if !simple || found.replace(*value).is_some() {
+                        return None;
+                    }
+                }
+            }
+            crate::ir::Op::Write { place, .. } if place.split('.').next() == Some(name) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    found
 }
 /// The call `inst` of graph `f` as the request lists it, or `None` for an
 /// instruction that is no call: an `Op::Call`, or an `Op::Indirect` whose
@@ -535,6 +564,41 @@ fn nested_calls<'a>(
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
         handle_calls(world, program, inst, 0, &env, vars, out, owners);
         inline_calls(world, program, f, inst, 0, &env, vars, out, owners);
+        // An indirect call of a statically known function or closure in the
+        // graph's own body (#6716): a site of its own, listed here with the
+        // calls of the closure it expands, where `graph_calls` lists one in a
+        // nested graph.
+        if matches!(inst.op, crate::ir::Op::Indirect { .. })
+            && let Some(site) = call_site(world, f, &env, inst)
+        {
+            let closure = site
+                .target
+                .as_deref()
+                .filter(|t| t.starts_with(CLOSURE_GRAPH_PREFIX))
+                .and_then(|t| program.functions.get(t));
+            owners.insert(
+                std::ptr::from_ref(inst),
+                NestedOwner {
+                    locals: &f.locals,
+                    inlined: false,
+                    vars: vars.clone(),
+                },
+            );
+            out.push(site);
+            if let Some(g) = closure {
+                graph_calls(
+                    world,
+                    program,
+                    g,
+                    1,
+                    true,
+                    &FunctionEnv::new(),
+                    vars,
+                    out,
+                    owners,
+                );
+            }
+        }
     }
 }
 /// The IR graph of the callee of `inst` when the body hook plans it inline
