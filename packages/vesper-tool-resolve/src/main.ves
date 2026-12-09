@@ -1,0 +1,1650 @@
+// `vesper-resolve`: offline Loom resolution and locked validation
+// (crates/vesper-tools/src/resolve.rs, #6807). The manifest, the catalog and
+// the snapshots are read by @vesper/loom-calculus with serde's error text,
+// @vesper/loom-solver searches or validates, and the documents are written
+// here the way serde_json writes them.
+use @vesper/loom-calculus::{check_upgrade, validate_manifest, validate_solution};
+use @vesper/loom-calculus::lock_json::{catalog_from_json, solution_from_json};
+use @vesper/loom-calculus::lock_words::{
+    Encoded, manifest_encoded, request_encoded, solution_encoded, upgrade_encoded
+};
+use @vesper/loom-calculus::manifest_toml::{manifest_from_toml};
+use @vesper/loom-solver::{resolve, validate_locked};
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, error_text, process_id, read_path, replace_compiler_output};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, byte_at,
+    json_string, print, push_decimal, report_error, same, starts_with_byte
+};
+use self::json_text::{NONE, decode_string, elements, member_start, render, string_end};
+
+const HELP: Str = "Usage: vesper resolve [Loom.toml] --catalog <catalog.json> [--features a,b] [--json]\n  Fresh resolution: [--max-decisions N] [--baseline old.lock] [-o Loom.lock]\n  Read-only validation: --locked [--lockfile Loom.lock]\n";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const OPTION_CATALOG: Str = "--catalog";
+const OPTION_OUTPUT: Str = "-o";
+const OPTION_LOCKED: Str = "--locked";
+const OPTION_BASELINE: Str = "--baseline";
+const OPTION_LOCKFILE: Str = "--lockfile";
+const OPTION_FEATURES: Str = "--features";
+const OPTION_MAX_DECISIONS: Str = "--max-decisions";
+const OPTION_JSON: Str = "--json";
+const DEFAULT_MANIFEST: Str = "Loom.toml";
+const DEFAULT_LOCKFILE: Str = "Loom.lock";
+const MANIFEST_SUBJECT: Str = "Loom.toml";
+const STATUS_RESOLVED: Str = "resolved";
+const STATUS_LOCKED: Str = "locked";
+const ACTION_LOCK: Str = "lock validation";
+const ACTION_RESOLUTION: Str = "resolution";
+const NO_PACKAGE: Str = "snapshot";
+const KIND_INVALID_BASELINE: Str = "invalid_baseline";
+const KIND_CAPABILITY_ESCALATION: Str = "capability_escalation";
+const KIND_UPGRADE_MISMATCH: Str = "upgrade_mismatch";
+const UPGRADE_CODE_CAPABILITY: Str = "capability_escalation";
+const UPGRADE_CODE_UNSAFE_FFI: Str = "unsafe_ffi_policy_relaxed";
+const MANIFEST_SYNTAX: Str = "manifest_syntax";
+const STAGE_PREFIX: Str = ".vesper-tmp-";
+const STAGE_SUFFIX: Str = "-0";
+const CURRENT_DIRECTORY: Str = "./";
+const INVALID_UTF8: Str = "stream did not contain valid UTF-8";
+
+// `--max-decisions`' default and the schema versions the documents carry.
+const DEFAULT_MAX_DECISIONS: u64 = 100000;
+const SOLUTION_SCHEMA_VERSION: u64 = 1;
+const UPGRADE_SCHEMA_VERSION: u64 = 1;
+
+const OPTION_START: u8 = 45;
+const APOSTROPHE: u8 = 39;
+const PLUS: u8 = 43;
+const EQUALS: u8 = 61;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const SLASH: u8 = 47;
+const OBJECT_END: u8 = 125;
+const ARRAY_START: u8 = 91;
+const ARRAY_END: u8 = 93;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+const MAX_U64: u64 = 18446744073709551615;
+
+// UTF-8 lead bytes and continuation ranges (`str::from_utf8`).
+enum Utf8: u64 {
+    Ascii = 128,
+    ContinuationFirst = 128,
+    ContinuationLast = 191,
+    TwoByteFirst = 194,
+    TwoByteLast = 223,
+    ThreeByteFirst = 224,
+    ThreeByteLast = 239,
+    ThreeByteLow = 224,
+    ThreeByteLowFirst = 160,
+    SurrogateLead = 237,
+    SurrogateLast = 159,
+    FourByteFirst = 240,
+    FourByteLast = 244,
+    FourByteLow = 240,
+    FourByteLowFirst = 144,
+    FourByteHigh = 244,
+    FourByteHighLast = 143
+}
+
+// What the arguments ask for.
+enum Parsed {
+    Help,
+    Failed,
+    Ready,
+}
+
+// The options of `vesper resolve`, as `resolve` of the Rust tool reads them.
+struct Options {
+    manifest: ChunkSeq[u8],
+    has_manifest: bool,
+    catalog: ChunkSeq[u8],
+    has_catalog: bool,
+    output: ChunkSeq[u8],
+    has_output: bool,
+    locked: bool,
+    lockfile: ChunkSeq[u8],
+    has_lockfile: bool,
+    baseline: ChunkSeq[u8],
+    has_baseline: bool,
+    features: Arguments,
+    max_decisions: u64,
+    explicit_budget: bool,
+    json: bool,
+}
+
+// The word cursor over a result.
+struct Cursor {
+    at: u64,
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn is(in text: Slice[u8], in option: Str) -> bool {
+    same(in text, in option.as_bytes())
+}
+
+fn set_message(inout message: ChunkSeq[u8], in text: Str) {
+    message.clear();
+    message.extend(in text.as_bytes());
+}
+
+// `<path>: <detail>`.
+fn set_prefixed(inout message: ChunkSeq[u8], in path: Slice[u8], in detail: Slice[u8]) {
+    message.clear();
+    message.extend(in path);
+    message.push(COLON);
+    message.push(SPACE);
+    message.extend(in detail);
+}
+
+// `<path>: <middle><detail>`.
+fn set_prefixed_with(
+    inout message: ChunkSeq[u8],
+    in path: Slice[u8],
+    in middle: Str,
+    in detail: Slice[u8]
+) {
+    message.clear();
+    message.extend(in path);
+    message.push(COLON);
+    message.push(SPACE);
+    message.extend(in middle.as_bytes());
+    message.extend(in detail);
+}
+
+// `usize::from_str`: digits with an optional leading `+`, no overflow.
+fn parse_usize(in text: Slice[u8], inout value: u64) -> bool {
+    let mut start: u64 = 0;
+    if byte_at(in text, 0) == PLUS {
+        start = 1;
+    }
+    if start >= text.len() {
+        return false;
+    }
+    let mut v: u64 = 0;
+    for i in start..text.len() {
+        let c = byte_at(in text, i);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return false;
+        }
+        let digit = widen_u64(wrapping_sub(c, DIGIT_ZERO));
+        if v > wrapping_sub(MAX_U64, digit) / DECIMAL_BASE {
+            return false;
+        }
+        v = wrapping_add(wrapping_mul(v, DECIMAL_BASE), digit);
+    }
+    value = v;
+    true
+}
+
+fn new_options() -> Options {
+    Options {
+        manifest: ChunkSeq::new[u8](),
+        has_manifest: false,
+        catalog: ChunkSeq::new[u8](),
+        has_catalog: false,
+        output: ChunkSeq::new[u8](),
+        has_output: false,
+        locked: false,
+        lockfile: ChunkSeq::new[u8](),
+        has_lockfile: false,
+        baseline: ChunkSeq::new[u8](),
+        has_baseline: false,
+        features: Arguments { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() },
+        max_decisions: DEFAULT_MAX_DECISIONS,
+        explicit_budget: false,
+        json: false
+    }
+}
+
+// `--features a,b`: each name into the set; false at an empty name.
+fn add_features(inout o: Options, in names: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= wrapping_add(names.len(), 1) {
+            break;
+        }
+        if i == names.len() || byte_at(in names, i) == COMMA {
+            if i == start {
+                return false;
+            }
+            o.features.bytes.extend(in names[start..i]);
+            o.features.ends.push(o.features.bytes.len());
+            start = wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u8]) -> Parsed {
+    let count = argument_count(in args);
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let arg = argument(in args, i);
+        i = wrapping_add(i, 1);
+        let text = arg.as_slice();
+        if is(in text, in OPTION_CATALOG) {
+            if i >= count {
+                set_message(inout message, in "--catalog requires a JSON catalog path");
+                return Parsed::Failed;
+            }
+            o.catalog = argument(in args, i);
+            o.has_catalog = true;
+            i = wrapping_add(i, 1);
+        } else if is(in text, in OPTION_OUTPUT) {
+            if i >= count {
+                set_message(inout message, in "-o requires a lockfile path");
+                return Parsed::Failed;
+            }
+            o.output = argument(in args, i);
+            o.has_output = true;
+            i = wrapping_add(i, 1);
+        } else if is(in text, in OPTION_LOCKED) {
+            o.locked = true;
+        } else if is(in text, in OPTION_BASELINE) {
+            if o.has_baseline {
+                set_message(inout message, in "--baseline may only be specified once");
+                return Parsed::Failed;
+            }
+            if i >= count {
+                set_message(inout message, in "--baseline requires a snapshot path");
+                return Parsed::Failed;
+            }
+            o.baseline = argument(in args, i);
+            o.has_baseline = true;
+            i = wrapping_add(i, 1);
+        } else if is(in text, in OPTION_LOCKFILE) {
+            if o.has_lockfile {
+                set_message(inout message, in "--lockfile may only be specified once");
+                return Parsed::Failed;
+            }
+            if i >= count {
+                set_message(inout message, in "--lockfile requires a path");
+                return Parsed::Failed;
+            }
+            o.lockfile = argument(in args, i);
+            o.has_lockfile = true;
+            i = wrapping_add(i, 1);
+        } else if is(in text, in OPTION_FEATURES) {
+            if i >= count {
+                set_message(inout message, in "--features requires comma-separated feature names");
+                return Parsed::Failed;
+            }
+            let names = argument(in args, i);
+            i = wrapping_add(i, 1);
+            if !add_features(inout o, in names.as_slice()) {
+                set_message(inout message, in "--features contains an empty feature name");
+                return Parsed::Failed;
+            }
+        } else if is(in text, in OPTION_MAX_DECISIONS) {
+            o.explicit_budget = true;
+            if i >= count {
+                set_message(inout message, in "--max-decisions requires a positive integer");
+                return Parsed::Failed;
+            }
+            let number = argument(in args, i);
+            i = wrapping_add(i, 1);
+            let mut value: u64 = 0;
+            if !parse_usize(in number.as_slice(), inout value) {
+                set_message(inout message, in "invalid --max-decisions value");
+                return Parsed::Failed;
+            }
+            if value == 0 {
+                set_message(inout message, in "--max-decisions must be positive");
+                return Parsed::Failed;
+            }
+            o.max_decisions = value;
+        } else if is(in text, in OPTION_JSON) {
+            o.json = true;
+        } else if is(in text, in HELP_LONG) || is(in text, in HELP_SHORT) {
+            return Parsed::Help;
+        } else if starts_with_byte(in text, OPTION_START) {
+            message.clear();
+            message.extend(in "unknown resolve option '".as_bytes());
+            message.extend(in text);
+            message.push(APOSTROPHE);
+            return Parsed::Failed;
+        } else {
+            if o.has_manifest {
+                set_message(inout message, in "resolve accepts one root manifest");
+                return Parsed::Failed;
+            }
+            o.manifest = copy_bytes(in text);
+            o.has_manifest = true;
+        }
+    }
+    Parsed::Ready
+}
+
+// ------------------------------------------------------------- files
+
+// `str::from_utf8` accepts `bytes`.
+fn is_utf8(in bytes: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i >= bytes.len() {
+            return true;
+        }
+        let c = widen_u64(byte_at(in bytes, i));
+        if c < Utf8::Ascii {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut extra: u64 = 0;
+        let mut low = Utf8::ContinuationFirst;
+        let mut high = Utf8::ContinuationLast;
+        if c >= Utf8::TwoByteFirst && c <= Utf8::TwoByteLast {
+            extra = 1;
+        } else if c >= Utf8::ThreeByteFirst && c <= Utf8::ThreeByteLast {
+            extra = 2;
+            if c == Utf8::ThreeByteLow {
+                low = Utf8::ThreeByteLowFirst;
+            }
+            if c == Utf8::SurrogateLead {
+                high = Utf8::SurrogateLast;
+            }
+        } else if c >= Utf8::FourByteFirst && c <= Utf8::FourByteLast {
+            extra = 3;
+            if c == Utf8::FourByteLow {
+                low = Utf8::FourByteLowFirst;
+            }
+            if c == Utf8::FourByteHigh {
+                high = Utf8::FourByteHighLast;
+            }
+        } else {
+            return false;
+        }
+        for k in 1..wrapping_add(extra, 1) {
+            let d = widen_u64(byte_at(in bytes, wrapping_add(i, k)));
+            let lo = if k == 1 { low } else { Utf8::ContinuationFirst };
+            let hi = if k == 1 { high } else { Utf8::ContinuationLast };
+            if wrapping_add(i, k) >= bytes.len() || d < lo || d > hi {
+                return false;
+            }
+        }
+        i = wrapping_add(i, wrapping_add(extra, 1));
+    }
+}
+
+fn read_failure(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        data = read_path(in path);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `fs::read(path)` with `<path>: <error>` as the message.
+fn read_file(
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_failure(in path, inout data) {
+        Option::Some(e) => {
+            let detail = error_text(e);
+            set_prefixed(inout message, in path, in detail.as_slice());
+            false
+        },
+        Option::None => true,
+    }
+}
+
+// `fs::read_to_string(path)`.
+fn read_text_file(
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if !read_file(in path, inout data, inout message) {
+        return false;
+    }
+    if !is_utf8(in data.as_slice()) {
+        set_prefixed(inout message, in path, in INVALID_UTF8.as_bytes());
+        return false;
+    }
+    true
+}
+
+// The directory part of `path` with its slash, or `./`.
+fn stage_prefix(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut at = path.len();
+    loop {
+        if at == 0 {
+            return copy_of(CURRENT_DIRECTORY);
+        }
+        if byte_at(in path, wrapping_sub(at, 1)) == SLASH {
+            let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            prefix.extend(in path[0..at]);
+            return prefix;
+        }
+        at = wrapping_sub(at, 1);
+    }
+}
+
+fn write_failure(
+    in path: Slice[u8],
+    in data: Slice[u8],
+    in staging: Slice[u8],
+    inout staged: bool
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        replace_compiler_output(in path, in data, in staging, inout staged);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `atomic_write(path, bytes)` of crates/vesper-tools/src/atomic_file.rs.
+fn write_file(
+    in path: Slice[u8],
+    in data: Slice[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut staging = stage_prefix(in path);
+    staging.extend(in STAGE_PREFIX.as_bytes());
+    push_decimal(inout staging, widen_u64(process_id()));
+    staging.extend(in STAGE_SUFFIX.as_bytes());
+    if os() == os_windows() {
+        staging.clear();
+    }
+    let mut staged = false;
+    match write_failure(in path, in data, in staging.as_slice(), inout staged) {
+        Option::Some(e) => {
+            let detail = error_text(e);
+            if staged || staging.len() == 0 {
+                set_prefixed(inout message, in path, in detail.as_slice());
+            } else {
+                set_prefixed(inout message, in staging.as_slice(), in detail.as_slice());
+            }
+            false
+        },
+        Option::None => true,
+    }
+}
+
+// ----------------------------------------------------------- documents
+
+// The text of string id `id` of a result whose words start with the table.
+fn id_text(in enc: Encoded, in words: ChunkSeq[u64], id: u64) -> ChunkSeq[u8] {
+    let occurrence = word_at(in words, wrapping_add(1, id));
+    let offset = word_at(in enc.occ, wrapping_mul(occurrence, 2));
+    let length = word_at(in enc.occ, wrapping_add(wrapping_mul(occurrence, 2), 1));
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in enc.text[offset..wrapping_add(offset, length)]);
+    r#out
+}
+
+fn word_at(in words: ChunkSeq[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn next_word(in words: ChunkSeq[u64], inout c: Cursor) -> u64 {
+    let v = word_at(in words, c.at);
+    c.at = wrapping_add(c.at, 1);
+    v
+}
+
+// The cursor just past the id table (`k, occurrence*k`).
+fn after_table(in words: ChunkSeq[u64]) -> Cursor {
+    Cursor { at: wrapping_add(1, word_at(in words, 0)) }
+}
+
+// A JSON string of `bytes`.
+fn put_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    json_string(inout r#out, in bytes);
+}
+
+// A JSON string of string id `id`.
+fn put_id(inout r#out: ChunkSeq[u8], in enc: Encoded, in words: ChunkSeq[u64], id: u64) {
+    let text = id_text(in enc, in words, id);
+    json_string(inout r#out, in text.as_slice());
+}
+
+// A package id or null.
+fn put_package(inout r#out: ChunkSeq[u8], in enc: Encoded, in words: ChunkSeq[u64], id: u64) {
+    if id == NONE {
+        put(inout r#out, "null");
+    } else {
+        put_id(inout r#out, in enc, in words, id);
+    }
+}
+
+// A set `n, id*` as a JSON array.
+fn put_id_set(
+    inout r#out: ChunkSeq[u8],
+    in enc: Encoded,
+    in words: ChunkSeq[u64],
+    inout c: Cursor
+) {
+    let n = next_word(in words, inout c);
+    r#out.push(ARRAY_START);
+    for k in 0..n {
+        if k > 0 {
+            r#out.push(COMMA);
+        }
+        let id = next_word(in words, inout c);
+        put_id(inout r#out, in enc, in words, id);
+    }
+    r#out.push(ARRAY_END);
+}
+
+// The calculus `Code` names, serde's `snake_case`.
+enum Code: u64 {
+    ManifestSyntax = 0,
+    InvalidCapability = 1,
+    UnsupportedBuildPolicy = 2,
+    InvalidFeature = 3,
+    UnknownFeature = 4,
+    UnknownDependency = 5,
+    InvalidSystemRequirement = 6,
+    DuplicatePackage = 7,
+    DuplicateSystemPackage = 8,
+    MissingRoot = 9,
+    MissingDependency = 10,
+    MissingSystemPackage = 11,
+    VersionMismatch = 12,
+    CapabilityEscalation = 13,
+    EdgeCapabilityEscalation = 14,
+    UnsafeFfiForbidden = 15
+}
+
+fn code_name(i: u64) -> Str {
+    if i == Code::ManifestSyntax {
+        MANIFEST_SYNTAX
+    } else if i == Code::InvalidCapability {
+        "invalid_capability"
+    } else if i == Code::UnsupportedBuildPolicy {
+        "unsupported_build_policy"
+    } else if i == Code::InvalidFeature {
+        "invalid_feature"
+    } else if i == Code::UnknownFeature {
+        "unknown_feature"
+    } else if i == Code::UnknownDependency {
+        "unknown_dependency"
+    } else if i == Code::InvalidSystemRequirement {
+        "invalid_system_requirement"
+    } else if i == Code::DuplicatePackage {
+        "duplicate_package"
+    } else if i == Code::DuplicateSystemPackage {
+        "duplicate_system_package"
+    } else if i == Code::MissingRoot {
+        "missing_root"
+    } else if i == Code::MissingDependency {
+        "missing_dependency"
+    } else if i == Code::MissingSystemPackage {
+        "missing_system_package"
+    } else if i == Code::VersionMismatch {
+        "version_mismatch"
+    } else if i == Code::CapabilityEscalation {
+        "capability_escalation"
+    } else if i == Code::EdgeCapabilityEscalation {
+        "edge_capability_escalation"
+    } else {
+        "unsafe_ffi_forbidden"
+    }
+}
+
+// The calculus diagnostics `n, (code, package, subject off, len, message
+// off, len)*` as a JSON array of `Diagnostic`s (declaration order); texts
+// index `pool`.
+fn diagnostics_json(
+    in enc: Encoded,
+    in words: ChunkSeq[u64],
+    inout c: Cursor,
+    in pool: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let n = next_word(in words, inout c);
+    r#out.push(ARRAY_START);
+    for k in 0..n {
+        if k > 0 {
+            r#out.push(COMMA);
+        }
+        let code = next_word(in words, inout c);
+        let package = next_word(in words, inout c);
+        let subject_at = next_word(in words, inout c);
+        let subject_len = next_word(in words, inout c);
+        let message_at = next_word(in words, inout c);
+        let message_len = next_word(in words, inout c);
+        put(inout r#out, "{\"code\":\"");
+        put(inout r#out, code_name(code));
+        put(inout r#out, "\",\"package\":");
+        put_package(inout r#out, in enc, in words, package);
+        put(inout r#out, ",\"subject\":");
+        put_string(inout r#out, in pool[subject_at..wrapping_add(subject_at, subject_len)]);
+        put(inout r#out, ",\"message\":");
+        put_string(inout r#out, in pool[message_at..wrapping_add(message_at, message_len)]);
+        r#out.push(OBJECT_END);
+    }
+    r#out.push(ARRAY_END);
+    r#out
+}
+
+// `parse_manifest`: the manifest's canonical JSON, or the JSON of its
+// errors (`serde_json::to_string(&errors)`).
+fn parse_manifest(
+    in source: Slice[u8],
+    inout json: ChunkSeq[u8],
+    inout errors: ChunkSeq[u8]
+) -> bool {
+    let (ok, body) = manifest_from_toml(in source);
+    if !ok {
+        put(inout errors, "[{\"code\":\"");
+        put(inout errors, MANIFEST_SYNTAX);
+        put(inout errors, "\",\"package\":null,\"subject\":");
+        put_string(inout errors, in MANIFEST_SUBJECT.as_bytes());
+        put(inout errors, ",\"message\":");
+        put_string(inout errors, in body.as_slice());
+        put(inout errors, "}]");
+        return false;
+    }
+    let enc = manifest_encoded(in body.as_slice());
+    let l = validate_manifest(in enc.words.as_slice(), in enc.text.as_slice());
+    let mut c = after_table(in l.r#out);
+    let diagnostics = diagnostics_json(in enc, in l.r#out, inout c, in l.pool);
+    if diagnostics.len() > 2 {
+        errors.extend(in diagnostics.as_slice());
+        return false;
+    }
+    json.extend(in body.as_slice());
+    true
+}
+
+// The members of the JSON array at `start` as a `[a, b)` table.
+fn spans_of(in t: Slice[u8], start: u64) -> ChunkSeq[u64] {
+    elements(in t, start)
+}
+
+// A text member's decoded bytes of the object at `obj`.
+fn text_member(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u8] {
+    let at = member_start(in t, obj, in name);
+    if at == NONE {
+        return ChunkSeq::new[u8]();
+    }
+    decode_string(in t, at, string_end(in t, at))
+}
+
+// The `package` object of the manifest at `manifest`.
+fn package_of(in t: Slice[u8], manifest: u64) -> u64 {
+    member_start(in t, manifest, in "package")
+}
+
+// A sorted, deduplicated set of the strings of `names` (`BTreeSet<String>`),
+// as a JSON array.
+fn features_json(in names: Arguments) -> ChunkSeq[u8] {
+    let count = argument_count(in names);
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        order.push(i);
+    }
+    for i in 1..count {
+        let item = word_at(in order, i);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = word_at(in order, wrapping_sub(j, 1));
+            let a = argument(in names, item);
+            let b = argument(in names, before);
+            if !bytes_less(in a.as_slice(), in b.as_slice()) {
+                break;
+            }
+            let _ = order.try_set(j, before);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = order.try_set(j, item);
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(ARRAY_START);
+    let mut written = false;
+    let mut previous: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..count {
+        let item = argument(in names, word_at(in order, k));
+        if written && same(in item.as_slice(), in previous.as_slice()) {
+            continue;
+        }
+        if written {
+            r#out.push(COMMA);
+        }
+        put_string(inout r#out, in item.as_slice());
+        previous = item;
+        written = true;
+    }
+    r#out.push(ARRAY_END);
+    r#out
+}
+
+fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let p = byte_at(in a, i);
+        let q = byte_at(in b, i);
+        if p != q {
+            return p < q;
+        }
+    }
+    a.len() < b.len()
+}
+
+// The text of the exact requirement of a root, `=<version>`: a requirement
+// has no build metadata, so the version is cut at its `+`.
+fn exact_text(in version: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(EQUALS);
+    for i in 0..version.len() {
+        let c = byte_at(in version, i);
+        if c == PLUS {
+            break;
+        }
+        r#out.push(c);
+    }
+    r#out
+}
+
+// The compact JSON of the solution a successful search returned: the root,
+// the selected catalog manifests and the selected native packages.
+fn solution_json(
+    in root_json: Slice[u8],
+    in catalog_json: Slice[u8],
+    in features: Arguments,
+    in enc: Encoded,
+    in words: ChunkSeq[u64],
+    inout c: Cursor
+) -> ChunkSeq[u8] {
+    let root_package = package_of(in root_json, 0);
+    let name = text_member(in root_json, root_package, in "name");
+    let version = text_member(in root_json, root_package, in "version");
+    let catalog_packages = spans_of(
+        in catalog_json,
+        member_start(in catalog_json, 0, in "packages")
+    );
+    let catalog_systems = spans_of(
+        in catalog_json,
+        member_start(in catalog_json, 0, in "system_packages")
+    );
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"schema_version\":");
+    push_decimal(inout r#out, SOLUTION_SCHEMA_VERSION);
+    put(inout r#out, ",\"roots\":[{\"name\":");
+    put_string(inout r#out, in name.as_slice());
+    put(inout r#out, ",\"version\":");
+    let exact = exact_text(in version.as_slice());
+    put_string(inout r#out, in exact.as_slice());
+    put(inout r#out, ",\"features\":");
+    let feature_set = features_json(in features);
+    r#out.extend(in feature_set.as_slice());
+    put(inout r#out, "}],\"packages\":[");
+    let selected = next_word(in words, inout c);
+    for k in 0..selected {
+        if k > 0 {
+            r#out.push(COMMA);
+        }
+        let which = next_word(in words, inout c);
+        put(inout r#out, "{\"manifest\":");
+        if which == NONE {
+            r#out.extend(in root_json);
+        } else {
+            let a = word_at(in catalog_packages, wrapping_mul(which, 2));
+            let b = word_at(in catalog_packages, wrapping_add(wrapping_mul(which, 2), 1));
+            r#out.extend(in catalog_json[a..b]);
+        }
+        put(inout r#out, ",\"features\":[");
+        let nf = next_word(in words, inout c);
+        let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _f in 0..nf {
+            ids.push(next_word(in words, inout c));
+        }
+        sort_ids(inout ids);
+        let mut last = NONE;
+        let mut written = false;
+        for f in 0..ids.len() {
+            let id = word_at(in ids, f);
+            if id == last {
+                continue;
+            }
+            if written {
+                r#out.push(COMMA);
+            }
+            put_id(inout r#out, in enc, in words, id);
+            last = id;
+            written = true;
+        }
+        put(inout r#out, "]}");
+    }
+    put(inout r#out, "],\"system_packages\":[");
+    let natives = next_word(in words, inout c);
+    for k in 0..natives {
+        if k > 0 {
+            r#out.push(COMMA);
+        }
+        let which = next_word(in words, inout c);
+        let a = word_at(in catalog_systems, wrapping_mul(which, 2));
+        let b = word_at(in catalog_systems, wrapping_add(wrapping_mul(which, 2), 1));
+        r#out.extend(in catalog_json[a..b]);
+    }
+    put(inout r#out, "]}");
+    r#out
+}
+
+fn sort_ids(inout ids: ChunkSeq[u64]) {
+    let count = ids.len();
+    for i in 1..count {
+        let item = word_at(in ids, i);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = word_at(in ids, wrapping_sub(j, 1));
+            if before <= item {
+                break;
+            }
+            let _ = ids.try_set(j, before);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = ids.try_set(j, item);
+    }
+}
+
+// ------------------------------------------------------------ results
+
+// `ErrorKind`, serde's `snake_case`.
+enum Kind: u64 {
+    InvalidInput = 0,
+    UnsupportedPolicy = 1,
+    Unsatisfiable = 2,
+    BudgetExhausted = 3,
+    LockedMismatch = 4
+}
+
+fn kind_name(i: u64) -> Str {
+    if i == Kind::InvalidInput {
+        "invalid_input"
+    } else if i == Kind::UnsupportedPolicy {
+        "unsupported_policy"
+    } else if i == Kind::Unsatisfiable {
+        "unsatisfiable"
+    } else if i == Kind::BudgetExhausted {
+        "budget_exhausted"
+    } else {
+        "locked_mismatch"
+    }
+}
+
+// The solver's diagnostic codes: the calculus `Code` names as `Debug` spells
+// them, then the solver's own, comma separated in code order.
+const SOLVER_CODES: Str = "ManifestSyntax,InvalidCapability,UnsupportedBuildPolicy,InvalidFeature,UnknownFeature,UnknownDependency,InvalidSystemRequirement,DuplicatePackage,DuplicateSystemPackage,MissingRoot,MissingDependency,MissingSystemPackage,VersionMismatch,CapabilityEscalation,EdgeCapabilityEscalation,UnsafeFfiForbidden,unsupported_schema,duplicate_candidate,conflicting_root,invalid_system_name,duplicate_system_candidate,unsupported_policy,unknown_feature,locked_root_mismatch,locked_manifest_mismatch,locked_candidate_missing,locked_features_mismatch,locked_unused_package,locked_package_missing,locked_system_missing,locked_unused_system,locked_system_candidate_missing,budget_exhausted,version_conflict,no_candidate,no_system_candidate,invalid_max_solutions,unknown_optimize_objective,insufficient_repro_attestations,unvetted_namespace,missing_candidate_metadata";
+
+// Entry `n` of the comma separated `list`.
+fn list_entry(in list: Str, n: u64) -> ChunkSeq[u8] {
+    let bytes = list.as_bytes();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    for i in 0..bytes.len() {
+        let c = byte_at(in bytes, i);
+        if c == COMMA {
+            at = wrapping_add(at, 1);
+        } else if at == n {
+            r#out.push(c);
+        }
+    }
+    r#out
+}
+
+// The words per diagnostic of a solver error: code, package, subject start
+// and length, message start and length.
+const ENTRY_WORDS: u64 = 6;
+const ENTRY_CODE: u64 = 0;
+const ENTRY_PACKAGE: u64 = 1;
+const ENTRY_SUBJECT_AT: u64 = 2;
+const ENTRY_SUBJECT_LEN: u64 = 3;
+const ENTRY_MESSAGE_AT: u64 = 4;
+const ENTRY_MESSAGE_LEN: u64 = 5;
+
+fn entry_word(in table: ChunkSeq[u64], entry: u64, field: u64) -> u64 {
+    word_at(in table, wrapping_add(wrapping_mul(entry, ENTRY_WORDS), field))
+}
+
+// How the bytes `a` and `b` order: -1, 0 or 1.
+fn compare_bytes(in a: Slice[u8], in b: Slice[u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let p = byte_at(in a, i);
+        let q = byte_at(in b, i);
+        if p != q {
+            return if p < q { -1 } else { 1 };
+        }
+    }
+    if a.len() == b.len() {
+        0
+    } else if a.len() < b.len() {
+        -1
+    } else {
+        1
+    }
+}
+
+// How entries `x` and `y` order as `ResolveDiagnostic`s do: by code, then
+// package (none first; ids order like their strings), subject and message.
+fn compare_entries(in table: ChunkSeq[u64], in dp: ChunkSeq[u8], x: u64, y: u64) -> i64 {
+    let cx = list_entry(SOLVER_CODES, entry_word(in table, x, ENTRY_CODE));
+    let cy = list_entry(SOLVER_CODES, entry_word(in table, y, ENTRY_CODE));
+    let by_code = compare_bytes(in cx.as_slice(), in cy.as_slice());
+    if by_code != 0 {
+        return by_code;
+    }
+    let px = entry_word(in table, x, ENTRY_PACKAGE);
+    let py = entry_word(in table, y, ENTRY_PACKAGE);
+    if px != py {
+        if px == NONE {
+            return -1;
+        }
+        if py == NONE {
+            return 1;
+        }
+        return if px < py { -1 } else { 1 };
+    }
+    let sx = entry_word(in table, x, ENTRY_SUBJECT_AT);
+    let sy = entry_word(in table, y, ENTRY_SUBJECT_AT);
+    let by_subject = compare_bytes(
+        in dp[sx..wrapping_add(sx, entry_word(in table, x, ENTRY_SUBJECT_LEN))],
+        in dp[sy..wrapping_add(sy, entry_word(in table, y, ENTRY_SUBJECT_LEN))]
+    );
+    if by_subject != 0 {
+        return by_subject;
+    }
+    let mx = entry_word(in table, x, ENTRY_MESSAGE_AT);
+    let my = entry_word(in table, y, ENTRY_MESSAGE_AT);
+    compare_bytes(
+        in dp[mx..wrapping_add(mx, entry_word(in table, x, ENTRY_MESSAGE_LEN))],
+        in dp[my..wrapping_add(my, entry_word(in table, y, ENTRY_MESSAGE_LEN))]
+    )
+}
+
+// The compact JSON of a `ResolveError` as `serde_json::to_value` makes it,
+// whose keys are sorted: decisions, diagnostics (code, message, package,
+// subject), kind. The diagnostics are sorted and deduplicated, as `error`
+// of the solver crate leaves them.
+fn error_value(in enc: Encoded, in s_out: ChunkSeq[u64], in dp: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut c = after_table(in s_out);
+    let _tag = next_word(in s_out, inout c);
+    let kind = next_word(in s_out, inout c);
+    let decisions = next_word(in s_out, inout c);
+    let n = next_word(in s_out, inout c);
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _k in 0..wrapping_mul(n, ENTRY_WORDS) {
+        table.push(next_word(in s_out, inout c));
+    }
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..n {
+        order.push(k);
+    }
+    for i in 1..n {
+        let item = word_at(in order, i);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = word_at(in order, wrapping_sub(j, 1));
+            if compare_entries(in table, in dp, item, before) >= 0 {
+                break;
+            }
+            let _ = order.try_set(j, before);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = order.try_set(j, item);
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"decisions\":");
+    push_decimal(inout r#out, decisions);
+    put(inout r#out, ",\"diagnostics\":[");
+    let mut previous = NONE;
+    let mut written = false;
+    for k in 0..n {
+        let entry = word_at(in order, k);
+        if written && compare_entries(in table, in dp, previous, entry) == 0 {
+            continue;
+        }
+        if written {
+            r#out.push(COMMA);
+        }
+        previous = entry;
+        written = true;
+        let code_text = list_entry(SOLVER_CODES, entry_word(in table, entry, ENTRY_CODE));
+        let subject_at = entry_word(in table, entry, ENTRY_SUBJECT_AT);
+        let message_at = entry_word(in table, entry, ENTRY_MESSAGE_AT);
+        put(inout r#out, "{\"code\":");
+        put_string(inout r#out, in code_text.as_slice());
+        put(inout r#out, ",\"message\":");
+        put_string(
+            inout r#out,
+            in dp[
+                message_at..wrapping_add(message_at, entry_word(in table, entry, ENTRY_MESSAGE_LEN))
+            ]
+        );
+        put(inout r#out, ",\"package\":");
+        put_package(inout r#out, in enc, in s_out, entry_word(in table, entry, ENTRY_PACKAGE));
+        put(inout r#out, ",\"subject\":");
+        put_string(
+            inout r#out,
+            in dp[
+                subject_at..wrapping_add(subject_at, entry_word(in table, entry, ENTRY_SUBJECT_LEN))
+            ]
+        );
+        r#out.push(OBJECT_END);
+    }
+    put(inout r#out, "],\"kind\":");
+    put_string(inout r#out, in kind_name(kind).as_bytes());
+    r#out.push(OBJECT_END);
+    r#out
+}
+
+fn printed(in text: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    if print(in text) { EXIT_OK } else { EXIT_PANIC }
+}
+
+// Print the pretty form of `compact`, then a line feed (`println!`).
+fn print_document(in compact: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut text = render(in compact, true);
+    text.push(LINE_FEED);
+    print(in text.as_slice())
+}
+
+// `resolution_error`: the error report under `--json`, then the message.
+fn resolution_error(
+    in enc: Encoded,
+    in s_out: ChunkSeq[u64],
+    in dp: ChunkSeq[u8],
+    json: bool,
+    in action: Str,
+    inout message: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let error = error_value(in enc, in s_out, in dp);
+    if json {
+        let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout document, "{\"error\":");
+        document.extend(in error.as_slice());
+        put(inout document, ",\"status\":\"error\"}");
+        if !print_document(in document.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    message.clear();
+    put(inout message, "offline ");
+    put(inout message, action);
+    put(inout message, " failed: ");
+    message.extend(in error.as_slice());
+    EXIT_FAILED
+}
+
+// `print_solution`: the document under `--json`, else a count and one
+// `name version` line per package.
+fn print_solution(in solution: Slice[u8], json: bool, in status: Str) -> u64 eff [Ffi[StdFs]] {
+    if json {
+        let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout document, "{\"solution\":");
+        document.extend(in solution);
+        put(inout document, ",\"status\":");
+        put_string(inout document, in status.as_bytes());
+        document.push(OBJECT_END);
+        return if print_document(in document.as_slice()) {
+            EXIT_OK
+        } else {
+            EXIT_PANIC
+        };
+    }
+    let packages = spans_of(in solution, member_start(in solution, 0, in "packages"));
+    let natives = spans_of(in solution, member_start(in solution, 0, in "system_packages"));
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout text, status);
+    text.push(SPACE);
+    push_decimal(inout text, wrapping_shr_u64(packages.len(), 1));
+    put(inout text, " package(s), ");
+    push_decimal(inout text, wrapping_shr_u64(natives.len(), 1));
+    put(inout text, " native package(s)\n");
+    for k in 0..wrapping_shr_u64(packages.len(), 1) {
+        let selection = word_at(in packages, wrapping_mul(k, 2));
+        let manifest = member_start(in solution, selection, in "manifest");
+        let package = package_of(in solution, manifest);
+        let name = text_member(in solution, package, in "name");
+        let version = text_member(in solution, package, in "version");
+        text.extend(in name.as_slice());
+        text.push(SPACE);
+        text.extend(in version.as_slice());
+        text.push(LINE_FEED);
+    }
+    printed(in text.as_slice())
+}
+
+// The upgrade report `allowed, n, (code, package, dependency, snapshot,
+// message off, len)*, nchanges, (...)*` as a compact JSON document (the
+// caller sorts it), the number of changes, the kind of a rejection and the
+// message of one.
+struct Upgrade {
+    report: ChunkSeq[u8],
+    allowed: bool,
+    changes: u64,
+    escalation: bool,
+    messages: ChunkSeq[u8],
+}
+
+fn forbid_json(inout r#out: ChunkSeq[u8], word: u64) {
+    if word == 0 {
+        put(inout r#out, "null");
+    } else if word == 1 {
+        put(inout r#out, "false");
+    } else {
+        put(inout r#out, "true");
+    }
+}
+
+enum Scope: u64 {
+    RequiredCapabilities = 0,
+    CapabilityCeiling = 1,
+    DependencyCeiling = 2,
+    UnsafeFfiPolicy = 3
+}
+
+fn scope_name(i: u64) -> Str {
+    if i == Scope::RequiredCapabilities {
+        "required_capabilities"
+    } else if i == Scope::CapabilityCeiling {
+        "capability_ceiling"
+    } else if i == Scope::DependencyCeiling {
+        "dependency_ceiling"
+    } else {
+        "unsafe_ffi_policy"
+    }
+}
+
+enum UpgradeCode: u64 {
+    CapabilityEscalation = 0,
+    InvalidSnapshot = 1,
+    RootMismatch = 2,
+    UnsafeFfiPolicyRelaxed = 3
+}
+
+fn upgrade_code_name(i: u64) -> Str {
+    if i == UpgradeCode::CapabilityEscalation {
+        UPGRADE_CODE_CAPABILITY
+    } else if i == UpgradeCode::InvalidSnapshot {
+        "invalid_snapshot"
+    } else if i == UpgradeCode::RootMismatch {
+        "root_mismatch"
+    } else {
+        UPGRADE_CODE_UNSAFE_FFI
+    }
+}
+
+// Which snapshot a diagnostic is of: none, baseline, candidate.
+enum Snapshot: u64 {
+    Absent = 0,
+    Baseline = 1
+}
+
+fn upgrade_of(in enc: Encoded, in words: ChunkSeq[u64], in pool: ChunkSeq[u8]) -> Upgrade {
+    let mut c = after_table(in words);
+    let allowed = next_word(in words, inout c) != 0;
+    let n = next_word(in words, inout c);
+    let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut messages: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut escalation = false;
+    put(inout report, "{\"schema_version\":");
+    push_decimal(inout report, UPGRADE_SCHEMA_VERSION);
+    put(inout report, ",\"allowed\":");
+    put(inout report, if allowed { "true" } else { "false" });
+    put(inout report, ",\"diagnostics\":[");
+    for k in 0..n {
+        if k > 0 {
+            report.push(COMMA);
+            put(inout messages, "; ");
+        }
+        let code = next_word(in words, inout c);
+        let package = next_word(in words, inout c);
+        let dependency = next_word(in words, inout c);
+        let snapshot = next_word(in words, inout c);
+        let message_at = next_word(in words, inout c);
+        let message_len = next_word(in words, inout c);
+        if code == UpgradeCode::CapabilityEscalation
+            || code == UpgradeCode::UnsafeFfiPolicyRelaxed
+        {
+            escalation = true;
+        }
+        put(inout report, "{\"code\":");
+        put_string(inout report, in upgrade_code_name(code).as_bytes());
+        put(inout report, ",\"package\":");
+        put_package(inout report, in enc, in words, package);
+        put(inout report, ",\"dependency\":");
+        put_package(inout report, in enc, in words, dependency);
+        put(inout report, ",\"snapshot\":");
+        if snapshot == Snapshot::Absent {
+            put(inout report, "null");
+        } else if snapshot == Snapshot::Baseline {
+            put(inout report, "\"baseline\"");
+        } else {
+            put(inout report, "\"candidate\"");
+        }
+        put(inout report, ",\"message\":");
+        let text = pool[message_at..wrapping_add(message_at, message_len)];
+        put_string(inout report, in text);
+        report.push(OBJECT_END);
+        if package == NONE {
+            put(inout messages, NO_PACKAGE);
+        } else {
+            let name = id_text(in enc, in words, package);
+            messages.extend(in name.as_slice());
+        }
+        put(inout messages, ": ");
+        messages.extend(in text);
+    }
+    let changes = next_word(in words, inout c);
+    put(inout report, "],\"changes\":[");
+    for k in 0..changes {
+        if k > 0 {
+            report.push(COMMA);
+        }
+        let scope = next_word(in words, inout c);
+        let package = next_word(in words, inout c);
+        let dependency = next_word(in words, inout c);
+        put(inout report, "{\"scope\":");
+        put_string(inout report, in scope_name(scope).as_bytes());
+        put(inout report, ",\"package\":");
+        put_package(inout report, in enc, in words, package);
+        put(inout report, ",\"dependency\":");
+        put_package(inout report, in enc, in words, dependency);
+        put(inout report, ",\"before\":");
+        put_id_set(inout report, in enc, in words, inout c);
+        put(inout report, ",\"after\":");
+        put_id_set(inout report, in enc, in words, inout c);
+        put(inout report, ",\"added\":");
+        put_id_set(inout report, in enc, in words, inout c);
+        put(inout report, ",\"removed\":");
+        put_id_set(inout report, in enc, in words, inout c);
+        let before_forbid = next_word(in words, inout c);
+        let after_forbid = next_word(in words, inout c);
+        let relaxed = next_word(in words, inout c) != 0;
+        put(inout report, ",\"before_forbid_unsafe_ffi\":");
+        forbid_json(inout report, before_forbid);
+        put(inout report, ",\"after_forbid_unsafe_ffi\":");
+        forbid_json(inout report, after_forbid);
+        put(inout report, ",\"unsafe_ffi_relaxed\":");
+        put(inout report, if relaxed { "true" } else { "false" });
+        report.push(OBJECT_END);
+    }
+    put(inout report, "]}");
+    Upgrade {
+        report: report,
+        allowed: allowed,
+        changes: changes,
+        escalation: escalation,
+        messages: messages
+    }
+}
+
+// ---------------------------------------------------------------- run
+
+// `{"root":<root>,"features":[..],"catalog":<catalog>,"max_decisions":n,
+// "locked":<snapshot or null>}`, the request @vesper/loom-calculus encodes.
+fn request_text(
+    in root_json: Slice[u8],
+    in features: Arguments,
+    in catalog_json: Slice[u8],
+    max_decisions: u64,
+    in locked_json: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"root\":");
+    r#out.extend(in root_json);
+    put(inout r#out, ",\"features\":");
+    let feature_set = features_json(in features);
+    r#out.extend(in feature_set.as_slice());
+    put(inout r#out, ",\"catalog\":");
+    r#out.extend(in catalog_json);
+    put(inout r#out, ",\"max_decisions\":");
+    push_decimal(inout r#out, max_decisions);
+    put(inout r#out, ",\"locked\":");
+    if locked_json.len() == 0 {
+        put(inout r#out, "null");
+    } else {
+        r#out.extend(in locked_json);
+    }
+    r#out.push(OBJECT_END);
+    r#out
+}
+
+fn invalid_baseline_report(in diagnostics: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout r#out, "{\"status\":\"error\",\"error\":{\"kind\":\"");
+    put(inout r#out, KIND_INVALID_BASELINE);
+    put(inout r#out, "\",\"diagnostics\":");
+    r#out.extend(in diagnostics);
+    put(inout r#out, "}}");
+    r#out
+}
+
+// The baseline snapshot: its canonical JSON when it is valid and has a
+// root; else the status the tool ends with (the message is set).
+fn read_baseline(
+    in path: Slice[u8],
+    json: bool,
+    inout baseline_json: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_file(in path, inout bytes, inout message) {
+        return EXIT_FAILED;
+    }
+    let (ok, body) = solution_from_json(in bytes.as_slice());
+    if !ok {
+        set_prefixed_with(
+            inout message,
+            in path,
+            in "invalid baseline snapshot: ",
+            in body.as_slice()
+        );
+        return EXIT_FAILED;
+    }
+    let enc = solution_encoded(in body.as_slice());
+    let l = validate_solution(in enc.words.as_slice(), in enc.text.as_slice());
+    let mut c = after_table(in l.r#out);
+    let diagnostics = diagnostics_json(in enc, in l.r#out, inout c, in l.pool);
+    let unused = next_word(in l.r#out, inout c);
+    c.at = wrapping_add(c.at, unused);
+    let has_graph = next_word(in l.r#out, inout c) != 0;
+    let roots = if has_graph {
+        next_word(in l.r#out, inout c)
+    } else {
+        0
+    };
+    if diagnostics.len() > 2 || !has_graph || roots == 0 {
+        if json {
+            let report = invalid_baseline_report(in diagnostics.as_slice());
+            if !print_document(in report.as_slice()) {
+                return EXIT_PANIC;
+            }
+        }
+        set_prefixed(
+            inout message,
+            in path,
+            in "baseline must have a valid nonempty package graph".as_bytes()
+        );
+        return EXIT_FAILED;
+    }
+    baseline_json.extend(in body.as_slice());
+    EXIT_OK
+}
+
+fn execute(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if !o.locked && o.has_lockfile {
+        set_message(inout message, in "--lockfile requires --locked; use -o for fresh resolution");
+        return EXIT_FAILED;
+    }
+    if o.locked && o.has_output {
+        set_message(
+            inout message,
+            in "--locked cannot be combined with -o; use --lockfile for the input snapshot"
+        );
+        return EXIT_FAILED;
+    }
+    if o.locked && o.explicit_budget {
+        set_message(
+            inout message,
+            in "--max-decisions applies only to fresh resolution; --locked performs no search"
+        );
+        return EXIT_FAILED;
+    }
+    if o.locked && o.has_baseline {
+        set_message(
+            inout message,
+            in "--baseline compares a fresh resolution and cannot be combined with --locked"
+        );
+        return EXIT_FAILED;
+    }
+    let manifest_path = if o.has_manifest {
+        copy_bytes(in o.manifest.as_slice())
+    } else {
+        copy_of(DEFAULT_MANIFEST)
+    };
+    if !o.has_catalog {
+        set_message(inout message, in "offline resolution requires --catalog <catalog.json>");
+        return EXIT_FAILED;
+    }
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_text_file(in manifest_path.as_slice(), inout source, inout message) {
+        return EXIT_FAILED;
+    }
+    let mut root_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut errors: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !parse_manifest(in source.as_slice(), inout root_json, inout errors) {
+        set_prefixed_with(
+            inout message,
+            in manifest_path.as_slice(),
+            in "invalid manifest: ",
+            in errors.as_slice()
+        );
+        return EXIT_FAILED;
+    }
+    let mut catalog_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_file(in o.catalog.as_slice(), inout catalog_bytes, inout message) {
+        return EXIT_FAILED;
+    }
+    let (catalog_ok, catalog_json) = catalog_from_json(in catalog_bytes.as_slice());
+    if !catalog_ok {
+        set_prefixed_with(
+            inout message,
+            in o.catalog.as_slice(),
+            in "invalid catalog: ",
+            in catalog_json.as_slice()
+        );
+        return EXIT_FAILED;
+    }
+    let mut baseline_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.has_baseline {
+        let status = read_baseline(
+            in o.baseline.as_slice(),
+            o.json,
+            inout baseline_json,
+            inout message
+        );
+        if status != EXIT_OK {
+            return status;
+        }
+    }
+    if o.locked {
+        let lock_path = if o.has_lockfile {
+            copy_bytes(in o.lockfile.as_slice())
+        } else {
+            copy_of(DEFAULT_LOCKFILE)
+        };
+        let mut lock_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_file(in lock_path.as_slice(), inout lock_bytes, inout message) {
+            return EXIT_FAILED;
+        }
+        let (lock_ok, lock_json) = solution_from_json(in lock_bytes.as_slice());
+        if !lock_ok {
+            set_prefixed_with(
+                inout message,
+                in lock_path.as_slice(),
+                in "invalid lockfile: ",
+                in lock_json.as_slice()
+            );
+            return EXIT_FAILED;
+        }
+        let request = request_text(
+            in root_json.as_slice(),
+            in o.features,
+            in catalog_json.as_slice(),
+            o.max_decisions,
+            in lock_json.as_slice()
+        );
+        let enc = request_encoded(in request.as_slice());
+        let s = validate_locked(in enc.words.as_slice(), in enc.text.as_slice());
+        let mut c = after_table(in s.r#out);
+        if next_word(in s.r#out, inout c) != 0 {
+            return resolution_error(
+                in enc,
+                in s.r#out,
+                in s.dp,
+                o.json,
+                in ACTION_LOCK,
+                inout message
+            );
+        }
+        return print_solution(in lock_json.as_slice(), o.json, in STATUS_LOCKED);
+    }
+    let no_lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let request = request_text(
+        in root_json.as_slice(),
+        in o.features,
+        in catalog_json.as_slice(),
+        o.max_decisions,
+        in no_lock.as_slice()
+    );
+    let enc = request_encoded(in request.as_slice());
+    let s = resolve(in enc.words.as_slice(), in enc.text.as_slice());
+    let mut c = after_table(in s.r#out);
+    if next_word(in s.r#out, inout c) != 0 {
+        return resolution_error(
+            in enc,
+            in s.r#out,
+            in s.dp,
+            o.json,
+            in ACTION_RESOLUTION,
+            inout message
+        );
+    }
+    let solution = solution_json(
+        in root_json.as_slice(),
+        in catalog_json.as_slice(),
+        in o.features,
+        in enc,
+        in s.r#out,
+        inout c
+    );
+    let mut upgrade_changes: u64 = 0;
+    let mut upgrade_report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.has_baseline {
+        let mut pair: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout pair, "{\"baseline\":");
+        pair.extend(in baseline_json.as_slice());
+        put(inout pair, ",\"candidate\":");
+        pair.extend(in solution.as_slice());
+        pair.push(OBJECT_END);
+        let upgrade_enc = upgrade_encoded(in pair.as_slice());
+        let l = check_upgrade(in upgrade_enc.words.as_slice(), in upgrade_enc.text.as_slice());
+        let upgrade = upgrade_of(in upgrade_enc, in l.r#out, in l.pool);
+        if !upgrade.allowed {
+            if o.json {
+                let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout document, "{\"status\":\"error\",\"error\":{\"kind\":\"");
+                put(
+                    inout document,
+                    if upgrade.escalation {
+                        KIND_CAPABILITY_ESCALATION
+                    } else {
+                        KIND_UPGRADE_MISMATCH
+                    }
+                );
+                put(inout document, "\"},\"upgrade\":");
+                document.extend(in upgrade.report.as_slice());
+                document.push(OBJECT_END);
+                if !print_document(in document.as_slice()) {
+                    return EXIT_PANIC;
+                }
+            }
+            put(inout message, "declared-authority upgrade guard rejected candidate: ");
+            message.extend(in upgrade.messages.as_slice());
+            return EXIT_FAILED;
+        }
+        upgrade_changes = upgrade.changes;
+        upgrade_report = upgrade.report;
+    }
+    if o.has_output {
+        let bytes = render(in solution.as_slice(), false);
+        if !write_file(in o.output.as_slice(), in bytes.as_slice(), inout message) {
+            return EXIT_FAILED;
+        }
+    }
+    if o.has_baseline {
+        if o.json {
+            let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout document, "{\"status\":\"resolved\",\"solution\":");
+            document.extend(in solution.as_slice());
+            put(inout document, ",\"upgrade\":");
+            document.extend(in upgrade_report.as_slice());
+            document.push(OBJECT_END);
+            return if print_document(in document.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_PANIC
+            };
+        }
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout line, "declared-authority guard passed (");
+        push_decimal(inout line, upgrade_changes);
+        put(inout line, " change(s))\n");
+        if !print(in line.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    print_solution(in solution.as_slice(), o.json, in STATUS_RESOLVED)
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut o = new_options();
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let parsed = parse_options(in args, inout o, inout message);
+    let mut status = EXIT_FAILED;
+    match parsed {
+        Parsed::Help => return printed(in HELP.as_bytes()),
+        Parsed::Failed => (),
+        Parsed::Ready => {
+            status = execute(in o, inout message);
+        },
+    }
+    if status == EXIT_FAILED {
+        report_error(in message.as_slice());
+    }
+    status
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

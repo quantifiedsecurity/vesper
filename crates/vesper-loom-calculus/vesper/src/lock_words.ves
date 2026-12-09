@@ -38,6 +38,7 @@ enum Ch: u64 {
     Zero = 48,
     Nine = 57,
     Colon = 58,
+    Equals = 61,
     LBracket = 91,
     Backslash = 92,
     RBracket = 93,
@@ -117,7 +118,10 @@ struct W {
     reqs: ChunkSeq[u64],
     nreq: u64,
     body: ChunkSeq[u64],
-    msg: ChunkSeq[u8]
+    msg: ChunkSeq[u8],
+    // Whether a version's display text is interned (the solver reads it)
+    // or left empty (`validate_solution` and `check_upgrade` never do).
+    texts: bool
 }
 
 fn at(in c: Slice[u8], i: u64) -> u64 {
@@ -502,7 +506,12 @@ fn version(inout w: W, in d: Dom, n: u64) -> u64 {
     w.msg.clear();
     let pre = occ(inout w, in d.text.as_slice(), v.pre_a, v.pre_b);
     let build = occ(inout w, in d.text.as_slice(), v.build_a, v.build_b);
-    let text = occ(inout w, in d.text.as_slice(), 0, 0);
+    // A valid version's text is its own spelling.
+    let text = if w.texts {
+        occ(inout w, in d.text.as_slice(), x.a, x.b)
+    } else {
+        occ(inout w, in d.text.as_slice(), 0, 0)
+    };
     w.vers.push(v.major);
     w.vers.push(v.minor);
     w.vers.push(v.patch);
@@ -697,12 +706,8 @@ fn manifest(inout w: W, inout d: Dom, m: u64) {
     }
 }
 
-// The words and text of `validate_solution` for canonical solution JSON
-// `c`, and the number of roots.
-pub fn solution_words(in c: Slice[u8]) -> (ChunkSeq[u64], ChunkSeq[u8], u64) {
-    let mut d = Dom { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8](), i: 0 };
-    d.text.extend(in c);
-    let mut w = W {
+fn new_w(texts: bool) -> W {
+    W {
         occ: ChunkSeq::new[u64](),
         slots: ChunkSeq::new[u64](),
         used: 0,
@@ -711,9 +716,20 @@ pub fn solution_words(in c: Slice[u8]) -> (ChunkSeq[u64], ChunkSeq[u8], u64) {
         reqs: ChunkSeq::new[u64](),
         nreq: 0,
         body: ChunkSeq::new[u64](),
-        msg: ChunkSeq::new[u8]()
-    };
-    let top = value(inout d, in c);
+        msg: ChunkSeq::new[u8](),
+        texts: texts
+    }
+}
+
+fn new_dom(in c: Slice[u8]) -> Dom {
+    let mut d = Dom { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8](), i: 0 };
+    d.text.extend(in c);
+    d
+}
+
+// One solution (the node `top`) into the body: `Enc::solution`. Returns
+// its number of roots.
+fn solution_body(inout w: W, inout d: Dom, top: u64) -> u64 {
     w.body.push(node(in d, field(in d, top, "schema_version")).a);
     let roots = field(in d, top, "roots");
     let nroots = count(in d, roots);
@@ -756,6 +772,20 @@ pub fn solution_words(in c: Slice[u8]) -> (ChunkSeq[u64], ChunkSeq[u8], u64) {
         w.body.push(v);
         y = node(in d, y).next;
     }
+    nroots
+}
+
+// What an encoder returns: the input words, their text, the string table
+// as (offset, length) pairs of `text`, and the number of roots of the
+// (first) solution.
+pub struct Encoded {
+    pub words: ChunkSeq[u64],
+    pub text: ChunkSeq[u8],
+    pub occ: ChunkSeq[u64],
+    pub roots: u64
+}
+
+fn finish(in w: W, in d: Dom, roots: u64) -> Encoded {
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     words.push(wrapping_shr_u64(w.occ.len(), 1));
     words.extend(in w.occ.as_slice());
@@ -764,7 +794,186 @@ pub fn solution_words(in c: Slice[u8]) -> (ChunkSeq[u64], ChunkSeq[u8], u64) {
     words.push(w.nreq);
     words.extend(in w.reqs.as_slice());
     words.extend(in w.body.as_slice());
-    (words, d.text, nroots)
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    table.extend(in w.occ.as_slice());
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in d.text.as_slice());
+    Encoded { words: words, text: text, occ: table, roots: roots }
+}
+
+// The words and text of `validate_solution` for canonical solution JSON
+// `c`, and the number of roots.
+pub fn solution_words(in c: Slice[u8]) -> (ChunkSeq[u64], ChunkSeq[u8], u64) {
+    let e = solution_encoded(in c);
+    (e.words, e.text, e.roots)
+}
+
+// As `solution_words`, with the string table.
+pub fn solution_encoded(in c: Slice[u8]) -> Encoded {
+    let mut d = new_dom(in c);
+    let mut w = new_w(false);
+    let top = value(inout d, in c);
+    let nroots = solution_body(inout w, inout d, top);
+    finish(in w, in d, nroots)
+}
+
+// The words and text of `validate_manifest` for canonical manifest JSON.
+pub fn manifest_encoded(in c: Slice[u8]) -> Encoded {
+    let mut d = new_dom(in c);
+    let mut w = new_w(false);
+    let top = value(inout d, in c);
+    manifest(inout w, inout d, top);
+    finish(in w, in d, 0)
+}
+
+// The words and text of `check_upgrade` for the wrapper
+// `{"baseline":<solution>,"candidate":<solution>}` of two canonical
+// solutions.
+pub fn upgrade_encoded(in c: Slice[u8]) -> Encoded {
+    let mut d = new_dom(in c);
+    let mut w = new_w(false);
+    let top = value(inout d, in c);
+    let nroots = solution_body(inout w, inout d, field(in d, top, "baseline"));
+    let _ = solution_body(inout w, inout d, field(in d, top, "candidate"));
+    finish(in w, in d, nroots)
+}
+
+// The solver fields of a root or catalog manifest (`Enc::extra` of
+// vesper-loom-solver's src/port.rs): whether its canonical JSON follows,
+// that JSON's occurrence, and the resolver policy.
+fn solver_extra(inout w: W, in d: Dom, m: u64, with_json: bool) {
+    b(inout w, with_json);
+    if with_json {
+        let x = node(in d, m);
+        let json = occ(inout w, in d.text.as_slice(), x.s0, x.s1);
+        w.body.push(json);
+    }
+    let resolver = field(in d, m, "resolver");
+    if node(in d, resolver).kind != Kind::Object {
+        b(inout w, false);
+        return;
+    }
+    let policy = field(in d, resolver, "policy");
+    b(inout w, true);
+    set(inout w, in d, field(in d, policy, "optimize"));
+    let min = field(in d, policy, "min_repro_attestations");
+    let has_min = node(in d, min).kind == Kind::Number;
+    b(inout w, has_min);
+    w.body.push(if has_min { node(in d, min).a } else { 0 });
+    b(inout w, truth(in d, field(in d, policy, "block_unvetted_namespaces")));
+}
+
+// `=` and the root's version, parsed as a requirement (`exact`).
+fn exact_req(inout w: W, inout d: Dom, version_node: u64) -> u64 {
+    let x = node(in d, version_node);
+    let t0 = d.text.len();
+    d.text.push(wrapping_u8(Ch::Equals));
+    for i in x.a..x.b {
+        let byte = match d.text.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        d.text.push(byte);
+    }
+    let (_ok, r) = req(inout w, inout d, t0, d.text.len());
+    r
+}
+
+// The input words and text of `resolve` and `validate_locked` for the
+// wrapper
+// `{"root":<manifest>,"features":[..],"catalog":<catalog>,"max_decisions":n,"locked":<solution or null>}`
+// of canonical texts (`Enc::request`, then for `validate_locked` the
+// snapshot and the JSON of each of its selections' manifests).
+pub fn request_encoded(in c: Slice[u8]) -> Encoded {
+    let mut d = new_dom(in c);
+    let mut w = new_w(true);
+    let top = value(inout d, in c);
+    let root = field(in d, top, "root");
+    let catalog = field(in d, top, "catalog");
+    let locked = field(in d, top, "locked");
+    let is_locked = node(in d, locked).kind == Kind::Object;
+    manifest(inout w, inout d, root);
+    solver_extra(inout w, in d, root, true);
+    let e = exact_req(inout w, inout d, field(in d, field(in d, root, "package"), "version"));
+    w.body.push(e);
+    set(inout w, in d, field(in d, top, "features"));
+    w.body.push(node(in d, field(in d, catalog, "schema_version")).a);
+    let packages = field(in d, catalog, "packages");
+    w.body.push(count(in d, packages));
+    let root_package = field(in d, root, "package");
+    let mut m = node(in d, packages).first;
+    loop {
+        if m == NO_NODE {
+            break;
+        }
+        manifest(inout w, inout d, m);
+        let package = field(in d, m, "package");
+        let same_name = same_text(
+            in d,
+            field(in d, package, "name"),
+            field(in d, root_package, "name")
+        );
+        let same_version = same_text(
+            in d,
+            field(in d, package, "version"),
+            field(in d, root_package, "version")
+        );
+        solver_extra(inout w, in d, m, is_locked || (same_name && same_version));
+        m = node(in d, m).next;
+    }
+    let systems = field(in d, catalog, "system_packages");
+    w.body.push(count(in d, systems));
+    let mut y = node(in d, systems).first;
+    loop {
+        if y == NO_NODE {
+            break;
+        }
+        s(inout w, in d, field(in d, y, "name"));
+        let v = version(inout w, in d, field(in d, y, "version"));
+        w.body.push(v);
+        y = node(in d, y).next;
+    }
+    w.body.push(node(in d, field(in d, top, "max_decisions")).a);
+    if is_locked {
+        let _ = solution_body(inout w, inout d, locked);
+        let selections = field(in d, locked, "packages");
+        w.body.push(count(in d, selections));
+        let mut p = node(in d, selections).first;
+        loop {
+            if p == NO_NODE {
+                break;
+            }
+            let manifest_node = field(in d, p, "manifest");
+            let x = node(in d, manifest_node);
+            let json = occ(inout w, in d.text.as_slice(), x.s0, x.s1);
+            w.body.push(json);
+            p = node(in d, p).next;
+        }
+    }
+    finish(in w, in d, 0)
+}
+
+// Whether two text nodes hold the same bytes.
+fn same_text(in d: Dom, a: u64, b: u64) -> bool {
+    let x = node(in d, a);
+    let y = node(in d, b);
+    if wrapping_sub(x.b, x.a) != wrapping_sub(y.b, y.a) {
+        return false;
+    }
+    for i in 0..wrapping_sub(x.b, x.a) {
+        let p = match d.text.try_get(wrapping_add(x.a, i)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let q = match d.text.try_get(wrapping_add(y.a, i)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if p != q {
+            return false;
+        }
+    }
+    true
 }
 
 // The declared licenses of a solution's selections, for the SBOM

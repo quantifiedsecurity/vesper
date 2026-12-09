@@ -1,0 +1,445 @@
+// The compact JSON text that serde_json writes, scanned and rendered the way
+// `vesper-resolve` needs it (#6807): where a value ends, an object's member,
+// an array's elements, and `serde_json::to_string_pretty` of a document,
+// with the keys of every object sorted when asked (what `serde_json::json!`
+// does, whose maps are `BTreeMap`s).
+use @vesper/tool-kit::{byte_at};
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const OBJECT_START: u8 = 123;
+const OBJECT_END: u8 = 125;
+const ARRAY_START: u8 = 91;
+const ARRAY_END: u8 = 93;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const LINE_FEED: u8 = 10;
+const ESCAPE_B: u8 = 98;
+const ESCAPE_F: u8 = 102;
+const ESCAPE_N: u8 = 110;
+const ESCAPE_R: u8 = 114;
+const ESCAPE_T: u8 = 116;
+const ESCAPE_U: u8 = 117;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const HEX_TEN: u64 = 10;
+const HEX_BASE: u64 = 16;
+const ASCII_END: u64 = 128;
+const TWO_BYTE_END: u64 = 2048;
+const TWO_BYTE_LEAD: u64 = 192;
+const THREE_BYTE_LEAD: u64 = 224;
+const CONTINUATION: u64 = 128;
+const CONTINUATION_BITS: u64 = 63;
+const SIX_BITS: u32 = 6;
+const TWELVE_BITS: u32 = 12;
+const UNICODE_ESCAPE_DIGITS: u64 = 4;
+const INDENT: Str = "  ";
+const EMPTY_OBJECT: Str = "{}";
+const EMPTY_ARRAY: Str = "[]";
+const COLON_SPACE: Str = ": ";
+
+// An absent value.
+pub const NONE: u64 = 18446744073709551615;
+// The words per member of an object's table: key start and end, value start
+// and end.
+const MEMBER_WORDS: u64 = 4;
+const KEY_START: u64 = 0;
+const KEY_END: u64 = 1;
+const VALUE_START: u64 = 2;
+
+// The index after the string that starts at `i` (its opening quote).
+pub fn string_end(in t: Slice[u8], i: u64) -> u64 {
+    let mut j = wrapping_add(i, 1);
+    loop {
+        if j >= t.len() {
+            return j;
+        }
+        let c = byte_at(in t, j);
+        if c == BACKSLASH {
+            j = wrapping_add(j, 2);
+            continue;
+        }
+        if c == QUOTE {
+            return wrapping_add(j, 1);
+        }
+        j = wrapping_add(j, 1);
+    }
+}
+
+// The index after the value that starts at `i`.
+pub fn value_end(in t: Slice[u8], i: u64) -> u64 {
+    let c = byte_at(in t, i);
+    if c == QUOTE {
+        return string_end(in t, i);
+    }
+    if c == OBJECT_START || c == ARRAY_START {
+        let close = if c == OBJECT_START {
+            OBJECT_END
+        } else {
+            ARRAY_END
+        };
+        let mut j = wrapping_add(i, 1);
+        loop {
+            if j >= t.len() {
+                return j;
+            }
+            let d = byte_at(in t, j);
+            if d == close {
+                return wrapping_add(j, 1);
+            }
+            if d == COMMA || d == COLON {
+                j = wrapping_add(j, 1);
+                continue;
+            }
+            j = value_end(in t, j);
+        }
+    }
+    let mut j = i;
+    loop {
+        if j >= t.len() {
+            return j;
+        }
+        let d = byte_at(in t, j);
+        if d == COMMA || d == OBJECT_END || d == ARRAY_END {
+            return j;
+        }
+        j = wrapping_add(j, 1);
+    }
+}
+
+// Whether the key `t[a..b]` (between its quotes) is exactly `name`; a key
+// of a struct has no escapes.
+fn key_is(in t: Slice[u8], a: u64, b: u64, in name: Str) -> bool {
+    if wrapping_sub(b, a) != name.len() {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    for i in 0..bytes.len() {
+        if byte_at(in t, wrapping_add(a, i)) != byte_at(in bytes, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Where the value of member `name` of the object that starts at `obj`
+// starts, or `NONE`.
+pub fn member_start(in t: Slice[u8], obj: u64, in name: Str) -> u64 {
+    if byte_at(in t, obj) != OBJECT_START {
+        return NONE;
+    }
+    let mut j = wrapping_add(obj, 1);
+    loop {
+        if j >= t.len() {
+            return NONE;
+        }
+        let c = byte_at(in t, j);
+        if c == OBJECT_END {
+            return NONE;
+        }
+        if c == COMMA {
+            j = wrapping_add(j, 1);
+            continue;
+        }
+        let key_end = string_end(in t, j);
+        let value = wrapping_add(key_end, 1);
+        if key_is(in t, wrapping_add(j, 1), wrapping_sub(key_end, 1), in name) {
+            return value;
+        }
+        j = value_end(in t, value);
+    }
+}
+
+// The elements of the array that starts at `arr`: their starts and ends,
+// two words each.
+pub fn elements(in t: Slice[u8], arr: u64) -> ChunkSeq[u64] {
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if byte_at(in t, arr) != ARRAY_START {
+        return spans;
+    }
+    let mut j = wrapping_add(arr, 1);
+    loop {
+        if j >= t.len() {
+            return spans;
+        }
+        let c = byte_at(in t, j);
+        if c == ARRAY_END {
+            return spans;
+        }
+        if c == COMMA {
+            j = wrapping_add(j, 1);
+            continue;
+        }
+        let end = value_end(in t, j);
+        spans.push(j);
+        spans.push(end);
+        j = end;
+    }
+}
+
+// The members of the object that starts at `obj`, `MEMBER_WORDS` words each.
+fn members(in t: Slice[u8], obj: u64) -> ChunkSeq[u64] {
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut j = wrapping_add(obj, 1);
+    loop {
+        if j >= t.len() {
+            return table;
+        }
+        let c = byte_at(in t, j);
+        if c == OBJECT_END {
+            return table;
+        }
+        if c == COMMA {
+            j = wrapping_add(j, 1);
+            continue;
+        }
+        let key_end = string_end(in t, j);
+        let value = wrapping_add(key_end, 1);
+        let end = value_end(in t, value);
+        table.push(j);
+        table.push(key_end);
+        table.push(value);
+        table.push(end);
+        j = end;
+    }
+}
+
+fn hex_value(c: u8) -> u64 {
+    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+        return widen_u64(wrapping_sub(c, DIGIT_ZERO));
+    }
+    if c >= LOWER_A && c <= LOWER_F {
+        return wrapping_add(widen_u64(wrapping_sub(c, LOWER_A)), HEX_TEN);
+    }
+    if c >= UPPER_A && c <= UPPER_F {
+        return wrapping_add(widen_u64(wrapping_sub(c, UPPER_A)), HEX_TEN);
+    }
+    0
+}
+
+fn push_scalar(inout r#out: ChunkSeq[u8], cp: u64) {
+    if cp < ASCII_END {
+        r#out.push(wrapping_u8(cp));
+    } else if cp < TWO_BYTE_END {
+        r#out.push(wrapping_u8(TWO_BYTE_LEAD | wrapping_shr_u64(cp, SIX_BITS)));
+        r#out.push(wrapping_u8(CONTINUATION | (cp & CONTINUATION_BITS)));
+    } else {
+        r#out.push(wrapping_u8(THREE_BYTE_LEAD | wrapping_shr_u64(cp, TWELVE_BITS)));
+        r#out.push(wrapping_u8(
+            CONTINUATION | (wrapping_shr_u64(cp, SIX_BITS) & CONTINUATION_BITS)
+        ));
+        r#out.push(wrapping_u8(CONTINUATION | (cp & CONTINUATION_BITS)));
+    }
+}
+
+// The string whose quotes are at `a` and `b - 1`, escapes decoded.
+pub fn decode_string(in t: Slice[u8], a: u64, b: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = wrapping_add(a, 1);
+    let end = wrapping_sub(b, 1);
+    loop {
+        if i >= end {
+            return r#out;
+        }
+        let c = byte_at(in t, i);
+        if c != BACKSLASH {
+            r#out.push(c);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let e = byte_at(in t, wrapping_add(i, 1));
+        i = wrapping_add(i, 2);
+        if e == ESCAPE_N {
+            r#out.push(LINE_FEED);
+        } else if e == ESCAPE_R {
+            r#out.push(CARRIAGE_RETURN);
+        } else if e == ESCAPE_T {
+            r#out.push(TAB);
+        } else if e == ESCAPE_B {
+            r#out.push(BACKSPACE);
+        } else if e == ESCAPE_F {
+            r#out.push(FORM_FEED);
+        } else if e == ESCAPE_U {
+            let mut cp: u64 = 0;
+            for k in 0..UNICODE_ESCAPE_DIGITS {
+                cp = wrapping_add(
+                    wrapping_mul(cp, HEX_BASE),
+                    hex_value(byte_at(in t, wrapping_add(i, k)))
+                );
+            }
+            i = wrapping_add(i, UNICODE_ESCAPE_DIGITS);
+            push_scalar(inout r#out, cp);
+        } else {
+            r#out.push(e);
+        }
+    }
+}
+
+// Whether the key at member `x` sorts before the key at member `y` of
+// `table` (`String` order: the bytes of the decoded keys).
+fn key_before(in t: Slice[u8], in table: ChunkSeq[u64], x: u64, y: u64) -> bool {
+    let xa = member_word(in table, x, KEY_START);
+    let xb = member_word(in table, x, KEY_END);
+    let ya = member_word(in table, y, KEY_START);
+    let yb = member_word(in table, y, KEY_END);
+    let kx = decode_string(in t, xa, xb);
+    let ky = decode_string(in t, ya, yb);
+    let n = if kx.len() < ky.len() {
+        kx.len()
+    } else {
+        ky.len()
+    };
+    for i in 0..n {
+        let p = byte_at(in kx.as_slice(), i);
+        let q = byte_at(in ky.as_slice(), i);
+        if p != q {
+            return p < q;
+        }
+    }
+    kx.len() < ky.len()
+}
+
+fn member_word(in table: ChunkSeq[u64], member: u64, word: u64) -> u64 {
+    match table.try_get(wrapping_add(wrapping_mul(member, MEMBER_WORDS), word)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The member numbers of `table` in key order.
+fn sorted_order(in t: Slice[u8], in table: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let count = wrapping_shr_u64(table.len(), 2);
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        order.push(i);
+    }
+    // Insertion sort: stable, and the tables are small or already sorted.
+    for i in 1..count {
+        let item = match order.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = match order.try_get(wrapping_sub(j, 1)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if !key_before(in t, in table, item, before) {
+                break;
+            }
+            let _ = order.try_set(j, before);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = order.try_set(j, item);
+    }
+    order
+}
+
+fn indent(inout r#out: ChunkSeq[u8], depth: u64) {
+    for _i in 0..depth {
+        r#out.extend(in INDENT.as_bytes());
+    }
+}
+
+// The value at `i` of `t`, pretty-printed at `depth`; the index after it.
+fn render_value(
+    in t: Slice[u8],
+    i: u64,
+    depth: u64,
+    sorted: bool,
+    inout r#out: ChunkSeq[u8]
+) -> u64 {
+    let c = byte_at(in t, i);
+    let end = value_end(in t, i);
+    if c == OBJECT_START {
+        let table = members(in t, i);
+        if table.len() == 0 {
+            r#out.extend(in EMPTY_OBJECT.as_bytes());
+            return end;
+        }
+        let count = wrapping_shr_u64(table.len(), 2);
+        let order = if sorted {
+            sorted_order(in t, in table)
+        } else {
+            let mut natural: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..count {
+                natural.push(k);
+            }
+            natural
+        };
+        r#out.push(OBJECT_START);
+        for k in 0..count {
+            let member = match order.try_get(k) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if k > 0 {
+                r#out.push(COMMA);
+            }
+            r#out.push(LINE_FEED);
+            indent(inout r#out, wrapping_add(depth, 1));
+            let key_a = member_word(in table, member, KEY_START);
+            let key_b = member_word(in table, member, KEY_END);
+            r#out.extend(in t[key_a..key_b]);
+            r#out.extend(in COLON_SPACE.as_bytes());
+            let _ = render_value(
+                in t,
+                member_word(in table, member, VALUE_START),
+                wrapping_add(depth, 1),
+                sorted,
+                inout r#out
+            );
+        }
+        r#out.push(LINE_FEED);
+        indent(inout r#out, depth);
+        r#out.push(OBJECT_END);
+        return end;
+    }
+    if c == ARRAY_START {
+        let spans = elements(in t, i);
+        if spans.len() == 0 {
+            r#out.extend(in EMPTY_ARRAY.as_bytes());
+            return end;
+        }
+        r#out.push(ARRAY_START);
+        let count = wrapping_shr_u64(spans.len(), 1);
+        for k in 0..count {
+            if k > 0 {
+                r#out.push(COMMA);
+            }
+            r#out.push(LINE_FEED);
+            indent(inout r#out, wrapping_add(depth, 1));
+            let start = match spans.try_get(wrapping_mul(k, 2)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let _ = render_value(in t, start, wrapping_add(depth, 1), sorted, inout r#out);
+        }
+        r#out.push(LINE_FEED);
+        indent(inout r#out, depth);
+        r#out.push(ARRAY_END);
+        return end;
+    }
+    r#out.extend(in t[i..end]);
+    end
+}
+
+// `serde_json::to_string_pretty` of the compact document `t`, its object
+// keys sorted when `sorted`.
+pub fn render(in t: Slice[u8], sorted: bool) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let _ = render_value(in t, 0, 0, sorted, inout r#out);
+    r#out
+}

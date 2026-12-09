@@ -326,6 +326,213 @@ macro_rules! sv_interface {
     };
 }
 
+const LOOM_TOML: &str = "Loom.toml";
+const CATALOG_JSON: &str = "catalog.json";
+const LOOM_LOCK: &str = "Loom.lock";
+const OLD_LOCK: &str = "old.lock";
+const APP_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[dependencies]
+"@test/math" = { version = "^1", effects = [] }
+
+[features.extra]
+"#;
+/// The same application with `Fs` allowed on its edge and its ceiling.
+const FS_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+capability_ceiling = ["Fs"]
+
+[dependencies]
+"@test/math" = { version = "^1", effects = ["Fs"] }
+
+[features.extra]
+"#;
+/// Every table the manifest has, with a build metadata version and a native
+/// requirement.
+const BIG_MANIFEST_TEXT: &str = r#"[package]
+name = "@test/app"
+version = "1.0.0+build.5"
+edition = "2026"
+license = "MIT \"quoted\" é ☃ \u0001 \\ \t"
+capability_ceiling = ["Fs", "Net"]
+forbid_unsafe_ffi = false
+vsys = ["a.vsys"]
+objects = ["x.o"]
+
+[dependencies]
+"@test/math" = { version = "^1", effects = ["Fs"], features = ["fast"] }
+"@test/opt" = { version = ">=1, <3", optional = true, features = ["a"] }
+"@test/local" = { version = "*", path = "../local" }
+
+[features.extra]
+deps = ["@test/opt"]
+enables_effects = ["Net"]
+features = ["more"]
+sys_deps = ["libz >=1.2"]
+
+[features.more]
+
+[build-sandbox]
+script = "build.wasm"
+wasi_read_paths = ["data"]
+fuel_limit = 1000
+allow_network = false
+
+[verification]
+export_lean4_specs = ["Spec"]
+"#;
+const BIG_MANIFEST: &[u8] = BIG_MANIFEST_TEXT.as_bytes();
+const POLICY_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[resolver.policy]
+optimize = ["zero_cve", "min_staleness"]
+min_repro_attestations = 2
+block_unvetted_namespaces = false
+"#;
+const UNSAT_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[dependencies]
+"@test/math" = { version = "^3" }
+"@test/none" = { version = "*" }
+"#;
+const CONFLICT_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[dependencies]
+"@test/a" = { version = "*" }
+"@test/b" = { version = "*" }
+"@test/c" = { version = "*" }
+"#;
+const SYNTAX_MANIFEST: &[u8] = b"[package\nname = 1";
+const UNKNOWN_FIELD_MANIFEST: &[u8] = br#"[package]
+name = "@t/a"
+version = "1.0.0"
+edition = "2026"
+bogus = 1
+"#;
+const BAD_NAME_MANIFEST: &[u8] = br#"[package]
+name = "nope"
+version = "1.0.0"
+edition = "2026"
+"#;
+const BAD_VERSION_MANIFEST: &[u8] = br#"[package]
+name = "@t/a"
+version = "1.x"
+edition = "2026"
+"#;
+/// Parses, then fails validation in several places.
+const INVALID_MANIFEST: &[u8] = br#"[package]
+name = "@t/a"
+version = "1.0.0"
+edition = "2026"
+capability_ceiling = ["Bogus Cap"]
+
+[features.f]
+deps = ["@t/missing"]
+features = ["nofeature"]
+sys_deps = ["bad req"]
+
+[build-sandbox]
+allow_network = true
+"#;
+const NON_UTF8_MANIFEST: &[u8] = b"[package]\nname = \"@t/\xff\"\n";
+
+/// A catalog of `@test/math` versions, each a bare package.
+macro_rules! math_catalog {
+    ($($version:literal),+) => {
+        concat!(
+            r#"{"schema_version":1,"packages":["#,
+            math_catalog!(@list $($version),+),
+            "]}"
+        ).as_bytes()
+    };
+    (@list $first:literal $(, $rest:literal)*) => {
+        concat!(
+            r#"{"package":{"name":"@test/math","version":""#, $first, r#"","edition":"2026"}}"#
+            $(, ",", r#"{"package":{"name":"@test/math","version":""#, $rest, r#"","edition":"2026"}}"#)*
+        )
+    };
+}
+
+const MATH_CATALOG: &[u8] = math_catalog!("1.0.0", "1.2.0", "2.0.0");
+const LOW_CATALOG: &[u8] = math_catalog!("1.0.0");
+const HIGH_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}},
+ {"package":{"name":"@test/math","version":"1.5.0","edition":"2026","capability_ceiling":["Fs"]}}]}"#;
+const FFI_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}},
+ {"package":{"name":"@test/math","version":"1.5.0","edition":"2026","capability_ceiling":["Fs"],"forbid_unsafe_ffi":false}}]}"#;
+const BIG_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/math","version":"1.2.0","edition":"2026","capability_ceiling":["Fs"]},"features":{"fast":{}}},
+ {"package":{"name":"@test/math","version":"1.1.0","edition":"2026"},"features":{"fast":{}}},
+ {"package":{"name":"@test/opt","version":"1.1.0","edition":"2026","license":"Apache-2.0"},"features":{"a":{"enables_effects":[]}}},
+ {"package":{"name":"@test/opt","version":"2.0.0","edition":"2026"},"features":{"a":{}},"dependencies":{"@test/math":{"version":"^1.1"}}},
+ {"package":{"name":"@test/opt","version":"3.0.0","edition":"2026"}},
+ {"package":{"name":"@test/local","version":"1.0.0","edition":"2026"},"build-sandbox":{"script":"s.wasm","wasi_read_paths":["x","y"],"fuel_limit":5,"allow_network":false},"verification":{"export_lean4_specs":["B","A"]}}
+],"system_packages":[{"name":"libz","version":"1.3.0"},{"name":"libz","version":"1.2.0"},{"name":"libpng","version":"1.6.0"}]}"#;
+const POLICY_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/local","version":"1.0.0","edition":"2026"},"resolver":{"policy":{"optimize":["min_trust_cost"],"min_repro_attestations":null}}}]}"#;
+const CONFLICT_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/a","version":"1.0.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^1"}}},
+ {"package":{"name":"@test/a","version":"0.9.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^1"}}},
+ {"package":{"name":"@test/b","version":"1.0.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^2"}}},
+ {"package":{"name":"@test/b","version":"0.9.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^2"}}},
+ {"package":{"name":"@test/c","version":"1.0.0","edition":"2026"}},
+ {"package":{"name":"@test/c","version":"2.0.0","edition":"2026"}}
+]}"#;
+const SYSTEM_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}],"system_packages":[{"name":"libz","version":"1.3.0"}]}"#;
+const DUPLICATE_SYSTEM_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}],"system_packages":[{"name":"libz","version":"1.3.0"},{"name":"libz","version":"1.3.0"}]}"#;
+const EMPTY_SYSTEM_NAME_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}],"system_packages":[{"name":"","version":"1.3.0"}]}"#;
+const ROOT_TWICE_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/app","version":"1.0.0","edition":"2026"}},{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}]}"#;
+const SCHEMA_TWO_CATALOG: &[u8] = br#"{"schema_version":2,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}]}"#;
+const DUPLICATE_CANDIDATE_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}},{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}]}"#;
+
+/// A run over a catalog serde rejects.
+macro_rules! bad_catalog {
+    ($catalog:expr) => {
+        resolve_case!(
+            &["--catalog", CATALOG_JSON],
+            &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, $catalog)],
+        )
+    };
+}
+
+macro_rules! app_manifest_json {
+    () => {
+        r#"{"package":{"name":"@test/app","version":"1.0.0","edition":"2026","license":null,"capability_ceiling":[],"forbid_unsafe_ffi":true},"features":{"extra":{"enables_effects":[],"deps":[],"features":[],"sys_deps":[]}},"dependencies":{"@test/math":{"version":"^1","effects":[],"optional":false,"features":[]}},"build-sandbox":null,"resolver":null,"verification":null}"#
+    };
+}
+
+/// A lockfile of the application over `@test/math` at `$math`, with the
+/// root requesting `$root_features`.
+macro_rules! lock {
+    ($root_features:literal, $math:literal) => {
+        concat!(
+            r#"{"schema_version":1,"roots":[{"name":"@test/app","version":"=1.0.0","features":"#,
+            $root_features,
+            r#"}],"packages":[{"manifest":"#,
+            app_manifest_json!(),
+            r#","features":[]},{"manifest":{"package":{"name":"@test/math","version":""#,
+            $math,
+            r#"","edition":"2026","license":null,"capability_ceiling":[],"forbid_unsafe_ffi":true},"features":{},"dependencies":{},"build-sandbox":null,"resolver":null,"verification":null},"features":[]}],"system_packages":[]}"#
+        )
+        .as_bytes()
+    };
+}
+
 /// A function signature with these generics, parameters, result and
 /// capabilities.
 macro_rules! sv_signature {
@@ -2211,6 +2418,359 @@ const AUDIT_CASES: &[Case] = &[
     ),
 ];
 
+const APP_LOCK: &[u8] = lock!("[]", "1.2.0");
+const OLD_MATH_LOCK: &[u8] = lock!("[]", "1.0.0");
+const FEATURE_LOCK: &[u8] = lock!(r#"["extra"]"#, "1.2.0");
+const OTHER_ROOT_LOCK: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@test/other","version":"=1.0.0","features":[]}],"packages":[]}"#;
+const NO_ROOTS_LOCK: &[u8] = br#"{"schema_version":1,"roots":[],"packages":[]}"#;
+const DANGLING_ROOT_LOCK: &[u8] =
+    br#"{"schema_version":1,"roots":[{"name":"@test/app","version":"=1.0.0"}],"packages":[]}"#;
+const WRONG_VERSION_LOCK: &[u8] = lock!("[]", "1.2.0");
+const UNKNOWN_FIELD_LOCK: &[u8] = br#"{"schema_version":1,"roots":[],"packages":[],"x":1}"#;
+/// The application with `Fs` allowed, over `@test/math` 1.0.0 without it.
+const FS_BASELINE: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@test/app","version":"=1.0.0","features":[]}],"packages":[{"manifest":{"package":{"name":"@test/app","version":"1.0.0","edition":"2026","license":null,"capability_ceiling":["Fs"],"forbid_unsafe_ffi":true},"features":{"extra":{"enables_effects":[],"deps":[],"features":[],"sys_deps":[]}},"dependencies":{"@test/math":{"version":"^1","effects":["Fs"],"optional":false,"features":[]}},"build-sandbox":null,"resolver":null,"verification":null},"features":[]},{"manifest":{"package":{"name":"@test/math","version":"1.0.0","edition":"2026","license":null,"capability_ceiling":[],"forbid_unsafe_ffi":true},"features":{},"dependencies":{},"build-sandbox":null,"resolver":null,"verification":null},"features":[]}],"system_packages":[]}"#;
+
+/// `vesper resolve` over the files of a case, where the first arguments are
+/// the manifest and the catalog (and so on); it reads back what it writes.
+macro_rules! resolve_case {
+    ($args:expr, $files:expr $(,)?) => {
+        with_files($args, $files, &[LOOM_LOCK])
+    };
+}
+
+const RESOLVE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--catalog", "x", "--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&[]),
+    args(&["--bogus"]),
+    args(&["-"]),
+    args(&["--catalog"]),
+    args(&["-o"]),
+    args(&["--features"]),
+    args(&["--max-decisions"]),
+    args(&["--max-decisions", "0"]),
+    args(&["--max-decisions", "x"]),
+    args(&["--max-decisions", "-1"]),
+    args(&["--max-decisions", "+"]),
+    args(&["--max-decisions", "18446744073709551616"]),
+    args(&["--baseline"]),
+    args(&["--lockfile"]),
+    args(&["--catalog", "c", "--features", "a,,b"]),
+    args(&["--catalog", "c", "--features", ""]),
+    args(&["--catalog", "c", "--features", "a,"]),
+    args(&["a", "b"]),
+    args(&["--lockfile", "x"]),
+    args(&["--locked", "-o", "x"]),
+    args(&["--locked", "--max-decisions", "3"]),
+    args(&["--locked", "--baseline", "x"]),
+    args(&["--baseline", "a", "--baseline", "b"]),
+    args(&["--lockfile", "a", "--lockfile", "b", "--locked"]),
+    args(&["--catalog", "missing.json"]),
+    with_files(
+        &["--catalog", CATALOG_JSON],
+        &[(CATALOG_JSON, MATH_CATALOG)],
+        &[],
+    ),
+    with_files(&["missing.toml", "--catalog", CATALOG_JSON], &[(CATALOG_JSON, MATH_CATALOG)], &[]),
+    with_files(
+        &["dir", "--catalog", CATALOG_JSON],
+        &[(CATALOG_JSON, MATH_CATALOG), ("dir/file", b"x")],
+        &[],
+    ),
+    with_files(
+        &[LOOM_TOML, "--catalog", "missing.json", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST)],
+        &[],
+    ),
+    with_files(
+        &[LOOM_TOML, "--catalog", "dir"],
+        &[(LOOM_TOML, APP_MANIFEST), ("dir/file", b"x")],
+        &[],
+    ),
+    // A fresh resolution.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "-o", LOOM_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "-o", LOOM_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "-o", LOOM_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "nofeature"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "nofeature", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--max-decisions", "+5", "--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--max-decisions", "1"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    // The manifest and the written file are named by path; the staging file
+    // of a failed write carries the process id, so no such run is compared.
+    with_files(
+        &["app.toml", "--catalog", CATALOG_JSON, "-o", "sub/out.lock"],
+        &[("app.toml", APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), ("sub/keep", b"")],
+        &["sub/out.lock"],
+    ),
+    resolve_case!(
+        &["--catalog", "a.json", "--catalog", CATALOG_JSON, "-o", "x", "-o", LOOM_LOCK],
+        &[
+            (LOOM_TOML, APP_MANIFEST),
+            ("a.json", b"not json"),
+            (CATALOG_JSON, MATH_CATALOG)
+        ],
+    ),
+    // Every table of a manifest, native packages and features.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "-o", LOOM_LOCK, "--json"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "more,extra,more", "-o", LOOM_LOCK],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "--max-decisions", "1"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "--max-decisions", "2", "--json"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, POLICY_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, POLICY_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, UNSAT_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, UNSAT_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, CONFLICT_MANIFEST), (CATALOG_JSON, CONFLICT_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, CONFLICT_MANIFEST), (CATALOG_JSON, CONFLICT_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--max-decisions", "3", "--json"],
+        &[(LOOM_TOML, CONFLICT_MANIFEST), (CATALOG_JSON, CONFLICT_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, SYSTEM_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, DUPLICATE_SYSTEM_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, EMPTY_SYSTEM_NAME_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, ROOT_TWICE_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, SCHEMA_TWO_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, DUPLICATE_CANDIDATE_CATALOG)],
+    ),
+    // The manifest and catalog serde and TOML reject.
+    bad_catalog!(b""),
+    bad_catalog!(b"{\"schema_version\":1,"),
+    bad_catalog!(b"[]"),
+    bad_catalog!(b"{\"packages\":[]}"),
+    bad_catalog!(br#"{"schema_version":1,"packages":[],"extra":1}"#),
+    bad_catalog!(br#"{"schema_version":"1","packages":[]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":{}}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[{"package":{"name":"bad","version":"1.0.0","edition":"2026"}}]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[{"package":{"name":"@t/a","version":"1.0","edition":"2026"}}]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[1]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[]} x"#),
+    bad_catalog!(br#"{"schema_version":4294967296,"packages":[]}"#),
+    bad_catalog!(b"
+
+  {\"schema_version\":1,
+ \"packages\":[nul]}"),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, SYNTAX_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, UNKNOWN_FIELD_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, BAD_NAME_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, BAD_VERSION_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, INVALID_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, b""), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, NON_UTF8_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    // Locked validation.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (LOOM_LOCK, APP_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (LOOM_LOCK, APP_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, OLD_MATH_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, FEATURE_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, FEATURE_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, LOW_CATALOG), (OLD_LOCK, WRONG_VERSION_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, NO_ROOTS_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, DANGLING_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, OTHER_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, UNKNOWN_FIELD_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, b"")],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, b"[]")],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "--locked", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (LOOM_LOCK, FEATURE_LOCK)],
+    ),
+    // The upgrade guard.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, LOW_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "-o", LOOM_LOCK, "--json"],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, LOW_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, HIGH_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, HIGH_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "-o", LOOM_LOCK],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, FFI_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, FFI_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, APP_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, OTHER_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, b"")],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, NO_ROOTS_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, DANGLING_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, UNKNOWN_FIELD_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", "missing.lock"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "audit",
@@ -2266,6 +2826,13 @@ const TOOLS: &[Tool] = &[
         rust: env!("CARGO_BIN_EXE_vesper-cas"),
         package: "vesper-tool-cas",
         cases: CAS_CASES,
+        generated: no_generated,
+    },
+    Tool {
+        name: "resolve",
+        rust: env!("CARGO_BIN_EXE_vesper-resolve"),
+        package: "vesper-tool-resolve",
+        cases: RESOLVE_CASES,
         generated: no_generated,
     },
 ];
