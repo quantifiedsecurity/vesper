@@ -6066,6 +6066,14 @@ linear gen fn tickets(sink last: Ticket) -> Ticket {
     yield Ticket { amount: 20 };
     yield last;
 }
+affine struct Cur { value: u64 }
+impl Cur {
+    fn next(inout self) -> Option[u64] {
+        let value = self.value;
+        self.value = 0;
+        if value == 0 { Option::None } else { Option::Some(value) }
+    }
+}
 ";
 
 /// `for x in source` over an owned generator: `true` sources are valid (Rust
@@ -6116,6 +6124,34 @@ const STREAM_FOR_SOURCES: &[(&str, bool)] = &[
         "linear gen fn relay(sink last: Ticket) -> Ticket { yield from tickets(sink last); } fn main() -> u64 { 0 }",
         true,
     ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; break; } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; } let d = c; t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; } for n in c { t = n; } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let flag = true; let mut t: u64 = 0; if flag { for n in c { t = n; } } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for _ in 0..2 { for n in c { t = n; } } t }",
+        false,
+    ),
 ];
 
 #[test]
@@ -6159,10 +6195,18 @@ fn stream_for_loops_match_rust_or_decline() {
         certified >= MIN_STREAM_FOR_CERTIFIED,
         "{certified} certified"
     );
+    assert!(
+        tally.matched >= MIN_STREAM_FOR_MATCHED,
+        "{} match",
+        tally.matched
+    );
 }
 
 /// The valid sources of [`STREAM_FOR_SOURCES`].
-const MIN_STREAM_FOR_CERTIFIED: usize = 6;
+const MIN_STREAM_FOR_CERTIFIED: usize = 7;
+
+/// How many of `STREAM_FOR_SOURCES` answer with Rust's exact rows.
+const MIN_STREAM_FOR_MATCHED: usize = 7;
 
 const INTO_STREAM_PRELUDE: &str = "affine struct Cursor { value: u64 }
 impl Cursor {
