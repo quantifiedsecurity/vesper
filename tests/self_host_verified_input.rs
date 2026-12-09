@@ -53,6 +53,14 @@ fn rust_build(
     verified::rust_build(world, "main", options).ok()
 }
 
+/// `PROTOCOL_*` of @vesper/verified-input.
+fn protocol_word(protocol: verified::ResultProtocol) -> u64 {
+    match protocol {
+        verified::ResultProtocol::ExitStatus => 0,
+        verified::ResultProtocol::Words => 1,
+    }
+}
+
 fn case_input(options: &verified::Options, ast_optimize: bool, source: &str) -> Vec<u8> {
     let arch = match options.target.arch {
         verified::Arch::X86_64 => 0,
@@ -69,6 +77,7 @@ fn case_input(options: &verified::Options, ast_optimize: bool, source: &str) -> 
         os,
         u64::from(options.optimize),
         u64::from(ast_optimize),
+        protocol_word(options.protocol),
         "main".len() as u64,
     ]);
     bytes.extend(b"main");
@@ -109,10 +118,21 @@ fn compare(
     world: &vesper::check::World,
     tally: &mut Tally,
 ) {
-    compare_with(entry, name, source, world, false, tally);
+    let exit_status = verified::ResultProtocol::ExitStatus;
+    compare_with(entry, name, source, world, (false, exit_status), tally);
     if let Some(optimized) = optimized_world(source) {
-        compare_with(entry, name, source, &optimized, true, tally);
+        compare_with(entry, name, source, &optimized, (true, exit_status), tally);
     }
+    // The Stage 1 runner builds the Words protocol (the executable writes its
+    // result's eight bytes), as the unoptimized corpus programs.
+    compare_with(
+        entry,
+        name,
+        source,
+        world,
+        (false, verified::ResultProtocol::Words),
+        tally,
+    );
 }
 
 fn compare_with(
@@ -120,11 +140,14 @@ fn compare_with(
     name: &str,
     source: &str,
     world: &vesper::check::World,
-    ast_optimize: bool,
+    (ast_optimize, protocol): (bool, verified::ResultProtocol),
     tally: &mut Tally,
 ) {
     let target = verified::Target::from_triple("x86_64-unknown-linux-gnu").unwrap();
-    let options = verified::Options::new(target);
+    let options = verified::Options {
+        protocol,
+        ..verified::Options::new(target)
+    };
     let Some(rust) = rust_build(world, &options) else {
         return;
     };
