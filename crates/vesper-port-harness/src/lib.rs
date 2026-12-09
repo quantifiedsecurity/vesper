@@ -230,8 +230,18 @@ impl Port {
         println!("cargo:rustc-check-cfg=cfg({CFG})");
         println!("cargo:rustc-cfg={CFG}");
         let source = dir.join(&self.source);
-        for input in inputs(&source)? {
-            println!("cargo:rerun-if-changed={}", input.display());
+        match inputs(&source) {
+            Ok(found) => {
+                for input in found {
+                    println!("cargo:rerun-if-changed={}", input.display());
+                }
+            }
+            // The inputs only drive `rerun-if-changed`. A build that links a
+            // prebuilt object or compiles no port needs no source directory,
+            // and Bazel's build-script directory has no package beside the
+            // crate (a hybrid module that lives in packages/, #6811).
+            Err(_) if check_only_build() || prebuilt_env(&object_env, OBJECT_ENV).is_some() => {}
+            Err(e) => return Err(e),
         }
         if check_only_build() {
             return Ok(());
