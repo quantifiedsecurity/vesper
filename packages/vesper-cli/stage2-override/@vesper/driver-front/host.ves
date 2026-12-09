@@ -29,7 +29,7 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
 use @vesper/ast::merge::{ast_merge};
-use super::{read_args, step_run, step_vsys_run, value};
+use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
 use self::check::{CH_LF, report_text};
 use self::front::{report_of};
 
@@ -40,6 +40,9 @@ const STREAM_STDOUT: u32 = 1;
 // A pass's answers: done (no count), failed with the session's text.
 const PASS_DONE: i64 = 0;
 const PASS_FAILED: i64 = -1;
+// `error_word` adds this to an `IoError` word so that 0 stays "no error"
+// (`io_error_text` of lib.ves takes the word without it).
+const IO_ERROR_WORD_BIAS: u64 = 2;
 // `dh_front_begin`: the driver parses a standalone source itself.
 const FRONT_IN_DRIVER: u32 = 1;
 // The passes this host answers (`step_*` of lib.ves and `part_*` of
@@ -1772,8 +1775,23 @@ pub fn dh_front_begin() -> u32 {
     FRONT_IN_DRIVER
 }
 
-// `text` on stdout as the command's output.
+// `text` on stdout as the command's output: `PASS_DONE`, or `PASS_FAILED` with
+// the write error (`No space left on device (os error 28)`) as the session's
+// text, which the command prints as `vesper: <error>` and exits 1, as the Rust
+// CLI's `write_all` error does.
 pub fn dh_write(inout s: HostSession, in text: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
-    dh_print(STREAM_STDOUT, in text);
-    PASS_DONE
+    let failed = handle Fail[IoError] in {
+        write_stdout(in text);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed == 0 {
+        return PASS_DONE;
+    }
+    let detail = io_error_text(wrapping_sub(failed, IO_ERROR_WORD_BIAS));
+    s.text.clear();
+    s.text.extend(in detail.as_slice());
+    PASS_FAILED
 }

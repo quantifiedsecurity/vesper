@@ -124,6 +124,41 @@ fn module_of(in o: Options, in text: Str) -> Option[Ast] {
     Option::Some(ast)
 }
 
+// The start of the backend's refusal of an exported type.
+const EXPORT_TYPE_REFUSAL: Str = "wasm32-wasip2: unsupported ExportType: ";
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if text.len() < bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if text.try_get(i) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// A world with the `Box` prelude gets no component here: the Vesper IR
+// optimizer does not run on it, so the optimized program Rust encodes is not
+// known. An exported type the backend refuses is refused whatever the
+// optimizer does, so that refusal is the answer; anything else is left to the
+// caller.
+fn box_world_refusal(in input: Slice[u8]) -> Option[i64] eff [Ffi[HybridDriver]] {
+    let mut core: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut wit: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match wasm_backend_module(in input, inout core, inout wit) {
+        WasmModuleResult::WasmRefusal(message) => {
+            if starts_with(in message.as_slice(), in EXPORT_TYPE_REFUSAL) {
+                return Option::Some(error(in message.as_slice()));
+            }
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
 // The exit code of `build --target wasm32-wasip2` of the source file
 // `source`, or `None` when the caller answers it.
 pub fn build_wasm(
@@ -156,6 +191,9 @@ pub fn build_wasm(
         inout input,
         inout code
     );
+    if status == WasmInputStatus::BoxUnoptimized {
+        return box_world_refusal(in input.as_slice());
+    }
     if status != WasmInputStatus::Written {
         return Option::None;
     }
