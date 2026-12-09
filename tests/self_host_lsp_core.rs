@@ -3971,6 +3971,12 @@ fn server_entry() -> &'static Entry {
     ENTRY.get_or_init(|| server_function("lsp_server_run"))
 }
 
+/// `lsp_session_run` of @vesper/lsp-server: the Vesper session (#6625).
+fn session_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| server_function("lsp_session_run"))
+}
+
 /// `lsp_server_live` of @vesper/lsp-server, bound to the host engine.
 fn live_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
@@ -4034,11 +4040,23 @@ fn rust_server(stream: &[u8]) -> (Vec<u8>, Result<(), String>) {
 /// The Vesper loop over `stream`, with a fresh Rust session behind it.
 fn vesper_server(stream: &[u8]) -> (Vec<u8>, Result<(), String>) {
     host_engine();
+    let answer = run_stream(server_entry(), stream);
+    HOST_ENGINE.with(|cell| *cell.borrow_mut() = None);
+    answer
+}
+
+/// The Vesper session over `stream`: no Rust session behind it.
+fn vesper_session(stream: &[u8]) -> (Vec<u8>, Result<(), String>) {
+    run_stream(session_entry(), stream)
+}
+
+/// A task of the loop that takes the limits and the client's byte stream:
+/// the bytes written and the result.
+fn run_stream(entry: &Entry, stream: &[u8]) -> (Vec<u8>, Result<(), String>) {
     let mut input = Vec::new();
     limit_words(&mut input, ProtocolLimits::default());
     input.extend_from_slice(stream);
-    let words = server_entry().words(&input);
-    HOST_ENGINE.with(|cell| *cell.borrow_mut() = None);
+    let words = entry.words(&input);
     let out_len = words[1] as usize;
     let out_words = out_len.div_ceil(8);
     let mut out = Vec::new();
@@ -4089,6 +4107,17 @@ fn raw_stream(end: &impl std::os::windows::io::AsRawHandle) -> u64 {
 /// (every other read waiting out a deadline of 0 instead when `ticks`),
 /// writing its frames to another pipe. The frames and the result.
 fn vesper_client(parts: Vec<Vec<u8>>, chunk: usize, ticks: bool) -> (Vec<u8>, Result<(), String>) {
+    vesper_client_with(parts, chunk, ticks, false)
+}
+
+/// `vesper_client`, over the Vesper session instead of the Rust one when
+/// `native`.
+fn vesper_client_with(
+    parts: Vec<Vec<u8>>,
+    chunk: usize,
+    ticks: bool,
+    native: bool,
+) -> (Vec<u8>, Result<(), String>) {
     // Compile the loop first, so a pause starts once it is reading.
     let entry = live_entry();
     let (input_rd, mut input_wr) = std::io::pipe().unwrap();
@@ -4115,6 +4144,7 @@ fn vesper_client(parts: Vec<Vec<u8>>, chunk: usize, ticks: bool) -> (Vec<u8>, Re
         raw_stream(&output_wr),
         chunk.min(LIVE_READ_MAX) as u64,
         u64::from(ticks),
+        u64::from(native),
     ] {
         input.extend_from_slice(&word.to_le_bytes());
     }
@@ -4514,12 +4544,122 @@ fn server_loop_matches_rust() {
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
+/// The text a session ends with when the Vesper session declines it
+/// (`DECLINED` in @vesper/lsp-server).
+const SESSION_DECLINED: &str = "is not available in the Rust-free vesper yet";
+
+/// The fewest of `server_sessions` the Vesper session must answer. A
+/// decline is not a difference, so this floor is what keeps a regression
+/// from turning answered sessions into declined ones.
+const MIN_SESSIONS_ANSWERED: usize = 11;
+
+/// How a replay of one recorded session ended.
+enum Replay {
+    /// The Vesper session answered and matched Rust byte for byte.
+    Answered,
+    /// The Vesper session declined; what it wrote before is a prefix of
+    /// Rust's output.
+    Declined,
+    /// A difference, described.
+    Differ(String),
+}
+
+/// Compare the Vesper session's `(out, result)` with Rust's for one session.
+fn replay(rust: &(Vec<u8>, Result<(), String>), vesper: &(Vec<u8>, Result<(), String>)) -> Replay {
+    let declined = matches!(&vesper.1, Err(text) if text.contains(SESSION_DECLINED));
+    if declined {
+        return if rust.0.starts_with(&vesper.0) {
+            Replay::Declined
+        } else {
+            Replay::Differ("declined after frames Rust did not write".into())
+        };
+    }
+    if rust == vesper {
+        return Replay::Answered;
+    }
+    let r = String::from_utf8_lossy(&rust.0).into_owned();
+    let v = String::from_utf8_lossy(&vesper.0).into_owned();
+    Replay::Differ(format!(
+        "rust {:?} vesper {:?}\n{}",
+        rust.1,
+        vesper.1,
+        first_difference(
+            &r.replace("Content-Length", "\nContent-Length"),
+            &v.replace("Content-Length", "\nContent-Length")
+        )
+        .unwrap_or_else(|| "same frames".into())
+    ))
+}
+
+/// The recorded sessions against the Vesper session (#6625): a session the
+/// Vesper session answers must match Rust's `serve_with` byte for byte and in
+/// its result; one it declines is counted, not compared.
+#[test]
+fn session_matches_rust() {
+    let (mut answered, mut declined) = (0, 0);
+    let mut differ = vec![];
+    let sessions = server_sessions();
+    for (name, stream) in &sessions {
+        let rust = rust_server(stream);
+        match replay(&rust, &vesper_session(stream)) {
+            Replay::Answered => answered += 1,
+            Replay::Declined => declined += 1,
+            Replay::Differ(text) => differ.push(format!("{name}: {text}")),
+        }
+    }
+    eprintln!(
+        "session: {} sessions, {answered} answered, {declined} declined, {} differ",
+        sessions.len(),
+        differ.len()
+    );
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+    assert!(
+        answered >= MIN_SESSIONS_ANSWERED,
+        "{answered} sessions answered, floor {MIN_SESSIONS_ANSWERED}"
+    );
+}
+
+/// The live loop over the Vesper session: every session at every chunk
+/// size, with and without a timer tick between reads.
+#[test]
+fn live_session_matches_rust() {
+    let (mut answered, mut declined, mut runs) = (0, 0, 0);
+    let mut differ = vec![];
+    for (name, stream) in &server_sessions() {
+        let rust = rust_server(stream);
+        for chunk in LIVE_CHUNKS {
+            for waits in LIVE_WAITS {
+                runs += 1;
+                let vesper = vesper_client_with(vec![stream.clone()], chunk, waits, true);
+                match replay(&rust, &vesper) {
+                    Replay::Answered => answered += 1,
+                    Replay::Declined => declined += 1,
+                    Replay::Differ(text) => {
+                        differ.push(format!("{name} (chunk {chunk}, waits {waits}): {text}"))
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "live session: {runs} runs, {answered} answered, {declined} declined, {} differ",
+        differ.len()
+    );
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+    let floor = MIN_SESSIONS_ANSWERED * LIVE_CHUNKS.len() * LIVE_WAITS.len();
+    assert!(answered >= floor, "{answered} runs answered, floor {floor}");
+}
+
 /// Chunk sizes the live loop's client is read in: byte by byte, inside a
 /// header, across frames, and whole.
 /// The read size the live loop's speed is measured at (a pipe's buffer).
 const LIVE_SPEED_CHUNK: usize = LIVE_READ_MAX;
 
 const LIVE_CHUNKS: [usize; 5] = [1, 5, 64, 4096, usize::MAX];
+
+/// Whether the live loop's client ticks between reads, as `live_loop_matches_rust`
+/// runs it.
+const LIVE_WAITS: [bool; 2] = [false, true];
 
 /// `serve_with` against the live loop, which reads the client through the
 /// host as its bytes arrive: every session at every chunk size, with and

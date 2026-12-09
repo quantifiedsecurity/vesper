@@ -20,7 +20,7 @@
 // loop join as they leave the Rust engines.
 use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper/driver::cli::{cli_help, version_banner};
-use @vesper-std/env::{arg_bytes, arg_count, os_name};
+use @vesper-std/env::{arg_bytes, arg_count, os_name, var_bytes};
 use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
 use self::build::{is_single_file_build, run_build};
 use self::front::front_command;
@@ -41,6 +41,7 @@ use @vesper/cli-engine-commands::doc::{run_doc};
 use @vesper/cli-engine-commands::forge::{run_forge};
 use @vesper/cli-engine-commands::lint::{run_lint};
 use @vesper/cli-engine-commands::test::{run_test};
+use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 
 // Exit statuses: Rust's for a failed command, and for a panicking `main`
 // (a failed print, as `print!` panics).
@@ -78,6 +79,11 @@ const TOOL_FACTS: Str = "tool-facts";
 const REFUTE_OPTION: Str = "--refute";
 const REFUTE_TOOL: Str = "refute";
 const EBPF: Str = "ebpf";
+// `vesper lsp`: the Vesper session of @vesper/lsp-server (#6625). The Rust
+// server's lens configuration reads this variable (background proof runs);
+// the Vesper session does not, so a process that sets it is declined.
+const LSP: Str = "lsp";
+const LENS_BACKGROUND_ENV: Str = "VESPER_LENS_BACKGROUND_MS";
 const MIGRATE: Str = "migrate";
 const CALL_MODES: Str = "--call-modes";
 const USAGE_MODES: Str = "--usage-modes";
@@ -164,6 +170,28 @@ fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     line.extend(in ERROR_PREFIX.as_bytes());
     line.extend(in command);
     line.extend(in NOT_YET.as_bytes());
+    write_stderr(in line.as_slice());
+    EXIT_FAILED
+}
+
+// `vesper lsp`: serve the client on stdin and stdout. A session the Vesper
+// session cannot answer yet ends with its decline, and a failure prints as
+// `vesper` prints it.
+fn lsp_command()
+    -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[IoError]] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match var_bytes(in LENS_BACKGROUND_ENV) {
+        Option::Some(_) => err.extend(in lsp_declined().as_bytes()),
+        Option::None => {
+            if serve_stdio_native(inout err) {
+                return EXIT_OK;
+            }
+        },
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in ERROR_PREFIX.as_bytes());
+    line.extend(in err.as_slice());
+    line.extend(in "\n".as_bytes());
     write_stderr(in line.as_slice());
     EXIT_FAILED
 }
@@ -357,6 +385,9 @@ fn route()
         if let Option::Some(code) = migration_options() {
             return code;
         }
+    }
+    if eq(in name, in LSP) {
+        return lsp_command();
     }
     if eq(in name, in DOC)
         || eq(in name, in FORGE)

@@ -20,8 +20,8 @@ use @vesper/lsp::{
 };
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp::commands::{
-    gate_execute_command, get, int32, is_hierarchical_symbols, kind_is, request_position,
-    request_query
+    gate_execute_command, get, initialize_result, int32, is_hierarchical_symbols, kind_is,
+    request_position, request_query
 };
 use @vesper/lsp-features::{
     definition_json, document_symbols_json, workspace_symbol_docs_ok, workspace_symbol_query_ok,
@@ -60,6 +60,19 @@ const ENGINE_STARTED: u64 = 0;
 const READ_END: i64 = 0;
 const READ_WAITED: i64 = -1;
 const WAIT_FOREVER: i64 = -1;
+
+// The text of a session the Vesper session cannot answer yet (#6625), as
+// `refused` words it for the other engines of the Rust-free `vesper`; the
+// replay differential counts a session that ends with it as declined.
+const DECLINED: Str = "`vesper lsp` is not available in the Rust-free vesper yet: this request needs the Vesper session (#6625)";
+
+// `initialize`'s `serverInfo.version`: the CLI's (`cli_version` of
+// @vesper/driver, `env!("CARGO_PKG_VERSION")`); tests/self_host_lsp_core.rs
+// compares it with `vesper::lsp::SERVER_VERSION`.
+const SERVER_VERSION: Str = "0.1.0";
+
+// The deadline of an engine that never arms a timer: wait for the client.
+const NO_DEADLINE: i64 = -1;
 
 // How many bytes the live loop asks the host for at a time, and how many
 // handled bytes it keeps before dropping them from its buffer.
@@ -109,12 +122,15 @@ copy struct Client {
     output: u64,
     chunk: u64,
     ticks: bool,
-    ticked: bool
+    ticked: bool,
+    // Whether the Vesper session answers the engine seam, not the Rust
+    // one behind the `lsp_engine_*` hooks (#6625).
+    native: bool
 }
 
 // The client `serve` has: none, since it reads a stream it was given.
-fn no_client() -> Client {
-    Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false }
+fn no_client(native: bool) -> Client {
+    Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false, native: native }
 }
 
 // The loop's output and its error text, if it failed.
@@ -387,9 +403,9 @@ fn answer_json_result(
     in json_result: Slice[u8]
 ) -> Next {
     let mut json_body = ChunkSeq::new[u8]();
-    json_body.extend(in "{\"id\":".as_bytes());
+    json_body.extend(in "{\"jsonrpc\":\"2.0\",\"id\":".as_bytes());
     push_u64(inout json_body, wrapping_u64(env.id_int));
-    json_body.extend(in ",\"jsonrpc\":\"2.0\",\"result\":".as_bytes());
+    json_body.extend(in ",\"result\":".as_bytes());
     json_body.extend(in json_result);
     json_body.push(125);
     let mut hdr = ChunkSeq::new[u8]();
@@ -432,13 +448,55 @@ fn answer_null(
 }
 
 // Hand a frame to the engine and write what it answered.
-fn engine(inout s: Server, in body: Slice[u8]) -> Next eff [Ffi[HybridCommands]] {
+fn engine(
+    inout s: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    limits: Plimits
+) -> Next eff [Ffi[HybridCommands]] {
+    if s.client.native {
+        return session_answer(inout s, in doc, in body, env, limits);
+    }
     let n = lsp_engine_frame(in body);
     answered(inout s, n)
 }
 
-// Run the timers that fired and write what they answered.
+// The Vesper session's answer to a frame that passed the gates: the
+// `initialize` result, and a decline for everything that needs the
+// checked document (#6625, slice 1).
+fn session_answer(
+    inout s: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    limits: Plimits
+) -> Next {
+    if env.kind == Envelope::Request
+        && env.id_tag == Id::Int
+        && env.id_int >= 0
+        && method_is(in s.method.as_slice(), in "initialize")
+    {
+        let mut result = ChunkSeq::new[u8]();
+        if initialize_result(
+            in doc,
+            in body,
+            env.params,
+            in SERVER_VERSION.as_bytes(),
+            inout result
+        ) {
+            return answer_json_result(inout s, env, limits, in result.as_slice());
+        }
+    }
+    fail(inout s, in DECLINED)
+}
+
+// Run the timers that fired and write what they answered. The Vesper
+// session arms none.
 fn tick(inout s: Server) -> Next eff [Ffi[HybridCommands]] {
+    if s.client.native {
+        return Next::NextGo;
+    }
     let n = lsp_engine_tick();
     answered(inout s, n)
 }
@@ -585,7 +643,7 @@ fn frame(
                 Refusal::RfNone => {}
                 _ => return refuse_request(inout s, in doc, in body, env, r, limits),
             }
-            return engine(inout s, in body);
+            return engine(inout s, in doc, in body, env, limits);
         }
         let r = gate_request(
             inout s.gate,
@@ -707,7 +765,7 @@ fn frame(
             s.state = STATE_SHUTDOWN;
             return answer_null(inout s, in doc, in body, env, limits);
         }
-        let next = engine(inout s, in body);
+        let next = engine(inout s, in doc, in body, env, limits);
         if initialize {
             s.state = STATE_RUNNING;
             s.hierarchical = is_hierarchical_symbols(in doc, in body, env.params);
@@ -742,7 +800,7 @@ fn frame(
                 return Next::NextGo;
             }
             let before = s.r#out.len();
-            let next = engine(inout s, in body);
+            let next = engine(inout s, in doc, in body, env, limits);
             let ack = acknowledged(
                 in s.r#out[before..s.r#out.len()],
                 limits,
@@ -777,6 +835,26 @@ pub fn serve(
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
 ) -> bool eff [Ffi[HybridCommands]] {
+    serve_stream(false, in stream, limits, inout r#out, inout error)
+}
+
+// `serve` with the Vesper session answering the engine seam (#6625).
+pub fn serve_native(
+    in stream: Slice[u8],
+    limits: Plimits,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[HybridCommands]] {
+    serve_stream(true, in stream, limits, inout r#out, inout error)
+}
+
+fn serve_stream(
+    native: bool,
+    in stream: Slice[u8],
+    limits: Plimits,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[HybridCommands]] {
     let mut s = Server {
         r#out: ChunkSeq::new(),
         error: ChunkSeq::new(),
@@ -787,7 +865,7 @@ pub fn serve(
         mirrors_lost: false,
         hierarchical: false,
         method: ChunkSeq::new(),
-        client: no_client()
+        client: no_client(native)
     };
     let mut cursor = Cursor { pos: 0 };
     let mut doc = new_doc();
@@ -839,6 +917,8 @@ fn fill(
     s.client.ticked = false;
     let deadline = if s.client.ticks {
         0
+    } else if s.client.native {
+        NO_DEADLINE
     } else {
         lsp_engine_deadline()
     };
@@ -1030,6 +1110,22 @@ pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] 
     words
 }
 
+// Task "session": `lsp_server_run` with the Vesper session answering the
+// engine seam (#6625).
+pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] {
+    let bytes = input.as_bytes();
+    let limits = read_limits(in bytes, 0);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new();
+    let at = STREAM_AT;
+    let ok = serve_native(in bytes[at..bytes.len()], limits, inout r#out, inout error);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new();
+    words.push(if ok { OUTCOME_OK } else { OUTCOME_ERR });
+    put_bytes(inout words, in r#out[0..r#out.len()]);
+    put_bytes(inout words, in error[0..error.len()]);
+    words
+}
+
 // `vesper lsp`: start the engine, then serve the client on stdin and
 // stdout. The error text when the server stops with an error.
 pub fn serve_stdio(
@@ -1045,9 +1141,32 @@ pub fn serve_stdio(
         output: stdout_handle(),
         chunk: READ_CHUNK,
         ticks: false,
-        ticked: false
+        ticked: false,
+        native: false
     };
     serve_live(client, default_limits(), inout error)
+}
+
+// `vesper lsp` of the Rust-free `vesper`: the Vesper session serves the
+// client on stdin and stdout, and declines what it cannot answer yet
+// (#6625).
+pub fn serve_stdio_native(
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
+    let client = Client {
+        input: stdin_handle(),
+        output: stdout_handle(),
+        chunk: READ_CHUNK,
+        ticks: false,
+        ticked: false,
+        native: true
+    };
+    serve_live(client, default_limits(), inout error)
+}
+
+// The refusal text a session ends with when it declines.
+pub fn lsp_declined() -> Str {
+    DECLINED
 }
 
 // Task "server live": the input is the limits, then the client's words:
@@ -1064,7 +1183,8 @@ pub fn lsp_server_live(
         output: client_word(in bytes, ClientWord::ClientOutput),
         chunk: client_word(in bytes, ClientWord::ClientChunk),
         ticks: client_word(in bytes, ClientWord::ClientTicks) != 0,
-        ticked: false
+        ticked: false,
+        native: client_word(in bytes, ClientWord::ClientNative) != 0
     };
     let mut error: ChunkSeq[u8] = ChunkSeq::new();
     let ok = serve_live(client, limits, inout error);
@@ -1079,7 +1199,8 @@ enum ClientWord: _ {
     ClientInput = 0,
     ClientOutput = 1,
     ClientChunk = 2,
-    ClientTicks = 3
+    ClientTicks = 3,
+    ClientNative = 4
 }
 
 fn client_word(in bytes: Slice[u8], w: u64) -> u64 {

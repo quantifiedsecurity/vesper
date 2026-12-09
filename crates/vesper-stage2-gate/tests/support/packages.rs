@@ -555,7 +555,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-lsp-server",
-        "the `vesper lsp` loop over the `hc_lsp_engine_*` seam of @vesper/driver-engines, the Rust session until the checker runs in Vesper (#1828 part 15), reading and writing the client through @vesper-std/process (part 16a); its JIT differentials are tests/self_host_lsp_core.rs `server_loop_matches_rust` and `live_loop_matches_rust`, and on wasm32-wasip2 driver-engines refuses the seam",
+        "the `vesper lsp` loop over the `hc_lsp_engine_*` seam of @vesper/driver-engines, the Rust session until the checker runs in Vesper (#1828 part 15), reading and writing the client through @vesper-std/process (part 16a); its JIT differentials are tests/self_host_lsp_core.rs `server_loop_matches_rust` and `live_loop_matches_rust` (Rust session) and `session_matches_rust` and `live_session_matches_rust` (the Vesper session of the Rust-free `vesper lsp`, #6625), and on wasm32-wasip2 driver-engines refuses the seam",
     ),
     (
         "vesper-cli-commands",
