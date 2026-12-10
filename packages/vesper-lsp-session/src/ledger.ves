@@ -1,0 +1,100 @@
+// The proof ledgers of the Rust-free session (#6960): what `vesper.proofAudit`
+// recorded, kept by the loop as a sequence of records and replayed by the
+// proof-lens harness (@vesper/lsp-features `proof_lenses_bytes`) ahead of the
+// request it answers, which rebuilds the bounded `ProofLedger`s exactly.
+//
+// A record is one finished job as the harness reads an operation: the length
+// in bytes of its words, the words, the length of its blob, the blob. The
+// ledger is the records back to back, oldest first.
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use self::lens::{put_word};
+
+const WORD_BYTES: u64 = 8;
+// The harness operation that records a finished command job.
+const OP_RECORD_COMMAND: u64 = 80;
+// The `ProofStatus::Failed` code of the harness.
+const STATUS_FAILED: u64 = 4;
+// The most records the loop keeps: a longer session ends with its decline.
+
+fn word_at(in b: Slice[u8], at: u64) -> u64 {
+    b.try_read_u64_le(at).unwrap_or(0)
+}
+
+// How many records `ledger` holds.
+pub fn record_count(in ledger: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    let mut n: u64 = 0;
+    loop {
+        if at >= ledger.len() {
+            break;
+        }
+        let words_len = word_at(in ledger, at);
+        let blob_len_at = wrapping_add(wrapping_add(at, WORD_BYTES), words_len);
+        let blob_len = word_at(in ledger, blob_len_at);
+        at = wrapping_add(wrapping_add(blob_len_at, WORD_BYTES), blob_len);
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+fn extend_range(inout dst: ChunkSeq[u8], in src: Slice[u8], at: u64, len: u64) {
+    dst.extend(in src[at..wrapping_add(at, len)]);
+}
+
+// The records' words appended to `words` and their blobs to `blob`.
+pub fn replay(in ledger: Slice[u8], inout words: ChunkSeq[u8], inout blob: ChunkSeq[u8]) {
+    let mut at: u64 = 0;
+    loop {
+        if at >= ledger.len() {
+            break;
+        }
+        let words_len = word_at(in ledger, at);
+        let words_at = wrapping_add(at, WORD_BYTES);
+        extend_range(inout words, in ledger, words_at, words_len);
+        let blob_len_at = wrapping_add(words_at, words_len);
+        let blob_len = word_at(in ledger, blob_len_at);
+        let blob_at = wrapping_add(blob_len_at, WORD_BYTES);
+        extend_range(inout blob, in ledger, blob_at, blob_len);
+        at = wrapping_add(blob_at, blob_len);
+    }
+}
+
+// The record of an extraction that failed at `stage` before any job ran
+// (`ProofLedger::record` of a `Failed` status), for the document `text`.
+pub fn failed_extraction(
+    in text: Slice[u8],
+    in function: Slice[u8],
+    in stage: Slice[u8],
+    in reason: Slice[u8],
+    inout record: ChunkSeq[u8]
+) {
+    let mut words = ChunkSeq::new[u8]();
+    put_word(inout words, OP_RECORD_COMMAND);
+    // generation, requested (none), the requested name's length, one
+    // extraction outcome, no semantic one, reused, compiled, elapsed.
+    put_word(inout words, 0);
+    put_word(inout words, 0);
+    put_word(inout words, 0);
+    put_word(inout words, 1);
+    put_word(inout words, 0);
+    put_word(inout words, 0);
+    put_word(inout words, 0);
+    put_word(inout words, 0);
+    put_word(inout words, function.len());
+    put_word(inout words, STATUS_FAILED);
+    put_word(inout words, stage.len());
+    put_word(inout words, reason.len());
+    let mut blob = ChunkSeq::new[u8]();
+    let digest = blake3(in text);
+    let mut hash = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout hash);
+    blob.extend(in hash.as_slice());
+    blob.extend(in hash.as_slice());
+    blob.extend(in function);
+    blob.extend(in stage);
+    blob.extend(in reason);
+    put_word(inout record, words.len());
+    record.extend(in words.as_slice());
+    put_word(inout record, blob.len());
+    record.extend(in blob.as_slice());
+}

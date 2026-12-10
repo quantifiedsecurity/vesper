@@ -20,6 +20,7 @@ use @vesper/lean-extract::{extract_text_bytes_from_lowering};
 use @vesper/lsp-features::{proof_lenses_bytes, proof_models_bytes};
 use @vesper/serde::{Doc};
 use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
+use self::ledger::{record_count, replay};
 use self::lens::{put_index_limits, put_word};
 use self::publish::{Standing, analyze};
 
@@ -36,9 +37,11 @@ const FUNCTION_GAP_LIMIT: u64 = 1;
 const PATH_COLON: u8 = 58;
 // The error of a lens whose function span is outside the document
 // (`ServerError::internal`).
+// The row tag and the tab after it.
+const ROW_PREFIX_BYTES: u64 = 2;
 const SPAN_INVALID_ERROR: Str = "{\"code\":-32603,\"message\":\"function span is invalid\"}";
 // A generator function's keyword pair.
-const GENERATOR_KEYWORD: Str = "gen fn";
+pub const GENERATOR_KEYWORD: Str = "gen fn";
 // The answer when there is no lens.
 const NO_LENSES: Str = "[]";
 // `PROOF_LEDGER_ENTRIES` and `MODEL_PROOF_LEDGER_ENTRIES` of src/lsp/session.rs.
@@ -87,7 +90,7 @@ fn hex_value(b: u8) -> u8 {
 }
 
 // Whether `text` has the bytes `needle` at `at`.
-fn has_at(in text: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
+pub fn has_at(in text: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
     for i in 0..needle.len() {
         if text.try_get(wrapping_add(at, i)) != needle.try_get(i) {
             return false;
@@ -98,7 +101,7 @@ fn has_at(in text: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
 
 // Whether the Lean module `text` defines `name` (`defined` of
 // src/lsp/proof_lens.rs: `def «name» `).
-fn defines(in text: Slice[u8], in blob: Slice[u8], name_at: u64, name_len: u64) -> bool {
+pub fn defines(in text: Slice[u8], in blob: Slice[u8], name_at: u64, name_len: u64) -> bool {
     let open = DEF_OPEN.as_bytes();
     let close = DEF_CLOSE.as_bytes();
     let span = wrapping_add(wrapping_add(open.len(), name_len), close.len());
@@ -133,7 +136,7 @@ fn defines(in text: Slice[u8], in blob: Slice[u8], name_at: u64, name_len: u64) 
 // The functions the proof lens covers, in source order: those with a body the
 // extraction defines, at most `MAX_LENS_FUNCTIONS`. The indexes into `proof`.
 // Whether `text` holds `pattern`.
-fn mentions(in text: Slice[u8], in pattern: Slice[u8]) -> bool {
+pub fn mentions(in text: Slice[u8], in pattern: Slice[u8]) -> bool {
     let n = pattern.len();
     if text.len() < n {
         return false;
@@ -170,7 +173,7 @@ fn surely_outside(in proof: EditorProof, f: u64, len: u64) -> bool {
     wrapping_sub(len, proof.last_end) < limit
 }
 
-fn lens_functions(in proof: EditorProof, in lean: Slice[u8], all: bool) -> ChunkSeq[u64] {
+pub fn lens_functions(in proof: EditorProof, in lean: Slice[u8], all: bool) -> ChunkSeq[u64] {
     let mut picked = ChunkSeq::new[u64]();
     for i in 0..proof.name_at.len() {
         if proof.body.try_get(i) != Option::Some(1) {
@@ -205,13 +208,13 @@ fn lens_functions(in proof: EditorProof, in lean: Slice[u8], all: bool) -> Chunk
 // The model records `proof_models_bytes` wrote, as the lens input reads them:
 // per model its name length, whether it is a model, the value length; the
 // blob of names and values (a key's 32 bytes, or a reason).
-struct Models {
+pub struct Models {
     rows: ChunkSeq[u8],
     count: u64,
     blob: ChunkSeq[u8]
 }
 
-fn read_models(in records: Slice[u8]) -> Models {
+pub fn read_models(in records: Slice[u8]) -> Models {
     let mut m = Models { rows: ChunkSeq::new[u8](), count: 0, blob: ChunkSeq::new[u8]() };
     let mut at: u64 = 0;
     loop {
@@ -289,7 +292,8 @@ fn lenses_input(
     in text: Slice[u8],
     in proof: EditorProof,
     in picked: ChunkSeq[u64],
-    in models: Models
+    in models: Models,
+    in ledger: Slice[u8]
 ) -> ChunkSeq[u8] {
     let mut body = ChunkSeq::new[u8]();
     put_index_limits(inout body);
@@ -314,7 +318,9 @@ fn lenses_input(
     put_word(inout body, models.count);
     body.extend(in models.rows.as_slice());
     blob.extend(in models.blob.as_slice());
-    put_word(inout body, 1);
+    // The recorded jobs, then the lenses' own operation.
+    put_word(inout body, wrapping_add(record_count(in ledger), 1));
+    replay(in ledger, inout body, inout blob);
     put_word(inout body, OP_CODE_LENSES);
     for _ in 0..OP_WORDS {
         put_word(inout body, 0);
@@ -336,21 +342,37 @@ fn lenses_input(
 // The lens array of `lenses_input`'s answer, or false when the answer is an
 // error or not the row asked for.
 fn lens_array(in answer: Slice[u8], inout result: ChunkSeq[u8]) -> bool {
-    if answer.try_get(0) != Option::Some(ROW_TAG_LENSES) || answer.try_get(1) != Option::Some(TAB) {
+    // The answer has a row per operation (the recorded jobs' first): the
+    // lenses are the last row.
+    let mut start: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= answer.len() {
+            break;
+        }
+        if answer.try_get(at) == Option::Some(NEWLINE) && wrapping_add(at, 1) < answer.len() {
+            start = wrapping_add(at, 1);
+        }
+        at = wrapping_add(at, 1);
+    }
+    if answer.try_get(start) != Option::Some(ROW_TAG_LENSES)
+        || answer.try_get(wrapping_add(start, 1)) != Option::Some(TAB)
+    {
         return false;
     }
-    let mut end: u64 = 2;
+    let body_at = wrapping_add(start, ROW_PREFIX_BYTES);
+    let mut end = body_at;
     loop {
         if end >= answer.len() || answer.try_get(end) == Option::Some(NEWLINE) {
             break;
         }
         end = wrapping_add(end, 1);
     }
-    if has_at(in answer, 2, in ERROR_OPEN.as_bytes()) {
+    if has_at(in answer, body_at, in ERROR_OPEN.as_bytes()) {
         return false;
     }
     result.truncate(0);
-    result.extend(in answer[2..end]);
+    result.extend(in answer[body_at..end]);
     true
 }
 
@@ -360,6 +382,7 @@ fn proof_lenses(
     found: Found,
     in text: Slice[u8],
     in source: Str,
+    in ledger: Slice[u8],
     inout result: ChunkSeq[u8]
 ) -> u64 {
     let lowered = lower_source(in source);
@@ -397,7 +420,15 @@ fn proof_lenses(
     }
     let records = proof_models_bytes(in proof.models.as_slice());
     let models = read_models(in records.as_slice());
-    let input = lenses_input(in uri, found.version, in text, in proof, in picked, in models);
+    let input = lenses_input(
+        in uri,
+        found.version,
+        in text,
+        in proof,
+        in picked,
+        in models,
+        in ledger
+    );
     let answer = proof_lenses_bytes(in input.as_slice());
     if !lens_array(in answer.as_slice(), inout result) {
         return Answer::AnsDeclined;
@@ -411,6 +442,7 @@ pub fn code_lens_result(
     in body: Slice[u8],
     params: u64,
     in docs: Slice[u8],
+    in ledger: Slice[u8],
     inout result: ChunkSeq[u8]
 ) -> u64 {
     let mut uri = ChunkSeq::new[u8]();
@@ -437,6 +469,7 @@ pub fn code_lens_result(
                 found,
                 in docs[found.text_at..text_end],
                 in source.as_str(),
+                in ledger,
                 inout result
             );
         }

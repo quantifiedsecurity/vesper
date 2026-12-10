@@ -19,6 +19,7 @@
 pub use self::publish::{DOCUMENT_BOUND_BYTES, Publication, publish_diagnostics};
 pub use self::answer::{Answer};
 pub use self::request::{session_request};
+use self::lens::{put_word};
 use self::budget::{diagnostics_verdict, verdict_reason};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 
@@ -84,7 +85,7 @@ const PUBLISH_PARAMS: u8 = 80;
 // document the session declines, else `P` and the params text.
 pub fn lsp_publish_params(in input: Str) -> ChunkSeq[u64] {
     let b = input.as_bytes();
-    let flags = b.try_read_u64_le(0).unwrap_or(0);
+    let flags = b.try_read_u64_le(REQUEST_FLAGS_AT).unwrap_or(0);
     let version = wrapping_i64(b.try_read_u64_le(8).unwrap_or(0));
     let uri_len = b.try_read_u64_le(PUBLISH_HEADER_BYTES).unwrap_or(0);
     let uri_at = wrapping_add(PUBLISH_HEADER_BYTES, 8);
@@ -119,35 +120,48 @@ pub fn lsp_publish_params(in input: Str) -> ChunkSeq[u64] {
     pack(in r#out.as_slice())
 }
 
-// The words of `lsp_request_run`'s input: the negotiated flags and the
-// length of the document table, then the table and the request body.
-const REQUEST_HEADER_BYTES: u64 = 16;
+// The words of `lsp_request_run`'s input: the negotiated flags, the length
+// of the document table and the length of the ledger, then the table, the
+// ledger and the request body.
+const REQUEST_FLAGS_AT: u64 = 0;
+const REQUEST_DOCS_LEN_AT: u64 = 8;
+const REQUEST_LEDGER_LEN_AT: u64 = 16;
+const REQUEST_HEADER_BYTES: u64 = 24;
 const REQUEST_DECLINED: u8 = 68;
 const REQUEST_RESULT: u8 = 82;
 const REQUEST_ERROR: u8 = 69;
 
 // The harness entry of `session_request`: the packed answer is `D` for a
-// request the session declines, else `R` or `E` and the result text or the
-// error object.
+// request the session declines, else `R` or `E`, the length of the record the
+// request added to the ledger, the record, and the result text or the error
+// object.
 pub fn lsp_request_run(in input: Str) -> ChunkSeq[u64] {
     let b = input.as_bytes();
-    let flags = b.try_read_u64_le(0).unwrap_or(0);
-    let docs_len = b.try_read_u64_le(8).unwrap_or(0);
+    let flags = b.try_read_u64_le(REQUEST_FLAGS_AT).unwrap_or(0);
+    let docs_len = b.try_read_u64_le(REQUEST_DOCS_LEN_AT).unwrap_or(0);
+    let ledger_len = b.try_read_u64_le(REQUEST_LEDGER_LEN_AT).unwrap_or(0);
     let docs_at = REQUEST_HEADER_BYTES;
     let docs_end = wrapping_add(docs_at, docs_len);
+    let ledger_end = wrapping_add(docs_end, ledger_len);
     let mut result = ChunkSeq::new[u8]();
+    let mut record = ChunkSeq::new[u8]();
     let answer = session_request(
-        in b[docs_end..b.len()],
+        in b[ledger_end..b.len()],
         in b[docs_at..docs_end],
         flags,
-        inout result
+        in b[docs_end..ledger_end],
+        inout result,
+        inout record
     );
     let mut r#out = ChunkSeq::new[u8]();
-    if answer == Answer::AnsResult {
-        r#out.push(REQUEST_RESULT);
-        r#out.extend(in result.as_slice());
-    } else if answer == Answer::AnsError {
-        r#out.push(REQUEST_ERROR);
+    if answer == Answer::AnsResult || answer == Answer::AnsError {
+        if answer == Answer::AnsResult {
+            r#out.push(REQUEST_RESULT);
+        } else {
+            r#out.push(REQUEST_ERROR);
+        }
+        put_word(inout r#out, record.len());
+        r#out.extend(in record.as_slice());
         r#out.extend(in result.as_slice());
     } else {
         r#out.push(REQUEST_DECLINED);

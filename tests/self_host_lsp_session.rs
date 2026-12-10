@@ -830,6 +830,17 @@ fn rust_request(
     method: &str,
     params: serde_json::Value,
 ) -> Reply {
+    rust_session(capabilities, docs, &[(method, params)]).remove(0)
+}
+
+/// The `Reply` to each request of `requests`, in order, of one Rust server
+/// session after `initialize` with the client `capabilities` and `didOpen` of
+/// `docs`.
+fn rust_session(
+    capabilities: serde_json::Value,
+    docs: &[Open],
+    requests: &[(&str, serde_json::Value)],
+) -> Vec<Reply> {
     use serde_json::json;
     let config = vesper::lsp::LensConfig {
         auditor: None,
@@ -850,29 +861,51 @@ fn rust_request(
             "params":{"textDocument":{"uri":d.uri,"version":d.version,"text":d.text}}})));
         assert!(error.is_empty(), "{error}");
     }
-    let (frames, _, error) = engine.frame(&message(
-        json!({"jsonrpc":"2.0","id":REQUEST_ID,"method":method,"params":params}),
-    ));
-    assert!(error.is_empty(), "{error}");
-    let answers: Vec<String> = frame_bodies(&frames)
-        .into_iter()
-        .filter(|b| {
-            serde_json::from_str::<serde_json::Value>(b).unwrap()["id"] == json!(REQUEST_ID)
-        })
-        .collect();
-    assert_eq!(answers.len(), 1, "{method}: {answers:?}");
-    let body = &answers[0];
-    let value: serde_json::Value = serde_json::from_str(body).unwrap();
-    if value.get("error").is_some() {
-        Reply::Error(body.clone())
-    } else {
-        Reply::Result(body.clone())
+    let mut replies = Vec::new();
+    for (method, params) in requests {
+        let (frames, _, error) = engine.frame(&message(
+            json!({"jsonrpc":"2.0","id":REQUEST_ID,"method":method,"params":params}),
+        ));
+        assert!(error.is_empty(), "{error}");
+        let answers: Vec<String> = frame_bodies(&frames)
+            .into_iter()
+            .filter(|b| {
+                serde_json::from_str::<serde_json::Value>(b).unwrap()["id"] == json!(REQUEST_ID)
+            })
+            .collect();
+        if answers.is_empty() {
+            // A proof job runs off the request path: no answer yet, and the
+            // session is not compared further.
+            replies.push(Reply::Declined);
+            break;
+        }
+        assert_eq!(answers.len(), 1, "{method}: {answers:?}");
+        let body = &answers[0];
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        replies.push(if value.get("error").is_some() {
+            Reply::Error(body.clone())
+        } else {
+            Reply::Result(body.clone())
+        });
     }
+    replies
 }
 
 /// The `Reply` of `lsp_request_run`, written as the frame body the loop
 /// would write for it.
 fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::Value) -> Reply {
+    vesper_request_in(flags, docs, &[], method, params).0
+}
+
+/// `vesper_request` over the proof `ledger` the session recorded so far, and
+/// the record the request added to it (empty when it added none).
+fn vesper_request_in(
+    flags: u64,
+    docs: &[Open],
+    ledger: &[u8],
+    method: &str,
+    params: serde_json::Value,
+) -> (Reply, Vec<u8>) {
     use serde_json::json;
     let mut table = Vec::new();
     push_word(&mut table, docs.len());
@@ -886,12 +919,25 @@ fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::V
     let mut input = Vec::new();
     input.extend_from_slice(&flags.to_le_bytes());
     push_word(&mut input, table.len());
+    push_word(&mut input, ledger.len());
     input.extend_from_slice(&table);
+    input.extend_from_slice(ledger);
     input.extend_from_slice(request.as_bytes());
-    let answer = request_entry().text(&input);
-    let rest = answer.get(1..).unwrap_or("");
-    match answer.chars().next() {
-        Some(REQUEST_DECLINED) => Reply::Declined,
+    let words = request_entry().words(&input);
+    let len = words[0] as usize;
+    let mut answer = Vec::with_capacity(len + 8);
+    for w in &words[1..] {
+        answer.extend_from_slice(&w.to_le_bytes());
+    }
+    answer.truncate(len);
+    let tag = answer.first().map(|b| *b as char);
+    if tag == Some(REQUEST_DECLINED) {
+        return (Reply::Declined, Vec::new());
+    }
+    let record_len = u64::from_le_bytes(answer[1..9].try_into().unwrap()) as usize;
+    let record = answer[9..9 + record_len].to_vec();
+    let rest = String::from_utf8_lossy(&answer[9 + record_len..]).into_owned();
+    let reply = match tag {
         Some(REQUEST_RESULT) => Reply::Result(format!(
             r#"{{"jsonrpc":"2.0","id":{REQUEST_ID},"result":{rest}}}"#
         )),
@@ -899,7 +945,8 @@ fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::V
             r#"{{"jsonrpc":"2.0","id":{REQUEST_ID},"error":{rest}}}"#
         )),
         other => panic!("unexpected answer {other:?}"),
-    }
+    };
+    (reply, record)
 }
 
 /// What a sweep of one request kind saw.
@@ -942,7 +989,13 @@ impl Sweep {
         params: serde_json::Value,
     ) {
         let rust = rust_request(capabilities, docs, method, params.clone());
-        match (vesper_request(flags, docs, method, params.clone()), rust) {
+        let ours = vesper_request(flags, docs, method, params.clone());
+        self.judge(method, &params, ours, rust);
+    }
+
+    /// Count the session's reply against Rust's for one request.
+    fn judge(&mut self, method: &str, params: &serde_json::Value, ours: Reply, rust: Reply) {
+        match (ours, rust) {
             (Reply::Declined, _) => self.declined += 1,
             (ours, theirs) if ours == theirs => match ours {
                 Reply::Result(body) => {
@@ -1830,3 +1883,104 @@ const PRELUDE_LENS_DOCUMENTS: [&str; 13] = [
     "copy struct SecU64 {\n    value: u64\n}\nfn open(s: SecU64) -> u64 eff [ConstTime] {\n    let SecU64 { value } = s;\n    value\n}\nfn f(b: (u8, u8, u8, u8, u8, u8, u8, u8)) -> u64 eff [ConstTime] {\n    open(load_sec_u64le(b))\n}\n\n",
     "copy struct SecU64 {\n    value: u64\n}\nfn open(s: SecU64) -> u64 eff [ConstTime] {\n    let SecU64 { value } = s;\n    value\n}\nfn f(b: (u8, u8, u8, u8, u8, u8, u8, u8)) -> u64 eff [ConstTime] {\n    open(load_sec_u64le(b))\n}\n// trailing text that runs the document on past the secret prelude's first bytes\n",
 ];
+
+/// The names of the functions `text` declares, in order.
+fn function_names(text: &str) -> Vec<String> {
+    text.split("fn ")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The title of a lens whose extraction a command recorded as failed.
+const RECORDED_FAILURE: &str = "Lean: failed at extract";
+
+/// The most functions of a document the command sweep audits.
+const COMMAND_FUNCTIONS: usize = 2;
+
+/// Every how many documents of the lens corpus the command sweep audits.
+const COMMAND_DOCUMENT_STRIDE: usize = 12;
+
+/// `workspace/executeCommand` `vesper.proofAudit`, then the lenses it left
+/// recorded: a session of commands and lens requests answered as Rust's, the
+/// ledger carried between requests. A command that would run a proof job is
+/// declined (the sweep stops at it).
+#[test]
+fn proof_commands_match_rust() {
+    use serde_json::json;
+    let uri = "file:///a.ves";
+    let command = |version: Option<i64>, function: &str, obligation: Option<&str>| {
+        let mut argument = json!({"uri": uri, "function": function});
+        if let Some(version) = version {
+            argument["version"] = json!(version);
+        }
+        if let Some(obligation) = obligation {
+            argument["obligation"] = json!(obligation);
+        }
+        json!({"command": "vesper.proofAudit", "arguments": [argument]})
+    };
+    let lens = json!({"textDocument": {"uri": uri}});
+    let mut sweep = Sweep::default();
+    let mut recorded_lenses = 0;
+    for (n, text) in lens_documents()
+        .iter()
+        .enumerate()
+        .step_by(COMMAND_DOCUMENT_STRIDE)
+    {
+        let version = 1 + (n as i64 % 9);
+        let docs = [Open { uri, version, text }];
+        let mut names: Vec<String> = function_names(text)
+            .into_iter()
+            .take(COMMAND_FUNCTIONS)
+            .collect();
+        names.push("no_such_function".to_owned());
+        names.push("bad\u{bb}name".to_owned());
+        let mut steps: Vec<(&str, serde_json::Value)> = Vec::new();
+        for name in &names {
+            steps.push((
+                "workspace/executeCommand",
+                command(Some(version), name, None),
+            ));
+            steps.push(("textDocument/codeLens", lens.clone()));
+            steps.push((
+                "workspace/executeCommand",
+                command(None, name, Some("semantic")),
+            ));
+            steps.push(("textDocument/codeLens", lens.clone()));
+        }
+        steps.push((
+            "workspace/executeCommand",
+            command(Some(version + 1), &names[0], None),
+        ));
+        let rust = rust_session(json!({}), &docs, &steps);
+        let mut ledger = Vec::new();
+        for ((method, params), theirs) in steps.iter().zip(rust) {
+            let (ours, record) = vesper_request_in(0, &docs, &ledger, method, params.clone());
+            let stop = ours == Reply::Declined;
+            if matches!(&ours, Reply::Result(body) if body.contains(RECORDED_FAILURE)) {
+                recorded_lenses += 1;
+            }
+            sweep.judge(method, params, ours, theirs);
+            if stop {
+                break;
+            }
+            ledger.extend(record);
+        }
+    }
+    sweep.report("proof commands");
+    assert!(
+        sweep.results >= MIN_COMMAND_RESULTS,
+        "{} proof command results",
+        sweep.results
+    );
+    eprintln!("lenses showing a recorded extraction failure: {recorded_lenses}");
+    assert!(recorded_lenses > 0, "no lens showed a recorded failure");
+}
+
+/// The least number of identical command and lens results the sweep must see.
+const MIN_COMMAND_RESULTS: usize = 100;

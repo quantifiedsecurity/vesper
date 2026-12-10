@@ -44,6 +44,9 @@ use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
 const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
 
+// The most records the proof ledger keeps: a session that runs more
+// `vesper.proofAudit` commands ends with its decline.
+const MAX_PROOF_RECORDS: u64 = 4096;
 // `lsp_session_request`'s answers: the session declines the request, answers
 // it with a result, or answers it with an error object.
 const SESSION_RESULT: u64 = 1;
@@ -167,6 +170,10 @@ struct Server {
     hierarchical: bool,
     // The client's negotiated capabilities (`session_flags`).
     publication: u64,
+    // The proof ledger's records, which `vesper.proofAudit` commands added
+    // (the session's `record`s back to back), and how many there are.
+    proof_ledger: ChunkSeq[u8],
+    proof_records: u64,
     method: ChunkSeq[u8],
     client: Client
 }
@@ -540,7 +547,22 @@ fn session_answer(
     if env.kind == Envelope::Request && env.id_tag == Id::Int && env.id_int >= 0 {
         let docs = pack_documents(in s.snapshots);
         let mut result = ChunkSeq::new[u8]();
-        let outcome = lsp_session_request(in body, in docs.as_slice(), s.publication, inout result);
+        let mut record = ChunkSeq::new[u8]();
+        let outcome = lsp_session_request(
+            in body,
+            in docs.as_slice(),
+            s.publication,
+            in s.proof_ledger.as_slice(),
+            inout result,
+            inout record
+        );
+        if record.len() != 0 {
+            if s.proof_records >= MAX_PROOF_RECORDS {
+                return fail(inout s, in DECLINED);
+            }
+            s.proof_ledger.extend(in record.as_slice());
+            s.proof_records = wrapping_add(s.proof_records, 1);
+        }
         if outcome == SESSION_RESULT {
             return answer_json_result(inout s, env, limits, in result.as_slice());
         }
@@ -1073,6 +1095,8 @@ fn serve_stream(
         mirrors_lost: false,
         hierarchical: false,
         publication: 0,
+        proof_ledger: ChunkSeq::new[u8](),
+        proof_records: 0,
         method: ChunkSeq::new(),
         client: no_client(native)
     };
@@ -1196,6 +1220,8 @@ pub fn serve_live(
         mirrors_lost: false,
         hierarchical: false,
         publication: 0,
+        proof_ledger: ChunkSeq::new[u8](),
+        proof_records: 0,
         method: ChunkSeq::new(),
         client: client
     };

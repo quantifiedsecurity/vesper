@@ -1,0 +1,334 @@
+// `workspace/executeCommand` of the Rust-free session (#6960): the
+// `vesper.proofAudit` command of `Session::execute_command`
+// (src/lsp/session/lens_requests.rs).
+//
+// Answered here: a document that is not open or changed since the argument's
+// version, a buffer the checker rejects, and every outcome that needs no
+// Lean run: a semantic model that is not available, a function the extraction
+// does not define, an extraction that fails. The failed extraction is also
+// recorded in the ledger (`record`), as Rust does. A request that would start
+// a Lean job is declined until the runner is wired.
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{EditorProof, editor_proof_of, lean_lower_input_bytes};
+use @vesper/lean-extract::{extract_text_bytes_from_lowering};
+use @vesper/lsp::commands::{proof_arguments};
+use @vesper/lsp-features::json::{put, put_hex, put_string};
+use @vesper/lsp-features::{proof_models_bytes};
+use @vesper/serde::{Doc};
+use self::answer::{Answer, find_document, invalid_params};
+use self::ledger::{failed_extraction};
+use self::lenses::{GENERATOR_KEYWORD, Models, lens_functions, mentions, read_models};
+use self::navigation::{snapshot_error};
+use self::publish::{Standing, analyze};
+
+// `ServerError::new(CONTENT_MODIFIED, ..)`.
+const CONTENT_MODIFIED_ERROR: Str = "{\"code\":-32801,\"message\":\"Document version has changed\"}";
+const MESSAGE_NOT_OPEN: Str = "document URI is not open";
+const WORD_BYTES: u64 = 8;
+// The model row: the name's length, whether it is a model, the reason's
+// length.
+const MODEL_ROW_WORDS: u64 = 3;
+// The words of a model row: the name length, whether it is checked, and the
+// length of the reason it is not.
+const MODEL_NAME_LEN_WORD: u64 = 0;
+const MODEL_OK_WORD: u64 = 1;
+const MODEL_REASON_LEN_WORD: u64 = 2;
+// The `ok` word of a checked model.
+const MODEL_CHECKED: u64 = 1;
+// A model key's bytes.
+const KEY_BYTES: u64 = 32;
+// The stages a failed outcome names.
+const STAGE_MODEL: Str = "model";
+const STAGE_EXTRACT: Str = "extract";
+// The `vesper.proofAudit` scopes of `proof_lens`.
+const SEMANTIC_SCOPE: Str = "lean_model_arith_fault_free";
+const EXTRACTION_SCOPE: Str = "lean_extraction_axiom_free";
+const SEMANTIC_THEOREM: Str = "no arithmetic fault (Fail[ArithOverflow], DivisionByZero) for any input in range, under vesper.arith.checked/1, about Lens's scalar model of the source function";
+// The texts of the failures that name the function.
+const NOT_CHECKED_OPEN: Str = "function '";
+const NOT_CHECKED_CLOSE: Str = "' is not checked";
+const NO_EXTRACTION_CLOSE: Str = "' has no Lean extraction";
+const NOT_QUOTABLE: Str = "function name cannot be quoted for Lean";
+// `»`, the quote that closes a Lean name, in UTF-8.
+const QUOTE_CLOSE: Str = "»";
+
+// What the model table says of a function.
+copy struct ModelRow {
+    found: bool,
+    ok: bool,
+    value_at: u64,
+    value_len: u64
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `blob[at..at+len]` is `name`.
+fn same_at(in blob: Slice[u8], at: u64, len: u64, in name: Slice[u8]) -> bool {
+    if len != name.len() {
+        return false;
+    }
+    for i in 0..len {
+        if blob.try_get(wrapping_add(at, i)) != name.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The row of the model named `name`.
+fn find_model(in m: Models, in name: Slice[u8]) -> ModelRow {
+    let mut blob_at: u64 = 0;
+    for i in 0..m.count {
+        let row = wrapping_mul(i, wrapping_mul(MODEL_ROW_WORDS, WORD_BYTES));
+        let name_len = m.rows
+            .as_slice()
+            .try_read_u64_le(wrapping_add(row, wrapping_mul(MODEL_NAME_LEN_WORD, WORD_BYTES)))
+            .unwrap_or(0);
+        let ok = m.rows
+            .as_slice()
+            .try_read_u64_le(wrapping_add(row, wrapping_mul(MODEL_OK_WORD, WORD_BYTES)))
+            .unwrap_or(0);
+        let reason_len = m.rows
+            .as_slice()
+            .try_read_u64_le(wrapping_add(row, wrapping_mul(MODEL_REASON_LEN_WORD, WORD_BYTES)))
+            .unwrap_or(0);
+        let value_at = wrapping_add(blob_at, name_len);
+        let mut value_len = reason_len;
+        if ok == MODEL_CHECKED {
+            value_len = KEY_BYTES;
+        }
+        if same_at(in m.blob.as_slice(), blob_at, name_len, in name) {
+            return ModelRow {
+                found: true,
+                ok: ok == MODEL_CHECKED,
+                value_at: value_at,
+                value_len: value_len
+            };
+        }
+        blob_at = wrapping_add(value_at, value_len);
+    }
+    ModelRow { found: false, ok: false, value_at: 0, value_len: 0 }
+}
+
+// `proof_value` of a failed extraction of `function` in the document `text`.
+fn put_extraction_failure(
+    inout result: ChunkSeq[u8],
+    in text: Slice[u8],
+    in function: Slice[u8],
+    in reason: Slice[u8]
+) {
+    result.truncate(0);
+    put(inout result, in "{\"function\":");
+    put_string(inout result, in function);
+    put(inout result, in ",\"reason\":");
+    put_string(inout result, in reason);
+    put(inout result, in ",\"scope\":\"");
+    put(inout result, in EXTRACTION_SCOPE);
+    put(inout result, in "\",\"source_blake3\":\"");
+    let digest = blake3(in text);
+    let mut hash = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout hash);
+    put_hex(inout result, in hash.as_slice());
+    put(inout result, in "\",\"stage\":\"");
+    put(inout result, in STAGE_EXTRACT);
+    put(inout result, in "\",\"status\":\"failed\"}");
+}
+
+// The JSON string `blob[at..at+len]`.
+fn put_range(inout result: ChunkSeq[u8], in blob: Slice[u8], at: u64, len: u64) {
+    let mut piece = ChunkSeq::new[u8]();
+    for i in 0..len {
+        piece.push(blob.try_get(wrapping_add(at, i)).unwrap_or(0));
+    }
+    put_string(inout result, in piece.as_slice());
+}
+
+// `semantic_value` of a failed model.
+fn put_model_failure(
+    inout result: ChunkSeq[u8],
+    in function: Slice[u8],
+    in blob: Slice[u8],
+    reason_at: u64,
+    reason_len: u64
+) {
+    result.truncate(0);
+    put(inout result, in "{\"function\":");
+    put_string(inout result, in function);
+    put(inout result, in ",\"reason\":");
+    put_range(inout result, in blob, reason_at, reason_len);
+    put(inout result, in ",\"scope\":\"");
+    put(inout result, in SEMANTIC_SCOPE);
+    put(inout result, in "\",\"stage\":\"");
+    put(inout result, in STAGE_MODEL);
+    put(inout result, in "\",\"status\":\"failed\",\"theorem\":\"");
+    put(inout result, in SEMANTIC_THEOREM);
+    put(inout result, in "\"}");
+}
+
+// The extraction obligation failed for `reason`: the command's result, and
+// the ledger's record.
+fn extraction_failed(
+    in text: Slice[u8],
+    in function: Slice[u8],
+    in reason: Slice[u8],
+    inout result: ChunkSeq[u8],
+    inout record: ChunkSeq[u8]
+) -> u64 {
+    put_extraction_failure(inout result, in text, in function, in reason);
+    failed_extraction(in text, in function, in STAGE_EXTRACT.as_bytes(), in reason, inout record);
+    Answer::AnsResult
+}
+
+// Whether `function` is one of the lens functions `picked` of `proof`.
+fn is_picked(in proof: EditorProof, in picked: ChunkSeq[u64], in function: Slice[u8]) -> bool {
+    for i in 0..picked.len() {
+        let f = picked.try_get(i).unwrap_or(0);
+        let at = proof.name_at.try_get(f).unwrap_or(0);
+        let len = proof.name_len.try_get(f).unwrap_or(0);
+        if same_at(in proof.names.as_slice(), at, len, in function) {
+            return true;
+        }
+    }
+    false
+}
+
+// `workspace/executeCommand`.
+pub fn command_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8],
+    inout record: ChunkSeq[u8]
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    let mut function = ChunkSeq::new[u8]();
+    let mut semantic = false;
+    let mut has_version = false;
+    let mut expected: i64 = 0;
+    if !proof_arguments(
+        in doc,
+        in body,
+        params,
+        inout uri,
+        inout function,
+        inout semantic,
+        inout has_version,
+        inout expected
+    ) {
+        return Answer::AnsDeclined;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in MESSAGE_NOT_OPEN.as_bytes());
+    }
+    if has_version && expected != found.version {
+        result.truncate(0);
+        put(inout result, in CONTENT_MODIFIED_ERROR);
+        return Answer::AnsError;
+    }
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let text = docs[found.text_at..text_end];
+    let source = match String::from_utf8(in text) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    if analyze(in source.as_str(), inout count, inout fields) != Standing::StChecked {
+        return snapshot_error(in uri.as_slice(), in docs, found, inout result);
+    }
+    let lowered = lower_source(in source.as_str());
+    let mut code: u64 = 0;
+    let proof = match editor_proof_of(in source.as_str(), lowered.ast, inout code) {
+        Option::Some(p) => p,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let lean_input = match lean_lower_input_bytes(in source.as_str()) {
+        Option::Some(b) => b,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let (extracted, lean) = extract_text_bytes_from_lowering(in lean_input.as_slice());
+    if !extracted && mentions(in text, in GENERATOR_KEYWORD.as_bytes()) {
+        return Answer::AnsDeclined;
+    }
+    if semantic {
+        if proof.foreign {
+            return Answer::AnsDeclined;
+        }
+        let records = proof_models_bytes(in proof.models.as_slice());
+        let models = read_models(in records.as_slice());
+        let row = find_model(in models, in function.as_slice());
+        if !row.found {
+            let mut reason = ChunkSeq::new[u8]();
+            reason.extend(in NOT_CHECKED_OPEN.as_bytes());
+            reason.extend(in function.as_slice());
+            reason.extend(in NOT_CHECKED_CLOSE.as_bytes());
+            put_model_failure(
+                inout result,
+                in function.as_slice(),
+                in reason.as_slice(),
+                0,
+                reason.len()
+            );
+            return Answer::AnsResult;
+        }
+        if !row.ok {
+            put_model_failure(
+                inout result,
+                in function.as_slice(),
+                in models.blob.as_slice(),
+                row.value_at,
+                row.value_len
+            );
+            return Answer::AnsResult;
+        }
+        // A model with a proof to run.
+        return Answer::AnsDeclined;
+    }
+    if !extracted {
+        return extraction_failed(
+            in text,
+            in function.as_slice(),
+            in lean.as_slice(),
+            inout result,
+            inout record
+        );
+    }
+    let picked = lens_functions(in proof, in lean.as_slice(), false);
+    if !is_picked(in proof, in picked, in function.as_slice()) {
+        let mut reason = ChunkSeq::new[u8]();
+        reason.extend(in NOT_CHECKED_OPEN.as_bytes());
+        reason.extend(in function.as_slice());
+        reason.extend(in NO_EXTRACTION_CLOSE.as_bytes());
+        return extraction_failed(
+            in text,
+            in function.as_slice(),
+            in reason.as_slice(),
+            inout result,
+            inout record
+        );
+    }
+    if mentions(in function.as_slice(), in QUOTE_CLOSE.as_bytes()) {
+        return extraction_failed(
+            in text,
+            in function.as_slice(),
+            in NOT_QUOTABLE.as_bytes(),
+            inout result,
+            inout record
+        );
+    }
+    // An extraction with a proof to run.
+    Answer::AnsDeclined
+}
