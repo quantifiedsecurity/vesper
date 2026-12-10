@@ -650,7 +650,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-shot",
-        "@vesper/tool-shot, `vesper-shot` in Vesper (#7072, part of #6647): SVG code cards (no PNG yet) over @vesper/shot-core, with the Tier 1 facts and callout answers asked of the shipped compiler as the Rust tool does, built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; it is not in _VESPER_TOOLS until it writes PNG",
+        "@vesper/tool-shot, `vesper-shot` in Vesper (#7072, part of #6647): SVG and PNG code cards over @vesper/shot-core, cached in the loom CAS store, with the Tier 1 facts and callout answers asked of the shipped compiler as the Rust tool does, built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; it refuses cards with code points its shaper does not match HarfBuzz on (data/shaping-gaps.txt)",
     ),
     (
         "vesper-tool-highlight",
