@@ -931,9 +931,12 @@ pub fn option_try_module(in source: Str, in a: Ast) -> Option[Ast] {
 // are lowered before any other rewrite. NONE64 for a module with a rewrite
 // that comes first or that this chain applies itself, whose spans would
 // shift them.
-fn lent_loop_after(in a: Ast, in ck: Ck) -> u64 {
-    if ck.option_tries.len() != 0 || ck.view_rewrite || ck.box_coercions.len() != 0 {
+fn lent_loop_after(in a: Ast, in ck: Ck, loops_after: u64) -> u64 {
+    if ck.option_tries.len() != 0 || ck.view_rewrite {
         return NONE64;
+    }
+    if loops_after != NONE64 {
+        return loops_after;
     }
     option_try_after(in a, in ck)
 }
@@ -3122,6 +3125,7 @@ fn checked_lowered(
                     false,
                     scan_len,
                     false,
+                    NONE64,
                     inout d
                 ),
             Option::None => (),
@@ -3140,12 +3144,13 @@ fn checked_lowered(
                     true,
                     scan_len,
                     false,
+                    NONE64,
                     inout d
                 ),
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, in a, false, scan_len, false, inout d)
+    checked_typed(in source, in a, false, in a, false, scan_len, false, NONE64, inout d)
 }
 
 // The text the second pass's spans index: the source, then each instance's
@@ -3213,6 +3218,7 @@ fn checked_pass2(
         true,
         text.len(),
         true,
+        NONE64,
         inout d
     );
     if reason.len() == 0 && d.rows.len() != 0 {
@@ -3735,6 +3741,10 @@ fn checked_typed(
     scan_len: u64,
     // The module is pass 2's: instances in place of bounded functions.
     second: bool,
+    // The first span past the module before this chain rewrote it (`?`,
+    // struct updates), or NONE64: Rust lowers `for` loops before those
+    // rewrites, so their spans start there.
+    loops_after: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
     // Rust checks the module again with each early-returning `?` as a match
@@ -3751,6 +3761,14 @@ fn checked_typed(
                 tries.push(u64_at(in scouted, k));
             }
             let rewritten = desugar_option_tries(in a, in tries, after);
+            // The loops' spans start past the module as it was before this
+            // rewrite (the scout's `after` is that, unless an outer rewrite
+            // already recorded one).
+            let loops = if loops_after != NONE64 {
+                loops_after
+            } else {
+                after
+            };
             if !plain && !resolving {
                 return checked_typed(
                     in source,
@@ -3760,6 +3778,7 @@ fn checked_typed(
                     false,
                     scan_len,
                     false,
+                    loops,
                     inout d
                 );
             }
@@ -3771,6 +3790,7 @@ fn checked_typed(
                 resolving,
                 scan_len,
                 false,
+                loops,
                 inout d
             );
         }
@@ -3823,6 +3843,11 @@ fn checked_typed(
                     false,
                     scan_len,
                     false,
+                    if loops_after != NONE64 {
+                        loops_after
+                    } else {
+                        after
+                    },
                     inout d
                 );
             },
@@ -3949,7 +3974,7 @@ fn checked_typed(
     };
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
-    let loop_after = lent_loop_after(in a, in ck);
+    let loop_after = lent_loop_after(in a, in ck, loops_after);
     let ownership = maybe_ownership_error(
         inout ck,
         in user,
@@ -4182,7 +4207,7 @@ fn pass1_ownership_rows(
     let user = source_params(in ck, in a);
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
-    let loop_after = lent_loop_after(in a, in ck);
+    let loop_after = lent_loop_after(in a, in ck, NONE64);
     let ownership = maybe_ownership_error(
         inout ck,
         in user,

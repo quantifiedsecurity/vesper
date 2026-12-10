@@ -8652,3 +8652,38 @@ fn returns_refused_in_clauses_match_rust_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+/// Lent `for` loops whose body writes the iterated sequence, in modules that
+/// also hold a rewrite Rust applies after the loops (`?`, a boxed object):
+/// the second E0301 row's span is the loops' own, from the module as it was
+/// before the rewrite.
+const LENT_REWRITE_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn g(in o: Option[u64]) -> Option[u64] { let v = o?; Option::Some(v) } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; for v in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } Option::Some(wrapping_add(x, t)) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { for v in s { s.clear(); } let x = o?; for w in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub trait Shape { fn area(in self) -> u64; } pub struct Sq { pub side: u64 } impl Shape for Sq { fn area(in self) -> u64 { self.side } } fn f(inout s: ChunkSeq[V]) -> u64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Sq { side: 2 }); for v in s { s.clear(); } b.area() }",
+];
+
+#[test]
+fn lent_loops_beside_later_rewrites_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in LENT_REWRITE_SOURCES.iter().enumerate() {
+        let name = format!("lent rewrite {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&rows)),
+            "{name}: {source}"
+        );
+    }
+    tally.report("lent rewrite sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
