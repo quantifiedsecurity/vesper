@@ -1,0 +1,350 @@
+// The errors `vesper lint FILE` ends with before it analyzes anything
+// (#6616, slice 4), as src/tooling/lint.rs `checked_source` reports them, in
+// its order: the lexical preflight, the parse, the surface the facts cover,
+// then the checker. Each error is the `Debug` text of Rust's diagnostic list,
+// so a source that is refused is answered byte for byte; a source the
+// engine cannot tell is left to the analysis, which declines it.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
+use @vesper/check-lower-input::{checked_complete, lint_surface_ok, post_checks_from_source};
+use @vesper/front::{Diags};
+use self::preflight::{
+    VERDICT_ADMITTED, VERDICT_BYTES, VERDICT_CONDITIONALS, VERDICT_IDENTIFIER, VERDICT_LEXICAL,
+    VERDICT_NESTING, VERDICT_RECURSIVE, VERDICT_TOKENS, VERDICT_TOKEN_RUN, preflight_verdict
+};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex_raw};
+
+// What `lint_refusal` found: the error Rust's `lint` ends with, or nothing.
+pub struct Refusal {
+    found: bool,
+    error: ChunkSeq[u8],
+}
+
+fn none_found() -> Refusal {
+    Refusal { found: false, error: ChunkSeq::new[u8]() }
+}
+
+fn refused_with(sink error: ChunkSeq[u8]) -> Refusal {
+    Refusal { found: true, error: error }
+}
+
+const PREFIX_SYNTAX: Str = "syntax errors: ";
+const PREFIX_CHECK: Str = "check errors: ";
+const LIST_OPEN: u8 = 91;
+const LIST_CLOSE: u8 = 93;
+const LIST_SEPARATOR: Str = ", ";
+const ROW_OPEN: Str = "Diagnostic { code: ";
+const ROW_MESSAGE: Str = ", message: ";
+const ROW_SPAN: Str = ", span: ";
+const ROW_RELATED: Str = ", related: [";
+const ROW_HELP_NONE: Str = "], help: None }";
+const ROW_HELP_SOME: Str = "], help: Some(";
+const ROW_HELP_CLOSE: Str = ") }";
+const LABEL_OPEN: Str = "DiagnosticLabel { span: ";
+const LABEL_MESSAGE: Str = ", message: ";
+const LABEL_CLOSE: Str = " }";
+const RANGE: Str = "..";
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const NUL: u8 = 0;
+const DELETE: u8 = 127;
+const FIRST_PRINTABLE: u8 = 32;
+const LETTER_E: u8 = 69;
+const DIGIT_ZERO: u8 = 48;
+const CODE_DIGITS: u64 = 4;
+const DECIMAL_BASE: u64 = 10;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_BASE: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+fn put_number(inout o: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        put_number(inout o, n / DECIMAL_BASE);
+    }
+    o.push(wrapping_add(DIGIT_ZERO, wrapping_u8(n % DECIMAL_BASE)));
+}
+
+fn put_hex(inout o: ChunkSeq[u8], n: u64) {
+    if n >= HEX_BASE {
+        put_hex(inout o, n / HEX_BASE);
+    }
+    let digits = HEX_DIGITS.as_bytes();
+    o.push(digits.try_get(n % HEX_BASE).unwrap_or(DIGIT_ZERO));
+}
+
+// The bytes `from..to` of `text` as Rust's `{:?}` writes a `str`: quoted,
+// with `"` and `\` escaped, the line, return, tab and nul controls by name
+// and the other controls as `\u{..}`.
+fn put_debug_text(inout o: ChunkSeq[u8], in text: Slice[u8], from: u64, to: u64) {
+    o.push(QUOTE);
+    for i in from..to {
+        let c = text.try_get(i).unwrap_or(NUL);
+        if c == QUOTE || c == BACKSLASH {
+            o.push(BACKSLASH);
+            o.push(c);
+        } else if c == NEWLINE {
+            put(inout o, in "\\n");
+        } else if c == CARRIAGE_RETURN {
+            put(inout o, in "\\r");
+        } else if c == TAB {
+            put(inout o, in "\\t");
+        } else if c == NUL {
+            put(inout o, in "\\0");
+        } else if c < FIRST_PRINTABLE || c == DELETE {
+            put(inout o, in "\\u{");
+            put_hex(inout o, widen_u64(c));
+            o.push(125);
+        } else {
+            o.push(c);
+        }
+    }
+    o.push(QUOTE);
+}
+
+// `{code:?}` of a code `E` and four digits.
+fn put_code(inout o: ChunkSeq[u8], code: u64) {
+    o.push(QUOTE);
+    o.push(LETTER_E);
+    let mut digits = 1;
+    let mut bound = DECIMAL_BASE;
+    for _k in 1..CODE_DIGITS {
+        if code >= bound {
+            digits = wrapping_add(digits, 1);
+        }
+        bound = wrapping_mul(bound, DECIMAL_BASE);
+    }
+    for _k in digits..CODE_DIGITS {
+        o.push(DIGIT_ZERO);
+    }
+    put_number(inout o, code);
+    o.push(QUOTE);
+}
+
+// `{:?}` of the front end's diagnostics (a lexical or parse error carries
+// no related label and no help).
+pub fn put_diags(inout o: ChunkSeq[u8], in d: Diags) {
+    o.push(LIST_OPEN);
+    let text = d.text.as_slice();
+    let n = d.code.len();
+    for i in 0..n {
+        if i > 0 {
+            put(inout o, in LIST_SEPARATOR);
+        }
+        put(inout o, in ROW_OPEN);
+        put_code(inout o, widen_u64(d.code.try_get(i).unwrap_or(0)));
+        put(inout o, in ROW_MESSAGE);
+        let from = widen_u64(d.at.try_get(i).unwrap_or(0));
+        let to = match d.at.try_get(wrapping_add(i, 1)) {
+            Option::Some(next) => widen_u64(next),
+            Option::None => d.text.len(),
+        };
+        put_debug_text(inout o, in text, from, to);
+        put(inout o, in ROW_SPAN);
+        put_number(inout o, widen_u64(d.start.try_get(i).unwrap_or(0)));
+        put(inout o, in RANGE);
+        put_number(inout o, widen_u64(d.end.try_get(i).unwrap_or(0)));
+        put(inout o, in ROW_RELATED);
+        put(inout o, in ROW_HELP_NONE);
+    }
+    o.push(LIST_CLOSE);
+}
+
+fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        value = value
+            | wrapping_shl_u64(
+                widen_u64(f.try_get(wrapping_add(pos, k)).unwrap_or(0)),
+                wrapping_u32(wrapping_mul(k, BYTE_BITS))
+            );
+    }
+    pos = wrapping_add(pos, WORD_BYTES);
+    value
+}
+
+// A text of `push_diag_fields`' bytes (its length, then the bytes) as a
+// `Debug` string; `pos` moves past it.
+fn put_field_text(inout o: ChunkSeq[u8], in f: Slice[u8], inout pos: u64) {
+    let len = read_word(in f, inout pos);
+    let from = pos;
+    pos = wrapping_add(pos, len);
+    put_debug_text(inout o, in f, from, pos);
+}
+
+// `{:?}` of the checker's diagnostics from `push_diag_fields`' layout: the
+// count, then per diagnostic the code, message, span, related labels
+// (span and text) and help.
+fn put_checked(inout o: ChunkSeq[u8], count: u64, in f: Slice[u8]) {
+    o.push(LIST_OPEN);
+    let mut pos: u64 = WORD_BYTES;
+    for i in 0..count {
+        if i > 0 {
+            put(inout o, in LIST_SEPARATOR);
+        }
+        put(inout o, in ROW_OPEN);
+        put_field_text(inout o, in f, inout pos);
+        put(inout o, in ROW_MESSAGE);
+        put_field_text(inout o, in f, inout pos);
+        let start = read_word(in f, inout pos);
+        let end = read_word(in f, inout pos);
+        put(inout o, in ROW_SPAN);
+        put_number(inout o, start);
+        put(inout o, in RANGE);
+        put_number(inout o, end);
+        put(inout o, in ROW_RELATED);
+        let related = read_word(in f, inout pos);
+        for r in 0..related {
+            if r > 0 {
+                put(inout o, in LIST_SEPARATOR);
+            }
+            let label_start = read_word(in f, inout pos);
+            let label_end = read_word(in f, inout pos);
+            put(inout o, in LABEL_OPEN);
+            put_number(inout o, label_start);
+            put(inout o, in RANGE);
+            put_number(inout o, label_end);
+            put(inout o, in LABEL_MESSAGE);
+            put_field_text(inout o, in f, inout pos);
+            put(inout o, in LABEL_CLOSE);
+        }
+        if read_word(in f, inout pos) != 0 {
+            put(inout o, in ROW_HELP_SOME);
+            put_field_text(inout o, in f, inout pos);
+            put(inout o, in ROW_HELP_CLOSE);
+        } else {
+            put(inout o, in ROW_HELP_NONE);
+        }
+    }
+    o.push(LIST_CLOSE);
+}
+
+// The checker's diagnostics of `text`: the front end's, then the
+// post-checks when it is clean. `Fields(0, ..)` for a clean source; a
+// decline when the Vesper chain does not tell.
+fn checked_diagnostics_of(in text: Str) -> CheckedFields {
+    match checked_complete(in text) {
+        CheckedFields::Fields(count, fields) => return CheckedFields::Fields(count, fields),
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return CheckedFields::Declined(reason);
+            }
+        },
+    }
+    post_checks_from_source(in text)
+}
+
+// The preflight's refusal as `preflight` of src/tooling/lint.rs words it. A
+// source over the byte limit is refused by the reader before this, so it is
+// not found.
+fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if verdict == VERDICT_LEXICAL {
+        let mut d = diags_new();
+        let _t = lex_raw(in bytes, inout d);
+        put(inout error, in "lexical errors: ");
+        put_diags(inout error, in d);
+        return refused_with(sink error);
+    }
+    if verdict == VERDICT_BYTES {
+        return none_found();
+    }
+    let message = if verdict == VERDICT_TOKENS {
+        "lint token limit (8192)"
+    } else if verdict == VERDICT_RECURSIVE {
+        "lint recursive-expression token budget (256)"
+    } else if verdict == VERDICT_IDENTIFIER {
+        "lint identifier byte limit (128)"
+    } else if verdict == VERDICT_CONDITIONALS {
+        "lint conditional limit (64), including else-if recursion"
+    } else if verdict == VERDICT_NESTING {
+        "lint nesting limit (32)"
+    } else if verdict == VERDICT_TOKEN_RUN {
+        "lint expression/signature token-run limit (256)"
+    } else {
+        return none_found();
+    };
+    put(inout error, in message);
+    refused_with(sink error)
+}
+
+// The error `lint` of the file `bytes` ends with before the analysis, when
+// the source is refused by the preflight, the parser or the checker. A
+// source none of them refuses, or that the engine cannot decide, is not
+// found.
+pub fn lint_refusal(in bytes: Slice[u8]) -> Refusal {
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(t) => t,
+        Option::None => return none_found(),
+    };
+    let verdict = preflight_verdict(in bytes);
+    if verdict != VERDICT_ADMITTED {
+        return preflight_error(verdict, in bytes);
+    }
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 {
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout error, in PREFIX_SYNTAX);
+        put_diags(inout error, in lowered.p.d);
+        return refused_with(sink error);
+    }
+    if lowered.desync != 0 || !lint_surface_ok(in lowered.ast) {
+        return none_found();
+    }
+    match checked_diagnostics_of(in text.as_str()) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 {
+                return none_found();
+            }
+            let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout error, in PREFIX_CHECK);
+            put_checked(inout error, count, in fields.as_slice());
+            refused_with(sink error)
+        },
+        CheckedFields::Declined(_) => none_found(),
+    }
+}
+
+// The report `--json` prints for an error (`invalid` of src/lint_commands.rs):
+// `serde_json`'s compact object with sorted keys and no config.
+pub fn invalid_report(in error: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, in "{\"config\":null,\"error\":");
+    put_json_string(inout o, in error);
+    put(inout o, in ",\"schema_version\":1,\"status\":\"invalid\"}\n");
+    o
+}
+
+// A string as `serde_json` writes it.
+fn put_json_string(inout o: ChunkSeq[u8], in text: Slice[u8]) {
+    o.push(QUOTE);
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(NUL);
+        if c == QUOTE || c == BACKSLASH {
+            o.push(BACKSLASH);
+            o.push(c);
+        } else if c == NEWLINE {
+            put(inout o, in "\\n");
+        } else if c == CARRIAGE_RETURN {
+            put(inout o, in "\\r");
+        } else if c == TAB {
+            put(inout o, in "\\t");
+        } else if c < FIRST_PRINTABLE {
+            put(inout o, in "\\u00");
+            let digits = HEX_DIGITS.as_bytes();
+            o.push(digits.try_get(widen_u64(c) / HEX_BASE).unwrap_or(DIGIT_ZERO));
+            o.push(digits.try_get(widen_u64(c) % HEX_BASE).unwrap_or(DIGIT_ZERO));
+        } else {
+            o.push(c);
+        }
+    }
+    o.push(QUOTE);
+}
