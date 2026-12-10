@@ -6,7 +6,7 @@
 //
 // What is covered: every item is a function whose parameters are `in`
 // scalars with no projection, whose result is a scalar and whose row is
-// empty, with no documentation comment and no attribute; the bodies may use
+// empty, with no attribute and documentation comments without links; the bodies may use
 // the forms the may-use walk follows. Everything else is `declined`: the
 // caller refuses it as an engine the Rust compiler still owns.
 use @vesper/ast::{
@@ -18,6 +18,8 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/doc::{pretty_json};
+use @vesper/front::{Tokens};
+use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::preflight::{extend_range};
 use self::walk::{
     arg_node, clause_node, effect_node, effects_node, fn_node, item_node, param_node, stmt_node
@@ -56,6 +58,9 @@ const PAT_LITERAL: u8 = 3;
 const PAT_TUPLE: u8 = 4;
 const PAT_CONSTRUCTOR: u8 = 5;
 const PAT_RANGE: u8 = 6;
+
+// The `@` of an attribute.
+const AT_SIGN: u8 = 64;
 
 // The `In` pass number.
 const PASS_IN: u8 = 0;
@@ -250,19 +255,12 @@ fn is_scalar(in name: Slice[u8]) -> bool {
         || bytes_equal(in name, in "bool".as_bytes())
 }
 
-// A documentation comment (`///` or `//!`) or an attribute (`@`) anywhere
-// in the source: the report of those is a later slice's.
+// An attribute (`@`) anywhere in the source: the report of proof anchors is
+// a later slice's.
 fn has_marker(in source: Slice[u8]) -> bool {
     for i in 0..source.len() {
-        let c = source.try_get(i).unwrap_or(0);
-        if c == 64 {
+        if source.try_get(i).unwrap_or(0) == AT_SIGN {
             return true;
-        }
-        if c == 47 && source.try_get(wrapping_add(i, 1)).unwrap_or(0) == 47 {
-            let d = source.try_get(wrapping_add(i, 2)).unwrap_or(0);
-            if d == 47 || d == 33 {
-                return true;
-            }
         }
     }
     false
@@ -1152,12 +1150,15 @@ fn put_effects_json(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
     put(inout o, in "],\"tail\":null}");
 }
 
-fn put_function(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
+fn put_function(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: Tokens, id: u32) {
     let f = fn_node(in a, id);
     let name = name_text(in a, f.name);
     put(inout o, in "{\"name\":");
     put_json_string(inout o, in name.as_bytes());
-    put(inout o, in ",\"docs\":\"\",\"span\":{\"start\":");
+    put(inout o, in ",\"docs\":");
+    let docs = docs_before(in source, in t, widen_u64(f.start));
+    put_json_string(inout o, in docs.as_slice());
+    put(inout o, in ",\"span\":{\"start\":");
     put_number(inout o, widen_u64(f.start));
     put(inout o, in ",\"end\":");
     put_number(inout o, widen_u64(f.end));
@@ -1213,15 +1214,69 @@ fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
     }
 }
 
-fn put_document(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32], source_bytes: u64) {
+// `Document.module_docs` and `doc_comments`, as the JSON members that follow
+// `source_bytes`.
+fn put_doc_members(inout o: ChunkSeq[u8], in source: Slice[u8], in scan: DocScan) {
+    let mut module: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut modules: u64 = 0;
+    for i in 0..scan.kind.len() {
+        if scan.kind.try_get(i).unwrap_or(0) == DOC_MODULE
+            && scan.leading.try_get(i).unwrap_or(0) == 1
+        {
+            if modules != 0 {
+                module.push(10);
+            }
+            modules = wrapping_add(modules, 1);
+            let from = widen_u64(scan.from.try_get(i).unwrap_or(0));
+            let to = widen_u64(scan.to.try_get(i).unwrap_or(0));
+            extend_range(inout module, in source, module_text_start(in source, from, to), to);
+        }
+    }
+    put(inout o, in ",\"module_docs\":");
+    put_json_string(inout o, in module.as_slice());
+    put(inout o, in ",\"doc_comments\":[");
+    for i in 0..scan.kind.len() {
+        if i != 0 {
+            o.push(44);
+        }
+        let from = widen_u64(scan.from.try_get(i).unwrap_or(0));
+        let to = widen_u64(scan.to.try_get(i).unwrap_or(0));
+        put(inout o, in "{\"kind\":\"");
+        if scan.kind.try_get(i).unwrap_or(0) == DOC_MODULE {
+            put(inout o, in "module");
+        } else {
+            put(inout o, in "item");
+        }
+        put(inout o, in "\",\"span\":{\"start\":");
+        put_number(inout o, from);
+        put(inout o, in ",\"end\":");
+        put_number(inout o, to);
+        put(inout o, in "},\"text\":");
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        extend_range(inout text, in source, text_start(in source, from, to), to);
+        put_json_string(inout o, in text.as_slice());
+        o.push(125);
+    }
+    put(inout o, in "],\"functions\":[");
+}
+
+fn put_document(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in order: ChunkSeq[u32],
+    in source: Slice[u8],
+    in t: Tokens,
+    in scan: DocScan
+) {
+    let source_bytes = source.len();
     put(inout o, in "{\"schema_version\":1,\"source_bytes\":");
     put_number(inout o, source_bytes);
-    put(inout o, in ",\"module_docs\":\"\",\"doc_comments\":[],\"functions\":[");
+    put_doc_members(inout o, in source, in scan);
     for i in 0..order.len() {
         if i != 0 {
             o.push(44);
         }
-        put_function(inout o, in a, order.try_get(i).unwrap_or(none()));
+        put_function(inout o, in a, in source, in t, order.try_get(i).unwrap_or(none()));
     }
     put(inout o, in "],\"types\":[],\"effects\":[],\"traits\":[],\"conformances\":[],");
     put(
@@ -1481,8 +1536,12 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
 
 // The report of a module the class covers, as `vesper doc --json` prints
 // it, or a decline.
-pub fn report_json(in a: Ast, in source: Slice[u8]) -> Report {
+pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens) -> Report {
     if !admits(in a, in source) {
+        return declined_report();
+    }
+    let scan = scan_docs(in source, in t);
+    if scan.declined {
         return declined_report();
     }
     let order = sorted_functions(in a);
@@ -1490,7 +1549,7 @@ pub fn report_json(in a: Ast, in source: Slice[u8]) -> Report {
     // The request of `pretty_json`: the output budget, then the compact JSON.
     push_word(inout o, MAX_OUTPUT_BYTES);
     put(inout o, in "{\"schema_version\":1,\"status\":\"valid\",\"document\":");
-    put_document(inout o, in a, in order, source.len());
+    put_document(inout o, in a, in order, in source, in t, in scan);
     put(inout o, in ",\"search\":null,\"visuals\":{\"symbols\":{\"names\":[]},\"layouts\":[],");
     put(
         inout o,

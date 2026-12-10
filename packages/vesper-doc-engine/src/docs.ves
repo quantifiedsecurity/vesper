@@ -1,0 +1,187 @@
+// The documentation comments of a source (#6617 slice 3): `doc_comments` and
+// `comments` of crates/vesper-doc/src/lib.rs, read off the lexer's tokens.
+// A `///` or `//!` token is retained as it stands; the text of one that could
+// hold an intra-doc link (a `[`) or is not ASCII is `declined`, since links
+// and Unicode trimming are a later slice's.
+use @vesper/front::{Tokens};
+use @vesper/front::lex::{token_end};
+use @vesper/front::kinds::{k_bom, k_block_comment, k_comment, k_shebang, k_whitespace};
+
+// `MAX_DOC_COMMENTS`.
+const MAX_DOC_COMMENTS: u64 = 4096;
+// The marker bytes (`///`, `//!`) every documentation comment starts with.
+pub const DOC_MARKER_BYTES: u64 = 3;
+const SLASH: u8 = 47;
+const BANG: u8 = 33;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const OPEN_BRACKET: u8 = 91;
+const ASCII_LIMIT: u8 = 128;
+
+// The kinds of retained comment.
+pub const DOC_MODULE: u8 = 1;
+pub const DOC_ITEM: u8 = 2;
+
+pub struct DocScan {
+    declined: bool,
+    // Per retained comment: its kind, span and whether no code token came
+    // before it (it can then be a module doc).
+    kind: ChunkSeq[u8],
+    from: ChunkSeq[u32],
+    to: ChunkSeq[u32],
+    leading: ChunkSeq[u8]
+}
+
+fn trivia(k: u8) -> bool {
+    k == k_whitespace()
+        || k == k_comment()
+        || k == k_block_comment()
+        || k == k_bom()
+        || k == k_shebang()
+}
+
+fn byte_at(in source: Slice[u8], i: u64) -> u8 {
+    source.try_get(i).unwrap_or(0)
+}
+
+// `DOC_KIND_MODULE` (`//!`), `DOC_KIND_ITEM` (`///` but not `////`), or 0.
+fn comment_kind(in source: Slice[u8], from: u64, to: u64) -> u8 {
+    if to < wrapping_add(from, DOC_MARKER_BYTES)
+        || byte_at(in source, from) != SLASH
+        || byte_at(in source, wrapping_add(from, 1)) != SLASH
+    {
+        return 0;
+    }
+    let third = byte_at(in source, wrapping_add(from, 2));
+    if third == BANG {
+        return DOC_MODULE;
+    }
+    if third == SLASH {
+        if to > wrapping_add(from, DOC_MARKER_BYTES)
+            && byte_at(in source, wrapping_add(from, DOC_MARKER_BYTES)) == SLASH
+        {
+            return 0;
+        }
+        return DOC_ITEM;
+    }
+    0
+}
+
+// Whether `text` is outside what this slice writes: not ASCII, or a `[`.
+fn text_declined(in source: Slice[u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c = byte_at(in source, i);
+        if c >= ASCII_LIMIT || c == OPEN_BRACKET {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn scan_docs(in source: Slice[u8], in t: Tokens) -> DocScan {
+    let mut scan = DocScan {
+        declined: false,
+        kind: ChunkSeq::new[u8](),
+        from: ChunkSeq::new[u32](),
+        to: ChunkSeq::new[u32](),
+        leading: ChunkSeq::new[u8]()
+    };
+    let mut leading = true;
+    for i in 0..t.kind.len() {
+        let k = t.kind.try_get(i).unwrap_or(0);
+        if !trivia(k) {
+            leading = false;
+        }
+        if k != k_comment() {
+            continue;
+        }
+        let from = widen_u64(t.start.try_get(i).unwrap_or(0));
+        let to = token_end(in t, i);
+        let kind = comment_kind(in source, from, to);
+        if kind == 0 {
+            continue;
+        }
+        if scan.kind.len() >= MAX_DOC_COMMENTS || text_declined(in source, from, to) {
+            scan.declined = true;
+            return scan;
+        }
+        scan.kind.push(kind);
+        scan.from.push(wrapping_u32(from));
+        scan.to.push(wrapping_u32(to));
+        scan.leading.push(if leading { 1 } else { 0 });
+    }
+    scan
+}
+
+// The text of a comment: after the marker, without one leading space.
+pub fn text_start(in source: Slice[u8], from: u64, to: u64) -> u64 {
+    let at = wrapping_add(from, DOC_MARKER_BYTES);
+    if at < to && byte_at(in source, at) == SPACE {
+        return wrapping_add(at, 1);
+    }
+    at
+}
+
+fn white(c: u8) -> bool {
+    c == SPACE || (c >= 9 && c <= 13)
+}
+
+// The text of a module comment: after the marker, leading whitespace trimmed.
+pub fn module_text_start(in source: Slice[u8], from: u64, to: u64) -> u64 {
+    let mut at = wrapping_add(from, DOC_MARKER_BYTES);
+    while at < to && white(byte_at(in source, at)) {
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+fn append_range(inout dst: ChunkSeq[u8], in source: Slice[u8], from: u64, to: u64) {
+    dst.extend(in source[from..to]);
+}
+
+fn newlines_over_one(in source: Slice[u8], from: u64, to: u64) -> bool {
+    let mut n: u64 = 0;
+    for i in from..to {
+        if byte_at(in source, i) == NEWLINE {
+            n = wrapping_add(n, 1);
+        }
+    }
+    n > 1
+}
+
+// `comments(source, item_start).1`: the `///` lines that touch the item that
+// starts at `item_start`, joined with newlines.
+pub fn docs_before(in source: Slice[u8], in t: Tokens, item_start: u64) -> ChunkSeq[u8] {
+    let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut lines: u64 = 0;
+    for i in 0..t.kind.len() {
+        let from = widen_u64(t.start.try_get(i).unwrap_or(0));
+        if from >= item_start {
+            break;
+        }
+        let k = t.kind.try_get(i).unwrap_or(0);
+        let to = token_end(in t, i);
+        if k == k_comment() {
+            let kind = comment_kind(in source, from, to);
+            if kind == DOC_ITEM {
+                if lines != 0 {
+                    pending.push(NEWLINE);
+                }
+                lines = wrapping_add(lines, 1);
+                append_range(inout pending, in source, text_start(in source, from, to), to);
+                continue;
+            }
+            pending = ChunkSeq::new[u8]();
+            lines = 0;
+        } else if k == k_whitespace() {
+            if newlines_over_one(in source, from, to) {
+                pending = ChunkSeq::new[u8]();
+                lines = 0;
+            }
+        } else {
+            pending = ChunkSeq::new[u8]();
+            lines = 0;
+        }
+    }
+    pending
+}

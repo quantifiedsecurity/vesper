@@ -1012,7 +1012,8 @@ fn check_forge_inputs(judge: &mut Judge) {
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
 /// functions over scalars, tuples, slices and type parameters, rows of
 /// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// last two are outside it (a type, a doc comment) and are declined.
+/// `with_struct` is outside it (a type) and is declined, so are the doc
+/// comments with a link or a non-ASCII text.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1036,9 +1037,24 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
         "struct Point { x: i64, y: i64 }\nfn origin() -> i64 { 0 }\n",
     ),
     ("docs", "/// The answer.\nfn answer() -> i64 { 42 }\n"),
+    (
+        "docs_attach",
+        "//! Mod docs\n//!   indented\n\n/// The answer.\n/// Second   line.\nfn answer() -> i64 { 42 }\n\n/// Other.\n\nfn other(x: u64) -> u64 { x }\n\n// plain\n/// after plain\nfn third() -> i64 { 1 }\n\n/// before code\n/// ////\n//// four\n/// last\nfn fourth() -> i64 { 2 }\n///\nfn fifth() -> i64 { 3 }\n",
+    ),
+    (
+        "docs_late_module",
+        "fn first() -> i64 { 1 }\n//! late module doc\n/// mid\nfn second() -> i64 { 2 }\n/// trailing doc at eof\n",
+    ),
+    (
+        "docs_escapes",
+        "/* block */\n/// after block\nfn a() -> i64 { 1 }\n/// tab\there\n/// quote \" back \\ end\nfn b(x: u8) -> u8 { x }\n",
+    ),
+    ("docs_module_only", "//! only module\nfn a() -> i64 { 1 }\n"),
+    ("docs_link", "/// has [link]\nfn a() -> i64 { 1 }\n"),
+    ("docs_unicode", "/// caf\u{e9}\nfn a() -> i64 { 1 }\n"),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 5;
+const MIN_DOC_JSON_ANSWERS: usize = 10;
 
 /// `doc --json` of [`DOC_JSON_SOURCES`] answers as recorded from the shipped
 /// compiler, byte for byte, or declines.
