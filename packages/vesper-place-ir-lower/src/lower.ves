@@ -1458,6 +1458,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         return emit(inout l, Op::Binary, ops_start, ex.s0, ex.s1);
     }
     if kind == X_ASSIGN {
+        let target = l.ast.ex(ex.b);
+        if target.kind == X_INDEX && array_type(in l, l.ast.ex(target.a)) != NONE32 {
+            return array_index_assign(inout l, ex, target);
+        }
         let value = expr(inout l, ex.c);
         let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let root = place(inout l, ex.b, inout syms, false);
@@ -1519,6 +1523,8 @@ pub const FIELD_PATH_SEPARATOR: u8 = 46;
 const ARRAY_SET_VALUE_ARG: u64 = 1;
 const ARRAY_SET_METHOD: Str = "set";
 const ARRAY_WRITE_OP: Str = "[]=";
+// The operator of an element write is this, then the assignment's own.
+const ARRAY_WRITE_PREFIX: Str = "[]";
 
 fn is_array_set(in l: L, ex: Ex, callee: Ex) -> bool {
     if ex.n != ARRAY_SET_ARGS
@@ -1585,6 +1591,39 @@ fn array_len(inout l: L, ex: Ex, callee: Ex) -> u32 {
     let ops_start = l.operands.len();
     put_literal(inout l, Lit::Int, l.ctx.types.arity(ty), 0);
     emit(inout l, Op::Const, ops_start, ex.s0, ex.s1)
+}
+
+// `a[i] = v` and `a[i] op= v` on an array: the element write `a.set(i, v)`
+// makes, with the operator spelled `[]` then the assignment's (`[]=`,
+// `[]+=`). The `(i, v)` pair spans `a[i]`; the index is evaluated first.
+fn array_index_assign(inout l: L, ex: Ex, target: Ex) -> u32 {
+    let index = expr(inout l, target.b);
+    let value = expr(inout l, ex.c);
+    let pair_start = l.operands.len();
+    put(inout l, ARRAY_SET_ARGS, Tag::Raw);
+    put(inout l, w(index), Tag::Value);
+    put(inout l, w(value), Tag::Value);
+    let pair = emit(inout l, Op::Tuple, pair_start, target.s0, target.s1);
+    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place(inout l, target.a, inout syms, false);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if root != NONE32 {
+        name_bytes(in l, root, inout text);
+        for i in 0..syms.len() {
+            text.push(FIELD_PATH_SEPARATOR);
+            name_bytes(in l, u32_at(in syms, i), inout text);
+        }
+    }
+    let display = intern_bytes(inout l, in text);
+    let mut op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    op_text.extend(in ARRAY_WRITE_PREFIX.as_bytes());
+    name_bytes(in l, n32(ex.a), inout op_text);
+    let op = intern_bytes(inout l, in op_text);
+    let ops_start = l.operands.len();
+    put(inout l, w(display), Tag::Name);
+    put(inout l, w(op), Tag::Name);
+    put(inout l, w(pair), Tag::Value);
+    emit(inout l, Op::Write, ops_start, ex.s0, ex.s1)
 }
 
 fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {

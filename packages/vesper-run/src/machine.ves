@@ -135,6 +135,15 @@ const FR_COERCE: u8 = 3;
 // (`evidence_environment(caller)` extended by its own): `block` and `ip`
 // the start and count of its entries in `evs`. Free to pop.
 const FR_EVIDENCE: u8 = 4;
+// A constant's first evaluation: its value is memoized on the way back;
+// `func_index` is the constant.
+const FR_CONST: u8 = 5;
+const CONST_UNKNOWN: u8 = 0;
+const CONST_YES: u8 = 1;
+const CONST_NO: u8 = 2;
+// The text that starts a constant's function name, after any package prefix.
+const CONST_NAME_MARK: Str = "const$";
+const PACKAGE_JOIN: u8 = 95;
 
 // What `drive` holds (`Control::Ir`, `Control::Return`).
 const C_IR: u8 = 0;
@@ -244,6 +253,9 @@ copy struct Wr {
     seg_start: u64,
     seg_count: u64,
     code: u64,
+    // An array element write (`[]=`): the place is the array, the value the
+    // `(index, value)` pair.
+    element: bool,
 }
 
 // An evidence entry: handler `serial` (installed at effect-table site
@@ -426,6 +438,10 @@ pub struct M {
     overflow_sym: u32,
     div_zero_sym: u32,
     index_sym: u32,
+    // Constants (`const$NAME` functions) evaluate once: per function whether
+    // it is one (CONST_UNKNOWN, CONST_YES, CONST_NO), and a scalar value's memo.
+    const_state: ChunkSeq[u8],
+    const_vals: ChunkSeq[Val],
     // well-known symbols
     ok_sym: u32,
     err_sym: u32,
@@ -583,6 +599,8 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         overflow_sym: 0,
         div_zero_sym: 0,
         index_sym: 0,
+        const_state: ChunkSeq::new[u8](),
+        const_vals: ChunkSeq::new[Val](),
         ok_sym: 0,
         err_sym: 0,
         zero_sym: 0,
@@ -2743,7 +2761,7 @@ fn reach(inout machine: M, func_index: u64, inout work: ChunkSeq[u64]) {
 }
 
 // Splits a `Write` place at its dots into a `writes` row.
-fn split_place(inout machine: M, place: u32, code: u64) -> u64 {
+fn split_place(inout machine: M, place: u32, code: u64, element: bool) -> u64 {
     let text_start = machine.ctx.names.start(place);
     let text_end = machine.ctx.names.end(place);
     let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -2767,7 +2785,8 @@ fn split_place(inout machine: M, place: u32, code: u64) -> u64 {
         root: u32_at(in parts, 0),
         seg_start: seg_start,
         seg_count: wrapping_sub(parts.len(), 1),
-        code: code
+        code: code,
+        element: element
     });
     row
 }
@@ -2916,12 +2935,13 @@ pub fn scan(inout machine: M) {
                     }
                 } else if op == Op::Write {
                     let op_sym = n32(machine.program.op(inc(operand_at)));
+                    let element = has_prefix(in machine, op_sym, ELEMENT_WRITE_PREFIX);
                     let mut code: u64 = 0;
-                    if !spells(in machine, op_sym, "=") {
-                        if has_prefix(in machine, op_sym, "[]") {
-                            decline(inout machine, "an array element write", NONE32);
+                    if !spells(in machine, op_sym, "=") && !spells(in machine, op_sym, "[]=") {
+                        let mut op_start = machine.ctx.names.start(op_sym);
+                        if element {
+                            op_start = add(op_start, ELEMENT_WRITE_PREFIX_LEN);
                         }
-                        let op_start = machine.ctx.names.start(op_sym);
                         let mut first_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
                         first_text.push(u8_at(in machine.ctx.names.text, op_start));
                         let first_sym = machine.ctx.names.intern(in first_text[0..1]);
@@ -2930,7 +2950,12 @@ pub fn scan(inout machine: M) {
                             decline(inout machine, "the compound assignment ", op_sym);
                         }
                     }
-                    let row = split_place(inout machine, n32(machine.program.op(operand_at)), code);
+                    let row = split_place(
+                        inout machine,
+                        n32(machine.program.op(operand_at)),
+                        code,
+                        element
+                    );
                     let ok = machine.aux.try_set(inst_id, row);
                 } else if op == Op::Unary {
                     let code = unary_code(in machine, n32(machine.program.op(operand_at)));
@@ -3418,6 +3443,10 @@ fn child(in machine: M, value: Val, seg: u32, inout err: u64) -> u64 {
     err = 4;
     NONE64
 }
+
+// An array element write's operator is this, then the assignment's own.
+const ELEMENT_WRITE_PREFIX: Str = "[]";
+const ELEMENT_WRITE_PREFIX_LEN: u64 = 2;
 
 // The path segment of sequence element `i` (`element_segment`): `#i`.
 fn element_segment(inout machine: M, i: u64) -> u32 {
@@ -4477,6 +4506,52 @@ fn element_place(inout machine: M, value_id: u64, inout seg: u32) -> u64 {
 
 // `invoke_scoped` of function `func_index` on the collected arguments, after the
 // caller was suspended: the callee's activation becomes current.
+// Whether function `func_index` is a constant's (`const$NAME`, possibly after
+// a package prefix `pkg__`). Sizes the per-function tables on first use.
+fn is_constant(inout machine: M, func_index: u64) -> bool {
+    if machine.const_state.len() <= func_index {
+        let want = machine.fns.len();
+        while machine.const_state.len() < want {
+            machine.const_state.push(CONST_UNKNOWN);
+            machine.const_vals.push(undef());
+        }
+    }
+    let known = match machine.const_state.try_get(func_index) {
+        Option::Some(state) => state,
+        Option::None => CONST_NO,
+    };
+    if known != CONST_UNKNOWN {
+        return known == CONST_YES;
+    }
+    let name = func(in machine, func_index).name;
+    let found = has_prefix(in machine, name, CONST_NAME_MARK);
+    let ok = machine.const_state.try_set(func_index, if found { CONST_YES } else { CONST_NO });
+    found
+}
+
+// A call of a constant with no arguments: true when its memoized value
+// returns at once; otherwise a frame memoizes the value when the call
+// returns, and the call goes on.
+fn constant_call(inout machine: M, callee_index: u64) -> bool {
+    if !is_constant(inout machine, callee_index) {
+        return false;
+    }
+    let memo = match machine.const_vals.try_get(callee_index) {
+        Option::Some(found) => found,
+        Option::None => undef(),
+    };
+    if memo.tag != T_UNDEF {
+        machine.ret_value = memo;
+        machine.control = C_RET;
+        return true;
+    }
+    let mut const_frame = machine.frame;
+    const_frame.kind = FR_CONST;
+    const_frame.func_index = callee_index;
+    machine.stack.push(const_frame);
+    false
+}
+
 fn invoke(inout machine: M, func_index: u64) {
     let code = atomic_code(in machine, func_index);
     if code != 0 {
@@ -4978,13 +5053,13 @@ fn step(inout machine: M) {
         }
         result = unit();
     } else if op == Op::Write {
-        let value = get(inout machine, machine.program.op(add(operand_at, 2)));
+        let mut value = get(inout machine, machine.program.op(add(operand_at, 2)));
         if machine.failed {
             return;
         }
         let write_row = match machine.writes.try_get(u64_at(in machine.aux, inst_id)) {
             Option::Some(found) => found,
-            Option::None => Wr { root: 0, seg_start: 0, seg_count: 0, code: 0 },
+            Option::None => Wr { root: 0, seg_start: 0, seg_count: 0, code: 0, element: false },
         };
         let bound_index = binding(in machine, write_row.root);
         if bound_index == NONE64 {
@@ -4995,6 +5070,34 @@ fn step(inout machine: M) {
         slot_path(inout machine, env_entry);
         for j in 0..write_row.seg_count {
             machine.path.push(u32_at(in machine.write_segs, add(write_row.seg_start, j)));
+        }
+        if write_row.element {
+            // The pair `(index, value)`: the element is the array's field
+            // named by the index, which must be in range.
+            let array = read_path(inout machine, env_entry.cell);
+            if machine.failed {
+                return;
+            }
+            if value.tag != T_TUPLE || array.tag != T_TUPLE {
+                fail(inout machine, "IR element write requires an array");
+                return;
+            }
+            let pair = agg(in machine, value);
+            let index_value = kid(in machine, pair.kid_start);
+            value = kid(in machine, inc(pair.kid_start));
+            if index_value.tag > K_I32 {
+                fail(inout machine, "IR index must be integer");
+                return;
+            }
+            let neg = is_signed(index_value.tag) && wrapping_i64(index_value.payload) < 0;
+            if neg || index_value.payload >= agg(in machine, array).kid_count {
+                suspend(inout machine, inst.dest, inst.ty);
+                raise(inout machine, P_INDEX);
+                return;
+            }
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_decimal(inout text, index_value.payload);
+            machine.path.push(machine.ctx.names.intern(in text[0..text.len()]));
         }
         let mut new = value;
         if write_row.code != 0 {
@@ -5224,6 +5327,9 @@ fn step(inout machine: M) {
         if dyn_site != NONE64 {
             machine.dyn_site = inc(dyn_site);
         }
+        if n == 0 && constant_call(inout machine, callee_index) {
+            return;
+        }
         push_callee_evidence(inout machine, callee_index);
         invoke(inout machine, callee_index);
         return;
@@ -5416,6 +5522,13 @@ fn resume(inout machine: M) -> bool {
             }
         }
         fail(inout machine, "'?' requires Result");
+        return true;
+    }
+    if frame.kind == FR_CONST {
+        let value = machine.ret_value;
+        if value.tag <= K_I32 || value.tag == T_BOOL || value.tag == T_F64 || value.tag == T_F32 {
+            let ok = machine.const_vals.try_set(frame.func_index, value);
+        }
         return true;
     }
     if frame.kind == FR_COERCE {
