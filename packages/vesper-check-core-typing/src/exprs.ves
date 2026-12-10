@@ -5662,6 +5662,40 @@ fn for_field_view(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
+// Whether the binding `b` is a place the function may change: an `inout` or
+// `sink` parameter or a `let mut` local.
+fn changeable_source(in ck: Ck, b: Bind) -> bool {
+    if b.pat == NONE32 {
+        b.pass == P_INOUT || b.pass == P_SINK
+    } else {
+        b.mutable
+    }
+}
+
+// The E0213 of a `for` over a view of non-copy elements that is not bound
+// (`Checker::for_sequence`): the checker gives up on the loop, so its body is
+// not checked at all. The body is typed with an open loop variable for the
+// later passes, and the rows that typing it adds are dropped.
+fn non_copy_view(inout ck: Ck, ex: Ex, element: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let iter = ck.ex(ex.x);
+    fail(
+        inout ck,
+        "E0213 'for' over elements of non-copy type '$t' binds an element view: write a name or '_' and iterate a sequence place (arrays and views of non-copy elements are not iterable yet)",
+        w(element),
+        0,
+        0,
+        iter.start,
+        iter.end
+    );
+    let kept = ck.r#out.len();
+    let errors = ck.errors;
+    let result = for_body(inout ck, ex, hole);
+    ck.r#out.truncate(kept);
+    ck.errors = errors;
+    result
+}
+
 // A `for` over a shared whole view of a place: the view's copy elements
 // are read by index (`Plan::View`); the place is lent for the loop.
 fn for_view(inout ck: Ck, ex: Ex) -> u32 {
@@ -5689,7 +5723,17 @@ fn for_view(inout ck: Ck, ex: Ex) -> u32 {
     let source = binding(in ck, lookup(in ck, root));
     let bound_source = source.pat == NONE32 && source.pass == P_IN;
     if !(bound_source && lendable_element(inout ck, ex, element)) {
-        if unresolved(in ck.ctx.types, element) || mode(inout ck, element) != TyMode::Copy {
+        if unresolved(in ck.ctx.types, element) {
+            ck.skip = true;
+            return hole;
+        }
+        if mode(inout ck, element) != TyMode::Copy {
+            // A view of a place the function may change cannot lend element
+            // views (`Checker::for_sequence`'s E0213); an immutable binding's
+            // view is bound and lends, not modelled here.
+            if changeable_source(in ck, source) {
+                return non_copy_view(inout ck, ex, element);
+            }
             ck.skip = true;
             return hole;
         }
@@ -5894,6 +5938,19 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         mode(inout ck, element) == TyMode::Copy && !unresolved(in ck.ctx.types, element)
     };
     if !element_ok {
+        // An interval view of a sequence place the function may change.
+        if interval
+            && seq_place
+            && changeable_source(in ck, b)
+            && !unresolved(in ck.ctx.types, element)
+            && mode(inout ck, element) != TyMode::Copy
+        {
+            let typed = expr(inout ck, ex.x);
+            if ck.skip {
+                return hole;
+            }
+            return non_copy_view(inout ck, ex, element);
+        }
         ck.skip = true;
         return hole;
     }

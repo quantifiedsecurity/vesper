@@ -8157,3 +8157,37 @@ fn borrowed_arm_bindings_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(certified >= MIN_ARM_MOVE_CERTIFIED, "{certified} certified");
 }
+
+/// `for` over a view of non-copy elements of a place the function may change
+/// (`inout`/`sink` parameters, `let mut` locals, their fields and intervals):
+/// Rust answers one E0213 and checks no more of the loop.
+const NON_COPY_VIEW_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(sink s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f() -> u64 { let mut s = ChunkSeq::new[V](); let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn f(inout g: S) -> u64 { let mut t: u64 = 0; for v in g.vals.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn f(sink g: S) -> u64 { let mut t: u64 = 0; for v in g.vals.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s[0..1] { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); s.clear(); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { let k: bool = v.number; } t }",
+];
+
+#[test]
+fn views_of_changeable_places_with_non_copy_elements_answer_e0213() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in NON_COPY_VIEW_SOURCES.iter().enumerate() {
+        let name = format!("non-copy view {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{name}");
+    }
+    tally.report("non-copy view sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert_eq!(tally.matched, NON_COPY_VIEW_SOURCES.len());
+}
