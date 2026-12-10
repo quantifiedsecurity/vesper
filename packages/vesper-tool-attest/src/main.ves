@@ -3,10 +3,9 @@
 // read-only; `import` repeats the current checks and ingests the exact
 // bytes into a CAS store only after acceptance.
 use @vesper-std/fs::{
-    IoError, error_text, error_of, kind_file, read_nofollow_limit, read_path_limit,
-    symlink_metadata_path
+    IoError, close_reader, error_text, kind_file, open_reader, read_chunk, read_nofollow_limit,
+    read_path_limit, symlink_metadata_path
 };
-use @vesper-std/fs::sys::{os_close, os_file_len, os_open, os_read};
 use @vesper-std/hash::blake3::{blake3_new_derive_key, digest_bytes};
 use @vesper-std/process::{unix_seconds};
 use @vesper/loom-admission::json_out::{
@@ -86,7 +85,6 @@ const MAX_JSON_BYTES: u64 = 4194304;
 const MAX_ARTIFACT_BYTES: u64 = 4294967296;
 const CHUNK_BYTES: u64 = 65536;
 // `OpenOptions::read`.
-const MODE_READ: u32 = 0;
 // `vesper_loom_admission::MAX_BLOB_BYTES`: import takes at most 64 MiB.
 const MAX_BLOB_BYTES: u64 = 67108864;
 const ARTIFACT_BLOB_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 artifact blob";
@@ -588,11 +586,49 @@ fn push_bool(inout r#out: ChunkSeq[u8], value: bool) {
 
 // ---------------------------------------------------------- verify
 
-// The artifact's blob digest, streamed in chunks of CHUNK_BYTES, and its
-// length: the Rust `verify` loop (`File::open`, `metadata`, `read`). False
-// with the exit status in `status` when it ends the run.
 // `verify`'s artifact: streamed in CHUNK_BYTES reads through one hasher, as
-// the Rust tool does. An open error names the path; a read error does not.
+// the Rust tool does. The portable reader of @vesper-std/fs does the reads, so
+// the length is checked as the bytes arrive, not from the file's metadata.
+// What the streaming leaves: `opened` once the file is open (an open error
+// names the path, a read error does not) and `too_large`.
+fn stream_artifact(
+    in path: Slice[u8],
+    inout digest: ChunkSeq[u8],
+    inout bytes: u64,
+    inout opened: bool,
+    inout too_large: bool
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let mut reader = open_reader(in path);
+        opened = true;
+        let mut hasher = blake3_new_derive_key(in ARTIFACT_BLOB_CONTEXT);
+        let mut chunk: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut total: u64 = 0;
+        loop {
+            let got = read_chunk(inout reader, inout chunk, CHUNK_BYTES);
+            if got == 0 {
+                break;
+            }
+            if wrapping_add(total, got) > MAX_ARTIFACT_BYTES {
+                too_large = true;
+                break;
+            }
+            hasher.update(in chunk[0..got]);
+            total = wrapping_add(total, got);
+        }
+        close_reader(sink reader);
+        if !too_large {
+            digest_bytes(hasher.finalize(), inout digest);
+            bytes = total;
+        }
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
 fn hash_artifact(
     in path: Slice[u8],
     json: bool,
@@ -600,44 +636,25 @@ fn hash_artifact(
     inout bytes: u64,
     inout status: u64
 ) -> bool eff [Ffi[StdFs]] {
-    let mut err: u64 = 0;
-    let fd = os_open(in path, MODE_READ, inout err);
-    if fd < 0 {
-        let m = io_message(in path, error_of(err));
-        status = failed(in m.as_slice());
-        return false;
+    let mut opened = false;
+    let mut too_large = false;
+    match stream_artifact(in path, inout digest, inout bytes, inout opened, inout too_large) {
+        Option::Some(e) => {
+            if opened {
+                let text = error_text(e);
+                status = failed(in text.as_slice());
+            } else {
+                let m = io_message(in path, e);
+                status = failed(in m.as_slice());
+            }
+            return false;
+        },
+        Option::None => (),
     }
-    if os_file_len(fd) > MAX_ARTIFACT_BYTES {
-        os_close(fd);
+    if too_large {
         status = fail_kind(json, in KIND_TOO_LARGE, in MSG_TOO_LARGE_VERIFY);
         return false;
     }
-    let mut hasher = blake3_new_derive_key(in ARTIFACT_BLOB_CONTEXT);
-    let mut chunk: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    chunk.resize(CHUNK_BYTES, 0);
-    let mut total: u64 = 0;
-    loop {
-        let got = os_read(fd, inout chunk, 0, inout err);
-        if err != 0 {
-            os_close(fd);
-            let text = error_text(error_of(err));
-            status = failed(in text.as_slice());
-            return false;
-        }
-        if got == 0 {
-            break;
-        }
-        if wrapping_add(total, got) > MAX_ARTIFACT_BYTES {
-            os_close(fd);
-            status = fail_kind(json, in KIND_TOO_LARGE, in MSG_TOO_LARGE_VERIFY);
-            return false;
-        }
-        hasher.update(in chunk[0..got]);
-        total = wrapping_add(total, got);
-    }
-    os_close(fd);
-    digest_bytes(hasher.finalize(), inout digest);
-    bytes = total;
     true
 }
 

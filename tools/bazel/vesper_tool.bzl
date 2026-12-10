@@ -21,6 +21,9 @@ load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 # PATH, as the directory of each path binary.
 VESPER_TOOLS_DIR = "shipped"
 
+# The `vesper build` flag that names a directory holding a native library.
+LINK_SEARCH_FLAG = "--link-search"
+
 # The suffix of an executable file name on Windows.
 WINDOWS_EXE_SUFFIX = ".exe"
 
@@ -31,10 +34,20 @@ def _vesper_tool_impl(ctx):
     windows = ctx.target_platform_has_constraint(ctx.attr._windows[platform_common.ConstraintValueInfo])
     name = ctx.attr.tool + (WINDOWS_EXE_SUFFIX if windows else "")
     out = ctx.actions.declare_file("%s/%s" % (VESPER_TOOLS_DIR, name))
+    # The native libraries a package's `.vsys` links (`vesper build
+    # --link-search`): the directory of each library file, once.
+    libraries = ctx.files.link_libraries
+    search_dirs = []
+    for library in libraries:
+        if library.dirname not in search_dirs:
+            search_dirs.append(library.dirname)
+    arguments = ["build", package.manifest.dirname, "-o", out.path]
+    for search_dir in search_dirs:
+        arguments += [LINK_SEARCH_FLAG, search_dir]
     ctx.actions.run(
         executable = ctx.file.compiler,
-        arguments = ["build", package.manifest.dirname, "-o", out.path],
-        inputs = package.files,
+        arguments = arguments,
+        inputs = depset(libraries, transitive = [package.files]),
         outputs = [out],
         mnemonic = "VesperTool",
         progress_message = "Building %s with the shipped compiler" % ctx.attr.tool,
@@ -56,6 +69,10 @@ vesper_tool = rule(
             providers = [VesperPackageInfo],
             mandatory = True,
             doc = "The tool's package, //packages/vesper-tool-<name>:package.",
+        ),
+        "link_libraries": attr.label_list(
+            allow_files = True,
+            doc = "Static libraries the package links, e.g. libvesper_crypto_sys.a for @vesper/crypto; each file's directory is a --link-search directory.",
         ),
         "tool": attr.string(mandatory = True, doc = "The executable's name, `vesper-<name>` (`.exe` is added on Windows)."),
         "_windows": attr.label(default = "@platforms//os:windows"),

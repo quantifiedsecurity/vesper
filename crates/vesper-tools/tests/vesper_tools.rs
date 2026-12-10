@@ -6,8 +6,8 @@
 //! arguments and standard input of each case. The standard output, standard
 //! error, exit status and written files must equal the checked-in answers of
 //! the Rust tool (`goldens/<tool>.answers`, see [`golden`]). A tool whose
-//! `rust` field is set (`attest`, not swapped yet) is compared with that Rust
-//! binary of this crate instead.
+//! `rust` field is set (`simd`) is compared with that Rust binary of this
+//! crate instead.
 //!
 //! The compiler is the one `vesper_tools::compiler::locate` finds
 //! (`VESPER_COMPILER`, else `vesper` on `PATH`). Without one the test says so
@@ -3645,7 +3645,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "attest",
-        rust: Some(env!("CARGO_BIN_EXE_vesper-attest")),
+        rust: None,
         package: "vesper-tool-attest",
         cases: ATTEST_CASES,
         generated: no_generated,
