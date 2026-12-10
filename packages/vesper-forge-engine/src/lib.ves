@@ -34,7 +34,7 @@ use self::classify::{
     V_PASS, V_UNKNOWN, bind_verdict, derive_verdict, function_names, only_functions,
     verdict_is_authority, verdict_message
 };
-use self::render::{Expanded, expand_macros, identity_map};
+use self::render::{ERR_CATEGORY, ERR_NONE, Expanded, expand_macros, identity_map};
 use self::success::{put_macro_success};
 use self::report::{DEFAULT_PACKAGE, put_rejection, put_success};
 use self::expand::{parse_all};
@@ -715,7 +715,7 @@ pub fn forge_source(
             if definitions != 0 || invocations != 0 {
                 let x = expand_macros(in source, in words.as_slice());
                 if !x.ok {
-                    return declined_run();
+                    return hygiene_run(check, in source, in x);
                 }
                 return checked_run(
                     action,
@@ -730,6 +730,61 @@ pub fn forge_source(
             checked_run(action, in source, in source, in x, in no_words.as_slice())
         },
     }
+}
+
+const STAGE_EXPAND: Str = "expand";
+const STAGE_RESOLVE: Str = "resolve";
+const MSG_CATEGORY: Str = "typed Expr quotation: Category";
+const MSG_UNBOUND_HEAD: Str = "typed Expr quotation: Forge(Unbound { token: ";
+const MSG_UNBOUND_NAME: Str = ", name: \"";
+const MSG_UNBOUND_TAIL: Str = "\" })";
+
+// The answer for a macro run the expansion could not finish: a plain decline,
+// or the hygiene error the macros earned. Rust binds the source's names before
+// it expands anything, so only a source that binds clean and holds nothing
+// but functions and macros is answered.
+fn hygiene_run(check: bool, in source: Slice[u8], in x: Expanded) -> ForgeRun {
+    if x.err == ERR_NONE {
+        return declined_run();
+    }
+    let text = match String::from_utf8(in x.text.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return declined_run(),
+    };
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
+        return declined_run();
+    }
+    if bind_verdict(in lowered.ast) != V_PASS || !only_functions(in lowered.ast) {
+        return declined_run();
+    }
+    let no_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if x.err == ERR_CATEGORY {
+        return reject_plain(
+            check,
+            in STAGE_EXPAND,
+            in MSG_CATEGORY.as_bytes(),
+            in source,
+            false,
+            in no_text.as_slice(),
+            in x
+        );
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in MSG_UNBOUND_HEAD.as_bytes());
+    put_u64(inout message, x.err_token);
+    message.extend(in MSG_UNBOUND_NAME.as_bytes());
+    message.extend(in x.err_name.as_slice());
+    message.extend(in MSG_UNBOUND_TAIL.as_bytes());
+    reject_plain(
+        check,
+        in STAGE_RESOLVE,
+        in message.as_slice(),
+        in source,
+        false,
+        in no_text.as_slice(),
+        in x
+    )
 }
 
 // The entries of the parse header that count definitions and invocations.

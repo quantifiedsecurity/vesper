@@ -836,9 +836,97 @@ fn main() -> i64 {
         r#"effect Log{fn event();} macro event()->expr{quote{Log::event()}} fn main() eff[Log]{event!()}
 "#,
     ),
+    (
+        "macro_he01",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nothing) }
+"#,
+    ),
+    (
+        "macro_he02",
+        r#"macro k($x: expr, $y: expr) -> expr { quote { add2($x, $y) } }
+fn add2(a: i64, b: i64) -> i64 { a }
+fn main() -> i64 { k!(one, two) }
+"#,
+    ),
+    (
+        "macro_he03",
+        r#"macro k() -> expr { quote { missing() } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he04",
+        r#"macro k() -> expr { quote { { let a = 1; a } } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he05",
+        r#"macro k() -> expr { quote { zz } }
+macro j() -> expr { quote { yy } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he06",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn a() -> i64 { k!(first) }
+fn b() -> i64 { k!(second) }
+"#,
+    ),
+    (
+        "macro_he07",
+        r#"macro k($x: expr) -> expr { quote { { let q = $x; q } } }
+fn main(a: i64) -> i64 { k!(a::b) }
+"#,
+    ),
+    (
+        "macro_he08",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main(a: i64) -> i64 { let b = k!(a); k!(c) }
+"#,
+    ),
+    (
+        "macro_he09",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nope(1)) }
+"#,
+    ),
+    (
+        "macro_he10",
+        r#"macro k() -> expr { quote { let } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_hf01",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn __forge_local_0(a: i64) -> i64 { a }
+fn main(x: i64) -> i64 { let y = k!(x); y }
+"#,
+    ),
+    (
+        "macro_hf02",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(x: i64) -> i64 { let __forge_local_0 = 1; let z = k!(__forge_local_0); z }
+"#,
+    ),
+    (
+        "macro_hf03",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(__forge_local_1: i64, b: i64) -> i64 { let __forge_local_0 = k!(b); __forge_local_1 }
+"#,
+    ),
+    (
+        "macro_hf04",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(a: i64, b: i64) -> i64 { let __forge_local_2 = k!(a); let __forge_local_0 = k!(b); __forge_local_2 }
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 415;
+const MIN_FORGE_INPUT_ANSWERS: usize = 510;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/

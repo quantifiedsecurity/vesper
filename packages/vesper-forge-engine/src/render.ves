@@ -14,8 +14,8 @@ use self::expand::{
 };
 use self::scope::{
     D_FUNCTION, PACKAGE_BUILTIN, PACKAGE_SOURCE, Defs, OP_WORDS, Out, Walk, binder_ok, builtin_defs,
-    LOCAL_PREFIX, bytes_equal, bytes_less, def_add, def_find, def_name, defs_new, emit_node,
-    local_name, out_new, reserved_name, walk_new, walk_node
+    bytes_equal, bytes_less, def_add, def_find, def_name, defs_new, emit_node, fresh_numbers,
+    local_name, out_new, path_key, reserved_name, walk_new, walk_node
 };
 use @vesper/front::kinds::{
     k_colon_colon, k_comma, k_eq, k_l_brace, k_l_paren, k_let, k_lower, k_r_brace, k_r_paren, k_fn,
@@ -105,8 +105,18 @@ pub struct Expanded {
     pub op_exps: ChunkSeq[u64],
     // Each invocation's (that is, expansion's) macro and host function.
     pub ex_def: ChunkSeq[u64],
-    pub ex_fn: ChunkSeq[u64]
+    pub ex_fn: ChunkSeq[u64],
+    // Why the expansion failed, when the macros are wrong rather than out
+    // of reach: `ERR_NONE` for a plain decline, else the hygiene error. For
+    // `ERR_UNBOUND` the first token of the name in its body and the name.
+    pub err: u64,
+    pub err_token: u64,
+    pub err_name: ChunkSeq[u8]
 }
+
+pub const ERR_NONE: u64 = 0;
+pub const ERR_CATEGORY: u64 = 1;
+pub const ERR_UNBOUND: u64 = 2;
 
 // The map of a run that expanded nothing: empty, which reads as identity.
 pub fn identity_map() -> Expanded {
@@ -143,7 +153,10 @@ fn failed() -> Expanded {
         op_exp_count: ChunkSeq::new[u64](),
         op_exps: ChunkSeq::new[u64](),
         ex_def: ChunkSeq::new[u64](),
-        ex_fn: ChunkSeq::new[u64]()
+        ex_fn: ChunkSeq::new[u64](),
+        err: ERR_NONE,
+        err_token: 0,
+        err_name: ChunkSeq::new[u8]()
     }
 }
 
@@ -195,6 +208,45 @@ fn function_name(in t: Toks, from: u64, to: u64, inout name_s: u64, inout name_e
     false
 }
 
+const STAND_IN_BODY: Str = "{ 0 }";
+
+// The source as the binding of its names sees it: the macro definitions gone
+// and the bodies that hold invocations (which the binding never reads)
+// replaced by a trivial one. A run that failed in the expansion carries it
+// as its text.
+fn stand_in(in src: Slice[u8], in w: Slice[u64], in r: Rows) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    loop {
+        if i >= src.len() {
+            break;
+        }
+        let mut skip_to = i;
+        for di in 0..r.defs {
+            let row = wrapping_add(r.defs_at, wrapping_mul(di, DEF_WORDS));
+            if word(in w, wrapping_add(row, DEF_SPAN)) == i {
+                skip_to = word(in w, wrapping_add(row, wrapping_add(DEF_SPAN, 1)));
+            }
+        }
+        for fi in 0..r.funs {
+            let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+            if word(in w, wrapping_add(row, FUN_INV_COUNT)) != 0
+                && word(in w, wrapping_add(row, FUN_BODY)) == i
+            {
+                text.extend(in STAND_IN_BODY.as_bytes());
+                skip_to = word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)));
+            }
+        }
+        if skip_to > i {
+            i = skip_to;
+            continue;
+        }
+        text.push(src.try_get(i).unwrap_or(0));
+        i = wrapping_add(i, 1);
+    }
+    text
+}
+
 // The templates of every macro, one fragment: where each starts and its
 // token count.
 struct Templates {
@@ -205,16 +257,18 @@ struct Templates {
 
 // Reads the quotation of definition `d` into the fragment (a `$` followed by
 // a parameter's name is one slot token carrying the parameter's ordinal).
-// False when the quotation is outside the grammar.
+// `TPL_DECLINE` when the quotation is outside the grammar, `TPL_CATEGORY`
+// when it names something that is neither a binder of its own nor a global.
 fn read_template(
     inout tpl: Templates,
     in w: Slice[u64],
     in src: Slice[u8],
     in t: Toks,
+    in defs: Defs,
     params_at: u64,
     defs_at: u64,
     d: u64
-) -> bool {
+) -> u64 {
     let row = wrapping_add(defs_at, wrapping_mul(d, DEF_WORDS));
     let quote_s = word(in w, wrapping_add(row, DEF_QUOTE));
     let quote_e = word(in w, wrapping_add(row, wrapping_add(DEF_QUOTE, 1)));
@@ -233,13 +287,13 @@ fn read_template(
         if is_dollar(kind) {
             // `$name` with `name` a parameter of this macro.
             if wrapping_add(k, 1) >= range.count {
-                return false;
+                return TPL_DECLINE;
             }
             let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
             if field(t.kind, next) != widen_u64(k_lower())
                 || field(t.start, next) != field(t.end, token)
             {
-                return false;
+                return TPL_DECLINE;
             }
             let mut found = NONE;
             for p in 0..param_count {
@@ -258,7 +312,7 @@ fn read_template(
                 }
             }
             if found == NONE {
-                return false;
+                return TPL_DECLINE;
             }
             frag_push(inout tpl.frag, F_SLOT, found, found, 0, kind);
             k = wrapping_add(k, 2);
@@ -282,33 +336,26 @@ fn read_template(
         );
     }
     let mut tree = tree_new();
-    parse_all(in part, in src, inout tree, true) != NONE
+    let root = parse_all(in part, in src, inout tree, true);
+    if root == NONE {
+        return TPL_DECLINE;
+    }
+    // The names of the quotation against its own binders and the globals.
+    let mut wk = walk_new();
+    walk_node(inout wk, in part, in src, in defs, inout tree, root);
+    if wk.failed && wk.unbound_first != NONE {
+        return TPL_CATEGORY;
+    }
+    TPL_OK
 }
+
+const TPL_OK: u64 = 0;
+const TPL_DECLINE: u64 = 1;
+const TPL_CATEGORY: u64 = 2;
 
 // Expands the macros of the parsed source. The caller has checked that the
 // parse is clean and that `w` holds its rows.
-// Whether `src` holds the prefix of the generated binder names. Rust numbers
-// the fresh names around every name of the source (`reserved` in
-// src/forge_frontend/lower.rs), and the numbering here does not, so such a
-// source is declined: the shipped compiler answers it (#7079).
-fn mentions_local_prefix(in src: Slice[u8]) -> bool {
-    let prefix = LOCAL_PREFIX.as_bytes();
-    if src.len() < prefix.len() {
-        return false;
-    }
-    let starts = wrapping_add(wrapping_sub(src.len(), prefix.len()), 1);
-    for i in 0..starts {
-        if bytes_equal(in src[i..wrapping_add(i, prefix.len())], in prefix) {
-            return true;
-        }
-    }
-    false
-}
-
 pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
-    if mentions_local_prefix(in src) {
-        return failed();
-    }
     let r = rows_of(in w);
     let t = toks_of(in w, r, src.len());
     // The names of the functions, then the macros against them.
@@ -362,10 +409,44 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         first: ChunkSeq::new[u64](),
         count: ChunkSeq::new[u64]()
     };
+    // The first template that names nothing: Rust checks every quotation
+    // before any invocation.
+    let mut category = false;
     for di in 0..r.defs {
-        if !read_template(inout tpl, in w, in src, in t, r.params_at, r.defs_at, di) {
+        let status = read_template(
+            inout tpl,
+            in w,
+            in src,
+            in t,
+            in defs,
+            r.params_at,
+            r.defs_at,
+            di
+        );
+        if status == TPL_DECLINE {
             return failed();
         }
+        if status == TPL_CATEGORY {
+            category = true;
+            break;
+        }
+    }
+    if category {
+        // The functions with no invocation have to be in the grammar for the
+        // import to get as far as the quotations.
+        let mut scratch: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for fi in 0..r.funs {
+            let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+            if word(in w, wrapping_add(row, FUN_INV_COUNT)) == 0
+                && !plain_calls(in w, in src, in t, in r, in defs, fi, inout scratch)
+            {
+                return failed();
+            }
+        }
+        let mut x = failed();
+        x.err = ERR_CATEGORY;
+        x.text = stand_in(in src, in w, in r);
+        return x;
     }
     // The bodies of the functions with invocations, in order.
     let mut bodies = ChunkSeq::new[u64]();
@@ -408,6 +489,10 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
     let mut g_op_exp_first: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut g_op_exp_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut g_op_exps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // The first name no binder or global gives: once found, the remaining
+    // bodies are only read for the graph.
+    let mut unbound_at = NONE;
+    let mut unbound_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // The expansion of each invocation, numbered across the whole run.
     let mut expansion: u64 = 0;
     for fi in 0..r.funs {
@@ -521,6 +606,9 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         if root == NONE || field(tree.kind, root) != N_BLOCK {
             return failed();
         }
+        if unbound_at != NONE {
+            continue;
+        }
         // The parameters are the first binders.
         let name_count = word(in w, wrapping_add(row, FUN_NAME_COUNT));
         let first_name = word(in w, wrapping_add(row, FUN_FIRST_NAME));
@@ -549,7 +637,12 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         }
         walk_node(inout wk, in bf, in src, in defs, inout tree, root);
         if wk.failed {
-            return failed();
+            if wk.unbound_first == NONE {
+                return failed();
+            }
+            unbound_at = wk.unbound_first;
+            unbound_name = path_key(in bf, in src, wk.unbound_first, wk.unbound_count);
+            continue;
         }
         // A call the macro generated that is not a builtin arithmetic
         // function needs the authority graph: not answered yet.
@@ -602,6 +695,7 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
             g_op_exp_count.push(written);
         }
         let mut rendered = out_new();
+        rendered.nums = fresh_numbers(in bf, in src, in defs, wk.b_tok.len());
         emit_node(inout rendered, in bf, in src, in defs, in tree, root);
         if rendered.failed {
             return failed();
@@ -637,12 +731,23 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
             ed_s.push(word(in w, nrow));
             ed_e.push(word(in w, wrapping_add(nrow, 1)));
             ed_kind.push(EDIT_PARAMETER);
-            ed_arg.push(p);
+            ed_arg.push(field(rendered.nums, p));
         }
         ed_s.push(body_s);
         ed_e.push(body_e);
         ed_kind.push(EDIT_BODY);
         ed_arg.push(wrapping_sub(bodies.len(), 1));
+    }
+    if unbound_at != NONE {
+        if !graph_ok {
+            return failed();
+        }
+        let mut x = failed();
+        x.err = ERR_UNBOUND;
+        x.err_token = unbound_at;
+        x.err_name = unbound_name;
+        x.text = stand_in(in src, in w, in r);
+        return x;
     }
     // Sort the edits by start (the definitions and bodies come in source
     // order already, the parameters sit inside the header before their body).

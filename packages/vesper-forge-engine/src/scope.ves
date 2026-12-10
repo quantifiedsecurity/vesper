@@ -3,8 +3,8 @@
 // `authority::bind_source`, `resolve::Resolver` for the Forge fragment and
 // `lower::lower_body`.
 use self::expand::{
-    F_IDENT, F_INT, F_STR, Frag, N_BLOCK, N_CALL, N_LET, N_LIT, N_REF, N_STMT, N_TUPLE, NONE,
-    SYNTHETIC, Tree, field
+    F_IDENT, F_INT, F_STR, Frag, N_BLOCK, N_CALL, N_LET, N_LIT, N_SLOT, N_REF, N_STMT, N_TUPLE,
+    NONE, SYNTHETIC, Tree, field
 };
 use @vesper/front::kinds::{k_lower};
 
@@ -165,7 +165,11 @@ pub struct Walk {
     pub ops: ChunkSeq[u64],
     // The definitions called, in evaluation order.
     pub calls: ChunkSeq[u64],
-    pub failed: bool
+    pub failed: bool,
+    // The first path that names nothing: its first token and token count
+    // (`NONE` when there is none).
+    pub unbound_first: u64,
+    pub unbound_count: u64
 }
 
 pub const OP_WORDS: u64 = 6;
@@ -179,7 +183,9 @@ pub fn walk_new() -> Walk {
         b_tok: ChunkSeq::new[u64](),
         ops: ChunkSeq::new[u64](),
         calls: ChunkSeq::new[u64](),
-        failed: false
+        failed: false,
+        unbound_first: NONE,
+        unbound_count: 0
     }
 }
 
@@ -228,7 +234,7 @@ fn add_origin(inout w: Walk, at: u64, origin: u64) {
 }
 
 // The path of a reference joined with `::`.
-fn path_key(in f: Frag, in src: Slice[u8], first: u64, count: u64) -> ChunkSeq[u8] {
+pub fn path_key(in f: Frag, in src: Slice[u8], first: u64, count: u64) -> ChunkSeq[u8] {
     let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..count {
         if k > 0 {
@@ -258,6 +264,13 @@ fn lookup_local(in w: Walk, in f: Frag, in src: Slice[u8], token: u64) -> u64 {
         }
     }
     NONE
+}
+
+fn note_unbound(inout w: Walk, first: u64, count: u64) {
+    if w.unbound_first == NONE {
+        w.unbound_first = first;
+        w.unbound_count = count;
+    }
 }
 
 // Resolves the path of the reference node `n`; a global is a call target
@@ -290,7 +303,12 @@ fn resolve_path(
         }
     }
     if !callee {
-        // A global used as a value: not a call target.
+        // A global used as a value is not a call target; a name that is
+        // nothing at all is unbound.
+        let key = path_key(in f, in src, first, count);
+        if def_find(in d, in key.as_slice()) == NONE {
+            note_unbound(inout w, first, count);
+        }
         w.failed = true;
         return NONE;
     }
@@ -305,6 +323,7 @@ fn resolve_path(
     let key = path_key(in f, in src, first, count);
     let def = def_find(in d, in key.as_slice());
     if def == NONE {
+        note_unbound(inout w, first, count);
         w.failed = true;
         return NONE;
     }
@@ -330,7 +349,7 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
         return;
     }
     let kind = field(t.kind, n);
-    if kind == N_LIT {
+    if kind == N_LIT || kind == N_SLOT {
         return;
     }
     if kind == N_REF {
@@ -438,6 +457,8 @@ pub struct Out {
     pub seg_s: ChunkSeq[u64],
     pub seg_e: ChunkSeq[u64],
     pub seg_tok: ChunkSeq[u64],
+    // The number each binder's fresh name carries (`fresh_numbers`).
+    pub nums: ChunkSeq[u64],
     pub failed: bool
 }
 
@@ -447,6 +468,7 @@ pub fn out_new() -> Out {
         seg_s: ChunkSeq::new[u64](),
         seg_e: ChunkSeq::new[u64](),
         seg_tok: ChunkSeq::new[u64](),
+        nums: ChunkSeq::new[u64](),
         failed: false
     }
 }
@@ -470,6 +492,45 @@ pub fn local_name(n: u64) -> ChunkSeq[u8] {
     name.extend(in LOCAL_PREFIX.as_bytes());
     put_decimal(inout name, n);
     name
+}
+
+// Whether `name` is spelled by a global or an identifier of the body.
+fn name_taken(in f: Frag, in src: Slice[u8], in d: Defs, in name: Slice[u8]) -> bool {
+    for i in 0..d.kind.len() {
+        let known = def_name(in d, i);
+        if bytes_equal(in known.as_slice(), in name) {
+            return true;
+        }
+    }
+    for i in 0..f.class.len() {
+        if field(f.class, i) == F_IDENT && field(f.s, i) != SYNTHETIC {
+            let text = token_text(in f, in src, i);
+            if bytes_equal(in text.as_slice(), in name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The numbers of the `count` binders' fresh names, in binder order: the
+// counter counts up from 0 and skips every name the body or the globals
+// already use, as `lower.rs` does.
+pub fn fresh_numbers(in f: Frag, in src: Slice[u8], in d: Defs, count: u64) -> ChunkSeq[u64] {
+    let mut nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut counter: u64 = 0;
+    for _ in 0..count {
+        loop {
+            let candidate = counter;
+            counter = wrapping_add(counter, 1);
+            let name = local_name(candidate);
+            if !name_taken(in f, in src, in d, in name.as_slice()) {
+                nums.push(candidate);
+                break;
+            }
+        }
+    }
+    nums
 }
 
 pub fn put_decimal(inout out_: ChunkSeq[u8], n: u64) {
@@ -505,7 +566,7 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
             o.failed = true;
             return;
         }
-        let name = local_name(field(t.d, n));
+        let name = local_name(field(o.nums, field(t.d, n)));
         emit(inout o, in name.as_slice(), first);
         return;
     }
@@ -585,7 +646,7 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
                     return;
                 }
                 emit(inout o, in "let ".as_bytes(), binder);
-                let name = local_name(field(t.c, s));
+                let name = local_name(field(o.nums, field(t.c, s)));
                 emit(inout o, in name.as_slice(), binder);
                 emit(inout o, in " = ".as_bytes(), binder);
                 emit_node(inout o, in f, in src, in d, in t, field(t.b, s));
