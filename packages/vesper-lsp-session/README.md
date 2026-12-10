@@ -42,3 +42,10 @@ capability bits; a result, an error object or a decline):
 
 `lsp_request_run` is the harness entry; `tests/self_host_lsp_session.rs`
 compares it with the Rust server's responses.
+
+Completion and inlay hints (lens.ves) over a document the checker rejects:
+`editor_lens_partial_of` (@vesper/check-lower-input) types the module with
+its diagnostics kept, the partial world `check::check` leaves, and the Lens
+request layer runs over it as a `semantic_error_partial` view. A document the
+typing skips or leaves a type unknown in (an unknown method, say) is
+declined. Syntax-damaged buffers (parse recovery regions) are still declined.

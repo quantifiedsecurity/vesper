@@ -10,9 +10,13 @@
 // completion with no member receiver before the cursor) is answered over a
 // view of no module that the guard refused: if the answer says the view is
 // unavailable the facts are needed, and the session builds the input of the
-// document's checked view when the Vesper checker accepts it, else declines.
+// document's checked view when the Vesper checker accepts it, or of its
+// partial world (`View::semantic`'s facts) when the checker rejects it, else
+// declines.
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{EditorLens, editor_lens_empty, editor_lens_of};
+use @vesper/check-lower-input::{
+    EditorLens, editor_lens_empty, editor_lens_of, editor_lens_partial_of
+};
 use @vesper/lsp::{NO_TOKEN};
 use @vesper/lsp::commands::{bounded_u64, get, kind_is};
 use @vesper/lsp-features::{lens_requests_bytes};
@@ -31,8 +35,10 @@ const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
 const NO_DECLINE: u64 = 0;
 
-// `View` statuses of the request layer's input (`view_setup`): a checked
-// snapshot's view, and the editor guard's refusal.
+// `View` statuses of the request layer's input (`view_setup`): the checker's
+// partial facts of a document with semantic errors (`View::semantic`), the
+// editor guard's refusal, and a checked snapshot's view.
+const VIEW_SEMANTIC: u64 = 1;
 const VIEW_GUARD: u64 = 4;
 const VIEW_CHECKED: u64 = 5;
 
@@ -309,32 +315,33 @@ fn lens_answer(
     if !unavailable {
         return answered;
     }
-    // The answer needs the document's facts: only a document the Vesper
-    // checker accepts has them.
+    // The answer needs the document's facts: a document the Vesper checker
+    // accepts has them, one it rejects has its partial world (the facts
+    // `View::semantic` presents); anything else is declined.
     let text = match String::from_utf8(in bytes) {
         Option::Some(v) => v,
         Option::None => return Answer::AnsDeclined,
     };
     let mut count: u64 = 0;
     let mut fields = ChunkSeq::new[u8]();
-    if analyze(in text.as_str(), inout count, inout fields) != Standing::StChecked {
+    let standing = analyze(in text.as_str(), inout count, inout fields);
+    if standing != Standing::StChecked && standing != Standing::StRejected {
         return Answer::AnsDeclined;
     }
     let mut code: u64 = NO_DECLINE;
     let lowered = lower_source(in text.as_str());
-    let lens = match editor_lens_of(in text.as_str(), lowered.ast, inout code) {
-        Option::Some(l) => l,
-        Option::None => return Answer::AnsDeclined,
+    let (lens, status) = if standing == Standing::StChecked {
+        match editor_lens_of(in text.as_str(), lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_CHECKED),
+            Option::None => return Answer::AnsDeclined,
+        }
+    } else {
+        match editor_lens_partial_of(in text.as_str(), lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_SEMANTIC),
+            Option::None => return Answer::AnsDeclined,
+        }
     };
-    let second = request_input(
-        in lens,
-        VIEW_CHECKED,
-        in bytes,
-        in uri,
-        in bytes,
-        kind,
-        in positions
-    );
+    let second = request_input(in lens, status, in bytes, in uri, in bytes, kind, in positions);
     let mut again = false;
     let more = lens_requests_bytes(in second.as_slice());
     answer_of(in more.as_slice(), kind, inout again, inout result)

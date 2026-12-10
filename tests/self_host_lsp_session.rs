@@ -1300,23 +1300,17 @@ fn inlay_ranges(text: &str) -> Vec<((u64, u64), (u64, u64))> {
     ]
 }
 
-/// The fewest member completions and inlay hint lists the sweep must
-/// compare.
-const MIN_LENS_RESULTS: usize = 150;
-
-/// `textDocument/completion` and `textDocument/inlayHint` over the Lens
-/// documents, their mutations and bad parameters.
-#[test]
-fn completion_and_inlay_hints_match_rust() {
+/// Completion at every position of `completion_positions` and inlay hints
+/// over every range of `inlay_ranges`, for each of `documents` (opened under
+/// rotating URIs and versions).
+fn sweep_lens_documents(documents: &[String], completion: &mut Sweep, inlay: &mut Sweep) {
     use serde_json::json;
     let uris = [
         "file:///work/a.ves",
         "file:///w k/ü\"x\\y.ves",
         "untitled:Untitled-1",
     ];
-    let mut completion = Sweep::default();
-    let mut inlay = Sweep::default();
-    for (n, text) in lens_documents().iter().enumerate() {
+    for (n, text) in documents.iter().enumerate() {
         let uri = uris[n % uris.len()];
         let docs = [Open {
             uri,
@@ -1344,6 +1338,20 @@ fn completion_and_inlay_hints_match_rust() {
             );
         }
     }
+}
+
+/// The fewest member completions and inlay hint lists the sweep must
+/// compare.
+const MIN_LENS_RESULTS: usize = 150;
+
+/// `textDocument/completion` and `textDocument/inlayHint` over the Lens
+/// documents, their mutations and bad parameters.
+#[test]
+fn completion_and_inlay_hints_match_rust() {
+    use serde_json::json;
+    let mut completion = Sweep::default();
+    let mut inlay = Sweep::default();
+    sweep_lens_documents(&lens_documents(), &mut completion, &mut inlay);
     let text = "fn main() -> u64 { 0 }\n";
     let docs = [Open {
         uri: "file:///a.ves",
@@ -1395,6 +1403,48 @@ fn completion_and_inlay_hints_match_rust() {
     inlay.report("inlay hints");
     assert!(
         completion.results >= MIN_LENS_RESULTS && inlay.results >= MIN_LENS_RESULTS,
+        "only {} completion and {} inlay results",
+        completion.results,
+        inlay.results
+    );
+}
+
+/// Rejected variants of the Lens documents: each body with a type error
+/// before it, with a linear binding left unconsumed, and with a function the
+/// checker rejects after it, so the partial world still holds the linear
+/// bindings, their methods and the effect.
+fn rejected_lens_documents() -> Vec<String> {
+    let mut documents = Vec::new();
+    for body in LENS_BODIES {
+        let tail = format!("{body}}}\n");
+        let head = format!("{LENS_PREFIX}\nfn main() -> u64 eff [Storage] {{\n");
+        documents.push(format!("{head}    let oops: bool = 1;\n{tail}"));
+        documents.push(format!("{head}    let leaked = open_txn(9);\n{tail}"));
+        documents.push(format!("{head}{tail}fn broken() -> bool {{ 1 }}\n"));
+        documents.push(format!(
+            "{head}{tail}fn broken2() -> u64 {{ missing_name(1) }}\n"
+        ));
+        documents.push(format!("{head}    let x = open_txn(1).nothing();\n{tail}"));
+    }
+    documents
+}
+
+/// The fewest completion and inlay results the rejected buffers must
+/// compare identical, so they stay answered.
+const MIN_REJECTED_LENS_RESULTS: usize = 100;
+
+/// Completion and inlay hints over rejected buffers: the session builds the
+/// partial world of the buffer the checker rejects, as `View::semantic` does.
+#[test]
+fn rejected_buffer_lens_matches_rust() {
+    let mut completion = Sweep::default();
+    let mut inlay = Sweep::default();
+    sweep_lens_documents(&rejected_lens_documents(), &mut completion, &mut inlay);
+    completion.report("rejected completion");
+    inlay.report("rejected inlay hints");
+    assert!(
+        completion.results >= MIN_REJECTED_LENS_RESULTS
+            && inlay.results >= MIN_REJECTED_LENS_RESULTS,
         "only {} completion and {} inlay results",
         completion.results,
         inlay.results
