@@ -4,11 +4,13 @@
 //!
 //! Options: `--dir HOST=GUEST` (repeatable), `--env KEY=VALUE`,
 //! `--max-threads N`, `--entry EXPORT`, `--memory-reservation BYTES`,
+//! `--no-epoch-interrupts` (no epoch checks: about 20% faster for a threaded
+//! module, but a trap no longer stops the threads still running),
 //! `--report` (print peak RSS and time to stderr).
 use std::path::PathBuf;
 use vesper_stage2_runner::{RunOptions, component::first_core_module, run};
 
-const USAGE: &str = "usage: vesper-stage2-runner [--dir HOST=GUEST] [--env K=V] [--max-threads N] [--entry EXPORT] [--memory-reservation BYTES] [--report] <module.wasm> [args...]";
+const USAGE: &str = "usage: vesper-stage2-runner [--dir HOST=GUEST] [--env K=V] [--max-threads N] [--entry EXPORT] [--memory-reservation BYTES] [--no-epoch-interrupts] [--report] <module.wasm> [args...]";
 
 fn main() {
     std::process::exit(match real_main() {
@@ -53,6 +55,7 @@ fn real_main() -> Result<i32, String> {
                         .map_err(|e| format!("{e}"))?,
                 )
             }
+            "--no-epoch-interrupts" => opts.epoch_interrupts = false,
             "--report" => report = true,
             _ if module.is_none() => {
                 module = Some(a);

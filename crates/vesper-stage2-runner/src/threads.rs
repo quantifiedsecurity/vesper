@@ -8,7 +8,7 @@
 //! idempotent (or use none) and use passive data segments for the shared
 //! memories, because every thread instantiates it again.
 
-use crate::ctl::{CTL_SHUTDOWN, WASM_PAGE_BYTES};
+use crate::ctl::{CTL_EPOCH, CTL_POOL_STOP, CTL_SHUTDOWN, WASM_PAGE_BYTES};
 use crate::shared::{
     ABORT_NUDGE_MS, DECOMMIT_IMPORT, DEFAULT_MAX_THREADS, ENV_MODULE, EPOCH_TRAP_TICKS,
     FIRST_WORKER_TID, MEM_SINGLE, MEM_SLABS, MEM_WORLD, POOL_STOP_EXPORT, SHUTDOWN_GRACE_MS,
@@ -62,6 +62,12 @@ pub struct RunOptions {
     pub memory_reservation: Option<u64>,
     /// The wasm stack of each thread, in bytes, when set.
     pub max_wasm_stack: Option<usize>,
+    /// Whether a module that spawns threads is compiled with epoch checks,
+    /// which is how a trap stops the threads still running. The checks cost
+    /// about a fifth of a compiler's speed (ebpf's port build: 31.4 s with
+    /// them, 26.7 s without), so a trusted build may turn them off: after a
+    /// trap the other threads then end only when their current job does.
+    pub epoch_interrupts: bool,
 }
 
 impl Default for RunOptions {
@@ -75,6 +81,7 @@ impl Default for RunOptions {
             max_threads: DEFAULT_MAX_THREADS,
             memory_reservation: None,
             max_wasm_stack: None,
+            epoch_interrupts: true,
         }
     }
 }
@@ -117,7 +124,7 @@ pub fn build_engine(opts: &RunOptions, threaded: bool) -> wasmtime::Result<Engin
 /// Runs `module_bytes` (a core module, or text) to completion.
 pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> {
     let started = Instant::now();
-    let threaded = spawns_threads(module_bytes);
+    let threaded = spawns_threads(module_bytes) && opts.epoch_interrupts;
     let engine = build_engine(opts, threaded).map_err(|e| format!("engine: {e:?}"))?;
     let module = Module::new(&engine, module_bytes).map_err(|e| format!("module: {e:?}"))?;
     let mem_world = match shared_memory_for(&engine, &module, MEM_WORLD) {
@@ -332,6 +339,16 @@ fn spawn_worker(rt: &Arc<Runtime>, start_arg: i32) -> i32 {
 fn shutdown_workers(shared: &Arc<SharedEnv>) {
     if let Some(flag) = shared.ctl_word(CTL_SHUTDOWN) {
         flag.store(1, Ordering::SeqCst);
+    }
+    // What the wasm backend's `vesper_pool_stop` does, for a run whose thread 0
+    // trapped before it could call it: the pool's workers wait on the epoch
+    // word and leave only when it changes with the stop word set. Without
+    // epoch checks nothing else would ever stop them.
+    if let Some(stop) = shared.ctl_word(CTL_POOL_STOP) {
+        stop.store(1, Ordering::SeqCst);
+    }
+    if let Some(epoch) = shared.ctl_word(CTL_EPOCH) {
+        epoch.fetch_add(1, Ordering::SeqCst);
     }
     shared.wake_all();
     let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);

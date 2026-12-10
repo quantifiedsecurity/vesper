@@ -48,6 +48,13 @@ yet.
   repeats the wake-up until thread 0 returns, so a notify that lands just
   before thread 0 parks is not lost. Guest code that parks on any other
   address must use a finite timeout.
+- The epoch checks that make the stop possible cost about a fifth of the
+  module's speed (the ebpf port build: 31.4 s with them, 26.7 s without), so
+  `--no-epoch-interrupts` (`RunOptions::epoch_interrupts = false`) compiles
+  the module without them. A trap then still wakes thread 0 and fails the run,
+  but threads that are running Wasm stop only when their current job returns. The
+  host also sets the pool's stop word and bumps the epoch word at shutdown, as
+  `vesper_pool_stop` does, so parked pool workers leave after a trap too.
 - When thread 0 returns, the host sets `CTL_SHUTDOWN`, wakes the futex words
   and waits `SHUTDOWN_GRACE_MS` for workers to return before interrupting them.
 

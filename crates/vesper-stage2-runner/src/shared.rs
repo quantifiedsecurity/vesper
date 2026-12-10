@@ -54,7 +54,8 @@ pub struct SharedEnv {
     /// Bytes at the bottom of the world memory that [`SharedEnv::decommit`]
     /// refuses to release: the control page and the packed sources.
     pub protected_world_bytes: AtomicU32,
-    /// Whether the engine has epoch interruption (the module spawns threads).
+    /// Whether the engine has epoch interruption (the module spawns threads and
+    /// the run asked for the checks, `RunOptions::epoch_interrupts`).
     pub threaded: bool,
     pub max_threads: i32,
     pub next_tid: AtomicI32,
