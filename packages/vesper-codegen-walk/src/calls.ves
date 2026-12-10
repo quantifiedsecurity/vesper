@@ -30,7 +30,7 @@ use @vesper/check-data::world::{World};
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, Program, read_program_sized};
-use @vesper/place-ir::codes::{Op, Pat};
+use @vesper/place-ir::codes::{Op, Pat, Term};
 use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
@@ -565,7 +565,14 @@ fn bound_once(in p: Program, f: FnRow, name: u64) -> u64 {
 // `native::static_function` of a function with no bound parameters: the
 // name + 1 of the top-level, generic-free function that value `v` of
 // graph `f` reads whole (a name no local or parameter shadows), else 0.
-fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u64) -> u64 {
+fn static_function(
+    in d: Calls,
+    in p: Program,
+    in t: Types,
+    f: FnRow,
+    in locals: Locals,
+    v: u64
+) -> u64 {
     for bi in f.b0..add(f.b0, f.bc) {
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
@@ -576,6 +583,11 @@ fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u
             if inst.op == Op::Closure {
                 return add(CLOSURE_TARGET, inc(ii));
             }
+            // The closure a call of a function that returns one yields
+            // (#6716): what that function's graph returns.
+            if inst.op == Op::Call {
+                return returned_function(in d, in p, in t, inst.a);
+            }
             if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
                 return 0;
             }
@@ -584,7 +596,7 @@ fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u
             // (#6716): the value its one `let` binds.
             let once = bound_once(in p, f, widen_u64(root));
             if once != NONE64 {
-                return static_function(in d, in p, f, in locals, once);
+                return static_function(in d, in p, in t, f, in locals, once);
             }
             let source = d.function(root);
             if source == NONE32
@@ -600,14 +612,68 @@ fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u
     0
 }
 
+// The closure target of the value the generic-free, effect-free callee of
+// the call at operands `a` returns when it returns a function, whose graph
+// has one `return` of a closure literal or a named function: `static_function`
+// of that graph (#6716), else 0. A callee that takes a function value is not
+// followed (its result may be a parameter).
+fn returned_function(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
+    let name = n32(p.op(a));
+    let source = d.function(name);
+    if source == NONE32 {
+        return 0;
+    }
+    let info = d.fn_info(source);
+    let row = t.row(info.row);
+    if w(info.generic_count) != 0
+        || row.n != 0
+        || row.tail != 0
+        || t.node(info.result).kind != TyKind::Fn
+    {
+        return 0;
+    }
+    let nargs = p.op(inc(a));
+    let types_at = add(add(a, CALL_ARGS_AT), wrapping_mul(nargs, ARG_WORDS));
+    if p.op(add(inc(types_at), p.op(types_at))) != 0 {
+        return 0;
+    }
+    for j in 0..w(info.param_count) {
+        if t.node(d.param(add(w(info.param_start), j)).ty).kind == TyKind::Fn {
+            return 0;
+        }
+    }
+    for fi in 0..p.fn_count() {
+        let g = p.function(fi);
+        if g.name != name {
+            continue;
+        }
+        let none = header_locals(in p, g);
+        let mut returned = NONE64;
+        for bi in g.b0..add(g.b0, g.bc) {
+            let block = p.block(bi);
+            if block.term == Term::Return {
+                if returned != NONE64 {
+                    return 0;
+                }
+                returned = p.op(block.ta);
+            }
+        }
+        if returned == NONE64 {
+            return 0;
+        }
+        return static_function(in d, in p, in t, g, in none, returned);
+    }
+    0
+}
+
 // The mask of the arguments of the call at operands `a` of graph `f` that
 // statically are functions (`CallSite::bound`).
-fn bound_args(in d: Calls, in p: Program, f: FnRow, in locals: Locals, a: u64) -> u64 {
+fn bound_args(in d: Calls, in p: Program, in t: Types, f: FnRow, in locals: Locals, a: u64) -> u64 {
     let mut mask: u64 = 0;
     let nargs = p.op(inc(a));
     for j in 0..nargs {
         let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
-        if j < BOUND_BITS && static_function(in d, in p, f, in locals, p.op(inc(at))) != 0 {
+        if j < BOUND_BITS && static_function(in d, in p, in t, f, in locals, p.op(inc(at))) != 0 {
             mask = mask | wrapping_shl_u64(1, n32(j));
         }
     }
@@ -636,15 +702,18 @@ fn inline_call_word(
     if !specialized(inout t, in names, in wd, k, in f) {
         return NO_CALLEE;
     }
-    if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
+    // A function that returns a closure has its tag for a result (#6716).
+    if t.node(f.result).kind != TyKind::Fn
+        && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
+    {
         return NO_CALLEE;
     }
     for j in 0..f.params.len() {
         let param = f.param(j);
         let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
         let pass = p.op(at);
-        let scalar_in = pass == PASS_IN
-            && widen_u64(param.pass) == PASS_IN
+        let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
+            && widen_u64(param.pass) == pass
             && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty);
         let root = p.op(add(at, ARG_ROOT));
         let lent_slice = pass == PASS_INOUT
@@ -656,8 +725,8 @@ fn inline_call_word(
             && slice_type(in t, b, param.ty);
         // A function value taken `in` that the caller names statically is
         // bound to its tag (#5717).
-        let function_in = pass == PASS_IN
-            && widen_u64(param.pass) == PASS_IN
+        let function_in = (pass == PASS_IN || pass == PASS_SINK)
+            && widen_u64(param.pass) == pass
             && t.node(param.ty).kind == TyKind::Fn
             && is_bound(bound, j);
         if !scalar_in && !lent_slice && !viewed_slice && !function_in {
@@ -784,7 +853,11 @@ fn closure_call_word(
         i = add(add(i, HEADER_PARAM_FIXED_HEAD), nproj);
         let ty = substitute(inout t, n32(p.op(i)), in subst);
         i = add(i, HEADER_PARAM_TAIL);
-        if !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, ty) {
+        // A capture may be a function value: its tag is a word (#6716).
+        let tag_capture = j < captured && t.node(ty).kind == TyKind::Fn;
+        if !tag_capture
+            && !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, ty)
+        {
             return NO_CALLEE;
         }
         if j >= captured {
@@ -1285,6 +1358,7 @@ fn graph_calls(
             if inst.op != Op::Call {
                 continue;
             }
+            let bound = bound_args(in d, in p, in t, f, in locals, inst.a);
             o.push(plain_call(
                 inout ls,
                 inout t,
@@ -1301,7 +1375,7 @@ fn graph_calls(
                 inst.s1,
                 inst.a,
                 NO_TARGET,
-                bound_args(in d, in p, f, in locals, inst.a)
+                bound
             ));
             n = inc(n);
         }

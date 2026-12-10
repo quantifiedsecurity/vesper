@@ -264,6 +264,11 @@ const INST_INDIRECT: u64 = 141;
 // `INST_CLOSURE` and `INST_CLOSURE_CALL` (#5717): a closure literal's tag with
 // its captured words kept, and an indirect call that expands the closure's
 // graph (@vesper/codegen-scalar).
+// A closure record in `closures` starts with its instruction, its capture
+// count and its tag.
+const CLOSURE_RECORD_HEAD: u64 = 3;
+// Marks a variable's key (rather than a value's) in `tag_records`.
+const TAG_VAR: u64 = 1099511627776;
 const INST_CLOSURE: u64 = 142;
 const INST_CLOSURE_CALL: u64 = 143;
 // `dispatch_trap`'s code at the end of `invoke_tag`'s chain.
@@ -1683,9 +1688,18 @@ pub struct Body {
     // The closure ids made so far in the body (function tags, closures and
     // bound continuations): the next one's id less one.
     tags: u64,
-    // The closures made so far, each as its instruction, its capture count
-    // and the variable of each captured word.
+    // The closures made so far, each as its instruction, its capture count,
+    // its tag and the variable of each captured word.
     closures: ChunkSeq[u64],
+    // The callee value of the indirect call being emitted (`INST_INDIRECT`):
+    // the tag of the closure it calls.
+    callee: u32,
+    // The closure record each tag value stands for, as (value, record + 1)
+    // pairs (`NativeInfo::targets` of the walk): made at a literal, kept in a
+    // capture and bound again by the call that expands the closure.
+    tag_records: ChunkSeq[u64],
+    // The record + 1 of the closure the nested graph being emitted returns.
+    join_tag: u64,
     field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
@@ -2502,6 +2516,13 @@ impl Body {
     // The walk's read of value `i` from its register.
     fn read(inout self, inout b: Builder, i: u64) eff [Ffi[Cranelift]] {
         let v = use_var(inout b, var_at(in self.registers, i));
+        // A value read again is the closure it was (the register's variable
+        // holds the value defined before).
+        let known = self.tag_record(at32(in self.values, i));
+        if known != 0 && self.tag_record(v.id) == 0 {
+            self.tag_records.push(widen_u64(v.id));
+            self.tag_records.push(known);
+        }
         let ok = self.values.try_set(i, v.id);
     }
 
@@ -2555,20 +2576,31 @@ impl Body {
                 );
             }
         }
-        let raw = use_var(inout b, var_at(in self.locals, l));
+        let local_var = var_at(in self.locals, l);
+        let raw = use_var(inout b, local_var);
+        self.tag_note_use(local_var.id, raw);
         let address = at32(in self.addresses, l);
         if address == invalid() {
             return raw;
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        ins_load(inout b, ty, PLAIN, pointer, 0)
+        let loaded = ins_load(inout b, ty, PLAIN, pointer, 0);
+        // A tag read back from its home is still the closure it was (the
+        // walk's `load` copies the info of the pointer).
+        let known = self.tag_record(raw.id);
+        if known != 0 {
+            self.tag_records.push(widen_u64(loaded.id));
+            self.tag_records.push(known);
+        }
+        loaded
     }
 
     // `Codegen::def_var` of local `l`: its variable, then a store through
     // its slot's address when it has one.
     fn def_local(inout self, inout b: Builder, l: u64, v: Value) eff [Ffi[Cranelift]] {
         def_var(inout b, var_at(in self.locals, l), v);
+        self.tag_note_def(var_at(in self.locals, l).id, v);
         let address = at32(in self.addresses, l);
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
@@ -6665,7 +6697,10 @@ impl Body {
             }
             let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..n {
-                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+                let arg = self.value(at64(in ops, k));
+                let kept = temp(inout b, arg);
+                self.tag_note_def(kept.id, arg);
+                temps.push(kept.id);
             }
             self.early_temps = ChunkSeq::new[u32]();
             let home = self.home_pointer(inout b, in m, dest);
@@ -6709,17 +6744,25 @@ impl Body {
             // variable of its own, then the value is the next closure's id.
             let site = w.next();
             let captured = w.next();
+            self.tags = wrapping_add(self.tags, 1);
+            let record = self.closures.len();
             self.closures.push(site);
             self.closures.push(captured);
+            self.closures.push(self.tags);
+            let mut infos: ChunkSeq[u64] = ChunkSeq::new[u64]();
             for _ in 0..captured {
                 let word = self.use_local(inout b, w.next());
                 let ty = value_type(inout b, word);
                 let var = declare_var(inout b, ty);
                 def_var(inout b, var, word);
                 self.closures.push(widen_u64(var.id));
+                infos.push(self.tag_record(word.id));
             }
-            self.tags = wrapping_add(self.tags, 1);
-            ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
+            self.closures.extend(in infos.as_slice());
+            let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags));
+            self.tag_records.push(widen_u64(tag.id));
+            self.tag_records.push(wrapping_add(record, 1));
+            tag
         } else if kind == INST_CLOSURE_CALL {
             // `invoke_closure_body`: the captured words and the arguments
             // bound to the graph's parameters in a scope of those alone, then
@@ -6738,23 +6781,40 @@ impl Body {
             for _ in 0..wrapping_add(captured, nargs) {
                 names.push(w.next());
             }
-            let record = self.closure_record(site);
+            let mut record = self.closure_record(site);
             if record == NONE64 || at64(in self.closures, wrapping_add(record, 1)) != captured {
                 return false;
+            }
+            // The creation the callee's tag names, when the walk's info for it
+            // is known: its captures alone, no selection among creations.
+            let known = self.tag_record(self.callee);
+            let exact = known != 0
+                && at64(in self.closures, wrapping_sub(known, 1)) == site
+                && at64(in self.closures, known) == captured;
+            if exact {
+                record = wrapping_sub(known, 1);
             }
             let mut outer_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut outer_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
             swap(inout outer_names, inout self.snames);
             swap(inout outer_slots, inout self.sslots);
             for k in 0..captured {
-                let var = Var {
-                    id: wrapping_u32(at64(
-                        in self.closures,
-                        wrapping_add(wrapping_add(record, 2), k)
-                    ))
-                };
-                let word = use_var(inout b, var);
+                let word = self.closure_capture(inout b, site, record, k, exact);
                 self.bind_param(inout b, at64(in names, k), word);
+                let kept = at64(
+                    in self.closures,
+                    wrapping_add(
+                        wrapping_add(wrapping_add(record, CLOSURE_RECORD_HEAD), captured),
+                        k
+                    )
+                );
+                if kept != 0 {
+                    let bound = at32(in self.svar, wrapping_sub(self.svar.len(), 1));
+                    self.tag_records.push(wrapping_add(TAG_VAR, widen_u64(bound)));
+                    self.tag_records.push(kept);
+                    self.tag_records.push(widen_u64(word.id));
+                    self.tag_records.push(kept);
+                }
             }
             for k in 0..nargs {
                 let arg = self.value(at64(in ops, k));
@@ -6770,6 +6830,13 @@ impl Body {
         } else if kind == INST_INDIRECT {
             let lane = w.next();
             let reread_from = w.next();
+            // The closure the call expands is the one this tag names, which
+            // matters when its literal was made more than once.
+            self.callee = if ops.len() == 0 {
+                0
+            } else {
+                at32(in self.values, at64(in ops, 0))
+            };
             // Each argument is kept in a variable (`$closure_arg`) the call
             // reads again in its own block.
             let mut kept: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -8474,9 +8541,106 @@ impl Body {
             if at64(in self.closures, at) == site {
                 found = at;
             }
-            at = wrapping_add(wrapping_add(at, 2), at64(in self.closures, wrapping_add(at, 1)));
+            let captured = at64(in self.closures, wrapping_add(at, 1));
+            at = wrapping_add(
+                wrapping_add(at, CLOSURE_RECORD_HEAD),
+                wrapping_add(captured, captured)
+            );
         }
         found
+    }
+
+    // The word captured `k`-th by the closure made at instruction `site`
+    // whose latest record is `latest`: its variable's value, and when the
+    // literal was made more than once the earlier creations' words selected
+    // by the callee's tag (`invoke_tag`'s target; the walk binds the
+    // creation's own captures).
+    fn closure_capture(
+        inout self,
+        inout b: Builder,
+        site: u64,
+        latest: u64,
+        k: u64,
+        exact: bool
+    ) -> Value eff [Ffi[Cranelift]] {
+        let var = Var {
+            id: wrapping_u32(at64(
+                in self.closures,
+                wrapping_add(wrapping_add(latest, CLOSURE_RECORD_HEAD), k)
+            ))
+        };
+        let mut word = use_var(inout b, var);
+        let mut at: u64 = 0;
+        loop {
+            if exact || at >= latest {
+                break;
+            }
+            let captured = at64(in self.closures, wrapping_add(at, 1));
+            if at64(in self.closures, at) == site {
+                let tag = at64(in self.closures, wrapping_add(at, 2));
+                let earlier = Var {
+                    id: wrapping_u32(at64(
+                        in self.closures,
+                        wrapping_add(wrapping_add(at, CLOSURE_RECORD_HEAD), k)
+                    ))
+                };
+                let stored = use_var(inout b, earlier);
+                let here = Value { id: self.callee };
+                let chosen = ins_icmp_imm(inout b, cc_eq(), here, wrapping_i64(tag));
+                word = ins_select(inout b, chosen, stored, word);
+            }
+            at = wrapping_add(
+                wrapping_add(at, CLOSURE_RECORD_HEAD),
+                wrapping_add(captured, captured)
+            );
+        }
+        word
+    }
+
+    // A definition of variable `var` as the tag `v` stands for a closure: the
+    // variable stands for it too (`note_def` of the walk), and a read of it
+    // is that closure again (`tag_note_use`), whichever value it reads as.
+    fn tag_note_def(inout self, var: u32, v: Value) {
+        let known = self.tag_record(v.id);
+        if known != 0 {
+            self.tag_records.push(wrapping_add(TAG_VAR, widen_u64(var)));
+            self.tag_records.push(known);
+        }
+    }
+
+    fn tag_note_use(inout self, var: u32, v: Value) {
+        let known = self.tag_var_record(var);
+        if known != 0 && self.tag_record(v.id) == 0 {
+            self.tag_records.push(widen_u64(v.id));
+            self.tag_records.push(known);
+        }
+    }
+
+    fn tag_var_record(in self, var: u32) -> u64 {
+        let mut k = self.tag_records.len();
+        loop {
+            if k == 0 {
+                return 0;
+            }
+            k = wrapping_sub(k, 2);
+            if at64(in self.tag_records, k) == wrapping_add(TAG_VAR, widen_u64(var)) {
+                return at64(in self.tag_records, wrapping_add(k, 1));
+            }
+        }
+    }
+
+    // The record + 1 the tag value `value` stands for, or 0.
+    fn tag_record(in self, value: u32) -> u64 {
+        let mut k = self.tag_records.len();
+        loop {
+            if k == 0 {
+                return 0;
+            }
+            k = wrapping_sub(k, 2);
+            if at64(in self.tag_records, k) == widen_u64(value) {
+                return at64(in self.tag_records, wrapping_add(k, 1));
+            }
+        }
     }
 
     // A new local slot (#2657).
@@ -8584,7 +8748,9 @@ impl Body {
             }
             let tv = Var { id: at32(in temps, ti) };
             ti = wrapping_add(ti, 1);
-            args.push(body_operand(inout b, tv, read, self.optimize).id);
+            let arg = body_operand(inout b, tv, read, self.optimize);
+            self.tag_note_use(tv.id, arg);
+            args.push(arg.id);
             return true;
         }
         if tag == ARG_COPY {
@@ -8625,6 +8791,7 @@ impl Body {
         let ty = value_type(inout b, v);
         let var = declare_var(inout b, ty);
         def_var(inout b, var, v);
+        self.tag_note_def(var.id, v);
         let slot = self.new_slot(var.id, 0, invalid(), false);
         let _ = self.sbound.try_set(slot, 1);
         self.snames.push(name);
@@ -8646,10 +8813,17 @@ impl Body {
         self.pending_pre = read_nested_pre_views(inout w);
         let join = create_block(inout b);
         let p = append_block_param(inout b, join, lane_type(lane));
+        let outer_tag = self.join_tag;
+        self.join_tag = 0;
         if !self.graph(inout b, inout m, inout w, join) || w.at != end {
             return Value { id: invalid() };
         }
         switch_to_block(inout b, join);
+        if self.join_tag != 0 {
+            self.tag_records.push(widen_u64(p.id));
+            self.tag_records.push(self.join_tag);
+        }
+        self.join_tag = outer_tag;
         p
     }
 
@@ -9572,6 +9746,11 @@ impl Body {
                 // A nested graph's `return` (#2657): to its join.
                 let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 args.push(v.id);
+                // A closure returned through the join is still that closure.
+                let returned = self.tag_record(v.id);
+                if returned != 0 && self.join_tag == 0 {
+                    self.join_tag = returned;
+                }
                 ins_jump(inout b, Block { id: self.join }, in args.as_slice());
                 return true;
             }
@@ -10137,6 +10316,9 @@ fn emit_body_words_why_divs(
         early_temps: ChunkSeq::new[u32](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
+        callee: 0,
+        tag_records: ChunkSeq::new[u64](),
+        join_tag: 0,
         field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),

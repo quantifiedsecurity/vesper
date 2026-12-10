@@ -70,7 +70,7 @@ use super::refusals::{
 };
 use super::handlers::{
     CLOSURE_TARGET, CallSlots, HANDLER_BASE, HANDLER_HOME, bound_once, closure_graph_of, inner_env,
-    site_target, static_function_in
+    site_captures, site_target, static_function_in
 };
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -1970,10 +1970,14 @@ impl Gen {
         if !ch.plain || n != ch.params.len() || self.nested_depth >= INLINE_CALL_DEPTH {
             return false;
         }
-        if !self.body_scalar_type(ch.result) {
+        // A function that returns a closure has its tag for a result
+        // (#6716): its graph's function values are tags.
+        let result_def = default_type(inout self.ctx.types, ch.result);
+        let returns_function = self.ctx.types.node(result_def).kind == TyKind::Fn;
+        if !returns_function && !self.body_scalar_type(ch.result) {
             return false;
         }
-        let mut has_function = false;
+        let mut has_function = returns_function;
         // Each parameter is a scalar taken `in`, a slice lent `inout` or a
         // function value, and its argument is passed alike.
         for k in 0..n {
@@ -1981,8 +1985,8 @@ impl Gen {
             let pass = self.program.op(at);
             let param_pass = u64_at(in ch.ppass, k);
             let param_ty = n32(u64_at(in ch.pty, k));
-            let scalar_in = pass == PASS_IN
-                && param_pass == PASS_IN
+            let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
+                && param_pass == pass
                 && self.body_scalar_type(param_ty);
             let param_def = default_type(inout self.ctx.types, param_ty);
             let slice_inout = pass == PASS_INOUT
@@ -1993,11 +1997,12 @@ impl Gen {
                 && self.body_is_slice(param_def);
             // A function value taken `in` that the call names statically is
             // bound to its tag.
-            let function_in = pass == PASS_IN
-                && param_pass == PASS_IN
+            let function_in = (pass == PASS_IN || pass == PASS_SINK)
+                && param_pass == pass
                 && self.ctx.types.node(param_def).kind == TyKind::Fn
                 && static_function_in(
                     in self.program,
+                    in self.inline_by_name,
                     self.fi,
                     in self.fn_env,
                     self.program.op(inc(at))
@@ -2022,7 +2027,14 @@ impl Gen {
         }
         // The callee's graph sees the functions its call binds to its
         // parameters (`inner_env`), and its function values are tags.
-        let mut inner = inner_env(in self.program, self.fi, in self.fn_env, self.site_inst, fi);
+        let mut inner = inner_env(
+            in self.program,
+            in self.inline_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst,
+            fi
+        );
         let outer_lane = self.fn_lane;
         self.fn_lane = outer_lane || has_function;
         swap(inout inner, inout self.fn_env);
@@ -2068,10 +2080,14 @@ impl Gen {
             } else {
                 self.body_local(in h, outer)
             };
-            if local == NONE64
-                || self.split_of(local) != NONE64
-                || !self.body_scalar_type(n32(u64_at(in h.lty, local)))
-            {
+            if local == NONE64 || self.split_of(local) != NONE64 {
+                return false;
+            }
+            // A capture may be a function value, its tag (#6716).
+            let local_ty = n32(u64_at(in h.lty, local));
+            let local_def = default_type(inout self.ctx.types, local_ty);
+            let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
+            if !tag && !self.body_scalar_type(local_ty) {
                 return false;
             }
             extra.push(local);
@@ -2105,8 +2121,12 @@ impl Gen {
         if !ch.plain || n > ch.params.len() || !self.body_scalar_type(ch.result) {
             return false;
         }
+        let captured = wrapping_sub(ch.params.len(), n);
         for k in 0..ch.params.len() {
-            if !self.body_scalar_type(n32(u64_at(in ch.pty, k))) {
+            // A capture may be a function value, its tag (#6716).
+            let param_def = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+            let tag = k < captured && self.ctx.types.node(param_def).kind == TyKind::Fn;
+            if !tag && !self.body_scalar_type(n32(u64_at(in ch.pty, k))) {
                 return false;
             }
         }
@@ -2119,7 +2139,6 @@ impl Gen {
                 }
             }
         }
-        let captured = wrapping_sub(ch.params.len(), n);
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
             if self.program.op(at) != PASS_IN || u64_at(in ch.ppass, add(captured, k)) != PASS_IN {
@@ -2137,10 +2156,17 @@ impl Gen {
         for k in 0..ch.params.len() {
             extra.push(u64_at(in ch.params, k));
         }
-        // The closure's graph binds no functions of the graph that calls it
-        // (`native::graph_calls`'s empty environment).
+        // The closure's graph binds the functions its captures were bound to
+        // (`native::graph_calls`'s capture environment).
         let base = self.handle_base;
-        let mut inner: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut inner = site_captures(
+            in self.program,
+            in self.ctx.names,
+            in self.inline_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst
+        );
         swap(inout inner, inout self.fn_env);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
         swap(inout inner, inout self.fn_env);
@@ -2174,7 +2200,14 @@ impl Gen {
         // A local bound once to a function reads as the local (its home's
         // word), not as the function's name (#6716).
         bound_once(in self.program, self.program.function(self.fi), self.program.op(i.a)) == NONE64
-            && static_function_in(in self.program, self.fi, in none, widen_u64(i.dest)) != 0
+            && static_function_in(
+                in self.program,
+                in self.inline_by_name,
+                self.fi,
+                in none,
+                widen_u64(i.dest)
+            )
+                != 0
     }
 
     // The function index of the graph a call to `name` inlines (#5717), or
@@ -9586,7 +9619,7 @@ impl Gen {
         let inst = self.program.inst(x);
         self.site_inst = x;
         self.site_target = if inst.op == Op::Indirect {
-            site_target(in self.program, self.fi, in self.fn_env, x)
+            site_target(in self.program, in self.inline_by_name, self.fi, in self.fn_env, x)
         } else {
             0
         };
@@ -10120,7 +10153,7 @@ fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool
 
 // Whether function `f` is `native::inline_function_param`'s: a function with
 // an empty effect row that takes a function value and does not return one
-// (#5717). A generic one is read at an instance (every type substituted, no
+// (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
 // bounds), as the walk inlines it.
 fn inline_function_param(in program: Program, inout ctx: Ctx, f: FnRow) -> bool {
     let mut i = f.ha;
@@ -10136,13 +10169,17 @@ fn inline_function_param(in program: Program, inout ctx: Ctx, f: FnRow) -> bool 
         // type, span start, span end
         i = add(i, 3);
     }
-    if !takes_function {
+    let result = n32(program.op(i));
+    // A function that returns a closure is expanded too (#6716).
+    let returns_function = ctx.types.node(result).kind == TyKind::Fn;
+    if !takes_function && !returns_function {
         return false;
     }
-    let result = n32(program.op(i));
     let effects = n32(program.op(inc(i)));
     let row = ctx.types.row(ctx.types.node(effects).r2);
-    row.n == 0 && row.tail == 0 && !contains_function(inout ctx.types, in ctx.world, result)
+    row.n == 0
+        && row.tail == 0
+        && (returns_function || !contains_function(inout ctx.types, in ctx.world, result))
 }
 
 // `Gen::fn_by_name`: each function's index + 1 by its name, 0 when absent.
@@ -10171,7 +10208,48 @@ pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u6
             grow_set(inout rows, widen_u64(f.name), inc(fi));
         }
     }
+    // Each closure graph's captured parameter count + 1, by its name (#6716):
+    // the type of its literal counts the parameters the closure takes itself,
+    // the rest are captures. No function is called by such a name.
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        for bi in 0..f.bc {
+            let row = program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let i = program.inst(x);
+                if i.op != Op::Closure {
+                    continue;
+                }
+                let g = closure_graph_of(in program, in ctx.names, x);
+                if g >= program.fn_count() {
+                    continue;
+                }
+                let params = program.op(program.function(g).ha);
+                let ty = default_type(inout ctx.types, i.ty);
+                let node = ctx.types.node(ty);
+                if node.kind == TyKind::Fn && widen_u64(node.n) <= params {
+                    grow_set(
+                        inout rows,
+                        widen_u64(program.function(g).name),
+                        inc(wrapping_sub(params, widen_u64(node.n)))
+                    );
+                }
+            }
+        }
+    }
     rows
+}
+
+// The number of parameters of the closure graph named `name` that are its
+// captures, or NONE64, by an `inline_rows` table.
+pub fn closure_captured_in(in rows: ChunkSeq[u64], name: u32) -> u64 {
+    let found = at(in rows, widen_u64(name));
+    if found == 0 {
+        NONE64
+    } else {
+        wrapping_sub(found, 1)
+    }
 }
 
 // The function index of the graph a call to `name` inlines (#5717), or

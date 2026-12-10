@@ -442,6 +442,8 @@ struct CallSite<'a> {
     inst: &'a crate::ir::Instruction,
     bound: Vec<Option<String>>,
     target: Option<String>,
+    /// The function values a closure target's captures bind (#6716).
+    captures: FunctionEnv,
 }
 /// The kind `ir::nested_name` gives the graph of a closure's body, and the
 /// prefix of that graph's name.
@@ -453,10 +455,29 @@ const CLOSURE_GRAPH_PREFIX: &str = "$closure_";
 /// its call bound (`env`).
 fn static_function(
     world: &World,
+    program: &crate::ir::Program,
     f: &crate::ir::FunctionIr,
     env: &FunctionEnv,
     v: crate::ir::ValueId,
 ) -> Option<String> {
+    static_target(world, program, f, env, v).map(|t| t.name)
+}
+/// A static function value and, for a closure literal, the function values
+/// its captures bind (#6716): the creator's `env` entries it names, so a call
+/// of a captured function value inside the closure's graph is a site too.
+/// Depth one: a closure that reaches the call as a function-value parameter
+/// binds none (its own creator is not followed).
+struct StaticTarget {
+    name: String,
+    captures: FunctionEnv,
+}
+fn static_target(
+    world: &World,
+    program: &crate::ir::Program,
+    f: &crate::ir::FunctionIr,
+    env: &FunctionEnv,
+    v: crate::ir::ValueId,
+) -> Option<StaticTarget> {
     let inst = f
         .blocks
         .iter()
@@ -465,9 +486,45 @@ fn static_function(
     // A closure literal is its own target, named by the graph of its body
     // (#5717): the walk makes it a tag and expands that graph at each call.
     if let crate::ir::Op::Closure { expr, .. } = &inst.op
-        && let ExprKind::Closure { body, .. } = &expr.kind
+        && let ExprKind::Closure { params, body, .. } = &expr.kind
     {
-        return Some(crate::ir::nested_name(CLOSURE_GRAPH_KIND, &body.span));
+        let mut free = crate::check::free_names(body);
+        for p in params {
+            free.remove(&p.name);
+        }
+        return Some(StaticTarget {
+            name: crate::ir::nested_name(CLOSURE_GRAPH_KIND, &body.span),
+            captures: env
+                .iter()
+                .filter(|(name, _)| free.contains(*name))
+                .map(|(name, function)| (name.clone(), function.clone()))
+                .collect(),
+        });
+    }
+    // The closure an inlined call returns (#6716): what the callee's graph
+    // returns, its function parameters bound by the call's arguments.
+    if let crate::ir::Op::Call {
+        callee,
+        args,
+        capability: None,
+        ..
+    } = &inst.op
+    {
+        let source = world.functions.get(callee)?;
+        if !inline_expanded(world, source) || !matches!(source.result, Type::Function { .. }) {
+            return None;
+        }
+        let graph = program.functions.get(callee)?;
+        let mut inner = FunctionEnv::new();
+        for (p, a) in source.params.iter().zip(args) {
+            if matches!(p.ty, Type::Function { .. })
+                && let Some(function) = static_function(world, program, f, env, a.value)
+            {
+                inner.insert(p.name.clone(), function);
+            }
+        }
+        let returned = returned_value(graph)?;
+        return static_target(world, program, graph, &inner, returned);
     }
     let crate::ir::Op::Read { root, path, .. } = &inst.op else {
         return None;
@@ -476,12 +533,15 @@ fn static_function(
         return None;
     }
     if let Some(function) = env.get(root) {
-        return Some(function.clone());
+        return Some(StaticTarget {
+            name: function.clone(),
+            captures: FunctionEnv::new(),
+        });
     }
     // A local bound once to a function value is that function (#6716): its
     // tag is the one `let` defined, and nothing assigns it again.
     if let Some(bound) = bound_once(f, root) {
-        return static_function(world, f, env, bound);
+        return static_target(world, program, f, env, bound);
     }
     (world
         .functions
@@ -489,7 +549,23 @@ fn static_function(
         .is_some_and(|g| g.generics.is_empty())
         && !f.locals.contains_key(root)
         && f.params.iter().all(|p| &p.name != root))
-    .then(|| root.clone())
+    .then(|| StaticTarget {
+        name: root.clone(),
+        captures: FunctionEnv::new(),
+    })
+}
+/// The value graph `f` returns when it has one `return` (a function whose
+/// body is one expression has one).
+fn returned_value(f: &crate::ir::FunctionIr) -> Option<crate::ir::ValueId> {
+    let mut returned = None;
+    for block in &f.blocks {
+        if let crate::ir::Terminator::Return(v) = &block.terminator
+            && returned.replace(*v).is_some()
+        {
+            return None;
+        }
+    }
+    returned
 }
 /// The value the one `let` of local `name` in graph `f` binds, or `None` when
 /// the graph binds it any other way or more than once, or assigns it.
@@ -520,6 +596,7 @@ fn bound_once(f: &crate::ir::FunctionIr, name: &str) -> Option<crate::ir::ValueI
 /// callee statically is one top-level function.
 fn call_site<'a>(
     world: &World,
+    program: &crate::ir::Program,
     f: &crate::ir::FunctionIr,
     env: &FunctionEnv,
     inst: &'a crate::ir::Instruction,
@@ -529,19 +606,21 @@ fn call_site<'a>(
             inst,
             bound: args
                 .iter()
-                .map(|a| static_function(world, f, env, a.value))
+                .map(|a| static_function(world, program, f, env, a.value))
                 .collect(),
             target: None,
+            captures: FunctionEnv::new(),
         }),
         crate::ir::Op::Indirect { callee, args } => {
-            let target = static_function(world, f, env, *callee)?;
+            let target = static_target(world, program, f, env, *callee)?;
             Some(CallSite {
                 inst,
                 bound: args
                     .iter()
-                    .map(|a| static_function(world, f, env, a.value))
+                    .map(|a| static_function(world, program, f, env, a.value))
                     .collect(),
-                target: Some(target),
+                target: Some(target.name),
+                captures: target.captures,
             })
         }
         _ => None,
@@ -569,7 +648,7 @@ fn nested_calls<'a>(
         // calls of the closure it expands, where `graph_calls` lists one in a
         // nested graph.
         if matches!(inst.op, crate::ir::Op::Indirect { .. })
-            && let Some(site) = call_site(world, f, &env, inst)
+            && let Some(site) = call_site(world, program, f, &env, inst)
         {
             let closure = site
                 .target
@@ -584,19 +663,10 @@ fn nested_calls<'a>(
                     vars: vars.clone(),
                 },
             );
+            let captures = site.captures.clone();
             out.push(site);
             if let Some(g) = closure {
-                graph_calls(
-                    world,
-                    program,
-                    g,
-                    1,
-                    true,
-                    &FunctionEnv::new(),
-                    vars,
-                    out,
-                    owners,
-                );
+                graph_calls(world, program, g, 1, true, &captures, vars, out, owners);
             }
         }
     }
@@ -885,7 +955,7 @@ fn inline_calls<'a>(
         let mut inner = FunctionEnv::new();
         for (p, a) in source.params.iter().zip(args) {
             if matches!(p.ty, Type::Function { .. })
-                && let Some(function) = static_function(world, f, env, a.value)
+                && let Some(function) = static_function(world, program, f, env, a.value)
             {
                 inner.insert(p.name.clone(), function);
             }
@@ -971,7 +1041,7 @@ fn graph_calls<'a>(
     owners: &mut NestedOwners<'a>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
-        if let Some(site) = call_site(world, f, env, inst) {
+        if let Some(site) = call_site(world, program, f, env, inst) {
             owners.insert(
                 std::ptr::from_ref(inst),
                 NestedOwner {
@@ -985,10 +1055,11 @@ fn graph_calls<'a>(
                 .as_deref()
                 .filter(|t| t.starts_with(CLOSURE_GRAPH_PREFIX))
                 .and_then(|t| program.functions.get(t));
+            let captures = site.captures.clone();
             out.push(site);
             inline_calls(world, program, f, inst, depth, env, vars, out, owners);
             // An indirect call of a closure literal expands the closure's
-            // graph, which binds none of this graph's functions
+            // graph, which binds the functions its captures were bound to
             // (`closure_call_word`'s graph).
             if let Some(g) = closure
                 && depth < MAX_INLINE_DEPTH
@@ -999,7 +1070,7 @@ fn graph_calls<'a>(
                     g,
                     depth + 1,
                     true,
-                    &FunctionEnv::new(),
+                    &captures,
                     vars,
                     out,
                     owners,
@@ -1303,12 +1374,14 @@ fn inline_fail_row(world: &World, f: &Function) -> bool {
 /// parameter to a tag, so the body hook lists its calls as it does an
 /// [`inline_fail_row`] callee's (#5717).
 fn inline_function_param(world: &World, f: &Function) -> bool {
+    let returns_function = matches!(f.result, Type::Function { .. });
     f.effects.instances.is_empty()
         && f.effects.tail.is_none()
-        && f.params
-            .iter()
-            .any(|p| matches!(p.ty, Type::Function { .. }))
-        && !contains_function(world, &f.result)
+        && (returns_function
+            || f.params
+                .iter()
+                .any(|p| matches!(p.ty, Type::Function { .. })))
+        && (returns_function || !contains_function(world, &f.result))
 }
 /// Whether the Rust walk expands a call to `f` in its caller in a shape the
 /// body hook plans (`INLINE_CALL`, #5717).
@@ -4976,8 +5049,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         let g = self.program.functions.get(graph)?;
         let captured = g.params.len().checked_sub(args.len())?;
         let scalar = |t: &Type| self.scalar_word_type(&substitute(t, &self.generic_vars));
+        // A capture may be a function value: its tag is a word (#6716).
+        let capture = |t: &Type| matches!(t, Type::Function { .. }) || scalar(t);
         (scalar(&g.result)
-            && g.params[..captured].iter().all(|p| scalar(&p.ty))
+            && g.params[..captured].iter().all(|p| capture(&p.ty))
             && g.params[captured..]
                 .iter()
                 .zip(args)
@@ -5051,16 +5126,18 @@ impl<M: Module> Codegen<'_, '_, M> {
         // A function value taken `in` that the caller names statically is
         // bound to its tag (`function_tag`).
         let function_in = |p: &Param, a: &crate::ir::Argument, k: usize| {
-            p.pass == Pass::In
-                && a.pass == Pass::In
+            p.pass == a.pass
+                && matches!(p.pass, Pass::In | Pass::Sink)
                 && matches!(p.ty, Type::Function { .. })
                 && bound.get(k).is_some_and(Option::is_some)
         };
+        // A function that returns a closure (#6716): its result is the tag.
         (specialized_function(self.world, &f)
-            && scalar_type(&f.result)
+            && (scalar_type(&f.result) || matches!(f.result, Type::Function { .. }))
             && args.len() == f.params.len()
             && f.params.iter().zip(args).enumerate().all(|(k, (p, a))| {
                 (p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty))
+                    || (p.pass == Pass::Sink && a.pass == Pass::Sink && scalar_type(&p.ty))
                     || lent_slice(a, p)
                     || viewed_slice(a, p)
                     || function_in(p, a, k)
@@ -5462,7 +5539,10 @@ impl<M: Module> Codegen<'_, '_, M> {
             .iter()
             .flat_map(|b| &b.instructions)
             .filter(|inst| matches!(inst.op, crate::ir::Op::Call { .. }))
-            .map(|inst| call_site(self.world, body, &no_env, inst).expect("a call is a call site"))
+            .map(|inst| {
+                call_site(self.world, self.program, body, &no_env, inst)
+                    .expect("a call is a call site")
+            })
             .collect::<Vec<_>>();
         let own = graph_ops.len();
         let mut owners = NestedOwners::new();

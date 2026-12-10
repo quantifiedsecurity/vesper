@@ -27,7 +27,7 @@ use super::views::{graph_views};
 use super::body::{
     CALL_ARGS, CALL_ARG_WORDS, FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, PASS_IN,
     PASS_SINK, OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set,
-    inline_site_in
+    closure_captured_in, inline_callee_in, inline_site_in
 };
 use super::fields::{NODE_STR};
 use super::refusals::{
@@ -513,7 +513,7 @@ impl Gen {
             for ii in 0..row.ic {
                 let x = add(row.i0, ii);
                 let op = self.program.inst(x).op;
-                if is_site(in self.program, fi, in env, x) {
+                if is_site(in self.program, in self.inline_by_name, fi, in env, x) {
                     n = inc(n);
                     n = add(n, self.inline_call_count(fi, x, depth, in env));
                 } else if op == Op::Handle {
@@ -540,6 +540,23 @@ impl Gen {
         n
     }
 
+    // Whether local `name` of type `t` is a function value that keeps a home
+    // of its own: a local that is no parameter, or a parameter of the header
+    // `h` taken `sink` (`register_locals` and `in_param_registers` keep only
+    // `in` parameters in registers, #6716).
+    fn function_home(inout self, in h: Header, name: u64, t: u32) -> bool {
+        let def = default_type(inout self.ctx.types, t);
+        if self.ctx.types.node(def).kind != TyKind::Fn {
+            return false;
+        }
+        for k in 0..h.params.len() {
+            if u64_at(in h.params, k) == name {
+                return u64_at(in h.ppass, k) == PASS_SINK;
+            }
+        }
+        true
+    }
+
     // The calls of the graph the call `x` inlines (0 for any other call):
     // the request lists them after the call, `INLINE_DEPTH` levels deep as
     // the walk inlines them.
@@ -547,8 +564,8 @@ impl Gen {
         let callee = self.inline_site(x);
         if callee == NONE64 && self.program.inst(x).op == Op::Indirect && depth < INLINE_DEPTH {
             // The calls of the closure an indirect call expands
-            // (`native::graph_calls`), under no bound functions.
-            let target = site_target(in self.program, fi, in env, x);
+            // (`native::graph_calls`), under the functions its captures bind.
+            let target = site_target(in self.program, in self.inline_by_name, fi, in env, x);
             if target < CLOSURE_TARGET {
                 return 0;
             }
@@ -557,13 +574,20 @@ impl Gen {
                 in self.ctx.names,
                 wrapping_sub(target, inc(CLOSURE_TARGET))
             );
-            let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            return self.graph_call_count_at(closure, inc(depth), in none);
+            let captures = site_captures(
+                in self.program,
+                in self.ctx.names,
+                in self.inline_by_name,
+                fi,
+                in env,
+                x
+            );
+            return self.graph_call_count_at(closure, inc(depth), in captures);
         }
         if callee == NONE64 || depth >= INLINE_DEPTH {
             return 0;
         }
-        let inner = inner_env(in self.program, fi, in env, x, callee);
+        let inner = inner_env(in self.program, in self.inline_by_name, fi, in env, x, callee);
         self.graph_call_count_at(callee, inc(depth), in inner)
     }
 
@@ -624,7 +648,8 @@ impl Gen {
                     n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
                 } else if split
                     && op == Op::Indirect
-                    && site_target(in self.program, fi, in self.fn_env, x) != 0
+                    && site_target(in self.program, in self.inline_by_name, fi, in self.fn_env, x)
+                        != 0
                 {
                     // An indirect call of a known function in the body's own
                     // graph is listed with its nested calls (#6716).
@@ -632,7 +657,9 @@ impl Gen {
                     n = inc(n);
                     grow_set(inout s.bases, off, n);
                     n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
-                } else if !split && is_site(in self.program, fi, in self.fn_env, x) {
+                } else if !split
+                    && is_site(in self.program, in self.inline_by_name, fi, in self.fn_env, x)
+                {
                     grow_set(inout s.calls, off, n);
                     n = inc(n);
                     grow_set(inout s.bases, off, n);
@@ -853,9 +880,11 @@ impl Gen {
             o.push(lane);
             // A local a handler of this graph names, or one lent to a
             // call that may leave (`body_homed`), keeps its slot.
+            // A function value keeps a home unless it is an `in` parameter.
             let regs = if self.body_register(t)
                 && !homed_has(in handler_homes, name)
                 && !homed_has(in homed, name)
+                && !self.function_home(in h, name, t)
             {
                 NESTED_REGISTER
             } else {
@@ -1725,10 +1754,32 @@ pub fn bound_once(in program: Program, f: FnRow, name: u64) -> u64 {
     found
 }
 
+// The value graph `f` returns when it has one `return`, else NONE64
+// (`native::returned_value`).
+fn returned_value(in program: Program, f: FnRow) -> u64 {
+    let mut returned = NONE64;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        if row.term == Term::Return {
+            if returned != NONE64 {
+                return NONE64;
+            }
+            returned = program.op(row.ta);
+        }
+    }
+    returned
+}
+
 // `native::static_function`: the name + 1 of the function value `v` of graph
 // `fi` statically is, else 0: a read of a name `env` binds, or of a
 // generic-free top-level function that no local or parameter shadows.
-pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v: u64) -> u64 {
+pub fn static_function_in(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    v: u64
+) -> u64 {
     let f = program.function(fi);
     for bi in 0..f.bc {
         let row = program.block(add(f.b0, bi));
@@ -1739,6 +1790,20 @@ pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v
             }
             if i.op == Op::Closure {
                 return add(CLOSURE_TARGET, inc(add(row.i0, ii)));
+            }
+            // The closure an inlined call returns (#6716): what the callee's
+            // graph returns, its function parameters bound by the call.
+            if i.op == Op::Call {
+                let callee = inline_callee_in(in inline, n32(program.op(i.a)));
+                if callee == NONE64 {
+                    return 0;
+                }
+                let returned = returned_value(in program, program.function(callee));
+                if returned == NONE64 {
+                    return 0;
+                }
+                let inner = inner_env(in program, in inline, fi, in env, add(row.i0, ii), callee);
+                return static_function_in(in program, in inline, callee, in inner, returned);
             }
             if i.op != Op::Read || program.path(program.op(inc(i.a))).n != 0 {
                 return 0;
@@ -1752,7 +1817,7 @@ pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v
             // (#6716): the value its one `let` binds.
             let once = bound_once(in program, f, root);
             if once != NONE64 {
-                return static_function_in(in program, fi, in env, once);
+                return static_function_in(in program, in inline, fi, in env, once);
             }
             let target = function_named(in program, root);
             if target == 0
@@ -1765,6 +1830,100 @@ pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v
         }
     }
     0
+}
+
+// The function values the captures of the closure `v` of graph `fi` statically
+// is bind (`native::StaticTarget::captures`): the pairs of `env` that name one
+// of the closure graph's captured parameters, empty for any other value. The
+// closure's creator is not followed past one function-value parameter.
+pub fn static_captures_in(
+    in program: Program,
+    in names: Names,
+    in inline: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    v: u64
+) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let f = program.function(fi);
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for ii in 0..row.ic {
+            let i = program.inst(add(row.i0, ii));
+            if widen_u64(i.dest) != v {
+                continue;
+            }
+            if i.op == Op::Closure {
+                let g = closure_graph_of(in program, in names, add(row.i0, ii));
+                if g == NO_GRAPH || g >= program.fn_count() {
+                    return found;
+                }
+                let captured = closure_captured_in(in inline, program.function(g).name);
+                if captured == NONE64 {
+                    return found;
+                }
+                for k in 0..captured {
+                    let name = graph_param_name(in program, program.function(g), k);
+                    let bound = env_lookup(in env, name);
+                    if bound != 0 {
+                        found.push(name);
+                        found.push(bound);
+                    }
+                }
+                return found;
+            }
+            if i.op == Op::Call {
+                let callee = inline_callee_in(in inline, n32(program.op(i.a)));
+                if callee == NONE64 {
+                    return found;
+                }
+                let returned = returned_value(in program, program.function(callee));
+                if returned == NONE64 {
+                    return found;
+                }
+                let inner = inner_env(in program, in inline, fi, in env, add(row.i0, ii), callee);
+                return static_captures_in(
+                    in program,
+                    in names,
+                    in inline,
+                    callee,
+                    in inner,
+                    returned
+                );
+            }
+            if i.op != Op::Read || program.path(program.op(inc(i.a))).n != 0 {
+                return found;
+            }
+            let root = program.op(i.a);
+            if env_lookup(in env, root) != 0 {
+                return found;
+            }
+            let once = bound_once(in program, f, root);
+            if once != NONE64 {
+                return static_captures_in(in program, in names, in inline, fi, in env, once);
+            }
+            return found;
+        }
+    }
+    found
+}
+
+// The function values the captures of the closure the indirect call `x` of
+// graph `fi` expands bind (`native::CallSite::captures`).
+pub fn site_captures(
+    in program: Program,
+    in names: Names,
+    in inline: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64
+) -> ChunkSeq[u64] {
+    let i = program.inst(x);
+    if i.op != Op::Indirect {
+        let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        return none;
+    }
+    static_captures_in(in program, in names, in inline, fi, in env, program.op(i.a))
 }
 
 // The decimal number in `text` from `at`, ending at the first other byte;
@@ -1818,12 +1977,25 @@ fn call_arg_value(in program: Program, a: u64, k: u64) -> u64 {
 }
 
 // `native::CallSite::bound` of the call at instruction `x` of graph `fi`.
-fn site_bound(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> u64 {
+fn site_bound(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64
+) -> u64 {
     let i = program.inst(x);
     let mut mask: u64 = 0;
     for k in 0..program.op(inc(i.a)) {
         if k < BOUND_BITS
-            && static_function_in(in program, fi, in env, call_arg_value(in program, i.a, k)) != 0
+            && static_function_in(
+                in program,
+                in inline,
+                fi,
+                in env,
+                call_arg_value(in program, i.a, k)
+            )
+                != 0
         {
             mask = mask | wrapping_shl_u64(1, n32(k));
         }
@@ -1833,19 +2005,31 @@ fn site_bound(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> u6
 
 // `native::call_site`'s target of instruction `x` of graph `fi`: the name
 // + 1 of the function an `Op::Indirect` statically calls, else 0.
-pub fn site_target(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> u64 {
+pub fn site_target(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64
+) -> u64 {
     let i = program.inst(x);
     if i.op != Op::Indirect {
         return 0;
     }
-    static_function_in(in program, fi, in env, program.op(i.a))
+    static_function_in(in program, in inline, fi, in env, program.op(i.a))
 }
 
 // Whether instruction `x` of graph `fi` is a call the request lists in a
 // nested graph: an `Op::Call`, or an `Op::Indirect` of a known function.
-fn is_site(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> bool {
+fn is_site(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64
+) -> bool {
     let op = program.inst(x).op;
-    op == Op::Call || (op == Op::Indirect && site_target(in program, fi, in env, x) != 0)
+    op == Op::Call || (op == Op::Indirect && site_target(in program, in inline, fi, in env, x) != 0)
 }
 
 // The function parameters of the graph the call `x` of graph `fi` inlines
@@ -1853,6 +2037,7 @@ fn is_site(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> bool 
 // (`native::inline_calls`).
 pub fn inner_env(
     in program: Program,
+    in inline: ChunkSeq[u64],
     fi: u64,
     in env: ChunkSeq[u64],
     x: u64,
@@ -1862,7 +2047,13 @@ pub fn inner_env(
     let c = program.function(callee);
     let i = program.inst(x);
     for k in 0..program.op(inc(i.a)) {
-        let bound = static_function_in(in program, fi, in env, call_arg_value(in program, i.a, k));
+        let bound = static_function_in(
+            in program,
+            in inline,
+            fi,
+            in env,
+            call_arg_value(in program, i.a, k)
+        );
         if bound != 0 {
             inner.push(graph_param_name(in program, c, k));
             inner.push(bound);
@@ -1897,12 +2088,12 @@ fn graph_call_insts(
         for ii in 0..row.ic {
             let x = add(row.i0, ii);
             let op = program.inst(x).op;
-            if is_site(in program, fi, in env, x) {
+            if is_site(in program, in inline, fi, in env, x) {
                 let at = r#out.len() / NESTED_SITE_WORDS;
-                let target = site_target(in program, fi, in env, x);
+                let target = site_target(in program, in inline, fi, in env, x);
                 r#out.push(x);
                 r#out.push(target);
-                r#out.push(site_bound(in program, fi, in env, x));
+                r#out.push(site_bound(in program, in inline, fi, in env, x));
                 r#out.push(parent);
                 inline_call_insts(
                     in program,
@@ -1917,14 +2108,15 @@ fn graph_call_insts(
                     inout r#out
                 );
                 // The calls of the closure an indirect call expands
-                // (`native::graph_calls`), under no bound functions.
+                // (`native::graph_calls`), under the functions its captures
+                // bind.
                 if target >= CLOSURE_TARGET && depth < INLINE_DEPTH {
                     let closure = closure_graph_of(
                         in program,
                         in names,
                         wrapping_sub(target, inc(CLOSURE_TARGET))
                     );
-                    let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    let captures = site_captures(in program, in names, in inline, fi, in env, x);
                     graph_call_insts(
                         in program,
                         in names,
@@ -1932,7 +2124,7 @@ fn graph_call_insts(
                         in inline,
                         closure,
                         inc(depth),
-                        in none,
+                        in captures,
                         inc(at),
                         inout r#out
                     );
@@ -1975,7 +2167,7 @@ fn inline_call_insts(
     if callee == NONE64 || depth >= INLINE_DEPTH {
         return;
     }
-    let inner = inner_env(in program, fi, in env, x, callee);
+    let inner = inner_env(in program, in inline, fi, in env, x, callee);
     graph_call_insts(
         in program,
         in names,
@@ -2092,14 +2284,16 @@ pub fn nested_call_insts(
                     NESTED_PARENT_OWN | x,
                     inout r#out
                 );
-            } else if op == Op::Indirect && site_target(in program, fi, in none, x) != 0 {
+            } else if op == Op::Indirect
+                && site_target(in program, in inline, fi, in none, x) != 0
+            {
                 // An indirect call of a known function in the body's own graph
                 // (#6716): a site, then the calls of the closure it expands.
                 let at = r#out.len() / NESTED_SITE_WORDS;
-                let target = site_target(in program, fi, in none, x);
+                let target = site_target(in program, in inline, fi, in none, x);
                 r#out.push(x);
                 r#out.push(target);
-                r#out.push(site_bound(in program, fi, in none, x));
+                r#out.push(site_bound(in program, in inline, fi, in none, x));
                 r#out.push(0);
                 if target >= CLOSURE_TARGET {
                     let closure = closure_graph_of(
@@ -2107,6 +2301,7 @@ pub fn nested_call_insts(
                         in names,
                         wrapping_sub(target, inc(CLOSURE_TARGET))
                     );
+                    let captures = site_captures(in program, in names, in inline, fi, in none, x);
                     graph_call_insts(
                         in program,
                         in names,
@@ -2114,7 +2309,7 @@ pub fn nested_call_insts(
                         in inline,
                         closure,
                         1,
-                        in none,
+                        in captures,
                         inc(at),
                         inout r#out
                     );
