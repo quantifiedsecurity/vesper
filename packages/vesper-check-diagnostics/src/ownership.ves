@@ -1075,6 +1075,29 @@ fn copy_place(inout ck: Ck, e: u32) -> bool {
     mode_at(inout ck, ty, ck.ex(e).start) == TyMode::Copy
 }
 
+// Whether the write `wr` (an `inout` method call on a field place) conflicts
+// with the borrow of the match scrutinee place `scrutinee`. A place of a copy
+// type is read out, not borrowed (`borrowed_scrutinee`); a write of another
+// field path of the same binding does not touch the borrowed one.
+fn match_borrows_write(inout ck: Ck, scrutinee: u32, wr: Write) -> bool {
+    if copy_place(inout ck, scrutinee) || place_root(in ck, scrutinee) != wr.root {
+        return false;
+    }
+    let mut held: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    field_chain(in ck, scrutinee, inout held);
+    for i in 0..ck.exs.len() {
+        let x = ck.ex(wrapping_u32(i));
+        if x.kind == E_CALL && x.start == wr.start && x.end == wr.end {
+            let callee = ck.ex(x.x);
+            if callee.kind == E_FIELD {
+                field_chain(in ck, callee.x, inout written);
+            }
+        }
+    }
+    held.len() == 0 || written.len() == 0 || paths_overlap(in held, in written)
+}
+
 // Whether the argument `arg` of a method call on the field place `receiver_id`
 // (`self.durable.m(self.visible[a..b])`) is a field place, or an interval view
 // of one, of the same binding whose path is disjoint from the receiver's, with
@@ -1905,6 +1928,18 @@ fn names_binding(in ck: Ck, root: u32, site: u64, start: u64, end: u64, moved: E
     false
 }
 
+// Whether the binding `name` introduced at `site` is a parameter, not a local
+// that shadows one of the same name.
+fn is_param_site(in ck: Ck, name: u32, site: u64) -> bool {
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.name == name && p.start == site {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether moving the place `e` (rooted at `root`) may be an error: a move
 // through a borrowed parameter (unless `matched`, a match scrutinee), a
 // later access of the binding in its function, an earlier one in a call
@@ -1923,8 +1958,15 @@ fn move_conflicts(
         return false;
     }
     let moved = ck.ex(e);
+    let lent = borrowed_param(inout ck, in user, in spans, moved.start, root, true, false);
+    // A match on a place of a borrowed parameter borrows it
+    // (`borrowed_scrutinee`): the scrutinee moves nothing, and the arms' writes
+    // are the enclosing match's loan.
+    if matched && lent && is_param_site(in ck, root, root_site(in ck, e)) {
+        return false;
+    }
     if !matched
-        && (borrowed_param(inout ck, in user, in spans, moved.start, root, true, false)
+        && (lent
             || arm_binder_borrowed(
                 inout ck,
                 in user,
@@ -2737,7 +2779,6 @@ pub fn maybe_ownership_error(
             inout found,
             inout reported
         ) {
-            let dex = ck.ex(e);
             return OWNERSHIP_CALL;
         }
     }
@@ -2902,12 +2943,7 @@ pub fn maybe_ownership_error(
                 }
                 scrutinee = ck.ex(s.x).x;
             }
-            // A place of a copy type is read out, not borrowed
-            // (`borrowed_scrutinee`): the arms may write it.
-            if copy_place(inout ck, scrutinee) {
-                continue;
-            }
-            if place_root(in ck, scrutinee) == wr.root {
+            if match_borrows_write(inout ck, scrutinee, wr) {
                 return OWNERSHIP_MATCH;
             }
         }
