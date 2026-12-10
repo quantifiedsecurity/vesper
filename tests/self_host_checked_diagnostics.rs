@@ -8619,3 +8619,36 @@ fn arm_binding_moves_answer_e0305() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+/// Sources whose handler clause holds a `return` core typing refuses (E0213),
+/// beside captures E0404 also reports.
+const CLAUSE_RETURN_SOURCES: &[&str] = &[
+    include_str!("fixtures/loops/reject/return_in_clause.ves"),
+    "effect Ask { fn ask() -> i64; }
+fn main(in v: Slice[u64]) -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return value => value,
+        ask(resume) => { let n = v.len(); return 3; },
+    }
+}",
+    "effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    let k = 7;
+    handle Ask in { Ask::ask() } with {
+        return value => value,
+        ask(resume) => { return k; },
+    }
+}",
+];
+
+#[test]
+fn returns_refused_in_clauses_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in CLAUSE_RETURN_SOURCES.iter().enumerate() {
+        tally.compare(&format!("clause return {i}"), source);
+    }
+    tally.report("clause return sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}

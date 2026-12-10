@@ -852,6 +852,27 @@ fn exhaust_report(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64
     exhaust_rows(inout ck, inout st, from, start, end, true);
 }
 
+// Whether core typing refused the `return` at `start` inside a handler clause.
+fn clause_return(in ck: Ck, start: u64) -> bool {
+    for i in 0..ck.clause_returns.len() {
+        if ck.clause_returns.try_get(i).unwrap_or(NONE64) == start {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether core typing refused a `return` between `start` and `end`.
+fn clause_refuses_return(in ck: Ck, start: u64, end: u64) -> bool {
+    for i in 0..ck.clause_returns.len() {
+        let at = ck.clause_returns.try_get(i).unwrap_or(NONE64);
+        if at >= start && at < end {
+            return true;
+        }
+    }
+    false
+}
+
 // A `return`, `break` or `continue` consumes nothing: it reports each owed
 // binding from `from` on but leaves it owed, so the end of its block reports
 // it again, as Rust does.
@@ -2507,6 +2528,9 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
         },
     };
     let body = ck.ex(cl.body);
+    // A refused `return` (E0213) goes on to the clause's other rows, which
+    // include E0404 for any capture that is not a known copy.
+    let refused = clause_refuses_return(in ck, body.start, body.end);
     // A clause may capture only copy values (E0404).
     for i in 0..st.binds.len() {
         let b = bound_at(in st, i);
@@ -2519,7 +2543,7 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
         }
         // Stateful clauses can snapshot a known copy. Inout borrows and
         // bindings whose ownership or type is unknown still need E0404.
-        if (b.lin != LIN_NO || (ex.z != NONE32 && !b.capture_copy))
+        if (b.lin != LIN_NO || ((ex.z != NONE32 || refused) && !b.capture_copy))
             && !own_name
             && names_inside(in ck, b.name, body.start, body.end)
         {
@@ -2744,6 +2768,14 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         match_expr(inout ck, inout st, ex);
     } else if k == E_RETURN {
         if st.args != 0 {
+            // A `return` core typing refused in a handler clause (E0213)
+            // leaves nothing behind: only its operand is read.
+            if clause_return(in ck, ex.start) {
+                if ex.y != 0 {
+                    walk(inout ck, inout st, ex.x, true);
+                }
+                return;
+            }
             st.ok = false;
             return;
         }
