@@ -29,6 +29,7 @@ mod goldens;
 mod support;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::cli::Answer;
@@ -512,6 +513,17 @@ const FAMILY_FORGE_INPUTS: &str = "helper-forge-inputs";
 const FAMILY_DOC_JSON_INPUTS: &str = "helper-doc-json";
 const FAMILY_TEE: &str = "helper-tee";
 const FAMILY_VERIFIED: &str = "helper-verified";
+/// The bootstrap's switch for the verified executable's result protocol
+/// (#6898): the Rust-free `vesper` honours it, the Rust CLI ignores it.
+const VERIFIED_PROTOCOL_VARIABLE: &str = "VESPER_VERIFIED_PROTOCOL";
+const VERIFIED_PROTOCOL_WORDS: &str = "words";
+/// A program whose result does not fit an exit status, and that result.
+const WORDS_PROGRAM: &str = "fn main() -> i64 { 123456789012 }\n";
+const WORDS_RESULT: i64 = 123_456_789_012;
+/// An exit status keeps one byte of a result.
+const EXIT_STATUS_MASK: i64 = 0xff;
+/// The mode of an executable file (`0o755`).
+const EXECUTABLE_MODE: u32 = 0o755;
 const FAMILY_CALL_MODES: &str = "helper-call-modes";
 const FAMILY_TOOL_FACTS: &str = "helper-tool-facts";
 /// The `chroma` cases whose facts hold a budget fallback (rows with no
@@ -1653,6 +1665,61 @@ fn check_verified_programs(judge: &mut Judge) {
     );
 }
 
+/// With `VESPER_VERIFIED_PROTOCOL=words` the verified executable writes its
+/// result's eight little-endian bytes to standard output; without it the
+/// result is the exit status (its low byte) and nothing is written.
+fn check_verified_words(judge: &mut Judge) {
+    let Some(cli) = judge.cli else {
+        return;
+    };
+    let dir = judge.dir;
+    let source = dir.join("words.ves");
+    let target = dir.join("words.out");
+    std::fs::write(&source, WORDS_PROGRAM).unwrap();
+    let args: Vec<String> = [
+        "vesper",
+        "build",
+        "words.ves",
+        "--codegen",
+        "verified",
+        "--target",
+        LIB_TARGET,
+        "-o",
+        "words.out",
+    ]
+    .iter()
+    .map(|word| word.to_string())
+    .collect();
+    for (env, expect_stdout) in [
+        (Vec::new(), Vec::new()),
+        (
+            vec![(VERIFIED_PROTOCOL_VARIABLE, VERIFIED_PROTOCOL_WORDS)],
+            WORDS_RESULT.to_le_bytes().to_vec(),
+        ),
+    ] {
+        let _ = std::fs::remove_file(&target);
+        let built = cli
+            .prepared
+            .answer_with_env(&args, dir, &env)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        assert_eq!(built.code, 0, "words build: {}", show(&built));
+        // `chmod` is unsupported under WASI, so the build leaves it unmarked.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(EXECUTABLE_MODE))
+            .expect("mark the executable");
+        let run = Command::new(&target).output().expect("run the executable");
+        assert_eq!(run.stdout, expect_stdout, "stdout with env {env:?}");
+        if env.is_empty() {
+            assert_eq!(
+                run.status.code(),
+                Some((WORDS_RESULT & EXIT_STATUS_MASK) as i32),
+                "exit status without the switch"
+            );
+        } else {
+            assert_eq!(run.status.code(), Some(0), "exit status with words");
+        }
+    }
+}
+
 #[test]
 fn distinguishes_refusals_from_source_diagnostics() {
     let answer = |stderr: &str| Answer {
@@ -2534,6 +2601,7 @@ fn run_helpers(judge: &mut Judge) {
     check_export_refusals(judge);
     check_tee_refusals(judge);
     check_verified_programs(judge);
+    check_verified_words(judge);
     check_call_modes(judge);
     check_forge_inputs(judge);
     check_doc_json(judge);

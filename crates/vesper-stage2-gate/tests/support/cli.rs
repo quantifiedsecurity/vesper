@@ -24,12 +24,25 @@ impl PreparedComponent {
     /// `.` and `/` preopened as itself, so relative and absolute paths both
     /// resolve as they do for a native process.
     pub fn answer(&self, args: &[String], cwd: &std::path::Path) -> Result<Answer, String> {
+        self.answer_with_env(args, cwd, &[])
+    }
+
+    /// `answer` with the environment variables `env` set (name, value).
+    pub fn answer_with_env(
+        &self,
+        args: &[String],
+        cwd: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> Result<Answer, String> {
         use wasmtime::component::Val;
         use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
         let stdout = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let stderr = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let mut b = wasmtime_wasi::WasiCtxBuilder::new();
         b.args(args);
+        for (name, value) in env {
+            b.env(name, value);
+        }
         b.stdout(stdout.clone());
         b.stderr(stderr.clone());
         for (host, guest) in [(cwd.to_path_buf(), "."), (PathBuf::from("/"), "/")] {
