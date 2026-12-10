@@ -4,7 +4,8 @@
 //! code among its diagnostics.
 //!
 //! The cases came from `tests/{dyn_trait,dyn_fn,dyn_box,dyn_effects,
-//! source_traits,source_models,bounded_generics}.rs`, whose `rejects(source,
+//! source_traits,source_models,bounded_generics,for_sequences,vector,
+//! vector_f32,vector_slice_io}.rs`, whose `rejects(source,
 //! code)` helper looked for the same code in the Rust checker's
 //! diagnostics. `@test(expect_error = ...)` checks one item in isolation, so
 //! it cannot state a whole-program rejection such as a missing conformance.
@@ -24,14 +25,18 @@ const FIXTURE_ROOT: &str = "tests/reject";
 
 /// Every family and the number of fixtures it holds. A lost file fails
 /// the count, as `converted.json` does for tests/vesper.
-const FAMILIES: [(&str, usize); 7] = [
+const FAMILIES: [(&str, usize); 11] = [
     ("bounded_generics", 18),
     ("dyn_box", 12),
     ("dyn_effects", 3),
     ("dyn_fn", 13),
     ("dyn_trait", 24),
+    ("for_sequences", 46),
     ("source_models", 4),
     ("source_traits", 31),
+    ("vector", 37),
+    ("vector_f32", 10),
+    ("vector_slice_io", 6),
 ];
 
 fn fixtures(family: &str) -> Vec<PathBuf> {
