@@ -310,6 +310,9 @@ fn spawn_worker(rt: &Arc<Runtime>, start_arg: i32) -> i32 {
     let spawned = std::thread::Builder::new()
         .stack_size(THREAD_STACK_BYTES)
         .spawn(move || {
+            // The builders a worker edits are parked by thread 0's next
+            // `vcl_builder_new`, not by a list of this thread's.
+            vesper_cranelift_sys::mark_worker_thread();
             let _ = run_thread(&rt2, tid, Entry::Worker { start_arg });
         });
     match spawned {

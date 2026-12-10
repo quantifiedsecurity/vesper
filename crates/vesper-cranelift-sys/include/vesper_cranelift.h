@@ -66,6 +66,8 @@ void vcl_data_func_addr(vcl_data *d, const vcl_module *m, uint32_t offset, uint3
 void vcl_data_data_addr(vcl_data *d, const vcl_module *m, uint32_t offset, uint32_t data, int64_t addend);
 vcl_builder *vcl_builder_new(const vcl_module *m, uint32_t sig);
 void vcl_builder_free(vcl_builder *b);
+uint64_t vcl_builder_into_address(vcl_builder *b);
+vcl_builder *vcl_builder_from_address(uint64_t address);
 uint64_t vcl_builder_error(const vcl_builder *b, uint8_t *out, size_t out_len);
 uint32_t vcl_import_function(vcl_builder *b, vcl_module *m, uint32_t func);
 uint32_t vcl_import_signature(vcl_builder *b, const vcl_module *m, uint32_t sig);

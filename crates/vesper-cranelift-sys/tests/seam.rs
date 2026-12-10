@@ -387,3 +387,42 @@ fn define_with_cold_helpers_matches_defining_each() {
         vcl_module_free(m);
     }
 }
+
+#[test]
+fn a_worker_thread_edits_a_builder_by_address_and_thread_zero_defines_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: handles from `build`, each consumed once; the worker is joined
+    // before thread zero touches the builder again.
+    unsafe {
+        let (m, func, b) = build();
+        let address = vcl_builder_into_address(b);
+        assert_ne!(address, 0);
+        let edited = std::thread::spawn(move || {
+            mark_worker_thread();
+            let b = vcl_builder_from_address(address);
+            let n = finalized_function(b).expect("finalized").dfg.num_blocks() as u64;
+            let script = [E_BLOCK, n, E_PLACE, n, n - 1, E_END];
+            assert_eq!(vcl_apply_edits(b, script.as_ptr(), script.len()), 0);
+            let undo = [clif_words::E_REMOVE_BLOCK, n, E_END];
+            assert_eq!(vcl_apply_edits(b, undo.as_ptr(), undo.len()), 0);
+            words(b, 0, 0)
+        })
+        .join()
+        .unwrap();
+        assert!(!edited.is_empty(), "the worker read the function's words");
+        let b = vcl_builder_from_address(address);
+        assert_eq!(b as u64, address);
+        // Another function starts: the worker's edited builder is parked,
+        // not left to a list of the worker's thread (which is gone).
+        let sig = vcl_sig_new(m, 0);
+        let next = vcl_builder_new(m, sig);
+        assert!(!next.is_null());
+        vcl_builder_free(next);
+        assert_eq!(vcl_define_function(m, func, b), 0);
+        let o = vcl_module_finish(m);
+        assert!(!o.is_null());
+        assert!(vcl_object_len(o) > 0);
+        vcl_object_free(o);
+        assert!(vcl_builder_from_address(0).is_null());
+    }
+}
