@@ -1,0 +1,411 @@
+// @vesper/audit-core: the dependency audit of `vesper audit` and the gate of
+// `vesper publish` (crates/vesper-tools/src/{audit,publish}.rs), in the stages
+// of @vesper/loom-audit's input readers: the snapshot, the advisory catalog,
+// the policy, then the audit itself. Each stage reads bytes the caller read
+// (so a caller keeps the order of its file reads and its errors) and leaves
+// the Display text of the library's error, which the caller prefixes with its
+// own label. The checks run in @vesper/loom-audit; the readers are seed_json
+// and lock_json of @vesper/loom-calculus and decode.ves, so the error texts
+// are serde_json's (see input.rs of crates/vesper-loom-audit).
+use @vesper/loom-audit::{A, audit, validate_catalog, validate_policy};
+use @vesper/loom-calculus::{validate_solution};
+use @vesper/loom-calculus::lock_json::{solution_from_json};
+use @vesper/loom-calculus::lock_words::{solution_words};
+use @vesper/loom-calculus::seed_json::{SeedDoc, SeedLimits, SNode, SKind, SEED_NONE, seed_parse};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use @vesper/tool-kit::hex_digit;
+use self::decode::{Dec, decode_catalog, decode_policy};
+use self::dom::{dom_json, member, node};
+use self::report::{Rep, catalog_json, error_json, limits_json, policy_json, report_json};
+use self::words::{
+    enc_from_solution, new_enc, put_catalog, put_head, put_licenses, put_policy, words,
+    MAX_INPUT_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_STRING_BYTES
+};
+
+// `Error`'s Display prefixes, by the lib's error kind.
+const KIND_INPUT: u64 = 0;
+const KIND_CATALOG: u64 = 1;
+const KIND_POLICY: u64 = 2;
+const KIND_SOLUTION: u64 = 3;
+const PREFIX_INPUT: Str = "invalid audit input: ";
+const PREFIX_CATALOG: Str = "invalid local advisory catalog: ";
+const PREFIX_POLICY: Str = "invalid audit policy: ";
+const PREFIX_LIMIT: Str = "audit budget exhausted: ";
+const SOLUTION_DIAGNOSTICS: Str = " validation diagnostic(s)";
+const SOLUTION_PREFIX: Str = "invalid Loom solution: ";
+const NIBBLE_SHIFT: u8 = 4;
+
+// The domains of the context digests.
+const DOMAIN_SOLUTION: Str = "vesper.loom.offline-audit/1 solution";
+const DOMAIN_CATALOG: Str = "vesper.loom.offline-audit/1 catalog";
+const DOMAIN_POLICY: Str = "vesper.loom.offline-audit/1 policy";
+const DOMAIN_LIMITS: Str = "vesper.loom.offline-audit/1 limits";
+
+// The audit's outcome words.
+pub const OUTCOME_CLEAN: u64 = 0;
+pub const OUTCOME_FINDINGS: u64 = 1;
+
+// What a file of an audit may hold.
+pub const AUDIT_INPUT_LIMIT: u64 = MAX_INPUT_BYTES;
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn limits() -> SeedLimits {
+    SeedLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_STRING_BYTES
+    }
+}
+
+// The text of an error without serde_json's ` at line L column C` suffix:
+// what `from_value` (which has no position) writes.
+fn strip_position(in text: Slice[u8]) -> u64 {
+    let marker = " at line ".as_bytes();
+    let mut cut = text.len();
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, marker.len()) > text.len() {
+            break;
+        }
+        let mut hit = true;
+        for k in 0..marker.len() {
+            let got = match text.try_get(wrapping_add(i, k)) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            let want = match marker.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            if got != want {
+                hit = false;
+                break;
+            }
+        }
+        if hit {
+            cut = i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    cut
+}
+
+// `Error`'s Display for the lib's error `kind` with text `dp[off..off+len]`.
+fn error_display(
+    kind: u64,
+    in dp: Slice[u8],
+    off: u64,
+    len: u64,
+    diagnostics: u64,
+    inout buf: ChunkSeq[u8]
+) {
+    if kind == KIND_SOLUTION {
+        put(inout buf, SOLUTION_PREFIX);
+        let mut n: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_decimal_text(inout n, diagnostics);
+        buf.extend(in n.as_slice());
+        put(inout buf, SOLUTION_DIAGNOSTICS);
+        return;
+    }
+    if kind == KIND_INPUT {
+        put(inout buf, PREFIX_INPUT);
+    } else if kind == KIND_CATALOG {
+        put(inout buf, PREFIX_CATALOG);
+    } else if kind == KIND_POLICY {
+        put(inout buf, PREFIX_POLICY);
+    } else {
+        put(inout buf, PREFIX_LIMIT);
+    }
+    buf.extend(in dp[off..wrapping_add(off, len)]);
+}
+
+fn push_decimal_text(inout o: ChunkSeq[u8], v: u64) {
+    if v >= 10 {
+        push_decimal_text(inout o, v / 10);
+    }
+    o.push(wrapping_u8(wrapping_add(v % 10, 48)));
+}
+
+// Word `i` of the lib's result.
+fn out_word(in a: A, i: u64) -> u64 {
+    match a.r#out.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+// `<prefix><text>`.
+fn prefixed(in prefix: Str, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut m = copy_of(prefix);
+    m.extend(in text);
+    m
+}
+
+// The first pass of the snapshot, the catalog or the policy: the tree. A
+// syntax or budget error is `Error::Input`'s Display text in `message`.
+fn parse_tree(in bytes: Slice[u8], inout message: ChunkSeq[u8]) -> Option[SeedDoc] {
+    let doc = seed_parse(in bytes, limits());
+    if !doc.ok {
+        put(inout message, PREFIX_INPUT);
+        message.extend(in doc.msg.as_slice());
+        return Option::None;
+    }
+    Option::Some(doc)
+}
+
+fn hex_of(in bytes: Slice[u8], inout o: ChunkSeq[u8]) {
+    for i in 0..bytes.len() {
+        let b = match bytes.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        o.push(hex_digit(b >> NIBBLE_SHIFT));
+        o.push(hex_digit(b));
+    }
+}
+
+// The context digest: BLAKE3 `derive_key` of `material` under `domain`, in
+// hexadecimal.
+fn context_digest(in domain: Str, in material: Slice[u8], inout o: ChunkSeq[u8]) {
+    let d = blake3_derive_key(in domain, in material);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(d, inout bytes);
+    hex_of(in bytes.as_slice(), inout o);
+}
+
+// The number of validation diagnostics of the solution: the calculus
+// validator's result words are the table (k, k occurrences), then the count.
+fn diagnostic_count(in sol_words: Slice[u64], in sol_text: Slice[u8]) -> u64 {
+    let l = validate_solution(in sol_words, in sol_text);
+    let w = l.r#out.as_slice();
+    word(in w, wrapping_add(word(in w, 0), 1))
+}
+
+// The licenses of the selections, from the snapshot's tree: whether each has
+// one, and its span in the tree's string pool.
+fn collect_licenses(in doc: SeedDoc, inout has: ChunkSeq[bool], inout spans: ChunkSeq[u64]) {
+    let packages = member(in doc, 0, "packages");
+    if packages == SEED_NONE {
+        return;
+    }
+    let mut c = node(in doc, packages).first;
+    loop {
+        if c == SEED_NONE {
+            break;
+        }
+        let manifest = member(in doc, c, "manifest");
+        let pkg = member(in doc, manifest, "package");
+        let lic = member(in doc, pkg, "license");
+        let n = node(in doc, lic);
+        if lic != SEED_NONE && n.kind == SKind::Text {
+            has.push(true);
+            spans.push(n.a);
+            spans.push(n.b);
+        } else {
+            has.push(false);
+            spans.push(0);
+            spans.push(0);
+        }
+        c = node(in doc, c).next;
+    }
+}
+
+// The snapshot, read: its tree and the solution's JSON text.
+pub struct SnapshotStage {
+    sdoc: SeedDoc,
+    solution_text: ChunkSeq[u8]
+}
+
+// The advisory catalog, read and validated.
+pub struct CatalogStage {
+    cdoc: SeedDoc,
+    cat: Dec,
+    text: ChunkSeq[u8]
+}
+
+// The audit policy, read and validated.
+pub struct PolicyStage {
+    pdoc: SeedDoc,
+    pol: Dec,
+    text: ChunkSeq[u8]
+}
+
+// The snapshot's bytes; the library error's Display text in `message` when
+// they are not a solution.
+pub fn audit_snapshot(in bytes: Slice[u8], inout message: ChunkSeq[u8]) -> Option[SnapshotStage] {
+    let sdoc = match parse_tree(in bytes, inout message) {
+        Option::Some(d) => d,
+        Option::None => return Option::None,
+    };
+    let mut tree_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    dom_json(inout tree_text, in sdoc, 0);
+    let (solution_ok, solution_text) = solution_from_json(in tree_text.as_slice());
+    if !solution_ok {
+        let cut = strip_position(in solution_text.as_slice());
+        put(inout message, PREFIX_INPUT);
+        message.extend(in solution_text[0..cut]);
+        return Option::None;
+    }
+    Option::Some(SnapshotStage { sdoc: sdoc, solution_text: solution_text })
+}
+
+// The catalog's bytes.
+pub fn audit_catalog(in bytes: Slice[u8], inout message: ChunkSeq[u8]) -> Option[CatalogStage] {
+    let cdoc = match parse_tree(in bytes, inout message) {
+        Option::Some(d) => d,
+        Option::None => return Option::None,
+    };
+    let mut decode_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let (catalog_decoded, cat) = decode_catalog(in cdoc, inout decode_message);
+    if !catalog_decoded {
+        put(inout message, PREFIX_INPUT);
+        message.extend(in decode_message.as_slice());
+        return Option::None;
+    }
+    let catalog_text = catalog_json(in cat, in cdoc.st.as_slice());
+    let mut ce = new_enc();
+    put_head(inout ce, catalog_text.len() <= MAX_INPUT_BYTES, true, true);
+    put_catalog(inout ce, in cat, in cdoc.st.as_slice());
+    let cw = words(in ce);
+    let ca = validate_catalog(in cw.as_slice(), in ce.text.as_slice());
+    if out_word(in ca, 0) != 0 {
+        error_display(
+            out_word(in ca, 1),
+            in ca.dp.as_slice(),
+            out_word(in ca, 2),
+            out_word(in ca, 3),
+            0,
+            inout message
+        );
+        return Option::None;
+    }
+    Option::Some(CatalogStage { cdoc: cdoc, cat: cat, text: catalog_text })
+}
+
+// The policy's bytes.
+pub fn audit_policy(in bytes: Slice[u8], inout message: ChunkSeq[u8]) -> Option[PolicyStage] {
+    let pdoc = match parse_tree(in bytes, inout message) {
+        Option::Some(d) => d,
+        Option::None => return Option::None,
+    };
+    let mut policy_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let (policy_decoded, pol) = decode_policy(in pdoc, inout policy_message);
+    if !policy_decoded {
+        put(inout message, PREFIX_INPUT);
+        message.extend(in policy_message.as_slice());
+        return Option::None;
+    }
+    let policy_text = policy_json(in pol, in pdoc.st.as_slice());
+    let mut pe = new_enc();
+    put_head(inout pe, true, policy_text.len() <= MAX_INPUT_BYTES, true);
+    put_policy(inout pe, in pol, in pdoc.st.as_slice());
+    let pw = words(in pe);
+    let pa = validate_policy(in pw.as_slice(), in pe.text.as_slice());
+    if out_word(in pa, 0) != 0 {
+        error_display(
+            out_word(in pa, 1),
+            in pa.dp.as_slice(),
+            out_word(in pa, 2),
+            out_word(in pa, 3),
+            0,
+            inout message
+        );
+        return Option::None;
+    }
+    Option::Some(PolicyStage { pdoc: pdoc, pol: pol, text: policy_text })
+}
+
+// The audit: true with the report text (the Rust tool's JSON of the
+// `AuditReport`) and the outcome word, or false with the library error's
+// Display text in `message`.
+pub fn audit_run(
+    in snap: SnapshotStage,
+    in cat: CatalogStage,
+    in pol: PolicyStage,
+    inout report: ChunkSeq[u8],
+    inout outcome: u64,
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let (sol_words, sol_text, _roots) = solution_words(in snap.solution_text.as_slice());
+    if snap.solution_text.len() > MAX_INPUT_BYTES {
+        // `audit`'s order of checks for an oversized solution.
+        let roots = member(in snap.sdoc, 0, "roots");
+        if roots == SEED_NONE || node(in snap.sdoc, roots).a == 0 {
+            message = copy_of("audit requires at least one declared root package");
+        } else {
+            message = copy_of(PREFIX_LIMIT);
+            put(inout message, "programmatic input bytes");
+        }
+        return false;
+    }
+    let mut lic_has: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    let mut lic_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    collect_licenses(in snap.sdoc, inout lic_has, inout lic_spans);
+    let mut e = enc_from_solution(in sol_words.as_slice(), in sol_text.as_slice());
+    put_head(inout e, true, true, true);
+    put_catalog(inout e, in cat.cat, in cat.cdoc.st.as_slice());
+    put_policy(inout e, in pol.pol, in pol.pdoc.st.as_slice());
+    put_licenses(inout e, in lic_has, in snap.sdoc.st.as_slice(), in lic_spans);
+    let w = words(in e);
+    let a = audit(in w.as_slice(), in e.text.as_slice());
+    if out_word(in a, 0) != 0 {
+        let kind = out_word(in a, 1);
+        let diagnostics = if kind == KIND_SOLUTION {
+            diagnostic_count(in sol_words.as_slice(), in sol_text.as_slice())
+        } else {
+            0
+        };
+        error_display(
+            kind,
+            in a.dp.as_slice(),
+            out_word(in a, 2),
+            out_word(in a, 3),
+            diagnostics,
+            inout message
+        );
+        return false;
+    }
+    // The context digests.
+    let mut digests: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    context_digest(DOMAIN_SOLUTION, in snap.solution_text.as_slice(), inout digests);
+    context_digest(DOMAIN_CATALOG, in cat.text.as_slice(), inout digests);
+    context_digest(DOMAIN_POLICY, in pol.text.as_slice(), inout digests);
+    let limits_text = limits_json();
+    context_digest(DOMAIN_LIMITS, in limits_text.as_slice(), inout digests);
+    let mut r = Rep { w: a.r#out, dp: a.dp, at: 1, table: ChunkSeq::new[u64](), outcome: 0 };
+    report = report_json(
+        inout r,
+        in e,
+        in cat.cat,
+        in cat.cdoc.st.as_slice(),
+        in digests.as_slice(),
+        cat.cat.id_a,
+        cat.cat.id_b,
+        in lic_has,
+        in snap.sdoc.st.as_slice(),
+        in lic_spans
+    );
+    outcome = r.outcome;
+    true
+}
+
+// The error object the Rust tool prints on standard output for `message`.
+pub fn audit_error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
+    error_json(in message)
+}
