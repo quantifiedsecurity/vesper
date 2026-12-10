@@ -85,7 +85,9 @@ vesper-stage2-runner --report --memory-reservation 17179869184 \
 
 `tests/builder.rs` does this for `vesper-aegis` and compares with the
 component path (needs `VESPER_PORT_BUILDER`, `VESPER_PORT_BUILDER_COMPOSED`
-and `VESPER_WASMTIME`; skipped otherwise).
+and a `wasmtime` on the PATH or `VESPER_WASMTIME`; skipped otherwise). Under
+Bazel its `test/builder` target (tag `stage2_builder`) runs the threaded
+builder of `//:port_builder_threaded` against `//:port_builder` (#7080).
 
 Epoch interruption (needed so a trap in one thread stops the others) costs
 about 20% of single-threaded speed, so the engine enables it only for modules

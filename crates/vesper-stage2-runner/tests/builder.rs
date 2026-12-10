@@ -1,13 +1,14 @@
-//! A port builder on the native runner. The builder component (what
-//! `port-builder.wasm` is before `wac plug` adds the Cranelift component)
-//! imports `vesper:cranelift/vcl`; the runner serves those imports over the
-//! linked shim. The object must be deterministic, and when a composed
-//! builder and a wasmtime CLI are named it must equal the one the component
-//! path builds.
+//! A port builder on the native runner. The builder is either the component
+//! `port-builder.wasm` is before `wac plug` adds the Cranelift component, or
+//! the threaded core module (`//:port_builder_threaded`, #6984); both import
+//! `vesper:cranelift/vcl`, which the runner serves over the linked shim. The
+//! object must be deterministic, and when a composed builder is named it
+//! must equal the one the component path builds under the Wasmtime CLI.
 //!
-//! Both are inputs the Bazel graph builds (the builder is the port-builder
-//! Stage 2 output), so the test names them by environment variable and does
-//! nothing when they are not set.
+//! The builders are inputs the Bazel graph builds (the port-builder Stage 2
+//! output), so the test names them by environment variable and does nothing
+//! when `VESPER_PORT_BUILDER` is not set. Under Bazel the `builder` test of
+//! this crate sets it to the threaded builder and the composed one.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_stage2_runner::component::first_core_module;
@@ -17,8 +18,10 @@ use vesper_stage2_runner::{RunOptions, run};
 const BUILDER_ENV: &str = "VESPER_PORT_BUILDER";
 /// The same builder composed with the Cranelift component.
 const COMPOSED_ENV: &str = "VESPER_PORT_BUILDER_COMPOSED";
-/// A `wasmtime` CLI that runs the composed builder.
+/// A `wasmtime` CLI that runs the composed builder; `wasmtime` on the PATH
+/// when it is not set (Bazel puts the pinned one there).
 const WASMTIME_ENV: &str = "VESPER_WASMTIME";
+const WASMTIME_DEFAULT: &str = "wasmtime";
 /// The port the test builds (about 20 s on the component path).
 const PORT_CRATE: &str = "crates/vesper-aegis/vesper";
 const PORT_LIBRARY: &str = "aegis";
@@ -107,13 +110,16 @@ fn the_builder_object_is_deterministic_and_matches_the_component_path() {
     let second = on_runner(&bytes, "b");
     assert_eq!(object, read(&second, &format!("{PORT_LIBRARY}.o")));
 
-    let (Ok(composed), Ok(wasmtime)) = (std::env::var(COMPOSED_ENV), std::env::var(WASMTIME_ENV))
-    else {
+    let Ok(composed) = std::env::var(COMPOSED_ENV) else {
         return;
     };
+    let wasmtime = std::env::var(WASMTIME_ENV).unwrap_or_else(|_| WASMTIME_DEFAULT.into());
     let reference = fresh("ref");
     let mut cmd = Command::new(wasmtime);
+    // The sandbox cannot write Wasmtime's per-user cache, and a cached
+    // compile would hide the cold cost.
     cmd.arg("run")
+        .args(["-C", "cache=n"])
         .arg("-O")
         .arg(format!("memory-reservation={MEMORY_RESERVATION}"))
         .arg("--env")
