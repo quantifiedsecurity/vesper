@@ -176,13 +176,14 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// and 20,798 once `lint` of a standalone file answers the preflight,
 /// syntax and check errors (#7003, slice 4 of #6616: 957 of 1,106 cases each,
 /// with and without `--json`), and 20,940 once `lint` also answers
-/// `surface_expansion`'s refusals (#7012: 1,028 of the 1,106 cases each).
+/// `surface_expansion`'s refusals (#7012: 1,028 of the 1,106 cases each), and
+/// 20,956 once its facts cover generic functions and ADTs (1,036 of 1,106).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 20900;
+const MIN_ANSWERED: usize = 20916;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
