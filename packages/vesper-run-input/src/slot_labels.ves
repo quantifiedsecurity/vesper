@@ -1,0 +1,162 @@
+// The functions whose effect slots a scoped capability fills, which the
+// callee names by the binder's label (`formal_slot_labels` of the Rust
+// world, `specialized_slot_labels` of src/check.rs). A call into such a
+// function binds the caller's handler to the slot, and the machine reads
+// these rows so the body's own label (`left.offset()`) reaches that handler
+// instead of the innermost handler spelled the same.
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{RowNode, TyKind, Types};
+use @vesper/check-data::util::{add, inc, push_decimal, u32_at, u8_at, w};
+use @vesper/place-ir-lower::lower::{L};
+
+const MISSING_NAME: u32 = 4294967295;
+// The `handle` expression kind of the lowered AST.
+const HANDLE_EXPRESSION: u8 = 22;
+// A handler's capability is `$cap<start of its `handle`>`; a function's own
+// slot is `$fncap:<function>:<index>`.
+const HANDLER_CAPABILITY: Str = "$cap";
+const FUNCTION_CAPABILITY: Str = "$fncap:";
+const SCOPED_MARK: u8 = 36;
+const COLON_BYTE: u8 = 58;
+// A source table or slot list holds two-word records: (capability, source
+// label) and (slot index, source label).
+const RECORD_WORDS: u64 = 2;
+
+// The effect row of function type `ty`'s own row type, empty for any other.
+fn row_of(in types: Types, ty: u32) -> RowNode {
+    let node = types.node(ty);
+    if node.kind == TyKind::Row {
+        types.row(node.r2)
+    } else {
+        RowNode { a: 0, n: 0, tail: 0 }
+    }
+}
+
+// Whether label `sym` is a generated (`$`-spelled) one.
+fn generated(in names: Names, sym: u32) -> bool {
+    names.size(sym) != 0 && names.byte(sym, 0) == SCOPED_MARK
+}
+
+fn push_name(inout text: ChunkSeq[u8], in names: Names, sym: u32) {
+    for i in names.start(sym)..names.end(sym) {
+        text.push(u8_at(in names.text, i));
+    }
+}
+
+// Pairs (capability symbol, source label symbol + 1): a handler's capability
+// and the label it binds, a function's own slot and the label its signature
+// gives it.
+fn capability_sources(in l: L) -> ChunkSeq[u64] {
+    let mut sources = ChunkSeq::new[u64]();
+    for i in 0..l.ast.exs.len() {
+        let e = l.ast.ex(i);
+        if e.kind != HANDLE_EXPRESSION {
+            continue;
+        }
+        let h = l.ast.handler(e.a);
+        if h.label == 0 || generated(in l.ctx.names, wrapping_sub(h.label, 1)) {
+            continue;
+        }
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in HANDLER_CAPABILITY.as_bytes());
+        push_decimal(inout text, e.s0);
+        let sym = l.ctx.names.lookup(in text.as_slice());
+        if sym != MISSING_NAME {
+            sources.push(w(sym));
+            sources.push(w(h.label));
+        }
+    }
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        let row = row_of(in l.ctx.types, f.effects);
+        for j in 0..w(row.n) {
+            let effect = l.ctx.types.effect_at(add(w(row.a), j));
+            if effect.label == 0 || generated(in l.ctx.names, wrapping_sub(effect.label, 1)) {
+                continue;
+            }
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in FUNCTION_CAPABILITY.as_bytes());
+            push_name(inout text, in l.ctx.names, f.name);
+            text.push(COLON_BYTE);
+            push_decimal(inout text, j);
+            let sym = l.ctx.names.lookup(in text.as_slice());
+            if sym != MISSING_NAME {
+                sources.push(w(sym));
+                sources.push(w(effect.label));
+            }
+        }
+    }
+    sources
+}
+
+// The source label + 1 of capability `sym`, or 0.
+fn source_of(in sources: ChunkSeq[u64], sym: u32) -> u64 {
+    let mut i: u64 = 0;
+    while i < sources.len() {
+        if sources.try_get(i).unwrap_or(0) == w(sym) {
+            return sources.try_get(inc(i)).unwrap_or(0);
+        }
+        i = add(i, RECORD_WORDS);
+    }
+    0
+}
+
+// Appends the labelled-function table: a count, then per function its name,
+// its slot count and (slot, label) pairs. A label that two slots would share
+// or that another effect of the function already spells names no slot.
+pub fn put_formal_slot_labels(in l: L, inout words: ChunkSeq[u64]) {
+    let sources = capability_sources(in l);
+    let count_at = words.len();
+    words.push(0);
+    let mut count: u64 = 0;
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        let row = row_of(in l.ctx.types, f.effects);
+        let mut slots = ChunkSeq::new[u64]();
+        for j in 0..w(row.n) {
+            let effect = l.ctx.types.effect_at(add(w(row.a), j));
+            if effect.label == 0 {
+                continue;
+            }
+            let source = source_of(in sources, wrapping_sub(effect.label, 1));
+            if source != 0 {
+                slots.push(j);
+                slots.push(source);
+            }
+        }
+        let mut rows = ChunkSeq::new[u64]();
+        let mut row_count: u64 = 0;
+        let mut at: u64 = 0;
+        while at < slots.len() {
+            let source = slots.try_get(inc(at)).unwrap_or(0);
+            let mut shared = false;
+            let mut other: u64 = 0;
+            while other < slots.len() {
+                if other != at && slots.try_get(inc(other)).unwrap_or(0) == source {
+                    shared = true;
+                }
+                other = add(other, RECORD_WORDS);
+            }
+            for j in 0..w(row.n) {
+                if w(l.ctx.types.effect_at(add(w(row.a), j)).label) == source
+                    && j != slots.try_get(at).unwrap_or(0)
+                {
+                    shared = true;
+                }
+            }
+            if !shared {
+                rows.push(slots.try_get(at).unwrap_or(0));
+                rows.push(wrapping_sub(source, 1));
+                row_count = inc(row_count);
+            }
+            at = add(at, RECORD_WORDS);
+        }
+        if rows.len() != 0 {
+            words.push(w(f.name));
+            words.push(row_count);
+            words.extend(in rows.as_slice());
+            count = inc(count);
+        }
+    }
+    let ok = words.try_set(count_at, count);
+}
