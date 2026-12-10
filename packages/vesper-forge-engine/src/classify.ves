@@ -1076,7 +1076,49 @@ fn sorted_functions(in a: Ast, in d: Decls) -> ChunkSeq[u64] {
     order
 }
 
-// `derive_expanded` of a source that checked: `compare_mapping` against the
+// The type whose checked spelling differs from the bound header's: Rust
+// refuses a function whose parameters or result name it as
+// `checked_function_header`.
+const REGION_BOX_TYPE: Str = "RegionBox";
+
+// Whether the type `t` names `REGION_BOX_TYPE` in a named or tuple type
+// (or is nested too deep to tell).
+fn type_names_region_box(in a: Ast, t: u32, depth: u64) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    let n = type_at(in a, t);
+    let items = if n.kind == T_NAMED {
+        if name_is(in a, n.a, in REGION_BOX_TYPE) {
+            return true;
+        }
+        n.b
+    } else if n.kind == T_TUPLE {
+        n.a
+    } else {
+        return false;
+    };
+    for i in 0..count_of(in a, items) {
+        if type_names_region_box(in a, list_at(in a, items, i), wrapping_add(depth, 1)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether Rust's header comparison may refuse the function `f`: a
+// parameter or its result names `REGION_BOX_TYPE`.
+fn header_unmapped(in a: Ast, f: FnNode) -> bool {
+    for i in 0..count_of(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        if type_names_region_box(in a, p.ty, 0) {
+            return true;
+        }
+    }
+    type_names_region_box(in a, f.result, 0)
+}
+
+// `derive_expanded` of a source that checked:`compare_mapping` against the
 // collected world `w`, then the walk of every function in name order.
 pub fn derive_verdict(in a: Ast, in w: Collected) -> u64 {
     let d = declarations(in a);
@@ -1102,6 +1144,14 @@ pub fn derive_verdict(in a: Ast, in w: Collected) -> u64 {
     }
     if !mapped {
         return V_FUNCTION_MAPPING;
+    }
+    // Rust compares each function's checked header next, which this port
+    // does not do: a header it refuses is declined rather than answered by a
+    // later check.
+    for i in 0..d.fns.len() {
+        if header_unmapped(in a, fn_node(in a, d.fns.try_get(i).unwrap_or(none()))) {
+            return V_UNKNOWN;
+        }
     }
     // The types: every collected type but the four builtins is the source's.
     let world_adts = table_keys(in w.c.adts);
