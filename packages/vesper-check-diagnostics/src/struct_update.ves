@@ -1,0 +1,161 @@
+// Struct updates (`C { a: 1, ..base }`) as Rust checks them: once a module's
+// updates typed without a diagnostic, `struct_updates::desugar` rewrites each
+// to a destructuring `let` of the base and a plain construction, and the
+// whole module is checked again (src/check/struct_updates.rs). The rewrite is
+// `@vesper/ast::try_option::desugar_struct_updates`; this file gives it what
+// core typing knew: each update's variant fields in declaration order, with
+// their types under the update's checked type arguments.
+
+use @vesper/ast::{Ast, TypeNode, ast_clone_in_heap, none};
+use @vesper/ast::try_option::{desugar_struct_updates};
+use @vesper/check-core-typing::exprs::{Ck, ctor_of};
+use @vesper/check-data::types::{TyKind, Types, substitute, vars_new};
+use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/check-data::names::{Names};
+use self::pact_mono::{intern_text, list_of, row_into};
+
+// "No such expression/type", as core typing spells it.
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+
+// `TypeNode::kind` of a type left to inference, a named type and a tuple.
+const TYPE_NAMED: u8 = 1;
+const TYPE_TUPLE: u8 = 2;
+const TYPE_INFER: u8 = 5;
+
+// The `E_STRUCT` kind of core typing's expressions.
+const E_STRUCT: u8 = 7;
+
+// Why `struct_update_module` gave no module (the suffix of the decline).
+pub const WHY_NONE: u8 = 0;
+const WHY_NO_EXPRESSION: u8 = 1;
+const WHY_NO_TYPE: u8 = 2;
+const WHY_NOT_NAMED: u8 = 3;
+const WHY_NO_CONSTRUCTOR: u8 = 4;
+const WHY_UNSPELLED_FIELD: u8 = 5;
+
+// The decline's suffix for `why`.
+pub fn why_text(why: u8) -> Str {
+    if why == WHY_NO_EXPRESSION {
+        "no-expression"
+    } else if why == WHY_NO_TYPE {
+        "no-type"
+    } else if why == WHY_NOT_NAMED {
+        "type-not-named"
+    } else if why == WHY_NO_CONSTRUCTOR {
+        "no-constructor"
+    } else if why == WHY_UNSPELLED_FIELD {
+        "unspelled-field-type"
+    } else {
+        "unknown"
+    }
+}
+
+// `ctor_of` packs the ADT index in the high word and the variant in the low.
+const CTOR_ADT_SHIFT: u64 = 32;
+const CTOR_VARIANT_MASK: u64 = 4294967295;
+
+// The `start, end` pair width of `Ck.struct_updates`.
+const SPAN_WIDTH: u64 = 2;
+
+// The type `ty` of `types` as a type node of `b`, or `none()` for a type the
+// rewrite does not spell (a function type, a literal).
+fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
+    let node = types.node(ty);
+    if node.kind == TyKind::Infer {
+        return b.types.alloc(TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 }).raw();
+    }
+    if node.kind == TyKind::Row {
+        return row_into(inout b, in types, in names, node.r2);
+    }
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return none();
+    }
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..w(node.n) {
+        let arg = type_into(inout b, in types, in names, types.arg(ty, i));
+        if arg == none() {
+            return none();
+        }
+        args.push(arg);
+    }
+    let list = list_of(inout b, in args);
+    if node.kind == TyKind::Tuple {
+        return b.types.alloc(TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 }).raw();
+    }
+    let name = intern_text(inout b, in names, node.name);
+    b.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: list, c: 0, d: 0 }).raw()
+}
+
+// The expression of `ck` spanning `start..end` that is a struct literal, or
+// NONE32.
+fn update_expr(in ck: Ck, start: u64, end: u64) -> u32 {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_STRUCT && ex.start == start && ex.end == end {
+            return wrapping_u32(i);
+        }
+    }
+    NONE32
+}
+
+// The module Rust checks in place of `a`, where core typing recorded struct
+// updates: each as a block of `let`s and a construction. None when an update
+// has no checked type or a field whose type the rewrite cannot spell.
+// `after` is past every span the module's checked world uses.
+pub fn struct_update_module(in a: Ast, inout ck: Ck, after: u64, inout why: u8) -> Option[Ast] {
+    let mut scratch = String::new();
+    let mut ast = ast_clone_in_heap(in a, inout scratch);
+    let mut plan = ChunkSeq::new[u64]();
+    for u in 0..ck.struct_updates.len() / SPAN_WIDTH {
+        let start = ck.struct_updates.try_get(wrapping_mul(u, SPAN_WIDTH)).unwrap_or(0);
+        let end = ck.struct_updates.try_get(add(wrapping_mul(u, SPAN_WIDTH), 1)).unwrap_or(0);
+        let e = update_expr(in ck, start, end);
+        if e == NONE32 {
+            why = WHY_NO_EXPRESSION;
+            return Option::None;
+        }
+        let ty = u32_at(in ck.ex_types, w(e));
+        if ty == NONE32 {
+            why = WHY_NO_TYPE;
+            return Option::None;
+        }
+        let node = ck.ctx.types.node(ty);
+        if node.kind != TyKind::Named {
+            why = WHY_NOT_NAMED;
+            return Option::None;
+        }
+        let ex = ck.ex(e);
+        let ctor = ctor_of(in ck, ex.y, ex.z);
+        if ctor == NONE64 {
+            why = WHY_NO_CONSTRUCTOR;
+            return Option::None;
+        }
+        let adt = ck.ctx.world.adt(n32(ctor >> CTOR_ADT_SHIFT));
+        let variant = ck.ctx.world.variant(ctor & CTOR_VARIANT_MASK);
+        let mut vars = vars_new();
+        for i in 0..w(adt.gn) {
+            if i >= w(node.n) {
+                break;
+            }
+            let generic = ck.ctx.world.generic(add(w(adt.ga), i));
+            vars.set(generic.name, ck.ctx.types.arg(ty, i));
+        }
+        plan.push(start);
+        plan.push(end);
+        plan.push(widen_u64(variant.fc));
+        for i in 0..w(variant.fc) {
+            let field = ck.ctx.world.field(add(w(variant.fa), i));
+            let field_ty = substitute(inout ck.ctx.types, field.ty, in vars);
+            let spelled = type_into(inout ast, in ck.ctx.types, in ck.ctx.names, field_ty);
+            if spelled == none() {
+                why = WHY_UNSPELLED_FIELD;
+                return Option::None;
+            }
+            let name = intern_text(inout ast, in ck.ctx.names, field.name);
+            plan.push(widen_u64(name));
+            plan.push(widen_u64(spelled));
+        }
+    }
+    Option::Some(desugar_struct_updates(sink ast, in plan, after))
+}

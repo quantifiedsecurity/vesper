@@ -1,3 +1,8 @@
+// A struct update (`C { a: 1, ..base }`) as a destructuring `let` and a plain
+// construction (`src/check/struct_updates.rs`), in the same traversal:
+// `desugar_struct_updates` is the rewrite Rust checks again once a module's
+// updates typed without a diagnostic.
+//
 // `?` on `Option[T]` or `Result[T, E]` as an ordinary match and return
 // (`src/loops/try_option.rs`, P3b gaps lane 7, #1092; manuscript `TryExpr`).
 //
@@ -15,7 +20,7 @@
 
 use self::{
     Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ListRef, PatNode,
-    StmtNode, TraitNode, ast_clone_in_heap, expr_at, list_at, list_len, none, EX_NAME,
+    StmtNode, TraitNode, TypeNode, ast_clone_in_heap, expr_at, list_at, list_len, none, EX_NAME,
     PAT_CONSTRUCTOR
 };
 use self::lower::{push_decimal};
@@ -42,7 +47,11 @@ const EX_RANGE: u8 = 19;
 const EX_BREAK: u8 = 20;
 const EX_RETURN: u8 = 21;
 
+const PAT_WILD: u8 = 1;
 const PAT_BIND: u8 = 2;
+const STMT_LET: u8 = 1;
+// `TypeNode::kind` of a type left to inference.
+const TYPE_INFER: u8 = 5;
 
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_IMPL: u8 = 4;
@@ -64,6 +73,18 @@ pub const TRY_OPTION: u64 = 0;
 pub const TRY_RESULT: u64 = 1;
 const NO_TRY: u64 = 18446744073709551615;
 
+// The plan of one struct update (`desugar_struct_updates`): the expression's
+// start and end, the count of the variant's fields, then each field in
+// declaration order as its name and the type node of its substituted type.
+const UPDATE_HEADER_WORDS: u64 = 3;
+const UPDATE_FIELD_WORDS: u64 = 2;
+const UPDATE_START: u64 = 0;
+const UPDATE_END: u64 = 1;
+const UPDATE_FIELDS: u64 = 2;
+// The name of the temporary that holds a field of a rewritten update: this
+// followed by the start of the span the rewrite gave it.
+const UPDATE_PREFIX: Str = "$update";
+
 const OPTION_SOME: Str = "Option::Some";
 const OPTION_NONE: Str = "Option::None";
 const RESULT_OK: Str = "Result::Ok";
@@ -78,6 +99,7 @@ const PAYLOAD_PREFIX: Str = "$try";
 struct Rewrite {
     ast: Ast,
     tries: ChunkSeq[u64],
+    updates: ChunkSeq[u64],
     next: u64,
     count: u64,
     some: u32,
@@ -99,6 +121,14 @@ fn registered(in r: Rewrite, start: u32, end: u32) -> u64 {
         }
     }
     NO_TRY
+}
+
+// A span one byte wide past every other: where the next struct update
+// temporary lives (`Rewriter::span` strides by one).
+fn next_update_span(inout r: Rewrite) -> u64 {
+    let at = r.next;
+    r.next = wrapping_add(at, FRESH_WIDTH);
+    at
 }
 
 fn fresh(inout r: Rewrite) -> u64 {
@@ -388,6 +418,174 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
             rewrite_try(inout r, id, node, try_kind);
         }
     }
+    if node.kind == EX_STRUCT && r.updates.len() != 0 {
+        let plan = update_plan(in r, node.start, node.end);
+        if plan != NO_PLAN {
+            rewrite_update(inout r, id, node, plan);
+        }
+    }
+}
+
+// `update_plan` found no plan for the expression.
+const NO_PLAN: u64 = 18446744073709551615;
+
+// The word index of the plan of the update spanning `start..end`, or NO_PLAN.
+fn update_plan(in r: Rewrite, start: u32, end: u32) -> u64 {
+    let mut at: u64 = 0;
+    for guard in 0..r.updates.len() {
+        if at >= r.updates.len() {
+            break;
+        }
+        let fields = u64_at(in r.updates, wrapping_add(at, UPDATE_FIELDS));
+        if u64_at(in r.updates, wrapping_add(at, UPDATE_START)) == widen_u64(start)
+            && u64_at(in r.updates, wrapping_add(at, UPDATE_END)) == widen_u64(end)
+        {
+            return at;
+        }
+        at = wrapping_add(
+            at,
+            wrapping_add(UPDATE_HEADER_WORDS, wrapping_mul(fields, UPDATE_FIELD_WORDS))
+        );
+    }
+    NO_PLAN
+}
+
+// The type node the plan at `plan` gives the field `name`, or an inferred one.
+fn update_field_type(inout r: Rewrite, plan: u64, name: u32) -> u32 {
+    let fields = u64_at(in r.updates, wrapping_add(plan, UPDATE_FIELDS));
+    for k in 0..fields {
+        let at = wrapping_add(
+            wrapping_add(plan, UPDATE_HEADER_WORDS),
+            wrapping_mul(k, UPDATE_FIELD_WORDS)
+        );
+        if u64_at(in r.updates, at) == widen_u64(name) {
+            return n32(u64_at(in r.updates, wrapping_add(at, 1)));
+        }
+    }
+    r.ast.types.alloc(TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 }).raw()
+}
+
+// The name `UPDATE_PREFIX` followed by `start`.
+fn update_name(inout r: Rewrite, start: u64) -> u32 {
+    let mut text = String::new();
+    text.push_str(in UPDATE_PREFIX);
+    push_decimal(inout text, start);
+    r.ast.names.intern(in text).id()
+}
+
+fn alloc_stmt(inout r: Rewrite, pat: u32, ty: u32, value: u32) -> u32 {
+    r.ast
+        .stmts
+        .alloc(StmtNode { kind: STMT_LET, pat: pat, ty: ty, value: value, mutable: false })
+        .raw()
+}
+
+// The block that replaces the update at `id` (`struct_updates::Rewriter`):
+// each written field is bound to a temporary in written order, the base is
+// destructured keeping the fields the update does not name, and the struct is
+// built from the temporaries in declaration order.
+fn rewrite_update(inout r: Rewrite, id: u32, node: ExprNode, plan: u64) {
+    let name = node.a;
+    let list = node.b;
+    let len = list_len(in r.ast, list);
+    let written = wrapping_sub(len / PAIR_WORDS, 1);
+    let base = list_at(in r.ast, list, wrapping_sub(len, 1));
+    let mut statements = ChunkSeq::new[u32]();
+    let mut named = ChunkSeq::new[u32]();
+    let mut temps = ChunkSeq::new[u32]();
+    for i in 0..written {
+        let field = list_at(in r.ast, list, wrapping_mul(i, PAIR_WORDS));
+        let value = list_at(in r.ast, list, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+        let ty = update_field_type(inout r, plan, field);
+        let at = next_update_span(inout r);
+        let temp = update_name(inout r, at);
+        let binder = alloc_pat(
+            inout r,
+            PAT_BIND,
+            at,
+            wrapping_add(at, FRESH_WIDTH),
+            temp,
+            none(),
+            none()
+        );
+        statements.push(alloc_stmt(inout r, binder, ty, value));
+        named.push(field);
+        temps.push(temp);
+    }
+    let mut pattern_fields = ChunkSeq::new[u32]();
+    let mut result_fields = ChunkSeq::new[u32]();
+    let fields = u64_at(in r.updates, wrapping_add(plan, UPDATE_FIELDS));
+    for k in 0..fields {
+        let at_word = wrapping_add(
+            wrapping_add(plan, UPDATE_HEADER_WORDS),
+            wrapping_mul(k, UPDATE_FIELD_WORDS)
+        );
+        let field = n32(u64_at(in r.updates, at_word));
+        let at = next_update_span(inout r);
+        let mut binding = none();
+        for j in 0..named.len() {
+            if binding == none() && named.try_get(j).unwrap_or(none()) == field {
+                binding = temps.try_get(j).unwrap_or(none());
+            }
+        }
+        let pattern = if binding == none() {
+            let kept = update_name(inout r, at);
+            binding = kept;
+            alloc_pat(inout r, PAT_BIND, at, wrapping_add(at, FRESH_WIDTH), kept, none(), none())
+        } else {
+            alloc_pat(inout r, PAT_WILD, at, wrapping_add(at, FRESH_WIDTH), none(), none(), none())
+        };
+        pattern_fields.push(field);
+        pattern_fields.push(pattern);
+        let use_at = next_update_span(inout r);
+        let value = alloc_expr(
+            inout r,
+            EX_NAME,
+            use_at,
+            wrapping_add(use_at, FRESH_WIDTH),
+            binding,
+            none(),
+            none()
+        );
+        result_fields.push(field);
+        result_fields.push(value);
+    }
+    let base_node = expr_at(in r.ast, base);
+    let pattern_list = alloc_list(inout r, in pattern_fields);
+    let destructure = alloc_pat(
+        inout r,
+        PAT_CONSTRUCTOR,
+        widen_u64(base_node.start),
+        widen_u64(base_node.end),
+        name,
+        pattern_list,
+        1
+    );
+    let inferred = r.ast.types.alloc(TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 }).raw();
+    statements.push(alloc_stmt(inout r, destructure, inferred, base));
+    let tail_at = next_update_span(inout r);
+    let result_list = alloc_list(inout r, in result_fields);
+    let tail = alloc_expr(
+        inout r,
+        EX_STRUCT,
+        tail_at,
+        wrapping_add(tail_at, FRESH_WIDTH),
+        name,
+        result_list,
+        none()
+    );
+    let statement_list = alloc_list(inout r, in statements);
+    let rewritten = ExprNode {
+        kind: EX_BLOCK,
+        start: node.start,
+        end: node.end,
+        a: statement_list,
+        b: tail,
+        c: none(),
+        d: none(),
+        e: none()
+    };
+    let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), rewritten);
 }
 
 fn rewrite_function(inout r: Rewrite, id: u32) {
@@ -403,30 +601,7 @@ fn rewrite_methods(inout r: Rewrite, list: u32) {
     }
 }
 
-// A copy of `a` in which every `?` whose span is in `tries` (start, end and
-// kind, three words each) is the match above. `after` is past every span the
-// module's checked world uses.
-pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> Ast {
-    let mut scratch = String::new();
-    let mut ast = ast_clone_in_heap(in a, inout scratch);
-    let some = ast.names.intern(in OPTION_SOME).id();
-    let absent = ast.names.intern(in OPTION_NONE).id();
-    let ok = ast.names.intern(in RESULT_OK).id();
-    let err = ast.names.intern(in RESULT_ERR).id();
-    let field = ast.names.intern(in PAYLOAD_FIELD).id();
-    let mut copied = ChunkSeq::new[u64]();
-    copied.extend(in tries.as_slice());
-    let mut r = Rewrite {
-        ast: ast,
-        tries: copied,
-        next: after,
-        count: 0,
-        some: some,
-        absent: absent,
-        ok: ok,
-        err: err,
-        field: field
-    };
+fn rewrite_module(inout r: Rewrite) {
     for i in 0..r.ast.m_items.len() {
         let id = r.ast.m_items.try_get(i).unwrap_or(none());
         if let Option::Some(item) = r.ast.items.get(idx_from_raw[ItemNode](id)) {
@@ -447,6 +622,58 @@ pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> A
             }
         }
     }
+}
+
+// A copy of `a` in which every `?` whose span is in `tries` (start, end and
+// kind, three words each) is the match above. `after` is past every span the
+// module's checked world uses.
+pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> Ast {
+    let mut scratch = String::new();
+    let mut ast = ast_clone_in_heap(in a, inout scratch);
+    let some = ast.names.intern(in OPTION_SOME).id();
+    let absent = ast.names.intern(in OPTION_NONE).id();
+    let ok = ast.names.intern(in RESULT_OK).id();
+    let err = ast.names.intern(in RESULT_ERR).id();
+    let field = ast.names.intern(in PAYLOAD_FIELD).id();
+    let mut copied = ChunkSeq::new[u64]();
+    copied.extend(in tries.as_slice());
+    let mut r = Rewrite {
+        ast: ast,
+        tries: copied,
+        updates: ChunkSeq::new[u64](),
+        next: after,
+        count: 0,
+        some: some,
+        absent: absent,
+        ok: ok,
+        err: err,
+        field: field
+    };
+    rewrite_module(inout r);
+    r.ast
+}
+
+// `ast` with every struct update whose span is in `plan` (see
+// `UPDATE_HEADER_WORDS`) rewritten as a destructuring `let` and a plain
+// construction. The type nodes of `plan` are nodes of `ast`; `after` is past
+// every span the module's checked world uses.
+pub fn desugar_struct_updates(sink ast: Ast, in plan: ChunkSeq[u64], after: u64) -> Ast {
+    let field = ast.names.intern(in PAYLOAD_FIELD).id();
+    let mut copied = ChunkSeq::new[u64]();
+    copied.extend(in plan.as_slice());
+    let mut r = Rewrite {
+        ast: ast,
+        tries: ChunkSeq::new[u64](),
+        updates: copied,
+        next: after,
+        count: 0,
+        some: field,
+        absent: field,
+        ok: field,
+        err: field,
+        field: field
+    };
+    rewrite_module(inout r);
     r.ast
 }
 

@@ -14,7 +14,9 @@
 // here; the clean corpus needs none of them for its expression types.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, REGION_DEREF_WORD};
+use @vesper/check-data::names::{
+    GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, REGION_DEREF_WORD, STRUCT_BASE
+};
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
 };
@@ -630,6 +632,10 @@ pub struct Ck {
     // each `?` that returns early (`EarlyTry`): Rust rewrites the module to a
     // match and checks that again (`@vesper/ast::try_option`).
     option_tries: ChunkSeq[u64],
+    // The spans (start, end) of each struct update (`C { a: 1, ..base }`):
+    // Rust rewrites the module to a destructuring `let` and a plain
+    // construction, and checks that again.
+    struct_updates: ChunkSeq[u64],
     // `inout` arguments of the calls being checked whose loans are open: a
     // `return` (the rewrite of `?`) inside a later argument crosses one (E0402).
     inout_loans: u64,
@@ -847,6 +853,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         view_base_end: NONE64,
         early_try: false,
         option_tries: ChunkSeq::new[u64](),
+        struct_updates: ChunkSeq::new[u64](),
         inout_loans: 0,
         loop_floor: 0,
         floor_kind: FLOOR_CLOSURE,
@@ -2040,7 +2047,7 @@ fn int_literal(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     mk_lit(inout ck.ctx.types, value)
 }
 
-fn ctor_of(in ck: Ck, qualifier: u32, short_name: u32) -> u64 {
+pub fn ctor_of(in ck: Ck, qualifier: u32, short_name: u32) -> u64 {
     if qualifier == NONE32 {
         return NONE64;
     }
@@ -2816,6 +2823,68 @@ fn with_infer(in ck: Ck, in vars: Vars, in generics: ChunkSeq[u32]) -> Vars {
     filled
 }
 
+// A field's `modality` is its mode plus one (zero: it inherits its component
+// kind), so a field declared `linear` holds this.
+const FIELD_MODALITY_LINEAR: u8 = 3;
+
+// The base of a struct update: the value of a last field named `$struct_base`,
+// or NONE32.
+fn update_base(in ck: Ck, in fields: ChunkSeq[u32], in values: ChunkSeq[u32]) -> u32 {
+    if fields.len() == 0 {
+        return NONE32;
+    }
+    let last = wrapping_sub(fields.len(), 1);
+    if ck.ctx.names.spells(u32_at(in fields, last), in STRUCT_BASE.as_bytes()) {
+        return u32_at(in values, last);
+    }
+    NONE32
+}
+
+// Whether any generic of `generics` has no binding in `vars` (a binding to
+// the hole is none: Rust's map never holds one from the expected type).
+fn unbound_generic(in generics: ChunkSeq[u32], in vars: Vars, hole: u32) -> bool {
+    for i in 0..generics.len() {
+        let bound = vars.get(u32_at(in generics, i));
+        if bound == NONE32 || bound == hole {
+            return true;
+        }
+    }
+    false
+}
+
+// The generic arguments of the named type `ty` of `adt` bound in `vars`:
+// every one that is not the hole where `overwrite` is false (an earlier
+// binding stays), every one where it is true.
+fn bind_arguments(
+    inout ck: Ck,
+    ty: u32,
+    adt: Adt,
+    in generics: ChunkSeq[u32],
+    inout vars: Vars,
+    overwrite: bool
+) {
+    let hole = ck.ctx.types.infer;
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.name != adt.name {
+        return;
+    }
+    for i in 0..generics.len() {
+        if i >= w(node.n) {
+            break;
+        }
+        let argument = item(in ck.ctx.types, add(w(node.a), i));
+        let name = u32_at(in generics, i);
+        if overwrite {
+            vars.set(name, argument);
+        } else if argument != hole {
+            let bound = vars.get(name);
+            if bound == NONE32 || bound == hole {
+                vars.set(name, argument);
+            }
+        }
+    }
+}
+
 // `Checker::construct`.
 fn construct(
     inout ck: Ck,
@@ -2844,6 +2913,23 @@ fn construct(
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     let variant = ck.ctx.world.variant(ctor & 4294967295);
     let generics = generic_names(in ck, adt);
+    // A struct update's base is the last field; the others are replacements.
+    let base = update_base(in ck, in fields, in values);
+    let mut count = fields.len();
+    if base != NONE32 {
+        count = wrapping_sub(count, 1);
+        ck.struct_updates.push(start);
+        ck.struct_updates.push(end);
+        if adt.is_enum || !variant.named {
+            let base_ex = ck.ex(base);
+            error(
+                inout ck,
+                "E0204 struct update requires a named struct",
+                base_ex.start,
+                base_ex.end
+            );
+        }
+    }
     let mut vars = vars_new();
     if is_named(in ck, expected, adt.name) {
         let expected_node = ck.ctx.types.node(expected);
@@ -2854,8 +2940,29 @@ fn construct(
             vars.set(u32_at(in generics, i), item(in ck.ctx.types, add(w(expected_node.a), i)));
         }
     }
+    // Whether Rust's speculative typing of the base fixed the generics (below).
+    let mut probed = false;
+    if base != NONE32 {
+        let mut peeked = peek_type(inout ck, base);
+        if peeked == hole && count != 0 && unbound_generic(in generics, in vars, hole) {
+            // Rust types the base speculatively in a copy of the checker, then
+            // each replacement under the arguments that gives, to learn what
+            // the base fixes; a diagnostic in either drops the base's type.
+            // Here the base's type is its static one (a call of a function
+            // that is not generic), and the replacements below are the
+            // check: any diagnostic they raise declines the function.
+            peeked = receiver_type(inout ck, base);
+            if ck.skip || peeked == hole {
+                ck.skip = true;
+                return hole;
+            }
+            probed = true;
+        }
+        bind_arguments(inout ck, peeked, adt, in generics, inout vars, false);
+    }
+    let rows_before = ck.r#out.len();
     let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..fields.len() {
+    for i in 0..count {
         let field_name = u32_at(in fields, i);
         let e = u32_at(in values, i);
         let context = with_infer(in ck, in vars, in generics);
@@ -2891,7 +2998,47 @@ fn construct(
             fail(inout ck, "E0202 unknown field '$n'", w(field_name), 0, 0, ex.start, ex.end);
         }
     }
-    if seen.len() != w(variant.fc) {
+    if probed && ck.r#out.len() != rows_before {
+        // Rust's probe would have rejected this base type.
+        ck.skip = true;
+        return hole;
+    }
+    if base != NONE32 {
+        let mut applied_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..generics.len() {
+            let bound = vars.get(u32_at(in generics, i));
+            applied_args.push(if bound == NONE32 { hole } else { bound });
+        }
+        let applied = ck.ctx.types.named(adt.name, in applied_args);
+        let base_ty = expr_expected(inout ck, base, applied);
+        if ck.skip {
+            return hole;
+        }
+        bind_arguments(inout ck, base_ty, adt, in generics, inout vars, true);
+        for i in 0..count {
+            let field_index = ck.ctx.world.find_field(variant, u32_at(in fields, i));
+            if field_index == NONE32 {
+                continue;
+            }
+            let e = u32_at(in values, i);
+            let ex = ck.ex(e);
+            let field = ck.ctx.world.field(w(field_index));
+            let field_ty = substitute(inout ck.ctx.types, field.ty, in vars);
+            if field.modality == FIELD_MODALITY_LINEAR
+                || mode(inout ck, field_ty) == TyMode::Linear
+            {
+                error(
+                    inout ck,
+                    "E0302 struct update cannot discard a linear field",
+                    ex.start,
+                    ex.end
+                );
+            }
+            constrain_literals(inout ck, e, field_ty);
+            let actual = peek_type(inout ck, e);
+            expect_type(inout ck, field_ty, actual, ex.start, ex.end);
+        }
+    } else if seen.len() != w(variant.fc) {
         fail(
             inout ck,
             "E0204 constructor '$c' requires $d fields",
