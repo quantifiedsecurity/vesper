@@ -4,6 +4,8 @@
 // and their origins.
 use @vesper/json-doc::json::{put, put_string, put_u64};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
+use self::expand::{NONE};
+use self::render::{Expanded, MAP_GENERATED, MAP_SOURCE};
 
 const SOURCE_SCHEMA: Str = "vesper.forge.source/1";
 // `provenance::SCHEMA`, the domain of every digest.
@@ -64,10 +66,114 @@ fn text_is(in f: Slice[u8], at: u64, len: u64, in text: Str) -> bool {
     true
 }
 
+// `provenance::origin_of`: the origin of the span `[start, end)` of the
+// expanded text under the source map, as the JSON `put_diagnostics` writes.
+// A run with no macro has an empty map: every span maps to itself.
+fn put_origin(inout out_: ChunkSeq[u8], start: u64, end: u64, in x: Expanded, in src: Slice[u8]) {
+    let n = x.m_es.len();
+    if n == 0 {
+        put(inout out_, in "{\"expanded\":");
+        put_span(inout out_, start, end);
+        put(inout out_, in ",\"original\":");
+        put_span(inout out_, start, end);
+        put(inout out_, in ",\"kind\":\"source\",\"macro\":null}");
+        return;
+    }
+    let mut found = NONE;
+    for i in 0..n {
+        if found != NONE {
+            break;
+        }
+        if field_at(x.m_kind, i) == MAP_GENERATED {
+            let a = field_at(x.m_es, i);
+            let b = field_at(x.m_ee, i);
+            let hit = if start == end {
+                a <= start && start < b
+            } else {
+                a < end && start < b
+            };
+            if hit {
+                found = i;
+            }
+        }
+    }
+    if found == NONE {
+        for i in 0..n {
+            if found != NONE {
+                break;
+            }
+            if field_at(x.m_kind, i) == MAP_SOURCE
+                && field_at(x.m_es, i) <= start
+                && start < field_at(x.m_ee, i)
+            {
+                found = i;
+            }
+        }
+    }
+    if found == NONE {
+        for i in 0..n {
+            if found != NONE {
+                break;
+            }
+            if field_at(x.m_kind, i) == MAP_SOURCE
+                && field_at(x.m_es, i) <= start
+                && start == field_at(x.m_ee, i)
+            {
+                found = i;
+            }
+        }
+    }
+    if found == NONE {
+        put(inout out_, in "null");
+        return;
+    }
+    put(inout out_, in "{\"expanded\":");
+    put_span(inout out_, start, end);
+    put(inout out_, in ",\"original\":");
+    if field_at(x.m_kind, found) == MAP_GENERATED {
+        put_span(inout out_, field_at(x.m_os, found), field_at(x.m_oe, found));
+        put(inout out_, in ",\"kind\":\"generated\",\"macro\":");
+        let inv = field_at(x.m_inv, found);
+        let ns = field_at(x.inv_name_s, inv);
+        let ne = field_at(x.inv_name_e, inv);
+        put_string(inout out_, in src[ns..ne]);
+        put(inout out_, in "}");
+    } else {
+        let o_start = wrapping_add(
+            field_at(x.m_os, found),
+            wrapping_sub(start, field_at(x.m_es, found))
+        );
+        let len = if end > start {
+            wrapping_sub(end, start)
+        } else {
+            0
+        };
+        let mut o_end = wrapping_add(o_start, len);
+        if o_end > field_at(x.m_oe, found) {
+            o_end = field_at(x.m_oe, found);
+        }
+        if o_end < o_start {
+            o_end = o_start;
+        }
+        put_span(inout out_, o_start, o_end);
+        put(inout out_, in ",\"kind\":\"source\",\"macro\":null}");
+    }
+}
+
+fn field_at(in col: ChunkSeq[u64], i: u64) -> u64 {
+    col.try_get(i).unwrap_or(NONE)
+}
+
 // `"diagnostics":[...]` of the fields of `count` diagnostics, then, aligned
 // with them, `"origins":[...]` (left out when there are none): a zero-macro
 // expansion maps every span to itself.
-pub fn put_diagnostics(inout out_: ChunkSeq[u8], in f: Slice[u8], count: u64) {
+pub fn put_diagnostics(
+    inout out_: ChunkSeq[u8],
+    in f: Slice[u8],
+    count: u64,
+    in x: Expanded,
+    in src: Slice[u8]
+) {
     put(inout out_, in "\"diagnostics\":[");
     let mut origins: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // The bytes lead with the count.
@@ -120,11 +226,7 @@ pub fn put_diagnostics(inout out_: ChunkSeq[u8], in f: Slice[u8], count: u64) {
         {
             put(inout origins, in "null");
         } else {
-            put(inout origins, in "{\"expanded\":");
-            put_span(inout origins, start, end);
-            put(inout origins, in ",\"original\":");
-            put_span(inout origins, start, end);
-            put(inout origins, in ",\"kind\":\"source\",\"macro\":null}");
+            put_origin(inout origins, start, end, in x, in src);
         }
     }
     put(inout out_, in "]");
@@ -144,8 +246,10 @@ pub fn put_rejection(
     in message: Slice[u8],
     in source: Slice[u8],
     expanded: bool,
+    in expanded_text: Slice[u8],
     in fields: Slice[u8],
-    count: u64
+    count: u64,
+    in x: Expanded
 ) {
     put(inout out_, in "{\"schema\":");
     put_string(inout out_, in SOURCE_SCHEMA.as_bytes());
@@ -157,13 +261,13 @@ pub fn put_rejection(
     put_hash(inout out_, in source);
     put(inout out_, in "\",\"expanded_source\":");
     if expanded {
-        put_string(inout out_, in source);
+        put_string(inout out_, in expanded_text);
     } else {
         put(inout out_, in "null");
     }
     put(inout out_, in ",");
     if count > 0 {
-        put_diagnostics(inout out_, in fields, count);
+        put_diagnostics(inout out_, in fields, count, in x, in source);
     } else {
         put(inout out_, in "\"diagnostics\":[]");
     }

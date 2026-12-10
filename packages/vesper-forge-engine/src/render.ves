@@ -1,0 +1,787 @@
+// Source macro expansion of `vesper forge` (#6623, slice 3): the part of
+// `compile_macros` (src/forge_frontend/mod.rs) between the strict parse and
+// the editor check of the expanded text. A run expands every invocation into
+// the body of its function, resolves the body with the hygiene rules,
+// renames the binders, renders the body as src/forge_frontend/lower.rs does
+// and lays the bodies back into the file as `render` does, with the source
+// map. Whatever the port does not model (a token outside the Forge
+// expression grammar, a name it cannot resolve, a call it cannot prove
+// authority-free) is reported as `ok: false` and the caller declines.
+use self::expand::{
+    F_CLOSE_PAREN, F_IDENT, F_NONE, F_OPEN_PAREN, F_SLOT, Frag, N_BLOCK, NONE, Rows, SYNTHETIC,
+    Toks, class_of, field, frag_new, frag_push, is_dollar, parse_all, rows_of, sig_range, toks_of,
+    tree_new, SigRange
+};
+use self::scope::{
+    D_FUNCTION, PACKAGE_BUILTIN, PACKAGE_SOURCE, Defs, OP_WORDS, Out, Walk, binder_ok, builtin_defs,
+    bytes_equal, def_add, def_find, def_name, defs_new, emit_node, local_name, out_new,
+    reserved_name, walk_new, walk_node
+};
+use @vesper/front::kinds::{
+    k_colon_colon, k_comma, k_eq, k_l_brace, k_l_paren, k_let, k_lower, k_r_brace, k_r_paren, k_fn,
+    k_semi, k_int, k_string, k_upper
+};
+
+// The edits of `render`: what a span of the source is replaced with.
+const EDIT_DEFINITION: u64 = 0;
+const EDIT_PARAMETER: u64 = 1;
+const EDIT_BODY: u64 = 2;
+
+// A segment of the source map.
+pub const MAP_SOURCE: u64 = 0;
+pub const MAP_GENERATED: u64 = 1;
+
+// The largest expanded text the port answers for.
+const MAX_EXPANDED_BYTES: u64 = 65536;
+
+// Row layouts of the parse (`Mp` in source_macro.ves).
+const DEF_NAME: u64 = 0;
+const DEF_QUOTE: u64 = 2;
+const DEF_SPAN: u64 = 4;
+const DEF_FIRST_PARAM: u64 = 6;
+const DEF_PARAM_COUNT: u64 = 7;
+const DEF_WORDS: u64 = 8;
+const PARAM_WORDS: u64 = 4;
+const FUN_SPAN: u64 = 0;
+const FUN_BODY: u64 = 2;
+const FUN_FIRST_INV: u64 = 4;
+const FUN_INV_COUNT: u64 = 5;
+const FUN_FIRST_NAME: u64 = 6;
+const FUN_NAME_COUNT: u64 = 7;
+const FUN_WORDS: u64 = 8;
+const NAME_WORDS: u64 = 2;
+const INV_DEF: u64 = 0;
+const INV_NAME: u64 = 2;
+const INV_SPAN: u64 = 4;
+const INV_FIRST_ARG: u64 = 6;
+const INV_ARG_COUNT: u64 = 7;
+const INV_WORDS: u64 = 8;
+const ARG_WORDS: u64 = 2;
+
+// The expanded file: its text, the source map, and what each generated
+// segment came from.
+pub struct Expanded {
+    pub ok: bool,
+    pub text: ChunkSeq[u8],
+    // Map segments: the expanded range, the original range, the kind
+    // (`MAP_SOURCE`/`MAP_GENERATED`) and, for a generated one, the
+    // invocation's row.
+    pub m_es: ChunkSeq[u64],
+    pub m_ee: ChunkSeq[u64],
+    pub m_os: ChunkSeq[u64],
+    pub m_oe: ChunkSeq[u64],
+    pub m_kind: ChunkSeq[u64],
+    pub m_inv: ChunkSeq[u64],
+    // The invocations' definition rows and name ranges, in row order (the
+    // macro each map segment names).
+    pub inv_name_s: ChunkSeq[u64],
+    pub inv_name_e: ChunkSeq[u64]
+}
+
+// The map of a run that expanded nothing: empty, which reads as identity.
+pub fn identity_map() -> Expanded {
+    failed()
+}
+
+fn failed() -> Expanded {
+    Expanded {
+        ok: false,
+        text: ChunkSeq::new[u8](),
+        m_es: ChunkSeq::new[u64](),
+        m_ee: ChunkSeq::new[u64](),
+        m_os: ChunkSeq::new[u64](),
+        m_oe: ChunkSeq::new[u64](),
+        m_kind: ChunkSeq::new[u64](),
+        m_inv: ChunkSeq::new[u64](),
+        inv_name_s: ChunkSeq::new[u64](),
+        inv_name_e: ChunkSeq::new[u64]()
+    }
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(NONE)
+}
+
+fn same_text(in src: Slice[u8], as_: u64, ae: u64, bs: u64, be: u64) -> bool {
+    if wrapping_sub(ae, as_) != wrapping_sub(be, bs) {
+        return false;
+    }
+    for i in 0..wrapping_sub(ae, as_) {
+        if src.try_get(wrapping_add(as_, i)).unwrap_or(0)
+            != src.try_get(wrapping_add(bs, i)).unwrap_or(1)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Appends the token `token` of the source to the fragment as written there.
+fn push_source_token(inout f: Frag, in t: Toks, in src: Slice[u8], token: u64) {
+    let kind = field(t.kind, token);
+    let s = field(t.start, token);
+    let e = field(t.end, token);
+    frag_push(inout f, class_of(kind, in src, s, e), s, e, 0, kind);
+}
+
+// The name of the function whose span is `[from, to)`: the significant token
+// after its `fn`.
+fn function_name(in t: Toks, from: u64, to: u64, inout name_s: u64, inout name_e: u64) -> bool {
+    let range = sig_range(in t, from, to);
+    for k in 0..range.count {
+        let token = field(t.sig, wrapping_add(range.first, k));
+        if field(t.kind, token) == widen_u64(k_fn()) {
+            if wrapping_add(k, 1) >= range.count {
+                return false;
+            }
+            let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
+            if field(t.kind, next) != widen_u64(k_lower()) {
+                return false;
+            }
+            name_s = field(t.start, next);
+            name_e = field(t.end, next);
+            return true;
+        }
+    }
+    false
+}
+
+// The templates of every macro, one fragment: where each starts and its
+// token count.
+struct Templates {
+    frag: Frag,
+    first: ChunkSeq[u64],
+    count: ChunkSeq[u64]
+}
+
+// Reads the quotation of definition `d` into the fragment (a `$` followed by
+// a parameter's name is one slot token carrying the parameter's ordinal).
+// False when the quotation is outside the grammar.
+fn read_template(
+    inout tpl: Templates,
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    params_at: u64,
+    defs_at: u64,
+    d: u64
+) -> bool {
+    let row = wrapping_add(defs_at, wrapping_mul(d, DEF_WORDS));
+    let quote_s = word(in w, wrapping_add(row, DEF_QUOTE));
+    let quote_e = word(in w, wrapping_add(row, wrapping_add(DEF_QUOTE, 1)));
+    let first_param = word(in w, wrapping_add(row, DEF_FIRST_PARAM));
+    let param_count = word(in w, wrapping_add(row, DEF_PARAM_COUNT));
+    let range = sig_range(in t, quote_s, quote_e);
+    let start = tpl.frag.class.len();
+    tpl.first.push(start);
+    let mut k: u64 = 0;
+    loop {
+        if k >= range.count {
+            break;
+        }
+        let token = field(t.sig, wrapping_add(range.first, k));
+        let kind = field(t.kind, token);
+        if is_dollar(kind) {
+            // `$name` with `name` a parameter of this macro.
+            if wrapping_add(k, 1) >= range.count {
+                return false;
+            }
+            let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
+            if field(t.kind, next) != widen_u64(k_lower())
+                || field(t.start, next) != field(t.end, token)
+            {
+                return false;
+            }
+            let mut found = NONE;
+            for p in 0..param_count {
+                let prow = wrapping_add(
+                    params_at,
+                    wrapping_mul(wrapping_add(first_param, p), PARAM_WORDS)
+                );
+                if same_text(
+                    in src,
+                    word(in w, prow),
+                    word(in w, wrapping_add(prow, 1)),
+                    field(t.start, next),
+                    field(t.end, next)
+                ) {
+                    found = p;
+                }
+            }
+            if found == NONE {
+                return false;
+            }
+            frag_push(inout tpl.frag, F_SLOT, found, found, 0, kind);
+            k = wrapping_add(k, 2);
+        } else {
+            push_source_token(inout tpl.frag, in t, in src, token);
+            k = wrapping_add(k, 1);
+        }
+    }
+    tpl.count.push(wrapping_sub(tpl.frag.class.len(), start));
+    // The quotation is one expression of the grammar.
+    let mut part = frag_new();
+    for j in 0..field(tpl.count, d) {
+        let at = wrapping_add(start, j);
+        frag_push(
+            inout part,
+            field(tpl.frag.class, at),
+            field(tpl.frag.s, at),
+            field(tpl.frag.e, at),
+            0,
+            field(tpl.frag.raw, at)
+        );
+    }
+    let mut tree = tree_new();
+    parse_all(in part, in src, inout tree, true) != NONE
+}
+
+// Expands the macros of the parsed source. The caller has checked that the
+// parse is clean and that `w` holds its rows.
+pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
+    let r = rows_of(in w);
+    let t = toks_of(in w, r, src.len());
+    // The names of the functions, then the macros against them.
+    let mut defs = defs_new();
+    builtin_defs(inout defs);
+    let mut fn_name_s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fn_name_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..r.funs {
+        let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+        let mut ns: u64 = 0;
+        let mut ne: u64 = 0;
+        if !function_name(
+            in t,
+            word(in w, wrapping_add(row, FUN_SPAN)),
+            word(in w, wrapping_add(row, wrapping_add(FUN_SPAN, 1))),
+            inout ns,
+            inout ne
+        ) {
+            return failed();
+        }
+        fn_name_s.push(ns);
+        fn_name_e.push(ne);
+        let key = src[ns..ne];
+        def_add(inout defs, in key, D_FUNCTION, PACKAGE_SOURCE, fi, row);
+    }
+    for di in 0..r.defs {
+        let row = wrapping_add(r.defs_at, wrapping_mul(di, DEF_WORDS));
+        let ns = word(in w, wrapping_add(row, DEF_NAME));
+        let ne = word(in w, wrapping_add(row, wrapping_add(DEF_NAME, 1)));
+        let name = src[ns..ne];
+        if reserved_name(in name) || def_find(in defs, in name) != NONE {
+            return failed();
+        }
+        // Two macros of one name.
+        for dj in 0..di {
+            let other = wrapping_add(r.defs_at, wrapping_mul(dj, DEF_WORDS));
+            if same_text(
+                in src,
+                word(in w, wrapping_add(other, DEF_NAME)),
+                word(in w, wrapping_add(other, wrapping_add(DEF_NAME, 1))),
+                ns,
+                ne
+            ) {
+                return failed();
+            }
+        }
+    }
+    // The templates.
+    let mut tpl = Templates {
+        frag: frag_new(),
+        first: ChunkSeq::new[u64](),
+        count: ChunkSeq::new[u64]()
+    };
+    for di in 0..r.defs {
+        if !read_template(inout tpl, in w, in src, in t, r.params_at, r.defs_at, di) {
+            return failed();
+        }
+    }
+    // The bodies of the functions with invocations, in order.
+    let mut bodies = ChunkSeq::new[u64]();
+    let mut b_out_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut b_seg_s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b_seg_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b_seg_org: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b_seg_os: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b_seg_oe: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b_text_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b_seg_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Edits.
+    let mut ed_s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ed_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ed_kind: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ed_arg: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for di in 0..r.defs {
+        let row = wrapping_add(r.defs_at, wrapping_mul(di, DEF_WORDS));
+        ed_s.push(word(in w, wrapping_add(row, DEF_SPAN)));
+        ed_e.push(word(in w, wrapping_add(row, wrapping_add(DEF_SPAN, 1))));
+        ed_kind.push(EDIT_DEFINITION);
+        ed_arg.push(0);
+    }
+    let mut inv_name_s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut inv_name_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for ii in 0..r.invs {
+        let row = wrapping_add(r.invs_at, wrapping_mul(ii, INV_WORDS));
+        inv_name_s.push(word(in w, wrapping_add(row, INV_NAME)));
+        inv_name_e.push(word(in w, wrapping_add(row, wrapping_add(INV_NAME, 1))));
+    }
+    // The expansion of each invocation, numbered across the whole run.
+    let mut expansion: u64 = 0;
+    for fi in 0..r.funs {
+        let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+        let inv_count = word(in w, wrapping_add(row, FUN_INV_COUNT));
+        if inv_count == 0 {
+            continue;
+        }
+        let first_inv = word(in w, wrapping_add(row, FUN_FIRST_INV));
+        let body_s = word(in w, wrapping_add(row, FUN_BODY));
+        let body_e = word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)));
+        let range = sig_range(in t, body_s, body_e);
+        let mut bf = frag_new();
+        // The invocation each expansion of this body came from.
+        let mut ex_inv: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let first_expansion = expansion;
+        let mut next_inv: u64 = 0;
+        let mut k: u64 = 0;
+        loop {
+            if k >= range.count {
+                break;
+            }
+            let token = field(t.sig, wrapping_add(range.first, k));
+            let s = field(t.start, token);
+            if next_inv < inv_count {
+                let irow = wrapping_add(
+                    r.invs_at,
+                    wrapping_mul(wrapping_add(first_inv, next_inv), INV_WORDS)
+                );
+                let span_s = word(in w, wrapping_add(irow, INV_SPAN));
+                let span_e = word(in w, wrapping_add(irow, wrapping_add(INV_SPAN, 1)));
+                if s == span_s {
+                    let di = word(in w, wrapping_add(irow, INV_DEF));
+                    if di >= r.defs {
+                        return failed();
+                    }
+                    let drow = wrapping_add(r.defs_at, wrapping_mul(di, DEF_WORDS));
+                    let param_count = word(in w, wrapping_add(drow, DEF_PARAM_COUNT));
+                    let first_arg = word(in w, wrapping_add(irow, INV_FIRST_ARG));
+                    let arg_count = word(in w, wrapping_add(irow, INV_ARG_COUNT));
+                    if arg_count != param_count {
+                        return failed();
+                    }
+                    let origin = wrapping_add(expansion, 1);
+                    let tf = field(tpl.first, di);
+                    for j in 0..field(tpl.count, di) {
+                        let at = wrapping_add(tf, j);
+                        let class = field(tpl.frag.class, at);
+                        if class == F_SLOT {
+                            let ordinal = field(tpl.frag.s, at);
+                            frag_push(inout bf, F_OPEN_PAREN, SYNTHETIC, SYNTHETIC, origin, NONE);
+                            let arow = wrapping_add(
+                                r.args_at,
+                                wrapping_mul(wrapping_add(first_arg, ordinal), ARG_WORDS)
+                            );
+                            let arg_range = sig_range(
+                                in t,
+                                word(in w, arow),
+                                word(in w, wrapping_add(arow, 1))
+                            );
+                            for a in 0..arg_range.count {
+                                push_source_token(
+                                    inout bf,
+                                    in t,
+                                    in src,
+                                    field(t.sig, wrapping_add(arg_range.first, a))
+                                );
+                            }
+                            frag_push(inout bf, F_CLOSE_PAREN, SYNTHETIC, SYNTHETIC, origin, NONE);
+                        } else {
+                            frag_push(
+                                inout bf,
+                                class,
+                                field(tpl.frag.s, at),
+                                field(tpl.frag.e, at),
+                                origin,
+                                field(tpl.frag.raw, at)
+                            );
+                        }
+                    }
+                    ex_inv.push(wrapping_add(first_inv, next_inv));
+                    expansion = wrapping_add(expansion, 1);
+                    next_inv = wrapping_add(next_inv, 1);
+                    // Skip the invocation's own tokens.
+                    loop {
+                        k = wrapping_add(k, 1);
+                        if k >= range.count {
+                            break;
+                        }
+                        let skipped = field(t.sig, wrapping_add(range.first, k));
+                        if field(t.start, skipped) >= span_e {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            push_source_token(inout bf, in t, in src, token);
+            k = wrapping_add(k, 1);
+        }
+        if next_inv != inv_count {
+            return failed();
+        }
+        let mut tree = tree_new();
+        let root = parse_all(in bf, in src, inout tree, false);
+        if root == NONE || field(tree.kind, root) != N_BLOCK {
+            return failed();
+        }
+        // The parameters are the first binders.
+        let name_count = word(in w, wrapping_add(row, FUN_NAME_COUNT));
+        let first_name = word(in w, wrapping_add(row, FUN_FIRST_NAME));
+        let mut wk = walk_new();
+        for p in 0..name_count {
+            let nrow = wrapping_add(
+                r.names_at,
+                wrapping_mul(wrapping_add(first_name, p), NAME_WORDS)
+            );
+            let token = bf.class.len();
+            frag_push(
+                inout bf,
+                F_IDENT,
+                word(in w, nrow),
+                word(in w, wrapping_add(nrow, 1)),
+                0,
+                widen_u64(k_lower())
+            );
+            if !binder_ok(in bf, in src, token) {
+                return failed();
+            }
+            wk.sc_tok.push(token);
+            wk.sc_bid.push(p);
+            wk.sc_org.push(0);
+            wk.b_tok.push(token);
+        }
+        walk_node(inout wk, in bf, in src, in defs, inout tree, root);
+        if wk.failed {
+            return failed();
+        }
+        // A call the macro generated that is not a builtin arithmetic
+        // function needs the authority graph: not answered yet.
+        let ops = wk.ops.len() / OP_WORDS;
+        for o in 0..ops {
+            let at = wrapping_mul(o, OP_WORDS);
+            let def = field(wk.ops, wrapping_add(at, 1));
+            let origins = field(wk.ops, wrapping_add(at, 2));
+            let mut generated = false;
+            for q in 0..origins {
+                if field(wk.ops, wrapping_add(wrapping_add(at, 3), q)) != 0 {
+                    generated = true;
+                }
+            }
+            if generated && field(defs.pkg, def) != PACKAGE_BUILTIN {
+                if field(defs.kind, def) != D_FUNCTION
+                    || !function_pure(in w, in src, in t, in r, in defs, field(defs.item, def), 0)
+                {
+                    return failed();
+                }
+            }
+        }
+        let mut rendered = out_new();
+        emit_node(inout rendered, in bf, in src, in defs, in tree, root);
+        if rendered.failed {
+            return failed();
+        }
+        // Record the body.
+        b_text_at.push(b_out_text.len());
+        b_seg_at.push(b_seg_s.len());
+        b_out_text.extend(in rendered.text.as_slice());
+        for q in 0..rendered.seg_tok.len() {
+            let tok = field(rendered.seg_tok, q);
+            b_seg_s.push(field(rendered.seg_s, q));
+            b_seg_e.push(field(rendered.seg_e, q));
+            let origin = field(bf.origin, tok);
+            if origin == 0 {
+                b_seg_org.push(NONE);
+                b_seg_os.push(field(bf.s, tok));
+                b_seg_oe.push(field(bf.e, tok));
+            } else {
+                let inv = field(ex_inv, wrapping_sub(wrapping_sub(origin, 1), first_expansion));
+                let irow = wrapping_add(r.invs_at, wrapping_mul(inv, INV_WORDS));
+                b_seg_org.push(inv);
+                b_seg_os.push(word(in w, wrapping_add(irow, INV_SPAN)));
+                b_seg_oe.push(word(in w, wrapping_add(irow, wrapping_add(INV_SPAN, 1))));
+            }
+        }
+        bodies.push(fi);
+        // The edits: each parameter name, then the body.
+        for p in 0..name_count {
+            let nrow = wrapping_add(
+                r.names_at,
+                wrapping_mul(wrapping_add(first_name, p), NAME_WORDS)
+            );
+            ed_s.push(word(in w, nrow));
+            ed_e.push(word(in w, wrapping_add(nrow, 1)));
+            ed_kind.push(EDIT_PARAMETER);
+            ed_arg.push(p);
+        }
+        ed_s.push(body_s);
+        ed_e.push(body_e);
+        ed_kind.push(EDIT_BODY);
+        ed_arg.push(wrapping_sub(bodies.len(), 1));
+    }
+    // Sort the edits by start (the definitions and bodies come in source
+    // order already, the parameters sit inside the header before their body).
+    let n_edits = ed_s.len();
+    for i in 1..n_edits {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = wrapping_sub(j, 1);
+            if field(ed_s, before) <= field(ed_s, j) {
+                break;
+            }
+            swap_edit(inout ed_s, inout ed_e, inout ed_kind, inout ed_arg, before, j);
+            j = before;
+        }
+    }
+    // Lay the file out.
+    let mut x = failed();
+    x.ok = true;
+    for i in 0..r.invs {
+        x.inv_name_s.push(field(inv_name_s, i));
+        x.inv_name_e.push(field(inv_name_e, i));
+    }
+    let mut cursor: u64 = 0;
+    // Which body (by position) each body edit is, to find its pieces.
+    let mut body_at: u64 = 0;
+    let mut param_of_body: u64 = 0;
+    for i in 0..n_edits {
+        let es = field(ed_s, i);
+        let ee = field(ed_e, i);
+        if es < cursor {
+            return failed();
+        }
+        if cursor < es {
+            let at = x.text.len();
+            x.text.extend(in src[cursor..es]);
+            push_map(inout x, at, x.text.len(), cursor, es, MAP_SOURCE, NONE);
+        }
+        let kind = field(ed_kind, i);
+        if kind == EDIT_BODY {
+            let b = field(ed_arg, i);
+            let offset = x.text.len();
+            let from = field(b_text_at, b);
+            let to = if wrapping_add(b, 1) < bodies.len() {
+                field(b_text_at, wrapping_add(b, 1))
+            } else {
+                b_out_text.len()
+            };
+            let all_bodies = b_out_text.as_slice();
+            x.text.extend(in all_bodies[from..to]);
+            let seg_from = field(b_seg_at, b);
+            let seg_to = if wrapping_add(b, 1) < bodies.len() {
+                field(b_seg_at, wrapping_add(b, 1))
+            } else {
+                b_seg_s.len()
+            };
+            for q in seg_from..seg_to {
+                let inv = field(b_seg_org, q);
+                let ks = wrapping_add(offset, wrapping_sub(field(b_seg_s, q), from));
+                let ke = wrapping_add(offset, wrapping_sub(field(b_seg_e, q), from));
+                if inv == NONE {
+                    push_map(
+                        inout x,
+                        ks,
+                        ke,
+                        field(b_seg_os, q),
+                        field(b_seg_oe, q),
+                        MAP_SOURCE,
+                        NONE
+                    );
+                } else {
+                    push_map(
+                        inout x,
+                        ks,
+                        ke,
+                        field(b_seg_os, q),
+                        field(b_seg_oe, q),
+                        MAP_GENERATED,
+                        inv
+                    );
+                }
+            }
+        } else if kind == EDIT_PARAMETER {
+            let at = x.text.len();
+            let name = local_name(field(ed_arg, i));
+            x.text.extend(in name.as_slice());
+            push_map(inout x, at, x.text.len(), es, ee, MAP_SOURCE, NONE);
+        }
+        cursor = ee;
+        body_at = wrapping_add(body_at, 0);
+        param_of_body = wrapping_add(param_of_body, 0);
+    }
+    if cursor < src.len() {
+        let at = x.text.len();
+        x.text.extend(in src[cursor..src.len()]);
+        push_map(inout x, at, x.text.len(), cursor, src.len(), MAP_SOURCE, NONE);
+    }
+    if x.text.len() > MAX_EXPANDED_BYTES {
+        return failed();
+    }
+    x
+}
+
+fn push_map(inout x: Expanded, es: u64, ee: u64, os: u64, oe: u64, kind: u64, inv: u64) {
+    x.m_es.push(es);
+    x.m_ee.push(ee);
+    x.m_os.push(os);
+    x.m_oe.push(oe);
+    x.m_kind.push(kind);
+    x.m_inv.push(inv);
+}
+
+fn swap_edit(
+    inout s: ChunkSeq[u64],
+    inout e: ChunkSeq[u64],
+    inout kind: ChunkSeq[u64],
+    inout arg: ChunkSeq[u64],
+    a: u64,
+    b: u64
+) {
+    let sa = field(s, a);
+    let sb = field(s, b);
+    s.try_set(a, sb);
+    s.try_set(b, sa);
+    let ea = field(e, a);
+    let eb = field(e, b);
+    e.try_set(a, eb);
+    e.try_set(b, ea);
+    let ka = field(kind, a);
+    let kb = field(kind, b);
+    kind.try_set(a, kb);
+    kind.try_set(b, ka);
+    let aa = field(arg, a);
+    let ab = field(arg, b);
+    arg.try_set(a, ab);
+    arg.try_set(b, aa);
+}
+
+// The deepest chain of calls `function_pure` follows.
+const MAX_PURE_DEPTH: u64 = 16;
+
+// Whether the body of source function `fi` provably needs no effect: only
+// names, literals, `let`, braces, parentheses, commas and semicolons, and
+// every call goes to a builtin arithmetic function or another such function
+// (an operator, a path, a method or a type annotation may need `Fail` or an
+// effect, which the derived authority graph would report).
+fn function_pure(
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    in r: Rows,
+    in defs: Defs,
+    fi: u64,
+    depth: u64
+) -> bool {
+    if depth > MAX_PURE_DEPTH {
+        return false;
+    }
+    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+    let range = sig_range(
+        in t,
+        word(in w, wrapping_add(row, FUN_BODY)),
+        word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)))
+    );
+    for k in 0..range.count {
+        let token = field(t.sig, wrapping_add(range.first, k));
+        let kind = field(t.kind, token);
+        let ts = field(t.start, token);
+        let te = field(t.end, token);
+        if kind == widen_u64(k_lower()) || kind == widen_u64(k_upper()) {
+            let mut next_kind = NONE;
+            if wrapping_add(k, 1) < range.count {
+                next_kind = field(
+                    t.kind,
+                    field(t.sig, wrapping_add(wrapping_add(range.first, k), 1))
+                );
+            }
+            if next_kind == widen_u64(k_l_paren()) {
+                // A call: a function the program defines, not a local.
+                let callee = def_find(in defs, in src[ts..te]);
+                if callee == NONE || shadowed(in w, in src, in t, in r, row, ts, te, in range) {
+                    return false;
+                }
+                if field(defs.pkg, callee) == PACKAGE_BUILTIN {
+                    if field(defs.kind, callee) != D_FUNCTION {
+                        return false;
+                    }
+                } else if field(defs.kind, callee) != D_FUNCTION
+                    || !function_pure(
+                        in w,
+                        in src,
+                        in t,
+                        in r,
+                        in defs,
+                        field(defs.item, callee),
+                        wrapping_add(depth, 1)
+                    )
+                {
+                    return false;
+                }
+            }
+        } else if kind != widen_u64(k_let())
+            && kind != widen_u64(k_int())
+            && kind != widen_u64(k_string())
+            && kind != widen_u64(k_l_paren())
+            && kind != widen_u64(k_r_paren())
+            && kind != widen_u64(k_l_brace())
+            && kind != widen_u64(k_r_brace())
+            && kind != widen_u64(k_comma())
+            && kind != widen_u64(k_semi())
+            && kind != widen_u64(k_eq())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the name at `[ts, te)` is also a parameter of the function whose
+// row is `row`, or bound by a `let` in its body: a call of it may go to a
+// local value.
+fn shadowed(
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    in r: Rows,
+    row: u64,
+    ts: u64,
+    te: u64,
+    in range: SigRange
+) -> bool {
+    let first_name = word(in w, wrapping_add(row, FUN_FIRST_NAME));
+    for p in 0..word(in w, wrapping_add(row, FUN_NAME_COUNT)) {
+        let nrow = wrapping_add(r.names_at, wrapping_mul(wrapping_add(first_name, p), NAME_WORDS));
+        if same_text(in src, word(in w, nrow), word(in w, wrapping_add(nrow, 1)), ts, te) {
+            return true;
+        }
+    }
+    // Names between a `let` and its `=`.
+    let mut binding = false;
+    for k in 0..range.count {
+        let token = field(t.sig, wrapping_add(range.first, k));
+        let kind = field(t.kind, token);
+        if kind == widen_u64(k_let()) {
+            binding = true;
+        } else if kind == widen_u64(k_eq()) {
+            binding = false;
+        } else if binding
+            && kind == widen_u64(k_lower())
+            && same_text(in src, field(t.start, token), field(t.end, token), ts, te)
+        {
+            return true;
+        }
+    }
+    false
+}

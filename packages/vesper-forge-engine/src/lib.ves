@@ -34,7 +34,9 @@ use self::classify::{
     V_PASS, V_UNKNOWN, bind_verdict, derive_verdict, function_names, verdict_is_authority,
     verdict_message
 };
+use self::render::{Expanded, expand_macros, identity_map};
 use self::report::{DEFAULT_PACKAGE, put_rejection, put_success};
+use self::expand::{parse_all};
 
 // `CompileLimits::default()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
@@ -710,9 +712,14 @@ pub fn forge_source(
             let definitions = words.try_get(HEADER_DEFINITIONS).unwrap_or(1);
             let invocations = words.try_get(HEADER_INVOCATIONS).unwrap_or(1);
             if definitions != 0 || invocations != 0 {
-                return declined_run();
+                let x = expand_macros(in source, in words.as_slice());
+                if !x.ok {
+                    return declined_run();
+                }
+                return checked_run(action, in source, in x.text.as_slice(), in x);
             }
-            zero_macro_run(action, in source)
+            let x = identity_map();
+            checked_run(action, in source, in source, in x)
         },
     }
 }
@@ -809,12 +816,24 @@ fn reject_with(
     in message: Slice[u8],
     in source: Slice[u8],
     expanded: bool,
+    in expanded_text: Slice[u8],
     in fields: Slice[u8],
-    count: u64
+    count: u64,
+    in x: Expanded
 ) -> ForgeRun {
     let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if check {
-        put_rejection(inout stdout, in stage, in message, in source, expanded, in fields, count);
+        put_rejection(
+            inout stdout,
+            in stage,
+            in message,
+            in source,
+            expanded,
+            in expanded_text,
+            in fields,
+            count,
+            in x
+        );
     }
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     error.extend(in message);
@@ -826,9 +845,21 @@ fn reject_plain(
     in stage: Str,
     in message: Slice[u8],
     in source: Slice[u8],
-    expanded: bool
+    expanded: bool,
+    in expanded_text: Slice[u8],
+    in x: Expanded
 ) -> ForgeRun {
-    reject_with(check, in stage, in message, in source, expanded, in "".as_bytes(), 0)
+    reject_with(
+        check,
+        in stage,
+        in message,
+        in source,
+        expanded,
+        in expanded_text,
+        in "".as_bytes(),
+        0,
+        in x
+    )
 }
 
 // "semantic check failed (N diagnostics)".
@@ -840,15 +871,23 @@ fn check_failed_message(count: u64) -> ChunkSeq[u8] {
     message
 }
 
-// The rest of `compile_macros` for a source with no macro, no sugar, the
-// default policy and package: the binding of the source's names, the editor
-// check (guards, then the checker), the derivation of the authority graph.
-fn zero_macro_run(action: u32, in source: Slice[u8]) -> ForgeRun {
+// The rest of `compile_macros` for a source with no sugar, the default
+// policy and package: the binding of the source's names, the editor check of
+// the expanded text (guards, then the checker), the derivation of the
+// authority graph. `expanded` is the text the macros expanded to; `x` is the
+// map from it to `source` (`identity_map` when no macro was expanded, which
+// makes both texts the same).
+fn checked_run(
+    action: u32,
+    in source: Slice[u8],
+    in expanded: Slice[u8],
+    in x: Expanded
+) -> ForgeRun {
     let check = action == ACTION_CHECK;
-    if source.len() > ZERO_MACRO_MAX_BYTES {
+    if expanded.len() > ZERO_MACRO_MAX_BYTES {
         return declined_run();
     }
-    let text = match String::from_utf8(in source) {
+    let text = match String::from_utf8(in expanded) {
         Option::Some(t) => t,
         Option::None => return declined_run(),
     };
@@ -867,7 +906,9 @@ fn zero_macro_run(action: u32, in source: Slice[u8]) -> ForgeRun {
             in STAGE_UNSUPPORTED,
             in verdict_message(bound).as_bytes(),
             in source,
-            false
+            false,
+            in expanded,
+            in x
         );
     }
     let lexical = lexical_trip(in text.as_str(), editor_limits());
@@ -881,7 +922,9 @@ fn zero_macro_run(action: u32, in source: Slice[u8]) -> ForgeRun {
             in guard_stage(in reason.as_bytes()),
             in reason.as_bytes(),
             in source,
-            true
+            true,
+            in expanded,
+            in x
         );
     }
     let guarded = ast_trip(in text.as_str(), editor_limits());
@@ -895,7 +938,9 @@ fn zero_macro_run(action: u32, in source: Slice[u8]) -> ForgeRun {
             in guard_stage(in reason.as_bytes()),
             in reason.as_bytes(),
             in source,
-            true
+            true,
+            in expanded,
+            in x
         );
     }
     match checked_found(in text.as_str()) {
@@ -908,8 +953,10 @@ fn zero_macro_run(action: u32, in source: Slice[u8]) -> ForgeRun {
                 in message.as_slice(),
                 in source,
                 true,
+                in expanded,
                 in fields.as_slice(),
-                count
+                count,
+                in x
             );
         },
         Found::FoundClean => {},
@@ -925,15 +972,22 @@ fn zero_macro_run(action: u32, in source: Slice[u8]) -> ForgeRun {
             in derive_stage(derived),
             in verdict_message(derived).as_bytes(),
             in source,
-            false
+            false,
+            in expanded,
+            in x
         );
     }
     let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if action == ACTION_CHECK {
+        // The success document of a macro run (graph version, audits,
+        // provenance of the expansions) is a later slice.
+        if x.ok {
+            return declined_run();
+        }
         let names = function_names(in lowered.ast);
         put_success(inout stdout, in source, in names.as_slice());
-    } else if action == ACTION_EXPAND || action == ACTION_MIGRATE {
-        stdout.extend(in source);
+    } else if action == ACTION_EXPAND || (action == ACTION_MIGRATE && !x.ok) {
+        stdout.extend(in expanded);
     } else {
         // `lean` extracts the program: a later slice.
         return declined_run();

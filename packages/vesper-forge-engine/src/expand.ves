@@ -1,0 +1,655 @@
+// Source macro expansion for `vesper forge` (#6623, slice 3): `compile_macros`
+// of src/forge_frontend/mod.rs for the sources whose macros and function
+// bodies stay in the Forge expression grammar of crates/vesper-forge/src/
+// typed_quote.rs (a path, an integer, string or boolean literal, a call, a
+// tuple, a block of `let` statements). Everything else is declined by the
+// caller, never answered differently.
+//
+// A run of this module expands every invocation (the quotation tokens with the
+// argument tokens spliced in), resolves the whole function body with the
+// hygiene rules of crates/vesper-forge/src/resolve.rs, renames every binder
+// to `__forge_local_N`, renders the body as src/forge_frontend/lower.rs does
+// and lays the functions back into the file as `render` does, with the source
+// map.
+use @vesper/front::kinds::{
+    k_block_comment, k_colon_colon, k_comma, k_comment, k_dollar, k_eof, k_eq, k_false, k_int,
+    k_l_brace, k_l_paren, k_let, k_lower, k_r_brace, k_r_paren, k_self_kw, k_semi, k_string, k_true,
+    k_upper, k_whitespace
+};
+
+pub const NONE: u64 = 18446744073709551615;
+
+// ------------------------------------------------------------ parse rows
+
+// The tables of `macro_source_compiler_rows`: where each starts, and how
+// many rows each has.
+pub struct Rows {
+    pub defs: u64,
+    pub params: u64,
+    pub funs: u64,
+    pub names: u64,
+    pub invs: u64,
+    pub args: u64,
+    pub tokens: u64,
+    pub defs_at: u64,
+    pub params_at: u64,
+    pub funs_at: u64,
+    pub names_at: u64,
+    pub invs_at: u64,
+    pub args_at: u64,
+    pub tokens_at: u64
+}
+
+const HEADER_WORDS: u64 = 8;
+const DEFINITION_WORDS: u64 = 8;
+const PARAMETER_WORDS: u64 = 4;
+const FUNCTION_WORDS: u64 = 8;
+const NAME_WORDS: u64 = 2;
+const INVOCATION_WORDS: u64 = 8;
+const ARGUMENT_WORDS: u64 = 2;
+const TOKEN_KIND_MASK: u64 = 255;
+const TOKEN_KIND_BITS: u64 = 8;
+
+pub fn rows_of(in w: Slice[u64]) -> Rows {
+    let defs = w.try_get(1).unwrap_or(0);
+    let params = w.try_get(2).unwrap_or(0);
+    let funs = w.try_get(3).unwrap_or(0);
+    let names = w.try_get(4).unwrap_or(0);
+    let invs = w.try_get(5).unwrap_or(0);
+    let args = w.try_get(6).unwrap_or(0);
+    let tokens = w.try_get(7).unwrap_or(0);
+    let params_at = wrapping_add(HEADER_WORDS, wrapping_mul(defs, DEFINITION_WORDS));
+    let funs_at = wrapping_add(params_at, wrapping_mul(params, PARAMETER_WORDS));
+    let names_at = wrapping_add(funs_at, wrapping_mul(funs, FUNCTION_WORDS));
+    let invs_at = wrapping_add(names_at, wrapping_mul(names, NAME_WORDS));
+    let args_at = wrapping_add(invs_at, wrapping_mul(invs, INVOCATION_WORDS));
+    let tokens_at = wrapping_add(args_at, wrapping_mul(args, ARGUMENT_WORDS));
+    Rows {
+        defs: defs,
+        params: params,
+        funs: funs,
+        names: names,
+        invs: invs,
+        args: args,
+        tokens: tokens,
+        defs_at: HEADER_WORDS,
+        params_at: params_at,
+        funs_at: funs_at,
+        names_at: names_at,
+        invs_at: invs_at,
+        args_at: args_at,
+        tokens_at: tokens_at
+    }
+}
+
+// The lexed tokens of the source: kind, start and end, and the significant
+// ones (not trivia, not the end of file).
+pub struct Toks {
+    pub kind: ChunkSeq[u64],
+    pub start: ChunkSeq[u64],
+    pub end: ChunkSeq[u64],
+    pub sig: ChunkSeq[u64]
+}
+
+pub fn toks_of(in w: Slice[u64], in r: Rows, source_len: u64) -> Toks {
+    let mut t = Toks {
+        kind: ChunkSeq::new[u64](),
+        start: ChunkSeq::new[u64](),
+        end: ChunkSeq::new[u64](),
+        sig: ChunkSeq::new[u64]()
+    };
+    for i in 0..r.tokens {
+        let word = w.try_get(wrapping_add(r.tokens_at, i)).unwrap_or(0);
+        t.kind.push(word & TOKEN_KIND_MASK);
+        t.start.push(word >> TOKEN_KIND_BITS);
+    }
+    for i in 0..r.tokens {
+        let next = if wrapping_add(i, 1) < r.tokens {
+            t.start.try_get(wrapping_add(i, 1)).unwrap_or(source_len)
+        } else {
+            source_len
+        };
+        t.end.push(next);
+        let kind = t.kind.try_get(i).unwrap_or(0);
+        let trivia = kind == widen_u64(k_whitespace())
+            || kind == widen_u64(k_comment())
+            || kind == widen_u64(k_block_comment())
+            || kind == widen_u64(k_eof());
+        if !trivia {
+            t.sig.push(i);
+        }
+    }
+    t
+}
+
+// The significant tokens inside the byte span: the first index into `sig`
+// and how many.
+pub struct SigRange {
+    pub first: u64,
+    pub count: u64
+}
+
+pub fn sig_range(in t: Toks, from: u64, to: u64) -> SigRange {
+    let mut first = NONE;
+    let mut count: u64 = 0;
+    for i in 0..t.sig.len() {
+        let token = t.sig.try_get(i).unwrap_or(0);
+        let s = t.start.try_get(token).unwrap_or(0);
+        let e = t.end.try_get(token).unwrap_or(0);
+        if s >= from && e <= to {
+            if first == NONE {
+                first = i;
+            }
+            count = wrapping_add(count, 1);
+        }
+    }
+    if first == NONE {
+        first = 0;
+    }
+    SigRange { first: first, count: count }
+}
+
+// ------------------------------------------------------- text and classes
+
+fn same_range(in src: Slice[u8], a: u64, ae: u64, b: u64, be: u64) -> bool {
+    if wrapping_sub(ae, a) != wrapping_sub(be, b) {
+        return false;
+    }
+    let n = wrapping_sub(ae, a);
+    for i in 0..n {
+        if src.try_get(wrapping_add(a, i)).unwrap_or(0)
+            != src.try_get(wrapping_add(b, i)).unwrap_or(1)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_text(in src: Slice[u8], s: u64, e: u64, in text: Str) -> bool {
+    let t = text.as_bytes();
+    if wrapping_sub(e, s) != t.len() {
+        return false;
+    }
+    for i in 0..t.len() {
+        if src.try_get(wrapping_add(s, i)).unwrap_or(0) != t.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Token classes of the fragment (the kinds `typed_quote::mapped` accepts).
+pub const F_NONE: u64 = 0;
+pub const F_IDENT: u64 = 1;
+pub const F_INT: u64 = 2;
+pub const F_STR: u64 = 3;
+pub const F_OPEN_PAREN: u64 = 4;
+pub const F_CLOSE_PAREN: u64 = 5;
+pub const F_OPEN_BRACE: u64 = 6;
+pub const F_CLOSE_BRACE: u64 = 7;
+pub const F_COLONS: u64 = 8;
+pub const F_COMMA: u64 = 9;
+pub const F_SEMI: u64 = 10;
+pub const F_EQ: u64 = 11;
+// A quotation slot (templates only).
+pub const F_SLOT: u64 = 12;
+
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DOUBLE_QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const FIRST_PRINTABLE: u8 = 32;
+const MAX_INT_DIGITS: u64 = 18;
+const MIN_STRING_BYTES: u64 = 2;
+
+// An integer token that `Literal::Int` renders as it is spelled: decimal
+// digits only, no leading zero, within `u64`.
+fn plain_int(in src: Slice[u8], s: u64, e: u64) -> bool {
+    let n = wrapping_sub(e, s);
+    if n == 0 || n > MAX_INT_DIGITS {
+        return false;
+    }
+    if n > 1 && src.try_get(s).unwrap_or(0) == DIGIT_ZERO {
+        return false;
+    }
+    for i in 0..n {
+        let c = src.try_get(wrapping_add(s, i)).unwrap_or(0);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return false;
+        }
+    }
+    true
+}
+
+// A string token that `quote_string_literal` renders as it is spelled.
+fn plain_string(in src: Slice[u8], s: u64, e: u64) -> bool {
+    let n = wrapping_sub(e, s);
+    if n < MIN_STRING_BYTES {
+        return false;
+    }
+    if src.try_get(s).unwrap_or(0) != DOUBLE_QUOTE
+        || src.try_get(wrapping_sub(e, 1)).unwrap_or(0) != DOUBLE_QUOTE
+    {
+        return false;
+    }
+    for i in 1..wrapping_sub(n, 1) {
+        let c = src.try_get(wrapping_add(s, i)).unwrap_or(0);
+        if c == DOUBLE_QUOTE || c == BACKSLASH || c < FIRST_PRINTABLE {
+            return false;
+        }
+    }
+    true
+}
+
+// The class of a source token, or `F_NONE` when the Forge grammar has no
+// such token (or its spelling is not one `lower` writes back unchanged).
+pub fn class_of(kind: u64, in src: Slice[u8], s: u64, e: u64) -> u64 {
+    if kind == widen_u64(k_lower())
+        || kind == widen_u64(k_upper())
+        || kind == widen_u64(k_self_kw())
+        || kind == widen_u64(k_let())
+        || kind == widen_u64(k_true())
+        || kind == widen_u64(k_false())
+    {
+        return F_IDENT;
+    }
+    if kind == widen_u64(k_int()) {
+        if plain_int(in src, s, e) {
+            return F_INT;
+        }
+        return F_NONE;
+    }
+    if kind == widen_u64(k_string()) {
+        if plain_string(in src, s, e) {
+            return F_STR;
+        }
+        return F_NONE;
+    }
+    if kind == widen_u64(k_l_paren()) {
+        return F_OPEN_PAREN;
+    }
+    if kind == widen_u64(k_r_paren()) {
+        return F_CLOSE_PAREN;
+    }
+    if kind == widen_u64(k_l_brace()) {
+        return F_OPEN_BRACE;
+    }
+    if kind == widen_u64(k_r_brace()) {
+        return F_CLOSE_BRACE;
+    }
+    if kind == widen_u64(k_colon_colon()) {
+        return F_COLONS;
+    }
+    if kind == widen_u64(k_comma()) {
+        return F_COMMA;
+    }
+    if kind == widen_u64(k_semi()) {
+        return F_SEMI;
+    }
+    if kind == widen_u64(k_eq()) {
+        return F_EQ;
+    }
+    F_NONE
+}
+
+pub fn is_dollar(kind: u64) -> bool {
+    kind == widen_u64(k_dollar())
+}
+
+// ------------------------------------------------------------- fragments
+
+// The tokens of one expression, as the typed layer sees them: class, the
+// text's source range (`SYNTHETIC` for the parentheses around a spliced
+// argument), the origin (0 for source, else the expansion's number plus
+// one) and, for a source token, its own span.
+pub const SYNTHETIC: u64 = 18446744073709551615;
+
+pub struct Frag {
+    pub class: ChunkSeq[u64],
+    pub s: ChunkSeq[u64],
+    pub e: ChunkSeq[u64],
+    pub origin: ChunkSeq[u64],
+    // The lexer's kind of the token (`NONE` for a synthetic one).
+    pub raw: ChunkSeq[u64]
+}
+
+pub fn frag_new() -> Frag {
+    Frag {
+        class: ChunkSeq::new[u64](),
+        s: ChunkSeq::new[u64](),
+        e: ChunkSeq::new[u64](),
+        origin: ChunkSeq::new[u64](),
+        raw: ChunkSeq::new[u64]()
+    }
+}
+
+pub fn frag_push(inout f: Frag, class: u64, s: u64, e: u64, origin: u64, raw: u64) {
+    f.class.push(class);
+    f.s.push(s);
+    f.e.push(e);
+    f.origin.push(origin);
+    f.raw.push(raw);
+}
+
+// ----------------------------------------------------------------- parse
+
+pub const N_REF: u64 = 1;
+pub const N_LIT: u64 = 2;
+pub const N_TUPLE: u64 = 3;
+pub const N_CALL: u64 = 4;
+pub const N_BLOCK: u64 = 5;
+pub const N_LET: u64 = 6;
+pub const N_STMT: u64 = 7;
+pub const N_SLOT: u64 = 8;
+
+// The parse tree: parallel rows, the children of a node in `kids`.
+//   N_REF    a = first token, b = number of path tokens, c/d = resolution
+//   N_LIT    a = token
+//   N_TUPLE  a = open, b = close, c = first child, d = count
+//   N_CALL   a = callee, b = open, c = close, d = first argument, e = count
+//   N_BLOCK  a = open, b = close, c = first statement, d = count, e = tail
+//   N_LET    a = binder token, b = value, c = binder number
+//   N_STMT   a = expression
+//   N_SLOT   a = slot number
+pub struct Tree {
+    pub kind: ChunkSeq[u64],
+    pub a: ChunkSeq[u64],
+    pub b: ChunkSeq[u64],
+    pub c: ChunkSeq[u64],
+    pub d: ChunkSeq[u64],
+    pub e: ChunkSeq[u64],
+    pub kids: ChunkSeq[u64]
+}
+
+pub fn tree_new() -> Tree {
+    Tree {
+        kind: ChunkSeq::new[u64](),
+        a: ChunkSeq::new[u64](),
+        b: ChunkSeq::new[u64](),
+        c: ChunkSeq::new[u64](),
+        d: ChunkSeq::new[u64](),
+        e: ChunkSeq::new[u64](),
+        kids: ChunkSeq::new[u64]()
+    }
+}
+
+fn node(inout t: Tree, kind: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let at = t.kind.len();
+    t.kind.push(kind);
+    t.a.push(a);
+    t.b.push(b);
+    t.c.push(c);
+    t.d.push(d);
+    t.e.push(e);
+    at
+}
+
+pub fn field(in col: ChunkSeq[u64], i: u64) -> u64 {
+    col.try_get(i).unwrap_or(NONE)
+}
+
+// The parser of `typed_quote::Parser` over a fragment.
+pub struct Parser {
+    pub pos: u64,
+    pub depth: u64,
+    pub failed: bool,
+    pub slots: bool
+}
+
+// The most nested expression the port parses: Rust refuses far deeper ones
+// with a budget error, which this port does not reproduce.
+const MAX_PARSE_DEPTH: u64 = 24;
+
+pub fn parser_new(slots: bool) -> Parser {
+    Parser { pos: 0, depth: 0, failed: false, slots: slots }
+}
+
+fn class_at(in f: Frag, i: u64) -> u64 {
+    f.class.try_get(i).unwrap_or(F_NONE)
+}
+
+fn fail(inout p: Parser) -> u64 {
+    p.failed = true;
+    NONE
+}
+
+fn eat(inout p: Parser, in f: Frag, class: u64) -> bool {
+    if p.pos < f.class.len() && class_at(in f, p.pos) == class {
+        p.pos = wrapping_add(p.pos, 1);
+        return true;
+    }
+    false
+}
+
+fn expect(inout p: Parser, in f: Frag, class: u64) -> u64 {
+    let at = p.pos;
+    if eat(inout p, in f, class) {
+        return at;
+    }
+    p.failed = true;
+    NONE
+}
+
+fn is_word(in f: Frag, in src: Slice[u8], i: u64, in text: Str) -> bool {
+    if class_at(in f, i) != F_IDENT {
+        return false;
+    }
+    let s = field(f.s, i);
+    if s == SYNTHETIC {
+        return false;
+    }
+    is_text(in src, s, field(f.e, i), in text)
+}
+
+// `Parser::eat("let")`.
+fn eat_word(inout p: Parser, in f: Frag, in src: Slice[u8], in text: Str) -> bool {
+    if p.pos < f.class.len() && is_word(in f, in src, p.pos, in text) {
+        p.pos = wrapping_add(p.pos, 1);
+        return true;
+    }
+    false
+}
+
+// `Parser::ident`: an identifier other than the reserved words.
+fn ident(inout p: Parser, in f: Frag, in src: Slice[u8]) -> u64 {
+    let at = p.pos;
+    if at >= f.class.len() || class_at(in f, at) != F_IDENT {
+        return fail(inout p);
+    }
+    if is_word(in f, in src, at, in "let")
+        || is_word(in f, in src, at, in "true")
+        || is_word(in f, in src, at, in "false")
+        || is_word(in f, in src, at, in "handle")
+        || is_word(in f, in src, at, in "with")
+    {
+        return fail(inout p);
+    }
+    p.pos = wrapping_add(at, 1);
+    at
+}
+
+pub fn parse_expr(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
+    if p.depth >= MAX_PARSE_DEPTH {
+        return fail(inout p);
+    }
+    p.depth = wrapping_add(p.depth, 1);
+    let r = parse_inner(inout p, in f, in src, inout t);
+    p.depth = wrapping_sub(p.depth, 1);
+    r
+}
+
+fn parse_inner(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
+    let class = class_at(in f, p.pos);
+    let mut n = NONE;
+    if p.pos >= f.class.len() {
+        return fail(inout p);
+    }
+    if p.slots && class == F_SLOT {
+        n = node(inout t, N_SLOT, field(f.s, p.pos), 0, 0, 0, 0);
+        p.pos = wrapping_add(p.pos, 1);
+    } else if class == F_INT || class == F_STR {
+        n = node(inout t, N_LIT, p.pos, 0, 0, 0, 0);
+        p.pos = wrapping_add(p.pos, 1);
+    } else if is_word(in f, in src, p.pos, in "true") || is_word(in f, in src, p.pos, in "false") {
+        n = node(inout t, N_LIT, p.pos, 0, 0, 0, 0);
+        p.pos = wrapping_add(p.pos, 1);
+    } else if class == F_OPEN_PAREN {
+        n = parse_paren(inout p, in f, in src, inout t);
+    } else if class == F_OPEN_BRACE {
+        return parse_block(inout p, in f, in src, inout t);
+    } else {
+        let first = ident(inout p, in f, in src);
+        if p.failed {
+            return NONE;
+        }
+        let mut count: u64 = 1;
+        loop {
+            if !eat(inout p, in f, F_COLONS) {
+                break;
+            }
+            ident(inout p, in f, in src);
+            if p.failed {
+                return NONE;
+            }
+            count = wrapping_add(count, 1);
+        }
+        n = node(inout t, N_REF, first, count, 0, 0, 0);
+    }
+    if p.failed {
+        return NONE;
+    }
+    loop {
+        if !(p.pos < f.class.len() && class_at(in f, p.pos) == F_OPEN_PAREN) {
+            break;
+        }
+        let open = p.pos;
+        p.pos = wrapping_add(p.pos, 1);
+        let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !(p.pos < f.class.len() && class_at(in f, p.pos) == F_CLOSE_PAREN) {
+            loop {
+                let a = parse_expr(inout p, in f, in src, inout t);
+                if p.failed {
+                    return NONE;
+                }
+                args.push(a);
+                if !eat(inout p, in f, F_COMMA) {
+                    break;
+                }
+            }
+        }
+        let close = expect(inout p, in f, F_CLOSE_PAREN);
+        if p.failed {
+            return NONE;
+        }
+        let first_arg = t.kids.len();
+        t.kids.extend(in args.as_slice());
+        n = node(inout t, N_CALL, n, open, close, first_arg, args.len());
+    }
+    n
+}
+
+fn parse_paren(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
+    let open = expect(inout p, in f, F_OPEN_PAREN);
+    if p.pos < f.class.len() && class_at(in f, p.pos) == F_CLOSE_PAREN {
+        let close = expect(inout p, in f, F_CLOSE_PAREN);
+        return node(inout t, N_TUPLE, open, close, t.kids.len(), 0, 0);
+    }
+    let first = parse_expr(inout p, in f, in src, inout t);
+    if p.failed {
+        return NONE;
+    }
+    if !eat(inout p, in f, F_COMMA) {
+        expect(inout p, in f, F_CLOSE_PAREN);
+        if p.failed {
+            return NONE;
+        }
+        return first;
+    }
+    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    values.push(first);
+    loop {
+        if p.pos < f.class.len() && class_at(in f, p.pos) == F_CLOSE_PAREN {
+            break;
+        }
+        if p.pos >= f.class.len() {
+            return fail(inout p);
+        }
+        let v = parse_expr(inout p, in f, in src, inout t);
+        if p.failed {
+            return NONE;
+        }
+        values.push(v);
+        if !eat(inout p, in f, F_COMMA) {
+            break;
+        }
+    }
+    let close = expect(inout p, in f, F_CLOSE_PAREN);
+    if p.failed {
+        return NONE;
+    }
+    let first_value = t.kids.len();
+    t.kids.extend(in values.as_slice());
+    node(inout t, N_TUPLE, open, close, first_value, values.len(), 0)
+}
+
+fn parse_block(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
+    let open = expect(inout p, in f, F_OPEN_BRACE);
+    let mut stmts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut tail = NONE;
+    loop {
+        if p.pos >= f.class.len() {
+            return fail(inout p);
+        }
+        if class_at(in f, p.pos) == F_CLOSE_BRACE {
+            break;
+        }
+        if eat_word(inout p, in f, in src, in "let") {
+            let binder = ident(inout p, in f, in src);
+            if p.failed {
+                return NONE;
+            }
+            expect(inout p, in f, F_EQ);
+            if p.failed {
+                return NONE;
+            }
+            let value = parse_expr(inout p, in f, in src, inout t);
+            if p.failed {
+                return NONE;
+            }
+            expect(inout p, in f, F_SEMI);
+            if p.failed {
+                return NONE;
+            }
+            stmts.push(node(inout t, N_LET, binder, value, NONE, 0, 0));
+        } else {
+            let e = parse_expr(inout p, in f, in src, inout t);
+            if p.failed {
+                return NONE;
+            }
+            if eat(inout p, in f, F_SEMI) {
+                stmts.push(node(inout t, N_STMT, e, 0, 0, 0, 0));
+            } else {
+                tail = e;
+                break;
+            }
+        }
+    }
+    let close = expect(inout p, in f, F_CLOSE_BRACE);
+    if p.failed {
+        return NONE;
+    }
+    let first_stmt = t.kids.len();
+    t.kids.extend(in stmts.as_slice());
+    node(inout t, N_BLOCK, open, close, first_stmt, stmts.len(), tail)
+}
+
+// The whole fragment parses as one expression.
+pub fn parse_all(in f: Frag, in src: Slice[u8], inout t: Tree, slots: bool) -> u64 {
+    let mut p = parser_new(slots);
+    let root = parse_expr(inout p, in f, in src, inout t);
+    if p.failed || p.pos != f.class.len() {
+        return NONE;
+    }
+    root
+}

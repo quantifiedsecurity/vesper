@@ -403,8 +403,9 @@ const FORGE_LONG_IDENTIFIER: usize = 300;
 /// The most bytes a source or policy file may hold, and one more.
 const FORGE_MAX_SOURCE_BYTES: usize = 131072;
 const FORGE_MAX_POLICY_BYTES: usize = 65536;
-/// Sources with no macro that `forge` binds, checks and derives itself (#6623
-/// slice 2): each outcome of the stages after the macro parse, by name.
+/// Sources that `forge` binds, checks and derives itself (#6623 slices 2 and
+/// 3): each outcome of the stages after the macro parse, by name; the
+/// `macro_*` ones are expanded first.
 const FORGE_PLAIN_SOURCES: &[(&str, &str)] = &[
     ("plain_ok", "fn main() -> i64 { 42 }\n"),
     ("plain_blank", "\n\n  \n"),
@@ -498,9 +499,344 @@ const FORGE_PLAIN_SOURCES: &[(&str, &str)] = &[
         "derive_order",
         "fn zeta() -> i64 { Ok(1)? }\nfn alpha(sink f: fn @copy(i64) -> i64) -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
     ),
+    (
+        "macro_d01",
+        r#"macro addone($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn main() -> i64 {
+    let a = addone!(1);
+    addone!(a)
+}
+"#,
+    ),
+    (
+        "macro_d02",
+        r#"macro addone($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn helper(in v: i64, in w: i64) -> i64 {
+    let t = addone!(v);
+    wrapping_add(t, w)
+}
+fn other() -> i64 { 7 }
+fn main() -> i64 { helper(addone!(2), addone!(other())) }
+"#,
+    ),
+    (
+        "macro_d03",
+        r#"macro pair($a: expr, $b: expr) -> expr { quote { ($a, $b) } }
+fn main() -> (i64, String) { pair!(1, "two") }
+"#,
+    ),
+    (
+        "macro_d04",
+        r#"macro pair($a: expr, $b: expr) -> expr { quote { ($b, $a) } }
+fn main() -> (i64, i64) { pair!(1, true) }
+"#,
+    ),
+    (
+        "macro_d05",
+        r#"fn broken() -> i64 { true }
+macro keep($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { keep!(1) }
+"#,
+    ),
+    (
+        "macro_d06",
+        r#"macro keep($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { keep!(keep!(1)) }
+"#,
+    ),
+    (
+        "macro_d07",
+        r#"macro keep($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { keep!(wrapping_add(1, 2)) }
+"#,
+    ),
+    (
+        "macro_d08",
+        r#"macro unused($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { 1 }
+"#,
+    ),
+    (
+        "macro_d09",
+        r#"// before λ 🦀
+macro k($x: expr) -> expr { quote { { let t = 5; wrapping_add(t, $x) } } }
+fn f(in t: i64) -> i64 { k!(t) }
+fn main() -> i64 { let t = 1; f(k!(t)) }
+"#,
+    ),
+    (
+        "macro_d10",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn f(in x: i64, in y: i64) -> i64 { k!(y) }
+fn main() -> i64 { f(1, 2) }
+"#,
+    ),
+    (
+        "macro_d11",
+        r#"macro k() -> expr { quote { missing() } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_d12",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nothing) }
+"#,
+    ),
+    (
+        "macro_d13",
+        r#"macro k($x: expr) -> expr { quote { wrapping_mul($x, $x) } }
+fn main() -> i64 { let a = 3; let b = k!(a); let c = k!(b); c }
+"#,
+    ),
+    (
+        "macro_d14",
+        r#"macro k($x: expr) -> expr { quote { wrapping_add($x, 1, 2) } }
+fn main() -> i64 { k!(1) }
+"#,
+    ),
+    (
+        "macro_d15",
+        r#"macro k($x: expr) -> expr { quote { { let a = $x; let b = a; wrapping_add(a, b) } } }
+fn main() -> i64 { k!(4) }
+"#,
+    ),
+    (
+        "macro_d16",
+        r#"macro k() -> expr { quote { () } }
+fn main() { k!() }
+"#,
+    ),
+    (
+        "macro_d17",
+        r#"copy struct P { x: i64 }
+macro mk($x: expr) -> expr { quote { P { x: $x } } }
+fn main() -> P { mk!(1) }
+"#,
+    ),
+    (
+        "macro_d18",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn f(in x: i64) -> i64 eff [Fail[RuntimeError]] { x / 0 }
+fn main() -> i64 { k!(f(1)) }
+"#,
+    ),
+    (
+        "macro_d19",
+        r#"macro k($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn main() -> i64 {
+    k!(  1  )
+}
+
+"#,
+    ),
+    (
+        "macro_d20",
+        r#"macro k($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn f(in a: i64) -> i64 { /* c */ k!( /* d */ a ) }
+fn main() -> i64 { f(1) }
+"#,
+    ),
+    (
+        "macro_t001",
+        r#"macro twice(/* slot */ $x: expr) -> expr { quote { wrapping_add(/* body */ $x, $x) } }
+fn main() -> u64 { twice!(21) }
+"#,
+    ),
+    (
+        "macro_t002",
+        r#"macro call()->expr{quote{helper()}} fn helper()->i64{42} fn target(in helper:i64)->i64{call!()} fn main()->i64{target(0)}
+"#,
+    ),
+    (
+        "macro_t003",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in n:i64)->i64{let n=keep!(n);n} fn main()->i64{target(42)}
+"#,
+    ),
+    (
+        "macro_t004",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in self:i64)->i64{keep!(self)}
+"#,
+    ),
+    (
+        "macro_t005",
+        r#"macro fixed()->expr{quote{42}} fn target(in unused:i64)->i64{fixed!()}
+"#,
+    ),
+    (
+        "macro_t006",
+        r#"linear struct Ticket{} macro keep($x:expr)->expr{quote{$x}} fn transfer(sink ticket:Ticket)->Ticket{keep!(ticket)} fn finish(sink ticket:Ticket)->i64{let Ticket{}=ticket;42} fn main()->i64{finish(transfer(Ticket{}))}
+"#,
+    ),
+    (
+        "macro_t007",
+        r#"linear struct Ticket{} macro discard($x:expr)->expr{quote{42}} fn target(sink ticket:Ticket)->i64{discard!(ticket)}
+"#,
+    ),
+    (
+        "macro_t008",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in n:i64,in n:i64)->i64{keep!(n)}
+"#,
+    ),
+    (
+        "macro_t009",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target[T](in n:T)->T{keep!(n)}
+"#,
+    ),
+    (
+        "macro_t010",
+        r#"copy struct Pair{x:i64} macro keep($x:expr)->expr{quote{$x}} fn target(in n.{x}:Pair)->i64{keep!(42)}
+"#,
+    ),
+    (
+        "macro_t011",
+        r#"macro call($x:expr)->expr{quote{helper($x)}} fn helper(in x:i64)->i64 eff[Fail[ArithOverflow]]{wrapping_add(x,1)} fn target(in n:i64)->i64 eff[Fail[ArithOverflow]]{call!(n)}
+"#,
+    ),
+    (
+        "macro_t012",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in n:i64)->i64{keep!(n)}
+"#,
+    ),
+    (
+        "macro_t013",
+        r#"macro values()->expr{quote{({let helper=0;helper},helper())}} fn helper()->i64{42} fn target(in helper:i64)->(i64,i64){values!()}
+"#,
+    ),
+    (
+        "macro_t014",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target()->(i64,i64){keep!(({let hidden=1;hidden},hidden))}
+"#,
+    ),
+    (
+        "macro_t015",
+        r#"macro wrap($x:expr)->expr{quote{((helper($x),),())}} fn helper(in n:u64)->u64 eff[Fail[ArithOverflow]]{wrapping_add(n,1)} fn target(in n:u64)->((u64,),()) eff[Fail[ArithOverflow]]{wrap!(n)}
+"#,
+    ),
+    (
+        "macro_t016",
+        r#"macro wrap($x:expr)->expr{quote{($x,)}} fn helper(in n:u64)->u64 eff[Fail[ArithOverflow]]{n+1} fn target(in n:u64)->(u64,) eff[Fail[ArithOverflow]]{wrap!(helper(n))}
+"#,
+    ),
+    (
+        "macro_t017",
+        r#"linear struct Ticket{} macro build($x:expr)->expr{quote{($x,42)}} fn target(sink ticket:Ticket)->(Ticket,i64){build!(ticket)} fn consume(sink pair:(Ticket,i64))->i64{let (ticket,n)=pair;let Ticket{}=ticket;n} fn main()->i64{consume(target(Ticket{}))}
+"#,
+    ),
+    (
+        "macro_t018",
+        r#"linear struct Ticket{} macro twice($x:expr)->expr{quote{($x,$x)}} fn target(sink ticket:Ticket)->(Ticket,Ticket){twice!(ticket)}
+"#,
+    ),
+    (
+        "macro_t019",
+        r#"linear struct Ticket{} macro discard($x:expr)->expr{quote{()}} fn target(sink ticket:Ticket)->(){discard!(ticket)}
+"#,
+    ),
+    (
+        "macro_t020",
+        r#"macro bad()->expr{quote{(true,42)}} fn target()->(i64,i64){bad!()}
+"#,
+    ),
+    (
+        "macro_t021",
+        r#"macro values()->expr{quote{(0,1,2,3,4,5,6,7,8,42)}} fn target()->(i64,i64,i64,i64,i64,i64,i64,i64,i64,i64){values!()}
+"#,
+    ),
+    (
+        "macro_t022",
+        r#"macro value()->expr{quote{((42,),())}} fn target()->((i64,),()){value!()}
+"#,
+    ),
+    (
+        "macro_t023",
+        r#"macro v()->expr{quote{()}} fn target()->(){v!()}
+"#,
+    ),
+    (
+        "macro_t024",
+        r#"macro v()->expr{quote{(42)}} fn target()->i64{v!()}
+"#,
+    ),
+    (
+        "macro_t025",
+        r#"macro v()->expr{quote{(42,)}} fn target()->(i64,){v!()}
+"#,
+    ),
+    (
+        "macro_t026",
+        r#"macro v()->expr{quote{(1,42)}} fn target()->(i64,i64){v!()}
+"#,
+    ),
+    (
+        "macro_t027",
+        r#"macro v($x:expr)->expr{quote{($x,$x)}} fn target(in x:i64)->(i64,i64){v!(x)}
+"#,
+    ),
+    (
+        "macro_t028",
+        r#"macro v($x:expr)->expr{quote{($x,)}} fn target(in x:(i64,i64))->((i64,i64),){v!(x)}
+"#,
+    ),
+    (
+        "macro_t029",
+        r#"macro v()->expr{quote{({let helper=0;helper},helper())}} fn helper()->i64{42} fn target(in helper:i64)->(i64,i64){v!()}
+"#,
+    ),
+    (
+        "macro_t030",
+        r#"macro v()->expr{quote{((1,2),())}} fn target()->((i64,i64),()){v!()}
+"#,
+    ),
+    (
+        "macro_t031",
+        r#"macro bad($x: expr) -> expr {
+    quote {
+        wrapping_add($x, true)
+    }
+}
+fn main() -> i64 {
+    let n = 42;
+    bad!(n)
+}
+
+"#,
+    ),
+    (
+        "macro_t032",
+        r#"macro keep($x: expr) -> expr {
+    quote {
+        $x
+    }
+}
+fn other() -> i64 {
+    true
+}
+fn main() -> i64 {
+    let n = 42;
+    keep!(n)
+}
+
+"#,
+    ),
+    (
+        "macro_t033",
+        r#"macro answer()->expr{quote{helper()}} fn helper()->i64{42} fn main()->i64{let helper=0;answer!()}
+"#,
+    ),
+    (
+        "macro_t034",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn main(){keep!({42;});}
+"#,
+    ),
+    (
+        "macro_t035",
+        r#"effect Log{fn event();} macro event()->expr{quote{Log::event()}} fn main() eff[Log]{event!()}
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 290;
+const MIN_FORGE_INPUT_ANSWERS: usize = 415;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/

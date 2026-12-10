@@ -1,0 +1,607 @@
+// The definitions of a source macro file, the hygienic resolution of one
+// expanded function body and its rendering (#6623, slice 3): the registry of
+// `authority::bind_source`, `resolve::Resolver` for the Forge fragment and
+// `lower::lower_body`.
+use self::expand::{
+    F_IDENT, F_INT, F_STR, Frag, N_BLOCK, N_CALL, N_LET, N_LIT, N_REF, N_STMT, N_TUPLE, NONE,
+    SYNTHETIC, Tree, field
+};
+use @vesper/front::kinds::{k_lower};
+
+// ------------------------------------------------------------ definitions
+
+pub const D_FUNCTION: u64 = 1;
+pub const D_EFFECT: u64 = 2;
+pub const D_OP: u64 = 3;
+pub const D_MACRO: u64 = 4;
+
+pub const PACKAGE_BUILTIN: u64 = 0;
+pub const PACKAGE_SOURCE: u64 = 1;
+
+// The names `bind_source` registers: the builtin package first, then the
+// source's in the byte order of the names.
+pub struct Defs {
+    pub buf: ChunkSeq[u8],
+    pub s: ChunkSeq[u64],
+    pub e: ChunkSeq[u64],
+    pub kind: ChunkSeq[u64],
+    pub pkg: ChunkSeq[u64],
+    pub item: ChunkSeq[u64],
+    // A function's row in the parse, a macro's definition number, an
+    // operation's effect (a definition number).
+    pub aux: ChunkSeq[u64]
+}
+
+pub fn defs_new() -> Defs {
+    Defs {
+        buf: ChunkSeq::new[u8](),
+        s: ChunkSeq::new[u64](),
+        e: ChunkSeq::new[u64](),
+        kind: ChunkSeq::new[u64](),
+        pkg: ChunkSeq::new[u64](),
+        item: ChunkSeq::new[u64](),
+        aux: ChunkSeq::new[u64]()
+    }
+}
+
+pub fn def_add(inout d: Defs, in name: Slice[u8], kind: u64, pkg: u64, item: u64, aux: u64) -> u64 {
+    let at = d.s.len();
+    d.s.push(d.buf.len());
+    d.buf.extend(in name);
+    d.e.push(d.buf.len());
+    d.kind.push(kind);
+    d.pkg.push(pkg);
+    d.item.push(item);
+    d.aux.push(aux);
+    at
+}
+
+pub fn def_name(in d: Defs, i: u64) -> ChunkSeq[u8] {
+    let s = field(d.s, i);
+    let e = field(d.e, i);
+    let mut out_: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let all = d.buf.as_slice();
+    out_.extend(in all[s..e]);
+    out_
+}
+
+pub fn bytes_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Byte order of two names.
+pub fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+pub fn def_find(in d: Defs, in name: Slice[u8]) -> u64 {
+    for i in 0..d.s.len() {
+        let have = def_name(in d, i);
+        if bytes_equal(in have.as_slice(), in name) {
+            return i;
+        }
+    }
+    NONE
+}
+
+// The builtin definitions of `bind_source`, in item order.
+pub const BUILTIN_FAIL: u64 = 0;
+pub const BUILTIN_FAIL_RAISE: u64 = 1;
+
+pub fn builtin_defs(inout d: Defs) {
+    def_add(inout d, in "Fail".as_bytes(), D_EFFECT, PACKAGE_BUILTIN, 0, NONE);
+    def_add(inout d, in "Fail::raise".as_bytes(), D_OP, PACKAGE_BUILTIN, 1, 0);
+    def_add(inout d, in "wrapping_add".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 2, NONE);
+    def_add(inout d, in "wrapping_mul".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 3, NONE);
+    def_add(inout d, in "wrapping_sub".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 4, NONE);
+}
+
+// The names `reserved` refuses to a function, macro, type or effect.
+pub fn reserved_name(in name: Slice[u8]) -> bool {
+    is_one_of(in name, "u8", "u32", "u64", "i64", "f64", "bool", "Unit", "Never")
+        || is_one_of(
+            in name,
+            "String",
+            "RuntimeError",
+            "ArithOverflow",
+            "Option",
+            "Result",
+            "Fail",
+            "wrapping_add",
+            "wrapping_sub"
+        )
+        || bytes_equal(in name, in "wrapping_mul".as_bytes())
+}
+
+fn is_one_of(
+    in name: Slice[u8],
+    in a: Str,
+    in b: Str,
+    in c: Str,
+    in d: Str,
+    in e: Str,
+    in f: Str,
+    in g: Str,
+    in h: Str
+) -> bool {
+    bytes_equal(in name, in a.as_bytes())
+        || bytes_equal(in name, in b.as_bytes())
+        || bytes_equal(in name, in c.as_bytes())
+        || bytes_equal(in name, in d.as_bytes())
+        || bytes_equal(in name, in e.as_bytes())
+        || bytes_equal(in name, in f.as_bytes())
+        || bytes_equal(in name, in g.as_bytes())
+        || bytes_equal(in name, in h.as_bytes())
+}
+
+// ------------------------------------------------------------------ walk
+
+// The state of one body's resolution.
+pub struct Walk {
+    // The binders in scope: token, binder number and origin.
+    pub sc_tok: ChunkSeq[u64],
+    pub sc_bid: ChunkSeq[u64],
+    pub sc_org: ChunkSeq[u64],
+    // The binders in the order the resolver records them: their tokens.
+    pub b_tok: ChunkSeq[u64],
+    // The operations, `OP_WORDS` each: token, definition, the number of
+    // origins, then three origin slots.
+    pub ops: ChunkSeq[u64],
+    // The definitions called, in evaluation order.
+    pub calls: ChunkSeq[u64],
+    pub failed: bool
+}
+
+pub const OP_WORDS: u64 = 6;
+const OP_ORIGIN_SLOTS: u64 = 3;
+
+pub fn walk_new() -> Walk {
+    Walk {
+        sc_tok: ChunkSeq::new[u64](),
+        sc_bid: ChunkSeq::new[u64](),
+        sc_org: ChunkSeq::new[u64](),
+        b_tok: ChunkSeq::new[u64](),
+        ops: ChunkSeq::new[u64](),
+        calls: ChunkSeq::new[u64](),
+        failed: false
+    }
+}
+
+fn token_text(in f: Frag, in src: Slice[u8], i: u64) -> ChunkSeq[u8] {
+    let s = field(f.s, i);
+    let e = field(f.e, i);
+    let mut out_: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out_.extend(in src[s..e]);
+    out_
+}
+
+// The resolution of a path or a binder in `Tree` columns `c`/`d`.
+pub const RES_LOCAL: u64 = 1;
+pub const RES_GLOBAL: u64 = 2;
+
+// Adds `origin` to the sorted origin set at `at` of `ops` (slot count at
+// word 2); a fourth distinct origin fails.
+fn add_origin(inout w: Walk, at: u64, origin: u64) {
+    let n = field(w.ops, wrapping_add(at, 2));
+    for i in 0..n {
+        if field(w.ops, wrapping_add(wrapping_add(at, 3), i)) == origin {
+            return;
+        }
+    }
+    if n >= OP_ORIGIN_SLOTS {
+        w.failed = true;
+        return;
+    }
+    w.ops.try_set(wrapping_add(wrapping_add(at, 3), n), origin);
+    w.ops.try_set(wrapping_add(at, 2), wrapping_add(n, 1));
+    // Keep the slots sorted.
+    let mut k = n;
+    loop {
+        if k == 0 {
+            break;
+        }
+        let here = field(w.ops, wrapping_add(wrapping_add(at, 3), k));
+        let before = field(w.ops, wrapping_add(wrapping_add(at, 3), wrapping_sub(k, 1)));
+        if before <= here {
+            break;
+        }
+        w.ops.try_set(wrapping_add(wrapping_add(at, 3), k), before);
+        w.ops.try_set(wrapping_add(wrapping_add(at, 3), wrapping_sub(k, 1)), here);
+        k = wrapping_sub(k, 1);
+    }
+}
+
+// The path of a reference joined with `::`.
+fn path_key(in f: Frag, in src: Slice[u8], first: u64, count: u64) -> ChunkSeq[u8] {
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..count {
+        if k > 0 {
+            key.extend(in "::".as_bytes());
+        }
+        let part = token_text(in f, in src, wrapping_add(first, wrapping_mul(k, 2)));
+        key.extend(in part.as_slice());
+    }
+    key
+}
+
+// The nearest binder in scope with the token's origin and spelling.
+fn lookup_local(in w: Walk, in f: Frag, in src: Slice[u8], token: u64) -> u64 {
+    let origin = field(f.origin, token);
+    let name = token_text(in f, in src, token);
+    let mut i = w.sc_tok.len();
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = wrapping_sub(i, 1);
+        if field(w.sc_org, i) == origin {
+            let other = token_text(in f, in src, field(w.sc_tok, i));
+            if bytes_equal(in other.as_slice(), in name.as_slice()) {
+                return field(w.sc_bid, i);
+            }
+        }
+    }
+    NONE
+}
+
+// Resolves the path of the reference node `n`; a global is a call target
+// the caller records.
+fn resolve_path(
+    inout w: Walk,
+    in f: Frag,
+    in src: Slice[u8],
+    in d: Defs,
+    inout t: Tree,
+    n: u64,
+    callee: bool
+) -> u64 {
+    let first = field(t.a, n);
+    let count = field(t.b, n);
+    let origin = field(f.origin, first);
+    for k in 0..count {
+        let at = wrapping_add(first, wrapping_mul(k, 2));
+        if field(f.origin, at) != origin || field(f.s, at) == SYNTHETIC {
+            w.failed = true;
+            return NONE;
+        }
+    }
+    if count == 1 && !callee {
+        let bid = lookup_local(in w, in f, in src, first);
+        if bid != NONE {
+            t.c.try_set(n, RES_LOCAL);
+            t.d.try_set(n, bid);
+            return NONE;
+        }
+    }
+    if !callee {
+        // A global used as a value: not a call target.
+        w.failed = true;
+        return NONE;
+    }
+    if count == 1 {
+        let bid = lookup_local(in w, in f, in src, first);
+        if bid != NONE {
+            // A call through a local: an indirect call.
+            w.failed = true;
+            return NONE;
+        }
+    }
+    let key = path_key(in f, in src, first, count);
+    let def = def_find(in d, in key.as_slice());
+    if def == NONE {
+        w.failed = true;
+        return NONE;
+    }
+    let kind = field(d.kind, def);
+    if kind != D_FUNCTION && kind != D_OP {
+        w.failed = true;
+        return NONE;
+    }
+    // The built-in `Fail::raise` carries a type argument the port does not
+    // resolve.
+    if field(d.pkg, def) == PACKAGE_BUILTIN && field(d.item, def) == BUILTIN_FAIL_RAISE {
+        w.failed = true;
+        return NONE;
+    }
+    t.c.try_set(n, RES_GLOBAL);
+    t.d.try_set(n, def);
+    def
+}
+
+pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout t: Tree, n: u64) {
+    if w.failed || n == NONE {
+        w.failed = true;
+        return;
+    }
+    let kind = field(t.kind, n);
+    if kind == N_LIT {
+        return;
+    }
+    if kind == N_REF {
+        resolve_path(inout w, in f, in src, in d, inout t, n, false);
+        return;
+    }
+    if kind == N_TUPLE {
+        let first = field(t.c, n);
+        for i in 0..field(t.d, n) {
+            walk_node(inout w, in f, in src, in d, inout t, field(t.kids, wrapping_add(first, i)));
+        }
+        return;
+    }
+    if kind == N_CALL {
+        let callee = field(t.a, n);
+        if field(t.kind, callee) != N_REF {
+            w.failed = true;
+            return;
+        }
+        let def = resolve_path(inout w, in f, in src, in d, inout t, callee, true);
+        if w.failed || def == NONE {
+            w.failed = true;
+            return;
+        }
+        let open = field(t.b, n);
+        let close = field(t.c, n);
+        let first_token = field(t.a, callee);
+        let at = w.ops.len();
+        w.ops.push(first_token);
+        w.ops.push(def);
+        w.ops.push(0);
+        w.ops.push(NONE);
+        w.ops.push(NONE);
+        w.ops.push(NONE);
+        add_origin(inout w, at, field(f.origin, open));
+        add_origin(inout w, at, field(f.origin, close));
+        let path_count = field(t.b, callee);
+        for k in 0..path_count {
+            add_origin(inout w, at, field(f.origin, wrapping_add(first_token, wrapping_mul(k, 2))));
+        }
+        let first_arg = field(t.d, n);
+        for i in 0..field(t.e, n) {
+            walk_node(
+                inout w,
+                in f,
+                in src,
+                in d,
+                inout t,
+                field(t.kids, wrapping_add(first_arg, i))
+            );
+        }
+        w.calls.push(def);
+        return;
+    }
+    if kind == N_BLOCK {
+        let mark = w.sc_tok.len();
+        let first = field(t.c, n);
+        for i in 0..field(t.d, n) {
+            let s = field(t.kids, wrapping_add(first, i));
+            if field(t.kind, s) == N_LET {
+                walk_node(inout w, in f, in src, in d, inout t, field(t.b, s));
+                let bid = w.b_tok.len();
+                let token = field(t.a, s);
+                w.b_tok.push(token);
+                t.c.try_set(s, bid);
+                w.sc_tok.push(token);
+                w.sc_bid.push(bid);
+                w.sc_org.push(field(f.origin, token));
+            } else {
+                walk_node(inout w, in f, in src, in d, inout t, field(t.a, s));
+            }
+        }
+        let tail = field(t.e, n);
+        if tail != NONE {
+            walk_node(inout w, in f, in src, in d, inout t, tail);
+        }
+        w.sc_tok.truncate(mark);
+        w.sc_bid.truncate(mark);
+        w.sc_org.truncate(mark);
+        return;
+    }
+    w.failed = true;
+}
+
+// Whether a binder spelling is one `validate_binder` accepts.
+pub fn binder_ok(in f: Frag, in src: Slice[u8], token: u64) -> bool {
+    if field(f.raw, token) != widen_u64(k_lower()) {
+        return false;
+    }
+    let text = token_text(in f, in src, token);
+    if text.len() == 1 && text.try_get(0).unwrap_or(0) == UNDERSCORE {
+        return false;
+    }
+    true
+}
+
+const UNDERSCORE: u8 = 95;
+
+// ----------------------------------------------------------------- emit
+
+// The rendered body: its text and one segment per written piece (the range
+// in the text and the token it is attributed to).
+pub struct Out {
+    pub text: ChunkSeq[u8],
+    pub seg_s: ChunkSeq[u64],
+    pub seg_e: ChunkSeq[u64],
+    pub seg_tok: ChunkSeq[u64],
+    pub failed: bool
+}
+
+pub fn out_new() -> Out {
+    Out {
+        text: ChunkSeq::new[u8](),
+        seg_s: ChunkSeq::new[u64](),
+        seg_e: ChunkSeq::new[u64](),
+        seg_tok: ChunkSeq::new[u64](),
+        failed: false
+    }
+}
+
+fn emit(inout o: Out, in text: Slice[u8], token: u64) {
+    if token == NONE {
+        o.failed = true;
+        return;
+    }
+    o.seg_s.push(o.text.len());
+    o.text.extend(in text);
+    o.seg_e.push(o.text.len());
+    o.seg_tok.push(token);
+}
+
+const LOCAL_PREFIX: Str = "__forge_local_";
+
+// `__forge_local_N`.
+pub fn local_name(n: u64) -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in LOCAL_PREFIX.as_bytes());
+    put_decimal(inout name, n);
+    name
+}
+
+pub fn put_decimal(inout out_: ChunkSeq[u8], n: u64) {
+    if n >= 10 {
+        put_decimal(inout out_, n / 10);
+    }
+    out_.push(wrapping_add(DIGIT_ZERO, narrow_u8(n % 10)));
+}
+
+const DIGIT_ZERO: u8 = 48;
+
+fn narrow_u8(n: u64) -> u8 {
+    let mut v: u8 = 0;
+    for _ in 0..n {
+        v = wrapping_add(v, 1);
+    }
+    v
+}
+
+fn anchor_ok(in f: Frag, token: u64) -> bool {
+    token != NONE && field(f.s, token) != SYNTHETIC
+}
+
+pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: Tree, n: u64) {
+    if o.failed || n == NONE {
+        o.failed = true;
+        return;
+    }
+    let kind = field(t.kind, n);
+    if kind == N_REF {
+        let first = field(t.a, n);
+        if !anchor_ok(in f, first) {
+            o.failed = true;
+            return;
+        }
+        let name = local_name(field(t.d, n));
+        emit(inout o, in name.as_slice(), first);
+        return;
+    }
+    if kind == N_LIT {
+        let token = field(t.a, n);
+        if !anchor_ok(in f, token) {
+            o.failed = true;
+            return;
+        }
+        let text = token_text(in f, in src, token);
+        emit(inout o, in text.as_slice(), token);
+        return;
+    }
+    if kind == N_CALL {
+        let callee = field(t.a, n);
+        let open = field(t.b, n);
+        if !anchor_ok(in f, open) || field(t.kind, callee) != N_REF {
+            o.failed = true;
+            return;
+        }
+        let def = field(t.d, callee);
+        let first = field(t.a, callee);
+        if !anchor_ok(in f, first) {
+            o.failed = true;
+            return;
+        }
+        let callee_name = def_name(in d, def);
+        emit(inout o, in callee_name.as_slice(), first);
+        emit(inout o, in "(".as_bytes(), open);
+        let first_arg = field(t.d, n);
+        for i in 0..field(t.e, n) {
+            if i > 0 {
+                emit(inout o, in ", ".as_bytes(), open);
+            }
+            emit_node(inout o, in f, in src, in d, in t, field(t.kids, wrapping_add(first_arg, i)));
+        }
+        emit(inout o, in ")".as_bytes(), open);
+        return;
+    }
+    if kind == N_TUPLE {
+        let open = field(t.a, n);
+        let close = field(t.b, n);
+        if !anchor_ok(in f, open) || !anchor_ok(in f, close) {
+            o.failed = true;
+            return;
+        }
+        emit(inout o, in "(".as_bytes(), open);
+        let count = field(t.d, n);
+        let first = field(t.c, n);
+        for i in 0..count {
+            if i > 0 {
+                emit(inout o, in ", ".as_bytes(), open);
+            }
+            emit_node(inout o, in f, in src, in d, in t, field(t.kids, wrapping_add(first, i)));
+        }
+        if count == 1 {
+            emit(inout o, in ",".as_bytes(), open);
+        }
+        emit(inout o, in ")".as_bytes(), close);
+        return;
+    }
+    if kind == N_BLOCK {
+        let open = field(t.a, n);
+        if !anchor_ok(in f, open) {
+            o.failed = true;
+            return;
+        }
+        emit(inout o, in "{".as_bytes(), open);
+        let first = field(t.c, n);
+        for i in 0..field(t.d, n) {
+            let s = field(t.kids, wrapping_add(first, i));
+            emit(inout o, in " ".as_bytes(), open);
+            if field(t.kind, s) == N_LET {
+                let binder = field(t.a, s);
+                if !anchor_ok(in f, binder) {
+                    o.failed = true;
+                    return;
+                }
+                emit(inout o, in "let ".as_bytes(), binder);
+                let name = local_name(field(t.c, s));
+                emit(inout o, in name.as_slice(), binder);
+                emit(inout o, in " = ".as_bytes(), binder);
+                emit_node(inout o, in f, in src, in d, in t, field(t.b, s));
+                emit(inout o, in ";".as_bytes(), binder);
+            } else {
+                emit_node(inout o, in f, in src, in d, in t, field(t.a, s));
+                emit(inout o, in ";".as_bytes(), open);
+            }
+        }
+        let tail = field(t.e, n);
+        if tail != NONE {
+            emit(inout o, in " ".as_bytes(), open);
+            emit_node(inout o, in f, in src, in d, in t, tail);
+        }
+        emit(inout o, in " }".as_bytes(), open);
+        return;
+    }
+    o.failed = true;
+}
