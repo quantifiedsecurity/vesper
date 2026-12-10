@@ -2,58 +2,134 @@
 //! relocatable segmented `FrameStack`, `FrameId`, `Address`, `FrameError`,
 //! word/byte/address read/write, LIFO `pop`, relocation, and error invariants
 //! against `vesper_pulse::frames::FrameStack`.
-mod std_io_support;
+//!
+//! Each check is a driver package built as a native executable by the shipped
+//! `vesper` (no Rust compiler is linked) and run as a process; the oracle
+//! values come from this crate, the Rust seed copy.
 
-use std_io_support::{MODES, Temp, agree};
-use vesper::{ffi_lowering, packages};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use vesper_pulse::frames::{Address, FrameError, FrameStack};
 
-fn pulse_imports() -> ffi_lowering::Imports {
-    let (triple, abi) = packages::vsys_target(None).expect("host target");
-    let os = if cfg!(target_os = "linux") {
-        "linux"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "windows"
-    };
-    let arch = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x86_64"
-    };
-    let path = format!("crates/vesper-pulse/vesper/pulse-{os}-{arch}.vsys");
-    let text = std::fs::read_to_string(&path).expect("read pulse .vsys");
-    let text = text.replace("@TARGET@", triple).replace("@ABI@", abi);
-    let mut imports = ffi_lowering::Imports::new();
-    imports
-        .add(&text, ffi_lowering::Handler::Direct)
-        .expect("import pulse .vsys");
-    imports
+/// The `vesper` executable the drivers are built with. The shipped compiler,
+/// not the Rust one: this test links no compiler. Left unset it is `vesper` on
+/// `PATH`.
+const COMPILER_ENV: &str = "VESPER_PORT_COMPILER";
+/// The `@vesper/pulse` manifest (`Loom.toml`); by default the one in
+/// `../vesper` of this crate. Bazel passes the runfiles path.
+const PULSE_MANIFEST_ENV: &str = "VESPER_PULSE_MANIFEST";
+/// The two code generators the drivers run under, as the JIT's optimizer on
+/// and off did: the default build and `--no-opt`.
+const BUILD_FLAGS: [&[&str]; 2] = [&[], &["--no-opt"]];
+/// A driver's exit status when its check equals the Rust oracle's value.
+const MATCHED: i32 = 0;
+/// The effect row of a driver that calls the `.vsys` imports.
+const FFI_ROW: &str = " eff [Ffi[PulseSys]]";
+
+/// A scratch directory removed on drop.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vesper-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
-fn check_pulse_driver(source: &str) -> ffi_lowering::ForeignChecked {
-    let dir = Temp::new("pulse-port");
-    let pulse_pkg = std::fs::canonicalize("crates/vesper-pulse/vesper").unwrap();
-    std::fs::create_dir_all(dir.path().join("src")).unwrap();
-    std::fs::write(
-        dir.path().join("Loom.toml"),
-        format!(
-            "[package]\nname = \"@test/pulse-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper/pulse\" = {{ version = \"^0.1\", path = {:?} }}\n",
-            pulse_pkg
-        ),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("src/lib.ves"), source).unwrap();
-    let assembled = packages::load(dir.path()).expect("load @test/pulse-driver");
-    assert!(
-        assembled.ok(),
-        "{:?} {:?}",
-        assembled.diagnostics,
-        assembled.manifest_errors
-    );
-    ffi_lowering::check_module(&assembled.module, &pulse_imports())
-        .unwrap_or_else(|e| panic!("{e}: {:?}", e.diagnostics))
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pulse_package() -> PathBuf {
+    let dir = match std::env::var_os(PULSE_MANIFEST_ENV) {
+        Some(manifest) => Path::new(&manifest)
+            .parent()
+            .expect("the manifest is in a directory")
+            .to_path_buf(),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../vesper"),
+    };
+    std::path::absolute(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+}
+
+/// A file that a driver executable inherits at the same descriptor number.
+#[cfg(unix)]
+fn inheritable(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `F_SETFD` on a descriptor this test owns.
+    let status = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
+    assert_eq!(status, 0, "clear close-on-exec");
+}
+
+/// Builds the driver package `source` (a library of `entry` and its helpers,
+/// with a `main` that compares `entry()` to `want` appended) as a native
+/// executable with the shipped compiler, under each of [`BUILD_FLAGS`], and
+/// runs it: it exits [`MATCHED`] when the Vesper value is the Rust oracle's.
+/// `ffi` is whether `entry` reaches the `.vsys` imports.
+fn agree(source: &str, entry: &str, ffi: bool, want: u64) {
+    let compiler = match std::env::var_os(COMPILER_ENV) {
+        Some(path) => std::path::absolute(&path).unwrap_or_else(|_| path.into()),
+        None => PathBuf::from("vesper"),
+    };
+    for flags in BUILD_FLAGS {
+        let dir = Temp::new("pulse-port");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let package = pulse_package().display().to_string().replace('\\', "/");
+        std::fs::write(
+            dir.path().join("Loom.toml"),
+            format!(
+                "[package]\nname = \"@test/pulse-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper/pulse\" = {{ version = \"^0.1\", path = \"{package}\" }}\n"
+            ),
+        )
+        .unwrap();
+        let row = if ffi { FFI_ROW } else { "" };
+        std::fs::write(
+            dir.path().join("src/lib.ves"),
+            format!("{source}\nfn main() -> u64{row} {{\n    if {entry}() == {want} {{ 0 }} else {{ 1 }}\n}}\n"),
+        )
+        .unwrap();
+        let exe = dir
+            .path()
+            .join(format!("driver{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new(&compiler)
+            .arg("build")
+            .arg(dir.path())
+            .arg("-o")
+            .arg(&exe)
+            .args(flags)
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", compiler.display()));
+        assert!(
+            built.status.success(),
+            "{entry} {flags:?}: vesper build failed\n{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let ran = Command::new(&exe)
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+        assert_eq!(
+            ran.status.code(),
+            Some(MATCHED),
+            "{entry} {flags:?}: the driver disagrees with the Rust oracle ({want})\n{}{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
 }
 
 #[test]
@@ -126,7 +202,6 @@ pub fn check() -> u64 {
     }
 }
 "#;
-    let checked = check_pulse_driver(src);
     let expected = rust_sum
         + rust_after * 1000
         + rust_depth * 1_000_000
@@ -135,7 +210,7 @@ pub fn check() -> u64 {
         + rust_pop_lens * 10_000_000_000
         + rust_final_depth
         + rust_final_segs;
-    assert_eq!(agree(&checked, "check", &MODES), expected);
+    agree(src, "check", false, expected);
 }
 
 #[test]
@@ -246,9 +321,8 @@ pub fn check_errors() -> u64 {
     }
 }
 "#;
-    let checked = check_pulse_driver(src);
     let expected = 3 + 10 + 6 * 100 + 4 * 1000 + 4 * 10000 + 5 * 100000;
-    assert_eq!(agree(&checked, "check_errors", &MODES), expected);
+    agree(src, "check_errors", false, expected);
 }
 
 #[cfg(target_os = "linux")]
@@ -261,15 +335,7 @@ pub fn check_epoll() -> u64 eff [Ffi[PulseSys]] {
     epoll_pipe_roundtrip_check()
 }
 "#;
-    let checked = check_pulse_driver(src);
-    assert_eq!(
-        agree(
-            &checked,
-            "check_epoll",
-            &[std_io_support::Mode::Jit, std_io_support::Mode::JitNoOpt],
-        ),
-        100
-    );
+    agree(src, "check_epoll", true, 100);
 }
 
 #[cfg(windows)]
@@ -282,15 +348,7 @@ pub fn check_iocp() -> u64 eff [Ffi[PulseSys]] {
     iocp_roundtrip_check()
 }
 "#;
-    let checked = check_pulse_driver(src);
-    assert_eq!(
-        agree(
-            &checked,
-            "check_iocp",
-            &[std_io_support::Mode::Jit, std_io_support::Mode::JitNoOpt],
-        ),
-        100
-    );
+    agree(src, "check_iocp", true, 100);
 }
 
 #[cfg(target_os = "macos")]
@@ -303,15 +361,7 @@ pub fn check_kqueue() -> u64 eff [Ffi[PulseSys]] {
     kqueue_pipe_roundtrip_check()
 }
 "#;
-    let checked = check_pulse_driver(src);
-    assert_eq!(
-        agree(
-            &checked,
-            "check_kqueue",
-            &[std_io_support::Mode::Jit, std_io_support::Mode::JitNoOpt],
-        ),
-        100
-    );
+    agree(src, "check_kqueue", true, 100);
 }
 
 #[test]
@@ -355,9 +405,8 @@ pub fn check_names() -> u64 {
     acc
 }
 "#;
-    let checked = check_pulse_driver(src);
     let expected = 1 + 10 + 100 + 2 * 1000 + 3 * 10000 + 4 * 100000;
-    assert_eq!(agree(&checked, "check_names", &MODES), expected);
+    agree(src, "check_names", false, expected);
 }
 
 #[test]
@@ -448,7 +497,6 @@ pub fn check_queue() -> u64 {
     }
 }
 "#;
-    let checked = check_pulse_driver(src);
     let expected = 3
         + 10
         + 100
@@ -460,7 +508,7 @@ pub fn check_queue() -> u64 {
         + 2 * 100000000
         + 1000000000
         + 10000000000;
-    assert_eq!(agree(&checked, "check_queue", &MODES), expected);
+    agree(src, "check_queue", false, expected);
 }
 
 #[test]
@@ -546,7 +594,6 @@ pub fn check_scheduler() -> u64 {
     acc
 }
 "#;
-    let checked = check_pulse_driver(src);
     let expected = 1
         + 2 * 10
         + 100
@@ -558,7 +605,7 @@ pub fn check_scheduler() -> u64 {
         + 42 * 1000000000
         + 7 * 100000000000
         + 1000000000000;
-    assert_eq!(agree(&checked, "check_scheduler", &MODES), expected);
+    agree(src, "check_scheduler", false, expected);
 }
 
 #[test]
@@ -667,7 +714,6 @@ pub fn check_select() -> u64 {
     acc
 }
 "#;
-    let checked = check_pulse_driver(src);
     let expected_auto_sel: u64 = if cfg!(target_os = "linux") {
         1
     } else if cfg!(target_os = "macos") {
@@ -682,7 +728,7 @@ pub fn check_select() -> u64 {
         + rust_order_code * 10000
         + rust_compiled_mask * 1_000_000
         + expected_auto_sel * 100_000_000;
-    assert_eq!(agree(&checked, "check_select", &MODES), expected);
+    agree(src, "check_select", false, expected);
 }
 
 #[test]
@@ -880,8 +926,7 @@ pub fn check_pool() -> u64 {
     h
 }
 "#;
-    let checked = check_pulse_driver(src);
-    assert_eq!(agree(&checked, "check_pool", &MODES), h);
+    agree(src, "check_pool", false, h);
 }
 
 /// The readiness scenario's Vesper source for this host: the epoll driver
@@ -985,6 +1030,7 @@ fn readiness_completion_driver_matches_rust() {
         .write(true)
         .open(dir.path().join("data"))
         .unwrap();
+    inheritable(&file);
 
     // The scenario, in Rust.
     let mut h: u64 = 14695981039346656037;
@@ -1138,15 +1184,7 @@ pub fn scenario() -> u64 eff [Ffi[PulseSys]] {
 }
 "#
     .replace("@FD@", &file.as_raw_fd().to_string());
-    let checked = check_pulse_driver(&readiness_scenario(&src));
-    assert_eq!(
-        agree(
-            &checked,
-            "scenario",
-            &[std_io_support::Mode::Jit, std_io_support::Mode::JitNoOpt]
-        ),
-        want
-    );
+    agree(&readiness_scenario(&src), "scenario", true, want);
 }
 
 /// `@vesper/pulse`'s io_uring driver against `vesper_pulse::uring::IoDriver`
@@ -1260,6 +1298,7 @@ fn uring_completion_driver_matches_rust() {
         .write(true)
         .open(dir.path().join("data"))
         .unwrap();
+    inheritable(&file);
 
     // The scenario, in Rust.
     let mut s = State {
@@ -1485,13 +1524,5 @@ pub fn scenario() -> u64 eff [Ffi[PulseSys]] {
 }
 "#
     .replace("@FD@", &file.as_raw_fd().to_string());
-    let checked = check_pulse_driver(&src);
-    assert_eq!(
-        agree(
-            &checked,
-            "scenario",
-            &[std_io_support::Mode::Jit, std_io_support::Mode::JitNoOpt]
-        ),
-        want
-    );
+    agree(&src, "scenario", true, want);
 }
