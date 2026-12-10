@@ -2765,10 +2765,7 @@ fn record_cli_front_goldens() {
 /// A valid program must never decline: the list only shrinks, and the test
 /// fails both when a source joins it and when one leaves it without being
 /// removed.
-const CHECK_VALID_DECLINES: &[&str] = &[
-    // by-value `for` over a linear generator (#6554)
-    "tests/fixtures/lean_extract/linear_generator.ves",
-];
+const CHECK_VALID_DECLINES: &[&str] = &[];
 
 /// The `lean_extract` fixtures with generators that `emit --emit lean` answers
 /// in the Rust-free `vesper` (#6944): each answer is a Lean module.
