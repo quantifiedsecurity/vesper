@@ -4,15 +4,17 @@
 // (serde_json's text and positions for a malformed one), encoded as the word
 // stream `@vesper/semver` takes, and its results are written here in the
 // Rust tool's text and `serde_json::to_string_pretty` forms.
-use @vesper/semver::{Q, R, compare, release};
+use @vesper/semver::{Q, compare, release};
 use @vesper-std/fs::{IoError, error_text, read_path};
 use @vesper/tool-kit::{
-    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, json_string,
-    print, push_decimal, report_error, same, starts_with_byte
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, print,
+    report_error, same, starts_with_byte
 };
-use self::enc::{Enc, finish, new_enc, word_at};
-use self::reader::{error_text as reader_error_text, new_reader};
-use self::stream::decode_interface;
+use @vesper/semver-core::{
+    Enc, REL_NEW_LEN, REL_NEW_OFF, REL_OLD_LEN, REL_OLD_OFF, RELEASE_HEADER_WORDS,
+    RELEASE_ISSUE_WORDS, compatible, finish, json_release, json_report, line_feed, new_enc,
+    put_range, read_interface, release_issue_count, text_report, version_error, word_at
+};
 
 const USAGE: Str = "Usage: vesper semver <old.vhir> <new.vhir> [--json] [--old-version X --new-version Y]\n";
 const HELP_LONG: Str = "--help";
@@ -20,48 +22,10 @@ const HELP_SHORT: Str = "-h";
 const JSON_FLAG: Str = "--json";
 const OLD_VERSION_FLAG: Str = "--old-version";
 const NEW_VERSION_FLAG: Str = "--new-version";
-const OPTION_START: u8 = 45;
-const LINE_FEED: u8 = 10;
-const SPACE: u8 = 32;
-const QUOTE: u8 = 39;
-const COMMA: u8 = 44;
-const OBJECT_START: u8 = 123;
-const OBJECT_END: u8 = 125;
-const ARRAY_START: u8 = 91;
-const ARRAY_END: u8 = 93;
 // The files a run compares.
 const PATH_COUNT: u64 = 2;
-// `RELEASE_POLICY_VERSION` of crates/vesper-semver/src/release.rs.
-const RELEASE_POLICY_VERSION: u64 = 1;
-// Spaces of one level of `to_string_pretty`'s indent.
-const INDENT_WIDTH: u64 = 2;
-// The words of `@vesper/semver`'s results.
-const ISSUE_WORDS: u64 = 9;
-const ADAPTER_WORDS: u64 = 3;
-const RELEASE_HEADER_WORDS: u64 = 5;
-const RELEASE_ISSUE_WORDS: u64 = 3;
-// `Classification` as `compare` numbers it.
-const CLASS_PATCH: u64 = 0;
-const CLASS_MINOR: u64 = 1;
-const CLASS_MAJOR: u64 = 2;
-// `IssueKind` as `compare` numbers it.
-const KIND_BREAKING: u64 = 0;
-// `ReleaseBump` as `release` numbers it (0 is none).
-const BUMP_PATCH: u64 = 1;
-const BUMP_MINOR: u64 = 2;
-const BUMP_MAJOR: u64 = 3;
-// `ReleaseIssueCode` as `release` numbers it.
-const CODE_UNKNOWN_INTERFACE: u64 = 0;
-const CODE_PRERELEASE: u64 = 1;
-const CODE_NON_INCREASING: u64 = 2;
-// `release` ends in an error on the old (1) or the new (2) version.
-const ERR_OLD: u64 = 1;
-// The words of `release`: the bump, then the two versions' ranges.
-const REL_BUMP: u64 = 0;
-const REL_OLD_OFF: u64 = 1;
-const REL_OLD_LEN: u64 = 2;
-const REL_NEW_OFF: u64 = 3;
-const REL_NEW_LEN: u64 = 4;
+const OPTION_START: u8 = 45;
+const QUOTE: u8 = 39;
 
 // What the arguments say.
 struct Parsed {
@@ -173,11 +137,10 @@ fn load(in path: Slice[u8], inout e: Enc, inout message: ChunkSeq[u8]) -> bool e
         },
         Option::None => (),
     }
-    let mut r = new_reader(in data.as_slice());
-    if !decode_interface(inout r, inout e) {
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_interface(in data.as_slice(), inout e, inout detail) {
         message.extend(in path);
         message.extend(in ": invalid interface: ".as_bytes());
-        let detail = reader_error_text(in r);
         message.extend(in detail.as_slice());
         return false;
     }
@@ -187,305 +150,6 @@ fn load(in path: Slice[u8], inout e: Enc, inout message: ChunkSeq[u8]) -> bool e
 // ---------------------------------------------------------------------------
 // Text.
 
-fn class_name(class: u64) -> Str {
-    if class == CLASS_PATCH {
-        "patch"
-    } else if class == CLASS_MINOR {
-        "minor"
-    } else if class == CLASS_MAJOR {
-        "major"
-    } else {
-        "unknown"
-    }
-}
-
-fn put_range(inout r#out: ChunkSeq[u8], in pool: ChunkSeq[u8], off: u64, len: u64) {
-    r#out.extend(in pool[off..wrapping_add(off, len)]);
-}
-
-fn line_feed(inout r#out: ChunkSeq[u8]) {
-    r#out.push(LINE_FEED);
-}
-
-// `print_report`.
-fn text_report(inout r#out: ChunkSeq[u8], in q: Q) {
-    r#out.extend(in class_name(q.class).as_bytes());
-    line_feed(inout r#out);
-    let issues = q.issues.len() / ISSUE_WORDS;
-    for i in 0..issues {
-        let k = wrapping_mul(i, ISSUE_WORDS);
-        put_range(
-            inout r#out,
-            in q.pool,
-            word_at(in q.issues, wrapping_add(k, 1)),
-            word_at(in q.issues, wrapping_add(k, 2))
-        );
-        r#out.extend(in " [".as_bytes());
-        put_range(
-            inout r#out,
-            in q.pool,
-            word_at(in q.issues, wrapping_add(k, 3)),
-            word_at(in q.issues, wrapping_add(k, 4))
-        );
-        r#out.extend(in "]: ".as_bytes());
-        put_range(
-            inout r#out,
-            in q.pool,
-            word_at(in q.issues, wrapping_add(k, 5)),
-            word_at(in q.issues, wrapping_add(k, 6))
-        );
-        line_feed(inout r#out);
-        let witness = word_at(in q.issues, wrapping_add(k, 8));
-        if witness != 0 {
-            r#out.extend(in "  caller: ".as_bytes());
-            put_range(inout r#out, in q.pool, word_at(in q.issues, wrapping_add(k, 7)), witness);
-            line_feed(inout r#out);
-        }
-    }
-    let adapters = q.adapters.len() / ADAPTER_WORDS;
-    for i in 0..adapters {
-        let k = wrapping_mul(i, ADAPTER_WORDS);
-        put_range(
-            inout r#out,
-            in q.pool,
-            word_at(in q.adapters, k),
-            word_at(in q.adapters, wrapping_add(k, 1))
-        );
-        r#out.extend(in " parameter ".as_bytes());
-        push_decimal(inout r#out, word_at(in q.adapters, wrapping_add(k, 2)));
-        r#out.extend(in " requires an explicit reborrow adapter".as_bytes());
-        line_feed(inout r#out);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// `serde_json::to_string_pretty`.
-
-// A line feed and the indent of `depth` levels.
-fn newline(inout r#out: ChunkSeq[u8], depth: u64) {
-    r#out.push(LINE_FEED);
-    let spaces = wrapping_mul(depth, INDENT_WIDTH);
-    for _i in 0..spaces {
-        r#out.push(SPACE);
-    }
-}
-
-// The key of a member of an object whose members are at `depth`.
-fn member(inout r#out: ChunkSeq[u8], depth: u64, in key: Str, first: bool) {
-    if !first {
-        r#out.push(COMMA);
-    }
-    newline(inout r#out, depth);
-    json_string(inout r#out, in key.as_bytes());
-    r#out.extend(in ": ".as_bytes());
-}
-
-fn json_text(inout r#out: ChunkSeq[u8], in text: Str) {
-    json_string(inout r#out, in text.as_bytes());
-}
-
-fn json_range(inout r#out: ChunkSeq[u8], in pool: ChunkSeq[u8], off: u64, len: u64) {
-    json_string(inout r#out, in pool[off..wrapping_add(off, len)]);
-}
-
-// A `Report`, an object whose members are at `depth`.
-fn json_report(inout r#out: ChunkSeq[u8], in q: Q, depth: u64) {
-    let inner = wrapping_add(depth, 1);
-    let item = wrapping_add(depth, 2);
-    r#out.push(OBJECT_START);
-    member(inout r#out, inner, in "classification", true);
-    json_text(inout r#out, in class_name(q.class));
-    member(inout r#out, inner, in "issues", false);
-    let issues = q.issues.len() / ISSUE_WORDS;
-    if issues == 0 {
-        r#out.push(ARRAY_START);
-        r#out.push(ARRAY_END);
-    } else {
-        r#out.push(ARRAY_START);
-        for i in 0..issues {
-            let k = wrapping_mul(i, ISSUE_WORDS);
-            if i > 0 {
-                r#out.push(COMMA);
-            }
-            newline(inout r#out, item);
-            r#out.push(OBJECT_START);
-            let deeper = wrapping_add(item, 1);
-            member(inout r#out, deeper, in "path", true);
-            json_range(
-                inout r#out,
-                in q.pool,
-                word_at(in q.issues, wrapping_add(k, 1)),
-                word_at(in q.issues, wrapping_add(k, 2))
-            );
-            member(inout r#out, deeper, in "rule", false);
-            json_range(
-                inout r#out,
-                in q.pool,
-                word_at(in q.issues, wrapping_add(k, 3)),
-                word_at(in q.issues, wrapping_add(k, 4))
-            );
-            member(inout r#out, deeper, in "kind", false);
-            if word_at(in q.issues, k) == KIND_BREAKING {
-                json_text(inout r#out, in "breaking");
-            } else {
-                json_text(inout r#out, in "unsupported");
-            }
-            member(inout r#out, deeper, in "message", false);
-            json_range(
-                inout r#out,
-                in q.pool,
-                word_at(in q.issues, wrapping_add(k, 5)),
-                word_at(in q.issues, wrapping_add(k, 6))
-            );
-            member(inout r#out, deeper, in "caller_witness", false);
-            json_range(
-                inout r#out,
-                in q.pool,
-                word_at(in q.issues, wrapping_add(k, 7)),
-                word_at(in q.issues, wrapping_add(k, 8))
-            );
-            newline(inout r#out, item);
-            r#out.push(OBJECT_END);
-        }
-        newline(inout r#out, inner);
-        r#out.push(ARRAY_END);
-    }
-    member(inout r#out, inner, in "required_adapters", false);
-    let adapters = q.adapters.len() / ADAPTER_WORDS;
-    if adapters == 0 {
-        r#out.push(ARRAY_START);
-        r#out.push(ARRAY_END);
-    } else {
-        r#out.push(ARRAY_START);
-        for i in 0..adapters {
-            let k = wrapping_mul(i, ADAPTER_WORDS);
-            if i > 0 {
-                r#out.push(COMMA);
-            }
-            newline(inout r#out, item);
-            r#out.push(OBJECT_START);
-            let deeper = wrapping_add(item, 1);
-            member(inout r#out, deeper, in "function_path", true);
-            json_range(
-                inout r#out,
-                in q.pool,
-                word_at(in q.adapters, k),
-                word_at(in q.adapters, wrapping_add(k, 1))
-            );
-            member(inout r#out, deeper, in "parameter", false);
-            push_decimal(inout r#out, word_at(in q.adapters, wrapping_add(k, 2)));
-            newline(inout r#out, item);
-            r#out.push(OBJECT_END);
-        }
-        newline(inout r#out, inner);
-        r#out.push(ARRAY_END);
-    }
-    newline(inout r#out, depth);
-    r#out.push(OBJECT_END);
-}
-
-fn bump_name(bump: u64) -> Str {
-    if bump == BUMP_PATCH {
-        "patch"
-    } else if bump == BUMP_MINOR {
-        "minor"
-    } else {
-        "major"
-    }
-}
-
-fn code_name(code: u64) -> Str {
-    if code == CODE_UNKNOWN_INTERFACE {
-        "unknown_interface"
-    } else if code == CODE_PRERELEASE {
-        "prerelease_unsupported"
-    } else if code == CODE_NON_INCREASING {
-        "non_increasing_version"
-    } else {
-        "insufficient_bump"
-    }
-}
-
-// A `ReleaseReport`, an object whose members are at depth 1.
-fn json_release(inout r#out: ChunkSeq[u8], in q: Q, in rel: R) {
-    r#out.push(OBJECT_START);
-    member(inout r#out, 1, in "policy_version", true);
-    push_decimal(inout r#out, RELEASE_POLICY_VERSION);
-    member(inout r#out, 1, in "old_version", false);
-    json_range(
-        inout r#out,
-        in rel.pool,
-        word_at(in rel.words, REL_OLD_OFF),
-        word_at(in rel.words, REL_OLD_LEN)
-    );
-    member(inout r#out, 1, in "new_version", false);
-    json_range(
-        inout r#out,
-        in rel.pool,
-        word_at(in rel.words, REL_NEW_OFF),
-        word_at(in rel.words, REL_NEW_LEN)
-    );
-    member(inout r#out, 1, in "comparison", false);
-    json_report(inout r#out, in q, 1);
-    member(inout r#out, 1, in "required_bump", false);
-    json_text(inout r#out, in class_name(q.class));
-    member(inout r#out, 1, in "actual_bump", false);
-    let bump = word_at(in rel.words, REL_BUMP);
-    if bump == 0 {
-        r#out.extend(in "null".as_bytes());
-    } else {
-        json_text(inout r#out, in bump_name(bump));
-    }
-    member(inout r#out, 1, in "accepted", false);
-    let issues = release_issue_count(in rel);
-    if issues == 0 {
-        r#out.extend(in "true".as_bytes());
-    } else {
-        r#out.extend(in "false".as_bytes());
-    }
-    member(inout r#out, 1, in "issues", false);
-    if issues == 0 {
-        r#out.push(ARRAY_START);
-        r#out.push(ARRAY_END);
-    } else {
-        r#out.push(ARRAY_START);
-        for i in 0..issues {
-            let k = wrapping_add(RELEASE_HEADER_WORDS, wrapping_mul(i, RELEASE_ISSUE_WORDS));
-            if i > 0 {
-                r#out.push(COMMA);
-            }
-            newline(inout r#out, 2);
-            r#out.push(OBJECT_START);
-            member(inout r#out, 3, in "code", true);
-            json_text(inout r#out, in code_name(word_at(in rel.words, k)));
-            member(inout r#out, 3, in "message", false);
-            json_range(
-                inout r#out,
-                in rel.pool,
-                word_at(in rel.words, wrapping_add(k, 1)),
-                word_at(in rel.words, wrapping_add(k, 2))
-            );
-            newline(inout r#out, 2);
-            r#out.push(OBJECT_END);
-        }
-        newline(inout r#out, 1);
-        r#out.push(ARRAY_END);
-    }
-    newline(inout r#out, 0);
-    r#out.push(OBJECT_END);
-}
-
-fn release_issue_count(in rel: R) -> u64 {
-    let total = rel.words.len();
-    if total <= RELEASE_HEADER_WORDS {
-        return 0;
-    }
-    wrapping_sub(total, RELEASE_HEADER_WORDS) / RELEASE_ISSUE_WORDS
-}
-
-// ---------------------------------------------------------------------------
-// The run.
-
 fn printed(in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     print(in text)
 }
@@ -493,30 +157,6 @@ fn printed(in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 fn fail(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
     report_error(in message);
     EXIT_FAILED
-}
-
-fn compatible(in q: Q) -> bool {
-    (q.class == CLASS_PATCH || q.class == CLASS_MINOR) && q.adapters.len() == 0
-}
-
-// `check_release`'s error: `invalid <side> release version '<v>': <why>`.
-fn version_error(in rel: R, in old: Slice[u8], in new: Slice[u8]) -> ChunkSeq[u8] {
-    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    m.extend(in "invalid ".as_bytes());
-    if rel.err == ERR_OLD {
-        m.extend(in "old".as_bytes());
-    } else {
-        m.extend(in "new".as_bytes());
-    }
-    m.extend(in " release version '".as_bytes());
-    if rel.err == ERR_OLD {
-        m.extend(in old);
-    } else {
-        m.extend(in new);
-    }
-    m.extend(in "': ".as_bytes());
-    m.extend(in rel.pool.as_slice());
-    m
 }
 
 fn run_compare(in q: Q, json: bool) -> u64 eff [Ffi[StdFs]] {

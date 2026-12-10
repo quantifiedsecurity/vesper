@@ -677,6 +677,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-replay, `vesper-replay` in Vesper (#6804, #6647): the bundle reader, timeline and lineage of @vesper/chrono with the Rust tool's output texts, built by the shipped compiler and compared with the Rust tool on generated bundles by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-semver-core",
+        "@vesper/semver-core, the interface reader (serde_json's texts and positions over the Interface schema, the word-stream encoder) and the text and JSON reports of `vesper semver` and the release gate of `vesper publish` (#7073, #6647): built into vesper-tool-semver and checked through it by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
         "vesper-tool-semver",
         "@vesper/tool-semver, `vesper-semver` in Vesper (#6647, #6800): serde_json's reader (texts and positions) over the Interface schema, the word-stream encoder and @vesper/semver's checker; built by the shipped compiler and compared with the Rust tool on 157 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
