@@ -22,8 +22,8 @@ jobs:
   build:
     name: Website checks
     runs-on: ubuntu-latest
-    env:
-      VESPER_BIN: ${{ github.workspace }}/pinned-compiler/target/debug/vesper
+    # A cache miss builds the shipped compiler (about 48 minutes, #2743).
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: website
@@ -63,30 +63,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: website-chroma
-      # TODO(issue 4921): main's hybrid_driver does not build (Codegen: native
-      # layout is not yet defined for _), so the website highlights with the
-      # plain Rust compiler built from the last revision that deployed (the
-      # old step of this workflow). Delete this checkout, the build and the
-      # VESPER_BIN job variable once the hybrid builds on main, and restore
-      # the ./.github/actions/shipped-compiler step.
-      - name: Check out the last revision whose compiler built
-        uses: actions/checkout@v4
+      # `vesper highlight` runs the `vesper-highlight` tool beside `vesper`
+      # (crates/vesper-tools, SH6 lane 3, #1398). The shipped compiler, the
+      # Stage 2-built `vesper` with its tools, is named to the later steps as
+      # VESPER_BIN (website/scripts/highlight.mjs); one build serves every
+      # workflow that runs it (#2743).
+      - uses: ./.github/actions/bazel
         with:
-          ref: 1f87101db4d29b87c3d6cc72406307823827dab9
-          path: pinned-compiler
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: website-pinned-compiler
-          workspaces: pinned-compiler
-      - name: Build the pinned compiler and its highlighter
-        # `vesper highlight` runs the `vesper-highlight` tool beside `vesper`
-        # (crates/vesper-tools, SH6 lane 3, #1398). The later steps find it
-        # through VESPER_BIN (website/scripts/highlight.mjs).
-        working-directory: pinned-compiler
-        run: cargo build --locked -p vesper -p vesper-tools --bin vesper --bin vesper-highlight
+          cache-name: website
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - name: Install pinned wasmtime CLI (v50.0.1)
+        run: aspect ci install-wasmtime
+      - name: Provide the shipped compiler
+        uses: ./.github/actions/shipped-compiler
         env:
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_INCREMENTAL: '0'
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+        working-directory: ${{ github.workspace }}
       - uses: typst-community/setup-typst@00ad6338f0b34724ea002136bfb701a6c18585b0 # v5.3.2
         with:
           typst-version: '0.15.1'
@@ -103,8 +95,6 @@ jobs:
       # The tour (@vesper/tour, #2978) is built by Stage 2 (`npm run build:wasm`).
       - name: Fetch the Stage 2 seed
         run: aspect ci fetch-stage2-seed
-      - name: Install pinned wasmtime CLI (v50.0.1) for Stage 2
-        run: aspect ci install-wasmtime
       - name: Build the tour module with Stage 2
         env:
           WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
