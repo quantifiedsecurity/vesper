@@ -25,6 +25,7 @@ mod digest;
 mod lock;
 pub mod seed;
 pub mod stage1;
+pub mod stage1_record;
 pub mod trust;
 
 pub use audit::{

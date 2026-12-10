@@ -6,6 +6,8 @@
 //!   exits 1 if a gate fails (the lock is still written for the record, except
 //!   when a result transcript does not cover exactly the compiled programs).
 //! - `check-seed-lock FILE` validates a seed lock.
+//! - `record-stage1 ROOT EVIDENCE_DIR TARGET SEED_BINARY RUNNER_PATH OUT` records the Stage 1
+//!   lock from the Rust-free runner's evidence directory (see `stage1_record`).
 //! - `check-lock FILE` validates a §42.2 `stage3_ddc.lock`.
 #![forbid(unsafe_code)]
 
@@ -142,6 +144,23 @@ fn run(args: &[String]) -> Result<bool, String> {
             println!("stage1 cross-backend record ok ({} programs)", lock.programs.len());
             Ok(true)
         }
+        Some("record-stage1") if args.len() == 7 => {
+            let seed = read(Path::new(&args[4]))?;
+            let lock = vesper_codegen_verified::stage1_record::record(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                &args[3],
+                &seed,
+                &args[5],
+            )?;
+            let text = lock.to_toml().map_err(|e| e.to_string())?;
+            std::fs::write(&args[6], text).map_err(|e| format!("{}: {e}", args[6]))?;
+            match lock.require_cross_backend() {
+                Ok(()) => println!("cross-backend gate: ok; wrote {}", args[6]),
+                Err(e) => println!("cross-backend gate: {e}; wrote {}", args[6]),
+            }
+            Ok(true)
+        }
         Some("compare-stage1-outcome") if args.len() == 3 => {
             use vesper_codegen_verified::stage1::Stage1Lock;
             let reference = Stage1Lock::parse(&read(Path::new(&args[1]))?).map_err(|e| e.to_string())?;
@@ -167,7 +186,7 @@ fn run(args: &[String]) -> Result<bool, String> {
             Ok(true)
         }
         _ => Err(
-            "usage: vesper-bootstrap seed-lock ... | check-seed-lock FILE | check-stage1-lock FILE | compare-stage1-outcome REFERENCE FRESH | check-lock FILE".into(),
+            "usage: vesper-bootstrap seed-lock ... | check-seed-lock FILE | check-stage1-lock FILE | record-stage1 ROOT EVIDENCE TARGET SEED RUNNER OUT | compare-stage1-outcome REFERENCE FRESH | check-lock FILE".into(),
         ),
     }
 }
