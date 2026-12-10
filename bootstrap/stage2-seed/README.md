@@ -35,9 +35,9 @@ trap (#4612), and a seed that is a few commits old can also trap on sources
 that today's compiler builds (#7082). So every stage of the chain, the gate's
 (`Compiler::next`) and `refresh-seed`'s alike, is built with
 `VESPER_STAGE2_HEAP_PAGES=262144`, a 64-bit heap as `//:stage2_compiler` uses.
-A seed refreshed by either has that heap; until one is committed, the
-committed seed is the narrow one and the gate takes the longer path
-(A builds B, B builds C).
+A seed refreshed by either has that heap. The committed seed was refreshed
+this way on 2026-12-10 from main at 544439f9f (B == C under Wasmtime 51.0.1),
+so it has the wide heap and, while it is current, rebuilds itself.
 
 ## Profile the native shipping build
 
