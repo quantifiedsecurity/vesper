@@ -10,11 +10,13 @@
 //! the native host's (the JIT bound to the reference `vstd_fs_*` host, on
 //! Linux, whose errnos the shim reports) and the heap programs' are the
 //! Rust evaluator's, recorded at the move.
+#[path = "support/goldens.rs"]
+mod goldens;
 mod support;
 #[path = "support/vwasm.rs"]
 mod vwasm;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use support::packages::write_probe;
 use support::programs::{
     absolute_preopen, answer, build, build_dir, guest_name, manifest, shared_stage_a,
@@ -5806,6 +5808,110 @@ fn front_corpus() -> Vec<std::path::PathBuf> {
     out
 }
 
+/// The recorded digests of `@vesper/front`'s parse tables: what the native
+/// run of the same package gave under the Rust compiler
+/// (`front_end_parses_like_native` of the root package's
+/// tests/wasm_seed_rust_differential.rs, #7079), for each corpus file.
+const FRONT_TABLES_GOLDEN: &str =
+    "crates/vesper-stage2-gate/goldens/wasm_seed/front-parse-tables.digests";
+/// The first line of that file.
+const DIGESTS_FORMAT_LINE: &str = "#vesper-digests v1";
+/// The corpus changes with every edit of an example or of the front end's own
+/// sources, so a row names the digest of the source it was recorded for and
+/// binds only a file that still has that source. The fewest files that must
+/// still match, or the recording has gone stale.
+const MIN_FRONT_TABLES_BOUND: usize = 15;
+/// Fields of a row: the file, the digest of its source and of its tables.
+const DIGEST_ROW_FIELDS: usize = 3;
+
+/// `blake3:<hex>:<length>` of `bytes`.
+fn digest_field(bytes: &[u8]) -> String {
+    format!("blake3:{}:{}", blake3::hash(bytes).to_hex(), bytes.len())
+}
+
+/// `path` relative to the repository, with `/` separators.
+fn repo_relative(path: &Path) -> String {
+    let relative = path.strip_prefix(repo()).expect("a path in the repository");
+    relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Compares the parse tables of each corpus file (`BASE/output<i>.bin`) with
+/// the recorded digests. A file whose source changed since the recording is
+/// not bound; with `VESPER_GOLDEN_BLESS=1` every file's tables are recorded.
+fn check_front_tables(corpus: &[PathBuf], base: &Path) {
+    let golden_path = repo().join(FRONT_TABLES_GOLDEN);
+    let rows: Vec<(String, String, String)> = corpus
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let tables = std::fs::read(base.join(format!("output{i}.bin"))).expect("parse tables");
+            let text = std::fs::read(source).expect("corpus source");
+            (
+                repo_relative(source),
+                digest_field(&text),
+                digest_field(&tables),
+            )
+        })
+        .collect();
+    if std::env::var(goldens::BLESS_ENV).is_ok_and(|v| v != "0") {
+        let mut header = vec![DIGESTS_FORMAT_LINE.to_string()];
+        if let Ok(old) = std::fs::read_to_string(&golden_path) {
+            header.extend(
+                old.lines()
+                    .filter(|l| l.starts_with('#') && *l != DIGESTS_FORMAT_LINE)
+                    .map(str::to_string),
+            );
+        }
+        let mut text = header.join("\n");
+        text.push('\n');
+        let mut sorted = rows.clone();
+        sorted.sort();
+        for (path, source, tables) in &sorted {
+            text.push_str(&format!("{path}\t{source}\t{tables}\n"));
+        }
+        std::fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
+        std::fs::write(&golden_path, text).unwrap();
+        eprintln!("{}: {} rows recorded", golden_path.display(), sorted.len());
+        return;
+    }
+    let text = std::fs::read_to_string(&golden_path)
+        .unwrap_or_else(|e| panic!("{}: {e}", golden_path.display()));
+    let mut recorded = std::collections::BTreeMap::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), DIGEST_ROW_FIELDS, "{line}");
+        recorded.insert(fields[0], (fields[1], fields[2]));
+    }
+    let (mut bound, mut wrong) = (0usize, Vec::new());
+    for (path, source, tables) in &rows {
+        let Some((recorded_source, recorded_tables)) = recorded.get(path.as_str()) else {
+            continue;
+        };
+        if recorded_source != source {
+            continue;
+        }
+        bound += 1;
+        if recorded_tables != tables {
+            wrong.push(format!("{path}: {tables}, recorded {recorded_tables}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the wasm parse tables differ from the native run's recorded ones (bless with {}=1 \
+         only when the front end's behaviour changed on purpose):\n{}",
+        goldens::BLESS_ENV,
+        wrong.join("\n")
+    );
+    assert!(
+        bound >= MIN_FRONT_TABLES_BOUND,
+        "only {bound} corpus files still match the recording"
+    );
+}
+
 /// The fewest corpus files `front_end_parses_under_wasmtime_and_vwasm`
 /// parses.
 const MIN_FRONT_CORPUS: usize = 10;
@@ -5813,9 +5919,9 @@ const MIN_FRONT_CORPUS: usize = 10;
 /// Lane 10 step 3 (#1508): a compiler package built to wasm. A package over
 /// `@vesper/front` and `@vesper-std/fs` reads each corpus file, parses it
 /// and writes the parse tables; the seed's C runner, granted one input and
-/// one output, writes the same tables as Wasmtime. (The root package's
-/// tests/wasm_seed_package_io.rs also compares them with the native JIT
-/// until the Rust compiler retires.)
+/// one output, writes the same tables as Wasmtime. The tables equal the
+/// digests the native run gave under the Rust compiler
+/// ([`FRONT_TABLES_GOLDEN`]).
 #[test]
 fn front_end_parses_under_wasmtime_and_vwasm() {
     with_large_stack(|| {
@@ -5832,6 +5938,7 @@ fn front_end_parses_under_wasmtime_and_vwasm() {
         ctx.fuel = Some(u64::MAX);
         let got = run(&component, &ctx).expect("wasm run");
         assert_eq!(got, corpus.len() as u64, "files parsed");
+        check_front_tables(&corpus, &base);
         let output = base.join("output0.bin");
         let tables = std::fs::read(&output).expect("Wasmtime parse tables");
         for (i, source) in corpus.iter().enumerate() {
@@ -5874,6 +5981,149 @@ fn front_end_parses_under_wasmtime_and_vwasm() {
         );
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&pkg);
+    });
+}
+
+/// The driver of `wasm_backend_emits_runnable_core_under_seed_runner`: reads
+/// an encoded request from `/src/compiler-input.bin`, compiles it with
+/// `@vesper/wasm-backend` and writes the answer words, little-endian, to
+/// `/src/compiler-output.bin`.
+const WASM_BACKEND_MAIN: &str = r#"use @vesper/wasm-backend::{ wasm_backend_compile_bytes };
+use @vesper-std/fs::{ IoError, read, write };
+
+fn compile_file() eff [Ffi[StdFs], Fail[IoError]] {
+    let input = read("/src/compiler-input.bin");
+    let words = wasm_backend_compile_bytes(in input.as_slice());
+    let mut output = ChunkSeq::new[u8]();
+    for i in 0..words.len() {
+        match words.try_get(i) {
+            Option::Some(w) => {
+                let mut remaining = w;
+                for byte in 0..8 {
+                    output.push(wrapping_u8(remaining));
+                    remaining = remaining >> 8;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    write("/src/compiler-output.bin", output.as_slice());
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in { compile_file() } with {
+        return value => 0,
+        raise(e, k) => wrapping_add(1, widen_u64(e.kind)),
+    }
+}
+"#;
+
+/// The request the Rust compiler encoded for `fn main() -> u64 { 42 }`
+/// (`wasm_input` of the root package, optimizer off, portable effects), and
+/// the words the native port of the backend answered with, as bytes
+/// (#7079). Recorded from `wasm_backend_emits_runnable_core_under_seed_runner`
+/// of the root package's tests/wasm_seed_rust_differential.rs.
+const BACKEND_REQUEST: &str =
+    "crates/vesper-stage2-gate/goldens/wasm_seed/backend-target-42.request";
+const BACKEND_RESPONSE: &str =
+    "crates/vesper-stage2-gate/goldens/wasm_seed/backend-target-42.response";
+/// The runner's fuel for one compile or one run.
+const BACKEND_FUEL: u64 = 200_000_000;
+/// What the compiled `main` returns.
+const BACKEND_TARGET_RESULT: &str = "42";
+/// A response that holds a module starts with this word.
+const RESPONSE_MODULE: u64 = 0;
+/// Bytes of a word.
+const WORD_BYTES: usize = 8;
+
+/// The words of a response file.
+fn response_words(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .chunks(WORD_BYTES)
+        .map(|word| u64::from_le_bytes(word.try_into().expect("a complete response word")))
+        .collect()
+}
+
+/// Where the module's byte length is in a response (word 0 is the tag, word 1
+/// the function count), and where its bytes, packed into words, start.
+const RESPONSE_CORE_LEN_AT: usize = 2;
+const RESPONSE_CORE_AT: usize = 3;
+
+/// The core module of a response that holds one.
+fn response_core(words: &[u64]) -> Vec<u8> {
+    assert_eq!(words[0], RESPONSE_MODULE, "the backend refused the request");
+    let len = words[RESPONSE_CORE_LEN_AT] as usize;
+    let mut core: Vec<u8> = words[RESPONSE_CORE_AT..RESPONSE_CORE_AT + len.div_ceil(WORD_BYTES)]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    core.truncate(len);
+    core
+}
+
+/// `@vesper/wasm-backend`, built to a component by stage A and run in the
+/// seed's C runner, answers the Rust-encoded request for a small program with
+/// the words the native port gave, and the module it emits runs there too
+/// (#7079). The backend compiling itself, which the root package's test also
+/// did, is the Stage 2 fixed point (`fixed_point.rs`).
+#[test]
+fn wasm_backend_emits_runnable_core_under_seed_runner() {
+    with_large_stack(|| {
+        let stem = "wasm-backend-main";
+        let component = build(
+            stem,
+            &manifest(stem, FS, &["wasm-backend"]),
+            WASM_BACKEND_MAIN,
+        )
+        .unwrap_or_else(|e| panic!("stage A on {stem}: {e}"));
+        let dir = fresh("backend-seed");
+        let module = dir.join("backend.wasm");
+        std::fs::write(&module, component).unwrap();
+        let runner = build_runner(&dir);
+        let invoke = |command: &mut std::process::Command, module: &Path| {
+            let run = command
+                .args(["--invoke", &format!("{ENTRY_INTERFACE}#main"), "--print"])
+                .arg("--fuel")
+                .arg(BACKEND_FUEL.to_string())
+                .arg(module)
+                .output()
+                .expect("run C seed runner");
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            String::from_utf8(run.stdout).unwrap().trim().to_owned()
+        };
+        let input = dir.join("compiler-input.bin");
+        let output = dir.join("compiler-output.bin");
+        std::fs::copy(repo().join(BACKEND_REQUEST), &input).expect("recorded request");
+        assert_eq!(
+            invoke(
+                std::process::Command::new(&runner)
+                    .args(["--input", "/src/compiler-input.bin"])
+                    .arg(&input)
+                    .args(["--output", "/src/compiler-output.bin"])
+                    .arg(&output),
+                &module
+            ),
+            "0"
+        );
+        let answer = std::fs::read(&output).expect("the backend's answer");
+        let recorded = std::fs::read(repo().join(BACKEND_RESPONSE)).expect("recorded response");
+        assert!(
+            answer == recorded,
+            "the guest backend's answer differs from the native port's ({} vs {} bytes)",
+            answer.len(),
+            recorded.len()
+        );
+        let target = dir.join("target.wasm");
+        std::fs::write(&target, response_core(&response_words(&answer))).unwrap();
+        assert_eq!(
+            invoke(&mut std::process::Command::new(&runner), &target),
+            BACKEND_TARGET_RESULT
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     });
 }
 

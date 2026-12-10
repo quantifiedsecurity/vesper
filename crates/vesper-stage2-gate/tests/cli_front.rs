@@ -24,6 +24,8 @@
 //! (rewritten IR, tensor, eBPF, wasm, export refusals, `--tee`, verified
 //! codegen, call modes, forge inputs, tool-facts), whose answers are the
 //! `helper-*` families.
+#[path = "support/forge_programs.rs"]
+mod forge_programs;
 #[path = "support/goldens.rs"]
 mod goldens;
 mod support;
@@ -1345,6 +1347,78 @@ fn check_forge_inputs(judge: &mut Judge) {
             .unwrap_or(0)
     );
     judge.assert_family("forge input", FAMILY_FORGE_INPUTS, MIN_FORGE_INPUT_ANSWERS);
+}
+
+/// The actions every forge program runs.
+const FORGE_ACTIONS: [&str; 4] = ["check", "expand", "lean", "migrate"];
+/// The family of the macro programs of the root forge tests (#7079).
+const FAMILY_FORGE_PROGRAMS: &str = "helper-forge-programs";
+/// Program cases the Rust-free `vesper forge` must answer (not decline).
+const MIN_FORGE_PROGRAM_ANSWERS: usize = 73;
+
+/// The arguments of every `forge` case over the macro programs of the root
+/// forge tests ([`forge_programs`]), run in `dir`: each program under the
+/// default policy and under each of its grants.
+fn forge_program_cases(dir: &Path) -> Vec<Vec<String>> {
+    let write = |name: &str, text: &str| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let deep = forge_programs::deep_program();
+    let mut programs: Vec<(String, String, &[forge_programs::Grant])> = forge_programs::PROGRAMS
+        .iter()
+        .map(|p| (p.name.to_string(), p.source.to_string(), p.grants))
+        .collect();
+    programs.push(("tuples_deep_nesting".into(), deep, &[]));
+    let mut cases = Vec::new();
+    for (name, source, grants) in &programs {
+        let path = write(&format!("{name}.ves"), source);
+        for action in FORGE_ACTIONS {
+            cases.push(vec!["forge".to_string(), action.to_string(), path.clone()]);
+        }
+        for grant in *grants {
+            let policy = write(
+                &format!("{name}.{}.policy.json", grant.label),
+                &forge_programs::policy_text(grant),
+            );
+            for action in FORGE_ACTIONS {
+                cases.push(vec![
+                    "forge".to_string(),
+                    action.to_string(),
+                    path.clone(),
+                    "--policy".to_string(),
+                    policy.clone(),
+                ]);
+            }
+        }
+    }
+    cases
+}
+
+/// `forge` over the macro programs of the root forge tests answers as the
+/// shipped compiler did, or declines (#7079).
+fn check_forge_programs(judge: &mut Judge) {
+    let (repo, dir) = (judge.repo, judge.dir);
+    let work = dir.join("forge-programs");
+    std::fs::create_dir_all(&work).unwrap();
+    for args in forge_program_cases(&work) {
+        judge.run(FAMILY_FORGE_PROGRAMS, &args, repo, &Settle::default());
+    }
+    eprintln!(
+        "forge programs: {} answered, {} declined",
+        judge.answered(FAMILY_FORGE_PROGRAMS),
+        judge
+            .declined
+            .get(FAMILY_FORGE_PROGRAMS)
+            .copied()
+            .unwrap_or(0)
+    );
+    judge.assert_family(
+        "forge program",
+        FAMILY_FORGE_PROGRAMS,
+        MIN_FORGE_PROGRAM_ANSWERS,
+    );
 }
 
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
@@ -2998,6 +3072,7 @@ fn run_helpers(judge: &mut Judge) {
     check_verified_words(judge);
     check_call_modes(judge);
     check_forge_inputs(judge);
+    check_forge_programs(judge);
     check_doc_json(judge);
     check_tool_facts(judge);
 }

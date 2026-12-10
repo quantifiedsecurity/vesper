@@ -31,3 +31,23 @@ Only while the Rust compiler exists, and from the tag `rust-compiler-final`
 case twice in different scratch directories and fails if an answer is not
 repeatable. The record path and the reference helpers are deleted with the
 Rust compiler.
+
+## `wasm_seed/`: what the wasm builds of the compiler's packages answer
+
+`tests/wasm_seed_package_io.rs` compares two things with what the Rust
+compiler's native run gave (#7079; they replace the Rust differentials of
+`tests/wasm_seed_rust_differential.rs`):
+
+- `front-parse-tables.digests`: for each file of the front end's corpus
+  (`examples`, `packages/vesper-front/src`), the digest of the parse tables
+  `@vesper/front` writes. A row is `<path>\t<blake3:hex:len of the source>\t
+  <blake3:hex:len of the tables>`. The corpus changes with every edit of an
+  example, so a row binds only a file whose source still has the recorded
+  digest; the test fails if fewer than `MIN_FRONT_TABLES_BOUND` files still
+  match. `VESPER_GOLDEN_BLESS=1` records every file's tables from the build
+  under test.
+- `backend-target-42.request` and `.response`: the request the Rust compiler
+  encoded for `fn main() -> u64 { 42 }` and the words (little-endian) the
+  native port of `@vesper/wasm-backend` answered. The wasm build of the
+  backend, run in the seed's C runner, must answer the same bytes; the module
+  in the answer must run and return 42.
