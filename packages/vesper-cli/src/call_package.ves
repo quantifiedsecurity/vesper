@@ -11,8 +11,8 @@ use @vesper/check-diagnostics::{
 use @vesper/check-lower-input::markers::{MarkedSource, checked_markers_of};
 use @vesper/driver-front::assemble::assembled_words_from;
 use @vesper/driver-front::host::{
-    HostSession, dh_assembled, dh_expanded_files, dh_graph_files, dh_has_sugar, dh_has_vsys,
-    dh_session_ast, dh_session_text, dh_set_quiet, host_session_new
+    HostSession, dh_assembled, dh_expanded_files, dh_first_diagnostic, dh_graph_files, dh_has_vsys,
+    dh_session_ast, dh_session_text, dh_set_quiet, dh_vsys_ast, host_session_new
 };
 use @vesper/driver-front::load::{GraphRead, read_graph_with};
 use super::call_modes::{EditPlan, edit_plan, unlocated_message};
@@ -38,6 +38,8 @@ enum PackageMarkers {
 const EXPANDED_MESSAGE: Str = "the package expands this file before checking its call arguments";
 
 const WORD_BYTES: u64 = 8;
+// A manifest error's file, code and message.
+const MANIFEST_FIELDS: u64 = 3;
 const BYTE_BITS: u32 = 8;
 const SLASH: u8 = 47;
 
@@ -104,6 +106,27 @@ fn file_base(in files: Slice[u8], in relative: Slice[u8], in text: Slice[u8]) ->
         }
     }
     if matches == 1 { found } else { Option::None }
+}
+
+// The first record of a `package_diagnostics_json` stream of manifest
+// errors (a count, then per error its file, code and message as
+// length-prefixed texts) as Rust's `<manifest>: <code>: <message>`.
+fn first_manifest_error(in stream: Slice[u8]) -> PackageMarkers {
+    if word(in stream, 0) == 0 {
+        return PackageMarkers::PackageNotHere;
+    }
+    let mut at = WORD_BYTES;
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..MANIFEST_FIELDS {
+        let len = word(in stream, at);
+        at = wrapping_add(at, WORD_BYTES);
+        text.extend(in stream[at..wrapping_add(at, len)]);
+        at = wrapping_add(at, len);
+        if wrapping_add(k, 1) != MANIFEST_FIELDS {
+            text.extend(in ": ".as_bytes());
+        }
+    }
+    PackageMarkers::PackageRejected(text)
 }
 
 // Whether one of the `expanded` displays (a count, then length-prefixed
@@ -209,23 +232,36 @@ fn package_markers(
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
             if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
-                return PackageMarkers::PackageNotHere;
-            }
-            if dh_has_vsys(in session) || dh_has_sugar(in session) {
-                return PackageMarkers::PackageNotHere;
+                // The first diagnostic of the package's own files.
+                let first = dh_first_diagnostic(in session);
+                if first.len() == 0 {
+                    return PackageMarkers::PackageNotHere;
+                }
+                return PackageMarkers::PackageRejected(first);
             }
         },
-        GraphRead::GraphManifestErrors(_, _, _) => return PackageMarkers::PackageNotHere,
-        GraphRead::GraphLoadFailed(_) => return PackageMarkers::PackageNotHere,
+        // `<manifest>: <code>: <message>` of the first manifest error.
+        GraphRead::GraphManifestErrors(_, stream, _) =>
+            return first_manifest_error(in stream.as_slice()),
+        // The loader's own error.
+        GraphRead::GraphLoadFailed(message) => return PackageMarkers::PackageRejected(message),
         GraphRead::GraphHandedBack => return PackageMarkers::PackageNotHere,
     }
     let joined = match dh_session_text(in session) {
         Option::Some(t) => t,
         Option::None => return PackageMarkers::PackageNotHere,
     };
-    let merged = match dh_session_ast(in session, in joined.as_str()) {
-        Option::Some(a) => a,
-        Option::None => return PackageMarkers::PackageNotHere,
+    // A package with `.vsys` libraries is checked after their Bridge lowering.
+    let merged = if dh_has_vsys(in session) {
+        match dh_vsys_ast(in session) {
+            Option::Some(a) => a,
+            Option::None => return PackageMarkers::PackageNotHere,
+        }
+    } else {
+        match dh_session_ast(in session, in joined.as_str()) {
+            Option::Some(a) => a,
+            Option::None => return PackageMarkers::PackageNotHere,
+        }
     };
     let files = dh_graph_files(in session);
     let base = match file_base(in files.as_slice(), in relative, in expected) {

@@ -339,10 +339,33 @@ fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
 /// change their source (a decline is not counted).
 const MIN_CALL_MODE_REWRITES: usize = 20;
 /// At least this many of them rewrite a module of a package.
-const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 2;
+const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 3;
 /// A package whose modules call each other with their markers missing.
 const CALL_MODE_PACKAGE_MANIFEST: &str =
     "[package]\nname = \"@test/call-modes\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const CALL_MODE_BROKEN_PACKAGES: &[(&str, &[(&str, &str)])] = &[
+    // Another module does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { 1 }"),
+            ("src/broken.ves", "fn broken( -> u64 { 1 }"),
+        ],
+    ),
+    // The checker refuses the merged module.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { missing() }"),
+            ("src/util.ves", "pub fn bump(inout n: u64) { n = n +% 1; }"),
+        ],
+    ),
+    // The file itself does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[("src/main.ves", "fn main() -> u64 { 1 +")],
+    ),
+];
 const CALL_MODE_PACKAGE_MODULES: &[(&str, &str)] = &[
     (
         "src/main.ves",
@@ -1433,6 +1456,19 @@ fn check_call_modes(judge: &mut Judge) {
     for (rel, text) in CALL_MODE_PACKAGE_MODULES {
         for write in [false, true] {
             tally.case(judge, &format!("call-handmade/{rel}"), text, write);
+        }
+    }
+    for (i, (manifest, modules)) in CALL_MODE_BROKEN_PACKAGES.iter().enumerate() {
+        let broken = dir.join(format!("call-broken-{i}"));
+        std::fs::create_dir_all(broken.join("src")).unwrap();
+        std::fs::write(broken.join("Loom.toml"), manifest).unwrap();
+        for (rel, text) in *modules {
+            std::fs::write(broken.join(rel), text).unwrap();
+        }
+        for (rel, text) in *modules {
+            for write in [false, true] {
+                tally.case(judge, &format!("call-broken-{i}/{rel}"), text, write);
+            }
         }
     }
     let in_packages = tally.rewrites - standalone;

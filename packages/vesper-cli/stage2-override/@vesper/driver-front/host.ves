@@ -107,7 +107,9 @@ pub struct HostSession {
     exclusive: bool,
     // The load reports no diagnostics itself: an engine that loads a
     // package (@vesper/test-engine) words them its own way.
-    quiet: bool
+    quiet: bool,
+    // The first package diagnostic, as `code: message`, of a quiet load.
+    first: ChunkSeq[u8]
 }
 
 // An empty session.
@@ -134,7 +136,8 @@ pub fn host_session_new() -> HostSession {
         vsys: false,
         command: 0,
         exclusive: false,
-        quiet: false
+        quiet: false,
+        first: ChunkSeq::new[u8]()
     }
 }
 
@@ -143,15 +146,16 @@ pub fn dh_set_quiet(inout s: HostSession) {
     s.quiet = true;
 }
 
+// The first diagnostic of a quiet load, as `code: message`.
+pub fn dh_first_diagnostic(in s: HostSession) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in s.first.as_slice());
+    text
+}
+
 // Record that the loaded package carries `.vsys` libraries.
 pub fn dh_set_vsys(inout s: HostSession) {
     s.vsys = true;
-}
-
-// Whether the loaded package expanded local sugar: its spans index the
-// expansion, not the files' own text.
-pub fn dh_has_sugar(in s: HostSession) -> bool {
-    s.sugar.len() != 0
 }
 
 // Whether the loaded package carries `.vsys` libraries.
@@ -1502,6 +1506,33 @@ fn graph_root_name(in graph: Slice[u8]) -> Option[ChunkSeq[u8]] {
     Option::Some(name)
 }
 
+// The session's merged module after the Bridge lowering of its `.vsys`
+// libraries (the module `check` types against them), for an engine that
+// checks it itself; none when the Bridge port declines the package.
+pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
+    let texts = match graph_vsys_sources(in s.graph.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    if bridge_declined(in texts) != 0 {
+        return Option::None;
+    }
+    let mut scratch = String::new();
+    let copy = match s.merged.try_get(0) {
+        Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
+        Option::None => return Option::None,
+    };
+    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
+    let source = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    match bridge_lower(in texts, in source.as_str(), sink copy) {
+        BridgeLowered::BridgeModule(a) => Option::Some(a),
+        BridgeLowered::BridgeDeclined(_reason) => Option::None,
+    }
+}
+
 // `VsysRun` for a package with `.vsys` libraries: `check` against them. The
 // libraries' Bridge lowering and the checker's verdict are Vesper's
 // (`bridge_lower`, then the checker over the module it returns); a clean
@@ -1762,6 +1793,11 @@ pub fn dh_assembled(
         } else {
             ChunkSeq::new[u8]()
         };
+        if s.first.len() == 0 {
+            s.first.extend(in code.as_slice());
+            s.first.extend(in ": ".as_bytes());
+            s.first.extend(in message.as_slice());
+        }
         let located = graph_file(in s.graph.as_slice(), file);
         if !located.found {
             return not_yet(inout s);
