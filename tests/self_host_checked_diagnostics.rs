@@ -7690,6 +7690,96 @@ fn let_bound_view_for_loops_match_rust_or_decline() {
     assert!(certified >= MIN_LET_VIEW_CERTIFIED, "{certified} certified");
 }
 
+/// Writes and `inout` loans of the place a bound view reads, while the view
+/// is in scope: Rust's E1531 at the place written. `true` sources are valid
+/// (a disjoint field); the others must answer Rust's rows.
+const VIEW_SOURCE_ROW_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s[0..1]; s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 } fn f(inout g: G) -> u64 { let v = g.ops.as_slice(); g.ops.push(1); v.len() }",
+        false,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 } fn f(inout g: G) -> u64 { let v = g.ops.as_slice(); g.n = 1; v.len() }",
+        true,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.push(1); s.push(2); v.len() }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut s = ChunkSeq::new[u8](); let v = s.as_slice(); s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn g(inout x: ChunkSeq[u8]) { x.push(1); } fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); g(inout s); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8], c: bool) -> u64 { let v = s.as_slice(); if c { s.push(1); } v.len() }",
+        false,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 } fn f(inout g: G) -> u64 { let v = g.ops.as_slice(); g.ops.push(1); g.n = 2; v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s = ChunkSeq::new[u8](); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.clear(); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let k = s.len(); s.push(1); wrapping_add(k, v.len()) }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let n = v.len(); s.push(1); n }",
+        false,
+    ),
+];
+
+#[test]
+fn writes_of_a_viewed_place_answer_e1531() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, valid)) in VIEW_SOURCE_ROW_SOURCES.iter().enumerate() {
+        let name = format!("view source {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                vesper(source),
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert_eq!(
+                vesper(source),
+                Answer::Rows(rows_of(&rows)),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("view source rows");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// Sources with `?` on `Result` (and `Option`) that returns early, `?` in
 /// Pact modules, and indexed copy-element paths (#6882). They are inline: as
 /// corpus files their `T` rows (typed over the unrewritten module, where Rust

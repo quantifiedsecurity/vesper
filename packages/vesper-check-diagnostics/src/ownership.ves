@@ -9,8 +9,9 @@
 // `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{
-    Arg, Ck, Ex, LET_VIEW_BLOCK_END, LET_VIEW_LET_END, LET_VIEW_PLACE, LET_VIEW_WIDTH,
-    answered_diagnostic, answered_function, ex_site, fn_index, place_of
+    Arg, Ck, Ex, LET_VIEW_BLOCK_END, LET_VIEW_LET_END, LET_VIEW_NAME, LET_VIEW_PAT_END,
+    LET_VIEW_PAT_START, LET_VIEW_PLACE, LET_VIEW_WIDTH, answered_diagnostic, answered_function,
+    ex_site, fn_index, place_of
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::methods::{
@@ -27,11 +28,11 @@ use self::projections::{
 };
 use self::linear::{
     FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
-    FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHARED_WRITE, FailUnwind, builtin_receiver,
-    copy_slice_iter, ex_type, iterated_place, known_scalar, lent_iter, lent_seq_place,
-    linear_function, linear_proof, loop_place_touched, marked, mention_place, mode_at, names_inside,
-    names_method, paths_overlap, pattern_binds, place_root, row_spans, seq_place_iter, span_count,
-    span_end, span_start, streams_iter
+    FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHARED_WRITE, FINDING_VIEW_SOURCE, FailUnwind,
+    builtin_receiver, copy_slice_iter, ex_type, iterated_place, known_scalar, lent_iter,
+    lent_seq_place, linear_function, linear_proof, loop_place_touched, marked, mention_place,
+    mode_at, names_inside, names_method, paths_overlap, pattern_binds, place_root, row_spans,
+    seq_place_iter, span_count, span_end, span_start, streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -386,9 +387,28 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex) -> bool {
     true
 }
 
-// Whether a write or move in `writes` touches the place a bound view
-// (`let v = s.as_slice();`) was taken of, inside the view's scope.
-fn view_source_touched(inout ck: Ck, in writes: ChunkSeq[Write]) -> bool {
+// Whether an interval of a sequence (`s[a..b]`) is taken of the place `e`.
+fn interval_of(in ck: Ck, e: u32) -> bool {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_INDEX && ex.y != 0 && ex.x == e {
+            return true;
+        }
+    }
+    false
+}
+
+// The writes and `inout` loans of a place a bound view (`let v = s.as_slice();`)
+// was taken of, inside the view's scope: one E1531 row each, at the place the
+// write names. A move, a write of an interval or of a place the view's
+// source does not own as a `sink`/`inout` binding declines (false).
+fn view_source_findings(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    in writes: ChunkSeq[Write],
+    inout found: ChunkSeq[FailUnwind]
+) -> bool {
     for r in 0..ck.let_views.len() / LET_VIEW_WIDTH {
         let row = wrapping_mul(r, LET_VIEW_WIDTH);
         let place = wrapping_u32(
@@ -400,15 +420,68 @@ fn view_source_touched(inout ck: Ck, in writes: ChunkSeq[Write]) -> bool {
         }
         let from = ck.let_views.try_get(wrapping_add(row, LET_VIEW_LET_END)).unwrap_or(0);
         let to = ck.let_views.try_get(wrapping_add(row, LET_VIEW_BLOCK_END)).unwrap_or(0);
+        let name = wrapping_u32(
+            ck.let_views.try_get(wrapping_add(row, LET_VIEW_NAME)).unwrap_or(0)
+        );
+        let pat_start = ck.let_views.try_get(wrapping_add(row, LET_VIEW_PAT_START)).unwrap_or(0);
+        let pat_end = ck.let_views.try_get(wrapping_add(row, LET_VIEW_PAT_END)).unwrap_or(0);
+        let mut viewed: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        place_of(in ck, place, inout viewed);
         for i in 0..writes.len() {
-            if let Option::Some(wr) = writes.try_get(i) {
-                if wr.root == root && wr.start >= from && wr.end <= to {
-                    return true;
+            let wr = match writes.try_get(i) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if wr.root != root || wr.start < from || wr.end > to {
+                continue;
+            }
+            // Only a `sink` or `inout` source records the loan.
+            if wr.moved
+                || borrowed_param(inout ck, in user, in spans, wr.start, root, false, false)
+            {
+                return false;
+            }
+            let mut mentioned = false;
+            for k in 0..ck.exs.len() {
+                let mention = ck.ex(wrapping_u32(k));
+                if mention.kind != E_NAME
+                    || mention.y != 0
+                    || mention.x != root
+                    || mention.start < wr.start
+                    || mention.end > wr.end
+                {
+                    continue;
                 }
+                mentioned = true;
+                let at = mention_place(in ck, wrapping_u32(k));
+                let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                place_of(in ck, at, inout path);
+                // A disjoint field of the binding is no access of the place.
+                if !paths_overlap(in path, in viewed) {
+                    continue;
+                }
+                if interval_of(in ck, at) {
+                    return false;
+                }
+                let span = ck.ex(at);
+                found.push(FailUnwind {
+                    kind: FINDING_VIEW_SOURCE,
+                    effect: name,
+                    start: span.start,
+                    end: span.end,
+                    name: at,
+                    binding_start: pat_start,
+                    binding_end: pat_end,
+                    use_start: pat_start,
+                    use_end: pat_end
+                });
+            }
+            if !mentioned {
+                return false;
             }
         }
     }
-    false
+    true
 }
 
 // Whether every non-copy binding a `match` arm takes out of a borrowed
@@ -2419,9 +2492,26 @@ pub fn maybe_ownership_error(
         }
     }
     // A bound view of a place keeps it from being written or moved while the
-    // view is in scope (Rust's E1531, not modelled).
-    if view_source_touched(inout ck, in writes) {
+    // view is in scope (E1531).
+    if !view_source_findings(inout ck, in user, in spans, in writes, inout found) {
         return OWNERSHIP_VIEW_SOURCE;
+    }
+    // Rust checks functions in name order, which rows of two functions would
+    // follow instead of their position: not modelled.
+    let mut view_function = NONE64;
+    for i in 0..found.len() {
+        let row = match found.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if row.kind != FINDING_VIEW_SOURCE {
+            continue;
+        }
+        let (here, _) = function_at(in spans, row.start);
+        if view_function != NONE64 && view_function != here {
+            return OWNERSHIP_VIEW_SOURCE;
+        }
+        view_function = here;
     }
     for i in 0..loop_places.len() {
         let place = match loop_places.try_get(i) {
