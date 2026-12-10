@@ -75,6 +75,9 @@ const BIND_NAME: u64 = 4;
 // A `Write`'s assignment operator and value.
 const WRITE_ASSIGN: u64 = 1;
 const WRITE_VALUE: u64 = 2;
+// A `Binary`'s operands, after its operator.
+pub const BINARY_LEFT: u64 = 1;
+pub const BINARY_RIGHT: u64 = 2;
 
 impl Gen {
     // The constant function a call of `callee` reads as a table (its
@@ -507,7 +510,7 @@ impl Gen {
     // Whether the Cranelift value of value `id` of graph `f` may be one
     // `index_below` reads as bounded: a constant, a mask, a remainder, a
     // call that may extend, or a definition the plan cannot follow.
-    fn table_index_bounded(inout self, f: FnRow, id: u64, inout budget: u64) -> bool {
+    fn table_index_bounded(inout self, f: FnRow, id: u64, len: u64, inout budget: u64) -> bool {
         if budget == 0 {
             return true;
         }
@@ -524,7 +527,18 @@ impl Gen {
         }
         if x.op == Op::Binary {
             let op = n32(self.program.op(x.a));
-            return op == ops_s.amp || op == ops_s.percent;
+            let left = self.program.op(add(x.a, BINARY_LEFT));
+            let right = self.program.op(add(x.a, BINARY_RIGHT));
+            // A mask shows a bound only by a constant below `len`, and a
+            // remainder only by a constant from 1 to `len`.
+            if op == ops_s.amp {
+                return self.table_const_below(f, left, len, inout budget)
+                    || self.table_const_below(f, right, len, inout budget);
+            }
+            if op == ops_s.percent {
+                return self.table_const_below(f, right, add(len, 1), inout budget);
+            }
+            return false;
         }
         if x.op == Op::Unary || x.op == Op::Seq || x.op == Op::Index || x.op == Op::Project {
             return false;
@@ -556,17 +570,66 @@ impl Gen {
         }
         let d = self.program.inst(r);
         if d.op == Op::Bind {
-            return self.table_index_bounded(f, self.program.op(d.a), inout budget);
+            return self.table_index_bounded(f, self.program.op(d.a), len, inout budget);
         }
         let assign = n32(self.program.op(add(d.a, WRITE_ASSIGN)));
         if assign == ops_s.assign {
             return self.table_index_bounded(
                 f,
                 self.program.op(add(d.a, WRITE_VALUE)),
+                len,
                 inout budget
             );
         }
         assign == ops_s.amp_eq || assign == ops_s.percent_eq
+    }
+
+    // Whether the Cranelift value of value `id` of graph `f` may be an
+    // `iconst` below `limit`, the operand `index_below` reads a mask or a
+    // remainder by. A block parameter, a loop-carried local and a value
+    // the plan follows to one are not, and a definition it cannot follow
+    // may be.
+    fn table_const_below(inout self, f: FnRow, id: u64, limit: u64, inout budget: u64) -> bool {
+        if budget == 0 {
+            return true;
+        }
+        budget = wrapping_sub(budget, 1);
+        let at = self.table_def(f, id);
+        if at == NONE64 {
+            return false;
+        }
+        let x = self.program.inst(at);
+        if x.op == Op::Const {
+            return self.program.op(x.a) != Lit::Int || self.program.op(inc(x.a)) < limit;
+        }
+        if x.op != Op::Read
+            || self.program.path(self.program.op(add(x.a, READ_PATH))).n != 0
+            || self.program.op(add(x.a, READ_PROJECTIONS)) != 0
+        {
+            return true;
+        }
+        let (bi, ii) = self.table_position(f, at);
+        let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let r = self.table_resolve(f, self.program.op(x.a), bi, ii, inout stack, inout budget);
+        if r == RESOLVED_UNKNOWN {
+            return true;
+        }
+        if r == RESOLVED_PARAM || r >= PHI_BASE {
+            return false;
+        }
+        let d = self.program.inst(r);
+        if d.op == Op::Bind {
+            return self.table_const_below(f, self.program.op(d.a), limit, inout budget);
+        }
+        if n32(self.program.op(add(d.a, WRITE_ASSIGN))) == self.ops.assign {
+            return self.table_const_below(
+                f,
+                self.program.op(add(d.a, WRITE_VALUE)),
+                limit,
+                inout budget
+            );
+        }
+        true
     }
 
     // The program index of the instruction of graph `f` that defines value

@@ -57,15 +57,16 @@ use @vesper/cranelift::{
     ins_store, module_pointer_type, ins_imul_imm, ins_umulhi, ins_uload8, ins_uload16, ins_uload32,
     mem_can_move, mem_readonly, mem_trusted, intern_readonly_data, import_data, ins_symbol_value,
     ins_func_addr, Slot, ins_istore8, ins_istore16, ins_istore32, module_get_function,
-    isa_profile_enabled, module_jit, module_kind, set_cold_block, module_get_data,
-    call_conv_default, declare_function, ext_none, ext_sext, ext_uext, linkage_import,
-    linkage_local, module_freestanding, sig_new, sig_param, sig_return, sig_param_ext,
-    sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect, SigRef, FuncRef, ins_jump0,
-    ins_atomic_load, ins_atomic_store, ins_trapz, ins_isub, ins_binary_imm, ins_isplit,
-    ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, Data,
-    data_align, data_define, data_func_addr, data_new, declare_data, define_data,
-    append_block_params_for_function_params, block_param, builder_new, define_function,
-    define_trampoline, linkage_preemptible, seal_all_blocks
+    isa_profile_enabled, module_jit, module_kind, set_cold_block, module_get_data, arch_aarch64,
+    arch_x86_64, call_conv_default, call_conv_system_v, isa_triple_arch, declare_function,
+    define_function_bytes, ext_none, ext_sext, ext_uext, linkage_import, linkage_local,
+    module_freestanding, sig_new, sig_param, sig_return, sig_param_ext, sig_return_ext, ty_i16,
+    SigId, import_signature, ins_call_indirect, SigRef, FuncRef, ins_jump0, ins_atomic_load,
+    ins_atomic_store, ins_trapz, ins_isub, ins_binary_imm, ins_isplit, ins_ishl_imm, ins_ushr_imm,
+    ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, Data, data_align, data_define,
+    data_func_addr, data_new, declare_data, define_data, append_block_params_for_function_params,
+    block_param, builder_new, define_function, define_trampoline, linkage_preemptible,
+    seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
@@ -963,6 +964,16 @@ const MAPPING_ALLOC_TRAP: u32 = 8;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
 // A runtime symbol called through the runtime's declaration (`foreign_import`).
 const FOREIGN_CALL_SHARED: u64 = 3;
+// A `@vesper-std/cpu` function: a local leaf the object defines from machine
+// code the first time a call needs it (`foreign_code`).
+const FOREIGN_CALL_CPU: u64 = 4;
+// A direct call of a symbol the module declared with another C signature:
+// called through that declaration's address (`foreign_import`).
+const FOREIGN_CALL_VIA_FIRST: u64 = 5;
+// The architecture word of an x86_64 CPU function (`cpu::ARCH_X86_64`).
+const FOREIGN_CPU_X86_64: u64 = 0;
+// The alignment of a CPU function's code (`HELPER_CODE_ALIGN`).
+const CPU_CODE_ALIGN: u64 = 16;
 const FOREIGN_PARAM_CSTR: u64 = 4;
 // A list of C strings: a copy of a byte slice and a pointer array to its strings.
 const FOREIGN_PARAM_CSTR_LIST: u64 = 7;
@@ -973,6 +984,8 @@ const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
 // An integer local lent `inout` through a C pointer (#2909): its address,
 // a word of scratch copied back after the call, the local restored.
 const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
+// The same lent word passed `in`: nothing is copied back, the local stays.
+const FOREIGN_SOURCE_SCALAR_IN: u64 = 13;
 // A word field of a split local: its leaf's variable, coerced to the field's
 // kind.
 const FOREIGN_SOURCE_SPLIT: u64 = 12;
@@ -2965,18 +2978,52 @@ impl Body {
         for k in 0..ops.len() {
             temps.push(temp(inout b, self.value(at64(in ops, k))).id);
         }
-        let sig = sig_new(inout m, call_conv_default());
         // A callback type's call: its first argument's handle word is the
         // pointer called, not a C argument.
         let call = w.next();
         let indirect = call == FOREIGN_CALL_INDIRECT;
         let shared = call == FOREIGN_CALL_SHARED;
+        let cpu = call == FOREIGN_CALL_CPU;
+        let via_first = call == FOREIGN_CALL_VIA_FIRST;
         let mut shared_params: u64 = 0;
         let mut shared_returns = false;
         if shared {
             shared_params = w.next();
             shared_returns = w.next() != 0;
         }
+        // The machine code of a CPU function, packed into words.
+        let mut cpu_code: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut cpu_x86_64 = false;
+        if cpu {
+            cpu_x86_64 = w.next() == FOREIGN_CPU_X86_64;
+            // An instruction of another architecture is no code for this
+            // target: left undone, as Rust refuses it.
+            let module_arch = isa_triple_arch(in m);
+            if (cpu_x86_64 && module_arch != arch_x86_64())
+                || (!cpu_x86_64 && module_arch != arch_aarch64())
+            {
+                return Value { id: invalid() };
+            }
+            let length = w.next();
+            let mut word: u64 = 0;
+            for k in 0..length {
+                if k % WORD_BYTES_64 == 0 {
+                    word = w.next();
+                }
+                cpu_code.push(wrapping_u8(word & BYTE_MASK));
+                word = word >> BYTE_BITS;
+            }
+        }
+        // An x86_64 CPU function is called with the System V convention on
+        // every operating system.
+        let sig = sig_new(
+            inout m,
+            if cpu_x86_64 {
+                call_conv_system_v()
+            } else {
+                call_conv_default()
+            }
+        );
         let mut pointer = Value { id: invalid() };
         // Each C string argument's `malloc` copy and first NUL offset.
         let mut buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -3147,7 +3194,7 @@ impl Body {
                 }
                 ti = wrapping_add(ti, 1);
                 Value { id: invalid() }
-            } else if source == FOREIGN_SOURCE_SCALAR_INOUT {
+            } else if source == FOREIGN_SOURCE_SCALAR_INOUT || source == FOREIGN_SOURCE_SCALAR_IN {
                 // `expr` of the local, then its address
                 // (`Codegen::address`: its own, or a scratch word holding
                 // the register's value), restored after the call.
@@ -3170,8 +3217,10 @@ impl Body {
                     ins_store(inout b, PLAIN, v, scratch, 0);
                     scratch
                 };
-                lent.push(l);
-                lent_ptrs.push(ptr.id);
+                if source == FOREIGN_SOURCE_SCALAR_INOUT {
+                    lent.push(l);
+                    lent_ptrs.push(ptr.id);
+                }
                 ptr
             } else if source == FOREIGN_SOURCE_TEMP {
                 let read = w.next();
@@ -3287,12 +3336,14 @@ impl Body {
                     ins_ireduce(inout b, foreign_carrier(scalar), word)
                 };
                 ins_store(inout b, PLAIN, narrowed, buffer, 0);
-                copy_guards.push(invalid());
-                copy_buffers.push(buffer.id);
-                copy_targets.push(at32(in lent_ptrs, wrapping_sub(lent_ptrs.len(), 1)));
-                copy_scalars.push(scalar);
-                copy_wires.push(0);
-                copy_slices.push(0);
+                if source != FOREIGN_SOURCE_SCALAR_IN {
+                    copy_guards.push(invalid());
+                    copy_buffers.push(buffer.id);
+                    copy_targets.push(at32(in lent_ptrs, wrapping_sub(lent_ptrs.len(), 1)));
+                    copy_scalars.push(scalar);
+                    copy_wires.push(0);
+                    copy_slices.push(0);
+                }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
             } else if form == FOREIGN_PARAM_OPTION_POINTER {
@@ -3591,6 +3642,36 @@ impl Body {
             let f = import_function(inout b, inout m, id);
             pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
             import_signature(inout b, in m, sig).id
+        } else if via_first {
+            // The module's declaration of the symbol stays as it was first
+            // made; the call goes through its address with this signature.
+            let first = match module_get_function(inout m, in name.as_slice()) {
+                Option::Some(id) => id,
+                Option::None => return Value { id: invalid() },
+            };
+            let f = import_function(inout b, inout m, first);
+            pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
+            import_signature(inout b, in m, sig).id
+        } else if cpu {
+            // A local leaf defined once per module from its machine code.
+            let defined = match module_get_function(inout m, in name.as_slice()) {
+                Option::Some(_) => true,
+                Option::None => false,
+            };
+            let id = declare_function(inout m, in name.as_slice(), linkage_local(), sig);
+            if !defined {
+                let relocs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if !define_function_bytes(
+                    inout m,
+                    id,
+                    CPU_CODE_ALIGN,
+                    in cpu_code.as_slice(),
+                    in relocs.as_slice()
+                ) {
+                    return Value { id: invalid() };
+                }
+            }
+            import_function(inout b, inout m, id).id
         } else {
             let id = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
             import_function(inout b, inout m, id).id
@@ -3636,7 +3717,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if indirect || shared {
+        if indirect || shared || via_first {
             let _ = ins_call_indirect(inout b, SigRef { id: callee }, pointer, in args.as_slice());
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in args.as_slice());

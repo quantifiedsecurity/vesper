@@ -23,7 +23,7 @@
 // - cpu.ves: the machine code of `@vesper-std/cpu`'s functions
 //   (src/ffi_lowering/cpu.rs), with its entry `ffi_cpu_code`.
 
-use self::cpu::{code_for, has_prefix};
+use self::cpu::{ARCH_NONE, code_for, cpu_function, has_prefix};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -3044,6 +3044,11 @@ pub const BODY_CALL_INDIRECT: u64 = 2;
 // declaration of the symbol, called with the C signature. After the
 // words come the runtime's parameter count and whether it returns.
 pub const BODY_CALL_SHARED: u64 = 3;
+// A `@vesper-std/cpu` function (`cpu::code_for`): a local leaf the object
+// defines from machine code, called directly. After the words come the code
+// packed little-endian into words, its length in bytes and its architecture
+// (`cpu::ARCH_*`).
+pub const BODY_CALL_CPU: u64 = 4;
 pub const BODY_PARAM_SCALAR: u64 = 0;
 pub const BODY_PARAM_BOOL: u64 = 1;
 pub const BODY_PARAM_HANDLE: u64 = 2;
@@ -3177,6 +3182,25 @@ pub fn body_os_error(in target: Slice[u8]) -> u64 {
     } else {
         BODY_ERRNO_UNSUPPORTED
     }
+}
+
+// A CPU function's `code` as `BODY_CALL_CPU`'s trailing words.
+fn put_cpu_code(inout words: ChunkSeq[u64], in code: Slice[u8], arch: u64) {
+    let mut at: u64 = 0;
+    loop {
+        if at >= code.len() {
+            break;
+        }
+        let mut word: u64 = 0;
+        for k in 0..WORD_BYTES {
+            let byte = widen_u64(code.try_get(add(at, k)).unwrap_or(0));
+            word = word | wrapping_shl_u64(byte, wrapping_u32(wrapping_mul(k, BITS_8)));
+        }
+        words.push(word);
+        at = add(at, WORD_BYTES);
+    }
+    words.push(code.len());
+    words.push(arch);
 }
 
 // Whether target `target` (a triple, or an OS name) is an Apple one,
@@ -3547,6 +3571,7 @@ pub fn body_call(
     op: u32,
     os_error: u64,
     apple: bool,
+    plan_cpu: bool,
     inout words: ChunkSeq[u64]
 ) -> u32 {
     let lib = effect_lib(in state, eff_name);
@@ -3827,6 +3852,18 @@ pub fn body_call(
                         0
                     }
                 );
+            }
+        } else if has_prefix(in symbol) {
+            // A CPU function is a direct call of the local leaf, which the
+            // emitter defines for its target (the Rust probe leaves it to the
+            // walk, `plan_cpu` false).
+            let mut code: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let want = cpu_function(in symbol, inout code);
+            if plain && plan_cpu && want != ARCH_NONE {
+                let _ = words.try_set(0, BODY_CALL_CPU);
+                put_cpu_code(inout words, in code.as_slice(), want);
+            } else {
+                plain = false;
             }
         } else if !body_symbol_plain(in symbol) {
             plain = false;
@@ -4230,7 +4267,8 @@ fn run(in bytes: Slice[u8], inout state: S) {
         let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let os_error = body_os_error(in PROBE_TARGET.as_bytes());
         let apple = body_apple(in PROBE_TARGET.as_bytes());
-        let symbol = body_call(inout state, eff_name, op, os_error, apple, inout words);
+        // The probe leaves every CPU function to the walk, as the Rust probe does.
+        let symbol = body_call(inout state, eff_name, op, os_error, apple, false, inout words);
         state.put(in "body ");
         if symbol == NONE {
             state.put(in "-");
