@@ -1,0 +1,142 @@
+// The `ANALYSIS_UNAVAILABLE` error of a document the checker rejects (#6625,
+// slice 4): `Session::snapshot`'s error for an `AnalysisFailure::Semantic`,
+// which definition, documentSymbol and workspace/symbol answer instead of
+// their result.
+//
+// The error's `data` is serde_json's map of the failure: sorted keys, the
+// diagnostics as `vesper_core::ast::Diagnostic` serializes them (`code`,
+// `help` and `related` only when present, `message`, `span`).
+use @vesper/lsp-features::json::{put, put_i64, put_string, put_u64};
+use self::answer::{analysis_unavailable};
+use self::publish::{source_digest_hex};
+
+// `Session::snapshot`'s message, and `AnalysisFailure::Semantic`'s display
+// around the diagnostic count.
+const MESSAGE_UNAVAILABLE: Str = "Checked source analysis is unavailable";
+const REASON_HEAD: Str = "semantic check failed (";
+const REASON_TAIL: Str = " diagnostics)";
+const WORD_BYTES: u64 = 8;
+// `push_diag_fields`' help flag: 1 when a length and text follow.
+const HELP_PRESENT: u64 = 1;
+const CLOSE_BRACE: u8 = 125;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACKET: u8 = 91;
+const COMMA: u8 = 44;
+
+copy struct Reader {
+    pos: u64
+}
+
+fn next(in b: Slice[u8], inout r: Reader) -> u64 {
+    let value = b.try_read_u64_le(r.pos).unwrap_or(0);
+    r.pos = wrapping_add(r.pos, WORD_BYTES);
+    value
+}
+
+// The length-prefixed text at the reader, as a JSON string.
+fn put_text(inout o: ChunkSeq[u8], in b: Slice[u8], inout r: Reader) {
+    let len = next(in b, inout r);
+    let at = r.pos;
+    r.pos = wrapping_add(at, len);
+    put_string(inout o, in b[at..r.pos]);
+}
+
+// `"span":{"end":e,"start":s}`'s object.
+fn put_span(inout o: ChunkSeq[u8], start: u64, end: u64) {
+    put(inout o, in "{\"end\":");
+    put_u64(inout o, end);
+    put(inout o, in ",\"start\":");
+    put_u64(inout o, start);
+    o.push(CLOSE_BRACE);
+}
+
+// The diagnostics of `fields` (their count, then each as `push_diag_fields`
+// lays it out) as the array `Diagnostic` serializes to.
+fn put_diagnostics(inout o: ChunkSeq[u8], in fields: Slice[u8]) {
+    let mut r = Reader { pos: 0 };
+    let count = next(in fields, inout r);
+    o.push(OPEN_BRACKET);
+    for i in 0..count {
+        if i > 0 {
+            o.push(COMMA);
+        }
+        // The code and message come before the span in the fields, the
+        // help after the labels; the object's keys are sorted.
+        let code_at = r.pos;
+        let code_len = next(in fields, inout r);
+        r.pos = wrapping_add(wrapping_add(code_at, WORD_BYTES), code_len);
+        let message_at = r.pos;
+        let message_len = next(in fields, inout r);
+        r.pos = wrapping_add(wrapping_add(message_at, WORD_BYTES), message_len);
+        let start = next(in fields, inout r);
+        let end = next(in fields, inout r);
+        let related = next(in fields, inout r);
+        let mut labels = ChunkSeq::new[u8]();
+        for k in 0..related {
+            if k > 0 {
+                labels.push(COMMA);
+            }
+            let label_start = next(in fields, inout r);
+            let label_end = next(in fields, inout r);
+            put(inout labels, in "{\"message\":");
+            put_text(inout labels, in fields, inout r);
+            put(inout labels, in ",\"span\":");
+            put_span(inout labels, label_start, label_end);
+            labels.push(CLOSE_BRACE);
+        }
+        let has_help = next(in fields, inout r) == HELP_PRESENT;
+        let help_at = r.pos;
+        if has_help {
+            let help_len = next(in fields, inout r);
+            r.pos = wrapping_add(wrapping_add(help_at, WORD_BYTES), help_len);
+        }
+        put(inout o, in "{\"code\":");
+        let mut cr = Reader { pos: code_at };
+        put_text(inout o, in fields, inout cr);
+        if has_help {
+            put(inout o, in ",\"help\":");
+            let mut hr = Reader { pos: help_at };
+            put_text(inout o, in fields, inout hr);
+        }
+        put(inout o, in ",\"message\":");
+        let mut mr = Reader { pos: message_at };
+        put_text(inout o, in fields, inout mr);
+        if related > 0 {
+            put(inout o, in ",\"related\":[");
+            o.extend(in labels.as_slice());
+            o.push(CLOSE_BRACKET);
+        }
+        put(inout o, in ",\"span\":");
+        put_span(inout o, start, end);
+        o.push(CLOSE_BRACE);
+    }
+    o.push(CLOSE_BRACKET);
+}
+
+// `snapshot`'s error for the document `uri` (at `version`, with `text`) the
+// checker rejected with `count` diagnostics in `fields`.
+pub fn semantic_unavailable(
+    inout result: ChunkSeq[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in text: Slice[u8],
+    count: u64,
+    in fields: Slice[u8]
+) -> u64 {
+    let hex = source_digest_hex(in text);
+    let mut data = ChunkSeq::new[u8]();
+    put(inout data, in "{\"diagnostics\":");
+    put_diagnostics(inout data, in fields);
+    put(inout data, in ",\"kind\":\"semantic\",\"reason\":\"");
+    put(inout data, in REASON_HEAD);
+    put_u64(inout data, count);
+    put(inout data, in REASON_TAIL);
+    put(inout data, in "\",\"source_blake3\":\"");
+    data.extend(in hex.as_bytes());
+    put(inout data, in "\",\"status\":\"analysis_unavailable\",\"uri\":");
+    put_string(inout data, in uri);
+    put(inout data, in ",\"version\":");
+    put_i64(inout data, version);
+    data.push(CLOSE_BRACE);
+    analysis_unavailable(inout result, in MESSAGE_UNAVAILABLE.as_bytes(), in data.as_slice())
+}

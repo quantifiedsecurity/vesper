@@ -1,0 +1,102 @@
+// `textDocument/formatting` of the Rust-free session (#6625, slice 8): the
+// `formatting` arm of `Session::request` over @vesper/lsp-format's
+// `formatting_answer`.
+//
+// The answer's first line is the edit array. An error line is mapped as
+// `action_error` maps `ActionError`: the invalid-document and stale errors are
+// invalid parameters, an unavailable formatter is `ANALYSIS_UNAVAILABLE`, and
+// any other error is the Rust session's.
+use @vesper/lsp-documents::document::{default_index};
+use @vesper/lsp-format::{edits_new, formatting_answer};
+use @vesper/lsp-features::json::{put};
+use @vesper/serde::{Doc};
+use self::answer::{
+    Answer, analysis_unavailable_status, document_uri, find_document, invalid_params
+};
+
+// The text `formatting_answer` starts an error with, and the `Display` of
+// each `ActionError` it can name.
+const ERROR_MARK: Str = "E ";
+const ERROR_MARK_BYTES: u64 = 2;
+const ERROR_INVALID_DOCUMENT: Str = "invalid action document: ";
+const ERROR_INVALID_SELECTION: Str = "invalid selection: ";
+const ERROR_STALE: Str = "document version/source identity changed";
+const ERROR_UNAVAILABLE: Str = "formatting unavailable: ";
+const NEWLINE: u8 = 10;
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if text.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if text.try_get(i) != p.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The result or the error of the formatting request `params` over `docs`.
+pub fn formatting_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri_bytes = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri_bytes, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri_bytes.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    let uri = match String::from_utf8(in uri_bytes.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let src = match String::from_utf8(in docs[found.text_at..text_end]) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut written = ChunkSeq::new[u8]();
+    let mut edits = edits_new();
+    let no_digest: ChunkSeq[u8] = ChunkSeq::new();
+    formatting_answer(
+        inout written,
+        inout edits,
+        in uri.as_str(),
+        found.version,
+        in src,
+        default_index(),
+        false,
+        0,
+        in no_digest
+    );
+    let answer = written.as_slice();
+    if starts_with(in answer, in ERROR_MARK) {
+        let mut message = ChunkSeq::new[u8]();
+        let from = ERROR_MARK_BYTES;
+        message.extend(in answer[from..answer.len()]);
+        if starts_with(in message.as_slice(), in ERROR_UNAVAILABLE) {
+            return analysis_unavailable_status(inout result, in message.as_slice());
+        }
+        if starts_with(in message.as_slice(), in ERROR_INVALID_DOCUMENT)
+            || starts_with(in message.as_slice(), in ERROR_INVALID_SELECTION)
+            || starts_with(in message.as_slice(), in ERROR_STALE)
+        {
+            return invalid_params(inout result, in message.as_slice());
+        }
+        return Answer::AnsDeclined;
+    }
+    let mut end = 0;
+    while end < answer.len() && answer.try_get(end) != Option::Some(NEWLINE) {
+        end = wrapping_add(end, 1);
+    }
+    result.truncate(0);
+    result.extend(in answer[0..end]);
+    Answer::AnsResult
+}

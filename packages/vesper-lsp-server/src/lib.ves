@@ -21,7 +21,7 @@ use @vesper/lsp::{
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp::commands::{
     gate_execute_command, get, initialize_result, int32, is_hierarchical_symbols, kind_is,
-    publication_flags, request_position, request_query
+    session_flags, request_position, request_query
 };
 use @vesper/lsp-features::json::{put_string as put_json_string};
 use @vesper/lsp-features::{
@@ -30,12 +30,12 @@ use @vesper/lsp-features::{
 };
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
 use @vesper/lsp-proof-run::source_documents::{
-    Documents, doc_at, doc_count, documents, forget, lookup_lenses, lookup_text, observe,
-    stored_version
+    Documents, doc_at, doc_count, doc_version_at, documents, forget, lookup_lenses, lookup_text,
+    observe, stored_version
 };
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
-    lsp_engine_take, lsp_engine_tick, lsp_publish_diagnostics
+    lsp_engine_take, lsp_engine_tick, lsp_publish_diagnostics, lsp_session_request
 };
 use @vesper-std/fs::{IoError, error_text};
 use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
@@ -43,6 +43,13 @@ use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
 const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
+
+// `lsp_session_request`'s answers: the session declines the request, answers
+// it with a result, or answers it with an error object.
+const SESSION_RESULT: u64 = 1;
+const SESSION_ERROR: u64 = 2;
+const WORD_BYTES: u64 = 8;
+const BYTE_MASK: u64 = 255;
 
 // The session state the gates take.
 const STATE_UNINITIALIZED: u64 = 0;
@@ -158,7 +165,7 @@ struct Server {
     // a document the mirrors forgot, so the mirrors no longer list its documents.
     mirrors_lost: bool,
     hierarchical: bool,
-    // The client's negotiated publication capabilities (`publication_flags`).
+    // The client's negotiated capabilities (`session_flags`).
     publication: u64,
     method: ChunkSeq[u8],
     client: Client
@@ -411,6 +418,18 @@ fn push_u64(inout dst: ChunkSeq[u8], n: u64) {
     }
 }
 
+// An error response with the error object `json_error` (`code`, `message`
+// and `data` in that order, as `Envelope` writes it).
+fn answer_json_error(inout s: Server, env: Env, limits: Plimits, in json_error: Slice[u8]) -> Next {
+    let mut json_body = ChunkSeq::new[u8]();
+    json_body.extend(in "{\"jsonrpc\":\"2.0\",\"id\":".as_bytes());
+    push_u64(inout json_body, wrapping_u64(env.id_int));
+    json_body.extend(in ",\"error\":".as_bytes());
+    json_body.extend(in json_error);
+    json_body.push(125);
+    write_body(inout s, limits, in json_body.as_slice())
+}
+
 fn answer_json_result(
     inout s: Server,
     env: Env,
@@ -518,7 +537,46 @@ fn session_answer(
             return answer_json_result(inout s, env, limits, in result.as_slice());
         }
     }
+    if env.kind == Envelope::Request && env.id_tag == Id::Int && env.id_int >= 0 {
+        let docs = pack_documents(in s.snapshots);
+        let mut result = ChunkSeq::new[u8]();
+        let outcome = lsp_session_request(in body, in docs.as_slice(), s.publication, inout result);
+        if outcome == SESSION_RESULT {
+            return answer_json_result(inout s, env, limits, in result.as_slice());
+        }
+        if outcome == SESSION_ERROR {
+            return answer_json_error(inout s, env, limits, in result.as_slice());
+        }
+    }
     fail(inout s, in DECLINED)
+}
+
+// The open documents as the request seam reads them: the count, then per
+// document the byte lengths and bytes of its URI, its version and the length
+// and bytes of its text, each number a little-endian word.
+fn pack_documents(in d: Documents) -> ChunkSeq[u8] {
+    let mut packed = ChunkSeq::new[u8]();
+    let count = doc_count(in d);
+    put_word(inout packed, count);
+    for i in 0..count {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in d, i, inout uri, inout text);
+        put_word(inout packed, uri.len());
+        packed.extend(in uri.as_slice());
+        put_word(inout packed, wrapping_u64(doc_version_at(in d, i)));
+        put_word(inout packed, text.len());
+        packed.extend(in text.as_slice());
+    }
+    packed
+}
+
+fn put_word(inout dst: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for _ in 0..WORD_BYTES {
+        dst.push(wrapping_u8(word & BYTE_MASK));
+        word = word >> BYTE_BITS;
+    }
 }
 
 // Run the timers that fired and write what they answered. The Vesper
@@ -915,7 +973,7 @@ fn frame(
         if initialize {
             s.state = STATE_RUNNING;
             s.hierarchical = is_hierarchical_symbols(in doc, in body, env.params);
-            s.publication = publication_flags(in doc, in body, env.params);
+            s.publication = session_flags(in doc, in body, env.params);
         }
         return next;
     }

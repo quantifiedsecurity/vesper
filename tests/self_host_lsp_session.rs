@@ -792,3 +792,383 @@ fn publish_constants_match_rust() {
     assert_eq!(size_of::<vesper_span::Label>(), 48);
     assert_eq!(size_of::<serde_json::Value>(), 32);
 }
+
+// ------------------------------------------------------ requests (4 to 8)
+
+/// The packed answers of `lsp_request_run`.
+const REQUEST_DECLINED: char = 'D';
+const REQUEST_RESULT: char = 'R';
+const REQUEST_ERROR: char = 'E';
+/// The id every request of the sweep carries.
+const REQUEST_ID: u64 = 2;
+
+fn request_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| session().entry("lsp_request_run", optimize()))
+}
+
+/// An open document of a request sweep.
+struct Open<'a> {
+    uri: &'a str,
+    version: i64,
+    text: &'a str,
+}
+
+/// How a request ended on one side.
+#[derive(Debug, PartialEq)]
+enum Reply {
+    Result(String),
+    Error(String),
+    Declined,
+}
+
+/// The `Reply` of the Rust server to `method` with `params`, after
+/// `initialize` with the client `capabilities` and `didOpen` of `docs`.
+fn rust_request(
+    capabilities: serde_json::Value,
+    docs: &[Open],
+    method: &str,
+    params: serde_json::Value,
+) -> Reply {
+    use serde_json::json;
+    let config = vesper::lsp::LensConfig {
+        auditor: None,
+        background: None,
+        ..vesper::lsp::LensConfig::default()
+    };
+    let mut engine = vesper::lsp::Engine::new(config).unwrap();
+    let (_, _, error) = engine.frame(&message(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":capabilities}}),
+    ));
+    assert!(error.is_empty(), "{error}");
+    engine.frame(&message(
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    ));
+    for d in docs {
+        let (_, _, error) = engine.frame(&message(json!({"jsonrpc":"2.0",
+            "method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":d.uri,"version":d.version,"text":d.text}}})));
+        assert!(error.is_empty(), "{error}");
+    }
+    let (frames, _, error) = engine.frame(&message(
+        json!({"jsonrpc":"2.0","id":REQUEST_ID,"method":method,"params":params}),
+    ));
+    assert!(error.is_empty(), "{error}");
+    let answers: Vec<String> = frame_bodies(&frames)
+        .into_iter()
+        .filter(|b| {
+            serde_json::from_str::<serde_json::Value>(b).unwrap()["id"] == json!(REQUEST_ID)
+        })
+        .collect();
+    assert_eq!(answers.len(), 1, "{method}: {answers:?}");
+    let body = &answers[0];
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    if value.get("error").is_some() {
+        Reply::Error(body.clone())
+    } else {
+        Reply::Result(body.clone())
+    }
+}
+
+/// The `Reply` of `lsp_request_run`, written as the frame body the loop
+/// would write for it.
+fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::Value) -> Reply {
+    use serde_json::json;
+    let mut table = Vec::new();
+    push_word(&mut table, docs.len());
+    for d in docs {
+        push_text(&mut table, d.uri);
+        table.extend_from_slice(&d.version.to_le_bytes());
+        push_text(&mut table, d.text);
+    }
+    let request =
+        json!({"jsonrpc":"2.0","id":REQUEST_ID,"method":method,"params":params}).to_string();
+    let mut input = Vec::new();
+    input.extend_from_slice(&flags.to_le_bytes());
+    push_word(&mut input, table.len());
+    input.extend_from_slice(&table);
+    input.extend_from_slice(request.as_bytes());
+    let answer = request_entry().text(&input);
+    let rest = answer.get(1..).unwrap_or("");
+    match answer.chars().next() {
+        Some(REQUEST_DECLINED) => Reply::Declined,
+        Some(REQUEST_RESULT) => Reply::Result(format!(
+            r#"{{"jsonrpc":"2.0","id":{REQUEST_ID},"result":{rest}}}"#
+        )),
+        Some(REQUEST_ERROR) => Reply::Error(format!(
+            r#"{{"jsonrpc":"2.0","id":{REQUEST_ID},"error":{rest}}}"#
+        )),
+        other => panic!("unexpected answer {other:?}"),
+    }
+}
+
+/// What a sweep of one request kind saw.
+#[derive(Default)]
+struct Sweep {
+    results: usize,
+    errors: usize,
+    declined: usize,
+    differ: Vec<String>,
+    /// Requests whose only difference is the diagnostics of a rejected
+    /// buffer: the Vesper checker's rows are not Rust's, which the checker
+    /// lanes own.
+    checker_differs: Vec<String>,
+}
+
+/// `body` without the diagnostics an analysis error carries and the count
+/// its reason names.
+fn without_diagnostics(body: &str) -> serde_json::Value {
+    let mut value: serde_json::Value = serde_json::from_str(body).unwrap();
+    if let Some(data) = value
+        .pointer_mut("/error/data")
+        .and_then(|d| d.as_object_mut())
+    {
+        data.remove("diagnostics");
+        data.remove("reason");
+    }
+    value
+}
+
+impl Sweep {
+    /// Compare the session's reply with Rust's for one request.
+    fn compare(
+        &mut self,
+        capabilities: serde_json::Value,
+        flags: u64,
+        docs: &[Open],
+        method: &str,
+        params: serde_json::Value,
+    ) {
+        let rust = rust_request(capabilities, docs, method, params.clone());
+        match (vesper_request(flags, docs, method, params.clone()), rust) {
+            (Reply::Declined, _) => self.declined += 1,
+            (ours, theirs) if ours == theirs => match ours {
+                Reply::Result(_) => self.results += 1,
+                _ => self.errors += 1,
+            },
+            (Reply::Error(ours), Reply::Error(theirs))
+                if without_diagnostics(&ours) == without_diagnostics(&theirs) =>
+            {
+                self.checker_differs.push(format!("{method} {params}"));
+            }
+            (ours, theirs) => self.differ.push(format!(
+                "{method} {params}\nvesper {ours:?}\nrust   {theirs:?}"
+            )),
+        }
+    }
+
+    fn report(&self, name: &str) {
+        eprintln!(
+            "{name}: {} results, {} errors, {} declined, {} differ, {} with other diagnostics",
+            self.results,
+            self.errors,
+            self.declined,
+            self.differ.len(),
+            self.checker_differs.len()
+        );
+        assert!(self.differ.is_empty(), "{}", self.differ.join("\n"));
+        assert!(
+            self.checker_differs.len() <= MAX_CHECKER_DIFFERS,
+            "{} requests where the checker differs: {:?}",
+            self.checker_differs.len(),
+            self.checker_differs
+        );
+    }
+}
+
+/// `textDocument/formatting` over the corpus, its mutations (which include
+/// syntax errors, recovered or refused) and bad parameters.
+#[test]
+fn formatting_matches_rust() {
+    use serde_json::json;
+    let mut documents: Vec<String> = SEMANTIC.iter().map(|s| s.to_string()).collect();
+    documents.extend(SOURCES.iter().map(|s| s.to_string()));
+    let corpus = publish_corpus();
+    documents.extend(corpus.iter().cloned());
+    let words = [
+        "i64", "bool", "u64", "String", "true", "0", "1", "main", "x", "let", "fn", "return",
+        "mut", "in", "(", ")", "{", "}", ";", ",", "+", "==", "->",
+    ];
+    let mut rng = Lcg(0x8f);
+    for source in corpus.iter().chain(
+        SEMANTIC
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .iter(),
+    ) {
+        for _ in 0..3 {
+            documents.push(mutate(&mut rng, source, &words));
+        }
+    }
+    // Badly indented copies the formatter changes.
+    let messy: Vec<String> = corpus
+        .iter()
+        .map(|s| s.replace("    ", "  ").replace(" {\n", "{\n"))
+        .collect();
+    documents.extend(messy);
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut sweep = Sweep::default();
+    for (n, text) in documents.iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let docs = [Open {
+            uri,
+            version: 1 + (n as i64 % 9),
+            text,
+        }];
+        sweep.compare(
+            json!({}),
+            0,
+            &docs,
+            "textDocument/formatting",
+            json!({"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":true}}),
+        );
+    }
+    let text = "fn main() -> i64 {   0 }\n";
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text,
+    }];
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":{"uri":"file:///other.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"}}),
+    ] {
+        sweep.compare(json!({}), 0, &docs, "textDocument/formatting", params);
+    }
+    sweep.report("formatting");
+    assert!(
+        sweep.results >= MIN_FORMATTED,
+        "only {} results",
+        sweep.results
+    );
+    assert!(sweep.errors >= 5, "only {} errors", sweep.errors);
+}
+
+/// The fewest formatting answers the sweep must compare.
+const MIN_FORMATTED: usize = 500;
+
+/// `textDocument/documentSymbol`, `textDocument/definition` and
+/// `workspace/symbol` over documents the checker rejects (their error is
+/// the session's), documents it accepts (the loop's result, declined here)
+/// and bad parameters.
+#[test]
+fn navigation_errors_match_rust() {
+    use serde_json::json;
+    let mut documents: Vec<String> = SEMANTIC.iter().map(|s| s.to_string()).collect();
+    let corpus = publish_corpus();
+    documents.extend(corpus.iter().step_by(4).cloned());
+    let words = [
+        "i64", "bool", "u64", "true", "0", "1", "main", "x", "let", "fn", "return", "mut", "in",
+        "(", ")", "{", "}", ";", "+", "==",
+    ];
+    let mut rng = Lcg(0x4d);
+    for source in corpus.iter().step_by(8) {
+        for _ in 0..3 {
+            documents.push(mutate(&mut rng, source, &words));
+        }
+    }
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut sweep = Sweep::default();
+    for (n, text) in documents.iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let version = 1 + (n as i64 % 9);
+        let docs = [Open { uri, version, text }];
+        for method in ["textDocument/documentSymbol", "textDocument/definition"] {
+            sweep.compare(
+                json!({"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":n % 2 == 0}}}),
+                if n % 2 == 0 { SESSION_HIERARCHICAL } else { 0 },
+                &docs,
+                method,
+                json!({"textDocument":{"uri":uri},"position":{"line":0,"character":3}}),
+            );
+        }
+        sweep.compare(json!({}), 0, &docs, "workspace/symbol", json!({"query":""}));
+    }
+    // Several documents: the first rejected one in order answers.
+    let (ok, bad_a, bad_b) = (
+        "fn main() -> i64 { wrapping_add(1, 2) }\n",
+        "fn main() -> i64 { missing }\n",
+        "fn main() -> bool { 1 }\n",
+    );
+    let many = [
+        Open {
+            uri: "file:///1.ves",
+            version: 1,
+            text: ok,
+        },
+        Open {
+            uri: "file:///2.ves",
+            version: 4,
+            text: bad_a,
+        },
+        Open {
+            uri: "file:///3.ves",
+            version: 2,
+            text: bad_b,
+        },
+    ];
+    sweep.compare(
+        json!({}),
+        0,
+        &many,
+        "workspace/symbol",
+        json!({"query":"main"}),
+    );
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text: bad_a,
+    }];
+    let at = |l: serde_json::Value, c: serde_json::Value| json!({"textDocument":{"uri":"file:///a.ves"},"position":{"line":l,"character":c}});
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":{"uri":"file:///other.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"}}),
+        at(json!(0), json!(0)),
+        at(json!(-1), json!(0)),
+        at(json!(0), json!("x")),
+        at(json!(4294967296u64), json!(0)),
+        json!({"textDocument":{"uri":"file:///a.ves"},"position":1}),
+        json!({"textDocument":{"uri":"file:///a.ves"},"position":{"line":0}}),
+        json!({"textDocument":{"uri":"file:///a.ves"},"position":{"character":0}}),
+    ] {
+        for method in ["textDocument/documentSymbol", "textDocument/definition"] {
+            sweep.compare(json!({}), 0, &docs, method, params.clone());
+        }
+    }
+    for params in [
+        json!({}),
+        json!({"query":1}),
+        json!({"query":"x".repeat(5000)}),
+        json!({"query":"main"}),
+    ] {
+        sweep.compare(json!({}), 0, &docs, "workspace/symbol", params);
+    }
+    sweep.report("navigation errors");
+    assert!(
+        sweep.errors >= MIN_NAVIGATION_ERRORS,
+        "only {} errors",
+        sweep.errors
+    );
+}
+
+/// The fewest navigation errors the sweep must compare.
+const MIN_NAVIGATION_ERRORS: usize = 80;
+/// `Session`'s negotiated bit of hierarchical document symbols.
+const SESSION_HIERARCHICAL: u64 = 4;

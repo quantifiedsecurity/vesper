@@ -1,0 +1,138 @@
+// What a request answer is made of (#6625): the three outcomes, the open
+// document table the loop passes, the `ServerError` objects and the
+// parameter readers every handler shares.
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::commands::{get, kind_is};
+use @vesper/lsp-features::json::{put, put_string};
+use @vesper/serde::{Doc, Kind};
+
+// What `session_request` answers.
+pub enum Answer: _ {
+    AnsDeclined = 0,
+    AnsResult = 1,
+    AnsError = 2
+}
+
+// JSON-RPC's invalid parameters (`rpc_codes::INVALID_PARAMS`) and the
+// analysis-unavailable code of src/lsp/session.rs, written as the sign and
+// the digits.
+const CODE_INVALID_PARAMS: Str = "-32602";
+const CODE_ANALYSIS_UNAVAILABLE: Str = "-32003";
+// `data` of an `ANALYSIS_UNAVAILABLE` error with no further detail.
+const DATA_ANALYSIS_UNAVAILABLE: Str = "{\"status\":\"analysis_unavailable\"}";
+
+const WORD_BYTES: u64 = 8;
+
+// An open document of the packed table the loop passes: its version and
+// where its text is.
+pub copy struct Found {
+    ok: bool,
+    version: i64,
+    text_at: u64,
+    text_len: u64
+}
+
+fn word_at(in b: Slice[u8], at: u64) -> u64 {
+    b.try_read_u64_le(at).unwrap_or(0)
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The open document `uri` in `docs` (the count, then per document the
+// length and bytes of its URI, its version, and the length and bytes of its
+// text).
+pub fn find_document(in docs: Slice[u8], in uri: Slice[u8]) -> Found {
+    let count = word_at(in docs, 0);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let uri_len = word_at(in docs, at);
+        let uri_at = wrapping_add(at, WORD_BYTES);
+        let version_at = wrapping_add(uri_at, uri_len);
+        let text_len_at = wrapping_add(version_at, WORD_BYTES);
+        let text_len = word_at(in docs, text_len_at);
+        let text_at = wrapping_add(text_len_at, WORD_BYTES);
+        if same_bytes(in docs[uri_at..version_at], in uri) {
+            return Found {
+                ok: true,
+                version: wrapping_i64(word_at(in docs, version_at)),
+                text_at: text_at,
+                text_len: text_len
+            };
+        }
+        at = wrapping_add(text_at, text_len);
+    }
+    Found { ok: false, version: 0, text_at: 0, text_len: 0 }
+}
+
+// `ServerError::params(message)`: the error object, `code` and `message`.
+pub fn invalid_params(inout result: ChunkSeq[u8], in message: Slice[u8]) -> u64 {
+    result.truncate(0);
+    put(inout result, in "{\"code\":");
+    put(inout result, in CODE_INVALID_PARAMS);
+    put(inout result, in ",\"message\":");
+    put_string(inout result, in message);
+    result.push(125);
+    Answer::AnsError
+}
+
+// An `ANALYSIS_UNAVAILABLE` error whose `data` is `data`.
+pub fn analysis_unavailable(
+    inout result: ChunkSeq[u8],
+    in message: Slice[u8],
+    in data: Slice[u8]
+) -> u64 {
+    result.truncate(0);
+    put(inout result, in "{\"code\":");
+    put(inout result, in CODE_ANALYSIS_UNAVAILABLE);
+    put(inout result, in ",\"message\":");
+    put_string(inout result, in message);
+    put(inout result, in ",\"data\":");
+    result.extend(in data);
+    result.push(125);
+    Answer::AnsError
+}
+
+pub fn analysis_unavailable_status(inout result: ChunkSeq[u8], in message: Slice[u8]) -> u64 {
+    analysis_unavailable(inout result, in message, in DATA_ANALYSIS_UNAVAILABLE.as_bytes())
+}
+
+// `document_uri(params)`: the decoded `textDocument.uri` in `uri`, or false
+// with the error Rust answers with written to `result`.
+pub fn document_uri(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    inout uri: ChunkSeq[u8],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let td = get(in doc, in body, params, in "textDocument");
+    if td == NO_TOKEN {
+        invalid_params(inout result, in "missing textDocument".as_bytes());
+        return false;
+    }
+    if !kind_is(in doc, td, Kind::Object) {
+        invalid_params(inout result, in "parameters must be an object".as_bytes());
+        return false;
+    }
+    let at = get(in doc, in body, td, in "uri");
+    if at == NO_TOKEN {
+        invalid_params(inout result, in "missing uri".as_bytes());
+        return false;
+    }
+    if !kind_is(in doc, at, Kind::String) {
+        invalid_params(inout result, in "uri must be a string".as_bytes());
+        return false;
+    }
+    decoded(in doc, in body, at, inout uri);
+    true
+}

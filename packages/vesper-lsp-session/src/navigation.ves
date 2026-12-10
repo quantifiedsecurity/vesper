@@ -1,0 +1,153 @@
+// The error branches of navigation in the Rust-free session (#6625, slice
+// 4): the parameter errors and the `ANALYSIS_UNAVAILABLE` error of a rejected
+// buffer for `textDocument/definition`, `textDocument/documentSymbol` and
+// `workspace/symbol` (`Session::request`). The loop answers these requests
+// for checked documents itself; the results over a rejected document are
+// this module's errors, and anything else it declines.
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::commands::{bounded_u64, get, kind_is};
+use @vesper/lsp-features::{workspace_symbol_query_ok};
+use @vesper/serde::{Doc, Kind};
+use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
+use self::publish::{Standing, analyze};
+use self::unavailable::{semantic_unavailable};
+
+// `unsigned`'s bound: a position's line and character are `u32`.
+const U32_MAX: u64 = 4294967295;
+const WORD_BYTES: u64 = 8;
+
+// `position(field(params, "position"))`: whether the position is malformed,
+// with the error Rust refuses with written to `result`.
+fn position_refused(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let p = get(in doc, in body, params, in "position");
+    if p == NO_TOKEN {
+        invalid_params(inout result, in "missing position".as_bytes());
+        return true;
+    }
+    if !kind_is(in doc, p, Kind::Object) {
+        invalid_params(inout result, in "parameters must be an object".as_bytes());
+        return true;
+    }
+    let line = get(in doc, in body, p, in "line");
+    if line == NO_TOKEN {
+        invalid_params(inout result, in "missing line".as_bytes());
+        return true;
+    }
+    if bounded_u64(in doc, in body, line, U32_MAX) == Option::None {
+        invalid_params(inout result, in "line must be a u32".as_bytes());
+        return true;
+    }
+    let character = get(in doc, in body, p, in "character");
+    if character == NO_TOKEN {
+        invalid_params(inout result, in "missing character".as_bytes());
+        return true;
+    }
+    if bounded_u64(in doc, in body, character, U32_MAX) == Option::None {
+        invalid_params(inout result, in "character must be a u32".as_bytes());
+        return true;
+    }
+    false
+}
+
+// `self.snapshot(uri)?` for the document `found` at `text`: the rejected
+// buffer's error, or a decline (a checked document is the loop's, an
+// unknown one the Rust session's).
+fn snapshot_error(
+    in uri: Slice[u8],
+    in docs: Slice[u8],
+    found: Found,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let text = match String::from_utf8(in docs[found.text_at..text_end]) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    if analyze(in text.as_str(), inout count, inout fields) != Standing::StRejected {
+        return Answer::AnsDeclined;
+    }
+    semantic_unavailable(
+        inout result,
+        in uri,
+        found.version,
+        in docs[found.text_at..text_end],
+        count,
+        in fields.as_slice()
+    )
+}
+
+// `textDocument/documentSymbol` and `textDocument/definition`: `with_position`
+// for the latter, whose position is read before the snapshot.
+pub fn document_error(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    with_position: bool,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    if with_position && position_refused(in doc, in body, params, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    snapshot_error(in uri.as_slice(), in docs, found, inout result)
+}
+
+// `workspace/symbol`: the query's errors, then the error of the first open
+// document the checker rejects.
+pub fn workspace_error(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let q = get(in doc, in body, params, in "query");
+    if q == NO_TOKEN {
+        return invalid_params(inout result, in "missing query".as_bytes());
+    }
+    if !kind_is(in doc, q, Kind::String) {
+        return invalid_params(inout result, in "query must be a string".as_bytes());
+    }
+    let mut query = ChunkSeq::new[u8]();
+    decoded(in doc, in body, q, inout query);
+    if !workspace_symbol_query_ok(in query.as_slice()) {
+        return invalid_params(inout result, in "workspace symbol query is too long".as_bytes());
+    }
+    let count = docs.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let uri_len = docs.try_read_u64_le(at).unwrap_or(0);
+        let uri_at = wrapping_add(at, WORD_BYTES);
+        let version_at = wrapping_add(uri_at, uri_len);
+        let text_len_at = wrapping_add(version_at, WORD_BYTES);
+        let text_len = docs.try_read_u64_le(text_len_at).unwrap_or(0);
+        let text_at = wrapping_add(text_len_at, WORD_BYTES);
+        let found = Found {
+            ok: true,
+            version: wrapping_i64(docs.try_read_u64_le(version_at).unwrap_or(0)),
+            text_at: text_at,
+            text_len: text_len
+        };
+        let answer = snapshot_error(in docs[uri_at..version_at], in docs, found, inout result);
+        if answer != Answer::AnsDeclined {
+            return answer;
+        }
+        at = wrapping_add(text_at, text_len);
+    }
+    Answer::AnsDeclined
+}

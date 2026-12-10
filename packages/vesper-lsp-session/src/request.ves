@@ -1,0 +1,61 @@
+// The requests of the Rust-free `vesper lsp` session (#6625, slices 4 to 8):
+// `Session::request` of src/lsp/session.rs for the methods the Vesper session
+// answers, and a decline for every other.
+//
+// The loop (@vesper/lsp-server) has already passed the gates (lifecycle,
+// the request's parameter limits, a known method, an object for the
+// parameters). It hands the frame body, the open documents and the negotiated
+// capabilities to `session_request`, which answers with a result, an error
+// object or a decline (the whole-session decline of the loop).
+use @vesper/lsp::{Env, Envelope, Perr, decoded, default_limits, new_doc, parse_envelope};
+use @vesper/lsp::commands::{method_is};
+use @vesper/serde::{Doc};
+use self::answer::{Answer};
+use self::formatting::{formatting_result};
+use self::navigation::{document_error, workspace_error};
+
+// The envelope of `body` with its tape in `doc`, when it is a request.
+fn parse_request(inout doc: Doc, in body: Slice[u8]) -> Option[Env] {
+    handle Fail[Perr] in {
+        let env = parse_envelope(inout doc, in body, default_limits());
+        if env.kind == Envelope::Request {
+            Option::Some(env)
+        } else {
+            Option::None
+        }
+    } with {
+        return v => v,
+        raise(e, resume) => Option::None,
+    }
+}
+
+// The answer to the request `body` over the open documents `docs`, written
+// to `result`: `Answer::AnsResult` (a result text), `Answer::AnsError` (an error
+// object) or `Answer::AnsDeclined`.
+pub fn session_request(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    flags: u64,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut doc = new_doc();
+    let env = match parse_request(inout doc, in body) {
+        Option::Some(e) => e,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut method = ChunkSeq::new[u8]();
+    decoded(in doc, in body, env.method, inout method);
+    if method_is(in method.as_slice(), in "textDocument/formatting") {
+        return formatting_result(in doc, in body, env.params, in docs, inout result);
+    }
+    if method_is(in method.as_slice(), in "textDocument/documentSymbol") {
+        return document_error(in doc, in body, env.params, in docs, false, inout result);
+    }
+    if method_is(in method.as_slice(), in "textDocument/definition") {
+        return document_error(in doc, in body, env.params, in docs, true, inout result);
+    }
+    if method_is(in method.as_slice(), in "workspace/symbol") {
+        return workspace_error(in doc, in body, env.params, in docs, inout result);
+    }
+    Answer::AnsDeclined
+}

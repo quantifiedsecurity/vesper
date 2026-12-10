@@ -3931,6 +3931,107 @@ unsafe extern "C" fn lsp_engine_error(buf: *mut u8, len: usize) -> u64 {
     with_engine(|h| unsafe { copy_out(&h.error, buf, len) })
 }
 
+/// A byte slice of the C glue's `(pointer, length)` pair; an empty slice may
+/// carry a null pointer.
+///
+/// # Safety
+///
+/// `data` must address `len` readable bytes when `len` is not 0.
+unsafe fn c_bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: as the function requires.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    }
+}
+
+/// `vesper_blake3_hash` of @vesper-std/hash-sys's C glue, which formatting
+/// reaches through @vesper/fmt once the Vesper session links @vesper/lsp-format.
+unsafe extern "C" fn blake3_hash(data: *const u8, len: usize, out: *mut u8, out_len: usize) {
+    // SAFETY: the JIT passes live slices of the stated lengths.
+    let (data, out) = unsafe {
+        (
+            c_bytes(data, len),
+            std::slice::from_raw_parts_mut(out, out_len),
+        )
+    };
+    blake3::Hasher::new().update(data).finalize_xof().fill(out);
+}
+
+/// `vesper_blake3_new`: a heap hasher.
+extern "C" fn blake3_new() -> *mut blake3::Hasher {
+    Box::into_raw(Box::new(blake3::Hasher::new()))
+}
+
+/// `vesper_blake3_new_keyed`: null unless the key is 32 bytes.
+unsafe extern "C" fn blake3_new_keyed(key: *const u8, len: usize) -> *mut blake3::Hasher {
+    // SAFETY: the JIT passes a live slice of the stated length.
+    let key: Result<[u8; blake3::KEY_LEN], _> = unsafe { c_bytes(key, len) }.try_into();
+    match key {
+        Ok(key) => Box::into_raw(Box::new(blake3::Hasher::new_keyed(&key))),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `vesper_blake3_new_derive_key`: null unless the context is UTF-8.
+unsafe extern "C" fn blake3_new_derive_key(context: *const u8, len: usize) -> *mut blake3::Hasher {
+    // SAFETY: the JIT passes a live slice of the stated length.
+    match std::str::from_utf8(unsafe { c_bytes(context, len) }) {
+        Ok(context) => Box::into_raw(Box::new(blake3::Hasher::new_derive_key(context))),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `vesper_blake3_update`.
+unsafe extern "C" fn blake3_update(h: *mut blake3::Hasher, data: *const u8, len: usize) {
+    // SAFETY: `h` is a live hasher of `blake3_new` and the slice is live.
+    unsafe { (*h).update(c_bytes(data, len)) };
+}
+
+/// `vesper_blake3_finalize`.
+unsafe extern "C" fn blake3_finalize(h: *const blake3::Hasher, out: *mut u8, out_len: usize) {
+    // SAFETY: `h` is a live hasher and `out` addresses `out_len` bytes.
+    unsafe {
+        (*h).finalize_xof()
+            .fill(std::slice::from_raw_parts_mut(out, out_len))
+    };
+}
+
+/// `vesper_blake3_free`.
+unsafe extern "C" fn blake3_free(h: *mut blake3::Hasher) {
+    // SAFETY: `h` is a live hasher the loop frees once.
+    drop(unsafe { Box::from_raw(h) });
+}
+
+/// `vesper_blake3_derive_key_hash`: 0 (writing nothing) unless the context is
+/// UTF-8, else 1.
+unsafe extern "C" fn blake3_derive_key_hash(
+    context: *const u8,
+    context_len: usize,
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> u32 {
+    // SAFETY: the JIT passes live slices of the stated lengths.
+    let (context, data, out) = unsafe {
+        (
+            c_bytes(context, context_len),
+            c_bytes(data, len),
+            std::slice::from_raw_parts_mut(out, out_len),
+        )
+    };
+    let Ok(context) = std::str::from_utf8(context) else {
+        return 0;
+    };
+    blake3::Hasher::new_derive_key(context)
+        .update(data)
+        .finalize_xof()
+        .fill(out);
+    1
+}
+
 /// A command engine of `HybridCommands` that the LSP loop never calls.
 extern "C" fn not_the_loop() -> u64 {
     panic!("the LSP loop called a command engine")
@@ -4013,17 +4114,16 @@ fn native_root() -> &'static std::path::Path {
             None,
         );
         let over = std::fs::read_to_string(repo().join(OVERRIDE_ENGINES)).unwrap();
-        let seam = &over[over.find(SEAM_FN).expect("the override's seam")..];
-        let seam = &seam[..seam.find("\n}\n").unwrap() + "\n}\n".len()];
         let path = engines.join("src/engines.ves");
-        let stub = std::fs::read_to_string(&path).unwrap();
-        let from = stub.find(SEAM_FN).expect("the stub's seam");
-        let to = from + stub[from..].find("\n}\n").unwrap() + "\n}\n".len();
-        let patched = format!(
-            "use @vesper/lsp-session::{{publish_diagnostics}};\n{}{seam}{}",
-            &stub[..from],
-            &stub[to..]
-        );
+        let mut patched = std::fs::read_to_string(&path).unwrap();
+        for seam_fn in SEAM_FNS {
+            let seam = &over[over.find(seam_fn).expect("the override's seam")..];
+            let seam = &seam[..seam.find("\n}\n").unwrap() + "\n}\n".len()];
+            let from = patched.find(seam_fn).expect("the stub's seam");
+            let to = from + patched[from..].find("\n}\n").unwrap() + "\n}\n".len();
+            patched = format!("{}{seam}{}", &patched[..from], &patched[to..]);
+        }
+        let patched = format!("use @vesper/lsp-session::{{{SEAM_IMPORTS}}};\n{patched}");
         std::fs::write(&path, patched).unwrap();
         let manifest = engines.join("Loom.toml");
         let mut text = std::fs::read_to_string(&manifest).unwrap();
@@ -4039,7 +4139,13 @@ fn native_root() -> &'static std::path::Path {
 /// The override of the engines module and the seam's signature line.
 const OVERRIDE_ENGINES: &str =
     "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
-const SEAM_FN: &str = "pub fn lsp_publish_diagnostics(";
+/// The seams the override answers from @vesper/lsp-session: their signature
+/// lines, and the names the override imports for them.
+const SEAM_FNS: [&str; 2] = [
+    "pub fn lsp_publish_diagnostics(",
+    "pub fn lsp_session_request(",
+];
+const SEAM_IMPORTS: &str = "publish_diagnostics, session_request";
 
 /// Copy the package at `from` to `to`, its manifest's dependency paths made
 /// absolute, and the dependency `replaced` pointed at another directory.
@@ -4099,6 +4205,20 @@ fn server_function_in(package: &std::path::Path, name: &str) -> Entry {
         ("hc_lsp_engine_error", lsp_engine_error as *const u8),
         ("hc_lsp_engine_deadline", lsp_engine_deadline as *const u8),
         ("hc_lsp_engine_tick", lsp_engine_tick as *const u8),
+        ("vesper_blake3_hash", blake3_hash as *const u8),
+        ("vesper_blake3_new", blake3_new as *const u8),
+        ("vesper_blake3_new_keyed", blake3_new_keyed as *const u8),
+        (
+            "vesper_blake3_new_derive_key",
+            blake3_new_derive_key as *const u8,
+        ),
+        ("vesper_blake3_update", blake3_update as *const u8),
+        ("vesper_blake3_finalize", blake3_finalize as *const u8),
+        ("vesper_blake3_free", blake3_free as *const u8),
+        (
+            "vesper_blake3_derive_key_hash",
+            blake3_derive_key_hash as *const u8,
+        ),
     ];
     // The rest of the `HybridCommands` import: command engines the loop
     // never calls.
@@ -4512,6 +4632,73 @@ fn server_sessions() -> Vec<(&'static str, Vec<u8>)> {
             ]),
         ),
         (
+            "formatting",
+            session(vec![
+                srv_initialize(caps.clone()),
+                notify("initialized", json!({})),
+                did_open(uri, "fn main( )->i64{  0 }\n"),
+                srv_request(
+                    json!(2),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":true}}),
+                ),
+                srv_request(
+                    json!(3),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":"file:///work/other.ves"}}),
+                ),
+                srv_request(json!(4), "textDocument/formatting", json!({})),
+                srv_request(
+                    json!(5),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":7}}),
+                ),
+                notify("textDocument/didClose", json!({"textDocument":{"uri":uri}})),
+                srv_request(
+                    json!(6),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "rejected buffer",
+            session(vec![
+                srv_initialize(caps.clone()),
+                notify("initialized", json!({})),
+                did_open(uri, "fn main() -> i64 {\n    missing\n}\n"),
+                srv_request(
+                    json!(2),
+                    "textDocument/documentSymbol",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                srv_request(json!(3), "textDocument/definition", position(1, 6)),
+                srv_request(
+                    json!(4),
+                    "textDocument/definition",
+                    json!({"textDocument":{"uri":uri},"position":{"line":-1,"character":0}}),
+                ),
+                srv_request(json!(5), "workspace/symbol", json!({"query":"main"})),
+                srv_request(json!(6), "workspace/symbol", json!({"query":9})),
+                srv_request(
+                    json!(7),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                did_open("file:///work/second.ves", clean),
+                srv_request(json!(8), "workspace/symbol", json!({"query":"add"})),
+                notify("textDocument/didClose", json!({"textDocument":{"uri":uri}})),
+                srv_request(json!(9), "workspace/symbol", json!({"query":"add"})),
+                srv_request(
+                    json!(10),
+                    "textDocument/documentSymbol",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
             "manifest",
             session(vec![
                 srv_initialize(json!({})),
@@ -4775,7 +4962,7 @@ const SESSION_DECLINED: &str = "is not available in the Rust-free vesper yet";
 /// The fewest of `server_sessions` the Vesper session must answer. A
 /// decline is not a difference, so this floor is what keeps a regression
 /// from turning answered sessions into declined ones.
-const MIN_SESSIONS_ANSWERED: usize = 18;
+const MIN_SESSIONS_ANSWERED: usize = 20;
 
 /// How a replay of one recorded session ended.
 enum Replay {

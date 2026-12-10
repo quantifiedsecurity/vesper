@@ -26,3 +26,19 @@ declined. @vesper/lsp-server reaches it through `lsp_publish_diagnostics` of
 The differentials are `tests/self_host_lsp_session.rs` (the params against the
 Rust server's frames) and `tests/self_host_lsp_core.rs` (recorded sessions
 through the loop).
+
+Slices 4 to 8, `session_request` (request.ves): the answer to a request the
+loop passed its gates, through `lsp_session_request` of
+@vesper/driver-engines (the frame body, the open documents, the negotiated
+capability bits; a result, an error object or a decline):
+
+- `textDocument/formatting` (formatting.ves) over @vesper/lsp-format.
+- `textDocument/documentSymbol`, `textDocument/definition` and
+  `workspace/symbol` (navigation.ves) for a document the checker rejects: the
+  `ANALYSIS_UNAVAILABLE` error with the diagnostics (unavailable.ves), and the
+  parameter errors Rust answers with. The loop answers these requests for
+  checked documents itself.
+- Everything else is declined, which ends the session with the loop's decline.
+
+`lsp_request_run` is the harness entry; `tests/self_host_lsp_session.rs`
+compares it with the Rust server's responses.
