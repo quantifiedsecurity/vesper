@@ -8075,3 +8075,85 @@ fn lent_slice_and_byte_view_for_loops_match_rust_or_decline() {
         "{certified} certified"
     );
 }
+
+/// Match arms and `?` that bind a non-copy payload out of a borrowed
+/// (`in`) parameter. `true` sources only read or borrow the binding and are
+/// valid; the others move it out (Rust: E0305) and must match Rust or
+/// decline, never certify.
+const ARM_MOVE_SOURCES: &[(&str, bool)] = &[
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => v.number, Option::None => 0 } }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> Option[u64] { let v = match o { Option::Some(x) => x, Option::None => return Option::None }; Option::Some(v.number) }",
+        false,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> Option[u64] { let v = o?; Option::Some(v.number) }",
+        false,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => keep(in v), Option::None => 0 } }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(sink o: Option[V]) -> Option[u64] { let v = o?; Option::Some(v.number) }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[u64]) -> Option[u64] { let v = o?; Option::Some(v) }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } pub struct S { pub o: Option[V] } fn f(in s: S) -> u64 { match s.o { Option::Some(v) => v.number, Option::None => 0 } }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+        false,
+    ),
+];
+
+/// The valid sources of [`ARM_MOVE_SOURCES`].
+const MIN_ARM_MOVE_CERTIFIED: usize = 4;
+
+#[test]
+fn borrowed_arm_bindings_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in ARM_MOVE_SOURCES.iter().enumerate() {
+        let name = format!("arm move {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+            assert_ne!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("arm move sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_ARM_MOVE_CERTIFIED, "{certified} certified");
+}

@@ -30,7 +30,8 @@ use self::linear::{
     FINDING_NESTED_LOAN, FINDING_SHARED_WRITE, FailUnwind, builtin_receiver, copy_slice_iter,
     ex_type, iterated_place, lent_iter, lent_seq_place, linear_function, linear_proof,
     loop_place_touched, marked, mention_place, mode_at, names_inside, names_method, paths_overlap,
-    place_root, row_spans, seq_place_iter, span_count, span_end, span_start, streams_iter
+    pattern_binds, place_root, row_spans, seq_place_iter, span_count, span_end, span_start,
+    streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -80,6 +81,7 @@ const OWNERSHIP_CALL: Str = "ownership-call";
 const OWNERSHIP_CAPTURE: Str = "ownership-capture";
 const OWNERSHIP_MOVE: Str = "ownership-move";
 const OWNERSHIP_SHARED: Str = "ownership-shared";
+const OWNERSHIP_ARM_MOVE: Str = "ownership-arm-move";
 const OWNERSHIP_VIEW_SOURCE: Str = "ownership-view-source";
 const OWNERSHIP_MATCH: Str = "ownership-match";
 // Spans the desugared loop takes before its element call's scrutinee: after
@@ -407,6 +409,51 @@ fn view_source_touched(inout ck: Ck, in writes: ChunkSeq[Write]) -> bool {
         }
     }
     false
+}
+
+// Whether every non-copy binding a `match` arm takes out of a borrowed
+// parameter's place is only borrowed in the arm (Rust: E0305 otherwise,
+// the binding aliases the parameter).
+fn arm_bindings_borrowed(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    m: Ex
+) -> bool {
+    let scrutinee = ck.ex(m.x);
+    if scrutinee.kind != E_NAME && scrutinee.kind != E_FIELD {
+        return true;
+    }
+    let root = place_root(in ck, m.x);
+    if root == NONE32 || !borrowed_param(inout ck, in user, in spans, m.start, root, false, false) {
+        return true;
+    }
+    for a in 0..widen_u64(m.n) {
+        let arm = match ck.arms.try_get(wrapping_add(widen_u64(m.a), a)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let body = ck.ex(arm.body);
+        for i in 0..ck.exs.len() {
+            let occurrence = ck.ex(wrapping_u32(i));
+            if occurrence.kind != E_NAME
+                || occurrence.y != 0
+                || occurrence.start < body.start
+                || occurrence.end > body.end
+                || !pattern_binds(in ck, arm.pat, occurrence.x)
+            {
+                continue;
+            }
+            let ty = ex_type(in ck, wrapping_u32(i));
+            if ty == NONE32 || mode_at(inout ck, ty, occurrence.start) == TyMode::Copy {
+                continue;
+            }
+            if !borrowed_position(inout ck, wrapping_u32(i)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn mark(inout seen: ChunkSeq[u8], e: u32) {
@@ -2144,6 +2191,9 @@ pub fn maybe_ownership_error(
     for i in 0..count {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind == E_MATCH {
+            if !arm_bindings_borrowed(inout ck, in user, in spans, ex) {
+                return OWNERSHIP_ARM_MOVE;
+            }
             mark(inout scrutinees, ex.x);
         } else if ex.kind == E_RETURN && ex.y != 0 {
             mark_return_operands(in ck, inout returns, ex.x);
