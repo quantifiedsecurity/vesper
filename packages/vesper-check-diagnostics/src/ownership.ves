@@ -27,11 +27,11 @@ use self::projections::{
 };
 use self::linear::{
     FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
-    FINDING_NESTED_LOAN, FINDING_SHARED_WRITE, FailUnwind, builtin_receiver, copy_slice_iter,
-    ex_type, iterated_place, lent_iter, lent_seq_place, linear_function, linear_proof,
-    loop_place_touched, marked, mention_place, mode_at, names_inside, names_method, paths_overlap,
-    pattern_binds, place_root, row_spans, seq_place_iter, span_count, span_end, span_start,
-    streams_iter
+    FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHARED_WRITE, FailUnwind, builtin_receiver,
+    copy_slice_iter, ex_type, iterated_place, known_scalar, lent_iter, lent_seq_place,
+    linear_function, linear_proof, loop_place_touched, marked, mention_place, mode_at, names_inside,
+    names_method, paths_overlap, pattern_binds, place_root, row_spans, seq_place_iter, span_count,
+    span_end, span_start, streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -900,7 +900,9 @@ fn call_conflicts(
     let callee = ck.ex(ex.x);
     let mut lo = ex.start;
     let mut hi = ex.end;
-    let pair = inout_pair(inout ck, ex, inout found) || nested_loan(inout ck, ex, inout found);
+    let pair = inout_pair(inout ck, ex, inout found)
+        || inout_shared(inout ck, ex, inout found)
+        || nested_loan(inout ck, ex, inout found);
     if callee.kind == E_FIELD {
         let answered = answered_function(in ck, ex.start, ex.end);
         let mut pass = if answered != NONE32 {
@@ -1082,6 +1084,63 @@ fn inout_pair(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     }
     found.push(FailUnwind {
         kind: FINDING_LOAN,
+        effect: NONE32,
+        start: two.start,
+        end: two.end,
+        name: one.x,
+        binding_start: binding_start,
+        binding_end: binding_end,
+        use_start: one.start,
+        use_end: one.end
+    });
+    true
+}
+
+// A call `f(inout x, in x)` of a user function whose parameters are `inout`
+// then `in`, with `x` a parameter of the function and an aggregate (a scalar
+// passed `in` is read into a word first, two-phase borrows): one E0301 row at
+// the second argument. Answers whether the call is exactly that.
+fn inout_shared(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_NAME || ex.n != 2 {
+        return false;
+    }
+    let f = fn_index(in ck, callee.x);
+    if f == NONE32 || param_pass(in ck, f, 0) != P_INOUT || param_pass(in ck, f, 1) != P_IN {
+        return false;
+    }
+    let first = arg_at(in ck, widen_u64(ex.a));
+    let second = arg_at(in ck, wrapping_add(widen_u64(ex.a), 1));
+    if !first.explicit || !second.explicit || first.pass != P_INOUT || second.pass != P_IN {
+        return false;
+    }
+    let one = ck.ex(first.expr);
+    let two = ck.ex(second.expr);
+    if one.kind != E_NAME || two.kind != E_NAME || one.y != 0 || two.y != 0 || one.x != two.x {
+        return false;
+    }
+    let ty = ex_type(in ck, second.expr);
+    if ty == NONE32 || known_scalar(in ck, ty) {
+        return false;
+    }
+    let site = ex_site(in ck, first.expr);
+    if site == NONE64 || site != ex_site(in ck, second.expr) {
+        return false;
+    }
+    // The binding must be a mutable parameter (a frozen `let` adds E0313).
+    let mut owned = false;
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == site && p.name == one.x && (p.pass == P_SINK || p.pass == P_INOUT) {
+            owned = true;
+        }
+    }
+    let (binding_start, binding_end) = binder_span(in ck, one.x, site);
+    if !owned || binding_start == NONE64 {
+        return false;
+    }
+    found.push(FailUnwind {
+        kind: FINDING_OVERLAP,
         effect: NONE32,
         start: two.start,
         end: two.end,
