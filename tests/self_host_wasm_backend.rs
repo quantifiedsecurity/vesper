@@ -2452,6 +2452,38 @@ fn threaded_atomics_run_like_the_evaluator() {
     assert_eq!(workers, 0, "no parallel_for, so no thread starts");
 }
 
+/// `parallel_for` in a module that is not threaded runs the prelude's
+/// sequential schedule: no pool, no import beyond the program's own.
+#[test]
+fn parallel_for_in_an_unthreaded_module_is_the_sequential_loop() {
+    use wasmtime::{Engine, Linker, Module, Store, Val};
+    let core = threaded_core(THREADED_POOL_SOURCE, 0);
+    let names = core_export_names(&core);
+    assert!(!names.iter().any(|n| n == "wasi_thread_start"), "{names:?}");
+    let engine = Engine::default();
+    let module = Module::new(&engine, &core).expect("the module validates");
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::<()>::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("the module needs no host import");
+    let entry = names
+        .into_iter()
+        .find(|name| name.ends_with("main"))
+        .expect("an export of main");
+    let main = instance.get_func(&mut store, &entry).expect("main");
+    let mut results = vec![Val::I64(0); main.ty(&store).results().len()];
+    main.call(&mut store, &[], &mut results).expect("main runs");
+    let got = match results.as_slice() {
+        [Val::I64(v)] => (*v as u64).to_string(),
+        other => format!("{other:?}"),
+    };
+    assert_eq!(
+        got,
+        evaluator_number(THREADED_POOL_SOURCE),
+        "wasm vs evaluator"
+    );
+}
+
 #[test]
 fn threaded_parallel_for_runs_like_the_evaluator() {
     const WORKERS: u64 = 3;
