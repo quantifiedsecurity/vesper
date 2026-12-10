@@ -19,6 +19,11 @@ use @vesper/check-collect::{name_text};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/doc::{pretty_json};
 use @vesper/front::{Tokens};
+use self::types::{
+    adt_name, max_types, plain_adt, put_type_badges, put_type_heatmaps, put_types, put_visuals,
+    sorted_adts
+};
+use self::emit::{bytes_equal, bytes_less, hex_digit, is_scalar, put, put_json_string, put_number};
 use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::preflight::{extend_range};
 use self::walk::{
@@ -37,6 +42,7 @@ const WORD_BYTES: u64 = 8;
 const RESULT_OK: u8 = 0;
 
 // `ItemNode` kind of a function.
+const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
 
 // Expression kinds beyond the exported ones.
@@ -109,52 +115,6 @@ fn declined_report() -> Report {
     Report { declined: true, bytes: ChunkSeq::new[u8]() }
 }
 
-fn put(inout o: ChunkSeq[u8], in text: Str) {
-    o.extend(in text.as_bytes());
-}
-
-fn put_number(inout o: ChunkSeq[u8], n: u64) {
-    push_decimal(inout o, n);
-}
-
-fn hex_digit(nibble: u8) -> u8 {
-    if nibble < 10 {
-        wrapping_add(48, nibble)
-    } else {
-        wrapping_add(97, wrapping_sub(nibble, 10))
-    }
-}
-
-// A string as `serde_json` writes it.
-fn put_json_string(inout o: ChunkSeq[u8], in text: Slice[u8]) {
-    o.push(34);
-    for i in 0..text.len() {
-        let c = text.try_get(i).unwrap_or(0);
-        if c == 34 {
-            put(inout o, in "\\\"");
-        } else if c == 92 {
-            put(inout o, in "\\\\");
-        } else if c == 8 {
-            put(inout o, in "\\b");
-        } else if c == 12 {
-            put(inout o, in "\\f");
-        } else if c == 10 {
-            put(inout o, in "\\n");
-        } else if c == 13 {
-            put(inout o, in "\\r");
-        } else if c == 9 {
-            put(inout o, in "\\t");
-        } else if c < 32 {
-            put(inout o, in "\\u00");
-            o.push(hex_digit(c >> 4));
-            o.push(hex_digit(c & 15));
-        } else {
-            o.push(c);
-        }
-    }
-    o.push(34);
-}
-
 // The `i`th limitation (a const array of text indexes to "" under Stage 2).
 fn limitation(i: u64) -> Str {
     if i == 0 {
@@ -191,30 +151,6 @@ fn put_literal_string(inout o: ChunkSeq[u8], in text: Str) {
     put_json_string(inout o, in text.as_bytes());
 }
 
-fn bytes_equal(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    if x.len() != y.len() {
-        return false;
-    }
-    for i in 0..x.len() {
-        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(1) {
-            return false;
-        }
-    }
-    true
-}
-
-fn bytes_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    let n = if x.len() < y.len() { x.len() } else { y.len() };
-    for i in 0..n {
-        let cx = x.try_get(i).unwrap_or(0);
-        let cy = y.try_get(i).unwrap_or(0);
-        if cx != cy {
-            return cx < cy;
-        }
-    }
-    x.len() < y.len()
-}
-
 fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
     let p = prefix.as_bytes();
     if text.len() < p.len() {
@@ -235,24 +171,6 @@ fn contains_byte(in text: Slice[u8], byte: u8) -> bool {
         }
     }
     false
-}
-
-fn is_scalar(in name: Slice[u8]) -> bool {
-    bytes_equal(in name, in "u8".as_bytes())
-        || bytes_equal(in name, in "u16".as_bytes())
-        || bytes_equal(in name, in "u32".as_bytes())
-        || bytes_equal(in name, in "u64".as_bytes())
-        || bytes_equal(in name, in "u128".as_bytes())
-        || bytes_equal(in name, in "usize".as_bytes())
-        || bytes_equal(in name, in "i8".as_bytes())
-        || bytes_equal(in name, in "i16".as_bytes())
-        || bytes_equal(in name, in "i32".as_bytes())
-        || bytes_equal(in name, in "i64".as_bytes())
-        || bytes_equal(in name, in "i128".as_bytes())
-        || bytes_equal(in name, in "isize".as_bytes())
-        || bytes_equal(in name, in "f32".as_bytes())
-        || bytes_equal(in name, in "f64".as_bytes())
-        || bytes_equal(in name, in "bool".as_bytes())
 }
 
 // An attribute (`@`) anywhere in the source: the report of proof anchors is
@@ -532,13 +450,26 @@ fn admits(in a: Ast, in source: Slice[u8]) -> bool {
         return false;
     }
     let n = a.m_items.len();
-    if n == 0 || n > MAX_FUNCTIONS || has_marker(in source) {
+    if n == 0 || has_marker(in source) {
         return false;
     }
     let mut nodes: u64 = 0;
+    let mut functions: u64 = 0;
+    let mut types: u64 = 0;
     for i in 0..n {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind == ITEM_ADT {
+            types = wrapping_add(types, 1);
+            if types > max_types() || !plain_adt(in a, item.node) {
+                return false;
+            }
+            continue;
+        }
         if item.kind != ITEM_FUNCTION {
+            return false;
+        }
+        functions = wrapping_add(functions, 1);
+        if functions > MAX_FUNCTIONS {
             return false;
         }
         // The depth and node guards come first: `type_mode` recurses.
@@ -547,7 +478,24 @@ fn admits(in a: Ast, in source: Slice[u8]) -> bool {
             return false;
         }
     }
-    true
+    ! name_clash(in a)
+}
+
+// Whether a function and a type share a name (the targets of the links
+// would be ambiguous).
+fn name_clash(in a: Ast) -> bool {
+    let adts = sorted_adts(in a);
+    let order = sorted_functions(in a);
+    for i in 0..order.len() {
+        let name = fn_name(in a, order.try_get(i).unwrap_or(none()));
+        for k in 0..adts.len() {
+            let other = adt_name(in a, adts.try_get(k).unwrap_or(none()));
+            if bytes_equal(in name.as_bytes(), in other.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn fn_name(in a: Ast, id: u32) -> String {
@@ -560,6 +508,9 @@ fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
     let mut order: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_FUNCTION {
+            continue;
+        }
         let name = fn_name(in a, item.node);
         let mut at = order.len();
         loop {
@@ -1202,15 +1153,46 @@ fn put_function(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: To
     put(inout o, in "]}");
 }
 
-fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
-    for i in 0..order.len() {
-        if i != 0 {
+fn put_target(inout o: ChunkSeq[u8], in name: Slice[u8], in kind: Str) {
+    put(inout o, in "{\"path\":");
+    put_json_string(inout o, in name);
+    put(inout o, in ",\"kind\":\"");
+    put(inout o, in kind);
+    put(inout o, in "\"}");
+}
+
+// The link targets: functions and types together, in path order.
+fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32], in adts: ChunkSeq[u32]) {
+    let mut f: u64 = 0;
+    let mut t: u64 = 0;
+    let mut first = true;
+    loop {
+        if f >= order.len() && t >= adts.len() {
+            break;
+        }
+        let fname = if f < order.len() {
+            fn_name(in a, order.try_get(f).unwrap_or(none()))
+        } else {
+            String::new()
+        };
+        let tname = if t < adts.len() {
+            adt_name(in a, adts.try_get(t).unwrap_or(none()))
+        } else {
+            String::new()
+        };
+        let take_type = f >= order.len()
+            || (t < adts.len() && bytes_less(in tname.as_bytes(), in fname.as_bytes()));
+        if !first {
             o.push(44);
         }
-        let name = fn_name(in a, order.try_get(i).unwrap_or(none()));
-        put(inout o, in "{\"path\":");
-        put_json_string(inout o, in name.as_bytes());
-        put(inout o, in ",\"kind\":\"function\"}");
+        first = false;
+        if take_type {
+            put_target(inout o, in tname.as_bytes(), in "type");
+            t = wrapping_add(t, 1);
+        } else {
+            put_target(inout o, in fname.as_bytes(), in "function");
+            f = wrapping_add(f, 1);
+        }
     }
 }
 
@@ -1264,6 +1246,7 @@ fn put_document(
     inout o: ChunkSeq[u8],
     in a: Ast,
     in order: ChunkSeq[u32],
+    in adts: ChunkSeq[u32],
     in source: Slice[u8],
     in t: Tokens,
     in scan: DocScan
@@ -1278,7 +1261,9 @@ fn put_document(
         }
         put_function(inout o, in a, in source, in t, order.try_get(i).unwrap_or(none()));
     }
-    put(inout o, in "],\"types\":[],\"effects\":[],\"traits\":[],\"conformances\":[],");
+    put(inout o, in "],\"types\":[");
+    put_types(inout o, in a, in source, in t, in adts);
+    put(inout o, in "],\"effects\":[],\"traits\":[],\"conformances\":[],");
     put(
         inout o,
         in "\"source_conformances\":[],\"graph\":{\"states\":[],\"edges\":[],\"omitted\":["
@@ -1310,7 +1295,7 @@ fn put_document(
     put(inout o, in "],\"intra_doc_links\":{\"status\":\"resolved\",\"source_bytes\":");
     put_number(inout o, source_bytes);
     put(inout o, in ",\"targets\":[");
-    put_targets(inout o, in a, in order);
+    put_targets(inout o, in a, in order, in adts);
     put(inout o, in "],\"references\":[],\"diagnostics\":[]}}");
 }
 
@@ -1545,19 +1530,24 @@ pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens) -> Report {
         return declined_report();
     }
     let order = sorted_functions(in a);
+    let adts = sorted_adts(in a);
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // The request of `pretty_json`: the output budget, then the compact JSON.
     push_word(inout o, MAX_OUTPUT_BYTES);
     put(inout o, in "{\"schema_version\":1,\"status\":\"valid\",\"document\":");
-    put_document(inout o, in a, in order, in source, in t, in scan);
-    put(inout o, in ",\"search\":null,\"visuals\":{\"symbols\":{\"names\":[]},\"layouts\":[],");
+    put_document(inout o, in a, in order, in adts, in source, in t, in scan);
+    put(inout o, in ",\"search\":null,\"visuals\":");
+    put_visuals(inout o, in a, in adts);
     put(
         inout o,
         in "\"unsupported_layouts\":[],\"typestate_edges\":[],\"typestates\":[],\"typestate_labels\":[]},"
     );
     put(inout o, in "\"badges\":[");
     put_badges(inout o, in a, in order);
-    put(inout o, in "],\"proof_audits\":[],\"heatmaps\":{\"heatmaps\":[],\"unsupported\":[]},");
+    put_type_badges(inout o, in a, in adts, order.len() == 0);
+    put(inout o, in "],\"proof_audits\":[],\"heatmaps\":{\"heatmaps\":[],\"unsupported\":[");
+    put_type_heatmaps(inout o, in a, in adts);
+    put(inout o, in "]},");
     put(inout o, in "\"may_use\":{\"functions\":[");
     if !put_may_use(inout o, in a, in order) {
         return declined_report();

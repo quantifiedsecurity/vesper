@@ -1350,8 +1350,8 @@ fn check_forge_inputs(judge: &mut Judge) {
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
 /// functions over scalars, tuples, slices and type parameters, rows of
 /// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// `with_struct` is outside it (a type) and is declined, so are the doc
-/// comments with a link or a non-ASCII text.
+/// `with_struct` and the nested, linear and generic types are outside it and
+/// are declined, so are the doc comments with a link or a non-ASCII text.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1390,9 +1390,46 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     ("docs_module_only", "//! only module\nfn a() -> i64 { 1 }\n"),
     ("docs_link", "/// has [link]\nfn a() -> i64 { 1 }\n"),
     ("docs_unicode", "/// caf\u{e9}\nfn a() -> i64 { 1 }\n"),
+    (
+        "types_order",
+        "struct Zed { a: u8 }\nenum Alpha { A, B }\nstruct Mid { b: u8, a: u8 }\nfn zz() -> i64 { 0 }\nfn aa() -> i64 { 0 }\n",
+    ),
+    (
+        "types_docs",
+        "/// A shape.\nenum Shape { Circle(f64), Rect { w: u32, h: u32 }, Empty }\n/// Pair docs\n/// more\ncopy struct Pair { a: i32, b: bool }\nfn origin() -> i64 { 0 }\n",
+    ),
+    (
+        "types_wide",
+        "struct Empty {}\nstruct W { a: u128, b: u8, c: i128 }\nstruct U { a: () , z: usize}\n",
+    ),
+    (
+        "types_cache_lines",
+        "struct Big { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u8 }\nstruct Wide { a: i128, b: i128, c: i128, d: i128, e: i128 }\nenum E { X(u8, u8, u8), Y }\n",
+    ),
+    (
+        "types_modes",
+        "//! m\n/// d\nenum Color { Red, Green, Blue }\n\n/// k\nstruct P { x: f32, y: f32, ok: bool }\nfn dist(a: f32, b: f32) -> f32 { a }\n",
+    ),
+    ("types_only", "struct Only { a: u8 }\n"),
+    (
+        "types_variant_names",
+        "struct Same { a: u8 }\nenum Other { Same { a: u8 }, B(bool) }\nfn f(x: u8) -> u8 { x }\n",
+    ),
+    (
+        "types_nested",
+        "struct Inner { a: u8 }\nstruct Outer { i: Inner }\nfn f() -> i64 { 0 }\n",
+    ),
+    (
+        "types_linear",
+        "linear struct L { a: u8 }\nfn f() -> i64 { 0 }\n",
+    ),
+    (
+        "types_generic",
+        "struct G[T] { a: T }\nfn f() -> i64 { 0 }\n",
+    ),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 10;
+const MIN_DOC_JSON_ANSWERS: usize = 17;
 
 /// `doc --json` of [`DOC_JSON_SOURCES`] answers as recorded from the shipped
 /// compiler, byte for byte, or declines.

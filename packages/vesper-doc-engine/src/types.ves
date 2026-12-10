@@ -1,0 +1,452 @@
+// The types of a `doc --json` report (#6617 slice 4): the `TypeDoc` of every
+// struct and enum, its native layout, the layout diagram and the badges and
+// heatmap notes that follow from them. What is covered: non-generic structs
+// and enums whose fields are scalars or `()`, with no `wire`, `tiled` or
+// linear declaration. The layout is the word layout of `src/layout.rs`:
+// every field is one word (two for the 128-bit integers) and an enum has a
+// tag word in front.
+use @vesper/ast::{Ast, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at};
+use @vesper/check-collect::{name_text};
+use self::docs::{docs_before};
+use self::preflight::{extend_range};
+use self::emit::{bytes_equal, bytes_less, is_scalar, put, put_json_string, put_number};
+use self::walk::{adt_node, field_node, item_node, variant_node};
+use @vesper/front::{Tokens};
+
+// `ItemNode` kind of a struct or enum.
+const ITEM_ADT: u8 = 1;
+// `Mode` numbers (`AdtNode.mode`).
+const MODE_COPY: u8 = 0;
+const MODE_AFFINE: u8 = 1;
+
+// `FieldNode.modality` of a field with no mode written.
+const MODALITY_UNWRITTEN: u8 = 3;
+
+// How many types, variants and fields per variant, and how long a name, the
+// report covers.
+const MAX_TYPES: u64 = 16;
+const MAX_VARIANTS: u64 = 8;
+const MAX_FIELDS: u64 = 8;
+const MAX_NAME_BYTES: u64 = 32;
+// The bytes of one layout word, of a 128-bit scalar, and the smallest size
+// of any layout (`product_size`).
+const WORD_BYTES: u64 = 8;
+const WIDE_BYTES: u64 = 16;
+const MIN_LAYOUT_BYTES: u64 = 8;
+// Bytes of a cache line (`CACHE_LINE_BYTES`).
+const CACHE_LINE_BYTES: u64 = 64;
+
+// Ends each interned name.
+const NAME_END: u8 = 0;
+
+const NOTE_NO_USER: Str = "no documented function borrows or consumes it";
+const NOTE_ENUM: Str = "enum variants overlap: no FieldTree heatmap";
+
+pub fn adt_id(in a: Ast, i: u64) -> u32 {
+    item_node(in a, a.m_items.try_get(i).unwrap_or(none())).node
+}
+
+pub fn is_adt_item(in a: Ast, i: u64) -> bool {
+    item_node(in a, a.m_items.try_get(i).unwrap_or(none())).kind == ITEM_ADT
+}
+
+pub fn adt_name(in a: Ast, id: u32) -> String {
+    let n = adt_node(in a, id);
+    name_text(in a, n.name)
+}
+
+// The size in bytes of a scalar field type, 0 for any other type.
+fn field_bytes(in a: Ast, t: u32) -> u64 {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_TUPLE {
+        if list_len(in a, n.a) == 0 {
+            return WORD_BYTES;
+        }
+        return 0;
+    }
+    if n.kind != TYPE_NAMED || list_len(in a, n.b) != 0 {
+        return 0;
+    }
+    let name = name_text(in a, n.a);
+    if !is_scalar(in name.as_bytes()) {
+        return 0;
+    }
+    if bytes_equal(in name.as_bytes(), in "u128".as_bytes())
+        || bytes_equal(in name.as_bytes(), in "i128".as_bytes())
+    {
+        return WIDE_BYTES;
+    }
+    WORD_BYTES
+}
+
+fn plain_variant(in a: Ast, v: u32) -> bool {
+    let variant = variant_node(in a, v);
+    let vname = name_text(in a, variant.name);
+    if vname.len() > MAX_NAME_BYTES || list_len(in a, variant.fields) > MAX_FIELDS {
+        return false;
+    }
+    for i in 0..list_len(in a, variant.fields) {
+        let f = field_node(in a, list_at(in a, variant.fields, i));
+        let fname = name_text(in a, f.name);
+        if fname.len() > MAX_NAME_BYTES || f.modality != MODALITY_UNWRITTEN || f.temperature != 0 {
+            return false;
+        }
+        if field_bytes(in a, f.ty) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the type declaration `id` is one this slice writes.
+pub fn plain_adt(in a: Ast, id: u32) -> bool {
+    let n = adt_node(in a, id);
+    if n.wire || n.tiled || list_len(in a, n.generics) != 0 {
+        return false;
+    }
+    if n.mode != MODE_COPY && n.mode != MODE_AFFINE {
+        return false;
+    }
+    let count = list_len(in a, n.variants);
+    if count == 0 || count > MAX_VARIANTS || (!n.is_enum && count != 1) {
+        return false;
+    }
+    if name_text(in a, n.name).len() > MAX_NAME_BYTES {
+        return false;
+    }
+    for i in 0..count {
+        if !plain_variant(in a, list_at(in a, n.variants, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn max_types() -> u64 {
+    MAX_TYPES
+}
+
+// The type declarations in name order (the `BTreeMap` of the checked world).
+pub fn sorted_adts(in a: Ast) -> ChunkSeq[u32] {
+    let mut order: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        if !is_adt_item(in a, i) {
+            continue;
+        }
+        let id = adt_id(in a, i);
+        let name = adt_name(in a, id);
+        let mut at = order.len();
+        loop {
+            if at == 0 {
+                break;
+            }
+            let before = adt_name(in a, order.try_get(wrapping_sub(at, 1)).unwrap_or(none()));
+            if !bytes_less(in name.as_bytes(), in before.as_bytes()) {
+                break;
+            }
+            at = wrapping_sub(at, 1);
+        }
+        order.push(id);
+        let mut k = wrapping_sub(order.len(), 1);
+        loop {
+            if k <= at {
+                break;
+            }
+            let prev = order.try_get(wrapping_sub(k, 1)).unwrap_or(none());
+            let _ = order.try_set(k, prev);
+            k = wrapping_sub(k, 1);
+        }
+        let _ = order.try_set(at, id);
+    }
+    order
+}
+
+fn mode_text(mode: u8) -> Str {
+    if mode == MODE_COPY {
+        return "Copy";
+    }
+    "Affine"
+}
+
+// `Type`'s serde form of a scalar or `()`.
+fn put_field_type(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_TUPLE {
+        put(inout o, in "{\"Tuple\":[]}");
+        return;
+    }
+    put(inout o, in "{\"Named\":[");
+    let name = name_text(in a, n.a);
+    put_json_string(inout o, in name.as_bytes());
+    put(inout o, in ",[]]}");
+}
+
+fn put_span(inout o: ChunkSeq[u8], start: u32, end: u32) {
+    put(inout o, in "{\"start\":");
+    put_number(inout o, widen_u64(start));
+    put(inout o, in ",\"end\":");
+    put_number(inout o, widen_u64(end));
+    o.push(125);
+}
+
+// The offset of a variant's first field.
+fn first_offset(is_enum: bool) -> u64 {
+    if is_enum { WORD_BYTES } else { 0 }
+}
+
+// The bytes of the whole layout: the greatest end of any variant, at least a
+// word.
+fn layout_bytes(in a: Ast, id: u32) -> u64 {
+    let n = adt_node(in a, id);
+    let mut size = MIN_LAYOUT_BYTES;
+    for v in 0..list_len(in a, n.variants) {
+        let variant = variant_node(in a, list_at(in a, n.variants, v));
+        let mut offset = first_offset(n.is_enum);
+        for i in 0..list_len(in a, variant.fields) {
+            let f = field_node(in a, list_at(in a, variant.fields, i));
+            offset = wrapping_add(offset, field_bytes(in a, f.ty));
+        }
+        if offset > size {
+            size = offset;
+        }
+    }
+    size
+}
+
+fn put_fields(inout o: ChunkSeq[u8], in a: Ast, variant: u32, base: u64, layout: bool) {
+    let variant_node_value = variant_node(in a, variant);
+    let mut offset = base;
+    for i in 0..list_len(in a, variant_node_value.fields) {
+        if i != 0 {
+            o.push(44);
+        }
+        let f = field_node(in a, list_at(in a, variant_node_value.fields, i));
+        put(inout o, in "{\"name\":");
+        let fname = name_text(in a, f.name);
+        put_json_string(inout o, in fname.as_bytes());
+        put(inout o, in ",\"ty\":");
+        put_field_type(inout o, in a, f.ty);
+        if layout {
+            let bytes = field_bytes(in a, f.ty);
+            put(inout o, in ",\"offset\":");
+            put_number(inout o, offset);
+            put(inout o, in ",\"bytes\":");
+            put_number(inout o, bytes);
+            offset = wrapping_add(offset, bytes);
+        }
+        o.push(125);
+    }
+}
+
+fn put_type(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: Tokens, id: u32) {
+    let n = adt_node(in a, id);
+    let name = name_text(in a, n.name);
+    put(inout o, in "{\"declaration\":{\"name\":");
+    put_json_string(inout o, in name.as_bytes());
+    put(inout o, in ",\"mode\":\"");
+    put(inout o, in mode_text(n.mode));
+    put(inout o, in "\",\"generics\":[],\"variants\":[");
+    for v in 0..list_len(in a, n.variants) {
+        if v != 0 {
+            o.push(44);
+        }
+        let vid = list_at(in a, n.variants, v);
+        let variant = variant_node(in a, vid);
+        let vname = name_text(in a, variant.name);
+        put(inout o, in "{\"name\":");
+        put_json_string(inout o, in vname.as_bytes());
+        put(inout o, in ",\"fields\":[");
+        put_fields(inout o, in a, vid, 0, false);
+        put(inout o, in "],\"named\":");
+        if variant.named {
+            put(inout o, in "true}");
+        } else {
+            put(inout o, in "false}");
+        }
+    }
+    put(inout o, in "],\"is_enum\":");
+    if n.is_enum {
+        put(inout o, in "true");
+    } else {
+        put(inout o, in "false");
+    }
+    put(inout o, in ",\"span\":");
+    put_span(inout o, n.start, n.end);
+    put(inout o, in "},\"concrete_mode\":\"");
+    put(inout o, in mode_text(n.mode));
+    put(inout o, in "\",\"docs\":");
+    let docs = docs_before(in source, in t, widen_u64(n.start));
+    put_json_string(inout o, in docs.as_slice());
+    put(inout o, in ",\"layout\":{\"status\":\"Available\",\"alignment\":8,\"bytes\":");
+    put_number(inout o, layout_bytes(in a, id));
+    if n.is_enum {
+        put(inout o, in ",\"kind\":\"enum_tag_8_bytes\",\"variants\":[");
+    } else {
+        put(inout o, in ",\"kind\":\"product\",\"variants\":[");
+    }
+    for v in 0..list_len(in a, n.variants) {
+        if v != 0 {
+            o.push(44);
+        }
+        let vid = list_at(in a, n.variants, v);
+        let variant = variant_node(in a, vid);
+        let vname = name_text(in a, variant.name);
+        put(inout o, in "{\"name\":");
+        put_json_string(inout o, in vname.as_bytes());
+        put(inout o, in ",\"fields\":[");
+        put_fields(inout o, in a, vid, first_offset(n.is_enum), true);
+        put(inout o, in "]}");
+    }
+    put(inout o, in "]}}");
+}
+
+pub fn put_types(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in source: Slice[u8],
+    in t: Tokens,
+    in adts: ChunkSeq[u32]
+) {
+    for i in 0..adts.len() {
+        if i != 0 {
+            o.push(44);
+        }
+        put_type(inout o, in a, in source, in t, adts.try_get(i).unwrap_or(none()));
+    }
+}
+
+// The 1-based index of `name` among the interned symbol names (a text of
+// names, each ended by a NUL byte), interning it first when it is new.
+fn intern(inout names: ChunkSeq[u8], in name: Slice[u8]) -> u64 {
+    let mut index: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(1) == NAME_END {
+            index = wrapping_add(index, 1);
+            if same_range(in names.as_slice(), start, i, in name) {
+                return index;
+            }
+            start = wrapping_add(i, 1);
+        }
+    }
+    names.extend(in name);
+    names.push(NAME_END);
+    wrapping_add(index, 1)
+}
+
+fn same_range(in text: Slice[u8], from: u64, to: u64, in name: Slice[u8]) -> bool {
+    if wrapping_sub(to, from) != name.len() {
+        return false;
+    }
+    for i in 0..name.len() {
+        if text.try_get(wrapping_add(from, i)).unwrap_or(0) != name.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// `visuals.symbols` and `visuals.layouts`: the layout diagram of every struct
+// (an enum has no single byte ruler and is left out), the symbols its field
+// names intern in order. `Some` text of the two members, joined by the
+// caller, would need two passes: both are written here, symbols first.
+pub fn put_visuals(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut layouts: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut first = true;
+    for k in 0..adts.len() {
+        let id = adts.try_get(k).unwrap_or(none());
+        let n = adt_node(in a, id);
+        if n.is_enum {
+            continue;
+        }
+        if !first {
+            layouts.push(44);
+        }
+        first = false;
+        let name = name_text(in a, n.name);
+        put(inout layouts, in "{\"name\":");
+        put_json_string(inout layouts, in name.as_bytes());
+        put(inout layouts, in ",\"source\":\"native\",\"bytes\":");
+        put_number(inout layouts, layout_bytes(in a, id));
+        put(inout layouts, in ",\"alignment\":8,\"spans\":[");
+        let variant = variant_node(in a, list_at(in a, n.variants, 0));
+        let mut offset: u64 = 0;
+        for i in 0..list_len(in a, variant.fields) {
+            if i != 0 {
+                layouts.push(44);
+            }
+            let f = field_node(in a, list_at(in a, variant.fields, i));
+            let fname = name_text(in a, f.name);
+            let sym = intern(inout names, in fname.as_bytes());
+            let bytes = field_bytes(in a, f.ty);
+            put(inout layouts, in "{\"byte_offset\":");
+            put_number(inout layouts, offset);
+            put(inout layouts, in ",\"byte_width\":");
+            put_number(inout layouts, bytes);
+            put(inout layouts, in ",\"cache_line_idx\":");
+            put_number(inout layouts, offset / CACHE_LINE_BYTES);
+            put(inout layouts, in ",\"endian_tag\":0,\"is_hot_tile_col\":0,\"field_sym_id\":");
+            put_number(inout layouts, sym);
+            o_close(inout layouts);
+            offset = wrapping_add(offset, bytes);
+        }
+        put(inout layouts, in "]}");
+    }
+    put(inout o, in "{\"symbols\":{\"names\":[");
+    let mut start: u64 = 0;
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(1) == NAME_END {
+            if start != 0 {
+                o.push(44);
+            }
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            extend_range(inout text, in names.as_slice(), start, i);
+            put_json_string(inout o, in text.as_slice());
+            start = wrapping_add(i, 1);
+        }
+    }
+    put(inout o, in "]},\"layouts\":[");
+    o.extend(in layouts.as_slice());
+    put(inout o, in "],");
+}
+
+fn o_close(inout o: ChunkSeq[u8]) {
+    o.push(125);
+}
+
+// The badge of every type, as `put_badges` writes a function's.
+pub fn put_type_badges(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32], leading: bool) {
+    for i in 0..adts.len() {
+        if i != 0 || !leading {
+            o.push(44);
+        }
+        let name = adt_name(in a, adts.try_get(i).unwrap_or(none()));
+        put(inout o, in "{\"item\":");
+        put_json_string(inout o, in name.as_bytes());
+        put(inout o, in ",\"kind\":\"type\",\"anchors\":[],\"level\":\"unverified\",");
+        put(inout o, in "\"reason\":\"no @proof anchor\",\"evidence\":[],\"certificates\":[]}");
+    }
+}
+
+// `heatmaps.unsupported`: the types no function uses (every type, while no
+// function of this slice names one) and the enums.
+pub fn put_type_heatmaps(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
+    for i in 0..adts.len() {
+        if i != 0 {
+            o.push(44);
+        }
+        let id = adts.try_get(i).unwrap_or(none());
+        let n = adt_node(in a, id);
+        let name = adt_name(in a, id);
+        put(inout o, in "[");
+        put_json_string(inout o, in name.as_bytes());
+        o.push(44);
+        if n.is_enum {
+            put_json_string(inout o, in NOTE_ENUM.as_bytes());
+        } else {
+            put_json_string(inout o, in NOTE_NO_USER.as_bytes());
+        }
+        o.push(93);
+    }
+}
