@@ -8281,3 +8281,39 @@ fn views_of_changeable_places_with_non_copy_elements_answer_e0213() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert_eq!(tally.matched, NON_COPY_VIEW_SOURCES.len());
 }
+
+/// Moves out of `match` arm bindings of a borrowed parameter's place: Rust's
+/// E0305 (at the move, related at the binding), and E0303 for later uses.
+const ARM_MOVE_ROW_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> Option[u64] { let v = match o { Option::Some(x) => x, Option::None => return Option::None }; Option::Some(v.number) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn take(sink v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => take(sink v), Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> Option[V] { match o { Option::Some(v) => Option::Some(v), Option::None => Option::None } }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub o: Option[V] } fn f(in s: S) -> u64 { match s.o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; let j = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> Option[u64] { let v = o?; Option::Some(v.number) }",
+];
+
+#[test]
+fn arm_binding_moves_answer_e0305() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in ARM_MOVE_ROW_SOURCES.iter().enumerate() {
+        let name = format!("arm move row {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&rows)),
+            "{name}: {source}"
+        );
+    }
+    tally.report("arm move rows");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}

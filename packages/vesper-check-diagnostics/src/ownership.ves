@@ -82,7 +82,6 @@ const OWNERSHIP_CALL: Str = "ownership-call";
 const OWNERSHIP_CAPTURE: Str = "ownership-capture";
 const OWNERSHIP_MOVE: Str = "ownership-move";
 const OWNERSHIP_SHARED: Str = "ownership-shared";
-const OWNERSHIP_ARM_MOVE: Str = "ownership-arm-move";
 const OWNERSHIP_VIEW_SOURCE: Str = "ownership-view-source";
 const OWNERSHIP_MATCH: Str = "ownership-match";
 // Spans the desugared loop takes before its element call's scrutinee: after
@@ -484,49 +483,45 @@ fn view_source_findings(
     true
 }
 
-// Whether every non-copy binding a `match` arm takes out of a borrowed
-// parameter's place is only borrowed in the arm (Rust: E0305 otherwise,
-// the binding aliases the parameter).
-fn arm_bindings_borrowed(
+// Whether the binder at `site` named `root` is bound by an arm of a `match`
+// on a place of a borrowed parameter: it aliases the parameter's payload.
+fn arm_binder_borrowed(
     inout ck: Ck,
     in user: ChunkSeq[u8],
     in spans: ChunkSeq[u64],
-    m: Ex
+    root: u32,
+    site: u64,
+    at: u64
 ) -> bool {
-    let scrutinee = ck.ex(m.x);
-    if scrutinee.kind != E_NAME && scrutinee.kind != E_FIELD {
-        return true;
-    }
-    let root = place_root(in ck, m.x);
-    if root == NONE32 || !borrowed_param(inout ck, in user, in spans, m.start, root, false, false) {
-        return true;
-    }
-    for a in 0..widen_u64(m.n) {
-        let arm = match ck.arms.try_get(wrapping_add(widen_u64(m.a), a)) {
-            Option::Some(x) => x,
-            Option::None => continue,
-        };
-        let body = ck.ex(arm.body);
-        for i in 0..ck.exs.len() {
-            let occurrence = ck.ex(wrapping_u32(i));
-            if occurrence.kind != E_NAME
-                || occurrence.y != 0
-                || occurrence.start < body.start
-                || occurrence.end > body.end
-                || !pattern_binds(in ck, arm.pat, occurrence.x)
-            {
-                continue;
-            }
-            let ty = ex_type(in ck, wrapping_u32(i));
-            if ty == NONE32 || mode_at(inout ck, ty, occurrence.start) == TyMode::Copy {
-                continue;
-            }
-            if !borrowed_position(inout ck, wrapping_u32(i)) {
-                return false;
+    // A match starting before the function is generated code (a generator's
+    // lowered frame), which Rust's spans for differ.
+    let (scope, _) = function_at(in spans, at);
+    for k in 0..ck.exs.len() {
+        let m = ck.ex(wrapping_u32(k));
+        if m.kind != E_MATCH || site < m.start || site >= m.end || m.start < scope {
+            continue;
+        }
+        let scrutinee = ck.ex(m.x);
+        if scrutinee.kind != E_NAME && scrutinee.kind != E_FIELD {
+            continue;
+        }
+        let base = place_root(in ck, m.x);
+        if base == NONE32
+            || !borrowed_param(inout ck, in user, in spans, m.start, base, true, false)
+        {
+            continue;
+        }
+        for a in 0..widen_u64(m.n) {
+            let arm = match ck.arms.try_get(wrapping_add(widen_u64(m.a), a)) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if pattern_binds(in ck, arm.pat, root) {
+                return true;
             }
         }
     }
-    true
+    false
 }
 
 fn mark(inout seen: ChunkSeq[u8], e: u32) {
@@ -1784,7 +1779,17 @@ fn move_conflicts(
         return false;
     }
     let moved = ck.ex(e);
-    if !matched && borrowed_param(inout ck, in user, in spans, moved.start, root, true, false) {
+    if !matched
+        && (borrowed_param(inout ck, in user, in spans, moved.start, root, true, false)
+            || arm_binder_borrowed(
+                inout ck,
+                in user,
+                in spans,
+                root,
+                root_site(in ck, e),
+                moved.start
+            ))
+    {
         return true;
     }
     let end = function_end(in spans, moved.start);
@@ -2145,7 +2150,8 @@ fn affine_findings(
     // records the place as moved, but without a cause, so a later use is
     // E0303 with no "earlier ownership-taking use" label, and a later move
     // is refused again.
-    let refused = borrowed_param(inout ck, in user, in spans, moved.start, root, true, false);
+    let refused = borrowed_param(inout ck, in user, in spans, moved.start, root, true, false)
+        || arm_binder_borrowed(inout ck, in user, in spans, root, site, moved.start);
     if move_blocked(inout ck, first, root, false, scope) {
         return false;
     }
@@ -2407,9 +2413,6 @@ pub fn maybe_ownership_error(
     for i in 0..count {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind == E_MATCH {
-            if !arm_bindings_borrowed(inout ck, in user, in spans, ex) {
-                return OWNERSHIP_ARM_MOVE;
-            }
             mark(inout scrutinees, ex.x);
         } else if ex.kind == E_RETURN && ex.y != 0 {
             mark_return_operands(in ck, inout returns, ex.x);
@@ -2486,7 +2489,15 @@ pub fn maybe_ownership_error(
         }
         // A move out of a borrowed parameter is E0305, a finding of the
         // linear proof above or of `affine_findings`.
-        let proven = borrowed_param(inout ck, in user, in spans, ex.start, root, false, false);
+        let proven = borrowed_param(inout ck, in user, in spans, ex.start, root, false, false)
+            || arm_binder_borrowed(
+                inout ck,
+                in user,
+                in spans,
+                root,
+                root_site(in ck, e),
+                ex.start
+            );
         if !matched && !proven {
             writes.push(Write { root: root, start: ex.start, end: ex.end, moved: true });
         }
