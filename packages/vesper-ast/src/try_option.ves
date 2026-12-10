@@ -1,10 +1,12 @@
-// `?` on `Option[T]` as an ordinary match and return (`src/loops/try_option.rs`,
-// P3b gaps lane 7, #1092; manuscript `TryExpr`).
+// `?` on `Option[T]` or `Result[T, E]` as an ordinary match and return
+// (`src/loops/try_option.rs`, P3b gaps lane 7, #1092; manuscript `TryExpr`).
 //
 // The checker records which `?` expressions return from the enclosing function
-// (core typing's `option_tries`, by span). Rust then checks a module in which
-// each of them is `match e { Option::Some($tryK) => $tryK, Option::None =>
-// return Option::None }`, so the early exit receives the same ownership and
+// (core typing's `option_tries`, by span and kind). Rust then checks a module
+// in which each of them is `match e { Option::Some($tryK) => $tryK,
+// Option::None => return Option::None }` (or `Result::Ok($tryK) => $tryK,
+// Result::Err($try_errorK) => return Result::Err($try_errorK)`), so the early
+// exit receives the same ownership and
 // control checks as handwritten code, and every later stage (typing words,
 // fip, the IR check) reads that module. `desugar_option_tries` is the same
 // rewrite over the `Ast`: the same traversal order, so the `$tryK` names and
@@ -50,14 +52,24 @@ const ITEM_CONFORMANCE: u8 = 6;
 // Lists of pairs (struct fields, match arms, constructor fields) hold two
 // words per element.
 const PAIR_WORDS: u64 = 2;
+// `TyPass::Sink`, the pass of the argument the rewrite builds.
+const SINK_PASS: u8 = 2;
 // A span `fresh` hands out is one byte wide, and the next starts a byte later.
 const FRESH_STRIDE: u64 = 2;
 const FRESH_WIDTH: u64 = 1;
-// The words of one recorded `?`: the span's start and end.
-const TRY_WORDS: u64 = 2;
+// The words of one recorded `?`: the span's start and end, and its kind.
+pub const TRY_WORDS: u64 = 3;
+// The kinds of recorded `?` (the third word): the operand's type.
+pub const TRY_OPTION: u64 = 0;
+pub const TRY_RESULT: u64 = 1;
+const NO_TRY: u64 = 18446744073709551615;
 
 const OPTION_SOME: Str = "Option::Some";
 const OPTION_NONE: Str = "Option::None";
+const RESULT_OK: Str = "Result::Ok";
+const RESULT_ERR: Str = "Result::Err";
+// The name bound to the error of the `k`th rewritten `?` on a `Result`.
+const ERROR_PREFIX: Str = "$try_error";
 // The field a tuple variant's payload is bound by.
 const PAYLOAD_FIELD: Str = "0";
 // The name bound to the payload of the `k`th rewritten `?`.
@@ -70,20 +82,23 @@ struct Rewrite {
     count: u64,
     some: u32,
     absent: u32,
+    ok: u32,
+    err: u32,
     field: u32
 }
 
-fn registered(in r: Rewrite, start: u32, end: u32) -> bool {
+// The kind recorded for the `?` spanning `start..end`, `NO_TRY` if none.
+fn registered(in r: Rewrite, start: u32, end: u32) -> u64 {
     let n = r.tries.len() / TRY_WORDS;
     for i in 0..n {
         let at = wrapping_mul(i, TRY_WORDS);
         if u64_at(in r.tries, at) == widen_u64(start)
             && u64_at(in r.tries, wrapping_add(at, 1)) == widen_u64(end)
         {
-            return true;
+            return u64_at(in r.tries, wrapping_add(at, 2));
         }
     }
-    false
+    NO_TRY
 }
 
 fn fresh(inout r: Rewrite) -> u64 {
@@ -129,10 +144,10 @@ fn alloc_list(inout r: Rewrite, in words: ChunkSeq[u32]) -> u32 {
     list.raw()
 }
 
-// The name `PAYLOAD_PREFIX` followed by `k`.
-fn payload_name(inout r: Rewrite, k: u64) -> u32 {
+// The name `prefix` followed by `k`.
+fn payload_name(inout r: Rewrite, in prefix: Str, k: u64) -> u32 {
     let mut text = String::new();
-    text.push_str(in PAYLOAD_PREFIX);
+    text.push_str(in prefix);
     push_decimal(inout text, k);
     r.ast.names.intern(in text).id()
 }
@@ -217,10 +232,25 @@ fn rewrite_children(inout r: Rewrite, node: ExprNode) {
     }
 }
 
-// The match that replaces the `?` at `id`.
-fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode) {
-    let name = payload_name(inout r, r.count);
-    r.count = wrapping_add(r.count, 1);
+// A by-value call argument holding `value` (`Pass::Sink`, not written).
+fn alloc_sink_arg(inout r: Rewrite, value: u32) -> u32 {
+    let a = r.ast
+        .args
+        .alloc(ArgNode { pass: SINK_PASS, explicit: false, expr: value, projections: 0 });
+    a.raw()
+}
+
+// The match that replaces the `?` at `id`, of kind `try_kind`.
+fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode, try_kind: u64) {
+    let is_result = try_kind == TRY_RESULT;
+    let k = r.count;
+    let name = payload_name(inout r, in PAYLOAD_PREFIX, k);
+    let error_name = if is_result {
+        payload_name(inout r, in ERROR_PREFIX, k)
+    } else {
+        0
+    };
+    r.count = wrapping_add(k, 1);
     let question_start = if node.end == 0 {
         0
     } else {
@@ -228,17 +258,54 @@ fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode) {
     };
     let question_end = widen_u64(node.end);
     let question = widen_u64(question_start);
-    // `Option::None`'s value is allocated before the payload's use.
-    let exit_at = fresh(inout r);
-    let exit_value = alloc_expr(
-        inout r,
-        EX_NAME,
-        exit_at,
-        wrapping_add(exit_at, FRESH_WIDTH),
-        r.absent,
-        none(),
-        none()
-    );
+    // The exit value's parts are allocated before the payload's use.
+    let exit_value = if is_result {
+        let callee_at = fresh(inout r);
+        let callee = alloc_expr(
+            inout r,
+            EX_NAME,
+            callee_at,
+            wrapping_add(callee_at, FRESH_WIDTH),
+            r.err,
+            none(),
+            none()
+        );
+        let error_at = fresh(inout r);
+        let error_use = alloc_expr(
+            inout r,
+            EX_NAME,
+            error_at,
+            wrapping_add(error_at, FRESH_WIDTH),
+            error_name,
+            none(),
+            none()
+        );
+        let arg = alloc_sink_arg(inout r, error_use);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(arg);
+        let arg_list = alloc_list(inout r, in args);
+        let call_at = fresh(inout r);
+        alloc_expr(
+            inout r,
+            EX_CALL,
+            call_at,
+            wrapping_add(call_at, FRESH_WIDTH),
+            callee,
+            0,
+            arg_list
+        )
+    } else {
+        let exit_at = fresh(inout r);
+        alloc_expr(
+            inout r,
+            EX_NAME,
+            exit_at,
+            wrapping_add(exit_at, FRESH_WIDTH),
+            r.absent,
+            none(),
+            none()
+        )
+    };
     let exit = alloc_expr(inout r, EX_RETURN, question, question_end, exit_value, none(), none());
     let use_at = fresh(inout r);
     let use_payload = alloc_expr(
@@ -260,11 +327,36 @@ fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode) {
         PAT_CONSTRUCTOR,
         widen_u64(node.start),
         widen_u64(node.end),
-        r.some,
+        if is_result { r.ok } else { r.some },
         field_list,
         0
     );
-    let failure = alloc_pat(inout r, PAT_CONSTRUCTOR, question, question_end, r.absent, 0, 0);
+    let failure_fields = if is_result {
+        let error_binder = alloc_pat(
+            inout r,
+            PAT_BIND,
+            question,
+            question_end,
+            error_name,
+            none(),
+            none()
+        );
+        let mut error_fields = ChunkSeq::new[u32]();
+        error_fields.push(r.field);
+        error_fields.push(error_binder);
+        alloc_list(inout r, in error_fields)
+    } else {
+        0
+    };
+    let failure = alloc_pat(
+        inout r,
+        PAT_CONSTRUCTOR,
+        question,
+        question_end,
+        if is_result { r.err } else { r.absent },
+        failure_fields,
+        0
+    );
     let mut arms = ChunkSeq::new[u32]();
     arms.push(success);
     arms.push(use_payload);
@@ -290,8 +382,11 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
     }
     let node = expr_at(in r.ast, id);
     rewrite_children(inout r, node);
-    if node.kind == EX_TRY && registered(in r, node.start, node.end) {
-        rewrite_try(inout r, id, node);
+    if node.kind == EX_TRY {
+        let try_kind = registered(in r, node.start, node.end);
+        if try_kind != NO_TRY {
+            rewrite_try(inout r, id, node, try_kind);
+        }
     }
 }
 
@@ -308,14 +403,16 @@ fn rewrite_methods(inout r: Rewrite, list: u32) {
     }
 }
 
-// A copy of `a` in which every `?` whose span is in `tries` (start and end,
-// two words each) is the match above. `after` is past every span the
+// A copy of `a` in which every `?` whose span is in `tries` (start, end and
+// kind, three words each) is the match above. `after` is past every span the
 // module's checked world uses.
 pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> Ast {
     let mut scratch = String::new();
     let mut ast = ast_clone_in_heap(in a, inout scratch);
     let some = ast.names.intern(in OPTION_SOME).id();
     let absent = ast.names.intern(in OPTION_NONE).id();
+    let ok = ast.names.intern(in RESULT_OK).id();
+    let err = ast.names.intern(in RESULT_ERR).id();
     let field = ast.names.intern(in PAYLOAD_FIELD).id();
     let mut copied = ChunkSeq::new[u64]();
     copied.extend(in tries.as_slice());
@@ -326,6 +423,8 @@ pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> A
         count: 0,
         some: some,
         absent: absent,
+        ok: ok,
+        err: err,
         field: field
     };
     for i in 0..r.ast.m_items.len() {

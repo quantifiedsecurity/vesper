@@ -622,12 +622,13 @@ pub struct Ck {
     // typed.
     view_base_start: u64,
     view_base_end: u64,
-    // Set when a `?` on `Result` returns the error early (`EarlyTry::Result`):
-    // Rust rewrites the module to a match and checks that again.
+    // Set when a `?` on `Result` returns the error early but its rewrite is
+    // not ported (`EarlyTry::Result` with an annotation, or one that is not
+    // clean): Rust rewrites the module to a match and checks that again.
     early_try: bool,
-    // The spans (start, end) of each `?` on `Option` that returns `None`
-    // early (`EarlyTry::Option`): Rust rewrites the module to a match and
-    // checks that again.
+    // The spans and kinds (start, end, `EARLY_OPTION` or `EARLY_RESULT`) of
+    // each `?` that returns early (`EarlyTry`): Rust rewrites the module to a
+    // match and checks that again (`@vesper/ast::try_option`).
     option_tries: ChunkSeq[u64],
     // `inout` arguments of the calls being checked whose loans are open: a
     // `return` (the rewrite of `?`) inside a later argument crosses one (E0402).
@@ -4715,6 +4716,12 @@ fn latent_label(inout ck: Ck, in origin: ChunkSeq[u8], effect: u32) -> u32 {
     inc32w(ck.ctx.names.intern(in text.as_slice()))
 }
 
+// The kinds of an early-returning `?` core typing records (`option_tries`),
+// the third word of each; `@vesper/ast::try_option`'s `TRY_OPTION` and
+// `TRY_RESULT`.
+const EARLY_OPTION: u64 = 0;
+const EARLY_RESULT: u64 = 1;
+
 // `e?` unwraps `Result[T, E]`, dispatching the error through a compatible
 // `Fail[E]` capability or an early return. `Option[T]` uses `try_option`.
 fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
@@ -4781,10 +4788,25 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         && ret_err != NONE32
         && compatible(in ck.ctx.types, known, ret_err, error_ty);
     if returns_error {
-        ck.early_try = true;
         if ck.no_return != 0 {
+            ck.early_try = true;
             ck.skip = true;
             return hole;
+        }
+        // Rust annotates the operand (`let $try_value: Result[..] = e`) when
+        // its payload or error is still open; that rewrite is not ported, nor
+        // is one that adds rows core typing does not compute (see
+        // `option_try_rewrite_is_clean`).
+        let error_open = error_ty == hole || ck.ctx.types.kind(error_ty) == TyKind::Lit;
+        if ok == hole
+            || (ret_err != hole && error_open)
+            || !option_try_rewrite_is_clean(inout ck, ret_ty)
+        {
+            ck.early_try = true;
+        } else {
+            ck.option_tries.push(ex.start);
+            ck.option_tries.push(ex.end);
+            ck.option_tries.push(EARLY_RESULT);
         }
         if error_ty == hole && ret_err != hole {
             let mut args = ChunkSeq::new[u32]();
@@ -4842,6 +4864,7 @@ fn try_option(inout ck: Ck, ex: Ex, payload: u32) -> u32 {
     }
     ck.option_tries.push(ex.start);
     ck.option_tries.push(ex.end);
+    ck.option_tries.push(EARLY_OPTION);
     payload
 }
 

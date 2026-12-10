@@ -7664,3 +7664,297 @@ fn let_bound_view_for_loops_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(certified >= MIN_LET_VIEW_CERTIFIED, "{certified} certified");
 }
+
+/// Sources with `?` on `Result` (and `Option`) that returns early, `?` in
+/// Pact modules, and indexed copy-element paths (#6882). They are inline: as
+/// corpus files their `T` rows (typed over the unrewritten module, where Rust
+/// types the rewritten one) would differ in the typing-input differentials,
+/// and they would shift the mutant assignment of the corpus tests. `true`: Rust
+/// accepts the source and the chain must certify it.
+const TRY_SOURCES: &[(&str, bool)] = &[
+    (
+        r##"// `?` on `Result` that returns the error early, whose rewrite
+// (`try_option::desugar`: `match e { Result::Ok($tryK) => $tryK,
+// Result::Err($try_errorK) => return Result::Err($try_errorK) }`) checks
+// clean. The Rust-free chain declined every module with one (reason
+// `early-try`).
+struct Failure {
+    code: u64,
+}
+
+fn parse(in v: Slice[u64], at: u64) -> Result[u64, Failure] {
+    match v.try_get(at) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(Failure { code: at }),
+    }
+}
+
+fn sum_two(in v: Slice[u64]) -> Result[u64, Failure] {
+    let a = parse(in v, 0)?;
+    let b = parse(in v, 1)?;
+    Result::Ok(wrapping_add(a, b))
+}
+
+fn collect(in v: Slice[u64]) -> Result[u64, Failure] {
+    let mut seen = ChunkSeq::new[u64]();
+    let a = parse(in v, 0)?;
+    seen.push(a);
+    let b = parse(in v, 1)?;
+    seen.push(b);
+    Result::Ok(seen.len())
+}
+
+fn scan(in v: Slice[u64]) -> Result[u64, Failure] {
+    let mut total: u64 = 0;
+    for i in 0..v.len() {
+        let x = parse(in v, i)?;
+        total = wrapping_add(total, x);
+    }
+    Result::Ok(total)
+}
+
+fn nested(in v: Slice[u64]) -> Result[u64, Failure] {
+    Result::Ok(wrapping_add(parse(in v, 0)?, parse(in v, 1)?))
+}
+
+fn pushed(inout acc: ChunkSeq[u64], in v: Slice[u64]) -> Result[u64, Failure] {
+    acc.push(parse(in v, 0)?);
+    Result::Ok(acc.len())
+}
+
+fn counted(in v: Slice[u64]) -> Result[u64, u64] {
+    let first = v.try_get(0);
+    match first {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(0),
+    }
+}
+
+fn relay(in v: Slice[u64]) -> Result[u64, u64] {
+    let n = counted(in v)?;
+    Result::Ok(n)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// `?` on `Result` next to type errors: the rows must be Rust's (the first
+// round's rows are dropped when a `?` returns early).
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn wrong(in v: Slice[u64]) -> u64 {
+    first(in v)?
+}
+
+fn mismatch(in v: Slice[u64]) -> Result[u64, u64] {
+    let a = first(in v)?;
+    let b: bool = a;
+    Result::Ok(a)
+}
+
+fn other_error(in v: Slice[u64]) -> Result[u64, bool] {
+    let a = first(in v)?;
+    Result::Ok(a)
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` on `Result` inside the arguments of a call that already holds an
+// `inout` argument loan: Rust's rewrite returns across it (E0402).
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn put(inout acc: ChunkSeq[u64], x: u64) {
+    acc.push(x);
+}
+
+fn explicit(in v: Slice[u64]) -> Result[u64, u64] {
+    let mut acc = ChunkSeq::new[u64]();
+    put(inout acc, first(in v)?);
+    Result::Ok(acc.len())
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` in a module Pact checks in two passes (a bounded generic and a trait
+// call beside it): Rust's first pass runs the rewrite loop and hands the
+// rewritten module to pass 2 (`check_core_for_pact`). The Rust-free chain
+// declined every such module (reason `option-try`).
+copy struct Point {
+    x: i64,
+    y: i64
+}
+
+impl Ord for Point {}
+
+fn max[T: mod copy](in a: T, in b: T) -> T where T: Ord {
+    match a.cmp(b) {
+        Less => b,
+        _ => a
+    }
+}
+
+fn first(in v: Slice[i64]) -> Option[i64] {
+    v.try_get(0)
+}
+
+fn second(in v: Slice[i64]) -> Option[i64] {
+    v.try_get(1)
+}
+
+fn larger(in v: Slice[i64]) -> Option[i64] {
+    let a = first(in v)?;
+    let b = second(in v)?;
+    Option::Some(max(a, b))
+}
+
+fn parse(in v: Slice[i64], at: u64) -> Result[i64, u64] {
+    match v.try_get(at) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(at),
+    }
+}
+
+fn farthest(in v: Slice[i64]) -> Result[Point, u64] {
+    let x = parse(in v, 0)?;
+    let y = parse(in v, 1)?;
+    Result::Ok(max(Point { x: x, y: y }, Point { x: y, y: x }))
+}
+"##,
+        true,
+    ),
+    (
+        r##"// The same shapes next to a type error: Rust's rows are those of the
+// rewritten module.
+copy struct Point {
+    x: i64,
+    y: i64
+}
+
+impl Ord for Point {}
+
+fn max[T: mod copy](in a: T, in b: T) -> T where T: Ord {
+    match a.cmp(b) {
+        Less => b,
+        _ => a
+    }
+}
+
+fn first(in v: Slice[i64]) -> Option[i64] {
+    v.try_get(0)
+}
+
+fn larger(in v: Slice[i64]) -> Option[i64] {
+    let a = first(in v)?;
+    let b: bool = a;
+    Option::Some(max(a, a))
+}
+"##,
+        false,
+    ),
+    (
+        r##"// Reads of a field through an element of a sequence or slice whose elements
+// are copy: Rust's `element_paths` leaves them as they are (no element view),
+// so the module is checked once. The Rust-free chain declined every module
+// with one (reason `element-path`).
+copy struct Pair {
+    left: u64,
+    right: u64
+}
+
+struct Table {
+    rows: ChunkSeq[Pair],
+    base: u64
+}
+
+impl Table {
+    fn left_of(in self, at: u64) -> u64 eff [Fail[RuntimeError]] {
+        self.rows[at].left
+    }
+
+    fn total(in self) -> u64 eff [Fail[RuntimeError]] {
+        let mut sum = self.base;
+        for i in 0..self.rows.len() {
+            sum = wrapping_add(sum, self.rows[i].left);
+            sum = wrapping_add(sum, self.rows[i].right);
+        }
+        sum
+    }
+}
+
+fn sum_slice(in v: Slice[Pair]) -> u64 eff [Fail[RuntimeError]] {
+    let mut sum: u64 = 0;
+    for i in 0..v.len() {
+        sum = wrapping_add(sum, v[i].right);
+    }
+    sum
+}
+"##,
+        true,
+    ),
+    (
+        r##"// A copy-element read next to a type error: the rows must be Rust's.
+copy struct Pair {
+    left: u64,
+    right: u64
+}
+
+fn first_left(in v: Slice[Pair]) -> u64 eff [Fail[RuntimeError]] {
+    let flag: bool = v[0].left;
+    v[0].right
+}
+"##,
+        false,
+    ),
+];
+
+/// How many of `TRY_SOURCES` the chain must certify.
+const MIN_TRY_CERTIFIED: usize = 3;
+
+/// How many of `TRY_SOURCES` answer with Rust's exact rows.
+const MIN_TRY_MATCHED: usize = 2;
+
+#[test]
+fn early_returning_question_marks_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in TRY_SOURCES.iter().enumerate() {
+        let name = format!("question mark {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            if answer == Answer::Declined(CERTIFIED.into()) {
+                certified += 1;
+            }
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("question mark sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_TRY_CERTIFIED, "{certified} certified");
+    assert!(tally.matched >= MIN_TRY_MATCHED, "{} match", tally.matched);
+}

@@ -62,7 +62,9 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-pact::{
     MonoDiags, ST_ERR, ST_OK, declaration_diagnostics, mono_code_text, resolve_trait_call,
     session_is_ok, session_open
@@ -90,7 +92,7 @@ use self::generators::{
     ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported
 };
 use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
-use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
+use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, seq_elem};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
@@ -870,8 +872,9 @@ fn has_try(in a: Ast) -> bool {
     false
 }
 
-// The module Rust checks in place of `a`, where `a` has a `?` on `Option` that
-// returns early (`try_option::desugar`): every such `?` as a match and return.
+// The module Rust checks in place of `a`, where `a` has a `?` on `Option` or
+// `Result` that returns early (`try_option::desugar`): every such `?` as a
+// match and return.
 // None when there is none, or when the rewrite is not taken (a module with
 // bounds or boxed objects, a view rewrite first, or a violation of the
 // original expansion).
@@ -929,7 +932,7 @@ fn option_try_after(in a: Ast, in ck: Ck) -> u64 {
 }
 
 // The rewrite `check_core` checks again after the core checker, if the
-// checked bodies hold one: `?` on `Option` (`try_option`), or a field
+// checked bodies hold one: `?` on `Option` or `Result` (`try_option`), or a field
 // path through a sequence element (`element_paths`, any field of an element
 // index; an interval `base[lo..hi]` ends Rust's chain, `bottom`).
 fn rewrite_reason(inout ck: Ck) -> Str {
@@ -939,22 +942,109 @@ fn rewrite_reason(inout ck: Ck) -> Str {
     if ck.early_try {
         return REASON_EARLY_TRY;
     }
-    // A `?` on `Option` that returns early is rewritten before this
-    // (`checked_typed`); one left is in a module the rewrite does not take.
+    // A `?` that returns early is rewritten before this (`checked_typed`);
+    // one left is in a module the rewrite does not take.
     if ck.option_tries.len() != 0 {
         return REASON_OPTION_TRY;
     }
+    if rewrites_element_paths(in ck) {
+        return REASON_ELEMENT_PATH;
+    }
+    ""
+}
+
+// What `element_bottom` finds in a field/index chain.
+const BOTTOM_NONE: u64 = 0;
+const BOTTOM_ELEMENT: u64 = 1;
+// A base whose type or element type core typing did not settle.
+const BOTTOM_UNKNOWN: u64 = 2;
+
+// Whether `e` is a place (`Place::from_expr`): a name or a field chain on one.
+fn name_place(in ck: Ck, e: u32) -> bool {
+    let mut at = e;
+    for _ in 0..ck.exs.len() {
+        let ex = ck.ex(at);
+        if ex.kind == E_NAME {
+            return true;
+        }
+        if ex.kind != E_FIELD {
+            return false;
+        }
+        at = ex.x;
+    }
+    false
+}
+
+// `element_paths::Rewriter::bottom`: whether the field/index chain `e` goes
+// through an element `xs[i]` of a sequence or slice place `xs`, nearest the
+// root (`xs[i]` followed by at least one field or index). An interval
+// `base[lo..hi]` ends the chain.
+fn element_bottom(in ck: Ck, e: u32) -> u64 {
+    let hole = ck.ctx.types.infer;
+    let mut cur = e;
+    let mut found = false;
+    for _ in 0..ck.exs.len() {
+        let ex = ck.ex(cur);
+        if ex.kind == E_FIELD {
+            cur = ex.x;
+        } else if ex.kind == E_INDEX && ex.y == NO_INTERVAL {
+            if cur != e && name_place(in ck, ex.x) {
+                let ty = ex_type(in ck, ex.x);
+                if ty == NONE32 || ty == hole {
+                    return BOTTOM_UNKNOWN;
+                }
+                if is_seq_or_slice(in ck, ty) {
+                    let elem = seq_elem(in ck, ty);
+                    if elem == hole {
+                        return BOTTOM_UNKNOWN;
+                    }
+                    found = true;
+                }
+            }
+            cur = ex.x;
+        } else {
+            break;
+        }
+    }
+    if found { BOTTOM_ELEMENT } else { BOTTOM_NONE }
+}
+
+// Whether `element_paths::desugar` rewrites some expression of the checked
+// bodies, so that Rust checks the module again with element views
+// (`match xs.try_get(i) { .. }`). A read through a copy element is not
+// rewritten (`copy_bottom`); core typing skips an element that is not copy
+// unless it is lent, so every element it typed is copy. What is rewritten
+// whatever the element: an assignment through one, a method called on one
+// (its receiver pass decides, not computed here) and an `inout` argument.
+// A chain whose base core typing left unsettled counts as a rewrite.
+fn rewrites_element_paths(in ck: Ck) -> bool {
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
-        if ex.kind == E_FIELD && widen_u64(ex.x) < ck.exs.len() {
-            // A slice interval (`xs[a..b].f`) is no element (`interval`).
-            let base = ex_at(in ck, widen_u64(ex.x));
-            if base.kind == E_INDEX && base.y == NO_INTERVAL {
-                return REASON_ELEMENT_PATH;
+        if ex.kind == E_FIELD || ex.kind == E_INDEX {
+            if element_bottom(in ck, n32(i)) == BOTTOM_UNKNOWN {
+                return true;
+            }
+        } else if ex.kind == E_ASSIGN {
+            if element_bottom(in ck, ex.x) != BOTTOM_NONE {
+                return true;
+            }
+        } else if ex.kind == E_CALL {
+            let callee = ck.ex(ex.x);
+            if callee.kind == E_FIELD && element_bottom(in ck, callee.x) != BOTTOM_NONE {
+                return true;
+            }
+            for k in 0..widen_u64(ex.n) {
+                let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), k));
+                if arg.explicit
+                    && arg.pass == PASS_INOUT
+                    && element_bottom(in ck, arg.expr) != BOTTOM_NONE
+                {
+                    return true;
+                }
             }
         }
     }
-    ""
+    false
 }
 
 // The world checks `check_core` runs after an error too, which the chain
@@ -3309,21 +3399,25 @@ fn silent_stream_answers(
     grown
 }
 
-// `checked_of` once the Pact declarations passed. `plain`: `a` is a
-// `plain_conformance_module`, whose frontend syntax is already accounted for.
-// `original`, with `resolving`, is the module whose declarations the Pact
-// session answers the trait calls of `a` from.
-fn checked_typed(
+// The outcome of a module's first typing run.
+enum FirstRun {
+    // The checker's state and the input's type count.
+    Built(Ck, u64),
+    // The answer, when the module did not reach the checker.
+    Finished(ChunkSeq[u8])
+}
+
+// The first typing run of `a` (each Pact query of a `resolving` module
+// answered and the run repeated): the typing input and its bytes go out of
+// scope here, so only the checker's state stays alive for the caller.
+fn typed_first(
     in source: Str,
     in a: Ast,
     plain: bool,
     in original: Ast,
     resolving: bool,
-    scan_len: u64,
-    // The module is pass 2's: instances in place of bounded functions.
-    second: bool,
     inout d: Diags
-) -> ChunkSeq[u8] {
+) -> FirstRun {
     let words = if plain {
         plain_conformance_input_words_of(in source, in a)
     } else {
@@ -3335,11 +3429,11 @@ fn checked_typed(
                 for failure in failures.as_slice() {
                     report_function_bound(in a, failure, inout d);
                 }
-                return ChunkSeq::new[u8]();
+                return FirstRun::Finished(ChunkSeq::new[u8]());
             }
             Option::None => (),
         }
-        return reason_text(in REASON_FRONTEND);
+        return FirstRun::Finished(reason_text(in REASON_FRONTEND));
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut answers = ChunkSeq::new[u64]();
@@ -3369,24 +3463,138 @@ fn checked_typed(
             ck = next;
         }
     }
-    if ck.option_tries.len() != 0 && option_try_rewritable(in ck) {
-        // Rust checks the module again with each early-returning `?` as a
-        // match and return; its first round's diagnostics are dropped.
-        if !plain && !resolving && !second {
-            let after = option_try_after(in a, in ck);
-            let rewritten = desugar_option_tries(in a, in ck.option_tries, after);
+    FirstRun::Built(ck, input_types)
+}
+
+// What `scouted_tries` carries out of the first typing run of a module with a
+// `?`: the verdict (`SCOUT_*`), `after`, then the recorded tries.
+const SCOUT_REWRITE: u64 = 1;
+// The first run did not reach the checker, or it holds nothing Rust rewrites.
+const SCOUT_KEEP: u64 = 0;
+const SCOUT_WORDS: u64 = 2;
+// `stage2_heap_mark` where Stage 2's heap is not in use.
+const NO_HEAP_MARK: u64 = 0;
+
+// The verdict and tries of the first typing run of `a`, with the heap the run
+// held freed again: the rewrite re-checks the whole module, and both runs
+// would not fit the heap of a large package. Nothing the run did survives but
+// the words returned (the run reports into a scratch `Diags`, so the caller's
+// rows are untouched; a module that did not reach the checker is typed again
+// by the caller).
+fn scouted_tries(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> ChunkSeq[u64] {
+    let from = stage2_heap_mark();
+    let words = scout_words(in source, in a, plain, in original, resolving);
+    let top = stage2_heap_mark();
+    let high = copy_words(in words);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    copy_words(in high)
+}
+
+fn scout_words(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> ChunkSeq[u64] {
+    let mut scratch = diags_new();
+    let mut words = ChunkSeq::new[u64]();
+    match typed_first(in source, in a, plain, in original, resolving, inout scratch) {
+        FirstRun::Built(ck, _) => {
+            if ck.option_tries.len() != 0 && option_try_rewritable(in ck) {
+                words.push(SCOUT_REWRITE);
+                words.push(option_try_after(in a, in ck));
+                words.extend(in ck.option_tries.as_slice());
+                return words;
+            }
+        }
+        FirstRun::Finished(_) => (),
+    }
+    words.push(SCOUT_KEEP);
+    words
+}
+
+fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](seq.len());
+    r#out.extend(in seq.as_slice());
+    r#out
+}
+
+// `checked_of` once the Pact declarations passed. `plain`: `a` is a
+// `plain_conformance_module`, whose frontend syntax is already accounted for.
+// `original`, with `resolving`, is the module whose declarations the Pact
+// session answers the trait calls of `a` from.
+fn checked_typed(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    scan_len: u64,
+    // The module is pass 2's: instances in place of bounded functions.
+    second: bool,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    // Rust checks the module again with each early-returning `?` as a match
+    // and return; its first round's diagnostics are dropped. A Pact module's
+    // first pass runs the same loop (`check_core_for_pact`) and hands the
+    // rewritten module on to pass 2; the instances' own `?` (pass 2) are not
+    // rewritten here.
+    if !second && has_try(in a) {
+        let scouted = scouted_tries(in source, in a, plain, in original, resolving);
+        if u64_at(in scouted, 0) == SCOUT_REWRITE {
+            let after = u64_at(in scouted, 1);
+            let mut tries = ChunkSeq::new[u64]();
+            for k in SCOUT_WORDS..scouted.len() {
+                tries.push(u64_at(in scouted, k));
+            }
+            let rewritten = desugar_option_tries(in a, in tries, after);
+            if !plain && !resolving {
+                return checked_typed(
+                    in source,
+                    in rewritten,
+                    false,
+                    in rewritten,
+                    false,
+                    scan_len,
+                    false,
+                    inout d
+                );
+            }
             return checked_typed(
                 in source,
                 in rewritten,
-                false,
-                in rewritten,
-                false,
+                plain,
+                in original,
+                resolving,
                 scan_len,
                 false,
                 inout d
             );
         }
     }
+    let (first, input_types) = match typed_first(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        inout d
+    ) {
+        FirstRun::Built(ck, input_types) => (ck, input_types),
+        FirstRun::Finished(reason) => return reason,
+    };
+    let mut ck = first;
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
