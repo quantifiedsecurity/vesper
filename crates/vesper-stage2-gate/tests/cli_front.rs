@@ -3095,7 +3095,7 @@ fn cli_front_answers_as_recorded() {
     with_large_stack(|| {
         let repo = repo();
         let dir = fresh("cli-front");
-        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
@@ -3307,7 +3307,7 @@ fn cli_emit_lean_answers_generator_fixtures() {
     with_large_stack(|| {
         let repo = repo();
         let dir = fresh("cli-lean-generators");
-        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)

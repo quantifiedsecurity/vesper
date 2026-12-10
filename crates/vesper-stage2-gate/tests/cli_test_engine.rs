@@ -487,7 +487,7 @@ fn cli_test_engine_answers_as_recorded() {
         let show_only = std::env::var_os(SHOW_ENV).is_some();
         let repo = repo();
         let dir = fresh("cli-test-engine");
-        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)

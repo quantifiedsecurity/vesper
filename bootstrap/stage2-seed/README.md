@@ -28,12 +28,16 @@ The task runs the same chain under the pinned Wasmtime CLI and replaces
 
 ## Seed heap
 
-A compiler's own heap is fixed when it is built. A seed built by a 4 GiB
-compiler can use only 4 GiB, and stage A on main needs about 3.9 GiB, so
-source growth made the seed run out of memory: Stage 2 reports that as a
-bare `unreachable` trap (#4612). Build the seed with
-`VESPER_STAGE2_HEAP_PAGES=262144` (a 64-bit heap, as `//:stage2_compiler`
-uses) so stage A has room.
+A compiler's own heap is fixed when it is built. A seed built with the default
+heap (65,535 pages, just under 4 GiB) can use only 4 GiB, and that is a limit
+on what it can compile: Stage 2 reports a failed grow as a bare `unreachable`
+trap (#4612), and a seed that is a few commits old can also trap on sources
+that today's compiler builds (#7082). So every stage of the chain, the gate's
+(`Compiler::next`) and `refresh-seed`'s alike, is built with
+`VESPER_STAGE2_HEAP_PAGES=262144`, a 64-bit heap as `//:stage2_compiler` uses.
+A seed refreshed by either has that heap; until one is committed, the
+committed seed is the narrow one and the gate takes the longer path
+(A builds B, B builds C).
 
 ## Profile the native shipping build
 

@@ -106,7 +106,7 @@ fn stage2_native_objects() {
     with_large_stack(|| {
         let dir = fresh("native-objects");
         // The native compiler package exceeds the normal bootstrap heap.
-        let wide = seed().next_wide(&dir, "stage2_wide.wasm", "wide Stage 2 (built by the seed)");
+        let wide = seed().next(&dir, "stage2_wide.wasm", "wide Stage 2 (built by the seed)");
         let native = native_object::check_stage2_native_object(&wide, &dir);
         native_corpus::check_native_corpus(&native, &dir);
         native_hosted_storage::check_hosted_fixtures(&native, &dir);
