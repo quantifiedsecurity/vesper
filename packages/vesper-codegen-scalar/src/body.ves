@@ -386,6 +386,30 @@ const FILL_LABEL: Str = "Fill";
 const SEQ_FILL_RANGE: u64 = 72;
 // `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
 pub const SEQ_VECTOR: u64 = 76;
+// `try_atomic_load`, `try_atomic_load_u32` and `try_atomic_load_u64` of a
+// slice or sequence (`SeqOp::AtomicLoad`, `atomic_seq_target`): the form,
+// whether the receiver is a `ChunkSeq`, the access width in bytes (0 for an
+// element-typed access), its bits and whether the element is signed, the
+// element's stride, then the `Option` words of the result.
+const SEQ_ATOMIC_LOAD: u64 = 77;
+// `try_atomic_store` and its `_u32` and `_u64` forms (`SeqOp::AtomicStore`):
+// `SEQ_ATOMIC_LOAD`'s words without the sign, and no `Option` (the result is
+// whether the store happened).
+const SEQ_ATOMIC_STORE: u64 = 78;
+const ATOMIC_LOAD_LABEL: Str = "AtomicLoad { width: ";
+const ATOMIC_STORE_LABEL: Str = "AtomicStore { width: ";
+const ATOMIC_ELEMENT_LABEL: Str = "None }";
+const ATOMIC_QUARTER_LABEL: Str = "Some(4) }";
+const ATOMIC_WORD_LABEL: Str = "Some(8) }";
+// The operands of an atomic load (the receiver, the index and the memory
+// order) and of an atomic store (the same with the value before the order).
+const ATOMIC_LOAD_OPERANDS: u64 = 3;
+const ATOMIC_STORE_OPERANDS: u64 = 4;
+// The width word of an access typed by the sequence's elements.
+const ATOMIC_ELEMENT_WIDTH: u64 = 0;
+// The labels `body_atomic_width` tells apart: `None`, `Some(4)`, `Some(8)`.
+const ATOMIC_WIDTH_FORMS: u64 = 3;
+const BITS_PER_BYTE: u64 = 8;
 const FILL_RANGE_LABEL: Str = "FillRange { total: false }";
 const TRY_FILL_RANGE_LABEL: Str = "FillRange { total: true }";
 // `fill`'s range operands: the receiver, `lo`, `hi` and the value.
@@ -6074,6 +6098,23 @@ impl Gen {
                 }
             }
         }
+        let atomic_load = self.ctx.names.has_prefix(label, in ATOMIC_LOAD_LABEL.as_bytes());
+        let atomic_store = self.ctx.names.has_prefix(label, in ATOMIC_STORE_LABEL.as_bytes());
+        if (slice || chunk)
+            && ((atomic_load && n == ATOMIC_LOAD_OPERANDS)
+                || (atomic_store && n == ATOMIC_STORE_OPERANDS))
+        {
+            return self.body_seq_atomic(
+                in h,
+                i,
+                label,
+                kept,
+                chunk,
+                receiver,
+                atomic_store,
+                inout extra
+            );
+        }
         if n == SUB_SLICE_OPERANDS
             && text
             && self.ctx.names.spells(label, in SUB_SLICE_LABEL.as_bytes())
@@ -6985,6 +7026,102 @@ impl Gen {
         }
         let ops_s = self.ops;
         self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
+    }
+
+    // The width word of `atomic_seq_target`'s access spelled by `label`
+    // (`AtomicLoad { width: .. }` or `AtomicStore { width: .. }`):
+    // `ATOMIC_ELEMENT_WIDTH` for `None`, else its bytes. `NONE64` for
+    // another label.
+    fn body_atomic_width(in self, label: u32, store: bool) -> u64 {
+        let head = if store {
+            ATOMIC_STORE_LABEL
+        } else {
+            ATOMIC_LOAD_LABEL
+        };
+        for form in 0..ATOMIC_WIDTH_FORMS {
+            let tail = if form == 0 {
+                ATOMIC_ELEMENT_LABEL
+            } else if form == 1 {
+                ATOMIC_QUARTER_LABEL
+            } else {
+                ATOMIC_WORD_LABEL
+            };
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.extend(in head.as_bytes());
+            text.extend(in tail.as_bytes());
+            if self.ctx.names.spells(label, in text.as_slice()) {
+                return if form == 0 {
+                    ATOMIC_ELEMENT_WIDTH
+                } else if form == 1 {
+                    WIDE_QUARTER
+                } else {
+                    WIDE_WORD
+                };
+            }
+        }
+        NONE64
+    }
+
+    // `byte_seq_op`'s atomic access of a slice or sequence (`SeqOp::AtomicLoad`
+    // and `AtomicStore`, `atomic_seq_target`): `SEQ_ATOMIC_LOAD` or
+    // `SEQ_ATOMIC_STORE`, its receiver kind, width, bits (and sign for a
+    // load) and stride, then a load's `Option` words. A fixed-width access
+    // addresses bytes; an element-typed one addresses a single-word integer
+    // element.
+    fn body_seq_atomic(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        label: u32,
+        kept: u64,
+        chunk: bool,
+        receiver: u32,
+        store: bool,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let width = self.body_atomic_width(label, store);
+        if width == NONE64 || (store && kept != 0) {
+            return false;
+        }
+        let k = self.ctx.world.k;
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        let mut bits = wrapping_mul(width, BITS_PER_BYTE);
+        let mut signed: u64 = 0;
+        let mut stride = STRIDE_BYTE;
+        let mut payload = if width == WIDE_QUARTER {
+            k.u32_
+        } else {
+            k.u64_
+        };
+        if width == ATOMIC_ELEMENT_WIDTH {
+            let kind = self.kind_of(elem);
+            let (elem_stride, _) = self.body_elem(receiver);
+            if kind == 0 || kind_bits(kind) == WIDE_BITS || elem_stride == 0 {
+                return false;
+            }
+            bits = kind_bits(kind);
+            signed = if kind_unsigned(kind) { 0 } else { 1 };
+            stride = elem_stride;
+            payload = self.ctx.types.node(elem).name;
+        }
+        extra.push(
+            if store {
+                SEQ_ATOMIC_STORE
+            } else {
+                SEQ_ATOMIC_LOAD
+            }
+        );
+        extra.push(if chunk { 1 } else { 0 });
+        extra.push(width);
+        extra.push(bits);
+        if !store {
+            extra.push(signed);
+        }
+        extra.push(stride);
+        if store {
+            return true;
+        }
+        self.body_option(in h, i, payload, inout extra)
     }
 
     // An `Op::Seq` refusal's detail (refusals.ves `SEQ_WHY_*`): its

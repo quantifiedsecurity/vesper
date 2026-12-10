@@ -61,10 +61,11 @@ use @vesper/cranelift::{
     call_conv_default, declare_function, ext_none, ext_sext, ext_uext, linkage_import,
     linkage_local, module_freestanding, sig_new, sig_param, sig_return, sig_param_ext,
     sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect, SigRef, FuncRef, ins_jump0,
-    ins_trapz, ins_isub, ins_binary_imm, ins_isplit, ins_ishl_imm, ins_ushr_imm, ins_sshr_imm,
-    vals2, ins_bswap, ins_rotl, ins_rotr, Data, data_align, data_define, data_func_addr, data_new,
-    declare_data, define_data, append_block_params_for_function_params, block_param, builder_new,
-    define_function, linkage_preemptible, seal_all_blocks
+    ins_atomic_load, ins_atomic_store, ins_trapz, ins_isub, ins_binary_imm, ins_isplit,
+    ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, Data,
+    data_align, data_define, data_func_addr, data_new, declare_data, define_data,
+    append_block_params_for_function_params, block_param, builder_new, define_function,
+    linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
@@ -461,6 +462,13 @@ const SEQ_WIDE: u64 = 46;
 // A fixed-width integer write (`write_u64_be` and kin): `SEQ_WIDE`'s
 // words, then a checked write's raise; the value is the third operand.
 const SEQ_WIDE_WRITE: u64 = 56;
+// A sequence's atomic load or store (`SeqOp::AtomicLoad` and `AtomicStore`):
+// the receiver kind, access width (0 when typed by the elements), bits and
+// stride (and, for a load, the element's sign before the stride).
+const SEQ_ATOMIC_LOAD: u64 = 77;
+const SEQ_ATOMIC_STORE: u64 = 78;
+// The width word of an access typed by the sequence's elements.
+const ATOMIC_ELEMENT_WIDTH: u64 = 0;
 // `find_byte` or `find_either` of a byte slice or sequence (#2653): the
 // form, whether the receiver is a `ChunkSeq`, whether `find_either`, then
 // the `Option` words.
@@ -645,6 +653,8 @@ const INST_ATOMIC: u64 = 136;
 const ATOMIC_BITS_8: u64 = 8;
 const ATOMIC_BITS_16: u64 = 16;
 const ATOMIC_BITS_32: u64 = 32;
+const ATOMIC_BITS_64: u64 = 64;
+const BITS_PER_BYTE: u64 = 8;
 // The offset of the element in a cell's sequence header `{len, cap, data}`
 // and of the header in the receiver (`atomic_call`'s two loads).
 const ATOMIC_HEADER_DATA: i32 = 16;
@@ -4800,6 +4810,12 @@ impl Body {
         if form == SEQ_WIDE_WRITE {
             return self.seq_wide_write(inout b, inout m, inout w, x, y, z, hoisted);
         }
+        if form == SEQ_ATOMIC_LOAD {
+            return self.seq_atomic_load(inout b, inout m, inout w, x, y, dest);
+        }
+        if form == SEQ_ATOMIC_STORE {
+            return self.seq_atomic_store(inout b, inout w, x, y, z);
+        }
         if form == SEQ_FINISH_EMPTY {
             let index = w.next();
             let size = w.next();
@@ -5289,6 +5305,114 @@ impl Body {
         ins_brif0(inout b, valid, yes, done);
         switch_to_block(inout b, yes);
         wide_store(inout b, addr, value, bytes, big);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_jump(inout b, done, in none.as_slice());
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `atomic_seq_target`: the view, whether `at` names an access that fits
+    // and is aligned, and its address. A fixed-width access is checked with
+    // `seq_fits` and addresses bytes; an element-typed one checks `at`
+    // against the length, addresses by the stride and, for elements wider
+    // than a byte, checks their alignment.
+    fn seq_atomic_target(
+        inout self,
+        inout b: Builder,
+        inout w: Words,
+        x: Value,
+        at: Value,
+        chunk: bool,
+        width: u64,
+        bits: u64
+    ) -> (Value, Value, u64) eff [Ffi[Cranelift]] {
+        let (handle, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let align = if width == ATOMIC_ELEMENT_WIDTH {
+            bits / BITS_PER_BYTE
+        } else {
+            width
+        };
+        let mut valid = Value { id: invalid() };
+        if width == ATOMIC_ELEMENT_WIDTH {
+            valid = ins_icmp(inout b, cc_ult(), at, len);
+        } else {
+            let span = ins_iconst(inout b, ty_i64(), wrapping_i64(width));
+            let below = ins_icmp(inout b, cc_ule(), at, len);
+            let room = ins_isub(inout b, len, at);
+            let fits = ins_icmp(inout b, cc_ule(), span, room);
+            valid = ins_band(inout b, below, fits);
+        }
+        let stride = w.next();
+        let addr = self.seq_elem_addr(inout b, handle, start, at, stride);
+        if align > 1 {
+            let rem = ins_band_imm(inout b, addr, wrapping_i64(wrapping_sub(align, 1)));
+            let aligned = ins_icmp_imm(inout b, cc_eq(), rem, 0);
+            valid = ins_band(inout b, valid, aligned);
+        }
+        (valid, addr, stride)
+    }
+
+    // `SeqOp::AtomicLoad`: the loaded element (widened to a word by its
+    // sign) as the `Some` payload of the result, `None` when `atomic_seq_target`
+    // finds the access invalid.
+    fn seq_atomic_load(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        dest: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let width = w.next();
+        let bits = w.next();
+        let signed = w.next() != 0;
+        let (valid, addr, _) = self.seq_atomic_target(inout b, inout w, x, y, chunk, width, bits);
+        let o = self.option_open(inout b, in m, inout w, dest, valid);
+        if is_invalid(o.r#out) {
+            return o.r#out;
+        }
+        let cell = atomic_cell_ty(bits);
+        let mut value = ins_atomic_load(inout b, cell, mem_trusted(), addr);
+        if bits != ATOMIC_BITS_64 {
+            value = if signed {
+                ins_sextend(inout b, ty_i64(), value)
+            } else {
+                ins_uextend(inout b, ty_i64(), value)
+            };
+        }
+        self.option_close(inout b, inout w, in o, value)
+    }
+
+    // `SeqOp::AtomicStore`: the value reduced to the access width and
+    // stored on a branch, the result whether the access was valid.
+    fn seq_atomic_store(
+        inout self,
+        inout b: Builder,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        value: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let width = w.next();
+        let bits = w.next();
+        let (valid, addr, _) = self.seq_atomic_target(inout b, inout w, x, y, chunk, width, bits);
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        let stored = if bits == ATOMIC_BITS_64 {
+            value
+        } else {
+            ins_ireduce(inout b, atomic_cell_ty(bits), value)
+        };
+        ins_atomic_store(inout b, mem_trusted(), stored, addr);
         let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, done, in none.as_slice());
         switch_to_block(inout b, done);
