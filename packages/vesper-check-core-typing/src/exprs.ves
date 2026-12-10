@@ -42,7 +42,7 @@ use self::methods::{
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
 use self::report::{
-    ANNOTATION_CLOSURE, ANNOTATION_LET, annotation_site, bound_error, ctor_word, error,
+    ANNOTATION_CLOSURE, ANNOTATION_LET, RESULT_NAME, annotation_site, bound_error, ctor_word, error,
     escape_error, fail, literal_range, mismatch, reported
 };
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
@@ -175,7 +175,6 @@ const CLOSURE_NAME: Str = "<closure>";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 const RUNTIME_ERROR: Str = "RuntimeError";
 const OPTION_NAME: Str = "Option";
-const RESULT_NAME: Str = "Result";
 const HANDLER_ROW_SHIFT: u64 = 32;
 
 // The array method `arrays::lower_world` rewrites to its length.
@@ -2078,6 +2077,8 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
             } else {
                 ck.skip = true;
             }
+        } else {
+            jump_loans(inout ck, JUMP_CONTINUE, ex);
         }
         named(inout ck, ck.ctx.world.k.never)
     } else {
@@ -5407,9 +5408,6 @@ fn option_try_rewrite_is_clean(inout ck: Ck, result: u32) -> bool {
     if result == hole || result == NONE32 {
         return false;
     }
-    if ck.inout_loans != 0 {
-        return false;
-    }
     true
 }
 
@@ -5599,6 +5597,25 @@ fn len_of(in text: Str) -> u64 {
 // `Checker::return_expr` inside the function frame: the value is checked
 // against the declared result, and an inferred result joins every early
 // return. The expression itself is `Never`.
+// `Checker::jump_loans`: a `return`, `break` or `continue` out of an argument
+// list would leave an exclusive loan open.
+fn jump_loans(inout ck: Ck, jump: u8, ex: Ex) {
+    if ck.inout_loans == 0 {
+        return;
+    }
+    if jump == JUMP_RETURN {
+        error(inout ck, "E0402 'return' crosses an active inout argument loan", ex.start, ex.end);
+    } else if jump == JUMP_BREAK {
+        error(inout ck, "E0402 'break' crosses an active inout argument loan", ex.start, ex.end);
+    } else {
+        error(inout ck, "E0402 'continue' crosses an active inout argument loan", ex.start, ex.end);
+    }
+}
+
+const JUMP_RETURN: u8 = 0;
+const JUMP_BREAK: u8 = 1;
+const JUMP_CONTINUE: u8 = 2;
+
 fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     // A clause or region block between the `return` and its function.
@@ -5651,6 +5668,7 @@ fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
             constrain_literals(inout ck, ex.x, expected);
         }
     }
+    jump_loans(inout ck, JUMP_RETURN, ex);
     let previous = ck.returned;
     ck.returned = if previous == NONE32 {
         actual
@@ -6452,6 +6470,7 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     if outer.expected != hole {
         expect_type(inout ck, outer.expected, actual, ex.start, ex.end);
     }
+    jump_loans(inout ck, JUMP_BREAK, ex);
     if ex.y != 0 {
         ck.loop_values.push(ex.x);
     }

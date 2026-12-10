@@ -8334,13 +8334,114 @@ fn wrong(n: u64) -> Result[u64, u64] {
 "##,
         false,
     ),
+    (
+        r##"// `break`, `continue` and `return` inside the arguments of a call that holds
+// an `inout` loan: E0402 each, as in Rust.
+fn put(inout acc: ChunkSeq[u64], x: u64) {
+    acc.push(x);
+}
+
+fn jumps(in v: Slice[u64]) -> u64 {
+    let mut acc = ChunkSeq::new[u64]();
+    for i in 0..v.len() {
+        put(inout acc, if i == 0 { break } else { i });
+        put(inout acc, if i == 1 { continue } else { i });
+    }
+    put(inout acc, if v.len() == 0 { return 0 } else { 1 });
+    acc.len()
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` inside a bounded generic function and its instances (Pact pass 2).
+copy struct Point {
+    x: i64,
+    y: i64
+}
+
+impl Ord for Point {}
+
+fn first(in v: Slice[i64]) -> Option[i64] {
+    v.try_get(0)
+}
+
+fn parse(in v: Slice[i64], at: u64) -> Result[i64, u64] {
+    match v.try_get(at) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(at),
+    }
+}
+
+fn larger[T: mod copy](in a: T, in b: T, in v: Slice[i64]) -> Option[T] where T: Ord {
+    let x = first(in v)?;
+    match a.cmp(b) {
+        Less => Option::Some(b),
+        _ => Option::Some(a)
+    }
+}
+
+fn parsed[T: mod copy](in a: T, in b: T, in v: Slice[i64]) -> Result[T, u64] where T: Ord {
+    let x = parse(in v, 0)?;
+    match a.cmp(b) {
+        Less => Result::Ok(b),
+        _ => Result::Ok(a)
+    }
+}
+
+fn use_it(in v: Slice[i64]) -> Option[Point] {
+    larger(Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, in v)
+}
+
+fn use_parsed(in v: Slice[i64]) -> Result[Point, u64] {
+    parsed(Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, in v)
+}
+"##,
+        true,
+    ),
+    (
+        include_str!("fixtures/option_try/question_mark_errors.ves"),
+        false,
+    ),
+    (
+        include_str!("fixtures/option_try/question_marks_over_loans_rejected.ves"),
+        false,
+    ),
+    (
+        include_str!("fixtures/option_try/question_marks_over_loans.ves"),
+        true,
+    ),
+    (
+        r##"fn first(in v: Slice[u64]) -> Option[u64] {
+    v.try_get(0)
+}
+
+fn wrong(in v: Slice[u64]) -> u64 {
+    first(in v)?
+}
+"##,
+        false,
+    ),
+    (
+        r##"fn first(in v: Slice[u64]) -> Option[u64] {
+    v.try_get(0)
+}
+
+fn mismatch(in v: Slice[u64]) -> Option[u64] {
+    let a = first(in v)?;
+    let b: bool = a;
+    Option::Some(a)
+}
+"##,
+        false,
+    ),
 ];
 
 /// How many of `TRY_SOURCES` the chain must certify.
-const MIN_TRY_CERTIFIED: usize = 7;
+const MIN_TRY_CERTIFIED: usize = 9;
 
 /// How many of `TRY_SOURCES` answer with Rust's exact rows.
-const MIN_TRY_MATCHED: usize = 5;
+const MIN_TRY_MATCHED: usize = 10;
 
 #[test]
 fn early_returning_question_marks_match_rust_or_decline() {
