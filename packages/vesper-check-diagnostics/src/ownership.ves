@@ -11,7 +11,7 @@
 use @vesper/check-core-typing::exprs::{
     Arg, Ck, Ex, LET_VIEW_BLOCK_END, LET_VIEW_LET_END, LET_VIEW_NAME, LET_VIEW_PAT_END,
     LET_VIEW_PAT_START, LET_VIEW_PLACE, LET_VIEW_WIDTH, answered_diagnostic, answered_function,
-    ex_site, fn_index, place_of
+    ex_site, field_path, fn_index, place_of
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::methods::{
@@ -37,6 +37,16 @@ use self::linear::{
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+
+// Rust's cap on the causes it remembers for one binding (`MAX_MOVE_CAUSES`).
+const MAX_MOVE_CAUSES: u64 = 4;
+
+// The words of one entry of `Ck.extra_move_causes`: the use's start and end,
+// then a cause's start and end.
+pub const MOVE_CAUSE_WIDTH: u64 = 4;
+
+// The byte between a binding and a field in the text of a place (`b.f`).
+const PLACE_SEPARATOR: u8 = 46;
 
 // The byte between a vtable stub's trait and method names (`vtable$Trait$method`).
 const VTABLE_SEPARATOR: u8 = 36;
@@ -2049,11 +2059,109 @@ fn borrowed_move_finding(at: Ex, root: u32, binding_start: u64, binding_end: u64
     }
 }
 
-// The straight-line use after a move (E0303), when that is all the move
-// conflicts with: the first move of the binding at `e`'s site, then every
-// later use of it, in one run of the function (no branch, loop, closure or
-// handler separates them). Pushes one finding per later use, ordered by
-// position, and answers whether it did (or already had for this site).
+// The place a use of a binding names: the name `u` widened through the field
+// projections around it. NONE32 when the use is an element, a write target
+// or the call of a function field, which are not modelled. A method called
+// on a place does not widen it: the place is the receiver.
+fn use_place(inout ck: Ck, in callees: ChunkSeq[u8], u: u32) -> u32 {
+    let mut at = u;
+    for guard in 0..ck.exs.len() {
+        let mut parent = NONE32;
+        for i in 0..ck.exs.len() {
+            let ex = ck.ex(wrapping_u32(i));
+            if ex.x == at
+                && (ex.kind == E_FIELD
+                    || ex.kind == E_INDEX
+                    || ex.kind == E_ASSIGN
+                    || ex.kind == E_ARRAY_WRITE)
+            {
+                if parent != NONE32 {
+                    return NONE32;
+                }
+                parent = wrapping_u32(i);
+            }
+        }
+        if parent == NONE32 {
+            return at;
+        }
+        let up = ck.ex(parent);
+        if up.kind != E_FIELD {
+            return NONE32;
+        }
+        if marked(in callees, parent) {
+            let receiver = ex_type(in ck, at);
+            if receiver == NONE32 {
+                return NONE32;
+            }
+            let mut step: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            step.push(up.y);
+            if field_path(inout ck, receiver, in step) != NONE32 {
+                return NONE32;
+            }
+            return at;
+        }
+        at = parent;
+    }
+    NONE32
+}
+
+// The name of the place `path` of the binding `root`, spelled as Rust prints
+// it (`root.a.b`).
+fn place_name(inout ck: Ck, root: u32, in path: ChunkSeq[u32]) -> u32 {
+    if path.len() == 0 {
+        return root;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ck.ctx.names.write(root, inout text);
+    for i in 0..path.len() {
+        text.push(PLACE_SEPARATOR);
+        ck.ctx.names.write(u32_at(in path, i), inout text);
+    }
+    ck.ctx.names.intern(in text.as_slice())
+}
+
+// Whether the move `moved` and the later use `use_ex` are not one straight
+// run of the function: in two branches of one construct, in two arguments of
+// one call, or separated by a construct that merges or repeats executions.
+fn pair_blocked(in ck: Ck, scope: u64, moved: Ex, use_ex: Ex) -> bool {
+    if exclusive(in ck, moved, use_ex) {
+        return true;
+    }
+    for i in 0..ck.exs.len() {
+        let around = ck.ex(wrapping_u32(i));
+        // Generated code starting before the function is not around it.
+        if around.start < scope {
+            continue;
+        }
+        // Two arguments of one call overlap (E0301 comes first).
+        if around.kind == E_CALL && within(moved, around) && within(use_ex, around) {
+            return true;
+        }
+        if !branching(around) {
+            continue;
+        }
+        // A construct around one of the two but not the other. The
+        // iterable of a `for` is evaluated once, before the loop.
+        let moved_in = within(moved, around) && !in_iterable(in ck, around, moved);
+        let used_in = within(use_ex, around) && !in_iterable(in ck, around, use_ex);
+        if moved_in != used_in {
+            return true;
+        }
+        if moved_in && around.kind != E_IF && around.kind != E_MATCH {
+            return true;
+        }
+    }
+    false
+}
+
+// The straight-line use after a move (E0303), when that is all the moves of
+// the binding at `e`'s site conflict with: every use of the binding or of a
+// place of it (`b.f`), in source order, in one run of the function (no
+// branch, loop, closure or handler separates a move from a use it overlaps).
+// A use overlaps a move when one place is a prefix of the other. Pushes one
+// finding per conflicting use, ordered by position, and answers whether the
+// moves are all accounted for (also when none conflicts, for places of
+// disjoint paths), or already were for this site.
 fn affine_findings(
     inout ck: Ck,
     in user: ChunkSeq[u8],
@@ -2067,7 +2175,8 @@ fn affine_findings(
     inout reported: ChunkSeq[u64]
 ) -> bool {
     let site = root_site(in ck, e);
-    if site == NONE64 || root == NONE32 || ck.ex(e).kind != E_NAME {
+    let first_kind = ck.ex(e).kind;
+    if site == NONE64 || root == NONE32 || (first_kind != E_NAME && first_kind != E_FIELD) {
         return false;
     }
     for i in 0..reported.len() {
@@ -2120,104 +2229,153 @@ fn affine_findings(
         }
         ordered.push(best);
     }
-    // The first move: a use not borrowed, or the call of a function value.
-    let mut first = NONE32;
+    // The place each use names, and whether any is a projection.
+    let mut places: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut projected = false;
     for k in 0..ordered.len() {
-        let u = match ordered.try_get(k) {
-            Option::Some(x) => x,
-            Option::None => continue,
-        };
-        if marked(in scrutinees, u) || place_operand(in ck, u) {
+        let u = u32_at(in ordered, k);
+        let place = use_place(inout ck, in callees, u);
+        if place == NONE32 || marked(in scrutinees, place) {
             return false;
         }
-        if first != NONE32 || marked(in borrowed, u) {
-            continue;
+        if place != u {
+            projected = true;
         }
-        if mode_at(inout ck, ex_type(in ck, u), ck.ex(u).start) == TyMode::Copy {
-            return false;
-        }
-        if marked(in callees, u) && lent_param(inout ck, in user, in spans, ck.ex(u).start, root) {
-            return false;
-        }
-        first = u;
+        places.push(place);
     }
-    if first == NONE32 {
+    if ordered.len() == 0 {
         return false;
     }
-    let moved = ck.ex(first);
-    let (scope, _) = function_at(in spans, moved.start);
+    if mode_at(inout ck, ex_type(in ck, u32_at(in ordered, 0)), ck.ex(e).start) == TyMode::Linear {
+        return false;
+    }
+    let (scope, _) = function_at(in spans, ck.ex(e).start);
     // A move out of a borrowed parameter is refused (E0305); Rust still
     // records the place as moved, but without a cause, so a later use is
     // E0303 with no "earlier ownership-taking use" label, and a later move
-    // is refused again.
-    let refused = borrowed_param(inout ck, in user, in spans, moved.start, root, true, false)
-        || arm_binder_borrowed(inout ck, in user, in spans, root, site, moved.start);
-    if move_blocked(inout ck, first, root, false, scope) {
+    // is refused again. Only whole parameters are modelled.
+    let refused = borrowed_param(inout ck, in user, in spans, ck.ex(e).start, root, true, false)
+        || arm_binder_borrowed(inout ck, in user, in spans, root, site, ck.ex(e).start);
+    if refused && projected {
         return false;
     }
     let (binding_start, binding_end) = binder_span(in ck, root, site);
     if binding_start == NONE64 {
         return false;
     }
+    // Every move (Rust records the failed ones as moved too) and the ones
+    // that become causes of a later conflict.
+    let mut moves: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut causes: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut later: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
-    if refused {
-        later.push(borrowed_move_finding(moved, root, binding_start, binding_end));
-    }
     for k in 0..ordered.len() {
-        let u = match ordered.try_get(k) {
-            Option::Some(x) => x,
-            Option::None => continue,
-        };
-        let use_ex = ck.ex(u);
-        if use_ex.start < moved.end {
+        let u = u32_at(in ordered, k);
+        let place = u32_at(in places, k);
+        let use_ex = ck.ex(place);
+        let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        place_of(in ck, place, inout path);
+        let is_borrowed = marked(in borrowed, place);
+        // A use that is not borrowed takes the place, unless it is `copy`.
+        let mut takes = false;
+        if !is_borrowed {
+            let copies = mode_at(inout ck, ex_type(in ck, place), use_ex.start) == TyMode::Copy;
+            if copies && path.len() == 0 && moves.len() == 0 {
+                return false;
+            }
+            takes = !copies;
+            if takes
+                && moves.len() == 0
+                && marked(in callees, place)
+                && lent_param(inout ck, in user, in spans, use_ex.start, root)
+            {
+                return false;
+            }
+        }
+        let mut hits: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for j in 0..moves.len() {
+            let m = u32_at(in moves, j);
+            let mut moved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            place_of(in ck, m, inout moved_path);
+            if paths_overlap(in moved_path, in path) {
+                hits.push(m);
+            }
+        }
+        if hits.len() == 0 {
+            if takes {
+                if move_blocked(inout ck, place, root, false, scope) {
+                    return false;
+                }
+                moves.push(place);
+                if refused {
+                    later.push(borrowed_move_finding(use_ex, root, binding_start, binding_end));
+                } else {
+                    if causes.len() >= MAX_MOVE_CAUSES {
+                        return false;
+                    }
+                    causes.push(place);
+                }
+            }
             continue;
         }
-        if exclusive(in ck, moved, use_ex) {
+        // The use conflicts with a place moved before it.
+        let mut cause = NONE32;
+        for j in 0..hits.len() {
+            let m = u32_at(in hits, j);
+            let moved = ck.ex(m);
+            if use_ex.start < moved.end || pair_blocked(in ck, scope, moved, use_ex) {
+                return false;
+            }
+        }
+        if !refused {
+            // Each cause the place overlaps is a label, in the order of the
+            // moves; the finding holds the first.
+            for j in 0..causes.len() {
+                let c = u32_at(in causes, j);
+                let mut cause_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                place_of(in ck, c, inout cause_path);
+                if !paths_overlap(in cause_path, in path) {
+                    continue;
+                }
+                if cause == NONE32 {
+                    cause = c;
+                } else {
+                    let further = ck.ex(c);
+                    ck.extra_move_causes.push(use_ex.start);
+                    ck.extra_move_causes.push(use_ex.end);
+                    ck.extra_move_causes.push(further.start);
+                    ck.extra_move_causes.push(further.end);
+                }
+            }
+            if cause == NONE32 {
+                return false;
+            }
+        } else if marked(in callees, place) {
             return false;
         }
-        if refused && marked(in callees, u) {
-            return false;
-        }
-        for i in 0..ck.exs.len() {
-            let around = ck.ex(wrapping_u32(i));
-            // Generated code starting before the function is not around it.
-            if around.start < scope {
-                continue;
-            }
-            // Two arguments of one call overlap (E0301 comes first).
-            if around.kind == E_CALL && within(moved, around) && within(use_ex, around) {
-                return false;
-            }
-            if !branching(around) {
-                continue;
-            }
-            // A construct around one of the two but not the other. The
-            // iterable of a `for` is evaluated once, before the loop.
-            let moved_in = within(moved, around) && !in_iterable(in ck, around, moved);
-            let used_in = within(use_ex, around) && !in_iterable(in ck, around, use_ex);
-            if moved_in != used_in {
-                return false;
-            }
-            if moved_in && around.kind != E_IF && around.kind != E_MATCH {
-                return false;
-            }
-        }
+        let moved_at = if cause == NONE32 {
+            use_ex
+        } else {
+            ck.ex(cause)
+        };
         later.push(FailUnwind {
             kind: FINDING_MOVED,
             effect: NONE32,
             start: use_ex.start,
             end: use_ex.end,
-            name: root,
+            name: place_name(inout ck, root, in path),
             binding_start: binding_start,
             binding_end: binding_end,
-            use_start: if refused { NONE64 } else { moved.start },
-            use_end: if refused { NONE64 } else { moved.end }
+            use_start: if refused { NONE64 } else { moved_at.start },
+            use_end: if refused { NONE64 } else { moved_at.end }
         });
-        if refused && !marked(in borrowed, u) {
-            later.push(borrowed_move_finding(use_ex, root, binding_start, binding_end));
+        if takes {
+            moves.push(place);
+            if refused {
+                later.push(borrowed_move_finding(use_ex, root, binding_start, binding_end));
+            }
         }
     }
-    if later.len() == 0 {
+    if moves.len() == 0 || (later.len() == 0 && !projected) {
         return false;
     }
     found.extend(in later.as_slice());

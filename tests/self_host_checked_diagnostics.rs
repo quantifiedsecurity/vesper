@@ -1768,8 +1768,10 @@ fn frozen_binding_guard_respects_owned_constructor_operands() {
             {binding} let packet = Packet::Value(payload); payload.bytes.len()
         }}"
     );
-    assert!(rust(&reused).unwrap().iter().any(|d| d.code == "E0303"));
-    assert_eq!(vesper_fields(&reused), Err("ownership-move".into()));
+    // The use is a place of the moved binding: the row names `payload.bytes`.
+    let rows = rust(&reused).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0303"));
+    assert_eq!(vesper(&reused), Answer::Rows(rows_of(&rows)));
 }
 
 #[test]
@@ -4321,7 +4323,7 @@ const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
              take(sink token);
              token.id
          }",
-        false,
+        true,
     ),
     // Moved in one branch, used after the branches.
     (
