@@ -10,16 +10,17 @@ use self::hir_json::{module_json_words};
 use @vesper/verify-source::boolean_contract::{prepare, Preparation};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
-    HostSession, host_session_new, dh_assembled, dh_front_begin, dh_has_vsys, dh_help, dh_open,
-    dh_parsed, dh_parsed_sugar, dh_print, dh_set_vsys, dh_step, dh_text, dh_write
+    HostSession, dh_close, host_session_new, dh_assembled, dh_front_begin, dh_has_vsys, dh_help,
+    dh_open, dh_parsed, dh_parsed_sugar, dh_print, dh_set_vsys, dh_step, dh_text, dh_write
 };
 use @vesper/driver::{
     Args, Options, args_new, args_push, parse, parsed_ok, parsed_help, parsed_script_help,
     command_code, cmd_none, cmd_check, cmd_build, cmd_emit, slot_input, slot_output, slot_format,
-    slot_target, slot_package, has, is, value_start, value_end, lib_mode, native_output,
+    slot_target, slot_package, slot_entry, has, is, value_start, value_end, lib_mode, native_output,
     package_checks, record, record_format as driver_record_format
 };
 use @vesper/driver::triple::{is_freestanding};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/env::{arg_count, arg_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path, replace_path};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
@@ -744,6 +745,83 @@ pub fn drive_front(
         ));
     }
     FrontEnd::FrontChecked(source, held)
+}
+
+// The entry `vesper build` requires; a package built for another entry is
+// the build's own refusal.
+const BUILD_ENTRY: Str = "main";
+// The targets whose package builds do not run through this check: a bare-metal
+// image, eBPF and a component are built whole by their own backends.
+const TARGET_BPF: Str = "bpf";
+const TARGET_WASI: Str = "wasm32-wasip2";
+
+// The whole-program check the Rust CLI runs before it builds a package
+// executable: `Some(exit code)` when the check reported errors (the same
+// diagnostics `vesper check` prints), `None` when the package is clean or
+// is not for this check (a library, another target, a package with `.vsys`
+// imports, a load error or a program Stage 2's checker declines: the build
+// answers those itself). Without it a program that `check` rejects, such as
+// an unhandled `Fail` in `main`, reached the native planner and was refused
+// there (#7112).
+pub fn check_package_build(
+    in args: Args
+) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let p = parse(in args);
+    if p.status != parsed_ok() {
+        return Option::None;
+    }
+    let o = p.options;
+    if o.command != cmd_build() || lib_mode(in o) || !is(in o, slot_entry(), in BUILD_ENTRY) {
+        return Option::None;
+    }
+    let target = value(in o, slot_target());
+    if is_freestanding(in target.as_slice())
+        || is(in o, slot_target(), in TARGET_BPF)
+        || is(in o, slot_target(), in TARGET_WASI)
+    {
+        return Option::None;
+    }
+    let input = value(in o, slot_input());
+    if !is_package(in input.as_slice()) {
+        return Option::None;
+    }
+    let mark = stage2_heap_mark();
+    let found = package_check_code(in o);
+    stage2_heap_reset(mark);
+    found
+}
+
+fn package_check_code(
+    in o: Options
+) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let rec = record(in o);
+    let mut s = host_session_new();
+    if !dh_open(inout s, in rec.as_slice()) {
+        return Option::None;
+    }
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    let loaded = load_input(inout s, in o, inout source, inout package);
+    if loaded != 0 {
+        dh_close(inout s);
+        return Option::Some(loaded);
+    }
+    if dh_has_vsys(in s) {
+        dh_close(inout s);
+        return Option::None;
+    }
+    let r = check(inout s);
+    if is_failure(r) {
+        dh_close(inout s);
+        return Option::None;
+    }
+    let mut found: Option[i64] = Option::None;
+    if r > 0 {
+        emit_diagnostics(in s);
+        found = Option::Some(count_error(r, in "semantic error(s)"));
+    }
+    dh_close(inout s);
+    found
 }
 
 // `vesper emit --emit interface` of the checked input. An explicit
