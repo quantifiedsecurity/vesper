@@ -1,0 +1,376 @@
+// The repaired view of a syntax-damaged document (#6625, slice 3b): what
+// `View::recovered` builds before the checker sees the text. The recovery
+// parse (@vesper/front's `parse_editor_tables`) gives the declarations,
+// sites and diagnostics of the damaged source; the repair
+// (@vesper/lsp-features' `lens_repair_bytes`) cuts each damaged function,
+// header or member and closes it, and names the regions it cut.
+use @vesper/front::{parse_editor_tables};
+use @vesper/lsp-features::{lens_repair_bytes};
+
+const WORD_BYTES: u64 = 8;
+const NONE64: u64 = 18446744073709551615;
+const NEWLINE: u8 = 10;
+const TAB: u8 = 9;
+const ZERO_DIGIT: u8 = 48;
+const NINE_DIGIT: u8 = 57;
+const DECIMAL: u64 = 10;
+const NO_LIMIT_OVERRIDE: u64 = 0;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u32 = 8;
+
+// The tables' header: the status word (0 when the recovery parse produced
+// them), the counts of declarations and sites, then the tree report's counts
+// of leaves, nodes and diagnostics.
+const TABLES_OK: u64 = 0;
+const HEADER_STATUS: u64 = 0;
+const HEADER_DECLARATIONS: u64 = 1;
+const HEADER_SITES: u64 = 2;
+const HEADER_LEAVES: u64 = 3;
+const HEADER_NODES: u64 = 4;
+const HEADER_DIAGNOSTICS: u64 = 5;
+const HEADER_WORDS: u64 = 6;
+const LEAF_WORDS: u64 = 4;
+const NODE_WORDS: u64 = 4;
+const DIAGNOSTIC_HEAD_WORDS: u64 = 4;
+// A diagnostic row: code, start, end, then the length of its text.
+const DIAGNOSTIC_START: u64 = 1;
+const DIAGNOSTIC_END: u64 = 2;
+const DIAGNOSTIC_TEXT_LEN: u64 = 3;
+const DECLARATION_WORDS: u64 = 12;
+const SITE_HEAD_WORDS: u64 = 4;
+// A site row: start, end, kind, owner; then the receiver root's words.
+const SITE_START: u64 = 0;
+const SITE_END: u64 = 1;
+const SITE_OWNER: u64 = 3;
+// A projection is a start and an end.
+const PROJECTION_WORDS: u64 = 2;
+// A diagnostic span in the repair input: start and end.
+const SPAN_WORDS: u64 = 2;
+const SITE_ROOT_ABSENT_WORDS: u64 = 1;
+const SITE_ROOT_HEAD_WORDS: u64 = 3;
+
+// A declaration's columns in the tables: kind, name span, span, header, body
+// and green spans, then its status.
+const DECL_KIND: u64 = 0;
+const DECL_NAME_START: u64 = 1;
+const DECL_NAME_END: u64 = 2;
+const DECL_START: u64 = 3;
+const DECL_END: u64 = 4;
+const DECL_STATUS: u64 = 11;
+
+// The recovery parse's declaration kinds, and the numbering the repair
+// reads (`DeclarationKind`).
+const TABLE_FUNCTION: u64 = 0;
+const TABLE_STRUCT: u64 = 1;
+const TABLE_ENUM: u64 = 2;
+const TABLE_EFFECT: u64 = 3;
+const TABLE_IMPL: u64 = 5;
+const REPAIR_OTHER: u64 = 0;
+const REPAIR_FUNCTION: u64 = 1;
+const REPAIR_IMPL: u64 = 2;
+const REPAIR_STRUCT: u64 = 3;
+const REPAIR_ENUM: u64 = 4;
+const REPAIR_EFFECT: u64 = 5;
+
+// `lens_limits()`: the analysis limits Lens's own views run under.
+const LENS_MAX_SOURCE_BYTES: u64 = 131072;
+const LENS_MAX_DIAGNOSTICS: u64 = 256;
+const LENS_MAX_DEPTH: u64 = 64;
+const REPAIR_ROUNDS: u64 = 1;
+
+// The editor profile's diagnostic budget (`AnalysisLimits::default()`): a
+// parse failure with more diagnostics is a resource refusal, not a recovery.
+const EDITOR_MAX_DIAGNOSTICS: u64 = 64;
+
+// The repair's dump: region rows `G`, the repaired text after `T`, or the
+// unavailable row `U`. The fields below are those after the row's tag: the
+// name, the kind, the declaration's span, the scope, the cut, the depth and
+// the damage's span.
+const ROW_REGION: u8 = 71;
+const ROW_TEXT: u8 = 84;
+const ROW_UNAVAILABLE: u8 = 85;
+// A row's tag and the tab after it.
+const ROW_TAG_BYTES: u64 = 2;
+const REGION_FIELDS: u64 = 10;
+const FIELD_NAME: u64 = 0;
+const FIELD_KIND: u64 = 1;
+const FIELD_DECLARATION_START: u64 = 2;
+const FIELD_DECLARATION_END: u64 = 3;
+const FIELD_SCOPE_START: u64 = 4;
+const FIELD_SCOPE_END: u64 = 5;
+const FIELD_CUT: u64 = 6;
+const FIELD_DEPTH: u64 = 7;
+const FIELD_DAMAGE_START: u64 = 8;
+const FIELD_DAMAGE_END: u64 = 9;
+const KIND_BODY: Str = "body";
+const KIND_HEADER: Str = "header";
+const KIND_MEMBER: Str = "member";
+const REGION_BODY: u64 = 0;
+const REGION_HEADER: u64 = 1;
+const REGION_MEMBER: u64 = 2;
+
+// The words of a region in the Lens view input: kind, declaration start,
+// scope start, scope end and cut.
+pub const REGION_WORDS: u64 = 5;
+// The words of a region in the request input: the name's length, depth,
+// declaration end and the damage's start and end.
+pub const EXTRA_WORDS: u64 = 5;
+
+// The repaired view: the regions' words of the view input, their words of the
+// request input and the names they follow with (concatenated), and the
+// repaired text.
+pub struct Repaired {
+    regions: ChunkSeq[u64],
+    extras: ChunkSeq[u64],
+    names: ChunkSeq[u8],
+    text: String
+}
+
+fn word_at(in rows: ChunkSeq[u64], i: u64) -> u64 {
+    rows.try_get(i).unwrap_or(0)
+}
+
+fn put_word(inout o: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for _ in 0..WORD_BYTES {
+        o.push(wrapping_u8(word & BYTE_MASK));
+        word = word >> BYTE_BITS;
+    }
+}
+
+fn repair_kind(table_kind: u64) -> u64 {
+    if table_kind == TABLE_FUNCTION {
+        REPAIR_FUNCTION
+    } else if table_kind == TABLE_STRUCT {
+        REPAIR_STRUCT
+    } else if table_kind == TABLE_ENUM {
+        REPAIR_ENUM
+    } else if table_kind == TABLE_EFFECT {
+        REPAIR_EFFECT
+    } else if table_kind == TABLE_IMPL {
+        REPAIR_IMPL
+    } else {
+        REPAIR_OTHER
+    }
+}
+
+// The input of `lens_repair_bytes` for the tables of `source`, or None when
+// the recovery parse produced none or the parse failure is a resource refusal.
+fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] {
+    if word_at(in rows, HEADER_STATUS) != TABLES_OK {
+        return Option::None;
+    }
+    let declarations = word_at(in rows, HEADER_DECLARATIONS);
+    let sites = word_at(in rows, HEADER_SITES);
+    let leaves = word_at(in rows, HEADER_LEAVES);
+    let nodes = word_at(in rows, HEADER_NODES);
+    let diagnostics = word_at(in rows, HEADER_DIAGNOSTICS);
+    if diagnostics > EDITOR_MAX_DIAGNOSTICS {
+        return Option::None;
+    }
+    let mut input = ChunkSeq::new[u8]();
+    // The diagnostics' spans come first in the tables, the declarations after.
+    let mut at = wrapping_add(
+        HEADER_WORDS,
+        wrapping_add(wrapping_mul(leaves, LEAF_WORDS), wrapping_mul(nodes, NODE_WORDS))
+    );
+    let mut spans = ChunkSeq::new[u64]();
+    for _ in 0..diagnostics {
+        spans.push(word_at(in rows, wrapping_add(at, DIAGNOSTIC_START)));
+        spans.push(word_at(in rows, wrapping_add(at, DIAGNOSTIC_END)));
+        at = wrapping_add(
+            at,
+            wrapping_add(
+                DIAGNOSTIC_HEAD_WORDS,
+                word_at(in rows, wrapping_add(at, DIAGNOSTIC_TEXT_LEN))
+            )
+        );
+    }
+    put_word(inout input, declarations);
+    for d in 0..declarations {
+        let base = wrapping_add(at, wrapping_mul(d, DECLARATION_WORDS));
+        put_word(inout input, repair_kind(word_at(in rows, wrapping_add(base, DECL_KIND))));
+        put_word(inout input, word_at(in rows, wrapping_add(base, DECL_STATUS)));
+        put_word(inout input, word_at(in rows, wrapping_add(base, DECL_START)));
+        put_word(inout input, word_at(in rows, wrapping_add(base, DECL_END)));
+        put_word(inout input, word_at(in rows, wrapping_add(base, DECL_NAME_START)));
+        put_word(inout input, word_at(in rows, wrapping_add(base, DECL_NAME_END)));
+    }
+    at = wrapping_add(at, wrapping_mul(declarations, DECLARATION_WORDS));
+    put_word(inout input, sites);
+    for _ in 0..sites {
+        // start, end, kind, owner; then the receiver root's words.
+        put_word(inout input, word_at(in rows, wrapping_add(at, SITE_OWNER)));
+        put_word(inout input, word_at(in rows, wrapping_add(at, SITE_START)));
+        put_word(inout input, word_at(in rows, wrapping_add(at, SITE_END)));
+        let root = word_at(in rows, wrapping_add(at, SITE_HEAD_WORDS));
+        if root == NONE64 {
+            at = wrapping_add(at, wrapping_add(SITE_HEAD_WORDS, SITE_ROOT_ABSENT_WORDS));
+        } else {
+            at = wrapping_add(
+                at,
+                wrapping_add(
+                    wrapping_add(SITE_HEAD_WORDS, SITE_ROOT_HEAD_WORDS),
+                    wrapping_mul(root, PROJECTION_WORDS)
+                )
+            );
+        }
+    }
+    put_word(inout input, diagnostics);
+    for i in 0..diagnostics {
+        put_word(inout input, word_at(in spans, wrapping_mul(i, SPAN_WORDS)));
+        put_word(inout input, word_at(in spans, wrapping_add(wrapping_mul(i, SPAN_WORDS), 1)));
+    }
+    put_word(inout input, LENS_MAX_SOURCE_BYTES);
+    put_word(inout input, LENS_MAX_DIAGNOSTICS);
+    put_word(inout input, LENS_MAX_DEPTH);
+    put_word(inout input, REPAIR_ROUNDS);
+    put_word(inout input, source.len());
+    input.extend(in source.as_bytes());
+    Option::Some(input)
+}
+
+// The decimal number at `from..to` of `dump`.
+fn number(in dump: Slice[u8], from: u64, to: u64) -> Option[u64] {
+    if from >= to {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in from..to {
+        let b = dump.try_get(i).unwrap_or(0);
+        if b < ZERO_DIGIT || b > NINE_DIGIT {
+            return Option::None;
+        }
+        value = wrapping_add(wrapping_mul(value, DECIMAL), widen_u64(wrapping_sub(b, ZERO_DIGIT)));
+    }
+    Option::Some(value)
+}
+
+fn is_text(in dump: Slice[u8], from: u64, to: u64, in expected: Str) -> bool {
+    let e = expected.as_bytes();
+    if wrapping_sub(to, from) != e.len() {
+        return false;
+    }
+    for i in 0..e.len() {
+        if dump.try_get(wrapping_add(from, i)) != e.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// One region row `G` (the line `from..to`) as the view input's words.
+fn region_row(
+    in dump: Slice[u8],
+    from: u64,
+    to: u64,
+    inout regions: ChunkSeq[u64],
+    inout extras: ChunkSeq[u64],
+    inout names: ChunkSeq[u8]
+) -> bool {
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut field_start = from;
+    for i in from..to {
+        if dump.try_get(i) == Option::Some(TAB) {
+            starts.push(field_start);
+            ends.push(i);
+            field_start = wrapping_add(i, 1);
+        }
+    }
+    starts.push(field_start);
+    ends.push(to);
+    if starts.len() != REGION_FIELDS {
+        return false;
+    }
+    let kind_from = word_at(in starts, FIELD_KIND);
+    let kind_to = word_at(in ends, FIELD_KIND);
+    let kind = if is_text(in dump, kind_from, kind_to, in KIND_BODY) {
+        REGION_BODY
+    } else if is_text(in dump, kind_from, kind_to, in KIND_HEADER) {
+        REGION_HEADER
+    } else if is_text(in dump, kind_from, kind_to, in KIND_MEMBER) {
+        REGION_MEMBER
+    } else {
+        return false;
+    };
+    regions.push(kind);
+    let fields = [FIELD_DECLARATION_START, FIELD_SCOPE_START, FIELD_SCOPE_END, FIELD_CUT];
+    for i in 0..fields.len() {
+        let field = fields[i];
+        match number(in dump, word_at(in starts, field), word_at(in ends, field)) {
+            Option::Some(v) => regions.push(v),
+            Option::None => return false,
+        }
+    }
+    let name_from = word_at(in starts, FIELD_NAME);
+    let name_to = word_at(in ends, FIELD_NAME);
+    extras.push(wrapping_sub(name_to, name_from));
+    names.extend(in dump[name_from..name_to]);
+    let more = [FIELD_DEPTH, FIELD_DECLARATION_END, FIELD_DAMAGE_START, FIELD_DAMAGE_END];
+    for i in 0..more.len() {
+        let field = more[i];
+        match number(in dump, word_at(in starts, field), word_at(in ends, field)) {
+            Option::Some(v) => extras.push(v),
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+// The repaired view of `source`: its regions and repaired text, or None when
+// the source has no repaired view (a damage the repair cannot cut, a repair
+// that does not parse) or the session cannot tell.
+pub fn repaired_view(in source: Str) -> Option[Repaired] {
+    let rows = parse_editor_tables(in source, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    let input = repair_input(in source, in rows)?;
+    let dump = lens_repair_bytes(in input.as_slice());
+    let bytes = dump.as_slice();
+    let mut regions = ChunkSeq::new[u64]();
+    let mut extras = ChunkSeq::new[u64]();
+    let mut names = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= bytes.len() {
+            return Option::None;
+        }
+        let tag = bytes.try_get(at).unwrap_or(0);
+        let mut stop = at;
+        loop {
+            if stop >= bytes.len() || bytes.try_get(stop) == Option::Some(NEWLINE) {
+                break;
+            }
+            stop = wrapping_add(stop, 1);
+        }
+        if tag == ROW_UNAVAILABLE {
+            return Option::None;
+        }
+        if tag == ROW_TEXT {
+            let text = match String::from_utf8(in bytes[wrapping_add(stop, 1)..bytes.len()]) {
+                Option::Some(t) => t,
+                Option::None => return Option::None,
+            };
+            return Option::Some(Repaired {
+                regions: regions,
+                extras: extras,
+                names: names,
+                text: text
+            });
+        }
+        if tag != ROW_REGION {
+            return Option::None;
+        }
+        // The row is `G`, a tab, then the fields.
+        if !region_row(
+            in bytes,
+            wrapping_add(at, ROW_TAG_BYTES),
+            stop,
+            inout regions,
+            inout extras,
+            inout names
+        ) {
+            return Option::None;
+        }
+        at = wrapping_add(stop, 1);
+    }
+}

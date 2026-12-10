@@ -24,7 +24,8 @@ use @vesper/serde::{Doc, Kind};
 use self::answer::{
     Answer, Found, analysis_unavailable, document_uri, find_document, invalid_params
 };
-use self::publish::{Standing, analyze};
+use self::publish::{Standing, analyze, parse_damaged};
+use self::recovery::{REGION_WORDS, repaired_view};
 
 // `unsigned`'s bound: a position's line and character are `u32`.
 const U32_MAX: u64 = 4294967295;
@@ -34,14 +35,19 @@ const BYTE_MASK: u64 = 255;
 const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
 const NO_DECLINE: u64 = 0;
+// The view input's empty counts after the regions: diagnostics, cursors,
+// binding and member queries, capability ceiling flag and entries.
+const NO_QUERY_WORDS: u64 = 6;
 const NULL_ROW: Str = "null";
 pub const OBLIGATIONS_NONE: u64 = 0;
 pub const OBLIGATIONS_TEXT: u64 = 1;
 pub const OBLIGATIONS_DECLINED: u64 = 2;
 
-// `View` statuses of the request layer's input (`view_setup`): the checker's
-// partial facts of a document with semantic errors (`View::semantic`), the
-// editor guard's refusal, and a checked snapshot's view.
+// `View` statuses of the request layer's input (`view_setup`): the Lens
+// profile checked the text cleanly (a repaired view), the checker's partial
+// facts of a document with semantic errors (`View::semantic`), the editor
+// guard's refusal, and a checked snapshot's view.
+const VIEW_CLEAN: u64 = 0;
 const VIEW_SEMANTIC: u64 = 1;
 const VIEW_GUARD: u64 = 4;
 const VIEW_CHECKED: u64 = 5;
@@ -169,6 +175,9 @@ pub fn read_position(
 fn request_input(
     in lens: EditorLens,
     status: u64,
+    in regions: ChunkSeq[u64],
+    in extras: ChunkSeq[u64],
+    in names: ChunkSeq[u8],
     in view_text: Slice[u8],
     in uri: Slice[u8],
     in text: Slice[u8],
@@ -178,9 +187,11 @@ fn request_input(
     let mut o = ChunkSeq::new[u8]();
     o.extend(in lens.prefix.as_slice());
     put_word(inout o, status);
-    // No regions, diagnostics, cursors, binding or member queries, no
-    // capability ceiling.
-    for _ in 0..7 {
+    // The repaired regions, then no diagnostics, cursors, binding or member
+    // queries, no capability ceiling.
+    put_word(inout o, regions.len() / REGION_WORDS);
+    put_words(inout o, in regions);
+    for _ in 0..NO_QUERY_WORDS {
         put_word(inout o, 0);
     }
     put_word(inout o, view_text.len());
@@ -191,6 +202,7 @@ fn request_input(
     put_index_limits(inout o);
     put_word(inout o, uri.len());
     put_word(inout o, text.len());
+    put_words(inout o, in extras);
     // The completion positions, the hover positions, the inlay ranges.
     if kind == KIND_COMPLETION {
         put_word(inout o, 1);
@@ -212,6 +224,7 @@ fn request_input(
     }
     o.extend(in uri);
     o.extend(in text);
+    o.extend(in names.as_slice());
     o
 }
 
@@ -319,6 +332,9 @@ fn lens_answer(
     let first = request_input(
         in empty,
         VIEW_GUARD,
+        in ChunkSeq::new[u64](),
+        in ChunkSeq::new[u64](),
+        in ChunkSeq::new[u8](),
         in "".as_bytes(),
         in uri,
         in bytes,
@@ -341,23 +357,66 @@ fn lens_answer(
     let mut count: u64 = 0;
     let mut fields = ChunkSeq::new[u8]();
     let standing = analyze(in text.as_str(), inout count, inout fields);
-    if standing != Standing::StChecked && standing != Standing::StRejected {
+    let mut view_text = match String::from_utf8(in bytes) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut regions = ChunkSeq::new[u64]();
+    let mut extras = ChunkSeq::new[u64]();
+    let mut names = ChunkSeq::new[u8]();
+    let mut checked = standing == Standing::StChecked;
+    let mut rejected = standing == Standing::StRejected;
+    let mut clean_view = false;
+    if standing == Standing::StUnknown {
+        // A syntax-damaged document: the repaired text and its regions, then
+        // the repaired text's own standing.
+        if !parse_damaged(in text.as_str()) {
+            return Answer::AnsDeclined;
+        }
+        let repaired = match repaired_view(in text.as_str()) {
+            Option::Some(r) => r,
+            Option::None => return Answer::AnsDeclined,
+        };
+        let mut again_count: u64 = 0;
+        let mut again_fields = ChunkSeq::new[u8]();
+        let inner = analyze(in repaired.text.as_str(), inout again_count, inout again_fields);
+        checked = inner == Standing::StChecked;
+        rejected = inner == Standing::StRejected;
+        clean_view = checked;
+        view_text = repaired.text;
+        regions = repaired.regions;
+        extras = repaired.extras;
+        names = repaired.names;
+    }
+    if !checked && !rejected {
         return Answer::AnsDeclined;
     }
     let mut code: u64 = NO_DECLINE;
-    let lowered = lower_source(in text.as_str());
-    let (lens, status) = if standing == Standing::StChecked {
-        match editor_lens_of(in text.as_str(), lowered.ast, inout code) {
-            Option::Some(l) => (l, VIEW_CHECKED),
+    let view_str = view_text.as_str();
+    let lowered = lower_source(in view_str);
+    let (lens, status) = if checked {
+        match editor_lens_of(in view_str, lowered.ast, inout code) {
+            Option::Some(l) => (l, if clean_view { VIEW_CLEAN } else { VIEW_CHECKED }),
             Option::None => return Answer::AnsDeclined,
         }
     } else {
-        match editor_lens_partial_of(in text.as_str(), lowered.ast, inout code) {
+        match editor_lens_partial_of(in view_str, lowered.ast, inout code) {
             Option::Some(l) => (l, VIEW_SEMANTIC),
             Option::None => return Answer::AnsDeclined,
         }
     };
-    let second = request_input(in lens, status, in bytes, in uri, in bytes, kind, in positions);
+    let second = request_input(
+        in lens,
+        status,
+        in regions,
+        in extras,
+        in names,
+        in view_str.as_bytes(),
+        in uri,
+        in bytes,
+        kind,
+        in positions
+    );
     let mut again = false;
     let more = lens_requests_bytes(in second.as_slice());
     answer_of(in more.as_slice(), kind, inout again, inout result)
@@ -480,6 +539,9 @@ pub fn obligation_text(
     let input = request_input(
         in lens,
         VIEW_CHECKED,
+        in ChunkSeq::new[u64](),
+        in ChunkSeq::new[u64](),
+        in ChunkSeq::new[u8](),
         in bytes,
         in uri,
         in bytes,

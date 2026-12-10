@@ -1459,6 +1459,54 @@ fn rejected_buffer_lens_matches_rust() {
     );
 }
 
+/// Syntax-damaged variants of the Lens documents: each body cut after an
+/// unfinished member access or call, a truncated document, and a damaged
+/// header or member beside a complete `main`.
+fn damaged_lens_documents() -> Vec<String> {
+    let mut documents = Vec::new();
+    let head = format!("{LENS_PREFIX}\nfn main() -> u64 eff [Storage] {{\n");
+    for body in LENS_BODIES {
+        let tail = format!("{body}}}\n");
+        documents.push(format!(
+            "{head}    let tx = open_txn(1);\n    let n = tx.\n    tx.commit()\n}}\n"
+        ));
+        documents.push(format!("{head}{body}    let q = open_txn(\n}}\n"));
+        documents.push(format!(
+            "{head}{tail}fn broken(a: u64, b: ) -> u64 {{ a }}\n"
+        ));
+        documents.push(format!("{head}{tail}struct Half {{ a: u64, b: }}\n"));
+        let whole = format!("{head}{tail}");
+        let cut = whole.len() * 2 / 3;
+        let at = (cut..whole.len())
+            .find(|i| whole.is_char_boundary(*i))
+            .unwrap_or(whole.len());
+        documents.push(whole[..at].to_string());
+    }
+    documents
+}
+
+/// The fewest completion and inlay results the damaged buffers must compare
+/// identical, so they stay answered.
+const MIN_DAMAGED_LENS_RESULTS: usize = 50;
+
+/// Completion and inlay hints over syntax-damaged buffers: the session
+/// repairs the buffer and runs the request layer over its regions, as
+/// `View::recovered` does.
+#[test]
+fn damaged_buffer_lens_matches_rust() {
+    let mut completion = Sweep::default();
+    let mut inlay = Sweep::default();
+    sweep_lens_documents(&damaged_lens_documents(), &mut completion, &mut inlay);
+    completion.report("damaged completion");
+    inlay.report("damaged inlay hints");
+    assert!(
+        completion.results >= MIN_DAMAGED_LENS_RESULTS && inlay.results >= MIN_DAMAGED_LENS_RESULTS,
+        "only {} completion and {} inlay results",
+        completion.results,
+        inlay.results
+    );
+}
+
 /// `textDocument/codeAction` answered by the session: the negotiation error,
 /// every parameter error, empty answers (a kind filter selecting nothing, or
 /// a document with no lint finding) and the error of a rejected buffer. A
