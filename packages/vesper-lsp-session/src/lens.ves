@@ -1,0 +1,439 @@
+// `textDocument/completion` and `textDocument/inlayHint` of the Rust-free
+// session (#6625, slice 6): the `completion` and `inlay_hints` arms of
+// `Session::request`, over @vesper/lsp-features' Lens request layer
+// (ownership.ves, `lens_requests_bytes`).
+//
+// The request layer reads one input of words and text: the checker's context
+// and its function and effect tables, the view's basis and its regions, the
+// queries and the text, then the requests of the document. A request whose
+// answer does not need the document's facts (an invalid position, or a
+// completion with no member receiver before the cursor) is answered over a
+// view of no module that the guard refused: if the answer says the view is
+// unavailable the facts are needed, and the session builds the input of the
+// document's checked view when the Vesper checker accepts it, else declines.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{EditorLens, editor_lens_empty, editor_lens_of};
+use @vesper/lsp::{NO_TOKEN};
+use @vesper/lsp::commands::{bounded_u64, get, kind_is};
+use @vesper/lsp-features::{lens_requests_bytes};
+use @vesper/serde::{Doc, Kind};
+use self::answer::{
+    Answer, Found, analysis_unavailable, document_uri, find_document, invalid_params
+};
+use self::publish::{Standing, analyze};
+
+// `unsigned`'s bound: a position's line and character are `u32`.
+const U32_MAX: u64 = 4294967295;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const NEWLINE: u8 = 10;
+const TAB: u8 = 9;
+const NO_DECLINE: u64 = 0;
+
+// `View` statuses of the request layer's input (`view_setup`): a checked
+// snapshot's view, and the editor guard's refusal.
+const VIEW_GUARD: u64 = 4;
+const VIEW_CHECKED: u64 = 5;
+
+// The kinds of request the request layer answers, and their row tags.
+const KIND_COMPLETION: u64 = 0;
+const KIND_INLAY: u64 = 1;
+const ROW_COMPLETION: u8 = 67;
+const ROW_INLAY: u8 = 73;
+
+// `vesper_span::Limits::default()` in field order, the limits of the
+// documents' line index.
+const INDEX_MAX_SOURCE_BYTES: u64 = 131072;
+const INDEX_MAX_LINES: u64 = 32769;
+const INDEX_MAX_METADATA_BYTES: u64 = 1048576;
+const INDEX_MAX_WORK: u64 = 2097152;
+const INDEX_MAX_EDITS: u64 = 256;
+const INDEX_MAX_OUTPUT_BYTES: u64 = 262144;
+const INDEX_MAX_DIAGNOSTICS: u64 = 256;
+const INDEX_MAX_LABELS: u64 = 1024;
+const INDEX_MAX_FIXES: u64 = 256;
+const INDEX_MAX_TEXT_BYTES: u64 = 131072;
+
+// What the answer to a request is built of: the lines of the request layer's
+// dump hold the answer after the poison row.
+const ERROR_OPEN: Str = "{\"error\":";
+// The request layer writes an absent error `data` as `null`; the server omits it.
+const NULL_DATA: Str = ",\"data\":null";
+const UNAVAILABLE_OPEN: Str = "{\"error\":{\"code\":-32003";
+// The unavailable error as the request layer writes it, `data` before `message`;
+// the server writes `message` first.
+const UNAVAILABLE_HEAD: Str = "{\"code\":-32003,\"data\":";
+const UNAVAILABLE_TAIL: Str = ",\"message\":\"Lens analysis is unavailable\"}";
+const UNAVAILABLE_MESSAGE: Str = "Lens analysis is unavailable";
+
+fn put_word(inout o: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for _ in 0..WORD_BYTES {
+        o.push(wrapping_u8(word & BYTE_MASK));
+        word = word >> BYTE_BITS;
+    }
+}
+
+fn put_words(inout o: ChunkSeq[u8], in words: ChunkSeq[u64]) {
+    for i in 0..words.len() {
+        put_word(inout o, words.try_get(i).unwrap_or(0));
+    }
+}
+
+fn starts_with(in text: Slice[u8], at: u64, in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if wrapping_add(at, p.len()) > text.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if text.try_get(wrapping_add(at, i)) != p.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `position(value)`: the line and character of the position at `p`, or false
+// with the error Rust refuses with written to `result`.
+fn read_position(
+    in doc: Doc,
+    in body: Slice[u8],
+    p: u64,
+    inout line: u64,
+    inout character: u64,
+    inout result: ChunkSeq[u8]
+) -> bool {
+    if !kind_is(in doc, p, Kind::Object) {
+        invalid_params(inout result, in "parameters must be an object".as_bytes());
+        return false;
+    }
+    let l = get(in doc, in body, p, in "line");
+    if l == NO_TOKEN {
+        invalid_params(inout result, in "missing line".as_bytes());
+        return false;
+    }
+    let line_value = match bounded_u64(in doc, in body, l, U32_MAX) {
+        Option::Some(v) => v,
+        Option::None => {
+            invalid_params(inout result, in "line must be a u32".as_bytes());
+            return false;
+        },
+    };
+    let c = get(in doc, in body, p, in "character");
+    if c == NO_TOKEN {
+        invalid_params(inout result, in "missing character".as_bytes());
+        return false;
+    }
+    let character_value = match bounded_u64(in doc, in body, c, U32_MAX) {
+        Option::Some(v) => v,
+        Option::None => {
+            invalid_params(inout result, in "character must be a u32".as_bytes());
+            return false;
+        },
+    };
+    line = line_value;
+    character = character_value;
+    true
+}
+
+// The input of the request layer for one request over the document `uri`
+// with text `text`, on the checker part `lens` and a view of `status`
+// (`view_text` is the text the facts were checked on).
+fn request_input(
+    in lens: EditorLens,
+    status: u64,
+    in view_text: Slice[u8],
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    kind: u64,
+    in positions: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    o.extend(in lens.prefix.as_slice());
+    put_word(inout o, status);
+    // No regions, diagnostics, cursors, binding or member queries, no
+    // capability ceiling.
+    for _ in 0..7 {
+        put_word(inout o, 0);
+    }
+    put_word(inout o, view_text.len());
+    put_word(inout o, lens.names.len());
+    put_word(inout o, 1);
+    o.extend(in view_text);
+    o.extend(in lens.names.as_slice());
+    put_word(inout o, INDEX_MAX_SOURCE_BYTES);
+    put_word(inout o, INDEX_MAX_LINES);
+    put_word(inout o, INDEX_MAX_METADATA_BYTES);
+    put_word(inout o, INDEX_MAX_WORK);
+    put_word(inout o, INDEX_MAX_EDITS);
+    put_word(inout o, INDEX_MAX_OUTPUT_BYTES);
+    put_word(inout o, INDEX_MAX_DIAGNOSTICS);
+    put_word(inout o, INDEX_MAX_LABELS);
+    put_word(inout o, INDEX_MAX_FIXES);
+    put_word(inout o, INDEX_MAX_TEXT_BYTES);
+    put_word(inout o, uri.len());
+    put_word(inout o, text.len());
+    // The completion positions, the hover positions (none), the inlay ranges.
+    if kind == KIND_COMPLETION {
+        put_word(inout o, 1);
+        put_words(inout o, in positions);
+    } else {
+        put_word(inout o, 0);
+    }
+    put_word(inout o, 0);
+    if kind == KIND_INLAY {
+        put_word(inout o, 1);
+        put_words(inout o, in positions);
+    } else {
+        put_word(inout o, 0);
+    }
+    o.extend(in uri);
+    o.extend(in text);
+    o
+}
+
+// The request row of the layer's `dump`: the bytes after the poison row's
+// line, the row's tag and its tab, up to the next newline.
+fn row_span(in dump: Slice[u8], tag: u8, inout start: u64, inout end: u64) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= dump.len() {
+            return false;
+        }
+        if dump.try_get(at) == Option::Some(NEWLINE) {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at = wrapping_add(at, 1);
+    if dump.try_get(at) != Option::Some(tag)
+        || dump.try_get(wrapping_add(at, 1)) != Option::Some(TAB)
+    {
+        return false;
+    }
+    let from = wrapping_add(at, 2);
+    let mut stop = from;
+    loop {
+        if stop >= dump.len() || dump.try_get(stop) == Option::Some(NEWLINE) {
+            break;
+        }
+        stop = wrapping_add(stop, 1);
+    }
+    start = from;
+    end = stop;
+    true
+}
+
+// The answer of the request layer's `dump` for the request `kind`: the result
+// or the error object it holds in `result`, a decline for a row it cannot
+// read, and `unavailable` set when the row is the "Lens analysis is
+// unavailable" error.
+fn answer_of(
+    in dump: Slice[u8],
+    kind: u64,
+    inout unavailable: bool,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let tag = if kind == KIND_COMPLETION {
+        ROW_COMPLETION
+    } else {
+        ROW_INLAY
+    };
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    if !row_span(in dump, tag, inout start, inout end) {
+        return Answer::AnsDeclined;
+    }
+    result.truncate(0);
+    if starts_with(in dump, start, in ERROR_OPEN) {
+        unavailable = starts_with(in dump, start, in UNAVAILABLE_OPEN);
+        let object_start = wrapping_add(start, ERROR_OPEN.len());
+        if unavailable {
+            let data_at = wrapping_add(object_start, UNAVAILABLE_HEAD.len());
+            let data_end = wrapping_sub(wrapping_sub(end, 1), UNAVAILABLE_TAIL.len());
+            if data_end < data_at {
+                return Answer::AnsDeclined;
+            }
+            return analysis_unavailable(
+                inout result,
+                in UNAVAILABLE_MESSAGE.as_bytes(),
+                in dump[data_at..data_end]
+            );
+        }
+        // The row is `{"error":` object `}`.
+        let mut at = object_start;
+        let stop = wrapping_sub(end, 1);
+        while at < stop {
+            if starts_with(in dump, at, in NULL_DATA) {
+                at = wrapping_add(at, NULL_DATA.len());
+            } else {
+                match dump.try_get(at) {
+                    Option::Some(b) => result.push(b),
+                    Option::None => return Answer::AnsDeclined,
+                }
+                at = wrapping_add(at, 1);
+            }
+        }
+        return Answer::AnsError;
+    }
+    result.extend(in dump[start..end]);
+    Answer::AnsResult
+}
+
+// The answer to `kind` over the document `found` of `docs` with the request's
+// positions (the position, or the range's four words).
+fn lens_answer(
+    in uri: Slice[u8],
+    in docs: Slice[u8],
+    found: Found,
+    kind: u64,
+    in positions: ChunkSeq[u64],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let bytes = docs[found.text_at..text_end];
+    let empty = editor_lens_empty();
+    let first = request_input(
+        in empty,
+        VIEW_GUARD,
+        in "".as_bytes(),
+        in uri,
+        in bytes,
+        kind,
+        in positions
+    );
+    let mut unavailable = false;
+    let rows = lens_requests_bytes(in first.as_slice());
+    let answered = answer_of(in rows.as_slice(), kind, inout unavailable, inout result);
+    if !unavailable {
+        return answered;
+    }
+    // The answer needs the document's facts: only a document the Vesper
+    // checker accepts has them.
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    if analyze(in text.as_str(), inout count, inout fields) != Standing::StChecked {
+        return Answer::AnsDeclined;
+    }
+    let mut code: u64 = NO_DECLINE;
+    let lowered = lower_source(in text.as_str());
+    let lens = match editor_lens_of(in text.as_str(), lowered.ast, inout code) {
+        Option::Some(l) => l,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let second = request_input(
+        in lens,
+        VIEW_CHECKED,
+        in bytes,
+        in uri,
+        in bytes,
+        kind,
+        in positions
+    );
+    let mut again = false;
+    let more = lens_requests_bytes(in second.as_slice());
+    answer_of(in more.as_slice(), kind, inout again, inout result)
+}
+
+// `textDocument/completion`.
+pub fn completion_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let p = get(in doc, in body, params, in "position");
+    if p == NO_TOKEN {
+        return invalid_params(inout result, in "missing position".as_bytes());
+    }
+    let mut line: u64 = 0;
+    let mut character: u64 = 0;
+    if !read_position(in doc, in body, p, inout line, inout character, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    let mut positions = ChunkSeq::new[u64]();
+    positions.push(line);
+    positions.push(character);
+    lens_answer(in uri.as_slice(), in docs, found, KIND_COMPLETION, in positions, inout result)
+}
+
+// `range(field(params, "range")?)`: the start and end positions (line and
+// character each) pushed to `positions`, or false with the error Rust refuses
+// with written to `result`.
+pub fn read_range(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    inout positions: ChunkSeq[u64],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let r = get(in doc, in body, params, in "range");
+    if r == NO_TOKEN {
+        invalid_params(inout result, in "missing range".as_bytes());
+        return false;
+    }
+    if !kind_is(in doc, r, Kind::Object) {
+        invalid_params(inout result, in "parameters must be an object".as_bytes());
+        return false;
+    }
+    let s = get(in doc, in body, r, in "start");
+    if s == NO_TOKEN {
+        invalid_params(inout result, in "missing start".as_bytes());
+        return false;
+    }
+    let mut line: u64 = 0;
+    let mut character: u64 = 0;
+    if !read_position(in doc, in body, s, inout line, inout character, inout result) {
+        return false;
+    }
+    positions.push(line);
+    positions.push(character);
+    let e = get(in doc, in body, r, in "end");
+    if e == NO_TOKEN {
+        invalid_params(inout result, in "missing end".as_bytes());
+        return false;
+    }
+    if !read_position(in doc, in body, e, inout line, inout character, inout result) {
+        return false;
+    }
+    positions.push(line);
+    positions.push(character);
+    true
+}
+
+// `textDocument/inlayHint`.
+pub fn inlay_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let mut positions = ChunkSeq::new[u64]();
+    if !read_range(in doc, in body, params, inout positions, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    lens_answer(in uri.as_slice(), in docs, found, KIND_INLAY, in positions, inout result)
+}

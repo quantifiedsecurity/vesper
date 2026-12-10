@@ -15,7 +15,7 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/front::Tokens;
 use @vesper/front::lex::{lex_with_limits, token_end};
 use @vesper/front::diag::{diags_new};
-use @vesper/span::{ByteSpan, Limits, Position, Range, line_table, offset, range};
+use @vesper/span::{ByteSpan, Limits, Position, Range, line_table, offset, range, span};
 use @vesper/span::Error as SpanError;
 use @vesper/span::Resource as SpanResource;
 use @vesper-std/arena::{idx_from_raw};
@@ -1225,4 +1225,51 @@ pub fn put_u(inout r#out: ChunkSeq[u8], n: u64) {
 
 pub fn put_raw(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
     put_bytes(inout r#out, in bytes);
+}
+
+fn selection_ok(v: ByteSpan) -> Result[ByteSpan, SpanError] {
+    Result::Ok(v)
+}
+
+fn selection_err(e: SpanError) -> Result[ByteSpan, SpanError] {
+    Result::Err(e)
+}
+
+// The outcomes of `selection_refusal`.
+pub const SELECTION_ACCEPTED: u64 = 0;
+pub const SELECTION_REFUSED: u64 = 1;
+pub const SELECTION_DECLINED: u64 = 2;
+
+// `index.span(selection)` over `src` with the line index of `limits`: the
+// refusal's `Display` text in `r#out`, or the range accepted, or a decline
+// when the text has no line table.
+pub fn selection_refusal(
+    in src: Slice[u8],
+    in limits: Limits,
+    start: Position,
+    end: Position,
+    inout r#out: ChunkSeq[u8]
+) -> u64 {
+    let text = match String::from_utf8(in src) {
+        Option::Some(v) => v,
+        Option::None => return SELECTION_DECLINED,
+    };
+    let lines = match try_lines(in text, in limits) {
+        Result::Ok(l) => l,
+        Result::Err(_) => return SELECTION_DECLINED,
+    };
+    let selection = Range { start: start, end: end };
+    let checked = handle Fail[SpanError] in {
+        selection_ok(span(in text, in lines.as_slice(), limits.max_work, selection))
+    } with {
+        return v => v,
+        raise(err, resume) => selection_err(err),
+    };
+    match checked {
+        Result::Ok(_) => SELECTION_ACCEPTED,
+        Result::Err(e) => {
+            put_span_error(inout r#out, e);
+            SELECTION_REFUSED
+        }
+    }
 }

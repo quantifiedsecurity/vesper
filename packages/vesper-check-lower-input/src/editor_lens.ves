@@ -1,0 +1,251 @@
+// What the editor's Lens view reads of a module the Vesper checker accepts
+// (`vesper lsp`'s completion and inlay hints, #6625 slice 6): the checker's
+// context and the function and effect tables the walker resolves calls
+// against, in the byte layout of @vesper/lsp-features' `lens_view` input up
+// to the capability flags of the effects.
+//
+// The layout (every word little-endian):
+// - the context core typing ends with (@vesper/place-ir's `put_names`,
+//   `put_types` and @vesper/check-data's `put_world`: names in symbol order,
+//   types in id order, so a type word is its type id);
+// - the functions in name order (`World::functions`): per function its name
+//   (offset and length in the names blob), parameter count, whether the first
+//   parameter is `self`, then each parameter's passing mode (0 in, 1 inout,
+//   2 sink); the effects in name order: name, operation count, then per
+//   operation its name, parameter count and passes;
+// - per function in the same order: each parameter's name and type, the
+//   result type, the effect instances (name, argument count, argument types);
+// - per effect, whether it is linear.
+use @vesper/ast::{Ast};
+use @vesper/check-core-typing::exprs::{Ck, EffDecl, FnSig, Inst, ParamSig};
+use @vesper/check-data::input::{put_world};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::types::{types_new};
+use @vesper/check-data::world::{known_new, world_new};
+use @vesper/check-data::util::{n32, u32_at, w};
+use @vesper/place-ir::{put_names, put_types};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const SELF_NAME: Str = "self";
+
+// The checker's side of a Lens view input: the bytes before the view's basis
+// words and the blob the names in them point into.
+pub struct EditorLens {
+    prefix: ChunkSeq[u8],
+    names: ChunkSeq[u8]
+}
+
+fn to_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    for i in 0..words.len() {
+        let v = words.try_get(i).unwrap_or(0);
+        for b in 0..WORD_BYTES {
+            r#out.push(wrapping_u8(
+                wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+            ));
+        }
+    }
+    r#out
+}
+
+// Whether symbol `a` sorts before `b` by name bytes (a `BTreeMap<String, _>`'s
+// order).
+fn name_less(in names: Names, a: u32, b: u32) -> bool {
+    let an = names.size(a);
+    let bn = names.size(b);
+    let n = if an < bn { an } else { bn };
+    for i in 0..n {
+        let x = names.byte(a, i);
+        let y = names.byte(b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    an < bn
+}
+
+fn fn_at(in ck: Ck, id: u32) -> FnSig {
+    match ck.fns.try_get(w(id)) {
+        Option::Some(f) => f,
+        Option::None =>
+            FnSig {
+                name: 0,
+                generic_start: 0,
+                generic_count: 0,
+                param_start: 0,
+                param_count: 0,
+                result: 0,
+                effectful: false,
+                inferred: 0,
+                inst_start: 0,
+                inst_count: 0,
+                effect: 0,
+                row_tail: 0
+            },
+    }
+}
+
+fn param_at(in ck: Ck, i: u64) -> ParamSig {
+    match ck.params.try_get(i) {
+        Option::Some(p) => p,
+        Option::None => ParamSig { pass: 0, name: 0, ty: 0, projections: 0, start: 0, end: 0 },
+    }
+}
+
+fn inst_at(in ck: Ck, i: u64) -> Inst {
+    match ck.insts.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => Inst { name: 0, label: 0, arg_start: 0, arg_count: 0 },
+    }
+}
+
+fn decl_at(in ck: Ck, i: u64) -> EffDecl {
+    match ck.effect_decls.try_get(i) {
+        Option::Some(d) => d,
+        Option::None =>
+            EffDecl { name: 0, generic_start: 0, generic_count: 0, op_start: 0, op_count: 0 },
+    }
+}
+
+// The functions of the table (not the effect operations or the closures
+// core typing appended) in name order.
+fn sorted_functions(in ck: Ck) -> ChunkSeq[u32] {
+    let mut ids = ChunkSeq::new[u32]();
+    for s in 0..ck.fn_by_name.len() {
+        let entry = u32_at(in ck.fn_by_name, s);
+        if entry != 0 {
+            let id = wrapping_sub(entry, 1);
+            let mut j = ids.len();
+            ids.push(id);
+            loop {
+                if j == 0 {
+                    break;
+                }
+                let before = u32_at(in ids, wrapping_sub(j, 1));
+                if !name_less(in ck.ctx.names, fn_at(in ck, id).name, fn_at(in ck, before).name) {
+                    break;
+                }
+                let ok = ids.try_set(j, before);
+                j = wrapping_sub(j, 1);
+            }
+            let ok = ids.try_set(j, id);
+        }
+    }
+    ids
+}
+
+// The effect declarations in name order.
+fn sorted_effects(in ck: Ck) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..ck.effect_decls.len() {
+        let mut j = order.len();
+        order.push(i);
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = order.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            if !name_less(in ck.ctx.names, decl_at(in ck, i).name, decl_at(in ck, before).name) {
+                break;
+            }
+            let ok = order.try_set(j, before);
+            j = wrapping_sub(j, 1);
+        }
+        let ok = order.try_set(j, i);
+    }
+    order
+}
+
+// `name` as a (offset, length) pair into the blob.
+fn blob(inout o: ChunkSeq[u64], inout names: ChunkSeq[u8], in table: Names, sym: u32) {
+    o.push(names.len());
+    o.push(table.size(sym));
+    table.write(sym, inout names);
+}
+
+fn put_passes(inout o: ChunkSeq[u64], in ck: Ck, sig: FnSig) {
+    for j in 0..w(sig.param_count) {
+        o.push(widen_u64(param_at(in ck, wrapping_add(w(sig.param_start), j)).pass));
+    }
+}
+
+// The `lens_view` input's checker part of a typed module's `ck`.
+pub fn editor_lens_words(in ck: Ck) -> EditorLens {
+    let mut words = ChunkSeq::new[u64]();
+    put_names(inout words, in ck.ctx.names);
+    put_types(inout words, in ck.ctx.types);
+    put_world(in ck.ctx.world, inout words);
+    let mut names = ChunkSeq::new[u8]();
+    let fns = sorted_functions(in ck);
+    let effects = sorted_effects(in ck);
+    words.push(fns.len());
+    for i in 0..fns.len() {
+        let sig = fn_at(in ck, u32_at(in fns, i));
+        blob(inout words, inout names, in ck.ctx.names, sig.name);
+        words.push(widen_u64(sig.param_count));
+        let first = param_at(in ck, w(sig.param_start));
+        let is_self = sig.param_count != 0
+            && ck.ctx.names.spells(first.name, in SELF_NAME.as_bytes());
+        words.push(if is_self { 1 } else { 0 });
+        put_passes(inout words, in ck, sig);
+    }
+    words.push(effects.len());
+    for i in 0..effects.len() {
+        let decl = decl_at(in ck, effects.try_get(i).unwrap_or(0));
+        blob(inout words, inout names, in ck.ctx.names, decl.name);
+        words.push(widen_u64(decl.op_count));
+        for j in 0..w(decl.op_count) {
+            let op = fn_at(in ck, n32(wrapping_add(w(decl.op_start), j)));
+            blob(inout words, inout names, in ck.ctx.names, op.name);
+            words.push(widen_u64(op.param_count));
+            put_passes(inout words, in ck, op);
+        }
+    }
+    for i in 0..fns.len() {
+        let sig = fn_at(in ck, u32_at(in fns, i));
+        for j in 0..w(sig.param_count) {
+            let p = param_at(in ck, wrapping_add(w(sig.param_start), j));
+            blob(inout words, inout names, in ck.ctx.names, p.name);
+            words.push(w(p.ty));
+        }
+        words.push(w(sig.result));
+        words.push(widen_u64(sig.inst_count));
+        for j in 0..w(sig.inst_count) {
+            let inst = inst_at(in ck, wrapping_add(w(sig.inst_start), j));
+            blob(inout words, inout names, in ck.ctx.names, inst.name);
+            words.push(widen_u64(inst.arg_count));
+            for k in 0..w(inst.arg_count) {
+                let arg = u32_at(in ck.inst_args, wrapping_add(w(inst.arg_start), k));
+                words.push(w(arg));
+            }
+        }
+    }
+    for i in 0..effects.len() {
+        let decl = decl_at(in ck, effects.try_get(i).unwrap_or(0));
+        let row = u32_at(in ck.ctx.world.effect_by_name, w(decl.name));
+        let linear = match ck.ctx.world.effects.try_get(wrapping_sub(w(row), 1)) {
+            Option::Some(e) => e.linear,
+            Option::None => false,
+        };
+        words.push(if linear { 1 } else { 0 });
+    }
+    EditorLens { prefix: to_bytes(in words), names: names }
+}
+
+// The checker part of a view of no module: an empty context and no functions
+// or effects. The view built on it is never consulted for facts.
+pub fn editor_lens_empty() -> EditorLens {
+    let mut words = ChunkSeq::new[u64]();
+    let mut table = names_new();
+    let types = types_new(inout table);
+    let known = known_new(inout table);
+    let world = world_new(known);
+    put_names(inout words, in table);
+    put_types(inout words, in types);
+    put_world(in world, inout words);
+    words.push(0);
+    words.push(0);
+    EditorLens { prefix: to_bytes(in words), names: ChunkSeq::new[u8]() }
+}

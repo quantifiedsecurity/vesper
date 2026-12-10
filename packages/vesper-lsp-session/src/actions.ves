@@ -1,0 +1,228 @@
+// `textDocument/codeAction` of the Rust-free session (#6625, slice 7): the
+// `code_actions` arm of `Session::request` (src/lsp/session.rs) up to the
+// point the lint engine's fixes are needed.
+//
+// Answered here: the negotiation error, every parameter error in Rust's
+// order, a kind filter that selects no supported action (`[]`), the error of a
+// rejected buffer, and the empty answer of a document the Vesper checker and
+// the Vesper lint engine both accept with no finding and nothing skipped
+// (Rust's `prepare` then has no edit: no candidate, no action). A document
+// with a finding, a skipped function or a lint refusal is declined: its
+// candidate and SemVer comparison belong to the lint autofix port.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{interface_scalar_only};
+use @vesper/lint-engine::{lint_source};
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::commands::{SESSION_CODE_ACTIONS, get, kind_is, token};
+use @vesper/lsp-features::{SELECTION_ACCEPTED, SELECTION_REFUSED, lsp_selection_refusal};
+use @vesper/serde::{Doc, Kind};
+use self::answer::{Answer, analysis_unavailable, document_uri, find_document, invalid_params};
+use self::lens::{read_range};
+use self::navigation::{snapshot_error};
+use self::publish::{Standing, analyze};
+
+// `Session::code_actions` refusing a client without literal actions and
+// versioned documentChanges: `data` has its keys sorted.
+const MESSAGE_CLIENT_CAPABILITY: Str = "Code actions require literal action and versioned documentChanges client support";
+const DATA_CLIENT_CAPABILITY: Str = "{\"kind\":\"client_capability\",\"status\":\"analysis_unavailable\"}";
+// `MAX_ACTION_KIND_FILTERS` and `MAX_ACTION_KIND_BYTES`.
+const MAX_ACTION_KIND_FILTERS: u64 = 16;
+const MAX_ACTION_KIND_BYTES: u64 = 128;
+// The kinds the server offers.
+const KIND_QUICKFIX: Str = "quickfix";
+const KIND_FIX_ALL: Str = "source.fixAll.vesper";
+const DOT: u8 = 46;
+// The answer when no action is offered.
+const NO_ACTIONS: Str = "[]";
+// What `lint_source(.., true)` prints for a document with no finding and
+// nothing skipped.
+const CLEAN_REPORT: Str = "{\n  \"schema_version\": 1,\n  \"status\": \"checked\",\n  \"diagnostics\": [],\n  \"skipped\": [],\n";
+const POSITION_WORDS: u64 = 4;
+
+// `kind_matches(offered, requested)`.
+fn kind_matches(in offered: Str, in requested: Slice[u8]) -> bool {
+    let o = offered.as_bytes();
+    if requested.len() == 0 {
+        return true;
+    }
+    if o.len() < requested.len() {
+        return false;
+    }
+    for i in 0..requested.len() {
+        if o.try_get(i) != requested.try_get(i) {
+            return false;
+        }
+    }
+    o.len() == requested.len() || o.try_get(requested.len()) == Option::Some(DOT)
+}
+
+// The `quickfix` and `source.fixAll.vesper` selection of `context.only`:
+// false with Rust's error in `result` when the filter is malformed.
+fn read_only(
+    in doc: Doc,
+    in body: Slice[u8],
+    only: u64,
+    inout quickfix: bool,
+    inout fix_all: bool,
+    inout result: ChunkSeq[u8]
+) -> bool {
+    if !kind_is(in doc, only, Kind::Array) {
+        invalid_params(inout result, in "context.only must be an array".as_bytes());
+        return false;
+    }
+    let end = token(in doc, only).next;
+    let mut count: u64 = 0;
+    let mut j = wrapping_add(only, 1);
+    loop {
+        if j >= end {
+            break;
+        }
+        count = wrapping_add(count, 1);
+        j = token(in doc, j).next;
+    }
+    if count > MAX_ACTION_KIND_FILTERS {
+        invalid_params(inout result, in "too many action kind filters".as_bytes());
+        return false;
+    }
+    j = wrapping_add(only, 1);
+    loop {
+        if j >= end {
+            break;
+        }
+        if !kind_is(in doc, j, Kind::String) {
+            invalid_params(inout result, in "code action kind must be a string".as_bytes());
+            return false;
+        }
+        let mut requested = ChunkSeq::new[u8]();
+        decoded(in doc, in body, j, inout requested);
+        if requested.len() > MAX_ACTION_KIND_BYTES {
+            invalid_params(inout result, in "action kind is too long".as_bytes());
+            return false;
+        }
+        if kind_matches(in KIND_QUICKFIX, in requested.as_slice()) {
+            quickfix = true;
+        }
+        if kind_matches(in KIND_FIX_ALL, in requested.as_slice()) {
+            fix_all = true;
+        }
+        j = token(in doc, j).next;
+    }
+    true
+}
+
+// Whether the Vesper lint engine reports `text` with no finding and nothing
+// skipped.
+fn lint_clean(in text: Slice[u8]) -> bool {
+    let run = lint_source(in text, true);
+    if run.declined {
+        return false;
+    }
+    let printed = run.stdout.as_slice();
+    let want = CLEAN_REPORT.as_bytes();
+    if printed.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if printed.try_get(i) != want.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn word_u32(in words: ChunkSeq[u64], at: u64) -> u32 {
+    wrapping_u32(words.try_get(at).unwrap_or(0))
+}
+
+// `textDocument/codeAction`.
+pub fn code_action_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    flags: u64,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    if (flags & SESSION_CODE_ACTIONS) == 0 {
+        return analysis_unavailable(
+            inout result,
+            in MESSAGE_CLIENT_CAPABILITY.as_bytes(),
+            in DATA_CLIENT_CAPABILITY.as_bytes()
+        );
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let mut positions = ChunkSeq::new[u64]();
+    if !read_range(in doc, in body, params, inout positions, inout result) {
+        return Answer::AnsError;
+    }
+    let context = get(in doc, in body, params, in "context");
+    if context == NO_TOKEN {
+        return invalid_params(inout result, in "missing context".as_bytes());
+    }
+    if !kind_is(in doc, context, Kind::Object) {
+        return invalid_params(inout result, in "parameters must be an object".as_bytes());
+    }
+    let mut quickfix = true;
+    let mut fix_all = false;
+    let only = get(in doc, in body, context, in "only");
+    if only != NO_TOKEN {
+        quickfix = false;
+        if !read_only(in doc, in body, only, inout quickfix, inout fix_all, inout result) {
+            return Answer::AnsError;
+        }
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let text = docs[found.text_at..text_end];
+    let mut refusal = ChunkSeq::new[u8]();
+    let selection = lsp_selection_refusal(
+        in text,
+        word_u32(in positions, 0),
+        word_u32(in positions, 1),
+        word_u32(in positions, 2),
+        word_u32(in positions, 3),
+        inout refusal
+    );
+    if selection == SELECTION_REFUSED {
+        return invalid_params(inout result, in refusal.as_slice());
+    }
+    if selection != SELECTION_ACCEPTED {
+        return Answer::AnsDeclined;
+    }
+    if !quickfix && !fix_all {
+        result.truncate(0);
+        result.extend(in NO_ACTIONS.as_bytes());
+        return Answer::AnsResult;
+    }
+    let rejected = snapshot_error(in uri.as_slice(), in docs, found, inout result);
+    if rejected != Answer::AnsDeclined {
+        return rejected;
+    }
+    let source = match String::from_utf8(in text) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    if analyze(in source.as_str(), inout count, inout fields) != Standing::StChecked {
+        return Answer::AnsDeclined;
+    }
+    // Rust's `prepare` also compares the document's interface with its
+    // candidate's, which it refuses for any type it cannot export.
+    let lowered = lower_source(in source.as_str());
+    if !interface_scalar_only(lowered.ast) {
+        return Answer::AnsDeclined;
+    }
+    if !lint_clean(in text) {
+        return Answer::AnsDeclined;
+    }
+    result.truncate(0);
+    result.extend(in NO_ACTIONS.as_bytes());
+    Answer::AnsResult
+}
