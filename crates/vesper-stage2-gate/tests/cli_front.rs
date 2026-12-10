@@ -3147,6 +3147,15 @@ const LEAN_GENERATOR_ANSWERS: &[&str] = &[
     "owned_effect_trace",
 ];
 
+/// The `bounded_generics` fixtures whose generators are created and polled
+/// under different handlers (#6996): the answer keeps each instance under the
+/// capability it was created with, so the Lean module evaluates to 42.
+const LEAN_SCOPED_GENERATOR_ANSWERS: &[&str] = &[
+    "generator_scoped_pair",
+    "generator_scoped_rows",
+    "generator_scoped_shadow",
+];
+
 /// The answers whose generator takes an effectful callback: the module models
 /// it first-order, as a code enum the frame holds and an invoke effect the
 /// polls interpret (#6973).
@@ -3205,6 +3214,12 @@ fn cli_emit_lean_answers_generator_fixtures() {
         };
         let emit = |name: &str| emit_path(&format!("tests/fixtures/lean_extract/{name}.ves"));
         let mut wrong = Vec::new();
+        for name in LEAN_SCOPED_GENERATOR_ANSWERS {
+            let (_, answer) = emit_path(&format!("tests/fixtures/bounded_generics/{name}.ves"));
+            if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
+                wrong.push(format!("{name} should answer:\n{}", show(&answer)));
+            }
+        }
         for name in LEAN_GENERATOR_ANSWERS {
             let (_, answer) = emit(name);
             if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
