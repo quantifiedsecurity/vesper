@@ -15,7 +15,7 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{
-    GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, REGION_DEREF_WORD, STRUCT_BASE
+    GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST, REGION_DEREF_WORD, STRUCT_BASE
 };
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
@@ -1095,6 +1095,56 @@ fn blank(kind: u8, start: u64, end: u64) -> Ex {
     }
 }
 
+// `rest_patterns::expand_pattern`: a named constructor pattern that ends in
+// the `..` marker (`$pattern_rest`) matches each field it does not name with
+// a wildcard at the marker's span. The marker is dropped even when the
+// constructor is unknown (E0201 reports that); a constructor without named
+// fields is E0211.
+fn expand_rest(
+    inout ck: Ck,
+    qualifier: u32,
+    short_name: u32,
+    inout kids: ChunkSeq[u32],
+    inout kid_names: ChunkSeq[u32]
+) {
+    let last = wrapping_sub(kids.len(), 1);
+    let wildcard = u32_at(in kids, last);
+    kids.truncate(last);
+    kid_names.truncate(last);
+    let ctor = ctor_of(in ck, qualifier, short_name);
+    if ctor == NONE64 {
+        return;
+    }
+    let wild_extra = ck.patx(wildcard);
+    let variant = ck.ctx.world.variant(ctor & 4294967295);
+    if !variant.named {
+        error(
+            inout ck,
+            "E0211 a rest pattern requires a constructor with named fields",
+            wild_extra.start,
+            wild_extra.end
+        );
+        return;
+    }
+    for i in 0..w(variant.fc) {
+        let field = ck.ctx.world.field(add(w(variant.fa), i));
+        let mut named = false;
+        for j in 0..kid_names.len() {
+            if u32_at(in kid_names, j) == field.name {
+                named = true;
+            }
+        }
+        if named {
+            continue;
+        }
+        let no_kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let id = ck.pats.add(P_WILD, 0, in no_kids, in no_kids);
+        ck.pat_extras.push(wild_extra);
+        kids.push(id);
+        kid_names.push(field.name);
+    }
+}
+
 // One pattern (the harness's `encode_pattern`), into `pats` and `pat_extras`.
 fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
     let kind = wrapping_u8(reader.word(in bytes));
@@ -1150,6 +1200,14 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             kid_names.push(sym(in ck.ctx, reader.word(in bytes)));
             let kid = read_xpat(inout reader, in bytes, inout ck);
             kids.push(kid);
+        }
+        let last_name = if kid_count != 0 {
+            u32_at(in kid_names, wrapping_sub(kid_count, 1))
+        } else {
+            NONE32
+        };
+        if last_name != NONE32 && ck.ctx.names.spells(last_name, in PATTERN_REST.as_bytes()) {
+            expand_rest(inout ck, extra.qualifier, short_name, inout kids, inout kid_names);
         }
     }
     let id = ck.pats.add(kind, short_name, in kids, in kid_names);
@@ -4324,6 +4382,22 @@ fn text_order(in ck: Ck, a: u32, b: u32) -> i64 {
     }
 }
 
+// `Checker::borrowed_scrutinee`: a place of an `in`/`inout` binding whose
+// type is not copy. Matching it borrows the place, so the pattern's bindings
+// are `in` borrows and a wildcard may stand over a linear field.
+fn borrowed_scrutinee(inout ck: Ck, e: u32, ty: u32) -> bool {
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, e, inout path);
+    if root == NONE32 {
+        return false;
+    }
+    let bind_index = lookup(in ck, root);
+    if bind_index == NONE32 || binding(in ck, bind_index).pass == P_SINK {
+        return false;
+    }
+    mode(inout ck, ty) != TyMode::Copy
+}
+
 fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -4377,9 +4451,16 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             ex.end
         );
     }
+    let pattern_pass = if borrowed_scrutinee(inout ck, ex.x, scrutinee_ty) {
+        P_IN
+    } else {
+        P_SINK
+    };
     let mut result = named(inout ck, known.never);
-    // The first row of the arm being checked: the rows of one or-pattern
-    // arm share a body and must bind alike (E0214).
+    // The alternatives of one or-pattern share an arm body and are
+    // consecutive: the body is typed once (Rust's `chunk_by` on the body's
+    // span), after the rows bind alike (E0214). Typing it per alternative
+    // costs twice as much for each match nested in an or-pattern arm.
     let mut group_pat = NONE32;
     let mut group_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut group_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -4389,7 +4470,7 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let pat = u32_at(in arm_pats, i);
         let body = u32_at(in arm_bodies, i);
         let mark = ck.env.len();
-        bind_mode(inout ck, pat, scrutinee_ty, P_SINK);
+        bind_mode(inout ck, pat, scrutinee_ty, pattern_pass);
         if i > 0 && u32_at(in arm_bodies, wrapping_sub(i, 1)) == body {
             if !binds_like(in ck, mark, in group_names, in group_tys, in group_passes) {
                 if ck.r#out.len() != group_out {
@@ -4407,8 +4488,13 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 );
                 group_out = ck.r#out.len();
                 ck.env.truncate(mark);
-                bind_mode(inout ck, group_pat, scrutinee_ty, P_SINK);
+                bind_mode(inout ck, group_pat, scrutinee_ty, pattern_pass);
             }
+            ck.env.truncate(mark);
+            if ck.skip {
+                return hole;
+            }
+            continue;
         } else {
             group_pat = pat;
             group_names.clear();
@@ -7077,7 +7163,9 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
     {
         return wrapping_call(inout ck, ex, expected);
     }
-    if callee.kind == E_NAME && lookup(in ck, callee.x) != NONE32 && ex.y == 0 {
+    if callee.kind == E_NAME && lookup(in ck, callee.x) != NONE32 {
+        // A local shadows a builtin of the same name, so `ex.y` (the callee's
+        // spelling is special) no longer applies.
         return value_call(inout ck, ex, expected);
     }
     if callee.kind == E_NAME && lookup(in ck, callee.x) == NONE32 && is_box_new(in ck, ex) {
