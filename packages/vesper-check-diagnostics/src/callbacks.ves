@@ -1,0 +1,1113 @@
+// A generator whose function-typed parameter is called inside its body
+// (`gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r]`)
+// keeps that callback in its frame. Lean cannot hold an effectful function
+// value in a frame: the callback's effects must run in the interpreter of the
+// poll that calls it, not the one that built the frame (#6973).
+//
+// `callback_source` rewrites the module's text into the first-order model the
+// extraction reads (what Rust's `generator_callback_world` prepares over its
+// world, `src/lean_callbacks.rs`):
+//
+//   * the frame is generic over a Copy `code` type instead of the effect row;
+//   * a callback is a variant of a `Generator_Code_<gen>_<n>` enum, one enum for
+//     each distinct closed row, holding the closure's captures;
+//   * the gen fn's body calls the callback through the effect
+//     `Generator_Invoke_<gen>[code]`, whose one operation `call(code)` the
+//     extraction interprets at each poll by dispatching on the variant;
+//   * a closure literal becomes a function `generator_callback_<gen>_<n>` over
+//     its captures, and a call site passes the variant.
+//
+// The names carry the prefixes @vesper/lean-extract recognises (`gen.ves`).
+// The rewritten text is only for the lowering input: the front end has already
+// checked the module as written. A module whose shape is not one this handles
+// is answered as None and stays as written.
+
+use @vesper/ast::{
+    Ast, ArgNode, EffectNode, EffectsNode, ExprNode, FnNode, GenericNode, ParamNode, StmtNode,
+    EX_CALL, EX_NAME, TYPE_FUNCTION, TYPE_NAMED, TYPE_TUPLE, expr_at, list_at, list_len, pat_at,
+    type_at, none as ast_none
+};
+use @vesper/ast::generators::{INFERRED_TYPE, PAT_BIND};
+use @vesper/ast::lower::{lower_surface_source};
+use @vesper/check-collect::{name_text};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper-std/arena::{idx_from_raw};
+
+// Prefixes of the generated names (the extraction's `CALLBACK_*_PREFIX`).
+const CODE_PREFIX: Str = "Generator_Code_";
+const NAMED_PREFIX: Str = "Generator_Named_";
+const INVOKE_PREFIX: Str = "Generator_Invoke_";
+const LIFTED_PREFIX: Str = "generator_callback_";
+const CODE_TYPE: Str = "GeneratorCode";
+const OPERATION: Str = "call";
+const OPERATION_PARAMETER: Str = "code";
+
+// Core typing's expression kinds that end a rewrite.
+const EX_ASSIGN: u8 = 12;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const STMT_LET: u8 = 1;
+// A `copy fn` type's mode word, and a closure's flag word for `@copy` with a
+// written effect row (bit 256 marks an inferred row).
+const COPY_FUNCTION_MODE: u32 = 0;
+const COPY_CLOSURE_FLAGS: u32 = 0;
+const UNDERSCORE: u8 = 95;
+const ZERO_DIGIT: u8 = 48;
+const DECIMAL_BASE: u64 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const PIPE: u8 = 124;
+const EFF_WORD: Str = "eff";
+const EFF_WORD_LEN: u64 = 3;
+const GEN_WORD: Str = "gen";
+const FN_WORD: Str = "fn";
+const WHERE_WORD: Str = "where";
+
+// One replacement of `start..end` of the source by `blob[from..to]`.
+copy struct Edit {
+    start: u64,
+    end: u64,
+    from: u64,
+    to: u64
+}
+
+// A variant of a code enum: a named function or a lifted closure, with the
+// text of its field types (`from..to` of the blob, empty for none).
+copy struct Variant {
+    carrier: u64,
+    name_from: u64,
+    name_to: u64,
+    fields_from: u64,
+    fields_to: u64
+}
+
+// A distinct closed effect row, `key_from..key_to` of the blob.
+copy struct Carrier {
+    key_from: u64,
+    key_to: u64
+}
+
+struct Plan {
+    edits: ChunkSeq[Edit],
+    blob: ChunkSeq[u8],
+    variants: ChunkSeq[Variant],
+    carriers: ChunkSeq[Carrier],
+    // The functions lifted out of closures and the declarations appended to
+    // the module.
+    tail: ChunkSeq[u8]
+}
+
+fn plan_new() -> Plan {
+    Plan {
+        edits: ChunkSeq::new[Edit](),
+        blob: ChunkSeq::new[u8](),
+        variants: ChunkSeq::new[Variant](),
+        carriers: ChunkSeq::new[Carrier](),
+        tail: ChunkSeq::new[u8]()
+    }
+}
+
+fn put(inout o: ChunkSeq[u8], in s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+fn put_decimal(inout o: ChunkSeq[u8], v: u64) {
+    if v >= DECIMAL_BASE {
+        put_decimal(inout o, v / DECIMAL_BASE);
+    }
+    o.push(wrapping_u8(wrapping_add(v % DECIMAL_BASE, widen_u64(ZERO_DIGIT))));
+}
+
+fn is_space(b: u8) -> bool {
+    b == SPACE || b == TAB || b == NEWLINE || b == CARRIAGE_RETURN
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn trim_range(in s: Slice[u8], from: u64, to: u64) -> (u64, u64) {
+    let mut a = from;
+    let mut z = to;
+    while a < z && is_space(s.try_get(a).unwrap_or(0)) {
+        a = inc(a);
+    }
+    while z > a && is_space(s.try_get(wrapping_sub(z, 1)).unwrap_or(0)) {
+        z = wrapping_sub(z, 1);
+    }
+    (a, z)
+}
+
+// The index of the bracket closing the one at `open`, nesting `()`, `[]` and `{}`.
+fn matching(in s: Slice[u8], open: u64, end: u64) -> Option[u64] {
+    let mut depth: u64 = 0;
+    let mut i = open;
+    while i < end {
+        let b = s.try_get(i).unwrap_or(0);
+        if b == OPEN_PAREN || b == OPEN_BRACKET || b == OPEN_BRACE {
+            depth = inc(depth);
+        } else if b == CLOSE_PAREN || b == CLOSE_BRACKET || b == CLOSE_BRACE {
+            if depth == 0 {
+                return Option::None;
+            }
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return Option::Some(i);
+            }
+        }
+        i = inc(i);
+    }
+    Option::None
+}
+
+fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x.try_get(i) != y.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the word `word` occurs in `from..to` of the source.
+fn has_word(in s: Slice[u8], from: u64, to: u64, in word: Str) -> bool {
+    let target = word.as_bytes();
+    let mut i = from;
+    while i < to {
+        if is_word_byte(s.try_get(i).unwrap_or(0)) {
+            let mut j = i;
+            while j < to && is_word_byte(s.try_get(j).unwrap_or(0)) {
+                j = inc(j);
+            }
+            if same_bytes(in s[i..j], in target) {
+                return true;
+            }
+            i = j;
+        } else {
+            i = inc(i);
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- printing
+
+// The source spelling of the type `t` when it is a name, a name with
+// arguments or a tuple of those.
+fn put_type(in ast: Ast, t: u32, inout o: ChunkSeq[u8]) -> bool {
+    let node = type_at(in ast, t);
+    if node.kind == TYPE_NAMED {
+        let name = name_text(in ast, node.a);
+        o.extend(in name.as_bytes());
+        let count = list_len(in ast, node.b);
+        if count != 0 {
+            o.push(OPEN_BRACKET);
+            for i in 0..count {
+                if i != 0 {
+                    put(inout o, in ", ");
+                }
+                if !put_type(in ast, list_at(in ast, node.b, i), inout o) {
+                    return false;
+                }
+            }
+            o.push(CLOSE_BRACKET);
+        }
+        return true;
+    }
+    if node.kind == TYPE_TUPLE {
+        let count = list_len(in ast, node.a);
+        if count < 2 {
+            return count == 0 && {
+                put(inout o, in "()");
+                true
+            };
+        }
+        o.push(OPEN_PAREN);
+        for i in 0..count {
+            if i != 0 {
+                put(inout o, in ", ");
+            }
+            if !put_type(in ast, list_at(in ast, node.a, i), inout o) {
+                return false;
+            }
+        }
+        o.push(CLOSE_PAREN);
+        return true;
+    }
+    false
+}
+
+// A closed, unlabelled effect row as `[A, B[T]]`.
+fn put_row(in ast: Ast, e: u32, inout o: ChunkSeq[u8]) -> bool {
+    let row = match ast.effects.get(idx_from_raw[EffectsNode](e)) {
+        Option::Some(row) => row,
+        Option::None => return false,
+    };
+    if row.tail != ast_none() {
+        return false;
+    }
+    o.push(OPEN_BRACKET);
+    for i in 0..list_len(in ast, row.instances) {
+        let instance = match ast.effect_nodes
+            .get(idx_from_raw[EffectNode](list_at(in ast, row.instances, i)))
+        {
+            Option::Some(instance) => instance,
+            Option::None => return false,
+        };
+        if instance.label != ast_none() {
+            return false;
+        }
+        if i != 0 {
+            put(inout o, in ", ");
+        }
+        let name = name_text(in ast, instance.name);
+        o.extend(in name.as_bytes());
+        let count = list_len(in ast, instance.args);
+        if count != 0 {
+            o.push(OPEN_BRACKET);
+            for j in 0..count {
+                if j != 0 {
+                    put(inout o, in ", ");
+                }
+                if !put_type(in ast, list_at(in ast, instance.args, j), inout o) {
+                    return false;
+                }
+            }
+            o.push(CLOSE_BRACKET);
+        }
+    }
+    o.push(CLOSE_BRACKET);
+    true
+}
+
+// ---------------------------------------------------------------- scanning
+
+// The function whose span is the narrowest around `start..end`.
+fn enclosing(in ast: Ast, start: u32, end: u32) -> Option[FnNode] {
+    let mut best: Option[FnNode] = Option::None;
+    for i in 0..ast.fns.len() {
+        if let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](n32(i))) {
+            if f.start <= start && end <= f.end {
+                match best {
+                    Option::Some(b) => {
+                        if b.start <= f.start {
+                            best = Option::Some(f);
+                        }
+                    },
+                    Option::None => best = Option::Some(f),
+                }
+            }
+        }
+    }
+    best
+}
+
+// Whether `name` is bound in `f` by a parameter or a pattern that starts in
+// `from..to`.
+fn binds_name(in ast: Ast, f: FnNode, name: u32, from: u32, to: u32) -> bool {
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(p) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+        {
+            if p.name == name && from <= p.end {
+                return true;
+            }
+        }
+    }
+    for i in 0..ast.pats.len() {
+        let p = pat_at(in ast, n32(i));
+        if p.kind == PAT_BIND && p.a == name && from <= p.start && p.start < to {
+            return true;
+        }
+    }
+    false
+}
+
+// The declared type of the local `name` of `f` visible at `before`: a
+// parameter's, or the annotation of its latest `let`.
+fn local_type(in ast: Ast, f: FnNode, name: u32, before: u32) -> Option[u32] {
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(p) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+        {
+            if p.name == name {
+                return Option::Some(p.ty);
+            }
+        }
+    }
+    let mut found: Option[u32] = Option::None;
+    let mut found_at: u32 = 0;
+    for i in 0..ast.stmts.len() {
+        let s = match ast.stmts.get(idx_from_raw[StmtNode](n32(i))) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if s.kind != STMT_LET {
+            continue;
+        }
+        let p = pat_at(in ast, s.pat);
+        if p.kind == PAT_BIND && p.a == name && f.start <= p.start && p.start < before {
+            if found.is_none() || found_at <= p.start {
+                let t = type_at(in ast, s.ty);
+                if s.ty == ast_none() || t.kind == INFERRED_TYPE {
+                    return Option::None;
+                }
+                found = Option::Some(s.ty);
+                found_at = p.start;
+            }
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------- the plan
+
+fn add_edit(inout plan: Plan, start: u64, end: u64, in text: Slice[u8]) {
+    let from = plan.blob.len();
+    plan.blob.extend(in text);
+    let to = plan.blob.len();
+    plan.edits.push(Edit { start: start, end: end, from: from, to: to });
+}
+
+// The index of the carrier of the row spelled `key`, added when new.
+fn carrier_of(inout plan: Plan, in key: Slice[u8]) -> u64 {
+    for i in 0..plan.carriers.len() {
+        if let Option::Some(c) = plan.carriers.try_get(i) {
+            let known = blob_text(in plan, c.key_from, c.key_to);
+            if same_bytes(in known.as_slice(), in key) {
+                return i;
+            }
+        }
+    }
+    let from = plan.blob.len();
+    plan.blob.extend(in key);
+    let to = plan.blob.len();
+    plan.carriers.push(Carrier { key_from: from, key_to: to });
+    wrapping_sub(plan.carriers.len(), 1)
+}
+
+// A variant of `carrier` named `name` (a function) with the field types
+// `fields`, added unless `reuse` finds the same function already there.
+fn add_variant(
+    inout plan: Plan,
+    carrier: u64,
+    in name: Slice[u8],
+    in fields: Slice[u8],
+    reuse: bool
+) {
+    if reuse {
+        for i in 0..plan.variants.len() {
+            if let Option::Some(v) = plan.variants.try_get(i) {
+                let known = blob_text(in plan, v.name_from, v.name_to);
+                if v.carrier == carrier && same_bytes(in known.as_slice(), in name) {
+                    return;
+                }
+            }
+        }
+    }
+    let name_from = plan.blob.len();
+    plan.blob.extend(in name);
+    let name_to = plan.blob.len();
+    let fields_from = plan.blob.len();
+    plan.blob.extend(in fields);
+    let fields_to = plan.blob.len();
+    plan.variants.push(Variant {
+        carrier: carrier,
+        name_from: name_from,
+        name_to: name_to,
+        fields_from: fields_from,
+        fields_to: fields_to
+    });
+}
+
+// What `probe` makes of a function.
+enum Probe {
+    // No callback parameter: nothing to do.
+    NoCallback,
+    // The generator whose parameter `index` is the callback.
+    Callback(u64),
+    // A callback parameter in a shape this does not model.
+    Unsupported
+}
+
+// Whether `f` is written `gen fn` and takes a function-typed parameter.
+fn probe(in ast: Ast, in src: Slice[u8], f: FnNode) -> Probe {
+    if f.body == ast_none() {
+        return Probe::NoCallback;
+    }
+    let body = expr_at(in ast, f.body);
+    let mut index: u64 = 0;
+    let mut callbacks: u64 = 0;
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(p) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+        {
+            if type_at(in ast, p.ty).kind == TYPE_FUNCTION {
+                callbacks = inc(callbacks);
+                index = i;
+            }
+        }
+    }
+    if callbacks == 0 {
+        return Probe::NoCallback;
+    }
+    let before = w(f.start);
+    let after = w(body.start);
+    // The modifiers come before `fn`: a word `gen` among them.
+    let mut at = before;
+    let mut head_end = before;
+    while at < after {
+        if is_word_byte(src.try_get(at).unwrap_or(0)) {
+            let mut j = at;
+            while j < after && is_word_byte(src.try_get(j).unwrap_or(0)) {
+                j = inc(j);
+            }
+            if same_bytes(in src[at..j], in FN_WORD.as_bytes()) {
+                head_end = at;
+                break;
+            }
+            at = j;
+        } else {
+            at = inc(at);
+        }
+    }
+    if !has_word(in src, before, head_end, in GEN_WORD) {
+        return Probe::NoCallback;
+    }
+    if callbacks != 1 || has_word(in src, before, after, in WHERE_WORD) {
+        return Probe::Unsupported;
+    }
+    Probe::Callback(index)
+}
+
+// Rewrites the header of the generator `f` (from `start` to its body) and its
+// callback calls. None when its shape is not the one modelled.
+fn rewrite_generator(
+    inout plan: Plan,
+    in ast: Ast,
+    in src: Slice[u8],
+    f: FnNode,
+    index: u64,
+    in gen_name: String,
+    in result_type: Slice[u8]
+) -> bool {
+    let body = expr_at(in ast, f.body);
+    let generic = match ast.generics
+        .get(idx_from_raw[GenericNode](list_at(in ast, f.generics, 0)))
+    {
+        Option::Some(g) => g,
+        Option::None => return false,
+    };
+    if list_len(in ast, f.generics) != 1 || !generic.row {
+        return false;
+    }
+    let param = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, index))) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    // The callback takes nothing and is `copy fn() -> T eff [row]`, the row
+    // being the generator's own.
+    let callback = type_at(in ast, param.ty);
+    if callback.d != COPY_FUNCTION_MODE || list_len(in ast, callback.a) != 0 {
+        return false;
+    }
+    let row = match ast.effects.get(idx_from_raw[EffectsNode](callback.c)) {
+        Option::Some(row) => row,
+        Option::None => return false,
+    };
+    if row.tail != generic.name || list_len(in ast, row.instances) != 0 {
+        return false;
+    }
+    let row_name = name_text(in ast, generic.name);
+    let param_name = name_text(in ast, param.name);
+    let hs = w(f.start);
+    let he = w(body.start);
+    // The header: `prefix [generics] ( params ) result eff [row] `.
+    let mut p = hs;
+    while p < he {
+        let b = src.try_get(p).unwrap_or(0);
+        if b == OPEN_PAREN || b == OPEN_BRACKET {
+            break;
+        }
+        p = inc(p);
+    }
+    let mut open = p;
+    if src.try_get(p).unwrap_or(0) == OPEN_BRACKET {
+        let close = match matching(in src, p, he) {
+            Option::Some(c) => c,
+            Option::None => return false,
+        };
+        open = inc(close);
+        while open < he && is_space(src.try_get(open).unwrap_or(0)) {
+            open = inc(open);
+        }
+    }
+    if src.try_get(open).unwrap_or(0) != OPEN_PAREN {
+        return false;
+    }
+    let close = match matching(in src, open, he) {
+        Option::Some(c) => c,
+        Option::None => return false,
+    };
+    let (rest_from, rest_to) = trim_range(in src, inc(close), he);
+    // The last `eff [` of the rest opens the written row.
+    let mut eff_at: Option[u64] = Option::None;
+    let mut depth: u64 = 0;
+    let mut k = rest_from;
+    while k < rest_to {
+        let b = src.try_get(k).unwrap_or(0);
+        if b == OPEN_PAREN || b == OPEN_BRACKET || b == OPEN_BRACE {
+            depth = inc(depth);
+        } else if b == CLOSE_PAREN || b == CLOSE_BRACKET || b == CLOSE_BRACE {
+            if depth != 0 {
+                depth = wrapping_sub(depth, 1);
+            }
+        } else if depth == 0
+            && add(k, EFF_WORD_LEN) <= rest_to
+            && same_bytes(in src[k..add(k, EFF_WORD_LEN)], in EFF_WORD.as_bytes())
+            && (k == rest_from || is_space(src.try_get(wrapping_sub(k, 1)).unwrap_or(0)))
+        {
+            let mut next = add(k, EFF_WORD_LEN);
+            while next < rest_to && is_space(src.try_get(next).unwrap_or(0)) {
+                next = inc(next);
+            }
+            if src.try_get(next).unwrap_or(0) == OPEN_BRACKET {
+                eff_at = Option::Some(k);
+            }
+        }
+        k = inc(k);
+    }
+    let eff_from = match eff_at {
+        Option::Some(e) => e,
+        Option::None => return false,
+    };
+    let (result_from, result_to) = trim_range(in src, rest_from, eff_from);
+    let mut row_open = add(eff_from, EFF_WORD_LEN);
+    while row_open < rest_to && src.try_get(row_open).unwrap_or(0) != OPEN_BRACKET {
+        row_open = inc(row_open);
+    }
+    let row_close = match matching(in src, row_open, rest_to) {
+        Option::Some(c) => c,
+        Option::None => return false,
+    };
+    if inc(row_close) != rest_to {
+        return false;
+    }
+    let mut header = ChunkSeq::new[u8]();
+    header.extend(in src[hs..p]);
+    header.push(OPEN_BRACKET);
+    put(inout header, in CODE_TYPE);
+    put(inout header, in ": mod copy]");
+    header.push(OPEN_PAREN);
+    for i in 0..list_len(in ast, f.params) {
+        if i != 0 {
+            put(inout header, in ", ");
+        }
+        if i == index {
+            header.extend(in param_name.as_bytes());
+            put(inout header, in ": ");
+            put(inout header, in CODE_TYPE);
+        } else if let Option::Some(q) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+        {
+            header.extend(in src[w(q.start)..w(q.end)]);
+        } else {
+            return false;
+        }
+    }
+    header.push(CLOSE_PAREN);
+    if result_to > result_from {
+        header.push(SPACE);
+        header.extend(in src[result_from..result_to]);
+    }
+    put(inout header, in " eff [");
+    // The row's other instances stay; its tail is the callback's invoke effect.
+    let mut tails: u64 = 0;
+    let mut seg = inc(row_open);
+    let mut at = seg;
+    let mut level: u64 = 0;
+    let mut kept: u64 = 0;
+    while at <= row_close {
+        let b = if at == row_close {
+            COMMA
+        } else {
+            src.try_get(at).unwrap_or(0)
+        };
+        if b == OPEN_PAREN || b == OPEN_BRACKET || b == OPEN_BRACE {
+            level = inc(level);
+        } else if (b == CLOSE_PAREN || b == CLOSE_BRACKET || b == CLOSE_BRACE) && at != row_close {
+            if level != 0 {
+                level = wrapping_sub(level, 1);
+            }
+        } else if level == 0 && (b == COMMA || b == PIPE) {
+            let (a, z) = trim_range(in src, seg, at);
+            if z > a {
+                if same_bytes(in src[a..z], in row_name.as_bytes()) {
+                    tails = inc(tails);
+                } else {
+                    if kept != 0 {
+                        put(inout header, in ", ");
+                    }
+                    header.extend(in src[a..z]);
+                    kept = inc(kept);
+                }
+            }
+            seg = inc(at);
+        }
+        at = inc(at);
+    }
+    if tails != 1 {
+        return false;
+    }
+    if kept != 0 {
+        put(inout header, in ", ");
+    }
+    put(inout header, in INVOKE_PREFIX);
+    header.extend(in gen_name.as_bytes());
+    header.push(OPEN_BRACKET);
+    put(inout header, in CODE_TYPE);
+    put(inout header, in "] ");
+    add_edit(inout plan, hs, he, in header.as_slice());
+    // Each call of the callback in the body goes through the invoke effect.
+    let mut calls: u64 = 0;
+    let mut names: u64 = 0;
+    for i in 0..ast.exprs.len() {
+        let x = expr_at(in ast, n32(i));
+        if x.start < body.start || body.end < x.end {
+            continue;
+        }
+        if x.kind == EX_NAME && x.a == param.name {
+            names = inc(names);
+        }
+        if x.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, x.a);
+        if callee.kind == EX_NAME
+            && callee.a == param.name
+            && list_len(in ast, x.b) == 0
+            && list_len(in ast, x.c) == 0
+        {
+            let mut call = ChunkSeq::new[u8]();
+            put(inout call, in INVOKE_PREFIX);
+            call.extend(in gen_name.as_bytes());
+            put(inout call, in "::");
+            put(inout call, in OPERATION);
+            call.push(OPEN_PAREN);
+            call.extend(in param_name.as_bytes());
+            call.push(CLOSE_PAREN);
+            add_edit(inout plan, w(x.start), w(x.end), in call.as_slice());
+            calls = inc(calls);
+        }
+    }
+    if names != calls {
+        return false;
+    }
+    // The parameter's name is not rebound in the body.
+    for i in 0..ast.pats.len() {
+        let q = pat_at(in ast, n32(i));
+        if q.kind == PAT_BIND && q.a == param.name && body.start <= q.start && q.end <= body.end {
+            return false;
+        }
+    }
+    // The effect the callback calls through: `call(code) -> result`.
+    put(inout plan.tail, in "effect ");
+    put(inout plan.tail, in INVOKE_PREFIX);
+    plan.tail.extend(in gen_name.as_bytes());
+    plan.tail.push(OPEN_BRACKET);
+    put(inout plan.tail, in CODE_TYPE);
+    put(inout plan.tail, in ": mod copy] {\n    fn ");
+    put(inout plan.tail, in OPERATION);
+    plan.tail.push(OPEN_PAREN);
+    put(inout plan.tail, in OPERATION_PARAMETER);
+    put(inout plan.tail, in ": ");
+    put(inout plan.tail, in CODE_TYPE);
+    put(inout plan.tail, in ") -> ");
+    plan.tail.extend(in result_type);
+    put(inout plan.tail, in ";\n}\n");
+    true
+}
+
+// Rewrites a call of the generator `f`: its callback argument becomes a
+// variant of the code enum of the callback's row.
+fn rewrite_call(
+    inout plan: Plan,
+    in ast: Ast,
+    in src: Slice[u8],
+    call_id: u32,
+    index: u64,
+    in gen_name: String,
+    in result_type: Slice[u8],
+    lifted: u64
+) -> Option[u64] {
+    let x = expr_at(in ast, call_id);
+    let callee = expr_at(in ast, x.a);
+    let arg = match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, x.c, index))) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    let value = expr_at(in ast, arg.expr);
+    let owner = match enclosing(in ast, x.start, x.end) {
+        Option::Some(o) => o,
+        Option::None => return Option::None,
+    };
+    let mut key = ChunkSeq::new[u8]();
+    let mut variant = ChunkSeq::new[u8]();
+    let mut fields = ChunkSeq::new[u8]();
+    let mut made: u64 = 0;
+    let mut result = ChunkSeq::new[u8]();
+    if value.kind == EX_NAME {
+        // A function with no parameters or type parameters, not a local.
+        let target = name_text(in ast, value.a);
+        let mut found: Option[FnNode] = Option::None;
+        for i in 0..ast.fns.len() {
+            if let Option::Some(g) = ast.fns.get(idx_from_raw[FnNode](n32(i))) {
+                if g.name == value.a {
+                    if found.is_some() {
+                        return Option::None;
+                    }
+                    found = Option::Some(g);
+                }
+            }
+        }
+        let callback = match found {
+            Option::Some(g) => g,
+            Option::None => return Option::None,
+        };
+        if list_len(in ast, callback.params) != 0
+            || list_len(in ast, callback.generics) != 0
+            || binds_name(in ast, owner, value.a, owner.start, x.start)
+        {
+            return Option::None;
+        }
+        if !put_row(in ast, callback.effects, inout key)
+            || !put_type(in ast, callback.result, inout result)
+        {
+            return Option::None;
+        }
+        variant.extend(in target.as_bytes());
+    } else if value.kind == EX_CLOSURE {
+        // `|| @copy -> T eff [row] body`, a snapshot of copy captures.
+        if list_len(in ast, value.a) != 0 || value.b != COPY_CLOSURE_FLAGS {
+            return Option::None;
+        }
+        if !put_row(in ast, value.d, inout key) || !put_type(in ast, value.c, inout result) {
+            return Option::None;
+        }
+        let body = expr_at(in ast, value.e);
+        // The captures: the enclosing function's locals the body names, in
+        // order of appearance. The body binds no names of its own, writes no
+        // place and holds no closure or handler.
+        let mut captures = ChunkSeq::new[u32]();
+        for i in 0..ast.exprs.len() {
+            let y = expr_at(in ast, n32(i));
+            if y.start < body.start || body.end < y.end || n32(i) == value.e {
+                continue;
+            }
+            if y.kind == EX_ASSIGN || y.kind == EX_CLOSURE || y.kind == EX_HANDLE {
+                return Option::None;
+            }
+            if y.kind == EX_NAME && binds_name(in ast, owner, y.a, owner.start, value.start) {
+                let mut seen = false;
+                for j in 0..captures.len() {
+                    if captures.try_get(j) == Option::Some(y.a) {
+                        seen = true;
+                    }
+                }
+                if !seen {
+                    captures.push(y.a);
+                }
+            }
+        }
+        for i in 0..ast.pats.len() {
+            let q = pat_at(in ast, n32(i));
+            if q.kind == PAT_BIND && body.start <= q.start && q.end <= body.end {
+                return Option::None;
+            }
+        }
+        let mut lifted_name = ChunkSeq::new[u8]();
+        put(inout lifted_name, in LIFTED_PREFIX);
+        lifted_name.extend(in gen_name.as_bytes());
+        lifted_name.push(UNDERSCORE);
+        put_decimal(inout lifted_name, lifted);
+        let mut declaration = ChunkSeq::new[u8]();
+        put(inout declaration, in "fn ");
+        declaration.extend(in lifted_name.as_slice());
+        declaration.push(OPEN_PAREN);
+        for i in 0..captures.len() {
+            let capture = captures.try_get(i).unwrap_or(0);
+            let ty = match local_type(in ast, owner, capture, value.start) {
+                Option::Some(t) => t,
+                Option::None => return Option::None,
+            };
+            if i != 0 {
+                put(inout declaration, in ", ");
+                put(inout fields, in ", ");
+            }
+            let capture_name = name_text(in ast, capture);
+            declaration.extend(in capture_name.as_bytes());
+            put(inout declaration, in ": ");
+            if !put_type(in ast, ty, inout declaration) || !put_type(in ast, ty, inout fields) {
+                return Option::None;
+            }
+        }
+        put(inout declaration, in ") -> ");
+        declaration.extend(in result.as_slice());
+        put(inout declaration, in " eff ");
+        declaration.extend(in key.as_slice());
+        put(inout declaration, in " {\n    ");
+        declaration.extend(in src[w(body.start)..w(body.end)]);
+        put(inout declaration, in "\n}\n");
+        plan.tail.extend(in declaration.as_slice());
+        variant.extend(in lifted_name.as_slice());
+        // The argument is the variant applied to the captures.
+        made = captures.len();
+        let mut applied = ChunkSeq::new[u8]();
+        for i in 0..captures.len() {
+            if i != 0 {
+                put(inout applied, in ", ");
+            }
+            let capture_name = name_text(in ast, captures.try_get(i).unwrap_or(0));
+            applied.extend(in capture_name.as_bytes());
+        }
+        let carrier = carrier_of(inout plan, in key.as_slice());
+        add_variant(inout plan, carrier, in variant.as_slice(), in fields.as_slice(), false);
+        let mut text = ChunkSeq::new[u8]();
+        put_variant_path(inout text, in gen_name, carrier, in variant.as_slice());
+        if made != 0 {
+            text.push(OPEN_PAREN);
+            text.extend(in applied.as_slice());
+            text.push(CLOSE_PAREN);
+        }
+        let ok = same_bytes(in result.as_slice(), in result_type);
+        if !ok {
+            return Option::None;
+        }
+        add_edit(inout plan, w(value.start), w(value.end), in text.as_slice());
+        drop_type_arguments(inout plan, in src, w(callee.end), w(x.end));
+        return Option::Some(carrier);
+    } else {
+        return Option::None;
+    }
+    if !same_bytes(in result.as_slice(), in result_type) {
+        return Option::None;
+    }
+    let carrier = carrier_of(inout plan, in key.as_slice());
+    add_variant(inout plan, carrier, in variant.as_slice(), in fields.as_slice(), true);
+    let mut text = ChunkSeq::new[u8]();
+    put_variant_path(inout text, in gen_name, carrier, in variant.as_slice());
+    add_edit(inout plan, w(value.start), w(value.end), in text.as_slice());
+    drop_type_arguments(inout plan, in src, w(callee.end), w(x.end));
+    Option::Some(carrier)
+}
+
+// `Generator_Code_<gen>_<carrier>::Generator_Named_<name>`.
+fn put_variant_path(inout o: ChunkSeq[u8], in gen_name: String, carrier: u64, in name: Slice[u8]) {
+    put(inout o, in CODE_PREFIX);
+    o.extend(in gen_name.as_bytes());
+    o.push(UNDERSCORE);
+    put_decimal(inout o, carrier);
+    put(inout o, in "::");
+    put(inout o, in NAMED_PREFIX);
+    o.extend(in name);
+}
+
+// The call's written type arguments (`[eff [Offset]]` after the callee) go:
+// the argument fixes the code type.
+fn drop_type_arguments(inout plan: Plan, in src: Slice[u8], callee_end: u64, call_end: u64) {
+    let mut at = callee_end;
+    while at < call_end && is_space(src.try_get(at).unwrap_or(0)) {
+        at = inc(at);
+    }
+    if src.try_get(at).unwrap_or(0) == OPEN_BRACKET {
+        if let Option::Some(close) = matching(in src, at, call_end) {
+            let nothing = ChunkSeq::new[u8]();
+            add_edit(inout plan, callee_end, inc(close), in nothing.as_slice());
+        }
+    }
+}
+
+// ---------------------------------------------------------------- entry
+
+// The module `source` with the callback parameters of its generators modelled
+// first-order, or None when it has none or one this does not model.
+pub fn callback_source(in source: Str) -> Option[String] {
+    let src = source.as_bytes();
+    let ast = lower_surface_source(in source).ast;
+    let mut plan = plan_new();
+    let mut rewritten: u64 = 0;
+    for i in 0..ast.fns.len() {
+        let f = match ast.fns.get(idx_from_raw[FnNode](n32(i))) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let index = match probe(in ast, in src, f) {
+            Probe::NoCallback => continue,
+            Probe::Callback(index) => index,
+            Probe::Unsupported => return Option::None,
+        };
+        let gen_name = name_text(in ast, f.name);
+        let param = match ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, index)))
+        {
+            Option::Some(p) => p,
+            Option::None => return Option::None,
+        };
+        let mut result = ChunkSeq::new[u8]();
+        if !put_type(in ast, type_at(in ast, param.ty).b, inout result) {
+            return Option::None;
+        }
+        if !rewrite_generator(
+            inout plan,
+            in ast,
+            in src,
+            f,
+            index,
+            in gen_name,
+            in result.as_slice()
+        ) {
+            return Option::None;
+        }
+        // Every use of the generator is a call with a callback argument.
+        let mut uses: u64 = 0;
+        let mut calls: u64 = 0;
+        let mut lifted: u64 = 0;
+        let start_carriers = plan.carriers.len();
+        for j in 0..ast.exprs.len() {
+            let x = expr_at(in ast, n32(j));
+            if x.kind == EX_NAME && x.a == f.name {
+                uses = inc(uses);
+            }
+            if x.kind != EX_CALL {
+                continue;
+            }
+            let callee = expr_at(in ast, x.a);
+            if callee.kind != EX_NAME || callee.a != f.name {
+                continue;
+            }
+            calls = inc(calls);
+            match rewrite_call(
+                inout plan,
+                in ast,
+                in src,
+                n32(j),
+                index,
+                in gen_name,
+                in result.as_slice(),
+                lifted
+            ) {
+                Option::Some(_) => {},
+                Option::None => return Option::None,
+            }
+            lifted = inc(lifted);
+        }
+        if uses != calls || calls == 0 {
+            return Option::None;
+        }
+        // The code enums, one for each row the generator was given.
+        for c in start_carriers..plan.carriers.len() {
+            put(inout plan.tail, in "copy enum ");
+            put(inout plan.tail, in CODE_PREFIX);
+            plan.tail.extend(in gen_name.as_bytes());
+            plan.tail.push(UNDERSCORE);
+            put_decimal(inout plan.tail, c);
+            put(inout plan.tail, in " {\n");
+            for v in 0..plan.variants.len() {
+                let variant = match plan.variants.try_get(v) {
+                    Option::Some(variant) => variant,
+                    Option::None => continue,
+                };
+                if variant.carrier != c {
+                    continue;
+                }
+                put(inout plan.tail, in "    ");
+                put(inout plan.tail, in NAMED_PREFIX);
+                let name = blob_text(in plan, variant.name_from, variant.name_to);
+                plan.tail.extend(in name.as_slice());
+                if variant.fields_to > variant.fields_from {
+                    plan.tail.push(OPEN_PAREN);
+                    let fields = blob_text(in plan, variant.fields_from, variant.fields_to);
+                    plan.tail.extend(in fields.as_slice());
+                    plan.tail.push(CLOSE_PAREN);
+                }
+                put(inout plan.tail, in ",\n");
+            }
+            put(inout plan.tail, in "}\n");
+        }
+        rewritten = inc(rewritten);
+    }
+    if rewritten == 0 {
+        return Option::None;
+    }
+    apply(in src, in plan)
+}
+
+// The source with the plan's edits (in source order, none overlapping) and the
+// appended declarations.
+fn apply(in src: Slice[u8], in plan: Plan) -> Option[String] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..plan.edits.len() {
+        order.push(i);
+    }
+    // Insertion sort by start.
+    for i in 1..order.len() {
+        let mut j = i;
+        while j > 0 {
+            let a = match plan.edits.try_get(order.try_get(wrapping_sub(j, 1)).unwrap_or(0)) {
+                Option::Some(e) => e,
+                Option::None => return Option::None,
+            };
+            let b = match plan.edits.try_get(order.try_get(j).unwrap_or(0)) {
+                Option::Some(e) => e,
+                Option::None => return Option::None,
+            };
+            if a.start <= b.start {
+                break;
+            }
+            let held = order.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            let _ = order.try_set(wrapping_sub(j, 1), order.try_get(j).unwrap_or(0));
+            let _ = order.try_set(j, held);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    let mut o = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    for i in 0..order.len() {
+        let e = match plan.edits.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(e) => e,
+            Option::None => return Option::None,
+        };
+        if e.start < at || e.end < e.start {
+            return Option::None;
+        }
+        o.extend(in src[at..e.start]);
+        let replacement = blob_text(in plan, e.from, e.to);
+        o.extend(in replacement.as_slice());
+        at = e.end;
+    }
+    o.extend(in src[at..src.len()]);
+    o.push(NEWLINE);
+    o.extend(in plan.tail.as_slice());
+    String::from_utf8(in o.as_slice())
+}
+
+// `from..to` of the plan's blob, copied.
+fn blob_text(in plan: Plan, from: u64, to: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    for i in from..to {
+        text.push(plan.blob.try_get(i).unwrap_or(0));
+    }
+    text
+}

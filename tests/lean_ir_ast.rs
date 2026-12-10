@@ -238,7 +238,7 @@ fn suspended_callback_uses_each_polls_effect_handler() {
             agrees_with_proofs(
                 source,
                 &[include_str!(
-                    "fixtures/lean_extract/generator_residual_callback.proofs.lean"
+                    "fixtures/lean_extract/generator_residual_callback.rust.proofs.lean"
                 )]
             ),
             "42"

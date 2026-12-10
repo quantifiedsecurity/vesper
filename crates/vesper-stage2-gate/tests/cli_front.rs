@@ -2771,6 +2771,7 @@ const CHECK_VALID_DECLINES: &[&str] = &[];
 /// in the Rust-free `vesper` (#6944): each answer is a Lean module.
 const LEAN_GENERATOR_ANSWERS: &[&str] = &[
     "failing_generator",
+    "generator_captured_callback",
     "generator_division",
     "generator_effect_row",
     "generator_integer_casts",
@@ -2779,21 +2780,46 @@ const LEAN_GENERATOR_ANSWERS: &[&str] = &[
     "generator_negation",
     "generator_open_row",
     "generator_overflow",
+    "generator_residual_callback",
     "generator_residual_helper",
     "generator_saturating_casts",
     "generator_try",
 ];
 
-/// The fixtures with generators it still declines: callbacks that the
-/// extraction has no model for yet, and linear generators whose frames hold
-/// owned captures.
+/// The answers whose generator takes an effectful callback: the module models
+/// it first-order, as a code enum the frame holds and an invoke effect the
+/// polls interpret (#6973).
+const LEAN_CALLBACK_ANSWERS: &[&str] =
+    &["generator_captured_callback", "generator_residual_callback"];
+
+/// What marks that first-order model in the Lean the extraction writes.
+const LEAN_CALLBACK_MODEL: &str = "Effect_Generator_Invoke_readings";
+
+/// The fixtures with generators it still declines: linear generators whose
+/// frames hold owned captures.
 const LEAN_GENERATOR_DECLINES: &[&str] = &[
-    "generator_captured_callback",
-    "generator_residual_callback",
     "linear_generator",
     "owned_effect_branch",
     "owned_effect_nested",
     "owned_effect_trace",
+];
+
+/// Valid variants of the callback fixtures that the first-order model does not
+/// cover (label, fixture, text to replace, replacement): a callback held in a
+/// local, and a closure that writes a captured local.
+const LEAN_CALLBACK_DECLINED_VARIANTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "callback-in-a-local",
+        "generator_residual_callback",
+        "let mut cursor = readings[eff [Offset]](supplied);",
+        "let cb: copy fn() -> i64 eff [Offset] = supplied; let mut cursor = readings[eff [Offset]](cb);",
+    ),
+    (
+        "closure-writes-a-capture",
+        "generator_captured_callback",
+        "wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment))",
+        "{ delta = wrapping_add(delta, 1); wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment)) }",
+    ),
 ];
 
 /// The first line of every Lean module the extraction writes.
@@ -2810,9 +2836,8 @@ fn cli_emit_lean_answers_generator_fixtures() {
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
-        let emit = |name: &str| {
-            let path = format!("tests/fixtures/lean_extract/{name}.ves");
-            let argv: Vec<String> = ["vesper", "emit", &path, "--emit", "lean"]
+        let emit_path = |path: &str| {
+            let argv: Vec<String> = ["vesper", "emit", path, "--emit", "lean"]
                 .iter()
                 .map(|a| a.to_string())
                 .collect();
@@ -2822,17 +2847,36 @@ fn cli_emit_lean_answers_generator_fixtures() {
                 .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
             (argv, answer)
         };
+        let emit = |name: &str| emit_path(&format!("tests/fixtures/lean_extract/{name}.ves"));
         let mut wrong = Vec::new();
         for name in LEAN_GENERATOR_ANSWERS {
             let (_, answer) = emit(name);
             if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
                 wrong.push(format!("{name} should answer:\n{}", show(&answer)));
             }
+            let text = String::from_utf8_lossy(&answer.stdout);
+            if LEAN_CALLBACK_ANSWERS.contains(name) && !text.contains(LEAN_CALLBACK_MODEL) {
+                wrong.push(format!("{name} should model its callback first-order"));
+            }
         }
         for name in LEAN_GENERATOR_DECLINES {
             let (argv, answer) = emit(name);
             if !is_decline(&answer, &argv[1..]) {
                 wrong.push(format!("{name} should decline:\n{}", show(&answer)));
+            }
+        }
+        // A callback this model does not cover is declined, not modelled wrongly.
+        for (label, fixture, from, to) in LEAN_CALLBACK_DECLINED_VARIANTS {
+            let original = std::fs::read_to_string(
+                repo.join(format!("tests/fixtures/lean_extract/{fixture}.ves")),
+            )
+            .unwrap_or_else(|e| panic!("reading {fixture}: {e}"));
+            assert!(original.contains(from), "{fixture} has no `{from}`");
+            let path = dir.join(format!("{label}.ves"));
+            std::fs::write(&path, original.replace(from, to)).unwrap();
+            let (argv, answer) = emit_path(&path.to_string_lossy());
+            if !is_decline(&answer, &argv[1..]) {
+                wrong.push(format!("{label} should decline:\n{}", show(&answer)));
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
