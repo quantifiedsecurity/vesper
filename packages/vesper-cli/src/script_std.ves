@@ -1,0 +1,419 @@
+// Scripts that import the standard scripting libraries (`@vesper-std/env`,
+// `fs`, `process`, #6624 slice 5). Those scripts perform effects, which the
+// evaluator does not host, so the launcher does what the Rust one does for
+// the default `--aot` tier: it builds the script natively and runs the
+// result with the script's path as its program name and the script's
+// arguments. The build goes through this executable's own `build` on a
+// scratch package whose manifest carries the launcher's default capability
+// ceiling and the libraries as path dependencies (the implicit standard
+// dependencies of a script with no fence); the front end of that build is
+// the check. Whatever does not build is a decline.
+use @vesper-std/env::{current_dir_bytes, current_exe_bytes, var_bytes};
+use @vesper-std/fs::{IoError, is_file_path, remove_file};
+use @vesper-std/process::{
+    arg_bytes, command_arg0, command_path, null, release, spawn, stderr_stream, stdio,
+    stdout_stream, wait
+};
+use super::frontmatter::{contains, starts_with};
+use super::single::{package_new_with, package_remove, scratch_directory};
+
+const STD_SCOPE: Str = "@vesper-std/";
+const LIBRARY_ENV: Str = "env";
+const LIBRARY_FS: Str = "fs";
+const LIBRARY_PROCESS: Str = "process";
+const STD_OVERRIDE: Str = "VESPER_STD_PATH";
+const SOURCE_CHECKOUT: Str = "CARGO_MANIFEST_DIR";
+const STD_DIRECTORY: Str = "packages/vesper-std";
+const STD_INSTALLED: Str = "share/vesper/std";
+const LIBRARY_MANIFEST: Str = "Loom.toml";
+const BUILD_COMMAND: Str = "build";
+const OUTPUT_FLAG: Str = "-o";
+const EXECUTABLE_SUFFIX: Str = ".exe";
+// The default capability ceiling of a script with no fence: `Fail`, `Alloc`
+// and the capability of each standard scripting library (the Rust loader's
+// `default_ceiling`).
+const MANIFEST_HEAD: Str = "[package]\nname = \"@script/root\"\nversion = \"0.0.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Fail\", \"Ffi[StdEnv]\", \"Ffi[StdFs]\", \"Ffi[StdProcess]\"]\nforbid_unsafe_ffi = true\n\n[dependencies]\n";
+const DEPENDENCY_OPEN: Str = " = { version = \"^0.1\", path = \"";
+const DEPENDENCY_CLOSE: Str = "\" }\n";
+const NAME_QUOTE: u8 = 34;
+const SEPARATOR: u8 = 47;
+const BACKSLASH: u8 = 92;
+const DASH: u8 = 45;
+const UNDERSCORE: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+// The status of a child a signal ended: the shell's `128 + signal`.
+const SIGNAL_STATUS_BASE: u64 = 128;
+const STATUS_MASK: u64 = 255;
+// How far up a directory chain the library search goes.
+const MAX_ANCESTORS: u64 = 64;
+
+// The standard libraries a source imports: the scripting ones the launcher
+// resolves by name, and whether it names any other `@vesper-std/` package.
+pub struct StdUse {
+    pub env: bool,
+    pub fs: bool,
+    pub process: bool,
+    pub other: bool,
+}
+
+fn is_name_byte(c: u8) -> bool {
+    (c >= LOWER_A && c <= LOWER_Z)
+        || (c >= UPPER_A && c <= UPPER_Z)
+        || (c >= DIGIT_ZERO && c <= DIGIT_NINE)
+        || c == DASH
+        || c == UNDERSCORE
+}
+
+fn same(in a: Slice[u8], in b: Str) -> bool {
+    let want = b.as_bytes();
+    if a.len() != want.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every `@vesper-std/NAME` of `source`.
+pub fn std_use(in source: Slice[u8]) -> StdUse {
+    let mut found = StdUse { env: false, fs: false, process: false, other: false };
+    let marker = STD_SCOPE.as_bytes();
+    let mut i: u64 = 0;
+    loop {
+        if i >= source.len() {
+            break;
+        }
+        if source.try_get(i).unwrap_or(0) == marker.try_get(0).unwrap_or(1)
+            && starts_with(in source[i..source.len()], in STD_SCOPE)
+        {
+            let start = wrapping_add(i, marker.len());
+            let mut end = start;
+            loop {
+                if end >= source.len() || !is_name_byte(source.try_get(end).unwrap_or(0)) {
+                    break;
+                }
+                end = wrapping_add(end, 1);
+            }
+            let name = source[start..end];
+            if same(in name, in LIBRARY_ENV) {
+                found.env = true;
+            } else if same(in name, in LIBRARY_FS) {
+                found.fs = true;
+            } else if same(in name, in LIBRARY_PROCESS) {
+                found.process = true;
+            } else {
+                found.other = true;
+            }
+            i = end;
+        } else {
+            i = wrapping_add(i, 1);
+        }
+    }
+    found
+}
+
+fn push_str(inout target: ChunkSeq[u8], in text: Str) {
+    target.extend(in text.as_bytes());
+}
+
+fn is_absolute(in path: Slice[u8]) -> bool {
+    path.len() > 0 && path.try_get(0).unwrap_or(0) == SEPARATOR
+}
+
+fn plain_path(in path: Slice[u8]) -> bool {
+    for i in 0..path.len() {
+        let c = path.try_get(i).unwrap_or(0);
+        if c == BACKSLASH || c == NAME_QUOTE {
+            return false;
+        }
+    }
+    true
+}
+
+// `base/part/part`.
+fn joined3(in base: Slice[u8], in a: Str, in b: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in base);
+    path.push(SEPARATOR);
+    push_str(inout path, in a);
+    path.push(SEPARATOR);
+    push_str(inout path, in b);
+    path
+}
+
+fn library_in(
+    in base: Slice[u8],
+    in layout: Str,
+    in library: Str
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let dir = joined3(in base, in layout, in library);
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    manifest.extend(in dir.as_slice());
+    manifest.push(SEPARATOR);
+    push_str(inout manifest, in LIBRARY_MANIFEST);
+    if is_file_path(in manifest.as_slice()) {
+        return Option::Some(dir);
+    }
+    Option::None
+}
+
+// `library` under `base` in the checkout or installed layout.
+fn library_under(in base: Slice[u8], in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    match library_in(in base, in STD_DIRECTORY, in library) {
+        Option::Some(dir) => return Option::Some(dir),
+        Option::None => (),
+    }
+    library_in(in base, in STD_INSTALLED, in library)
+}
+
+// `library` under `start` or any directory above it.
+fn library_above(in start: Slice[u8], in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut current: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    current.extend(in start);
+    for _step in 0..MAX_ANCESTORS {
+        match library_under(in current.as_slice(), in library) {
+            Option::Some(dir) => return Option::Some(dir),
+            Option::None => (),
+        }
+        let mut cut: u64 = 0;
+        let mut has_cut = false;
+        for i in 0..current.len() {
+            if current.as_slice().try_get(i).unwrap_or(0) == SEPARATOR {
+                cut = i;
+                has_cut = true;
+            }
+        }
+        if !has_cut || current.len() <= 1 {
+            break;
+        }
+        let mut parent: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if cut == 0 {
+            parent.push(SEPARATOR);
+        } else {
+            parent.extend(in current.as_slice()[0..cut]);
+        }
+        current = parent;
+    }
+    Option::None
+}
+
+fn cwd() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        Option::Some(current_dir_bytes())
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+fn exe() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+// `standard_path`: `VESPER_STD_PATH/LIBRARY`, else the first library found
+// above the executable, in the source checkout, or above the working
+// directory. Absolute, or None when it cannot be found.
+fn standard_path(in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match var_bytes(in STD_OVERRIDE) {
+        Option::Some(base) => {
+            let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !is_absolute(in base.as_slice()) {
+                match cwd() {
+                    Option::Some(here) => {
+                        dir.extend(in here.as_slice());
+                        dir.push(SEPARATOR);
+                    },
+                    Option::None => return Option::None,
+                }
+            }
+            dir.extend(in base.as_slice());
+            dir.push(SEPARATOR);
+            push_str(inout dir, in library);
+            let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            manifest.extend(in dir.as_slice());
+            manifest.push(SEPARATOR);
+            push_str(inout manifest, in LIBRARY_MANIFEST);
+            if is_file_path(in manifest.as_slice()) {
+                return Option::Some(dir);
+            }
+            return Option::None;
+        },
+        Option::None => (),
+    }
+    match exe() {
+        Option::Some(path) => match library_above(in path.as_slice(), in library) {
+            Option::Some(dir) => return Option::Some(dir),
+            Option::None => (),
+        },
+        Option::None => (),
+    }
+    match var_bytes(in SOURCE_CHECKOUT) {
+        Option::Some(base) => match library_under(in base.as_slice(), in library) {
+            Option::Some(dir) => return Option::Some(dir),
+            Option::None => (),
+        },
+        Option::None => (),
+    }
+    match cwd() {
+        Option::Some(here) => library_above(in here.as_slice(), in library),
+        Option::None => Option::None,
+    }
+}
+
+// One dependency line of the scratch manifest, or false when the library
+// cannot be found or its path cannot be written in a manifest.
+fn add_dependency(
+    inout manifest: ChunkSeq[u8],
+    in library: Str
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let dir = match standard_path(in library) {
+        Option::Some(d) => d,
+        Option::None => return false,
+    };
+    if !plain_path(in dir.as_slice()) {
+        return false;
+    }
+    manifest.push(NAME_QUOTE);
+    push_str(inout manifest, in STD_SCOPE);
+    push_str(inout manifest, in library);
+    manifest.push(NAME_QUOTE);
+    push_str(inout manifest, in DEPENDENCY_OPEN);
+    manifest.extend(in dir.as_slice());
+    push_str(inout manifest, in DEPENDENCY_CLOSE);
+    true
+}
+
+fn status_of(code: i64, exited: bool, signal: u32) -> u64 {
+    if exited {
+        return wrapping_u64(code) & STATUS_MASK;
+    }
+    wrapping_add(SIGNAL_STATUS_BASE, widen_u64(signal))
+}
+
+// Build `scratch` into `target` with this executable's `build`: whether it
+// succeeded. Its output is discarded.
+fn build_package(
+    in root: Slice[u8],
+    in target: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let me = match exe() {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    let mut command = command_path(in me.as_slice());
+    arg_bytes(inout command, in BUILD_COMMAND.as_bytes());
+    arg_bytes(inout command, in root);
+    arg_bytes(inout command, in OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout command, in target);
+    stdio(inout command, stdout_stream(), null());
+    stdio(inout command, stderr_stream(), null());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_e) => return false,
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => status.exited && status.code == 0,
+        Result::Err(_e) => false,
+    }
+}
+
+// Run `target` as the script at `path` with `trailing`: its exit status.
+fn run_built(
+    in target: Slice[u8],
+    in path: Slice[u8],
+    in trailing: Slice[u8]
+) -> Option[u64] eff [Ffi[StdProcess]] {
+    let mut command = command_arg0(in target, in path);
+    let mut at: u64 = 0;
+    loop {
+        if at >= trailing.len() {
+            break;
+        }
+        let mut end = at;
+        loop {
+            if end >= trailing.len() || trailing.try_get(end).unwrap_or(0) == 0 {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        arg_bytes(inout command, in trailing[at..end]);
+        at = wrapping_add(end, 1);
+    }
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_e) => return Option::None,
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => Option::Some(status_of(status.code, status.exited, status.signal)),
+        Result::Err(_e) => Option::None,
+    }
+}
+
+fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let text = match String::from_utf8(in path) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    handle Fail[IoError] in {
+        remove_file(in text.as_str());
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}
+
+// The exit status of the script `source` (read from `path`) built and run
+// natively, or None when it is not built here. `trailing` holds the
+// script's arguments, each NUL-terminated.
+pub fn run_native(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in used: StdUse,
+    in trailing: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout manifest, in MANIFEST_HEAD);
+    if used.env && !add_dependency(inout manifest, in LIBRARY_ENV) {
+        return Option::None;
+    }
+    if used.fs && !add_dependency(inout manifest, in LIBRARY_FS) {
+        return Option::None;
+    }
+    if used.process && !add_dependency(inout manifest, in LIBRARY_PROCESS) {
+        return Option::None;
+    }
+    let scratch = scratch_directory();
+    let root = match package_new_with(in scratch.as_slice(), in manifest.as_slice(), in source) {
+        Option::Some(r) => r,
+        Option::None => return Option::None,
+    };
+    let mut target: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    target.extend(in root.as_slice());
+    push_str(inout target, in EXECUTABLE_SUFFIX);
+    let mut status: Option[u64] = Option::None;
+    if build_package(in root.as_slice(), in target.as_slice())
+        && is_file_path(in target.as_slice())
+    {
+        status = run_built(in target.as_slice(), in path, in trailing);
+    }
+    remove_quietly(in target.as_slice());
+    package_remove(in root.as_slice());
+    status
+}

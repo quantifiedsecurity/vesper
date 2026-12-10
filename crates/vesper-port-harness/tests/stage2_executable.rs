@@ -1297,6 +1297,88 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
+/// Scripts of `check_std_script` (#6624 slice 5): standard scripting imports,
+/// which the Rust-free `vesper` builds natively and runs.
+const STD_SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
+    (
+        "hello.ves",
+        b"use @vesper-std/fs::{IoError, write_stdout};\nuse @vesper-std/env::{arg_count};\n\nfn main() -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {\n    handle Fail[IoError] in {\n        write_stdout(\"hello from a script\\n\".as_bytes());\n        wrapping_i64(wrapping_add(arg_count(), 40))\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
+    (
+        "args.ves",
+        b"use @vesper-std/fs::{IoError, write_stdout};\nuse @vesper-std/env::{arg_bytes, arg_count};\n\nfn main() -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {\n    handle Fail[IoError] in {\n        let mut i: u64 = 0;\n        loop {\n            if i >= arg_count() {\n                break;\n            }\n            match arg_bytes(i) {\n                Option::Some(a) => {\n                    write_stdout(a.as_slice());\n                    write_stdout(\"\\n\".as_bytes());\n                },\n                Option::None => {},\n            }\n            i = wrapping_add(i, 1);\n        }\n        wrapping_i64(arg_count())\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
+    (
+        "exit7.ves",
+        b"use @vesper-std/process::{exit};\n\nfn main() -> i64 eff [Ffi[StdProcess]] {\n    exit(7);\n    0\n}\n",
+    ),
+    (
+        "bad.ves",
+        b"use @vesper-std/fs::{write_stdout};\n\nfn main() -> i64 {\n    nope\n}\n",
+    ),
+];
+
+/// Launcher argument lists over `STD_SCRIPT_FIXTURES`.
+const STD_SCRIPT_CASES: &[&[&str]] = &[
+    &["hello.ves"],
+    &["hello.ves", "a", "b"],
+    &["--aot", "hello.ves", "q"],
+    &["run", "hello.ves", "--", "x"],
+    &["run", "--aot", "args.ves", "--", "p", "q r"],
+    &["args.ves", "x", "y z"],
+    &["args.ves"],
+    &["exit7.ves"],
+    &["bad.ves"],
+    &["run", "--locked", "hello.ves"],
+];
+/// The fewest standard-import cases the Rust-free `vesper` must run.
+const STD_SCRIPT_MIN_COMPARED: usize = 7;
+
+/// Scripts that import the standard scripting libraries: the native
+/// Rust-free `vesper` builds and runs them with the script's path as its
+/// program name, as the Rust compiler's default tier does.
+fn check_std_script(exe: &Path, compiler: &Path, scratch: &Path) {
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/vesper-std");
+    if !std_dir.join("fs/Loom.toml").is_file() {
+        eprintln!("skipped the standard-import scripts: no packages/vesper-std");
+        return;
+    }
+    let dir = scratch.join("std-script");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in STD_SCRIPT_FIXTURES {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let cache = scratch.join("std-script-cache");
+    let mut compared = 0;
+    for case in STD_SCRIPT_CASES {
+        let mut ours = Command::new(exe);
+        ours.args(*case).current_dir(&dir);
+        let mut theirs = Command::new(compiler);
+        theirs.args(*case).current_dir(&dir);
+        for command in [&mut ours, &mut theirs] {
+            command
+                .env("VESPER_STD_PATH", &std_dir)
+                .env("VESPER_SCRIPT_CACHE", &cache);
+        }
+        let ours = run(&mut ours).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(&mut theirs).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= STD_SCRIPT_MIN_COMPARED,
+        "only {compared} of {} standard-import cases ran in the Rust-free vesper",
+        STD_SCRIPT_CASES.len()
+    );
+}
+
 /// The request streams `vesper sim-host` serves in `check_sim_host`: a
 /// program, the protocol's errors, malformed lines and framing.
 const SIM_HOST_STREAMS: &[&str] = &[
@@ -1416,6 +1498,7 @@ fn stage2_builds_the_rust_free_vesper() {
     }
     check_script(&exe, &compiler, scratch);
     check_embed(&exe, &compiler, scratch);
+    check_std_script(&exe, &compiler, scratch);
     check_jit_source(&exe, &compiler, scratch);
     let hello = fixtures().join("hello");
     for command in ["check", "run", "jit"] {

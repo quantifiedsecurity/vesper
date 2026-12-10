@@ -8,13 +8,15 @@
 // effects, on the evaluator for `--aot` and `--jit` alike (a pure script's
 // answer does not depend on how it runs). Everything else the launcher does
 // is `None` (the caller's command layers) or a decline: `--sandbox`, agent
-// mode, a loom manifest, `cmd"..."`/`@cli`/std scripting imports, effects,
-// and a source the front finds faulty.
+// mode, `cmd"..."`/`@cli`/`cli` and `script` imports, effects the evaluator
+// cannot host, and a source the front finds faulty. A script with no fence
+// that imports `@vesper-std/env`, `fs` or `process` is built natively and run
+// (script_std.ves).
 use @vesper/cli-commands::tool::{compiler_command, tool};
 use @vesper/driver::{
     Args, Options, args_count, args_new, args_push, eq, parse, parse_script_args, parsed_ok,
-    parsed_script_help, script_launch, script_tier_none, script_tier_sandbox, any_script_flag,
-    cmd_jit, cmd_run, slot_input
+    parsed_script_help, script_launch, script_tier_aot, script_tier_none, script_tier_sandbox,
+    any_script_flag, cmd_jit, cmd_run, slot_input
 };
 use @vesper/driver::cli::{script_help};
 use @vesper/driver-front::{
@@ -36,6 +38,7 @@ use self::frontmatter::{
 };
 use self::script_deps::{plain_graph, scratch_manifest, script_directory};
 use self::script_embed::{embedded_source};
+use self::script_std::{StdUse, run_native, std_use};
 use self::script_lock::{
     LockCheck, closure_digests, interface_deps, interface_digests, needs_digests, verify_lock
 };
@@ -214,6 +217,46 @@ fn may_have_script_syntax(in source: Slice[u8]) -> bool {
         || contains(in source, in SYNTAX_MARKER_SCRIPT)
 }
 
+// The syntax the launcher rewrites before checking (`cmd"..."`, `@cli`,
+// `OsStrView`, the `cli` and `script` libraries): not handled here.
+fn needs_lowering(in source: Slice[u8]) -> bool {
+    contains(in source, in SYNTAX_COMMAND_TAG)
+        || contains(in source, in SYNTAX_CLI_ANNOTATION)
+        || contains(in source, in SYNTAX_OS_STR_VIEW)
+        || contains(in source, in SYNTAX_STD_CLI)
+        || contains(in source, in SYNTAX_MARKER_SCRIPT)
+}
+
+// The script's arguments after the argument at `from` (the path or the
+// `--`), each NUL-terminated.
+fn trailing_after(in args: Args, from: u64) -> ChunkSeq[u8] {
+    let mut trailing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let n = args_count(in args);
+    let mut i = wrapping_add(from, 1);
+    loop {
+        if i >= n {
+            break;
+        }
+        let a = arg_bytes_at(in args, i);
+        trailing.extend(in a.as_slice());
+        trailing.push(0);
+        i = wrapping_add(i, 1);
+    }
+    trailing
+}
+
+// The index of the first `--` argument, or the argument count.
+fn dashdash_at(in args: Args) -> u64 {
+    let n = args_count(in args);
+    for i in 0..n {
+        let a = arg_bytes_at(in args, i);
+        if eq(in a.as_slice(), in "--") {
+            return i;
+        }
+    }
+    n
+}
+
 // `source_selects_script`: a script path whose source has a shebang or a
 // loom fence, or scripting syntax.
 fn source_selects_script(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
@@ -255,7 +298,9 @@ pub enum Launched {
 }
 
 // `uses_script_entry` and `execute`: `args` holds the command first.
-pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+pub fn launch(
+    in args: Args
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
     let n = args_count(in args);
     if n == 0 {
         return Launched::LaunchNone;
@@ -282,7 +327,9 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
     if direct || direct_tier {
         let mut script_path = first;
         let mut tier = script_tier_none();
+        let mut trailing = trailing_after(in args, 0);
         if !direct {
+            trailing = trailing_after(in args, 1);
             if n < 2 {
                 return Launched::LaunchStatus(wrapping_u64(error(in MISSING_SCRIPT.as_bytes())));
             }
@@ -294,7 +341,15 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
                 tier = direct_tier_of(in name);
             }
         }
-        return run_script(in script_path.as_slice(), tier, false, false, false, false);
+        return run_script(
+            in script_path.as_slice(),
+            tier,
+            false,
+            false,
+            false,
+            false,
+            in trailing.as_slice()
+        );
     }
     let cli_run = eq(in name, in COMMAND_RUN);
     let cli_jit = eq(in name, in COMMAND_JIT);
@@ -337,13 +392,15 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
     if cli_jit && tier == script_tier_none() {
         tier = script_tier_jit_value();
     }
+    let trailing = trailing_after(in args, dashdash_at(in args));
     run_script(
         in input.as_slice(),
         tier,
         o.script_grants || o.script_fuel,
         o.script_has_ceiling,
         o.script_locked,
-        true
+        true,
+        in trailing.as_slice()
     )
 }
 
@@ -353,7 +410,7 @@ fn script_tier_jit_value() -> u64 {
 
 fn direct_tier_of(in name: Slice[u8]) -> u64 {
     if eq(in name, in TIER_AOT) {
-        return @vesper/driver::script_tier_aot();
+        return script_tier_aot();
     }
     if eq(in name, in TIER_JIT) {
         return script_tier_jit_value();
@@ -401,8 +458,9 @@ fn run_script(
     grants: bool,
     cli_ceiling: bool,
     locked: bool,
-    launcher: bool
-) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    launcher: bool,
+    in trailing: Slice[u8]
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
     let failure = read_failure(in path);
     if failure != 0 {
         return io_failed(in path, failure);
@@ -423,10 +481,13 @@ fn run_script(
     if front.kind == front_error() {
         return io_text_failed(in path, in front.message.as_slice());
     }
-    // Scripting syntax is not handled here.
-    if may_have_script_syntax(in bytes.as_slice()) {
+    // Scripting syntax is not handled here, but the standard libraries'
+    // imports are (`run_std`).
+    if needs_lowering(in bytes.as_slice()) {
         return Launched::LaunchDeclined;
     }
+    let used = std_use(in bytes.as_slice());
+    let std_script = used.env || used.fs || used.process;
     let mut resolved = tier;
     if resolved == script_tier_none() {
         if agent_mode() {
@@ -440,6 +501,23 @@ fn run_script(
     }
     if resolved == script_tier_sandbox() {
         return Launched::LaunchDeclined;
+    }
+    if std_script {
+        // The default tier builds the script natively. A fence, a lock, a
+        // ceiling option and the evaluator's tier stay with the Rust
+        // launcher.
+        if used.other
+            || front.explicit
+            || cli_ceiling
+            || locked
+            || (resolved != script_tier_none() && resolved != script_tier_aot())
+        {
+            return Launched::LaunchDeclined;
+        }
+        return match run_native(in path, in bytes.as_slice(), in used, in trailing) {
+            Option::Some(status) => Launched::LaunchStatus(status),
+            Option::None => Launched::LaunchDeclined,
+        };
     }
     // The manifest's ceiling against `--capability-ceiling`: its names are
     // sorted and diffed by the Rust loader, so only the empty one is read.
