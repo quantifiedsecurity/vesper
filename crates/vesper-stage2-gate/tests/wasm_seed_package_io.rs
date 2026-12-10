@@ -18,12 +18,10 @@ mod vwasm;
 
 use std::path::{Path, PathBuf};
 use support::packages::write_probe;
-use support::programs::{
-    absolute_preopen, answer, build, build_dir, guest_name, manifest, shared_stage_a,
-};
+use support::programs::{absolute_preopen, answer, build, build_dir, guest_name, manifest};
 use support::{
-    COMPONENT_HEADER, Ctx, ENTRY_INTERFACE, fresh, remove_stage2_sidecars, repo, run,
-    run_stage2_wasmtime_cli, wasmtime_cli_bin, with_large_stack,
+    COMPONENT_HEADER, Ctx, ENTRY_INTERFACE, fresh, narrow_stage_a, remove_stage2_sidecars, repo,
+    run, run_stage2_wasmtime_cli, wasmtime_cli_bin, with_large_stack,
 };
 use vwasm::build_runner;
 
@@ -6342,8 +6340,9 @@ fn stage2_compiles_package_under_seed_runner() {
         )
         .unwrap();
         std::fs::write(sample.join("src/lib.ves"), "pub fn main() -> u64 { 42 }\n").unwrap();
+        // vwasm cannot load the wide-heap stage A, so it runs a default-heap one.
         let stage2 = dir.join("stage2_a.wasm");
-        std::fs::write(&stage2, &shared_stage_a().bytes).unwrap();
+        std::fs::write(&stage2, &narrow_stage_a(&dir).bytes).unwrap();
 
         let runner = build_runner(&dir);
         let out = dir.join("out.wasm");

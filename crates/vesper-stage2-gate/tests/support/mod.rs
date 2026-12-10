@@ -710,6 +710,22 @@ pub fn stage_a(dir: &Path) -> Compiler {
     seed().next(dir, "stage2_a.wasm", "stage A (built by the seed)")
 }
 
+/// Stage A with the default heap (just under 4 GiB), built by the committed
+/// seed into `<dir>/stage2_a_narrow.wasm`. [`Compiler::next`] gives every
+/// stage of the chain the wide heap, which the frozen C runner `vwasm`
+/// (bootstrap/seed) cannot load: it reports "multiple memories are not
+/// supported".
+pub fn narrow_stage_a(dir: &Path) -> Compiler {
+    const NAME: &str = "stage2_a_narrow.wasm";
+    let out = dir.join(NAME);
+    let guest: &'static str = Box::leak(format!("/out/{NAME}").into_boxed_str());
+    let label = "stage A, default heap (built by the seed)";
+    let bytes = seed()
+        .build(dir, &[STAGE2_PACKAGE, guest], &out)
+        .unwrap_or_else(|e| panic!("{label} building @vesper/stage2:\n{e}"));
+    Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
+}
+
 /// Builds the chain in `dir`; with a stale seed, checks B == C.
 pub fn bootstrap(dir: &Path) -> Chain {
     let seed = seed();
