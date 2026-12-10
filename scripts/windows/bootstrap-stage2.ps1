@@ -3,8 +3,17 @@ $PSNativeCommandUseErrorActionPreference = $false
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $cwd = $PWD.ProviderPath
 $target = '@wasmtime//:wasmtime'
-$version = '50.0.1'
-$usage = 'usage: bootstrap-stage2.ps1 <which|precompile|run|verify> ...'
+$version = '51.0.1'
+$usage = 'usage: bootstrap-stage2.ps1 <which|precompile|run|core|exe-builder-core|verify> ...'
+# The seed that builds stage A, and the packages the core modes compile.
+$seed = 'bootstrap/stage2-seed/stage2.wasm'
+$stage2Package = 'packages/vesper-stage2'
+$exeBuilderPackage = 'packages/vesper-exe-builder'
+# The exe builder's package needs the wide heap its compiler-sized programs
+# take (#3008), as `aspect bootstrap stage2 -- exe-builder-core` gives it.
+$stage2HeapPages = 262144
+$heapPagesEnv = 'VESPER_STAGE2_HEAP_PAGES='
+$defaultWork = 'target/bootstrap-stage2'
 
 function Stop-Stage2([string]$Message, [int]$Code = 1) {
     [Console]::Error.WriteLine($Message)
@@ -64,13 +73,14 @@ function Compile-Stage2([string]$Binary, [string]$Source, [string]$Output) {
 }
 
 function Invoke-Stage2([string]$Binary, [string]$Source, [string]$Package, [string]$Output,
-                       [string]$Entry, [bool]$Precompiled, [string]$Symbols) {
+                       [string]$Entry, [bool]$Precompiled, [string]$Symbols, [string[]]$Options = @()) {
     $full = [IO.Path]::GetFullPath($Output, $cwd)
     $directory = [IO.Path]::GetDirectoryName($full)
     [void][IO.Directory]::CreateDirectory($directory)
     foreach ($suffix in '', '.err.txt', '.stage', '.syms') { [IO.File]::Delete($full + $suffix) }
     $flags = @('run')
     if ($Precompiled) { $flags += '--allow-precompiled' }
+    $flags += $Options
     $flags += @('--dir', ($root.Replace('\', '/') + '::.'), '--dir', ($directory.Replace('\', '/') + '::/out'))
     if ($Symbols) { $flags += @('--env', "VESPER_STAGE2_SYMS=$Symbols") }
     $flags += @('--argv0', 'stage2', $Source, $Package, ('/out/' + [IO.Path]::GetFileName($full)), $Entry)
@@ -109,6 +119,8 @@ if ($mode -in 'run', 'verify', 'fixed-point') {
 if (($mode -eq 'which' -and $values.Count -eq 0) -or
     ($mode -eq 'precompile' -and $values.Count -in 1, 2) -or
     ($mode -eq 'run' -and $values.Count -in 3, 4) -or
+    ($mode -eq 'core' -and $values.Count -in 2, 3) -or
+    ($mode -eq 'exe-builder-core' -and $values.Count -in 1, 2) -or
     ($mode -in 'verify', 'fixed-point' -and $values.Count -in 1, 2)) {
     $binary = Get-Wasmtime
 }
@@ -129,9 +141,33 @@ switch ($mode) {
         $entry = if ($values.Count -eq 4 -and $values[3]) { $values[3] } else { 'main' }
         Invoke-Stage2 $binary $values[0] $values[1] $values[2] $entry $precompiled $env:VESPER_STAGE2_SYMS
     }
+    'core' {
+        # The seed builds stage A from today's sources, and stage A builds the
+        # package as a bare core module, for hosts without the component model.
+        $work = if ($values.Count -eq 3) { [IO.Path]::GetFullPath($values[2], $cwd) } else { Join-Path $root $defaultWork }
+        [void](Get-WasmtimeVersion $binary)
+        $stageA = Join-Path $work 'stage2_a.wasm'
+        Invoke-Stage2 $binary (Join-Path $root $seed) $stage2Package $stageA 'main' $false $env:VESPER_STAGE2_SYMS
+        Invoke-Stage2 $binary $stageA $values[0] $values[1] 'main' $false $env:VESPER_STAGE2_SYMS @('--env', 'VESPER_STAGE2_CORE=1')
+        [IO.Path]::GetFullPath($values[1], $cwd)
+    }
+    'exe-builder-core' {
+        # Stage A and stage B with the wide heap, then stage B builds the exe
+        # builder's core module; `wac plug` composes it with the Cranelift
+        # component afterwards.
+        $work = if ($values.Count -eq 2) { [IO.Path]::GetFullPath($values[1], $cwd) } else { Join-Path $root $defaultWork }
+        [void](Get-WasmtimeVersion $binary)
+        $stageA = Join-Path $work 'stage2_a.wasm'
+        $stageB = Join-Path $work 'stage2_b.wasm'
+        $wide = @('--env', ($heapPagesEnv + $stage2HeapPages))
+        Invoke-Stage2 $binary (Join-Path $root $seed) $stage2Package $stageA 'main' $false $env:VESPER_STAGE2_SYMS $wide
+        Invoke-Stage2 $binary $stageA $stage2Package $stageB 'main' $false $env:VESPER_STAGE2_SYMS $wide
+        Invoke-Stage2 $binary $stageB $exeBuilderPackage $values[0] 'main' $false $env:VESPER_STAGE2_SYMS $wide
+        [IO.Path]::GetFullPath($values[0], $cwd)
+    }
     default {
         $original = $values[0]
-        $work = if ($values.Count -eq 2) { [IO.Path]::GetFullPath($values[1], $cwd) } else { Join-Path $root 'target/bootstrap-stage2' }
+        $work = if ($values.Count -eq 2) { [IO.Path]::GetFullPath($values[1], $cwd) } else { Join-Path $root $defaultWork }
         $reported = Get-WasmtimeVersion $binary
         "== Using $reported ($binary)"
         $source = $original

@@ -13,7 +13,7 @@
 use wasmtime::{Config, Engine, Instance, Module, Store};
 
 /// The configuration [`probe`] tries, for reports.
-pub const PROBE_CONFIG: &str = "wasmtime 50.0.1, Strategy::Cranelift, \
+pub const PROBE_CONFIG: &str = "wasmtime 51.0.1, Strategy::Cranelift, \
 wasm_function_references(true), wasm_exceptions(true), wasm_stack_switching(true)";
 
 /// A one-shot effect lowered to WasmFX.

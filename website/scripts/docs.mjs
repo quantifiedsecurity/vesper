@@ -153,7 +153,7 @@ const chapterStatus = {
   7: ['Vesper-only Pact and Forge packages', 'Trait coherence, named models, dyn dispatch, sugar enforestation, and WASI macro sandboxes run in Vesper; residual macro-hygiene limits are tracked in review notes.'],
   8: ['Hybrid Vesper/Rust compiler', 'The shipped vesper binary runs its CLI driver and 40 flip-gated passes in Vesper alongside remaining Rust world-collection and lowering modules.'],
   9: ['Extractor, Audit.lean, and Logos replay', 'Lean 4.35 extraction, fresh kernel replay, and Logos external checking run on supported inputs; end-to-end source-to-binary refinement remains open.'],
-  10: ['Stage 2 Wasm seed and verified backend', '@vesper/stage2 self-compiles under pinned Wasmtime v50.0.1 and @vesper/verified-codegen runs in Vesper across five targets; full DDC and whole-compiler simulation remain open.'],
+  10: ['Stage 2 Wasm seed and verified backend', '@vesper/stage2 self-compiles under pinned Wasmtime v51.0.1 and @vesper/verified-codegen runs in Vesper across five targets; full DDC and whole-compiler simulation remain open.'],
   11: ['Loom governance, scripts, and schema design', 'Offline CAS/TUF governance and cross-platform .ves scripting are implemented; declarative [[codegen]] schema mounts in Section 11.10 are proposed specifications.'],
   12: ['Vesper-only SemVer checker', 'Interface subtyping checks run in Vesper over MIF exports; ABI layout stability and automatic proof transport across upgrades require separate checks.'],
   13: ['Strata runtime and 20 @vesper-std packages', 'Lexical regions, @fip reuse, tiled AoSoA layouts, and twenty @vesper-std/* modules are implemented; region handle staleness across explicit rewind is checked dynamically.'],
