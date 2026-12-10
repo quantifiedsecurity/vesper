@@ -1422,6 +1422,22 @@ const SANDBOX_FIXTURES: &[(&str, &[u8])] = &[
     ("sb_badmain.ves", b"fn main(x: i64) -> i64 { x }\n"),
     ("sb_nomain.ves", b"fn other() -> i64 { 1 }\n"),
     ("sb_bad.ves", b"fn main() -> i64 { nope }\n"),
+    (
+        "sb_fed.ves",
+        b"//! ```loom\n//! edition = \"2026\"\n//! ```\nfn main() -> i64 { 5 }\n",
+    ),
+    (
+        "sb_fts.ves",
+        b"#!/usr/bin/env vesper\n//! ```loom\n//! [script]\n//! tier = \"sandbox\"\n//! ```\nfn main() -> i64 { 6 }\n",
+    ),
+    (
+        "sb_fempty.ves",
+        b"//! ```loom\n//! capability_ceiling = []\n//! forbid_unsafe_ffi = true\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "sb_fbad.ves",
+        b"//! ```loom\n//! edition = \"2099\"\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
 ];
 
 /// Launcher argument lists over `SANDBOX_FIXTURES`, and whether agent mode
@@ -1460,9 +1476,15 @@ const SANDBOX_CASES: &[(&[&str], bool)] = &[
     (&["--aot", "sb_seven.ves"], true),
     (&["--jit", "sb_seven.ves"], true),
     (&["run", "--allow-env", "HOME", "sb_seven.ves"], true),
+    (&["--sandbox", "sb_fed.ves"], false),
+    (&["sb_fts.ves"], false),
+    (&["--sandbox", "sb_fempty.ves"], false),
+    (&["--sandbox", "sb_fbad.ves"], false),
+    (&["run", "--sandbox", "--locked", "sb_fed.ves"], false),
+    (&["sb_fed.ves"], true),
 ];
 /// The fewest sandbox cases the Rust-free `vesper` must run.
-const SANDBOX_MIN_COMPARED: usize = 12;
+const SANDBOX_MIN_COMPARED: usize = 16;
 
 /// The sandbox tier and agent mode: the native Rust-free `vesper` builds a
 /// pure script to a component and runs it with the Rust host, as the Rust
