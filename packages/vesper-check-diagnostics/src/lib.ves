@@ -88,7 +88,12 @@ use self::declarations::{
     DECL_REGION_LABEL, DECL_UNKNOWN_EFFECT, DECL_UNKNOWN_TYPE, DeclRow, NO_OWNER, declaration_rows,
     maybe_declaration_error
 };
-use self::dyn_lower::{DynStage, ForwardFailure, forward_failures, lower_dyn_module};
+use self::dyn_lower::{
+    DynStage, FN_OBJECT_SPAN_GAP, FnStage, ForwardFailure, forward_failures, lower_dyn_module,
+    lower_fn_module
+};
+use @vesper/check-dyn::core::{D};
+use @vesper/check-dyn::fnobj::{relocate};
 use self::generators::{
     ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported
 };
@@ -2989,6 +2994,73 @@ fn checked_core(
     inout d: Diags
 ) -> ChunkSeq[u8] {
     if standalone && builtin_from == NO_BUILTINS {
+        // Function objects first (`check_prepared_package`): hidden traits,
+        // closure structs and conformances, whose diagnostics are reported
+        // at the source they came from.
+        match lower_fn_module(in a, wrapping_add(source.len(), FN_OBJECT_SPAN_GAP)) {
+            FnStage::FnNone => {},
+            FnStage::FnRejected(rows) => {
+                for i in 0..rows.len() {
+                    let row = rows.row(i);
+                    let diag = new_diag(
+                        inout d,
+                        in rows.text[row.code_a..row.msg_a],
+                        in rows.text[row.msg_a..row.msg_b],
+                        row.start,
+                        row.stop
+                    );
+                    d.rows.push(diag);
+                }
+                let kept = deduplicated(in d);
+                d.rows = kept;
+                return ChunkSeq::new[u8]();
+            },
+            FnStage::FnLoweredModule(ctx) => {
+                let reason = checked_core_objects(
+                    in source,
+                    in ctx.ast,
+                    standalone,
+                    builtin_from,
+                    scan_len,
+                    inout d
+                );
+                relocate_rows(inout d, in ctx);
+                return reason;
+            },
+        }
+    }
+    checked_core_objects(in source, in a, standalone, builtin_from, scan_len, inout d)
+}
+
+// `Lowered::relocate` of `dyn_fn` over each diagnostic and each related label.
+fn relocate_rows(inout d: Diags, in ctx: D) {
+    for i in 0..d.rows.len() {
+        let mut row = diag_at(in d.rows, i);
+        let (start, end) = relocate(in ctx, row.start, row.end);
+        row.start = start;
+        row.end = end;
+        let ok = d.rows.try_set(i, row);
+    }
+    for i in 0..d.rels.len() {
+        let mut rel = rel_at(in d, i);
+        let (start, end) = relocate(in ctx, rel.start, rel.end);
+        rel.start = start;
+        rel.end = end;
+        let ok = d.rels.try_set(i, rel);
+    }
+}
+
+// `checked_core` over a module whose function objects are lowered: its `dyn`
+// parameters are lowered next (`dyn_trait::lower`, `dyn_lower.ves`).
+fn checked_core_objects(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    if standalone && builtin_from == NO_BUILTINS {
         match lower_dyn_module(in a) {
             DynStage::DynNone => {},
             DynStage::DynRejected(rows) => {
@@ -3191,7 +3263,20 @@ fn pass2_reason(
     let mut b = ast_clone_in_heap(in first, inout scratch);
     let outcome = mono_plan_reported(in ck, in original, inout b, input_types);
     match outcome.plan {
-        Option::Some(plan) => checked_pass2(in source, sink b, in plan, in original, inout d),
+        Option::Some(plan) => {
+            let reason = checked_pass2(in source, sink b, in plan, in original, inout d);
+            // `dyn_metadata`: refused once the instances have checked clean.
+            if is_clean_decline(in reason.as_slice())
+                && d.rows.len() == 0
+                && outcome.late.codes.len() != 0
+            {
+                if !report_mono_errors(in outcome.late, source.len(), inout d) {
+                    return reason_text(in REASON_MONOMORPHIZE);
+                }
+                return ChunkSeq::new[u8]();
+            }
+            reason
+        },
         Option::None => {
             if outcome.errors.codes.len() != 0
                 && report_mono_errors(in outcome.errors, source.len(), inout d)

@@ -4,10 +4,12 @@
 // this answers them only for a source the whole check accepts.
 use @vesper/ast::{Ast};
 use @vesper/check-diagnostics::{
-    CheckedFields, DeferredFields, InjectedModule, MARKER_PASS, MARKER_WIDTH,
-    checked_markers_deferred, checked_markers_deferred_of, is_clean_decline
+    CheckedFields, DeferredFields, InjectedModule, MARKER_ARG_END, MARKER_ARG_START, MARKER_INOUT,
+    MARKER_PASS, MARKER_WIDTH, checked_markers_deferred, checked_markers_deferred_of,
+    is_clean_decline
 };
 use @vesper/check-data::{pack_text};
+use self::post::{post_new};
 use self::{completed, post_checks_from_source, post_checks_module, post_checks_of, world_after};
 
 // What `checked_markers` answers.
@@ -197,4 +199,70 @@ fn push_number(inout r#out: ChunkSeq[u8], value: u64) {
         push_number(inout r#out, value / DECIMAL_BASE);
     }
     r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, ASCII_ZERO)));
+}
+
+// The code, messages and helps of `call_markers::require`'s rows.
+const MARKER_CODE: Str = "E0314";
+const MARKER_INOUT_MESSAGE: Str = "mutating argument needs `inout`";
+const MARKER_INOUT_HELP: Str = "write `inout` before the place";
+const MARKER_SINK_MESSAGE: Str = "moving a non-copy argument needs `sink`";
+const MARKER_SINK_HELP: Str = "write `sink` before the place";
+const ROW_SEPARATOR: u8 = 32;
+const LINE_END: u8 = 10;
+const HELP_LINE_PREFIX: Str = "  help: ";
+
+// `call_markers::require`: a clean check reports each missing marker at its
+// argument. The rows in `checked_fields`' layout after the count: their
+// count and bytes (`markers` as `checked_markers_deferred` resolves them).
+pub fn marker_fields(in markers: ChunkSeq[u64]) -> (u64, ChunkSeq[u8]) {
+    let mut lines = ChunkSeq::new[u8]();
+    for i in 0..markers.len() / MARKER_WIDTH {
+        let at = wrapping_mul(i, MARKER_WIDTH);
+        let inout_pass = word_at(in markers.as_slice(), wrapping_add(at, MARKER_PASS))
+            == MARKER_INOUT;
+        lines.extend(in MARKER_CODE.as_bytes());
+        lines.push(ROW_SEPARATOR);
+        push_number(
+            inout lines,
+            word_at(in markers.as_slice(), wrapping_add(at, MARKER_ARG_START))
+        );
+        lines.push(ROW_SEPARATOR);
+        push_number(inout lines, word_at(in markers.as_slice(), wrapping_add(at, MARKER_ARG_END)));
+        lines.push(ROW_SEPARATOR);
+        let message = if inout_pass {
+            MARKER_INOUT_MESSAGE
+        } else {
+            MARKER_SINK_MESSAGE
+        };
+        lines.extend(in message.as_bytes());
+        lines.push(LINE_END);
+        lines.extend(in HELP_LINE_PREFIX.as_bytes());
+        let help = if inout_pass {
+            MARKER_INOUT_HELP
+        } else {
+            MARKER_SINK_HELP
+        };
+        lines.extend(in help.as_bytes());
+        lines.push(LINE_END);
+    }
+    let mut post = post_new();
+    post.add_lines(in lines.as_slice());
+    post.fields()
+}
+
+// `fields` with the missing markers' rows when it is a clean answer.
+pub fn with_marker_rows(sink fields: CheckedFields, in markers: ChunkSeq[u64]) -> CheckedFields {
+    if markers.len() == 0 {
+        return fields;
+    }
+    match fields {
+        CheckedFields::Fields(count, bytes) => {
+            if count != 0 {
+                return CheckedFields::Fields(count, bytes);
+            }
+            let (more, rows) = marker_fields(in markers);
+            CheckedFields::Fields(more, rows)
+        },
+        CheckedFields::Declined(reason) => CheckedFields::Declined(reason),
+    }
 }

@@ -1110,3 +1110,67 @@ fn untyped_enum_rows_match_rust() {
         tally.matched
     );
 }
+
+/// The `tests/reject` fixtures the Rust-free `check` answers, each with
+/// Rust's exact rows: whole-program rejections of function objects, vtable
+/// slots that pass function values (E0630) and unhandled effect operations
+/// (#6946). The others still decline (the ignored `reject_fixtures` test).
+const REJECT_FIXTURES: &[&str] = &[
+    "dyn_fn/rejected_function_objects_rej2",
+    "dyn_fn/rejected_function_objects_rej3",
+    "dyn_fn/rejected_function_objects_rej5",
+    "dyn_fn/rejected_function_objects_rej6",
+    "dyn_fn/rejected_function_objects_rej8",
+    "dyn_fn/rejected_function_objects_rej9",
+    "dyn_fn/review_fixes_for_function_objects_rej1",
+    "dyn_fn/review_fixes_for_function_objects_rej2",
+    "dyn_fn/review_fixes_for_function_objects_rej3",
+    "dyn_trait/function_values_in_slots_are_refused_rej1",
+    "dyn_trait/function_values_in_slots_are_refused_rej2",
+];
+
+/// Sources a clean front end used to accept: an effect operation called
+/// where the function's row (or no row at all) does not declare it, and
+/// arguments that need `inout` or `sink` markers.
+const WHOLE_PROGRAM_SOURCES: &[&str] = &[
+    "effect Log {\n    fn note(v: i64) -> i64;\n}\nfn g(x: i64) -> i64 { Log::note(x) }\nfn main() -> i64 { 0 }\n",
+    "linear effect Log {\n    fn note(v: i64) -> i64;\n}\nfn g(x: i64) -> i64 eff [] { Log::note(x) }\nfn main() -> i64 { g(1) }\n",
+    "linear effect Log {\n    fn note(v: i64) -> i64;\n}\nstruct S { k: i64 }\ntrait Cb { fn call(in self, x: i64) -> i64 eff [Log]; }\nimpl Cb for S {\n    fn call(in self, x: i64) -> i64 eff [] { Log::note(x) }\n}\nfn main() -> i64 { 0 }\n",
+    "fn bump(inout n: u64) { n = n + 1; }\nfn main() -> u64 { let mut x: u64 = 1; bump(x); x }\n",
+    "affine struct P { a: u64 }\nfn take(sink p: P) -> u64 { p.a }\nfn main() -> u64 { let p = P { a: 1 }; take(p) }\n",
+];
+
+#[test]
+fn whole_program_rejections_match_rust() {
+    let _quiet = quiet_panics();
+    let mut sources: Vec<(String, String)> = REJECT_FIXTURES
+        .iter()
+        .map(|name| {
+            let path = check_harness::repo()
+                .join("tests/reject")
+                .join(format!("{name}.ves"));
+            (name.to_string(), std::fs::read_to_string(path).unwrap())
+        })
+        .collect();
+    sources.extend(
+        WHOLE_PROGRAM_SOURCES
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("source {i}"), s.to_string())),
+    );
+    let mut differ = vec![];
+    for (name, source) in &sources {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            differ.push(format!("{name}: Rust does not check it"));
+            continue;
+        };
+        assert!(!r.is_empty(), "{name}: Rust accepts it");
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => {}
+            Ok(Ok(_)) => differ.push(format!("{name}: rows differ from Rust's {r:?}")),
+            Ok(Err(reason)) => differ.push(format!("{name}: declined {reason}")),
+            Err(_) => differ.push(format!("{name}: the Vesper chain failed")),
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
+}

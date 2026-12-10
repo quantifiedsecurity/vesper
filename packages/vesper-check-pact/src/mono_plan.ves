@@ -10,7 +10,7 @@ use @vesper/check-data::types::{
     MAX_MONO_DEPTH, MAX_MONO_TYPE_SIZE, substitute, vars_new
 };
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
-use self::decl::{Conf, Decls, Gen, TRef, TraitRow};
+use self::decl::{Conf, Decls, Gen, Sig, TRef, TraitRow};
 use self::mono_check::{
     CxPool, MonoDiags, MonoTables, check_obligations, close_bounded, closed, diags_new, get_call_cx,
     get_fn_cx, is_dyn_generic, push_diag, read_box_coercions, read_mono_tables
@@ -40,6 +40,7 @@ const CODE_E0609: u8 = 2;
 const CODE_E0611: u8 = 3;
 const CODE_E0615: u8 = 4;
 const CODE_E0633: u8 = 5;
+const CODE_E0630: u8 = 6;
 
 struct PlanState {
     // Cached instances: `(origin_idx, type_ids, evidence) -> inst_name_sym`
@@ -91,7 +92,10 @@ struct PlanState {
     bx_caller: ChunkSeq[u32],
     bx_span_start: ChunkSeq[u64],
     bx_span_end: ChunkSeq[u64],
-    bx_vtable: ChunkSeq[u32]
+    bx_vtable: ChunkSeq[u32],
+    // The vtables whose slots pass a function value (`dyn_metadata`'s E0630),
+    // refused once the rest of the program has checked clean.
+    late: MonoDiags
 }
 
 // How a call gives a `dyn` parameter its vtable (`DYN_*` of the evaluator's
@@ -141,7 +145,8 @@ fn plan_state_new() -> PlanState {
         bx_caller: ChunkSeq::new[u32](),
         bx_span_start: ChunkSeq::new[u64](),
         bx_span_end: ChunkSeq::new[u64](),
-        bx_vtable: ChunkSeq::new[u32]()
+        bx_vtable: ChunkSeq::new[u32](),
+        late: diags_new()
     }
 }
 
@@ -856,6 +861,75 @@ fn record_dyn_param(
     plan.dc_arg.push(arg);
 }
 
+// How many ADTs deep `carries_function` follows field types before it stops
+// (Rust's `seen` set breaks cycles; a type nested deeper than this is a cycle
+// or a program no vtable slot is written for).
+const MAX_FUNCTION_SCAN_DEPTH: u64 = 16;
+
+// `source_analysis::contains_function`: whether `ty` is a function type, or a
+// tuple or ADT with one among its (field) types. An ADT's generic arguments
+// count too, as the fields that name them would.
+fn carries_function(in types: Types, in decls: Decls, ty: u32, depth: u64) -> bool {
+    let node = types.node(ty);
+    if node.kind == TyKind::Fn {
+        return true;
+    }
+    if node.kind != K_TUPLE && node.kind != K_NAMED {
+        return false;
+    }
+    for i in 0..w(node.n) {
+        let arg = u32_at(in types.items, add(w(node.a), i));
+        if (node.kind == K_TUPLE || types.node(arg).kind == TyKind::Fn)
+            && carries_function(in types, in decls, arg, depth)
+        {
+            return true;
+        }
+    }
+    if node.kind == K_TUPLE || depth >= MAX_FUNCTION_SCAN_DEPTH {
+        return false;
+    }
+    for ii in 0..decls.items.len() {
+        let item = decls.item(ii);
+        if !item.adt || item.name != node.name {
+            continue;
+        }
+        for fi in 0..w(item.member_count) {
+            let field = u32_at(in decls.words, add(w(item.member_start), fi));
+            if carries_function(in types, in decls, field, add(depth, 1)) {
+                return true;
+            }
+        }
+        for i in 0..w(node.n) {
+            let arg = u32_at(in types.items, add(w(node.a), i));
+            if carries_function(in types, in decls, arg, add(depth, 1)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a vtable slot of `trait_row`'s method `sig` for `ty` passes a
+// function value: its receiver or another parameter, or its result.
+fn slot_carries_function(inout sess: PactSession, in sig: Sig, ty: u32) -> bool {
+    let mut vars = vars_new();
+    vars.set(sess.ctx.names.intern(in "Self".as_bytes()), ty);
+    vars.set(sess.ctx.names.intern(in "$Self".as_bytes()), ty);
+    // The receiver is the object itself, whether or not the signature lists it.
+    if carries_function(in sess.ctx.types, in sess.decls, ty, 0) {
+        return true;
+    }
+    for pi in 0..w(sig.par_count) {
+        let par = sess.decls.par(add(w(sig.par_start), pi));
+        let at = substitute(inout sess.ctx.types, par.ty, in vars);
+        if carries_function(in sess.ctx.types, in sess.decls, at, 0) {
+            return true;
+        }
+    }
+    let result = substitute(inout sess.ctx.types, sig.result, in vars);
+    carries_function(in sess.ctx.types, in sess.decls, result, 0)
+}
+
 // `Mono::dyn_vtable`: the vtable of `ty` as `dyn tr` under the conformance
 // chosen in `context`, and its methods' instances (once per program). A type
 // not known before instantiation, or a second conformance for a pair that
@@ -943,8 +1017,12 @@ fn plan_dyn_vtable(
     }
     let trait_row = trait_at(in sess.decls, tr_idx);
     let slot_start = n32(plan.vt_slots.len());
+    let mut carries = false;
     for mi in 0..w(trait_row.method_count) {
         let sig = sig_at(in sess.decls, add(w(trait_row.method_start), mi));
+        if slot_carries_function(inout sess, in sig, ty) {
+            carries = true;
+        }
         let target = conformance_target(
             inout sess,
             in mono,
@@ -969,6 +1047,18 @@ fn plan_dyn_vtable(
     }
     plan.vt_slot_start.push(slot_start);
     plan.vt_slot_count.push(trait_row.method_count);
+    if carries {
+        let mut msg = ChunkSeq::new[u8]();
+        put_str(inout msg, "cannot build the vtable of ");
+        display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
+        put_str(inout msg, " as `dyn ");
+        put_sym_bytes(in sess.ctx.names, tr, inout msg);
+        put_str(
+            inout msg,
+            "`: a method passes a function value (in `self` or another parameter or its result), which a vtable slot cannot carry yet"
+        );
+        push_diag(inout plan.late, CODE_E0630, span_start, span_end, in msg);
+    }
     plan.vt_trait.push(tr);
     plan.vt_ty.push(ty);
     plan.vt_conf.push(conf_idx);
@@ -1396,7 +1486,26 @@ pub struct MonoPlan {
     pub bx_vtable: ChunkSeq[u32],
     // The errors monomorphization reports (empty when `ok` but for a plan
     // that binds fewer generics than its origin has).
-    pub errors: MonoDiags
+    pub errors: MonoDiags,
+    // The refusals to report once the instances have checked clean (E0630).
+    pub late_errors: MonoDiags
+}
+
+// Row `i` of `from` appended to `into`.
+fn copy_diag(in from: MonoDiags, i: u64, inout into: MonoDiags) {
+    let start = w(u32_at(in from.msg_start, i));
+    let len = w(u32_at(in from.msg_len, i));
+    let mut msg = ChunkSeq::with_capacity[u8](len);
+    for k in 0..len {
+        msg.push(u8_at(in from.msg_bytes, add(start, k)));
+    }
+    push_diag(
+        inout into,
+        u8_at(in from.codes, i),
+        u64_at(in from.span_start, i),
+        u64_at(in from.span_end, i),
+        in msg
+    );
 }
 
 // The code text of an error's code (`MonoDiags::codes`).
@@ -1411,6 +1520,8 @@ pub fn mono_code_text(code: u8) -> Str {
         "E0615"
     } else if code == CODE_E0633 {
         "E0633"
+    } else if code == CODE_E0630 {
+        "E0630"
     } else {
         "E0607"
     }
@@ -1503,10 +1614,14 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
         bx_span_start: ChunkSeq::new[u64](),
         bx_span_end: ChunkSeq::new[u64](),
         bx_vtable: ChunkSeq::new[u32](),
-        errors: errors
+        errors: errors,
+        late_errors: diags_new()
     };
     if !result.ok {
         return result;
+    }
+    for li in 0..plan.late.codes.len() {
+        copy_diag(in plan.late, li, inout result.late_errors);
     }
     for fi in 0..fn_count {
         if u8_at(in bounded, fi) != 0 {

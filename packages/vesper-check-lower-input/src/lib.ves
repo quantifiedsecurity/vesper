@@ -54,7 +54,8 @@ use @vesper/ast::{
     type_at
 };
 use @vesper/check-collect::{
-    Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
+    Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
+    region_active
 };
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::str_results::{StrResults, str_results};
@@ -68,8 +69,9 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
-    checked_fields_of_deferred, injected_answers, names_beacon_types, option_try_module,
-    source_params, telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
+    checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
+    injected_answers, names_beacon_types, option_try_module, source_params,
+    telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
 };
 use @vesper/check-diagnostics::linear::{
     HandlerMoves, handler_moves_find, handler_moves_names, handler_moves_new, handler_moves_of,
@@ -121,7 +123,7 @@ pub use self::lint_surface::{
     SURFACE_ADMITTED, SURFACE_UNKNOWN, declares_no_functions, interface_scalar_only, lint_fn_node,
     lint_surface_ok, lint_surface_text, lint_surface_verdict
 };
-use self::markers::{markers_text};
+use self::markers::{markers_text, with_marker_rows};
 use self::regions::{
     regions_adt_mismatch, regions_as_written, regions_lined_up, regions_mutant_count,
     regions_section, regions_wide_tile
@@ -1914,7 +1916,14 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
 // the generator-lowered module of a `gen fn`). Declines with the reason when
 // a rule is not ported.
 pub fn checked_all(in source: Str) -> CheckedFields {
-    let fields = match checked_fields_deferred(in source) {
+    let (deferred, found) = checked_markers_deferred(in source);
+    // A generator's lowered glue is generated code: its calls need no marker.
+    let markers = if found.len() != 0 && has_generator(in lower_source(in source).ast) {
+        ChunkSeq::new[u64]()
+    } else {
+        found
+    };
+    let fields = match deferred {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
@@ -1923,22 +1932,30 @@ pub fn checked_all(in source: Str) -> CheckedFields {
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
     if may_have_untyped_enum(in source) {
-        return with_member_rows(in lower_source(in source).ast, sink fields);
+        let more = with_member_rows(in lower_source(in source).ast, sink fields);
+        return with_marker_rows(sink more, in markers);
     }
-    fields
+    with_marker_rows(sink fields, in markers)
 }
 
 // `checked_all` over the module `a` the caller lowered (a package graph's
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
-    let fields = match checked_fields_of_deferred(in source, in a) {
+    let (deferred, found) = checked_markers_deferred_of(in source, in a);
+    let markers = if found.len() != 0 && has_generator(in a) {
+        ChunkSeq::new[u64]()
+    } else {
+        found
+    };
+    let fields = match deferred {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
-    with_member_rows(in a, sink fields)
+    let more = with_member_rows(in a, sink fields);
+    with_marker_rows(sink more, in markers)
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
