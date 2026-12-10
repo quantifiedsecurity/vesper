@@ -34,7 +34,7 @@ use self::recovery::{recovery_gate};
 use self::signature::{signature};
 use self::lint_preflight::{lint_preflight};
 use self::semantic_tokens::{semantic_tokens, semantic_tokens_legend};
-use self::hover::{Facts, facts_new, fact_function, fact_param, hover_answer};
+use self::hover::{Facts, facts_new, fact_function, fact_param, hover_answer, callout_answer};
 use self::nav::{
     Ix, MAX_DOCUMENTS, MAX_OUTPUT_BYTES, MAX_QUERY_BYTES, MAX_SYMBOLS, MAX_URI_BYTES, ERR_NONE,
     ERR_DOCUMENTS_QUERY, ERR_OUTPUT_BYTES, ERR_SYMBOLS, ERR_URI_BYTES, ERR_POSITION,
@@ -778,6 +778,72 @@ pub fn hover_session(
     code
 }
 
+// The callout answers of `vesper tool-facts shot` (`callout_answer`) for the
+// spans `span_start[i]..span_end[i]`, over the same facts as `hover_session`:
+// appended to `result` as comma-separated JSON values (a string or `null`).
+pub fn callout_session(
+    sink src: String,
+    sink ctx: Ctx,
+    in fn_name: ChunkSeq[u32],
+    in fn_start: ChunkSeq[u64],
+    in fn_end: ChunkSeq[u64],
+    in fn_result: ChunkSeq[u32],
+    in fn_param_count: ChunkSeq[u64],
+    in param_start: ChunkSeq[u64],
+    in param_end: ChunkSeq[u64],
+    in param_name: ChunkSeq[u32],
+    in param_ty: ChunkSeq[u32],
+    in span_start: ChunkSeq[u64],
+    in span_end: ChunkSeq[u64],
+    inout result: ChunkSeq[u8]
+) {
+    let mut facts = facts_new(sink ctx);
+    let mut next: u64 = 0;
+    for i in 0..fn_name.len() {
+        fact_function(
+            inout facts,
+            fn_name.try_get(i).unwrap_or(MISSING_ID),
+            fn_start.try_get(i).unwrap_or(0),
+            fn_end.try_get(i).unwrap_or(0),
+            fn_result.try_get(i).unwrap_or(MISSING_ID)
+        );
+        for j in 0..fn_param_count.try_get(i).unwrap_or(0) {
+            let at = wrapping_add(next, j);
+            fact_param(
+                inout facts,
+                param_start.try_get(at).unwrap_or(0),
+                param_end.try_get(at).unwrap_or(0),
+                param_name.try_get(at).unwrap_or(MISSING_ID),
+                param_ty.try_get(at).unwrap_or(MISSING_ID)
+            );
+        }
+        next = wrapping_add(next, fn_param_count.try_get(i).unwrap_or(0));
+    }
+    let mut index = index_new(sink src, in default_index_limits());
+    for i in 0..span_start.len() {
+        if i != 0 {
+            result.push(LIST_SEPARATOR);
+        }
+        let mut one = ChunkSeq::new[u8]();
+        let code = callout_answer(
+            inout one,
+            inout index,
+            inout facts,
+            span_start.try_get(i).unwrap_or(0),
+            span_end.try_get(i).unwrap_or(0)
+        );
+        let answer = one.as_slice();
+        if code == ERR_NONE
+            && answer.len() > 1
+            && answer.try_get(0) == Option::Some(ANSWER_RESULT)
+        {
+            result.extend(in answer[1..answer.len()]);
+        } else {
+            result.extend(in "null".as_bytes());
+        }
+    }
+}
+
 fn map_name(in facts: Facts, i: u64) -> u32 {
     facts.ctx.nmap.try_get(i).unwrap_or(4294967295)
 }
@@ -933,6 +999,10 @@ pub fn lsp_lint_preflight(in input: Str) -> ChunkSeq[u64] {
 // The answer tags `pack` carries: `R` a JSON-RPC result, `D` deferred to
 // the Rust side.
 const ANSWER_RESULT: u8 = 82;
+// A fact row without a name or type.
+const MISSING_ID: u32 = 4294967295;
+// Between the answers of a list.
+const LIST_SEPARATOR: u8 = 44;
 const ANSWER_DEFERRED: u8 = 68;
 
 // Task "semantic tokens" (#594): `rounds`, the source length and the

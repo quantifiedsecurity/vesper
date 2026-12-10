@@ -24,7 +24,8 @@ use @vesper/editor-guard::{
     GUARD_UNKNOWN, GuardLimits, ast_trip, editor_limits, hard_limits, lexical_trip, trip_message
 };
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{checked_all, editor_chroma_facts};
+use @vesper/check-lower-input::{checked_all, editor_chroma_facts, editor_hover_of};
+use @vesper/lsp-features::{callout_session};
 use @vesper/loom-calculus::{lock_graph_focus_error};
 use @vesper-std/fs::{IoError, read_path, write_path};
 
@@ -799,6 +800,44 @@ fn put_null_answers(inout answers: ChunkSeq[u8], count: u64) {
     }
 }
 
+// The hover's answers for the callout spans of a snippet that checks, comma
+// separated; false when the Vesper checker does not tell.
+fn put_callout_answers(
+    in source: ChunkSeq[u8],
+    in span_starts: ChunkSeq[u64],
+    in span_ends: ChunkSeq[u64],
+    inout answers: ChunkSeq[u8]
+) -> bool {
+    let text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let lowered = lower_source(in text.as_str());
+    let mut code: u64 = 0;
+    let h = match editor_hover_of(in text.as_str(), lowered.ast, inout code) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let ctx = h.ctx;
+    callout_session(
+        sink text,
+        sink ctx,
+        in h.rows.fn_name,
+        in h.rows.fn_start,
+        in h.rows.fn_end,
+        in h.rows.fn_result,
+        in h.rows.fn_param_count,
+        in h.rows.param_start,
+        in h.rows.param_end,
+        in h.rows.param_name,
+        in h.rows.param_ty,
+        in span_starts,
+        in span_ends,
+        inout answers
+    );
+    true
+}
+
 // `vesper tool-facts shot` without a doctest: the Chroma facts and the
 // checker's answer for each callout span, in order (`null` when it has none).
 fn shot(
@@ -813,7 +852,29 @@ fn shot(
     match analysis {
         Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
         // The callout answers of a clean snippet are the hover's facts.
-        Analysis::AnalysisChecked => return Facts::FactsDeclined,
+        Analysis::AnalysisChecked => {
+            match checked_facts(in source) {
+                Option::Some(facts) => chroma_json.extend(in facts.as_slice()),
+                Option::None => return Facts::FactsDeclined,
+            }
+            // The hover's own analysis is the editor profile's.
+            match analyze(in source, in editor_limits()) {
+                Analysis::AnalysisBudget(_) => put_null_answers(inout answers, span_starts.len()),
+                Analysis::AnalysisChecked => {
+                    if !put_callout_answers(
+                        in source,
+                        in span_starts,
+                        in span_ends,
+                        inout answers
+                    ) {
+                        return Facts::FactsDeclined;
+                    }
+                },
+                Analysis::AnalysisSyntax(_) => return Facts::FactsDeclined,
+                Analysis::AnalysisSemantic(_) => return Facts::FactsDeclined,
+                Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
+            }
+        },
         // The hover runs under the editor profile, whose guards refuse
         // whatever the hard maxima refuse: no answer for any span.
         Analysis::AnalysisBudget(message) => {

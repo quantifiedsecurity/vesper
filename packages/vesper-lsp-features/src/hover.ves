@@ -22,6 +22,12 @@ use self::nav::{
 use @vesper/front::lex::{token_end};
 
 const NONE: u32 = 4294967295;
+// The hover text starts with "type: ".
+const TYPE_PREFIX_BYTES: u64 = 6;
+// Between a callout's type and its mode.
+// The tag of an answer that is a result.
+const CALLOUT_RESULT: u8 = 82;
+const CALLOUT_MODE: Str = " : mod ";
 
 // `navigation::Limits::default().max_type_work`.
 pub const MAX_TYPE_WORK: u64 = 8192;
@@ -867,6 +873,37 @@ pub fn hover_answer(
     if !cursor(inout index, line, character, inout at) {
         return index.err;
     }
+    hover_at(inout r#out, inout index, inout facts, at, false, 0, 0)
+}
+
+// The type and mode of exactly the expression or parameter `start..end`, as
+// `vesper tool-facts shot` shows a callout (`hover` of src/tool_facts.rs):
+// appended to `out` as `R<json string>` (`<type> : mod <mode>`) or `Rnull`
+// when the hover there describes anything else, or `E<error>`.
+pub fn callout_answer(
+    inout r#out: ChunkSeq[u8],
+    inout index: Ix,
+    inout facts: Facts,
+    start: u64,
+    end: u64
+) -> u64 {
+    if index.err != ERR_NONE {
+        return index.err;
+    }
+    hover_at(inout r#out, inout index, inout facts, start, true, start, end)
+}
+
+// `hover_answer` at the byte offset `at`. With `callout`, the answer is the
+// `callout_answer` of the exact span `exact_start..exact_end` instead.
+fn hover_at(
+    inout r#out: ChunkSeq[u8],
+    inout index: Ix,
+    inout facts: Facts,
+    at: u64,
+    callout: bool,
+    exact_start: u64,
+    exact_end: u64
+) -> u64 {
     let mut hover = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
     let mut sel_start: u64 = 0;
     let mut sel_end: u64 = 0;
@@ -907,9 +944,25 @@ pub fn hover_answer(
         if !t(inout hover, in "type: ") || !check_type(inout hover, in facts, ty, 0) {
             return hover.err;
         }
+        let type_end = hover.text.len();
         let mode = checked_mode(inout hover, inout facts, in index, ty, fnode);
         if mode == 255 {
             return hover.err;
+        }
+        if callout {
+            if node_start != exact_start || node_end != exact_end {
+                put(inout r#out, in "Rnull");
+                return ERR_NONE;
+            }
+            let mut shown = ChunkSeq::new[u8]();
+            let printed = hover.text.as_slice();
+            let from = TYPE_PREFIX_BYTES;
+            shown.extend(in printed[from..type_end]);
+            shown.extend(in CALLOUT_MODE.as_bytes());
+            shown.extend(in mode_name(mode).as_bytes());
+            r#out.push(CALLOUT_RESULT);
+            put_string(inout r#out, in shown.as_slice());
+            return ERR_NONE;
         }
         if !t(inout hover, in "\ntype mode: ")
             || !t(inout hover, in mode_name(mode))
@@ -959,7 +1012,7 @@ pub fn hover_answer(
                 break;
             }
         }
-        if found == 18446744073709551615 {
+        if found == 18446744073709551615 || callout {
             put(inout r#out, in "Rnull");
             return ERR_NONE;
         }
