@@ -1,0 +1,147 @@
+//! Sequence and slice conformance cases that moved off the Rust library
+//! (tests/seq.rs, tests/seq_bulk.rs and tests/slice_values.rs, S6 of #6801)
+//! and that `vesper test` (tests/vesper/seq, seq_bulk and slice_values)
+//! cannot carry: errors whose function the test runner cannot check alone,
+//! runtime faults and their exit status, executables, and the backends that
+//! refuse sequences.
+#[path = "support/conformance.rs"]
+mod conformance;
+mod support;
+
+use conformance::*;
+
+const REJECTED: &[Rejected] = &[
+    Rejected {
+        name: r#"slices_are_second_class_1"#,
+        code: r#"E1520"#,
+        needle: r#"result"#,
+        source: r#"fn f(in x: Slice[u64]) -> Slice[u64] { x }"#,
+    },
+    Rejected {
+        name: r#"slices_are_second_class_2"#,
+        code: r#"E1520"#,
+        needle: r#"field"#,
+        source: r#"struct Holder { view: Slice[u64] }"#,
+    },
+    Rejected {
+        name: r#"slices_are_second_class_3"#,
+        code: r#"E1520"#,
+        needle: r#"sink"#,
+        source: r#"fn f(sink x: Slice[u64]) { () }"#,
+    },
+    Rejected {
+        name: r#"slices_are_second_class_4"#,
+        code: r#"E1520"#,
+        needle: r#"parameter"#,
+        source: r#"fn f(x: (Slice[u64], u64)) { () }"#,
+    },
+    Rejected {
+        name: r#"review_findings_are_rejected_5"#,
+        code: r#"E0801"#,
+        needle: r#"ChunkSeq::new"#,
+        source: r#"@fip fn make() -> u64 { let mut s: ChunkSeq[u64] = ChunkSeq::new[u64](); 0 }"#,
+    },
+    Rejected {
+        name: r#"a_bound_view_freezes_overlapping_places_6"#,
+        code: r#"E1531"#,
+        needle: r#"cannot write or lend 'inout' 't'"#,
+        source: r#"struct L { words: ChunkSeq[u64], n: u64 }
+fn take(inout l: L) { }
+fn touch(inout xs: ChunkSeq[u64]) { }
+fn f() -> u64 { let mut t = String::new(); let b = t.as_str(); t.push_str(in "x"); b.len() }
+fn main() -> u64 { 0 }"#,
+    },
+    Rejected {
+        name: r#"a_bound_view_freezes_overlapping_places_7"#,
+        code: r#"E1520"#,
+        needle: r#""#,
+        source: r#"struct L { words: ChunkSeq[u64], n: u64 }
+fn take(inout l: L) { }
+fn touch(inout xs: ChunkSeq[u64]) { }
+fn f() -> Slice[u64] { let mut xs: ChunkSeq[u64] = ChunkSeq::new(); let s = xs.as_slice(); s }
+fn main() -> u64 { 0 }"#,
+    },
+    Rejected {
+        name: r#"implicit_views_are_shared_for_the_call_8"#,
+        code: r#"E0301"#,
+        needle: r#"sequence it writes"#,
+        source: r#"fn g(inout s: ChunkSeq[u8]) { s.extend(s); }
+fn main() -> u64 { 0 }"#,
+    },
+];
+
+/// Second-class slices, element modes, bound views and the review findings.
+#[test]
+fn sequence_and_slice_misuse_is_rejected() {
+    assert_all_rejected(REJECTED);
+}
+
+/// The fixture programs of tests/fixtures/seq and what `main` returns.
+const FIXTURES: &[(&str, u64)] = &[
+    ("growth", 16250),
+    ("disjoint_slices", 9750),
+    // Pop order 3, 2, 1 gives 321, plus 40.
+    ("linear_elements", 361),
+    // The handler answers 100 for the failing read and 30 for the failing write.
+    ("out_of_bounds", 6 + 100 + 30),
+];
+
+fn fixture(name: &str) -> String {
+    repo_file(&format!("tests/fixtures/seq/{name}.ves"))
+}
+
+/// The evaluator gives each fixture's answer; `out_of_bounds` also stands
+/// here because its fault path is the one the JIT engine of `vesper test`
+/// leaves sequences for teardown on.
+#[test]
+fn fixtures_print_their_answers() {
+    for (name, expected) in FIXTURES {
+        assert_run_prints(name, &fixture(name), &expected.to_string());
+    }
+}
+
+/// Executables run the fixtures and exit with the low byte of the answer
+/// (on Windows they link with the MSVC toolchain).
+#[test]
+fn executables_run_sequences() {
+    for (name, expected) in FIXTURES {
+        assert_executable_exits(name, &fixture(name), *expected);
+    }
+}
+
+/// An interval past the end of a sequence.
+const INTERVAL_FAULT: &str = "fn total(in x: Slice[u64]) -> u64 { x.len() }
+fn main() -> u64 { let mut s: ChunkSeq[u64] = ChunkSeq::new[u64](); s.push(1); s.push(2); total(in s[1..5]) }";
+
+#[test]
+fn interval_faults_stop_the_program() {
+    assert_run_faults("interval_fault", INTERVAL_FAULT, "out of bounds");
+    assert_executable_faults("interval_fault", INTERVAL_FAULT, "out of bounds");
+}
+
+/// Lean models `inout` slices as nothing and says so.
+#[test]
+fn lean_refuses_inout_slices() {
+    assert_emit_refused(
+        "disjoint_slices",
+        &fixture("disjoint_slices"),
+        "lean",
+        "inout Slice",
+    );
+}
+
+/// The eBPF backend refuses sequences and names the type.
+#[test]
+fn ebpf_refuses_sequences() {
+    assert_build_refused(
+        "xdp_sequence",
+        "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+fn main() -> XdpAction {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(1);
+    XdpAction::Pass
+}",
+        "bpf",
+        &["ChunkSeq"],
+    );
+}

@@ -24,6 +24,13 @@ names. A family converted by `aspect maintenance convert-rust-tests` has a
 `#[test]` functions the cases cover completely, and the ones kept in Rust.
 `crates/vesper-cli-tests/tests/vesper_suite.rs` checks the case count, so a lost file fails CI.
 
+Some cases cannot be Vesper tests: an error the test runner cannot isolate to
+one function (a signature, a constant used in a type), a source that does not
+parse, a package, a fault and its exit status, an executable, or an emitted
+artifact. They are `vesper-cli-tests` cases, `crates/vesper-cli-tests/tests/conformance_*.rs`,
+with the helpers in `tests/support/conformance.rs`; each says which Rust test
+file it replaced.
+
 ## The two shapes
 
 A program that computes a value:
