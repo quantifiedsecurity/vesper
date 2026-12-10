@@ -91,8 +91,9 @@ use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    checked_typing_input_words_of, plain_conformance_input_words_of, typing_input_words,
-    typing_input_words_of, verification_typing_input_words, without_generated_bodies
+    checked_typing_input_words_of, lowering_typing_input_words_of, plain_conformance_input_words_of,
+    typing_input_words, typing_input_words_of, verification_typing_input_words,
+    without_generated_bodies
 };
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -264,8 +265,20 @@ pub fn lean_lower_input_words(in source: Str) -> ChunkSeq[u64] {
 // `lean_lower_input_words` over the module `a` the caller lowered,
 // `source` being the text its spans index.
 pub fn lean_lower_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    lean_lower_input_words_kind(in source, in a, false)
+}
+
+// `lean_lower_input_words_of` of a module whose generators `lower_shells`
+// (@vesper/check-diagnostics) lowered: its frames and `next` bodies are typed
+// as the diagnostics type them (`checked_typing_input_words_of`), the
+// world Rust's `generator_callback_world` reads.
+pub fn lean_lower_input_words_lowered_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    lean_lower_input_words_kind(in source, in a, true)
+}
+
+fn lean_lower_input_words_kind(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64] {
     let mut code = PRODUCED;
-    let mut t = match typed_of(in source, in a, inout code) {
+    let mut t = match typed_of_kind(in source, in a, generators, inout code) {
         Option::Some(t) => t,
         Option::None => return status(code),
     };
@@ -484,7 +497,16 @@ pub fn editor_chroma_facts(in source: Str, in a: Ast, inout code: u64) -> Option
 // `typed` over the module `a` the caller lowered (a package graph's merged
 // module), `source` being the text its spans index.
 fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
-    let typing = typing_input_words_of(in source, in a);
+    typed_of_kind(in source, in a, false, inout code)
+}
+
+// `typed_of`, for a module whose generators were lowered when `generators`.
+fn typed_of_kind(in source: Str, in a: Ast, generators: bool, inout code: u64) -> Option[Typed] {
+    let typing = if generators {
+        lowering_typing_input_words_of(in source, in a)
+    } else {
+        typing_input_words_of(in source, in a)
+    };
     if word_at(in typing, 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
@@ -492,7 +514,20 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
     let w = checked_collected_of(in a);
     let answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
-    typed_from(sink w, in typing, false, false, in answers, in answer_texts, inout code)
+    // The front end found the module clean before a lowering is asked for: the
+    // lowered generators' own bodies may still report rows the diagnostics
+    // pass drops (a linear frame's continuation), whose types are the lowering's.
+    typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        generators,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )
 }
 
 // The typed world of the collected world `w` and its typing input
@@ -2057,6 +2092,16 @@ fn first_row_from(in rows: ChunkSeq[SpanRow], start: u64) -> u64 {
 // its expressions keep, so the `let`s of the written module read the lowered
 // types (a tensor value is the plain `Tensor` struct there).
 pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
+    optimizer_types_kind(in source, sink ast, false)
+}
+
+// `optimizer_types` of a module whose generators `lower_shells` lowered (the
+// lowered frames and `next` bodies are typed by the diagnostics' stream).
+pub fn optimizer_types_lowered(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
+    optimizer_types_kind(in source, sink ast, true)
+}
+
+fn optimizer_types_kind(in source: Str, sink ast: Ast, generators: bool) -> Option[OptimizerTypes] {
     let mut code = PRODUCED;
     match elaborate_module(in ast) {
         TensorStage::TensorLowered(lowered) => {
@@ -2070,7 +2115,7 @@ pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] 
         TensorStage::TensorRefused => return Option::None,
         TensorStage::TensorDiagnosed(_) => return Option::None,
     }
-    let mut t = match typed_of(in source, in ast, inout code) {
+    let mut t = match typed_of_kind(in source, in ast, generators, inout code) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };

@@ -2769,3 +2769,76 @@ const CHECK_VALID_DECLINES: &[&str] = &[
     // by-value `for` over a linear generator (#6554)
     "tests/fixtures/lean_extract/linear_generator.ves",
 ];
+
+/// The `lean_extract` fixtures with generators that `emit --emit lean` answers
+/// in the Rust-free `vesper` (#6944): each answer is a Lean module.
+const LEAN_GENERATOR_ANSWERS: &[&str] = &[
+    "failing_generator",
+    "generator_division",
+    "generator_effect_row",
+    "generator_integer_casts",
+    "generator_labeled_row",
+    "generator_narrowing",
+    "generator_negation",
+    "generator_open_row",
+    "generator_overflow",
+    "generator_saturating_casts",
+    "generator_try",
+];
+
+/// The fixtures with generators it still declines: callbacks that the
+/// extraction has no model for yet, a trait-bound generator that needs the
+/// Pact front end, and linear generators whose frames hold owned captures.
+const LEAN_GENERATOR_DECLINES: &[&str] = &[
+    "generator_captured_callback",
+    "generator_residual_callback",
+    "generator_residual_helper",
+    "linear_generator",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
+];
+
+/// The first line of every Lean module the extraction writes.
+const LEAN_MODULE_HEAD: &str = "import «Std»";
+
+#[test]
+fn cli_emit_lean_answers_generator_fixtures() {
+    with_large_stack(|| {
+        let repo = repo();
+        let dir = fresh("cli-lean-generators");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let emit = |name: &str| {
+            let path = format!("tests/fixtures/lean_extract/{name}.ves");
+            let argv: Vec<String> = ["vesper", "emit", &path, "--emit", "lean"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            let answer = cli
+                .prepared
+                .answer(&argv, &repo)
+                .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+            (argv, answer)
+        };
+        let mut wrong = Vec::new();
+        for name in LEAN_GENERATOR_ANSWERS {
+            let (_, answer) = emit(name);
+            if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
+                wrong.push(format!("{name} should answer:\n{}", show(&answer)));
+            }
+        }
+        for name in LEAN_GENERATOR_DECLINES {
+            let (argv, answer) = emit(name);
+            if !is_decline(&answer, &argv[1..]) {
+                wrong.push(format!("{name} should decline:\n{}", show(&answer)));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}

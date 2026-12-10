@@ -11,11 +11,13 @@ use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
-    TensorModule, checked_all, checked_all_of, emit_ir_input_words_of, lean_lower_input_words_of,
-    optimizer_types, run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
+    TensorModule, checked_all, checked_all_of, emit_ir_input_words_of,
+    lean_lower_input_words_lowered_of, lean_lower_input_words_of, optimizer_types,
+    optimizer_types_lowered, run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
 };
-use @vesper/check-collect::{decls_bytes_of, has_generator};
+use @vesper/check-collect::{decls_bytes_of, has_generator, name_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
@@ -73,6 +75,10 @@ const INPUT_PRODUCED: u64 = 1;
 // when the session's text holds it (`EMIT_LEAN_LOWER_RESULT`).
 const EMIT_LEAN_LOWER_INPUT: u8 = 1;
 const EMIT_LEAN_LOWER_RESULT: i64 = 1;
+// The same, for a module with generators: Stage 2 lowers them to its own
+// frames, so the extraction may refuse what Rust's does not, and the command
+// answers that as a decline.
+const EMIT_LEAN_GENERATOR_RESULT: i64 = 2;
 
 // The session: a pass's text, the source the load read, the package graph
 // the load read (the `Graph` step's argument) and whether it is the
@@ -332,7 +338,17 @@ fn session_has_generator(in s: HostSession) -> bool {
 // shipped compiler lowers the module it checked, as it would without the
 // optimizer.
 fn optimized_ast(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
-    let (ast, codes, inferred) = match optimizer_types(in text, sink ast) {
+    optimized_ast_of(in text, sink ast, false)
+}
+
+// `optimized_ast` of a module whose generators were lowered when `lowered`.
+fn optimized_ast_of(in text: Str, sink ast: Ast, lowered: bool) -> Option[(Ast, bool)] {
+    let typed = if lowered {
+        optimizer_types_lowered(in text, sink ast)
+    } else {
+        optimizer_types(in text, sink ast)
+    };
+    let (ast, codes, inferred) = match typed {
         Option::Some(t) => (t.ast, t.codes, t.inferred),
         Option::None => return Option::None,
     };
@@ -491,6 +507,34 @@ const OPTIMIZER_VALIDATION_FAILED: Str = "optimizer validation failed: ";
 // is checked again first, where an annotation the optimizer wrote can fail
 // (`Tensor` spelled without its arguments, `check::check`'s E0761).
 fn lowering_module(in s: HostSession) -> Lowering {
+    lowering_module_of(in s, false)
+}
+
+// The session's parse for lowering: the module as `session_ast` parses it
+// and whether it holds generators. A module with generators is answered when
+// `generators` and the source is one file, lowered by `lower_shells` (its
+// deferred shells become frames and `next` bodies as Rust's parser lowers
+// them); otherwise it is None, which the lowering passes decline.
+fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(Ast, bool)] {
+    let parsed = match session_ast(in s, in text) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    if !has_generator(in parsed) {
+        return Option::Some((parsed, false));
+    }
+    if !generators || s.packaged {
+        return Option::None;
+    }
+    match lower_shells(in text, sink parsed) {
+        ShellLowering::Lowered(lowered) => Option::Some((lowered, true)),
+        ShellLowering::Refused(_) => Option::None,
+    }
+}
+
+// `lowering_module`, answering a single-file module with generators when
+// `generators` (the Lean extraction's world holds their frames).
+fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
     if s.expansion.len() != 0 || s.include_tests {
         return Lowering::LowerDeclined;
     }
@@ -498,16 +542,17 @@ fn lowering_module(in s: HostSession) -> Lowering {
         Option::Some(t) => t,
         Option::None => return Lowering::LowerDeclined,
     };
-    let parsed = match session_ast(in s, in text.as_str()) {
-        Option::Some(a) => a,
+    let (parsed, lowered_generators) = match lowering_parse(in s, in text.as_str(), generators) {
+        Option::Some(parse) => parse,
         Option::None => return Lowering::LowerDeclined,
     };
-    if has_generator(in parsed) {
-        return Lowering::LowerDeclined;
-    }
     let mut rewritten = false;
     let parsed = if s.ast_optimize {
-        let (optimized, changed) = match optimized_ast(in text.as_str(), sink parsed) {
+        let (optimized, changed) = match optimized_ast_of(
+            in text.as_str(),
+            sink parsed,
+            lowered_generators
+        ) {
             Option::Some(result) => result,
             Option::None => return Lowering::LowerDeclined,
         };
@@ -521,15 +566,15 @@ fn lowering_module(in s: HostSession) -> Lowering {
             rewritten = true;
             optimized
         } else {
-            match session_ast(in s, in text.as_str()) {
-                Option::Some(a) => a,
+            match lowering_parse(in s, in text.as_str(), generators) {
+                Option::Some((a, _)) => a,
                 Option::None => return Lowering::LowerDeclined,
             }
         }
     } else {
         parsed
     };
-    if s.packaged {
+    if s.packaged || lowered_generators {
         return Lowering::LowerModule(text, parsed);
     }
     match tensor_module_of(in parsed) {
@@ -575,6 +620,9 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
     EMIT_IR_LOWER_INPUT
 }
 
+// The frame field prefix of a lowered `linear gen fn`'s owned captures.
+const LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
+
 // `EmitLean`: the lowering input of @vesper/lean-extract for the session's
 // module, as `driver_lean_lower_input` encodes the Rust world; `NOT_YET`
 // when the checker or the lowering declines it. A request that does not ask
@@ -584,18 +632,55 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if arg.try_get(0).unwrap_or(0) != EMIT_LEAN_LOWER_INPUT {
         return not_yet(inout s);
     }
-    let (text, parsed) = match lowering_module(in s) {
+    let (text, parsed) = match lowering_module_of(in s, true) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
         Lowering::LowerDeclined => return not_yet(inout s),
     };
-    let words = lean_lower_input_words_of(in text.as_str(), in parsed);
+    let generators = has_generator(in parsed);
+    // A linear generator's frame holds its owned values in `Option` captures
+    // that its `next` takes with a one-armed `match`; the model of that is not
+    // a Lean term yet (the extraction would write a match with no `none` case).
+    if generators && has_linear_capture(in parsed) {
+        return not_yet(inout s);
+    }
+    let words = if generators {
+        lean_lower_input_words_lowered_of(in text.as_str(), in parsed)
+    } else {
+        lean_lower_input_words_of(in text.as_str(), in parsed)
+    };
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return not_yet(inout s);
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words, 1);
+    if generators {
+        return EMIT_LEAN_GENERATOR_RESULT;
+    }
     EMIT_LEAN_LOWER_RESULT
+}
+
+// Whether a lowered generator keeps an owned value in a linear capture slot
+// (`$generator_linear_capture_N`, the frame field of a `linear gen fn`).
+fn has_linear_capture(in a: Ast) -> bool {
+    for i in 0..a.names.len() {
+        let text = name_text(in a, wrapping_u32(i));
+        if text.as_bytes().len() >= LINEAR_CAPTURE_PREFIX.as_bytes().len()
+            && starts_with_prefix(in text.as_bytes(), in LINEAR_CAPTURE_PREFIX.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_prefix(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    for i in 0..prefix.len() {
+        if text.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
 }
 
 // The interface projections of the script lock for the dependencies of

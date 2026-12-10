@@ -239,17 +239,24 @@ struct Enc {
     // receiver marks are read through and the lowered `next` bodies are
     // checked (the other inputs decline such a module).
     generators: bool,
+    // Whether every body with a span is checked, including the lowered
+    // generators' glue (constructors and stream conformances), whose span a
+    // frame's `next` shares: the lowering input reads their expression types
+    // as Rust's checked world holds them (the last body checked keeps a
+    // shared span).
+    glue_bodies: bool,
     names: Interner,
     type_heads: FlatTable[u64, u64],
     type_rows: ChunkSeq[TypeRow],
     type_words: ChunkSeq[u64]
 }
 
-fn enc_new(verification: bool, probe: bool, generators: bool) -> Enc {
+fn enc_new(verification: bool, probe: bool, generators: bool, glue_bodies: bool) -> Enc {
     Enc {
         verification: verification,
         probe: probe,
         generators: generators,
+        glue_bodies: glue_bodies,
         names: interner_new(),
         type_heads: flat_table_new[u64, u64](),
         type_rows: ChunkSeq::new[TypeRow](),
@@ -1708,6 +1715,7 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
             }
         }
         if !shared
+            || e.glue_bodies
             || (e.generators
                 && generator_step(in key_text(in w.c.functions, word32(in functions, i))))
         {
@@ -1827,20 +1835,28 @@ pub fn typing_input_words(in source: Str) -> ChunkSeq[u64] {
 
 pub fn verification_typing_input_words(in source: Str) -> ChunkSeq[u64] {
     let probe = lower_source(in source).ast;
-    typing_words_of(in source, in probe, true, false, false, false)
+    typing_words_of(in source, in probe, true, false, false, false, false)
 }
 
 // `typing_input_words` of the module `module` the caller lowered (a
 // package graph's merged module), `source` being the text its spans index.
 pub fn typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
-    typing_words_of(in source, in module, false, false, false, false)
+    typing_words_of(in source, in module, false, false, false, false, false)
 }
 
 // `typing_input_words_of` for the diagnostics of a module whose generators were
 // lowered (#5756): its stream conformances are not declined and the lowered
 // `next` bodies are checked. The other inputs keep declining such a module.
 pub fn checked_typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
-    typing_words_of(in source, in module, false, false, true, false)
+    typing_words_of(in source, in module, false, false, true, false, false)
+}
+
+// `checked_typing_input_words_of` with every body checked, the lowered
+// generators' glue included: the typing of the module a lowering reads
+// (`lean_lower_input_words_lowered_of`), whose expression types are Rust's
+// checked world's.
+pub fn lowering_typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
+    typing_words_of(in source, in module, false, false, true, false, true)
 }
 
 // `typing_input_words_of` with the suspension markers of the module's deferred
@@ -1849,14 +1865,14 @@ pub fn checked_typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq
 // module's: a shell keeps the item type as its result, so only the types of
 // its expressions mean anything.
 pub fn probe_typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
-    typing_words_of(in source, in module, false, true, true, false)
+    typing_words_of(in source, in module, false, true, true, false, false)
 }
 
 // `typing_input_words_of` of a module `plain_conformance_module` returned:
 // its conformances are `impl` blocks, and the traits they leave behind are
 // the declarations `typing_declined` would refuse.
 pub fn plain_conformance_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
-    typing_words_of(in source, in module, false, false, true, true)
+    typing_words_of(in source, in module, false, false, true, true, false)
 }
 
 // `frontend_checked`: the caller has already ruled out the module's frontend
@@ -1867,7 +1883,8 @@ fn typing_words_of(
     verification: bool,
     probe: bool,
     generators: bool,
-    frontend_checked: bool
+    frontend_checked: bool,
+    glue_bodies: bool
 ) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
     let elaborated = if frontend_checked {
@@ -1883,7 +1900,7 @@ fn typing_words_of(
     }
     r#out.push(1);
     let w = checked_collected_of(in module);
-    let mut e = enc_new(verification, probe, generators);
+    let mut e = enc_new(verification, probe, generators, glue_bodies);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut tail = ChunkSeq::new[u64]();
@@ -2096,7 +2113,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
 // check function bodies or prove trait dispatch.
 pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
-    let mut e = enc_new(false, false, false);
+    let mut e = enc_new(false, false, false, false);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut declarations = ChunkSeq::new[u64]();
@@ -2205,7 +2222,7 @@ fn session_meta_words(
 pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
     let prelude = collected_of(in lower_source(in "").ast);
-    let mut e = enc_new(false, false, false);
+    let mut e = enc_new(false, false, false, false);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut declarations = ChunkSeq::new[u64]();
