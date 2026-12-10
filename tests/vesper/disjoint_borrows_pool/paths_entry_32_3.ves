@@ -1,0 +1,191 @@
+// Converted from tests/disjoint_borrows_pool.rs (`paths_agree_with_vec_state`).
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+// Blocks of dataflow states that own sorted rows.
+struct State {
+    rows: ChunkSeq[u32]
+}
+
+fn mask() -> u64 {
+    511
+}
+
+fn gen_of(b: u64) -> u32 {
+    wrapping_u32(wrapping_mul(b, 2654435761) & mask())
+}
+
+fn kill_of(b: u64) -> u32 {
+    wrapping_u32(wrapping_add(wrapping_mul(b, 40503), 17) & mask())
+}
+
+fn second_pred(b: u64, blocks: u64) -> u64 {
+    wrapping_add(wrapping_mul(b, 7), 3) & wrapping_sub(blocks, 1)
+}
+
+fn row(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Some(v) => v,
+        None => 4294967295
+    }
+}
+
+// The sorted union of `a` and `b` with `g` added and `k` removed.
+fn transfer(in a: ChunkSeq[u32], in b: ChunkSeq[u32], g: u32, k: u32) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::with_capacity[u32](wrapping_add(wrapping_add(a.len(), b.len()), 1));
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    let mut gen_left = true;
+    loop {
+        let x = row(in a, i);
+        let y = row(in b, j);
+        let z = if gen_left { g } else { 4294967295 };
+        let m = if x < y { x } else { y };
+        let m = if z < m { z } else { m };
+        if m == 4294967295 {
+            break;
+        }
+        if x == m {
+            i = wrapping_add(i, 1);
+        }
+        if y == m {
+            j = wrapping_add(j, 1);
+        }
+        if z == m {
+            gen_left = false;
+        }
+        if m != k {
+            r#out.push(m);
+        }
+    }
+    r#out
+}
+
+fn checksum(acc: u64, in rows: ChunkSeq[u32]) -> u64 {
+    let mut h = wrapping_add(wrapping_mul(acc, 31), rows.len());
+    let mut i: u64 = 0;
+    loop {
+        if !(i < rows.len()) {
+            break;
+        }
+        h = wrapping_add(wrapping_mul(h, 3), widen_u64(row(in rows, i)));
+        i = wrapping_add(i, 1);
+    }
+    h
+}
+
+// The state pool on element views: `states[b]` owns its rows.
+pub fn pool_views(blocks: u64, rounds: u64) -> u64 {
+    let mut states = ChunkSeq::with_capacity[State](blocks);
+    let mut b: u64 = 0;
+    loop {
+        if !(b < blocks) {
+            break;
+        }
+        states.push(State { rows: ChunkSeq::new[u32]() });
+        b = wrapping_add(b, 1);
+    }
+    let mut r: u64 = 0;
+    loop {
+        if !(r < rounds) {
+            break;
+        }
+        b = 0;
+        loop {
+            if !(b < blocks) {
+                break;
+            }
+            let p1 = wrapping_add(b, wrapping_sub(blocks, 1)) & wrapping_sub(blocks, 1);
+            let p2 = second_pred(b, blocks);
+            let next = match states.try_get(p1) {
+                Some(s1) => match states.try_get(p2) {
+                    Some(s2) => transfer(in s1.rows, in s2.rows, gen_of(b), kill_of(b)),
+                    None => ChunkSeq::new[u32](),
+                },
+                None => ChunkSeq::new[u32](),
+            };
+            match states.try_get_mut(b) {
+                Some(s) => {
+                    let _old = replace(inout s.rows, sink next);
+                },
+                None => {},
+            }
+            b = wrapping_add(b, 1);
+        }
+        r = wrapping_add(r, 1);
+    }
+    let mut h: u64 = 0;
+    b = 0;
+    loop {
+        if !(b < blocks) {
+            break;
+        }
+        h = match states.try_get(b) {
+            Some(s) => checksum(h, in s.rows),
+            None => h
+        };
+        b = wrapping_add(b, 1);
+    }
+    h
+}
+
+// The same pool written with paths through elements (SH3 lane 2):
+// `states[p].rows` is lent in place and `states[b].rows = next` writes it.
+pub fn pool_paths(blocks: u64, rounds: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut states = ChunkSeq::with_capacity[State](blocks);
+    let mut b: u64 = 0;
+    loop {
+        if !(b < blocks) {
+            break;
+        }
+        states.push(State { rows: ChunkSeq::new[u32]() });
+        b = wrapping_add(b, 1);
+    }
+    let mut r: u64 = 0;
+    loop {
+        if !(r < rounds) {
+            break;
+        }
+        b = 0;
+        loop {
+            if !(b < blocks) {
+                break;
+            }
+            let p1 = wrapping_add(b, wrapping_sub(blocks, 1)) & wrapping_sub(blocks, 1);
+            let p2 = second_pred(b, blocks);
+            let next = transfer(in states[p1].rows, in states[p2].rows, gen_of(b), kill_of(b));
+            states[b].rows = next;
+            b = wrapping_add(b, 1);
+        }
+        r = wrapping_add(r, 1);
+    }
+    let mut h: u64 = 0;
+    b = 0;
+    loop {
+        if !(b < blocks) {
+            break;
+        }
+        h = checksum(h, in states[b].rows);
+        b = wrapping_add(b, 1);
+    }
+    h
+}
+
+pub fn paths_entry(blocks: u64, rounds: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        pool_paths(blocks, rounds)
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+fn main() -> u64 {
+    paths_entry(32, 3)
+}
+
+test {
+    @test
+    fn paths_entry_32_3() -> bool {
+        main() == 3611840674819684032
+    }
+}

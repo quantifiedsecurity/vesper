@@ -125,3 +125,62 @@ fn lean_model_checks_without_axioms_or_sorry() {
     assert!(out.status.success(), "{all}");
     assert!(!all.contains("declaration uses 'sorry'"), "{all}");
 }
+
+/// `// expect: E0xxx` on the first line of a rejected fixture.
+fn expected_code(source: &str) -> String {
+    source
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("// expect: "))
+        .expect("rejected fixtures start with `// expect: E0xxx`")
+        .trim()
+        .to_string()
+}
+
+/// Converted from the root tests/capability_effects_more.rs.
+#[test]
+fn rejected_fixtures_report_their_rule_inside_the_source() {
+    let mut seen = std::collections::BTreeSet::new();
+    for path in fixtures("reject") {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let code = expected_code(&source);
+        let p = path.to_str().unwrap();
+        let out = vesper(&["check", p, "--json"]);
+        assert!(!out.status.success(), "{p}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{p}: invalid json ({e}): {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        let found = json.as_array().cloned().unwrap_or_default();
+        assert!(
+            found.iter().any(|d| d["code"] == code.as_str()),
+            "{p}: expected {code}, got {found:?}"
+        );
+        for d in &found {
+            // Diagnostics never point into the secret prelude, whose spans
+            // lie after the source.
+            let start = d["span"]["start"].as_u64().unwrap() as usize;
+            let end = d["span"]["end"].as_u64().unwrap() as usize;
+            assert!(start < end && end <= source.len(), "{p}: {d}");
+        }
+        let out = vesper(&["check", p]);
+        assert!(!out.status.success(), "{p}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("[{code}]")),
+            "{p}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        seen.insert(code);
+    }
+    // Every new rule has a negative fixture (E0700/E0701/E0100 for the new
+    // ConstDenorm capability, E0702/E0703 for inference and resumes).
+    for code in [
+        "E0100", "E0200", "E0700", "E0701", "E0702", "E0703", "E0707", "E0720", "E0724", "E0725",
+        "E0732",
+    ] {
+        assert!(seen.contains(code), "no fixture for {code}");
+    }
+}

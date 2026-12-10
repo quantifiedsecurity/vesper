@@ -1,0 +1,124 @@
+// Converted from tests/borrowed_box_match.rs (`borrowed_tree_walks_match_rust_natively`).
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+enum Expr {
+    Lit(u64),
+    Neg(Box[Expr]),
+    Add(Box[Expr], Box[Expr]),
+    Mul(Box[Expr], Box[Expr])
+}
+
+fn lcg(x: u64) -> u64 {
+    wrapping_add(wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+}
+
+fn rem(x: u64, n: u64) -> u64 {
+    if n == 0 { 0 } else { x % n }
+}
+
+fn split(rest: u64, x: u64) -> u64 {
+    wrapping_add(1, rem(x >> 33, wrapping_sub(rest, 1)))
+}
+
+fn grow_box(size: u64, seed: u64) -> Expr {
+    if size <= 1 {
+        Expr::Lit(seed >> 40)
+    } else {
+        let x = lcg(seed);
+        let rest = wrapping_sub(size, 1);
+        let k = rem(seed, 5);
+        if k == 1 {
+            Expr::Neg(Box::new(grow_box(rest, x)))
+        } else if rest < 2 {
+            grow_box(rest, x)
+        } else {
+            let left = split(rest, x);
+            let a = grow_box(left, lcg(x));
+            let b = grow_box(wrapping_sub(rest, left), lcg(lcg(x)));
+            if k == 2 {
+                Expr::Mul(Box::new(sink a), Box::new(sink b))
+            } else {
+                Expr::Add(Box::new(sink a), Box::new(sink b))
+            }
+        }
+    }
+}
+
+// Walks the tree through borrows: nothing is moved or freed.
+fn eval(in e: Expr) -> u64 {
+    match e {
+        Expr::Lit(v) => v,
+        Expr::Neg(x) => match x {
+            Box(a) => wrapping_sub(0, eval(in a)),
+        },
+        Expr::Add(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_add(eval(in a), eval(in b)),
+            },
+        },
+        Expr::Mul(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_mul(eval(in a), eval(in b)),
+            },
+        },
+    }
+}
+
+fn count(in e: Expr) -> u64 {
+    match e {
+        Expr::Lit(_) => 1,
+        Expr::Neg(x) => match x {
+            Box(a) => wrapping_add(1, count(in a))
+        },
+        Expr::Add(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_add(1, wrapping_add(count(in a), count(in b)))
+            }
+        },
+        Expr::Mul(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_add(1, wrapping_add(count(in a), count(in b)))
+            }
+        },
+    }
+}
+
+// The consuming walk of tests/std_arena.rs, for comparison.
+fn eval_box(sink e: Expr) -> u64 {
+    match e {
+        Expr::Lit(v) => v,
+        Expr::Neg(x) => match x {
+            Box(a) => wrapping_sub(0, eval_box(sink a))
+        },
+        Expr::Add(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_add(eval_box(sink a), eval_box(sink b))
+            }
+        },
+        Expr::Mul(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_mul(eval_box(sink a), eval_box(sink b))
+            }
+        },
+    }
+}
+
+fn main() -> u64 {
+    let t = grow_box(3000, 12345);
+    let first = eval(in t);
+    let second = eval(in t);
+    let n = count(in t);
+    let last = eval_box(sink t);
+    if first == second && second == last {
+        wrapping_add(first, n)
+    } else {
+        0
+    }
+}
+
+test {
+    @test
+    fn tree_large() -> bool {
+        main() == 7928561220171500689
+    }
+}

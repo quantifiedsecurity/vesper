@@ -1,0 +1,150 @@
+// Converted from tests/fip.rs (`balance_left_executes_identically_across_cek_jit_aot_with_zero_fip_allocs`).
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+copy enum Color {
+    Red,
+    Black
+}
+
+affine struct RbNode[K, V] {
+    color: Color,
+    key: K,
+    val: V,
+    left: Option[Box[RbNode[K, V]]],
+    right: Option[Box[RbNode[K, V]]],
+}
+
+@fip
+fn balance_left[K: mod copy, V](
+    color: Color,
+    key: K,
+    sink val: V,
+    sink left: Option[Box[RbNode[K, V]]],
+    sink right: Option[Box[RbNode[K, V]]],
+) -> Box[RbNode[K, V]] eff [] {
+    match left {
+        Some(Box(RbNode {
+            color: Color::Red,
+            key: lk,
+            val: lv,
+            left: Some(Box(RbNode { color: Color::Red, key: llk, val: llv, left: a, right: b })),
+            right: c,
+        })) => {
+            let new_left = Box::new(RbNode {
+                color: Color::Black,
+                key: llk,
+                val: llv,
+                left: a,
+                right: b
+            });
+            let new_right = Box::new(RbNode { color: Color::Black, key, val, left: c, right });
+            Box::new_in_caller(RbNode {
+                color: Color::Red,
+                key: lk,
+                val: lv,
+                left: Some(new_left),
+                right: Some(new_right)
+            })
+        }
+        other_left => Box::new_in_caller(RbNode { color, key, val, left: other_left, right }),
+    }
+}
+
+fn node_score(sink opt: Option[Box[RbNode[i64, i64]]], mult: i64) -> i64 {
+    match opt {
+        Some(Box(n)) => {
+            let c_score = match n.color {
+                Color::Red => 1,
+                Color::Black => 2
+            };
+            wrapping_add(c_score, wrapping_add(wrapping_mul(n.key, mult), n.val))
+        }
+        None => 0,
+    }
+}
+
+@fip
+fn fip_driver(
+    sink l: Box[RbNode[i64, i64]],
+    sink r: Box[RbNode[i64, i64]],
+) -> Box[RbNode[i64, i64]] eff [] {
+    balance_left[i64, i64](Color::Black, 40, 4, Some(l), Some(r))
+}
+
+fn check_rotation() -> u64 {
+    let a = Box::new(RbNode { color: Color::Black, key: 5, val: 50, left: None, right: None });
+    let b = Box::new(RbNode { color: Color::Black, key: 15, val: 150, left: None, right: None });
+    let c = Box::new(RbNode { color: Color::Black, key: 25, val: 250, left: None, right: None });
+    let r = Box::new(RbNode { color: Color::Black, key: 50, val: 500, left: None, right: None });
+    let ll = Box::new(RbNode {
+        color: Color::Red,
+        key: 10,
+        val: 100,
+        left: Some(a),
+        right: Some(b)
+    });
+    let l = Box::new(RbNode {
+        color: Color::Red,
+        key: 20,
+        val: 200,
+        left: Some(ll),
+        right: Some(c)
+    });
+
+    let Box(root) = fip_driver(sink l, sink r);
+    // Expected after Red-Red left-left rotation:
+    // root: Red (key=20, val=200)
+    // root.left: Black (key=10, val=100, left=5, right=15)
+    // root.right: Black (key=40, val=4, left=25, right=50)
+    let root_ok = match root.color {
+        Color::Red => root.key == 20 && root.val == 200,
+        Color::Black => false
+    };
+    let left_ok = match root.left {
+        Some(Box(nl)) => match nl.color {
+            Color::Black =>
+                nl.key == 10
+                    && nl.val == 100
+                    && node_score(sink nl.left, 1) == 57
+                    && node_score(sink nl.right, 1) == 167,
+            Color::Red => false,
+        },
+        None => false,
+    };
+    let right_ok = match root.right {
+        Some(Box(nr)) => match nr.color {
+            Color::Black =>
+                nr.key == 40
+                    && nr.val == 4
+                    && node_score(sink nr.left, 1) == 277
+                    && node_score(sink nr.right, 1) == 552,
+            Color::Red => false,
+        },
+        None => false,
+    };
+
+    // Fallback case (`other_left => Box::new_in_caller(...)`): black left node triggers no rotation.
+    let bl = Box::new(RbNode { color: Color::Black, key: 7, val: 70, left: None, right: None });
+    let Box(fb) = balance_left[i64, i64](Color::Black, 99, 9, Some(bl), None);
+    let fb_ok = match fb.color {
+        Color::Black => fb.key == 99 && fb.val == 9 && node_score(sink fb.left, 1) == 79,
+        Color::Red => false,
+    };
+
+    if root_ok && left_ok && right_ok && fb_ok {
+        1
+    } else {
+        0
+    }
+}
+
+fn main() -> u64 {
+    check_rotation()
+}
+
+test {
+    @test
+    fn balance_left_result() -> bool {
+        main() == 1
+    }
+}
