@@ -1,10 +1,13 @@
-//! The Vesper `vesper-<tool>` executables against their Rust twins (#6647).
+//! The Vesper `vesper-<tool>` executables against what their Rust twins
+//! printed (#6647, #6970).
 //!
 //! Each tool in [`TOOLS`] has a Vesper package under `packages/`. The test
-//! builds it with the shipped compiler into `vesper-<tool>` and runs it and the
-//! Rust binary of this crate on the same arguments and standard input. The
-//! standard output, standard error and exit status must be equal, byte for
-//! byte. A tool leaves the Rust table when its row has no difference.
+//! builds it with the shipped compiler into `vesper-<tool>` and runs it on the
+//! arguments and standard input of each case. The standard output, standard
+//! error, exit status and written files must equal the checked-in answers of
+//! the Rust tool (`goldens/<tool>.answers`, see [`golden`]). A tool whose
+//! `rust` field is set (`attest`, not swapped yet) is compared with that Rust
+//! binary of this crate instead.
 //!
 //! The compiler is the one `vesper_tools::compiler::locate` finds
 //! (`VESPER_COMPILER`, else `vesper` on `PATH`). Without one the test says so
@@ -73,11 +76,12 @@ const fn after(
     }
 }
 
-/// A tool with a Vesper package: its name, the Rust binary, the package
-/// directory under `packages/` and the cases.
+/// A tool with a Vesper package: its name, the Rust binary while it is still
+/// compared with one (else its goldens), the package directory under
+/// `packages/` and the cases.
 struct Tool {
     name: &'static str,
-    rust: &'static str,
+    rust: Option<&'static str>,
     package: &'static str,
     cases: &'static [Case],
     /// Cases built at run time, from tables of file contents.
@@ -3384,77 +3388,77 @@ const SIMD_CASES: &[Case] = &[
 const TOOLS: &[Tool] = &[
     Tool {
         name: "simd",
-        rust: env!("CARGO_BIN_EXE_vesper-simd"),
+        rust: Some(env!("CARGO_BIN_EXE_vesper-simd")),
         package: "vesper-tool-simd",
         cases: SIMD_CASES,
         generated: no_generated,
     },
     Tool {
         name: "audit",
-        rust: env!("CARGO_BIN_EXE_vesper-audit"),
+        rust: None,
         package: "vesper-tool-audit",
         cases: AUDIT_CASES,
         generated: audit_generated,
     },
     Tool {
         name: "traceparent",
-        rust: env!("CARGO_BIN_EXE_vesper-traceparent"),
+        rust: None,
         package: "vesper-tool-traceparent",
         cases: TRACEPARENT_CASES,
         generated: no_generated,
     },
     Tool {
         name: "tee",
-        rust: env!("CARGO_BIN_EXE_vesper-tee"),
+        rust: None,
         package: "vesper-tool-tee",
         cases: TEE_CASES,
         generated: no_generated,
     },
     Tool {
         name: "grammar",
-        rust: env!("CARGO_BIN_EXE_vesper-grammar"),
+        rust: None,
         package: "vesper-tool-grammar",
         cases: GRAMMAR_CASES,
         generated: no_generated,
     },
     Tool {
         name: "json",
-        rust: env!("CARGO_BIN_EXE_vesper-json"),
+        rust: None,
         package: "vesper-tool-json",
         cases: JSON_CASES,
         generated: no_generated,
     },
     Tool {
         name: "semver",
-        rust: env!("CARGO_BIN_EXE_vesper-semver"),
+        rust: None,
         package: "vesper-tool-semver",
         cases: SEMVER_CASES,
         generated: no_generated,
     },
     Tool {
         name: "sbom",
-        rust: env!("CARGO_BIN_EXE_vesper-sbom"),
+        rust: None,
         package: "vesper-tool-sbom",
         cases: SBOM_CASES,
         generated: no_generated,
     },
     Tool {
         name: "cas",
-        rust: env!("CARGO_BIN_EXE_vesper-cas"),
+        rust: None,
         package: "vesper-tool-cas",
         cases: CAS_CASES,
         generated: no_generated,
     },
     Tool {
         name: "resolve",
-        rust: env!("CARGO_BIN_EXE_vesper-resolve"),
+        rust: None,
         package: "vesper-tool-resolve",
         cases: RESOLVE_CASES,
         generated: no_generated,
     },
     Tool {
         name: "attest",
-        rust: env!("CARGO_BIN_EXE_vesper-attest"),
+        rust: Some(env!("CARGO_BIN_EXE_vesper-attest")),
         package: "vesper-tool-attest",
         cases: ATTEST_CASES,
         generated: no_generated,
@@ -3554,6 +3558,25 @@ fn without_staging_names(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What stands for the run directory in a message that names it (its name has
+/// the process number in it).
+const RUN_DIR: &[u8] = b"<run>";
+
+/// `bytes` with the run directory `dir` replaced by [`RUN_DIR`].
+fn without_run_dir(bytes: &[u8], dir: &Path) -> Vec<u8> {
+    let name = dir.to_string_lossy();
+    let name = name.as_bytes();
+    let mut out = vec![];
+    let mut rest = bytes;
+    while let Some(at) = rest.windows(name.len()).position(|window| window == name) {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(RUN_DIR);
+        rest = &rest[at + name.len()..];
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 impl std::fmt::Debug for Outcome {
     /// The output as text, so a difference can be read.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3565,6 +3588,201 @@ impl std::fmt::Debug for Outcome {
             String::from_utf8_lossy(&self.stderr),
             self.outputs
         )
+    }
+}
+
+/// Checked-in answers ("tool answers v1"): what the Rust tool printed and
+/// wrote for each case, recorded once, so a tool whose Rust twin is deleted is
+/// still compared with it (#6970).
+///
+/// One file per tool, `crates/vesper-tools/goldens/<tool>.answers`:
+///
+/// ```text
+/// #vesper-tool-answers v1
+/// #recorded-by rust <commit> <date>
+/// <case>\t<arguments>\t<status>\t<stdout>\t<stderr>\t<output file>...
+/// ```
+///
+/// `<case>` is the position of the case in its table (cases, then generated
+/// cases), `<arguments>` the escaped arguments joined by a space (so a change
+/// to a table cannot go unnoticed), and an output file is `-` when missing.
+/// A stream is `=<escaped text>` when it is valid UTF-8 of at most
+/// [`golden::INLINE_MAX`] bytes, else `blake3:<hex>:<length>`. The escapes are
+/// `\\`, `\t`, `\n`, `\r` and `\xNN` for other control characters.
+///
+/// `VESPER_GOLDEN_BLESS=1` rewrites the files from the Vesper tools; the diff
+/// of the change is the review.
+mod golden {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A stream up to this many bytes (valid UTF-8) is stored as text.
+    pub const INLINE_MAX: usize = 1024;
+    const FORMAT_LINE: &str = "#vesper-tool-answers v1";
+    const PROVENANCE_PREFIX: &str = "#recorded-by ";
+    const INLINE_PREFIX: char = '=';
+    const MISSING_FILE: &str = "-";
+    const NO_STATUS: &str = "signal";
+    const BLESS_ENV: &str = "VESPER_GOLDEN_BLESS";
+    /// The digits of a case number: tables stay sorted as text.
+    const CASE_DIGITS: usize = 5;
+    /// The provenance a blessed file gets.
+    const BLESSED_BY: &str = "#recorded-by vesper (blessed from the Vesper tool)";
+
+    pub fn escape(text: &str) -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn stream(bytes: &[u8]) -> String {
+        match std::str::from_utf8(bytes) {
+            Ok(text) if bytes.len() <= INLINE_MAX => format!("{INLINE_PREFIX}{}", escape(text)),
+            _ => format!("blake3:{}:{}", blake3::hash(bytes).to_hex(), bytes.len()),
+        }
+    }
+
+    /// The row of `outcome` for the case at `index` run with `args`.
+    pub fn row(index: usize, args: &[String], outcome: &Outcome) -> String {
+        let mut fields = vec![
+            format!("{index:0CASE_DIGITS$}"),
+            escape(&args.join(" ")),
+            outcome
+                .status
+                .map_or_else(|| NO_STATUS.to_string(), |code| code.to_string()),
+            stream(&outcome.stdout),
+            stream(&outcome.stderr),
+        ];
+        for file in &outcome.outputs {
+            fields.push(match file {
+                Some(bytes) => stream(bytes),
+                None => MISSING_FILE.to_string(),
+            });
+        }
+        fields.join("\t")
+    }
+
+    /// The goldens of one tool.
+    pub struct Goldens {
+        path: PathBuf,
+        header: Vec<String>,
+        rows: BTreeMap<String, String>,
+        seen: Vec<String>,
+        bless: bool,
+        changed: usize,
+    }
+
+    fn directory() -> PathBuf {
+        for base in [
+            Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(),
+            PathBuf::from("crates/vesper-tools"),
+        ] {
+            let dir = base.join("goldens");
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+        panic!("no goldens directory beside the test")
+    }
+
+    impl Goldens {
+        pub fn load(tool: &str) -> Goldens {
+            let bless = std::env::var(BLESS_ENV).is_ok_and(|v| v != "0");
+            let path = directory().join(format!("{tool}.answers"));
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let mut header = vec![];
+            let mut rows = BTreeMap::new();
+            for line in text.lines() {
+                if line.starts_with('#') {
+                    header.push(line.to_string());
+                } else if let Some((case, _)) = line.split_once('\t') {
+                    rows.insert(case.to_string(), line.to_string());
+                }
+            }
+            assert!(
+                bless || header.first().is_some_and(|line| line == FORMAT_LINE),
+                "{}: not a tool answers file (run with {BLESS_ENV}=1 to write it)",
+                path.display()
+            );
+            Goldens {
+                path,
+                header,
+                rows,
+                seen: vec![],
+                bless,
+                changed: 0,
+            }
+        }
+
+        /// Compare `row` with the golden of its case; a difference is added to
+        /// `differences` (or, when blessing, written).
+        pub fn expect(&mut self, tool: &str, row: String, differences: &mut Vec<String>) {
+            let case = row.split('\t').next().unwrap().to_string();
+            self.seen.push(case.clone());
+            match self.rows.get(&case) {
+                Some(golden) if *golden == row => {}
+                _ if self.bless => {
+                    self.rows.insert(case, row);
+                    self.changed += 1;
+                }
+                Some(golden) => differences.push(format!(
+                    "vesper-{tool} case {case}\n  golden: {golden}\n  vesper: {row}"
+                )),
+                None => differences.push(format!(
+                    "vesper-{tool} case {case} has no golden row\n  vesper: {row}"
+                )),
+            }
+        }
+
+        /// A row for a case no table has any more is a difference too.
+        pub fn finish(mut self, tool: &str, differences: &mut Vec<String>) {
+            let stale: Vec<String> = self
+                .rows
+                .keys()
+                .filter(|case| !self.seen.contains(case))
+                .cloned()
+                .collect();
+            if self.bless {
+                for case in &stale {
+                    self.rows.remove(case);
+                }
+                let mut text = String::new();
+                text.push_str(FORMAT_LINE);
+                text.push('\n');
+                let provenance = self
+                    .header
+                    .iter()
+                    .find(|line| line.starts_with(PROVENANCE_PREFIX))
+                    .map_or(BLESSED_BY, |line| line.as_str());
+                text.push_str(provenance);
+                text.push('\n');
+                for row in self.rows.values() {
+                    text.push_str(row);
+                    text.push('\n');
+                }
+                fs::create_dir_all(self.path.parent().unwrap()).unwrap();
+                fs::write(&self.path, text).unwrap();
+                eprintln!(
+                    "vesper-{tool}: {} rows written, {} changed, {} removed",
+                    self.rows.len(),
+                    self.changed,
+                    stale.len()
+                );
+            } else {
+                for case in stale {
+                    differences.push(format!("vesper-{tool} golden case {case} has no case"));
+                }
+            }
+        }
     }
 }
 
@@ -3603,8 +3821,8 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
     let output = child.wait_with_output().unwrap();
     Outcome {
         status: output.status.code(),
-        stdout: output.stdout,
-        stderr: without_staging_names(&output.stderr),
+        stdout: without_run_dir(&output.stdout, dir),
+        stderr: without_run_dir(&without_staging_names(&output.stderr), dir),
         outputs: case
             .outputs
             .iter()
@@ -3614,7 +3832,7 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
 }
 
 #[test]
-fn vesper_tools_match_their_rust_twins() {
+fn vesper_tools_match_their_answers() {
     let compiler = match vesper_tools::compiler::locate() {
         Ok(path) => path,
         Err(e) => {
@@ -3664,17 +3882,30 @@ fn vesper_tools_match_their_rust_twins() {
             String::from_utf8_lossy(&built.stderr)
         );
         let generated = (tool.generated)();
-        for case in tool.cases.iter().chain(&generated) {
+        let mut goldens = tool
+            .rust
+            .is_none()
+            .then(|| golden::Goldens::load(tool.name));
+        for (index, case) in tool.cases.iter().chain(&generated).enumerate() {
             // Both run in the same directory, one after the other: some
             // messages name it.
-            let rust = run(Path::new(tool.rust), case, &dir.join("run"));
             let vesper = run(&exe, case, &dir.join("run"));
-            if rust != vesper {
-                differences.push(format!(
-                    "vesper-{} {:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}",
-                    tool.name, case.args,
-                ));
+            let args: Vec<String> = case.args.iter().map(|arg| arg.to_string()).collect();
+            let row = golden::row(index, &args, &vesper);
+            if let Some(rust_exe) = tool.rust {
+                let rust = run(Path::new(rust_exe), case, &dir.join("run"));
+                if rust != vesper {
+                    differences.push(format!(
+                        "vesper-{} {:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}",
+                        tool.name, case.args,
+                    ));
+                }
+            } else if let Some(goldens) = goldens.as_mut() {
+                goldens.expect(tool.name, row, &mut differences);
             }
+        }
+        if let Some(goldens) = goldens {
+            goldens.finish(tool.name, &mut differences);
         }
     }
     let _ = fs::remove_dir_all(&dir);
@@ -3682,8 +3913,9 @@ fn vesper_tools_match_their_rust_twins() {
 }
 
 /// The replay tool reads `.vchrono` bundles, which a table of constant bytes
-/// cannot hold: this test makes them with `vesper_chrono`, then runs the Rust
-/// and the Vesper `replay` over the same files and arguments.
+/// cannot hold: this test makes them with `vesper_chrono`, then runs the Vesper
+/// `replay` over the same files and arguments and compares it with the
+/// goldens of the Rust tool.
 mod replay {
     use super::*;
     use vesper_chrono::{
@@ -3699,7 +3931,7 @@ mod replay {
     const MAC_BYTES: usize = 32;
     const MAGIC_BYTES: usize = 8;
     const SECRET: &[u8] = b"hunter2-secret";
-    /// How many of the cases succeed and fail in the Rust tool, at least.
+    /// How many of the cases succeed and fail, at least.
     const MIN_OK_CASES: usize = 40;
     const MIN_FAILED_CASES: usize = 60;
     /// Bytes of one wire header of a record.
@@ -4189,14 +4421,14 @@ mod replay {
             .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
         Outcome {
             status: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            stdout: without_run_dir(&output.stdout, dir),
+            stderr: without_run_dir(&output.stderr, dir),
             outputs: Vec::new(),
         }
     }
 
     #[test]
-    fn vesper_replay_matches_its_rust_twin() {
+    fn vesper_replay_matches_its_answers() {
         let compiler = match vesper_tools::compiler::locate() {
             Ok(path) => path,
             Err(e) => {
@@ -4227,25 +4459,21 @@ mod replay {
         let mut compared = 0;
         let mut succeeded = 0;
         let mut failed = 0;
-        for args in cases() {
-            let rust = run_owned(
-                Path::new(env!("CARGO_BIN_EXE_vesper-replay")),
-                &args,
-                &files,
-                &dir.join("rust"),
-            );
+        let mut goldens = golden::Goldens::load("replay");
+        for (index, args) in cases().into_iter().enumerate() {
             let vesper = run_owned(&exe, &args, &files, &dir.join("vesper"));
             compared += 1;
-            match rust.status {
+            match vesper.status {
                 Some(0) => succeeded += 1,
                 _ => failed += 1,
             }
-            if rust != vesper {
-                differences.push(format!(
-                    "vesper-replay {args:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}"
-                ));
-            }
+            goldens.expect(
+                "replay",
+                golden::row(index, &args, &vesper),
+                &mut differences,
+            );
         }
+        goldens.finish("replay", &mut differences);
         let _ = fs::remove_dir_all(&dir);
         assert!(
             differences.is_empty(),
