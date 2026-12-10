@@ -993,6 +993,9 @@ const FOREIGN_PARAM_MAPPING_SINK: u64 = 13;
 // A nullable pointer to a scalar: `Option[T]` in memory.
 const FOREIGN_PARAM_OPTION_POINTER: u64 = 14;
 const FOREIGN_PARAM_STRUCT_POINTER: u64 = 15;
+// A tuple (or an `Option` of one) marshalled element by element.
+const FOREIGN_PARAM_TUPLE_SLICE: u64 = 17;
+const SLICE_SCALAR: u64 = 0;
 // The field kinds of a wire layout's words (`body_wire`).
 const WIRE_INTEGER: u64 = 0;
 const WIRE_BYTES: u64 = 1;
@@ -2994,6 +2997,10 @@ impl Body {
         // 0 for a scalar.
         let mut copy_wires: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut wires: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // A copied-back tuple's words (`slice_words`), by index plus one, 0 for
+        // none: `[kind, n, element bytes, scalar or layout index, offsets...]`.
+        let mut copy_slices: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut slice_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut packed = ChunkSeq::new[PackedU32Argument]();
         // Each consumed mapping's header, data, length and stride
         // (`released`).
@@ -3285,6 +3292,7 @@ impl Body {
                 copy_targets.push(at32(in lent_ptrs, wrapping_sub(lent_ptrs.len(), 1)));
                 copy_scalars.push(scalar);
                 copy_wires.push(0);
+                copy_slices.push(0);
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
             } else if form == FOREIGN_PARAM_OPTION_POINTER {
@@ -3319,6 +3327,7 @@ impl Body {
                     copy_targets.push(payload.id);
                     copy_scalars.push(scalar);
                     copy_wires.push(0);
+                    copy_slices.push(0);
                 }
                 let null = ins_iconst(inout b, module_pointer_type(in m), 0);
                 let passed = ins_select(inout b, is_some, buffer, null);
@@ -3339,9 +3348,103 @@ impl Body {
                     copy_targets.push(value.id);
                     copy_scalars.push(0);
                     copy_wires.push(wrapping_add(layout_at, 1));
+                    copy_slices.push(0);
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
+            } else if form == FOREIGN_PARAM_TUPLE_SLICE {
+                // `foreign_option` and `foreign_slice` of a tuple: each
+                // element written into a zeroed C array (or the tuple lent
+                // in place when its elements already are in their C layout),
+                // `(NULL, 0)` for a `None`.
+                let nullable = w.next();
+                let some = w.next();
+                let some_offset = w.next();
+                let size = w.next();
+                let writes = w.next();
+                let identical = w.next();
+                let kind = w.next();
+                let count = w.next();
+                let element_scalar = if kind == SLICE_SCALAR { w.next() } else { 0 };
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                for _ in 0..count {
+                    offsets.push(w.next());
+                }
+                let layout_at = wires.len();
+                if kind != SLICE_SCALAR && identical == 0 {
+                    read_wire(inout w, inout wires);
+                }
+                let element_bytes = scalar;
+                // The argument is evaluated by value, which copies it to
+                // storage of its own: an `in` argument is that copy, an
+                // `inout` one is the place itself and the copy is dead.
+                let copy = self.storage(inout b, in m, size);
+                self.copy_words(inout b, value, copy, size);
+                let place = if writes != 0 { value } else { copy };
+                let mut is_some = Value { id: invalid() };
+                let payload = if nullable != 0 {
+                    let tag = ins_load(inout b, ty_i64(), PLAIN, place, 0);
+                    is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
+                    ins_iadd_imm(inout b, place, wrapping_i64(some_offset))
+                } else {
+                    place
+                };
+                let mut pointer_arg = payload;
+                if identical == 0 {
+                    let buffer = self.zeroed(inout b, in m, wrapping_mul(count, element_bytes));
+                    for i in 0..count {
+                        let native = at64(in offsets, i);
+                        let at = wrapping_mul(i, element_bytes);
+                        if kind == SLICE_SCALAR {
+                            let word =
+                                ins_load(inout b, ty_i64(), PLAIN, payload, wrapping_i32(native));
+                            let narrowed = if foreign_bits(element_scalar) == WORD_BITS {
+                                word
+                            } else {
+                                ins_ireduce(inout b, foreign_carrier(element_scalar), word)
+                            };
+                            ins_store(inout b, PLAIN, narrowed, buffer, wrapping_i32(at));
+                        } else {
+                            let inner = ins_iadd_imm(inout b, payload, wrapping_i64(native));
+                            let _ = wire_write(inout b, in wires, layout_at, inner, buffer, at);
+                        }
+                    }
+                    if writes != 0 {
+                        copy_guards.push(is_some.id);
+                        copy_buffers.push(buffer.id);
+                        copy_targets.push(payload.id);
+                        copy_scalars.push(element_scalar);
+                        copy_wires.push(0);
+                        copy_slices.push(wrapping_add(slice_words.len(), 1));
+                        slice_words.push(kind);
+                        slice_words.push(count);
+                        slice_words.push(element_bytes);
+                        let detail = if kind == SLICE_SCALAR {
+                            element_scalar
+                        } else {
+                            layout_at
+                        };
+                        slice_words.push(detail);
+                        for i in 0..count {
+                            slice_words.push(at64(in offsets, i));
+                        }
+                    }
+                    pointer_arg = buffer;
+                }
+                let mut length_arg = Value { id: invalid() };
+                if nullable != 0 {
+                    let null = ins_iconst(inout b, module_pointer_type(in m), 0);
+                    pointer_arg = ins_select(inout b, is_some, pointer_arg, null);
+                    let len = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
+                    let zero = ins_iconst(inout b, ty_i64(), 0);
+                    length_arg = ins_select(inout b, is_some, len, zero);
+                } else {
+                    length_arg = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
+                }
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                args.push(pointer_arg.id);
+                args.push(length_arg.id);
             } else if form == FOREIGN_PARAM_PACKED_U32 {
                 let buffer = pack_u32_wire(inout b, in m, value, scalar);
                 packed.push(PackedU32Argument { native: value, buffer: buffer, bytes: scalar });
@@ -3586,7 +3689,38 @@ impl Body {
                 switch_to_block(inout b, then);
             }
             let wire = at64(in copy_wires, k);
-            if wire != 0 {
+            let slice = at64(in copy_slices, k);
+            if slice != 0 {
+                let at = wrapping_sub(slice, 1);
+                let kind = at64(in slice_words, at);
+                let count = at64(in slice_words, wrapping_add(at, 1));
+                let element_bytes = at64(in slice_words, wrapping_add(at, 2));
+                let detail = at64(in slice_words, wrapping_add(at, 3));
+                for i in 0..count {
+                    let native = at64(in slice_words, wrapping_add(wrapping_add(at, 4), i));
+                    let from = wrapping_mul(i, element_bytes);
+                    if kind == SLICE_SCALAR {
+                        let word = ins_load(
+                            inout b,
+                            foreign_carrier(detail),
+                            PLAIN,
+                            buffer,
+                            wrapping_i32(from)
+                        );
+                        let widened = if foreign_bits(detail) == WORD_BITS {
+                            word
+                        } else if (detail & FOREIGN_SIGNED) != 0 {
+                            ins_sextend(inout b, ty_i64(), word)
+                        } else {
+                            ins_uextend(inout b, ty_i64(), word)
+                        };
+                        ins_store(inout b, PLAIN, widened, ptr, wrapping_i32(native));
+                    } else {
+                        let inner = ins_iadd_imm(inout b, ptr, wrapping_i64(native));
+                        let _ = wire_read(inout b, in wires, detail, buffer, from, inner);
+                    }
+                }
+            } else if wire != 0 {
                 let _ = wire_read(inout b, in wires, wrapping_sub(wire, 1), buffer, 0, ptr);
             } else {
                 let word = ins_load(inout b, foreign_carrier(narrow), PLAIN, buffer, 0);

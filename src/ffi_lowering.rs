@@ -2096,8 +2096,35 @@ pub mod plan_probe {
                         words.extend([BODY_PARAM_PINNED, 0])
                     }
                 }
-                ParameterType::Slice { element, .. } => {
-                    words.extend([BODY_PARAM_SLICE, element.size() as u64])
+                ParameterType::Slice {
+                    element,
+                    access,
+                    nullable,
+                } => {
+                    words.extend([BODY_PARAM_SLICE, element.size() as u64]);
+                    // A sequence view is lent in place; a tuple (or an
+                    // `Option` of one) is marshalled by its element: the
+                    // table says how.
+                    let (identical, kind) = match element {
+                        sys::Pointee::Scalar(s) => (s.bits() == 64, SLICE_SCALAR),
+                        sys::Pointee::Struct(w) => (
+                            crate::native::ffi::identical_struct(w.layout(), little),
+                            SLICE_STRUCT,
+                        ),
+                    };
+                    enums.push(
+                        u64::from(*nullable)
+                            | u64::from(*access == sys::Access::Inout) << SLICE_WRITES_SHIFT
+                            | u64::from(identical) << SLICE_IDENTICAL_SHIFT,
+                    );
+                    enums.push(kind);
+                    match element {
+                        sys::Pointee::Scalar(s) => enums.push(scalar(*s)),
+                        sys::Pointee::Struct(w) if !identical => {
+                            wire_words(w.layout(), little, &mut enums)
+                        }
+                        sys::Pointee::Struct(_) => {}
+                    }
                 }
                 // A pinned buffer passes its sequence's `(data, len)`.
                 ParameterType::Pinned { .. } => words.extend([BODY_PARAM_PINNED, 0]),
@@ -2409,6 +2436,14 @@ pub mod plan_probe {
     /// the word is the struct's size, its layout words are in the table
     /// after the fixed words, in parameter order with the enum tables.
     pub const BODY_PARAM_STRUCT_POINTER: u64 = 15;
+    /// A slice parameter's table words: flags (nullable, writable shifted by
+    /// [`SLICE_WRITES_SHIFT`], already in its C layout shifted by
+    /// [`SLICE_IDENTICAL_SHIFT`]), the element kind ([`SLICE_SCALAR`] and its
+    /// scalar, or [`SLICE_STRUCT`] and, unless identical, its wire layout).
+    pub const SLICE_WRITES_SHIFT: u64 = 1;
+    pub const SLICE_IDENTICAL_SHIFT: u64 = 2;
+    pub const SLICE_SCALAR: u64 = 0;
+    pub const SLICE_STRUCT: u64 = 1;
     /// Field kinds in a wire layout's words.
     pub const WIRE_INTEGER: u64 = 0;
     pub const WIRE_BYTES: u64 = 1;

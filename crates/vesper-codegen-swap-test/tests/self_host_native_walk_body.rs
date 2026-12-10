@@ -5463,6 +5463,7 @@ const FFI_POINTERS_VSYS: &str = r#"sys library Ptrs (
     wire struct Hdr { magic: u32be, version: u8, tag: ByteArray[3], length: u64 }
     wire struct Inner { a: i16, b: i8, gap: ZeroPad[1] }
     wire struct Outer { id: u32be, inner: Inner, last: u64 }
+    wire struct Overlapped { internal: u64, internal_high: u64, offset: u32, offset_high: u32, event: u64 }
     fn split(value: u64, nocapture out out: Pair) -> ForeignVal[i32];
     fn hdr_sum(nocapture in h: Hdr) -> ForeignVal[u64];
     fn hdr_bump(nocapture inout h: Hdr) -> ForeignVal[Unit];
@@ -5470,6 +5471,13 @@ const FFI_POINTERS_VSYS: &str = r#"sys library Ptrs (
     fn opt_get(nocapture in p: Option[u32]) -> ForeignVal[u32];
     fn opt_bump(nocapture inout p: Option[u32]) -> ForeignVal[Unit];
     fn opt_narrow(nocapture inout p: Option[i16]) -> ForeignVal[Unit];
+    fn pairs(nocapture inout ps: CSlice[Pair]) -> ForeignVal[Unit];
+    fn hdrs(nocapture in hs: CSlice[Hdr]) -> ForeignVal[u64];
+    fn wide(nocapture inout xs: CSlice[i16]) -> ForeignVal[Unit];
+    fn maybe(nocapture inout xs: Option[CSlice[u32]]) -> ForeignVal[u32];
+    // Win32's `LockFileEx` shape: five words and an `inout` wire struct,
+    // returning a `(value, OS error)` pair.
+    fn lock(h: u64, flags: u32, reserved: u32, low: u32, high: u32, nocapture inout o: Overlapped) -> ForeignVal[i32] errno;
 }
 "#;
 
@@ -5510,12 +5518,44 @@ pub fn options() -> u64 eff [Ffi[Ptrs]] {
     wrapping_add(widen_u64(wrapping_add(x, y)), wrapping_add(widen_u64(after), gone))
 }
 
+pub fn slices() -> u64 eff [Ffi[Ptrs]] {
+    let mut ps = (Pair { lo: 1, hi: 2 }, Pair { lo: 3, hi: 4 });
+    Ptrs::pairs(inout ps);
+    let hs = (
+        Hdr { magic: 1, version: 2, tag: (3, 4, 5), length: 6 },
+        Hdr { magic: 7, version: 8, tag: (9, 1, 2), length: 3 },
+    );
+    let total = Ptrs::hdrs(in hs);
+    let mut xs: (i16, i16, i16) = (-1, 2, -3);
+    Ptrs::wide(inout xs);
+    let mut ys: Option[(u32, u32)] = Some((5, 6));
+    let mut zs: Option[(u32, u32)] = None;
+    let a = Ptrs::maybe(inout ys);
+    let b = Ptrs::maybe(inout zs);
+    let (p0, p1) = ps;
+    let (x0, _, x2) = xs;
+    let low = wrapping_add(widen_u64(p0.lo), widen_u64(p1.hi));
+    let high = wrapping_add(widen_u64(a), widen_u64(b));
+    let sign: u64 = if wrapping_add(x0, x2) < 0 { 1 } else { 2 };
+    wrapping_add(wrapping_add(low, total), wrapping_add(high, sign))
+}
+
+pub fn locking() -> u64 eff [Ffi[Ptrs]] {
+    let mut o = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0 };
+    let (ok, e) = Ptrs::lock(9, 2, 0, 4294967295, 4294967295, inout o);
+    if ok == 0 {
+        widen_u64(e)
+    } else {
+        o.event
+    }
+}
+
 pub fn main() -> u64 eff [Ffi[Ptrs]] {
-    wrapping_add(structs(), options())
+    wrapping_add(wrapping_add(structs(), options()), wrapping_add(slices(), locking()))
 }
 "#;
 
-const MIN_FFI_POINTERS_EMITTED: u64 = 2;
+const MIN_FFI_POINTERS_EMITTED: u64 = 4;
 
 #[test]
 fn vesper_foreign_struct_and_option_pointers_match() {
@@ -5583,8 +5623,8 @@ const MIN_FFI_CALLBACKS_EMITTED: u64 = 16;
 const MIN_FFI_THREADS_EMITTED: u64 = 8;
 /// Every function of `vsys_values` but one.
 const MIN_FFI_VALUES_PACKAGE_EMITTED: u64 = 22;
-/// `bridge` without the slice, record and nullable-slice cases.
-const MIN_FFI_BRIDGE_EMITTED: u64 = 16;
+/// `bridge` without its `parallel_for` cases (the callbacks lane's).
+const MIN_FFI_BRIDGE_EMITTED: u64 = 22;
 /// Every function of `foreign_memory`: consumed mappings, mapping results
 /// and pinned buffers.
 const MIN_FFI_MEMORY_EMITTED: u64 = 32;
