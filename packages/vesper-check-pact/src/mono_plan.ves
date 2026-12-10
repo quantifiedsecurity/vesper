@@ -63,8 +63,45 @@ struct PlanState {
     // trait, the implementing type and the conformance selected.
     vt_trait: ChunkSeq[u32],
     vt_ty: ChunkSeq[u32],
-    vt_conf: ChunkSeq[u64]
+    vt_conf: ChunkSeq[u64],
+    // Each vtable's slot targets, in the trait's method order: the
+    // conformance function (instance) the slot function calls.
+    vt_slot_start: ChunkSeq[u32],
+    vt_slot_count: ChunkSeq[u32],
+    vt_slots: ChunkSeq[u32],
+    // The `dyn` parameters of each call (`DynCoercion`s), one row per
+    // parameter in name order, by caller name symbol and call span.
+    dc_caller: ChunkSeq[u32],
+    dc_span_start: ChunkSeq[u64],
+    dc_span_end: ChunkSeq[u64],
+    dc_callee: ChunkSeq[u32],
+    dc_generic: ChunkSeq[u32],
+    dc_how: ChunkSeq[u8],
+    dc_arg: ChunkSeq[u32],
+    // The calls of vtable stubs: caller, span, trait, method and the name
+    // of the receiver's type (`NONE32` when the call has none).
+    sc_caller: ChunkSeq[u32],
+    sc_span_start: ChunkSeq[u64],
+    sc_span_end: ChunkSeq[u64],
+    sc_trait: ChunkSeq[u32],
+    sc_method: ChunkSeq[u32],
+    sc_self: ChunkSeq[u32],
+    // The boxed-object coercions: caller, span, and the vtable's index
+    // (`NONE32` when the program has none).
+    bx_caller: ChunkSeq[u32],
+    bx_span_start: ChunkSeq[u64],
+    bx_span_end: ChunkSeq[u64],
+    bx_vtable: ChunkSeq[u32]
 }
+
+// How a call gives a `dyn` parameter its vtable (`DYN_*` of the evaluator's
+// effect table): unresolved, forwarded from the caller's own `dyn`
+// parameter (the argument is its generic), a vtable of the plan (the
+// argument is its index), or a lent boxed object.
+pub const DYN_UNRESOLVED: u8 = 0;
+pub const DYN_FORWARD: u8 = 1;
+pub const DYN_VTABLE: u8 = 2;
+pub const DYN_BOXED: u8 = 3;
 
 fn plan_state_new() -> PlanState {
     PlanState {
@@ -84,8 +121,40 @@ fn plan_state_new() -> PlanState {
         rw_target: ChunkSeq::new[u32](),
         vt_trait: ChunkSeq::new[u32](),
         vt_ty: ChunkSeq::new[u32](),
-        vt_conf: ChunkSeq::new[u64]()
+        vt_conf: ChunkSeq::new[u64](),
+        vt_slot_start: ChunkSeq::new[u32](),
+        vt_slot_count: ChunkSeq::new[u32](),
+        vt_slots: ChunkSeq::new[u32](),
+        dc_caller: ChunkSeq::new[u32](),
+        dc_span_start: ChunkSeq::new[u64](),
+        dc_span_end: ChunkSeq::new[u64](),
+        dc_callee: ChunkSeq::new[u32](),
+        dc_generic: ChunkSeq::new[u32](),
+        dc_how: ChunkSeq::new[u8](),
+        dc_arg: ChunkSeq::new[u32](),
+        sc_caller: ChunkSeq::new[u32](),
+        sc_span_start: ChunkSeq::new[u64](),
+        sc_span_end: ChunkSeq::new[u64](),
+        sc_trait: ChunkSeq::new[u32](),
+        sc_method: ChunkSeq::new[u32](),
+        sc_self: ChunkSeq::new[u32](),
+        bx_caller: ChunkSeq::new[u32](),
+        bx_span_start: ChunkSeq::new[u64](),
+        bx_span_end: ChunkSeq::new[u64](),
+        bx_vtable: ChunkSeq::new[u32]()
     }
+}
+
+// The index of the vtable of `ty` as `dyn tr` in `plan`, or `NONE32`.
+fn find_vtable(in sess: PactSession, in plan: PlanState, tr: u32, ty: u32) -> u32 {
+    for i in 0..plan.vt_trait.len() {
+        if u32_at(in plan.vt_trait, i) == tr
+            && same_type(in sess.ctx.types, sess.syms, u32_at(in plan.vt_ty, i), ty)
+        {
+            return n32(i);
+        }
+    }
+    NONE32
 }
 
 fn has_generic_name(in decls: Decls, gen_start: u64, gen_count: u64, name: u32) -> bool {
@@ -624,6 +693,7 @@ fn plan_dyn_coercions(
     in fn_has_dyn: ChunkSeq[u8],
     in bounded: ChunkSeq[u8],
     origin_idx: u64,
+    caller_sym: u32,
     in origin_vars: Vars,
     in origin_ev: ChunkSeq[u64],
     callee: u64,
@@ -675,6 +745,16 @@ fn plan_dyn_coercions(
             // Forwarding a `dyn` parameter: its caller chose the vtable,
             // which fits only the same instantiated trait.
             let source = dyn_trait_of(in sess, in origin_cx, node.name);
+            record_dyn_param(
+                inout plan,
+                caller_sym,
+                span_start,
+                span_end,
+                u32_at(in mono.fn_names, callee),
+                generic,
+                DYN_FORWARD,
+                node.name
+            );
             if source != tr {
                 let mut msg = ChunkSeq::new[u8]();
                 put_str(inout msg, "cannot pass `dyn ");
@@ -695,6 +775,16 @@ fn plan_dyn_coercions(
         }
         let (is_box, source) = boxed_trait_name(in sess.ctx.types, in sess.ctx.names, ty);
         if is_box {
+            record_dyn_param(
+                inout plan,
+                caller_sym,
+                span_start,
+                span_end,
+                u32_at(in mono.fn_names, callee),
+                generic,
+                DYN_BOXED,
+                NONE32
+            );
             // Lending a boxed object: it carries its own vtable, which fits
             // only the same instantiated trait.
             if source != tr {
@@ -729,7 +819,41 @@ fn plan_dyn_coercions(
             inout plan,
             inout errors
         );
+        let vtable = find_vtable(in sess, in plan, tr, ty);
+        record_dyn_param(
+            inout plan,
+            caller_sym,
+            span_start,
+            span_end,
+            u32_at(in mono.fn_names, callee),
+            generic,
+            if vtable == NONE32 {
+                DYN_UNRESOLVED
+            } else {
+                DYN_VTABLE
+            },
+            vtable
+        );
     }
+}
+
+fn record_dyn_param(
+    inout plan: PlanState,
+    caller: u32,
+    span_start: u64,
+    span_end: u64,
+    callee: u32,
+    generic: u32,
+    how: u8,
+    arg: u32
+) {
+    plan.dc_caller.push(caller);
+    plan.dc_span_start.push(span_start);
+    plan.dc_span_end.push(span_end);
+    plan.dc_callee.push(callee);
+    plan.dc_generic.push(generic);
+    plan.dc_how.push(how);
+    plan.dc_arg.push(arg);
 }
 
 // `Mono::dyn_vtable`: the vtable of `ty` as `dyn tr` under the conformance
@@ -818,6 +942,7 @@ fn plan_dyn_vtable(
         }
     }
     let trait_row = trait_at(in sess.decls, tr_idx);
+    let slot_start = n32(plan.vt_slots.len());
     for mi in 0..w(trait_row.method_count) {
         let sig = sig_at(in sess.decls, add(w(trait_row.method_start), mi));
         let target = conformance_target(
@@ -840,7 +965,10 @@ fn plan_dyn_vtable(
             inout plan,
             inout errors
         );
+        plan.vt_slots.push(target);
     }
+    plan.vt_slot_start.push(slot_start);
+    plan.vt_slot_count.push(trait_row.method_count);
     plan.vt_trait.push(tr);
     plan.vt_ty.push(ty);
     plan.vt_conf.push(conf_idx);
@@ -898,6 +1026,7 @@ fn plan_body(
                 in fn_has_dyn,
                 in bounded,
                 origin_idx,
+                caller_sym,
                 in origin_vars,
                 in origin_ev,
                 callee,
@@ -922,6 +1051,19 @@ fn plan_body(
             } else {
                 named_self
             };
+            let mut self_name = NONE32;
+            if self_ty != NONE32 {
+                let self_node = sess.ctx.types.node(self_ty);
+                if self_node.kind == K_NAMED {
+                    self_name = self_node.name;
+                }
+            }
+            plan.sc_caller.push(caller_sym);
+            plan.sc_span_start.push(call_span_start);
+            plan.sc_span_end.push(call_span_end);
+            plan.sc_trait.push(trait_sym);
+            plan.sc_method.push(method_sym);
+            plan.sc_self.push(self_name);
             if self_ty == NONE32 {
                 continue;
             }
@@ -1039,6 +1181,7 @@ fn plan_body(
             let raw_ty = u32_at(in mono.box_ty, at);
             let subst_ty = substitute(inout sess.ctx.types, raw_ty, in origin_vars);
             let box_ty = default_type(inout sess.ctx.types, subst_ty);
+            let box_trait = u32_at(in mono.box_trait, at);
             plan_dyn_vtable(
                 inout sess,
                 in mono,
@@ -1057,6 +1200,10 @@ fn plan_body(
                 inout plan,
                 inout errors
             );
+            plan.bx_caller.push(caller_sym);
+            plan.bx_span_start.push(u64_at(in mono.box_span_start, at));
+            plan.bx_span_end.push(u64_at(in mono.box_span_end, at));
+            plan.bx_vtable.push(find_vtable(in sess, in plan, box_trait, box_ty));
         }
     }
     for i in 0..local_span_start.len() {
@@ -1220,6 +1367,33 @@ pub struct MonoPlan {
     pub rewrite_start: ChunkSeq[u64],
     pub rewrite_end: ChunkSeq[u64],
     pub rewrite_target: ChunkSeq[u32],
+    // The vtables (`PlanState::vt_*`): object trait, implementing type, and
+    // per vtable its slot targets in the trait's method order
+    // (`vt_slots[vt_slot_start..+vt_slot_count]`).
+    pub vt_trait: ChunkSeq[u32],
+    pub vt_ty: ChunkSeq[u32],
+    pub vt_slot_start: ChunkSeq[u32],
+    pub vt_slot_count: ChunkSeq[u32],
+    pub vt_slots: ChunkSeq[u32],
+    // The `dyn` parameters of calls, the calls of vtable stubs and the
+    // boxed-object coercions, by caller name symbol and span (`PlanState`).
+    pub dc_caller: ChunkSeq[u32],
+    pub dc_span_start: ChunkSeq[u64],
+    pub dc_span_end: ChunkSeq[u64],
+    pub dc_callee: ChunkSeq[u32],
+    pub dc_generic: ChunkSeq[u32],
+    pub dc_how: ChunkSeq[u8],
+    pub dc_arg: ChunkSeq[u32],
+    pub sc_caller: ChunkSeq[u32],
+    pub sc_span_start: ChunkSeq[u64],
+    pub sc_span_end: ChunkSeq[u64],
+    pub sc_trait: ChunkSeq[u32],
+    pub sc_method: ChunkSeq[u32],
+    pub sc_self: ChunkSeq[u32],
+    pub bx_caller: ChunkSeq[u32],
+    pub bx_span_start: ChunkSeq[u64],
+    pub bx_span_end: ChunkSeq[u64],
+    pub bx_vtable: ChunkSeq[u32],
     // The errors monomorphization reports (empty when `ok` but for a plan
     // that binds fewer generics than its origin has).
     pub errors: MonoDiags
@@ -1307,6 +1481,28 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
         rewrite_start: ChunkSeq::new[u64](),
         rewrite_end: ChunkSeq::new[u64](),
         rewrite_target: ChunkSeq::new[u32](),
+        vt_trait: ChunkSeq::new[u32](),
+        vt_ty: ChunkSeq::new[u32](),
+        vt_slot_start: ChunkSeq::new[u32](),
+        vt_slot_count: ChunkSeq::new[u32](),
+        vt_slots: ChunkSeq::new[u32](),
+        dc_caller: ChunkSeq::new[u32](),
+        dc_span_start: ChunkSeq::new[u64](),
+        dc_span_end: ChunkSeq::new[u64](),
+        dc_callee: ChunkSeq::new[u32](),
+        dc_generic: ChunkSeq::new[u32](),
+        dc_how: ChunkSeq::new[u8](),
+        dc_arg: ChunkSeq::new[u32](),
+        sc_caller: ChunkSeq::new[u32](),
+        sc_span_start: ChunkSeq::new[u64](),
+        sc_span_end: ChunkSeq::new[u64](),
+        sc_trait: ChunkSeq::new[u32](),
+        sc_method: ChunkSeq::new[u32](),
+        sc_self: ChunkSeq::new[u32](),
+        bx_caller: ChunkSeq::new[u32](),
+        bx_span_start: ChunkSeq::new[u64](),
+        bx_span_end: ChunkSeq::new[u64](),
+        bx_vtable: ChunkSeq::new[u32](),
         errors: errors
     };
     if !result.ok {
@@ -1359,5 +1555,27 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
         result.rewrite_end.push(u64_at(in plan.rw_span_end, i));
         result.rewrite_target.push(u32_at(in plan.rw_target, i));
     }
+    result.vt_trait.extend(in plan.vt_trait.as_slice());
+    result.vt_ty.extend(in plan.vt_ty.as_slice());
+    result.vt_slot_start.extend(in plan.vt_slot_start.as_slice());
+    result.vt_slot_count.extend(in plan.vt_slot_count.as_slice());
+    result.vt_slots.extend(in plan.vt_slots.as_slice());
+    result.dc_caller.extend(in plan.dc_caller.as_slice());
+    result.dc_span_start.extend(in plan.dc_span_start.as_slice());
+    result.dc_span_end.extend(in plan.dc_span_end.as_slice());
+    result.dc_callee.extend(in plan.dc_callee.as_slice());
+    result.dc_generic.extend(in plan.dc_generic.as_slice());
+    result.dc_how.extend(in plan.dc_how.as_slice());
+    result.dc_arg.extend(in plan.dc_arg.as_slice());
+    result.sc_caller.extend(in plan.sc_caller.as_slice());
+    result.sc_span_start.extend(in plan.sc_span_start.as_slice());
+    result.sc_span_end.extend(in plan.sc_span_end.as_slice());
+    result.sc_trait.extend(in plan.sc_trait.as_slice());
+    result.sc_method.extend(in plan.sc_method.as_slice());
+    result.sc_self.extend(in plan.sc_self.as_slice());
+    result.bx_caller.extend(in plan.bx_caller.as_slice());
+    result.bx_span_start.extend(in plan.bx_span_start.as_slice());
+    result.bx_span_end.extend(in plan.bx_span_end.as_slice());
+    result.bx_vtable.extend(in plan.bx_vtable.as_slice());
     result
 }
