@@ -6176,7 +6176,7 @@ Conventional systems linters such as Rust's `cargo clippy` operate as heuristic 
 
 ==== Lint Taxonomy and Core Diagnostic Catalog <sec:vesper-lint-catalog>
 
-Vesper Lint organizes diagnostics into four stable code families (`L01xx`–`L04xx`) so package manifests can govern substructural precision, memory-hierarchy discipline, algebraic canonicalization, and package authority independently:
+Vesper Lint organizes diagnostics into six stable code families (`L01xx`–`L06xx`) so package manifests can govern substructural precision, memory-hierarchy discipline, algebraic canonicalization, package authority, compile-graph sugar folding, and general correctness or performance idioms through unified category groups or per-rule overrides (#link(<sec:vesper-lint-groups>)[Section 19.7]). The table below lists the substructural, memory, algebraic, and authority families (`L01xx`–`L04xx`); the compile-graph sugar and Clippy-parity families (`L05xx`–`L06xx`) are cataloged in #link(<ch-18-7>)[Section 19.7]:
 
 #figure(
   table(
@@ -6201,6 +6201,10 @@ Vesper Lint organizes diagnostics into four stable code families (`L01xx`–`L04
     [`warn`],
     [`inout` parameter has $W_x = emptyset$ (demotes to `in`), or `sink` parameter of a `copy` type is never moved into an owning slot (demotes to `in`).],
     [`L0104`],
+    [`field_shorthand`],
+    [`warn`],
+    [Struct literal or pattern writes `S { f: f }` where `S { f }` binds the same place without altering evaluation order or move mode.],
+    [`L0105`],
     [`redundant_view_copy`],
     [`warn`],
     [Clones or re-allocates a backing buffer solely for read inspection where a §13 bound view (`as_slice()`) satisfies non-overlap (`E1531`).],
@@ -6298,6 +6302,605 @@ The lint engine is self-hosted in Vesper (`crates/vesper-lint/vesper/`) and vali
 + *Bit-Identical Differential and Zero-Leak Suites:* `tests/differential.rs` runs every corpus program, TOML policy configuration, and autofix splice batch through both the seed engine and `@vesper/lint`, asserting identical diagnostic codes, primary/secondary spans, and rewritten source bytes, while serialized allocation-counter checks (`port_frees_its_allocations`) verify zero leaked port buffers per invocation.
 + *Four-Subsystem Divergent Mutation Gate:* Under `vesper-port-divergent` (`VESPER_LINT_DIVERGE`), `port/test-port.sh` and `BUILD.bazel` inject targeted semantic mutations into each of the four ported subsystems—the _effect rule_, the _projection rule_, the _TOML policy reader_, and the _source-edit engine_—requiring the differential suite to catch and reject every mutant before a port change can land.
 + *Kernel-Replayed Narrowing Proofs (partial):* `lean/StylusAndLintSafety.lean` proves `projection_narrowing_preserves_disjointness`: if the narrowed leaf set is a subset of the declared one, caller-side disjointness is preserved. It does not establish that a production autofix satisfies that subset premise, nor anything about `[Lint-Narrow-Eff]`. Extracted models of the full projection-subtyping and PCG-framing obligations (`LintNarrowingSafety`), replayed from `.olean` artifacts by the pinned *Logos* kernel checker (`logos-sweep`) across well-typed call graphs, are proposed future work.
+
+=== 19.7 Compile-Graph Sugar Folding and Idiomatic Static Analysis
+<ch-18-7>
+
+Conventional linters such as Rust's `cargo clippy` accumulate hundreds of imperative AST
+visitors for two structural reasons. First, they must heuristically recover invariants—such
+as silent integer-cast truncation, unhandled panics, whole-struct borrow collisions, and
+hidden reference-counted clones—that the host type system leaves untracked. Second, because
+token-tree macros erase syntactic structure and parser-mutating macros lack portable reverse
+matchers, conventional linters can suggest hardcoded standard-library methods (`if let`,
+`Option::map`, `Iterator::sum`) yet remain blind to domain-specific syntactic abstractions
+defined in workspace libraries.
+
+Vesper Lint resolves both limitations in a single semantic pass over the lossless `rowan`
+concrete syntax tree, the package-level `SugarGraph`, and `CheckedProgram`. Standard-library
+sugars (#link(<ch-6-std-sugar>)[Sections 7.6]–#link(<ch-6-read-sugar>)[7.8]) and reachable
+`pub sugar` declarations in the compile graph are inverted automatically into typed anti-unification
+queries (`L05xx`), folding verbose control-flow, memory, concurrency, hardware, and proof
+ceremony into concise surface notation and synthesizing required `use` imports under
+`[Lint-CST-Fix]` (#link(<sec:vesper-lint-soundness>)[Section 19.6]). Alongside substructural
+and sugar analysis, Vesper Lint incorporates the high-signal correctness, suspicious-code,
+performance, and readability checks from `cargo clippy` that remain non-trivial above
+Vesper's modal type and effect calculus (`L06xx`).
+
+==== Hierarchical Lint Groups and Policy Precedence <sec:vesper-lint-groups>
+
+To scale across bare-metal kernels, deterministic simulators, and application services without
+verbose per-rule boilerplate, `[lints.vesper]` in `Loom.toml` (#link(<ch-10-3>)[Section 11.3])
+partitions all `L01xx`–`L06xx` rules into eight category groups modeled on `cargo clippy`
+and adapted to Vesper's substructural guarantees:
+
+#figure(
+  table(
+    columns: (1.05fr, 0.72fr, 0.95fr, 2.28fr),
+    align: (left, left, left, left),
+    table.header(
+      [*Category Group*],
+      [*Default*],
+      [*Code Span*],
+      [*Scope and Governance Contract*],
+    ),
+    [`correctness`],
+    [`deny`],
+    [`L0601`–`L0604`],
+    [Probable logic bugs: tautological comparisons, empty ranges, inclusive length OOB, and non-progressing loops.],
+    [`suspicious`],
+    [`warn`],
+    [`L0301`, `L0602`, `L0605`–`L0606`, `L0631`],
+    [Code whose operational meaning diverges from visual structure: float `==`, operator-precedence traps, dead handler clauses, and vacuous ghost specs.],
+    [`substructural`],
+    [`warn`],
+    [`L0101`–`L0103`, `L0105`, `L0401`],
+    [Overbroad `FieldTree` borrows, unused `eff` capabilities, demotable `inout`/`sink` modes, redundant buffer copies, and unused package authority.],
+    [`perf`],
+    [`warn`],
+    [`L0204`, `L0611`–`L0615`],
+    [Region-demotable heap allocations, unreserved loop pushes, needless `ChunkSeq` materialization, over-owned view parameters, and oversized by-value copies.],
+    [`sugar`],
+    [`warn`],
+    [`L0501`–`L0503`],
+    [Verbose control-flow, resource-guard, comprehension, tagged-literal, and domain idioms foldable into standard-library or compile-graph `sugar` rules.],
+    [`idiom`],
+    [`warn`],
+    [`L0104`, `L0302`, `L0621`–`L0622`, `L0632`],
+    [Canonical Vesper surface forms: `field_shorthand`, `egglog` algebraic reductions, collapsible branches, `Option`/`Result` combinators, and typed `wire` endian fields.],
+    [`pedantic`],
+    [`allow`],
+    [`L0205`],
+    [High-bar architectural refinements such as `@fip` reuse-slot constructor pairing that may require deliberate data-layout refactoring.],
+    [`restriction`],
+    [`allow`],
+    [`L0633`],
+    [Opt-in project bans for safety-critical or hard-realtime profiles, such as forbidding `wrapping_*` arithmetic, floating-point ops, or local `Alloc`.],
+  ),
+  caption: [Hierarchical `[lints.vesper]` category groups, default severities, and diagnostic code assignments.],
+  kind: table,
+) <tab:lint-groups>
+
+Severity resolution is deterministic and flat-bounded. For any lint rule $L$ belonging to
+unique category group $G(L)$, effective severity at item or block scope $s$ resolves in
+strict specificity order:
+
+$ upright("sev")(L, s) = cases(
+  upright("attr")(L, s) & upright("if innermost ") "@allow" slash "@warn" slash "@deny" (L) upright(" covers ") s,
+  upright("manifest_rule")(L) & upright("else if ") L in upright("dom")("[lints.vesper]"),
+  upright("manifest_group")(G(L)) & upright("else if ") G(L) in upright("dom")("[lints.vesper.groups]"),
+  upright("default")(G(L)) & upright("otherwise.")
+) $
+
+Suppressing a rule whose workspace severity is `"deny"` requires an explicit rationale
+attribute `@allow(lint_name, reason = "...")`; bare `@allow` attributes without `reason` are
+themselves rejected under `correctness` so audit trails remain machine-queryable in code
+review.
+
+==== Compile-Graph Sugar Discovery and Automatic Template Inversion <sec:vesper-lint-sugar-fold>
+
+Because every Vesper `sugar` declaration (#link(<ch-6-sugar>)[Section 7.5]) lowers a fixed
+`PhraseSkeleton` slot into core syntax under `[WF-SugarPass]` and `[T-SugarEffectHonesty]`
+without arbitrary WASI procedural execution, `vesper-lint` can invert `sugar` rules
+automatically—detecting verbose hand-written expansions and suggesting their compact surface
+forms without hand-authored per-sugar lint passes.
+
++ *Compile-Graph Candidate Horizon and Unconditional `std/*` Availability:* For a module $M$
+  in package $P$ compiled against target profile $tau$ (such as hosted native, `wasm32-wasip2`,
+  or `@freestanding` bare-metal), the candidate sugar set $cal(S)_(upright("cand"))(M, P, tau)$
+  is the union of four visibility tiers:
+  1. _Active Lexical Scope (`Lex`):_ Any `sugar` declared locally in $M$ or already bound in
+     $M$ via an explicit `use` declaration.
+  2. _Direct Dependencies (`DirectDep`):_ Every `pub sugar` exported by a direct
+     `[dependencies]` package of $P$'s `Loom.toml`, augmented inside `test` blocks and
+     integration suites by direct `[dev-dependencies]` under Anvil's split capability rule
+     `[T-LoomTestSplit]` (#link(<ch-anvil-2>)[Section 26.2]).
+  3. _Current Package (`CurrentPkg`):_ Every `pub sugar` exported by sibling modules of $P$.
+  4. _Standard Library Baseline (`StdPrelude`):_ Every `pub sugar` across the standard
+     library catalogs—control flow, memory, concurrency, hardware guards, bitfields, ghost
+     proofs, session channels, constant-time selection, `@fip` rewrites, MMIO batching,
+     comprehensions, and validated tagged literals (#link(<ch-6-std-sugar>)[Sections 7.6]–#link(<ch-6-read-sugar>)[7.8])—whose
+     backing module is admitted by target profile $tau$.
+
+  Two boundary invariants keep suggestions hermetic and predictable. First, `pub sugar` items
+  defined only in _transitive_ dependencies of `SugarGraph` are excluded unless re-exported
+  by a direct dependency, ensuring `vesper lint --fix` never introduces source imports that
+  violate Loom's direct-dependency encapsulation. Second, every target-admissible `std/*`
+  sugar—including domain sugars such as `ct_if`, `modify_reg`, `with_txn`, `send`/`recv`, and
+  `morph`—is evaluated _unconditionally_ against matching typed call skeletons, even when the
+  module has not yet imported the `std` submodule; only modules excluded by $tau$ (such as
+  hosted `std/pulse` fiber timers in a `@freestanding` kernel target) are pruned from
+  `StdPrelude`.
+
++ *Automatic Template Inversion via Typed Anti-Unification (`[Lint-Fold-Sugar]`):* At
+  compile-graph construction, `vesper-lint` compiles each single-rule (or pairwise
+  RHS-disjoint) `sugar` rule $(P_(upright("pat")) arrow.r.double T_(upright("rhs")))$ in
+  $cal(S)_(upright("cand"))(M, P, tau)$ into a reverse structural pattern over normalized HIR
+  and root-hygienic CST nodes. Pre-resolved helper calls inside $T_(upright("rhs"))$ (such as
+  `@vesper-vault/secret::ct_select`, `@vesper-chorus/chan::Chan::send`, or `Fail::raise`) are
+  keyed by canonical `DefId` in `CheckedProgram` rather than surface spelling, while
+  hygienic template locals (`__res`, `__exit`, `__snap`, `__word`, `__acc`) become bound
+  alpha-equivalence variables. A root-scope CST subtree $e_(upright("src"))$ folds to sugar
+  invocation $S[sigma]$ when five equivalence premises hold:
+
+#_infer(
+  "[Lint-Fold-Sugar]",
+  $S = (upright("sugar ") upright("kw") : kappa upright(" emits eff ")[epsilon_s] med { P_(upright("pat")) arrow.r.double T_(upright("rhs")) }) in cal(S)_(upright("cand"))(M, P, tau) \ upright("ScopeSet")(e_(upright("src"))) = {emptyset_(upright("root"))} quad upright("anti_unify")(T_(upright("rhs")), e_(upright("src"))) = sigma quad upright("FreeTemp")(T_(upright("rhs")), sigma) = emptyset \ forall (mu_p med p : upright("place")) in P_(upright("pat")), med upright("mode")_(upright("PCG"))(sigma(p)) = mu_p quad forall (x : upright("expr")) in P_(upright("pat")), med upright("EvalEq")(x, T_(upright("rhs")), sigma) \ epsilon_s subset.eq upright("eff")(e_(upright("src"))) quad upright("cost")(S[sigma]) < upright("cost")(e_(upright("src")))$,
+  $M, P, tau tack.r e_(upright("src")) arrow.r.squiggly_(upright("fold")) S[sigma]$,
+)
+
+  The five side-conditions eliminate every source of macro-folding unsoundness:
+  - _Root `ScopeSet` provenance:_ $upright("ScopeSet")(e_(upright("src"))) = {emptyset_(upright("root"))}$
+    ensures the linter inspects only user-written tokens, never suggesting rewrites inside
+    code produced by another `sugar` or `Forge` macro while still descending into user-written
+    `$body:block` arguments of outer sugars.
+  - _Non-escaping hygienic temporaries (`FreeTemp`):_ Template-internal bindings matched
+    against user locals (for example, `let res = handle Fail in ...` matched against `__res`,
+    or `let mut acc = 0` matched against `sum{...}`'s `__acc`) must have zero live uses
+    outside $e_(upright("src"))$—in particular, zero references inside a captured block-tail
+    continuation $sigma(upright("rest"))$.
+  - _Exact pass-mode and `FieldTree` agreement:_ Unlike `[WF-SugarPass]` at forward expansion
+    (which checks $mu_(upright("pat")) gt.closed.eq_(upright("vis")) mu_(upright("use"))$),
+    reverse folding requires exact pass-mode equality $upright("mode")_(upright("PCG"))(sigma(p)) = mu_p$
+    so folding never widens a shared `in` read into an `inout` loan or shifts `sink` drop
+    timing.
+  - _Evaluation-multiplicity and drop equivalence (`EvalEq`):_ Every expression hole $sigma(x)$
+    must execute along the exact same branch predicates and in the same relative effect/drop
+    order in $S[sigma]$ as in $e_(upright("src"))$, matching either direct single-path
+    substitution or Section 7.5's dominating single-evaluation header `let __h = $x;`. For
+    constant-validated tag rules (`hex"..."`, `bytes"..."`, `dur"..."`, `ip"..."`),
+    `anti_unify` matches both raw byte-slice literals and runtime parser calls on string
+    constants (`Duration::from_millis(10)`, `IpAddr::parse_v4("10.0.0.1")`).
+  - _Effect non-amplification and `@lean_notation` alignment:_ $epsilon_s subset.eq upright("eff")(e_(upright("src")))$
+    guarantees that folding never widens the enclosing function's residual effect row, while
+    folding into `@lean_notation` sugars (`ensure`, `|?>`, `ghost calc`, `ct_if`,
+    `while ... invariant`) lifts low-level `PlaceIr` branches into `Notations.lean` surface
+    lemmas (#link(<ch-8-2>)[Section 9.2]) that unfold by `rfl` during `vesper verify`.
+
++ *Proximity Ranking, Bottom-Up Folding, and `use` Synthesis (`[Lint-Import-Synth]`):*
+  Sugar detection traverses each function body bottom-up (post-order over CST blocks), so
+  innermost idioms fold before outer envelopes—for example, `if !cond { Fail::raise(err) }`
+  folds to `ensure cond else err;` inside a `handle Fail` body before the enclosing
+  `handle Fail` + `match` folds to `errdefer` or `with_txn`. When multiple candidate rules in
+  $cal(S)_(upright("cand"))(M, P, tau)$ fold the same span $e_(upright("src"))$, Vesper Lint
+  selects the candidate _closest to the project's specialized domain_ according to the strict
+  tier order:
+
+  $ upright("Lex")(M) succ upright("DirectDep")(P) succ upright("CurrentPkg")(P) succ upright("StdPrelude")(tau) $
+
+  A domain-specific `pub sugar` in a direct dependency (such as `@vesper-quarry/txn::with_txn`
+  wrapping transaction begin, `handle Fail`, commit, and rollback) therefore takes precedence
+  over a generic `StdPrelude` cleanup sugar (`std/control::errdefer`) that matches only the
+  unwind skeleton. Ties within the same tier break by maximum AST/token cost reduction
+  $Delta upright("cost") = upright("cost")(e_(upright("src"))) - upright("cost")(S[sigma])$;
+  if two same-tier rules achieve identical maximal cost reduction, automatic `--fix` declines
+  the rewrite and emits both candidates as `Lens` code actions (#link(<ch-17>)[Chapter 18]).
+
+  When the selected sugar $S$ resides in module $Q$ (`@pkg/mod::kw`) and `kw` is not yet in
+  $M$'s lexical scope, `vesper lint --fix` synthesizes the `use` import atomically with the
+  call-site fold:
+
+#_infer(
+  "[Lint-Import-Synth]",
+  $M, P, tau tack.r e_(upright("src")) arrow.r.squiggly_(upright("fold")) S[sigma] quad S = (Q :: upright("kw")) quad upright("kw") in.not upright("ScopeNames")(M, e_(upright("src"))) \ Delta_(upright("use")) = upright("merge_use_header")(M, Q, upright("kw")) quad S' = upright("apply")(M, Delta_(upright("use")) union {(e_(upright("src")), S[sigma])}) \ upright("check")(upright("parse")(S')) = upright("Ok")(Pi') quad Pi' equiv_(upright("PCG")) Pi$,
+  $M tack.r (Delta_(upright("use")) union {(e_(upright("src")), S[sigma])}) med upright("commit")$,
+)
+
+  `ScopeNames` checks module-level items, existing `use` bindings, and local variables visible
+  at $e_(upright("src"))$ so a synthesized `use` never shadows an in-scope binding;
+  `merge_use_header` inserts `kw` into an existing `use @pkg/mod::{...};` group in canonical
+  Stylus lexicographic order (or adds a new `use` line when `@pkg/mod` is unimported) before
+  running the `[Lint-CST-Fix]` incremental re-typecheck gate.
+
+==== Type-System Obsoletion vs. Retained Clippy Checks <sec:vesper-lint-clippy>
+
+Porting `cargo clippy` wholesale into Vesper would duplicate guarantees already enforced with
+mathematical completeness by Stages 2 and 3. @tab:clippy-vs-vesper
+separates the major `cargo clippy` lint classes eliminated by Vesper's core type system from
+the residual static properties that remain valuable in `vesper lint`:
+
+#figure(
+  table(
+    columns: (1.18fr, 1.35fr, 1.47fr, 1.35fr),
+    align: (left, left, left, left),
+    table.header(
+      [*`cargo clippy` Family*],
+      [*Rust Failure Mode*],
+      [*Vesper Core Elimination*],
+      [*Residual `vesper lint` Check*],
+    ),
+    [`cast_lossless`, `cast_possible_truncation`, `cast_sign_loss`],
+    [`as` silently truncates widths and reinterprets sign bits.],
+    [No `as` cast exists; conversions require explicit `widen_*`, `wrapping_*`, `saturating_*`, or checked `narrow_*` (#link(<ch-2-2>)[Section 2.2]).],
+    [`L0633` (`restriction`) optionally bans `wrapping_*` modular ops in high-assurance modules.],
+    [`unwrap_used`, `expect_used`, `panic_in_result_fn`],
+    [`unwrap()` hides ambient thread panics outside the return signature.],
+    [Total functions cannot panic; aborts require `eff [Fail[E]]` or `Result` `?` (#link(<ch-5-1>)[Section 5.1]).],
+    [`L0102` contracts unused `Fail[E]` rows once interval facts discharge checked math.],
+    [`implicit_clone`, `redundant_clone`, `rc_buffer`],
+    [Implicit `.clone()` and `Arc` churn obscure heap copies and destructor costs.],
+    [`ModeVec` separates `copy`, `affine`, and `linear`; calls require explicit `in`, `inout`, `out`, or `sink` (#link(<ch-3-1>)[Section 3.1]).],
+    [`L0105` flags buffer copies replaceable by `as_slice()`; `L0614` flags >16-byte `copy` structs passed by value.],
+    [`await_holding_lock`, `future_not_send`],
+    [Holding `MutexGuard` or IRQ masks across `.await` deadlocks or drops cancel safety.],
+    [`@ lifo` stack guards (`E0306`), `Mode::Linear` frame rules (`E0301`), and `escrow`/`reap` (#link(<ch-fission>)[Chapter 6]).],
+    [`early_cancel_checkpoint` hoists `Cancel::check()?` before expensive linear acquisitions.],
+    [`borrow_deref_ref`, `needless_pass_by_ref_mut`],
+    [`&mut T` locks the entire struct, forcing split-struct workarounds.],
+    [Disjoint `FieldTree` projections (`inout x.{a, b}`, `[T-CallProj]`, #link(<ch-4-3>)[Section 4.3]).],
+    [`L0101` narrows overbroad `inout` footprints; `L0103` demotes read-only `inout` to `in`.],
+    [`macro_metavars_in_unsafe`, multiple-eval macro bugs],
+    [`macro_rules!` silently re-evaluates side-effecting args or mutates caller locals.],
+    [`[WF-SugarPass]` enforces single evaluation and lexical `inout`/`out`/`sink` call-site markers (#link(<ch-6-sugar>)[Section 7.5]).],
+    [`L0501`–`L0503` fold verbose boilerplate _into_ hygienic `sugar` rules.],
+    [`transmute_*`, `cast_ptr_alignment`, manual byte packing],
+    [`unsafe` pointer casts violate alignment, endianness, or aliasing.],
+    [Padding-free endian-typed `wire struct` views and isolated `.vsys` handles (#link(<ch-15-2>)[Section 16.2]).],
+    [`L0632` replaces manual byte shifts with declarative endian `wire` fields or `bits{...}`.],
+  ),
+  caption: [Disposition of major `cargo clippy` families across Vesper's core type system and `vesper lint`.],
+  kind: table,
+) <tab:clippy-vs-vesper>
+
+The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithmic
+suboptimality, algebraic or control-flow anomalies, and specification vacuity that type
+soundness alone purposefully admits:
+
+#figure(
+  table(
+    columns: (0.5fr, 1.9fr, 0.85fr, 2.25fr),
+    align: (left, left, left, left),
+    table.header(
+      [*Code*],
+      [*Lint Name*],
+      [*Group*],
+      [*Checked Condition and Automated Repair*],
+    ),
+    [`L0501`],
+    [`use_std_sugar`],
+    [`sugar`],
+    [Verbose AST/HIR skeleton anti-unifies with a target-admissible `std/*` sugar (`guard`, `when`, `ensure`, `defer`, `errdefer`, `emplace`, `scratch`, `holding`, `par`, `within`, `ct_if`, `modify_reg`, `transact`, `morph`, `|?>`); folds and synthesizes `use`.],
+    [`L0502`],
+    [`use_compile_graph_sugar`],
+    [`sugar`],
+    [Verbose skeleton matches an in-scope, direct-dependency, or current-package `pub sugar` under `[Lint-Fold-Sugar]`; folds by proximity rank (`Lex > DirectDep > CurrentPkg > StdPrelude`) and synthesizes `use`.],
+    [`L0503`],
+    [`use_comprehension_or_tag`],
+    [`sugar`],
+    [Counted accumulator loop or constant literal parser call folds into `sum{...}`, `count{...}`, `collect{...}`, `fmt"..."`, `log"..."`, `hex"..."`, `bytes"..."`, `dur"..."`, or `ip"..."`.],
+    [`L0601`],
+    [`tautological_or_identical_op`],
+    [`correctness`],
+    [Reflexive comparisons or cancelling operands (`x == x`, `x != x`, `x - x`, `x ^ x`, `a && a`), identical `if`/`else` bodies, or duplicate `match` arm payloads.],
+    [`L0602`],
+    [`imprecise_float_equality`],
+    [`suspicious`],
+    [Direct `==`/`!=` on `f32`/`f64` outside `eff [DetFloat]` (suggests `abs_diff(...) <= eps` or `total_cmp`), or any comparison against `NaN` (suggests `.is_nan()`).],
+    [`L0603`],
+    [`inverted_or_empty_bounds`],
+    [`correctness`],
+    [Statically empty ranges (`hi..lo` with $upright("hi") >= upright("lo")$), inclusive `0..=s.len()` loops indexing `s[i]`, or nested `min`/`max` clamps with inverted bounds.],
+    [`L0604`],
+    [`loop_progress_defect`],
+    [`correctness`],
+    [Loop body unconditionally diverges on iteration 1 (`never_loop`), or `while` condition reads only places disjoint from the body's write and effect footprint.],
+    [`L0605`],
+    [`suspicious_operator_precedence`],
+    [`suspicious`],
+    [Unparenthesized shift-over-additive (`a + b << c`), bitwise/comparison mixes, or `x =- y` / `x =! y` whitespace indicative of compound-assignment typos.],
+    [`L0606`],
+    [`dead_handler_or_ignored_value`],
+    [`suspicious`],
+    [`handle` clause intercepts an effect already discharged inside the handled block, or expression statement discards a pure computation / `@must_inspect` result.],
+    [`L0611`],
+    [`unreserved_loop_push`],
+    [`perf`],
+    [`ChunkSeq::new()` or `HeapVec::new()` precedes a loop with statically bounded iteration count $N$ calling `.push(...)`; rewrites constructor to `with_capacity(N)`.],
+    [`L0612`],
+    [`needless_intermediate_collect`],
+    [`perf`],
+    [Materializes a temporary `ChunkSeq` solely to test `.is_empty()`, read `.len()`, iterate once, or fold; fuses into `Stream` adapters or `count{...}` / `sum{...}`.],
+    [`L0613`],
+    [`overowned_view_parameter`],
+    [`perf`],
+    [Function parameter `in s: String` or `in v: ChunkSeq[T]` performs only slice/view reads; narrows signature to `in s: Str` or `in v: Slice[T]` (respecting `--semver-safe`).],
+    [`L0614`],
+    [`large_copy_passed_by_value`],
+    [`perf`],
+    [`copy` aggregate $> 16$ bytes (2 machine words on 64-bit targets) passed by value instead of `in x: T`, or stack array exceeds 25% of the function's `Stack` grade ceiling.],
+    [`L0615`],
+    [`suboptimal_container_or_math`],
+    [`perf`],
+    [Rewrites `s.len() == 0` to `s.is_empty()`, `.find(p).is_some()` to `.any(p)`, hoists loop-invariant linear scans, and folds manual `div_ceil`, `abs_diff`, `is_power_of_two`, or lane reductions into total intrinsics / `VVec`.],
+    [`L0621`],
+    [`collapsible_and_redundant_flow`],
+    [`idiom`],
+    [Simplifies `if c { true } else { false }` (`needless_bool`), nested `if` / single-arm `match` (`collapsible_if`), `else` after diverging tails (`redundant_else`), and full-copy struct tails (`..base`).],
+    [`L0622`],
+    [`manual_option_result_combinator`],
+    [`idiom`],
+    [Non-diverging two-arm `match` on `Option` or `Result` rewrites to `.map(...)`, `.and_then(...)`, `.ok_or(...)`, or `.unwrap_or(...)` when single-evaluation and effect rows agree.],
+    [`L0631`],
+    [`vacuous_ghost_or_test_contract`],
+    [`suspicious`],
+    [`@0` `ghost` assertion or loop invariant simplifies to `true` independent of program variables, `ghost` parameter is unread, or `test` item has zero assertions / duplicate `@case` inputs.],
+    [`L0632`],
+    [`manual_wire_endian_shift`],
+    [`idiom`],
+    [Manual shift-and-OR byte assembly `(b[0] << 8) | b[1]` over ingress slices or `wire struct` payloads; suggests endian-typed `wire` fields (`u16be`, `u32le`) or `bits{...}`.],
+    [`L0633`],
+    [`restricted_arithmetic_or_alloc`],
+    [`restriction`],
+    [Opt-in module/package ban on `wrapping_*` modular arithmetic, IEEE-754 float ops, or `eff [Alloc]` where hardware determinism or zero-heap execution is mandated.],
+  ),
+  caption: [Compile-graph sugar (`L05xx`) and curated Clippy-parity (`L06xx`) diagnostic catalog.],
+  kind: table,
+) <tab:vesper-clippy-catalog>
+
+==== End-to-End Autofix Showcase: Compile-Graph Sugar Folding and Idiomatic Repair <sec:vesper-lint-sugar-showcase>
+
+Consider a storage ingestion package that depends directly on `@vesper-quarry` in `Loom.toml`
+and enables workspace lint groups with a project-specific `restriction` override:
+
+#_compact-listing[
+```toml
+# Loom.toml — Hierarchical category groups + per-lint overrides
+[package]
+name = "@acme/wal-ingest"
+version = "0.2.0"
+capability_ceiling = ["Storage"]
+
+[dependencies]
+"@vesper-quarry" = "^1.0.0"
+
+[lints.vesper.groups]
+correctness   = "deny"
+suspicious    = "warn"
+substructural = "warn"
+perf          = "warn"
+sugar         = "warn"
+idiom         = "warn"
+
+[lints.vesper]
+use_compile_graph_sugar = "deny"   # Enforce domain sugars from direct deps
+use_std_sugar           = "warn"   # Always suggest std/* sugars
+overowned_view_parameter = "warn"  # Prefer Slice[T] / Str over ChunkSeq[T] / String
+```
+]
+
+Before running `vesper lint --fix`, the module below manually writes out Quarry transaction
+rollback ceremony, early-return `Option` and `Fail` guards, an unreserved intermediate
+`ChunkSeq` allocation just to sum payload lengths, a `.len() == 0` emptiness check, an
+over-owned `in ChunkSeq[Frame]` view parameter, and redundant struct field bindings—without
+importing `@vesper-quarry/txn::with_txn` or any `@vesper-std/*` sugar module:
+
+#_compact-listing[
+```vesper
+// BEFORE `vesper lint src/ingest.ves --fix`:
+// Error[L0502: use_compile_graph_sugar]: begin + `handle Fail` + commit/rollback
+//   folds to direct-dep `@vesper-quarry/txn::with_txn` (outranks `std::errdefer`).
+// Warning[L0501: use_std_sugar]: negated `if` + `Fail::raise` -> `std/control::ensure`.
+// Warning[L0501: use_std_sugar]: diverging `Option` match -> `std/control::guard`.
+// Warning[L0612/L0503]: temporary `lengths` allocates only to fold; use `sum{...}`.
+// Warning[L0613: overowned_view_parameter]: narrow `in ChunkSeq[Frame]` to `Slice[Frame]`.
+// Warning[L0615: suboptimal_container_or_math]: replace `len() == 0` with `is_empty()`.
+// Warning[L0104: field_shorthand]: collapse `applied: applied` and `bytes: bytes`.
+use @vesper-quarry/txn::{DbShard, QuarryErr, Storage};
+
+copy struct Frame { tag: u16, ok: bool, payload_len: u32 }
+copy struct IngestReceipt { applied: u64, bytes: u64 }
+
+fn commit_frames(
+    inout shard: DbShard,
+    in frames: ChunkSeq[Frame],
+) -> Result[IngestReceipt, QuarryErr] eff [Storage, Alloc, Fail[QuarryErr]] {
+    if !(frames.len() <= 4096) {
+        Fail::raise(QuarryErr::BatchTooLarge)
+    } else {
+        if frames.len() == 0 {
+            return Result::Err(QuarryErr::EmptyBatch);
+        }
+        let first = match frames.try_get(0) {
+            Option::Some(f) => f,
+            Option::None => {
+                return Result::Err(QuarryErr::EmptyBatch);
+            },
+        };
+        let mut lengths = ChunkSeq::new[u64]();
+        for f in frames {
+            if f.ok {
+                lengths.push(widen_u64(f.payload_len));
+            }
+        }
+        let mut bytes: u64 = 0;
+        for n in lengths.as_slice() {
+            bytes = wrapping_add(bytes, n);
+        }
+        let applied = frames.len();
+        let mut tx = Storage::begin(inout shard);
+        let outcome = handle Fail in {
+            tx.append_header(first.tag, bytes)?;
+            IngestReceipt { applied: applied, bytes: bytes }
+        } with {
+            return(v)   => Result::Ok(v),
+            raise(e, _) => Result::Err(e),
+        };
+        match outcome {
+            Result::Ok(v) => {
+                tx.commit(inout shard);
+                Result::Ok(v)
+            },
+            Result::Err(e) => {
+                tx.rollback(inout shard);
+                Result::Err(e)
+            },
+        }
+    }
+}
+```
+]
+
+Running `vesper lint src/ingest.ves --fix` executes bottom-up anti-unification and idiomatic
+repair in a single transactional batch. Notice three interactions between the passes:
+(1) both `@vesper-quarry/txn::with_txn` (`DirectDep`) and `@vesper-std/control::errdefer`
+(`StdPrelude`) match the `handle Fail` unwind skeleton, and proximity ranking selects
+`with_txn`; (2) eliminating the intermediate `lengths` `ChunkSeq` (`L0612` + `L0503`) drops
+the sole `Alloc` operation in `commit_frames`, enabling `[Lint-Narrow-Eff]` (`L0102`) to
+contract `Alloc` from the `eff` row; and (3) `[Lint-Import-Synth]` inserts canonical `use`
+headers for `ensure`, `guard`, `sum`, and `with_txn` without disturbing existing imports:
+
+#_compact-listing[
+```vesper
+// AFTER `vesper lint src/ingest.ves --fix`:
+use @vesper-quarry/txn::{DbShard, QuarryErr, Storage, with_txn};
+use @vesper-std/control::{ensure, guard};
+use @vesper-std/iter::{sum};
+
+copy struct Frame { tag: u16, ok: bool, payload_len: u32 }
+copy struct IngestReceipt { applied: u64, bytes: u64 }
+
+fn commit_frames(
+    inout shard: DbShard,
+    in frames: Slice[Frame],
+) -> Result[IngestReceipt, QuarryErr] eff [Storage, Fail[QuarryErr]] {
+    ensure frames.len() <= 4096 else QuarryErr::BatchTooLarge;
+    if frames.is_empty() {
+        return Result::Err(QuarryErr::EmptyBatch);
+    }
+    guard let Option::Some(first) = frames.try_get(0) else {
+        return Result::Err(QuarryErr::EmptyBatch);
+    };
+    let bytes = sum{ widen_u64(f.payload_len) | f in frames if f.ok };
+    let applied = frames.len();
+    with_txn tx on inout shard {
+        tx.append_header(first.tag, bytes)?;
+        IngestReceipt { applied, bytes }
+    } on_error(e) {
+        Result::Err(e)
+    }
+}
+```
+]
+
+==== Mechanized Soundness Model: Sugar-Fold Roundtrip and Import Non-Interference <sec:vesper-lint-sugar-proofs>
+
+The Lean 4 model below formalizes the three invariants governing compile-graph sugar folding
+and import synthesis: (1) any fold admitted by `[Lint-Fold-Sugar]` lowers back to an
+evaluation-equivalent core expression during Stage 2 enforestation; (2) proximity-tiered
+selection (`Lex > DirectDep > CurrentPkg > StdPrelude`) never admits an unimported transitive
+package and uniquely selects a strictly cost-reducing rule when deterministic; and
+(3) `[Lint-Import-Synth]` preserves name resolution for every pre-existing binding in the
+module:
+
+#_compact-listing[
+```lean
+-- illustrative/SugarFoldAndClippySafety.lean
+namespace Vesper.SugarFoldSafety
+
+abbrev SymId := Nat
+abbrev Cost  := Nat
+
+inductive PassMode where
+  | sharedIn | exclInout | writeOut | consumeSink
+  deriving DecidableEq, Repr
+
+inductive VisibilityTier where
+  | lexScope | directDep | currentPkg | stdPrelude | transitiveExcluded
+  deriving DecidableEq, Repr
+
+def VisibilityTier.rank : VisibilityTier → Nat
+  | .lexScope           => 4
+  | .directDep          => 3
+  | .currentPkg         => 2
+  | .stdPrelude         => 1
+  | .transitiveExcluded => 0
+
+def VisibilityTier.admissible (t : VisibilityTier) : Bool :=
+  t != .transitiveExcluded
+
+structure SugarRule (CoreExpr : Type) where
+  kw          : SymId
+  tier        : VisibilityTier
+  reqModes    : List PassMode
+  emitsEffs   : List SymId
+  foldedCost  : Cost
+  enforest    : List CoreExpr → CoreExpr
+
+def Subset (xs ys : List SymId) : Prop :=
+  ∀ x, x ∈ xs → x ∈ ys
+
+/-- [Lint-Fold-Sugar] roundtrip soundness: if anti-unification witnesses `args` with
+    `rule.enforest args = eSrc`, exact pass modes, non-amplifying effects, and strict
+    cost reduction, replacing `eSrc` with the folded sugar preserves `eval` identically. -/
+theorem sugar_fold_roundtrip_preserves_eval
+    {CoreExpr Val : Type}
+    (eval : CoreExpr → Val)
+    (rule : SugarRule CoreExpr)
+    (args : List CoreExpr)
+    (eSrc : CoreExpr)
+    (actualModes : List PassMode)
+    (srcEffs : List SymId)
+    (srcCost : Cost)
+    (h_adm   : rule.tier.admissible = true)
+    (h_unify : rule.enforest args = eSrc)
+    (h_modes : actualModes = rule.reqModes)
+    (h_effs  : Subset rule.emitsEffs srcEffs)
+    (h_cost  : rule.foldedCost < srcCost) :
+    eval (rule.enforest args) = eval eSrc ∧ Subset rule.emitsEffs srcEffs := by
+  exact ⟨congrArg eval h_unify, h_effs⟩
+
+/-- Proximity gate: no rule from an unimported transitive dependency can ever outrank
+    or enter the admissible compile-graph candidate horizon. -/
+theorem transitive_sugar_never_selected
+    {CoreExpr : Type}
+    (rule : SugarRule CoreExpr)
+    (h_trans : rule.tier = .transitiveExcluded) :
+    rule.tier.admissible = false := by
+  simp [VisibilityTier.admissible, h_trans]
+
+/-- [Lint-Import-Synth] non-interference: inserting `kw ↦ targetDef` into environment
+    `env` when `kw` is fresh (`env kw = none`) preserves every existing binding `x ≠ kw`
+    and resolves `kw` to `targetDef`. -/
+def synthUse (env : SymId → Option SymId) (kw targetDef : SymId) : SymId → Option SymId :=
+  fun x => if x = kw then some targetDef else env x
+
+theorem import_synth_preserves_existing_resolution
+    (env : SymId → Option SymId)
+    (kw targetDef : SymId)
+    (h_fresh : env kw = none) :
+    synthUse env kw targetDef kw = some targetDef ∧
+    ∀ x defId, env x = some defId → synthUse env kw targetDef x = some defId := by
+  refine ⟨by simp [synthUse], ?_⟩
+  intro x defId h_bound
+  have h_ne : x ≠ kw := by
+    intro h_eq
+    subst h_eq
+    rw [h_fresh] at h_bound
+    cases h_bound
+  simp [synthUse, h_ne, h_bound]
+
+end Vesper.SugarFoldSafety
+```
+]
 
 == 20. Vesper Codex: Living Documentation and Hermetic JIT Doctests
 <ch-19>

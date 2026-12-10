@@ -300,7 +300,7 @@ Lint compares declared signatures against actual body footprints—reporting unu
 
 <!-- technical-detail -->
 
-Section 19.6 groups the lints into four code families: `L01xx` substructural precision, `L02xx` memory discipline, `L03xx` algebraic canonicalization and `L04xx` package authority. It states four judgements for automatic rewrites: `[Lint-Narrow-Proj]`, `[Lint-Narrow-Eff]`, `[Lint-Demote-Mode]` and `[Lint-CST-Fix]`. Today `vesper lint FILE|DIR [--json] [--fix] [--semver-safe] [--config PATH]` reports `L0101 overbroad_inout_projection` as a diagnostic and removes unused effects (`L0102 unused_effect_capability`) with `--fix`, after a complete reparse and recheck. Policy comes from `[lints.vesper]` in the nearest `Loom.toml`. The port is checked against the Rust seed (`tests/differential.rs`) and by divergent builds of each ported area (`port/test-port.sh`). The remaining catalog entries, SARIF output and the `LintNarrowingSafety` Lean model are proposed.
+Section 19.6 groups the lints into six code families: `L01xx` substructural precision, `L02xx` memory discipline, `L03xx` algebraic canonicalization, `L04xx` package authority, `L05xx` compile-graph sugar folding and `L06xx` general correctness and performance idioms (Section 19.7). `L0104` is `field_shorthand` and `L0105` is `redundant_view_copy`. It states four judgements for automatic rewrites: `[Lint-Narrow-Proj]`, `[Lint-Narrow-Eff]`, `[Lint-Demote-Mode]` and `[Lint-CST-Fix]`. Today `vesper lint FILE|DIR [--json] [--fix] [--semver-safe] [--config PATH]` reports `L0101 overbroad_inout_projection` as a diagnostic and removes unused effects (`L0102 unused_effect_capability`) with `--fix`, after a complete reparse and recheck. Policy comes from `[lints.vesper]` in the nearest `Loom.toml`. The port is checked against the Rust seed (`tests/differential.rs`) and by divergent builds of each ported area (`port/test-port.sh`). The remaining catalog entries, SARIF output and the `LintNarrowingSafety` Lean model are proposed.
 
     // After `vesper lint --fix`: the unused Fail[RuntimeError] is gone.
     // L0101 reports that only {index, metrics} are written; narrowing is manual.
@@ -308,6 +308,20 @@ Section 19.6 groups the lints into four code families: `L01xx` substructural pre
         broker.index = wrapping_add(broker.index, count);
         broker.metrics = wrapping_add(broker.metrics, 1);
     }
+
+## 19.7 Fold verbose code into the sugar that already exists
+
+Lint also runs the sugar rules backwards: when hand-written code matches a `std` or reachable `pub sugar` template, `vesper lint` suggests the compact form and adds the `use` it needs. It also carries over the Clippy checks that Vesper's type system does not already make impossible.
+
+<!-- technical-detail -->
+
+Section 19.7 splits all `L01xx` to `L06xx` rules into eight category groups set in `[lints.vesper.groups]`: `correctness` (default `deny`), `suspicious`, `substructural`, `perf`, `sugar` and `idiom` (`warn`), and the opt-in `pedantic` and `restriction` (`allow`). Severity resolves from the innermost `@allow`, `@warn` or `@deny` attribute, then the per-rule manifest entry, then the group, then the default. Suppressing a rule that is set to `deny` needs `@allow(lint_name, reason = "...")`.
+
+The sugar family inverts each single-rule `sugar` declaration into a reverse pattern over the checked program (`[Lint-Fold-Sugar]`). Candidates come from four tiers, ranked `Lex`, then `DirectDep`, then `CurrentPkg`, then `StdPrelude`; sugar that exists only in a transitive dependency is never suggested. A fold must come from user-written tokens, leave no hygienic temporary live outside the folded span, keep the pass modes exactly, keep evaluation and drop order, and not widen the effect row. `--fix` then inserts the `use` in canonical order (`[Lint-Import-Synth]`) and rechecks the result. `L0501` covers `std` sugars, `L0502` compile-graph sugars and `L0503` comprehensions and tagged literals.
+
+The `L06xx` family keeps the Clippy ideas that remain useful above Vesper's modes and effects: `L0601` to `L0604` tautologies, empty ranges and non-progressing loops (`correctness`); `L0605`, `L0606` and `L0631` precedence traps, dead handlers and vacuous ghost or test contracts; `L0611` to `L0615` performance rewrites; `L0621`, `L0622` and `L0632` idiom rewrites; and `L0633`, an opt-in ban on wrapping arithmetic, floats or `Alloc`. Section 19.7 also tabulates the Clippy families that the type system removes, such as `as` casts, `unwrap`, implicit clones and whole-struct `&mut`.
+
+None of the `L05xx` or `L06xx` rules ship today. The section's Lean model (`SugarFoldAndClippySafety`) is marked illustrative: it is not replayed from `lean/`.
 
 # 20 Codex documentation and doctests
 
