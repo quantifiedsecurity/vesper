@@ -178,7 +178,7 @@ fn bit_builtin(in names: Names, k: Syms, sym: u32) -> bool {
 }
 
 // The callee names whose calls other lowerings intercept: the pinned
-// address, `mul_wide`, `parallel_for`, the bit builtins, the constant
+// address, `mul_wide`, the bit builtins, the constant
 // tables (`arrays::table_function`) and the `Atomic::<op>` methods of the
 // atomic prelude (`atomics::intercepted`). The call words have no
 // prelude flag, so an `Atomic::<op>` of any world is refused, which leaves
@@ -186,7 +186,6 @@ fn bit_builtin(in names: Names, k: Syms, sym: u32) -> bool {
 fn intercepted(in names: Names, k: Syms, b: Builtins, sym: u32) -> bool {
     sym == b.pinned_address
         || sym == b.mul_wide
-        || sym == b.parallel_for
         || bit_builtin(in names, k, sym)
         || names.has_prefix(sym, in TABLE_PREFIX.as_bytes())
         || atomic_method(in names, sym)
@@ -702,7 +701,8 @@ fn inline_call_word(
     in p: Program,
     a: u64,
     in locals: Locals,
-    bound: u64
+    bound: u64,
+    worker_loop: bool
 ) -> u64 {
     if !specialized(inout t, in names, in wd, k, in f) {
         return NO_CALLEE;
@@ -720,6 +720,11 @@ fn inline_call_word(
         let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
             && widen_u64(param.pass) == pass
             && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty);
+        // The data a worker loop hands on stays in the caller's storage and
+        // is passed by address (#7144).
+        let worker_data = worker_loop
+            && pass == PASS_IN
+            && in_aggregate(inout ls, inout t, inout names, in wd, k, b, param);
         let root = p.op(add(at, ARG_ROOT));
         let lent_slice = pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
@@ -734,7 +739,7 @@ fn inline_call_word(
             && widen_u64(param.pass) == pass
             && t.node(param.ty).kind == TyKind::Fn
             && is_bound(bound, j);
-        if !scalar_in && !lent_slice && !viewed_slice && !function_in {
+        if !scalar_in && !worker_data && !lent_slice && !viewed_slice && !function_in {
             return NO_CALLEE;
         }
     }
@@ -975,10 +980,16 @@ fn plain_call(
             callee
         );
     }
-    let inline_row = inline_expanded(inout t, in names, in wd, k, in f);
+    // An object compiles the workers prelude's `parallel_for` as its
+    // sequential loop, expanded in the caller like a function of a row
+    // variable that takes a function value (#7144); only the JIT hands it to
+    // the pool, and Stage 2 has no JIT.
+    let worker_loop = callee == b.parallel_for && row.tail != 0;
+    let inline_row = inline_expanded(inout t, in names, in wd, k, in f) || worker_loop;
     if capability != 0
         || (!capability_only(in t, in names, k, info.row) && !fails && !inline_row)
-        || row.tail != 0
+        || (row.tail != 0 && !worker_loop)
+        || (callee == b.parallel_for && !worker_loop)
         || intercepted(in names, k, b, callee)
         || d.is_stub(callee)
         || nargs != w(info.param_count)
@@ -1000,7 +1011,8 @@ fn plain_call(
             in p,
             a,
             in locals,
-            bound
+            bound,
+            worker_loop
         );
     }
     // The callee may borrow scalar locals `inout` (#2563): each such

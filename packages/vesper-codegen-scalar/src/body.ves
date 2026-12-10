@@ -88,6 +88,14 @@ pub const LANE_PRODUCT: u64 = 5;
 // never reads; its words are values of their own.
 pub const LANE_WORDS: u64 = 6;
 
+// The workers prelude's scheduler (src/atomics.rs `PARALLEL_FOR`).
+const PARALLEL_FOR: Str = "parallel_for";
+const PARALLEL_FOR_LEN: u64 = 12;
+// The byte after the name where a generic instance's spelling goes on: `<` in
+// the Rust walk's, `$` in Stage 2's.
+const INSTANCE_OPEN: u8 = 60;
+const INSTANCE_MARK: u8 = 36;
+
 // `ffi_lowering::EFFECT_PREFIX`: a `.vsys` library's effect is `Ffi$Lib`.
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 
@@ -2002,6 +2010,7 @@ impl Gen {
             return false;
         }
         let mut has_function = returns_function;
+        let worker = worker_loop_name(in self.ctx.names, f.name);
         // Each parameter is a scalar taken `in`, a slice lent `inout` or a
         // function value, and its argument is passed alike.
         for k in 0..n {
@@ -2009,10 +2018,13 @@ impl Gen {
             let pass = self.program.op(at);
             let param_pass = u64_at(in ch.ppass, k);
             let param_ty = n32(u64_at(in ch.pty, k));
+            let param_def = default_type(inout self.ctx.types, param_ty);
+            // The data a worker loop hands on stays in the caller's storage
+            // and is passed by address (#7144).
             let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
                 && param_pass == pass
-                && self.body_scalar_type(param_ty);
-            let param_def = default_type(inout self.ctx.types, param_ty);
+                && (self.body_scalar_type(param_ty)
+                    || (worker && pass == PASS_IN && self.body_lane(param_ty) == LANE_PRODUCT));
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
@@ -2247,11 +2259,16 @@ impl Gen {
         inline_site_in(in self.program, in self.inline_by_name, x)
     }
 
-    fn body_header_effects(inout self, effects: u32, inout fails: ChunkSeq[u64]) -> (bool, u64) {
+    fn body_header_effects(
+        inout self,
+        effects: u32,
+        tail_ok: bool,
+        inout fails: ChunkSeq[u64]
+    ) -> (bool, u64) {
         let mut plain = true;
         let mut captures: u64 = 0;
         let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
-        if row.tail != 0 {
+        if row.tail != 0 && !tail_ok {
             return (false, 0);
         }
         for k in 0..widen_u64(row.n) {
@@ -2300,7 +2317,8 @@ impl Gen {
         }
         let result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
-        let (eff_plain, _) = self.body_header_effects(effects, inout fails);
+        let tail_ok = worker_loop_name(in self.ctx.names, f.name);
+        let (eff_plain, _) = self.body_header_effects(effects, tail_ok, inout fails);
         let mut plain = eff_plain;
         i = add(i, 2);
         let nb = self.program.op(i);
@@ -2340,7 +2358,8 @@ impl Gen {
         }
         h.result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
-        let (eff_plain, eff_captures) = self.body_header_effects(effects, inout h.fails);
+        let tail_ok = worker_loop_name(in self.ctx.names, f.name);
+        let (eff_plain, eff_captures) = self.body_header_effects(effects, tail_ok, inout h.fails);
         h.plain = eff_plain;
         h.captures = eff_captures;
         i = add(i, 2);
@@ -10294,10 +10313,25 @@ fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool
     fails && cap_args
 }
 
+// Whether `sym` names the workers prelude's `parallel_for` (src/atomics.rs
+// `is_worker_loop`) or an instance of it (`parallel_for<..>` as the Rust
+// walk names one, `parallel_for$mono$..` as Stage 2 does): an object
+// compiles its sequential loop, expanded in the caller like a function of a
+// row variable that takes a function value (#7144).
+fn worker_loop_name(in names: Names, sym: u32) -> bool {
+    if !names.has_prefix(sym, in PARALLEL_FOR.as_bytes()) {
+        return false;
+    }
+    let size = names.size(sym);
+    let at = PARALLEL_FOR_LEN;
+    size == at || names.byte(sym, at) == INSTANCE_OPEN || names.byte(sym, at) == INSTANCE_MARK
+}
+
 // Whether function `f` is `native::inline_function_param`'s: a function with
 // an empty effect row that takes a function value and does not return one
 // (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
-// bounds), as the walk inlines it.
+// bounds), as the walk inlines it. The workers prelude's `parallel_for` has a
+// row variable and counts too (`worker_loop_name`, #7144).
 fn inline_function_param(in program: Program, inout ctx: Ctx, f: FnRow) -> bool {
     let mut i = f.ha;
     let np = program.op(i);
@@ -10321,7 +10355,7 @@ fn inline_function_param(in program: Program, inout ctx: Ctx, f: FnRow) -> bool 
     let effects = n32(program.op(inc(i)));
     let row = ctx.types.row(ctx.types.node(effects).r2);
     row.n == 0
-        && row.tail == 0
+        && (row.tail == 0 || worker_loop_name(in ctx.names, f.name))
         && (returns_function || !contains_function(inout ctx.types, in ctx.world, result))
 }
 

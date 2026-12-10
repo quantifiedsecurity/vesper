@@ -15438,3 +15438,81 @@ fn vesper_mul_wide_matches() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `parallel_for` in an object (#7144): the prelude's loop is an ordinary
+/// instance, called with the data by address and the body as a function
+/// value; only the JIT hands the loop to `vesper_parallel_for`.
+const PARALLEL_FOR_SOURCE: &str = "
+copy struct WorkerData { step: u64, cap: u64 }
+fn worker(in data: WorkerData, i: u64) {
+    let _ = wrapping_add(wrapping_mul(data.step, i), data.cap);
+}
+fn scalar_worker(in x: u64, i: u64) {
+    let _ = wrapping_add(x, i);
+}
+fn schedule(n: u64) -> u64 {
+    let data = WorkerData { step: wrapping_add(n, 1), cap: n };
+    parallel_for(in data, n, worker);
+    data.step
+}
+fn scalar_schedule(n: u64) -> u64 {
+    parallel_for(in n, 4, scalar_worker);
+    n
+}
+fn main() -> u64 {
+    wrapping_add(schedule(3), scalar_schedule(5))
+}
+";
+
+#[test]
+fn vesper_parallel_for_objects_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PARALLEL_FOR_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("parallel_for", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("parallel_for: {}; emitted {names:?}", total.summary());
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The scoped-worker programs (`tests/scoped_workers.rs`), each compared as
+/// objects: shared data with a `ChunkSeq` and `Atomic` cells, nested loops,
+/// a capability row on the worker, scalar data and a user `parallel_for`.
+const PARALLEL_FOR_FIXTURES: &[&str] = &[
+    "tests/fixtures/scoped_workers/parallel_sum.ves",
+    "tests/vesper/scoped_workers/nested.ves",
+    "tests/vesper/scoped_workers/realtime_body.ves",
+    "tests/vesper/scoped_workers/scalar_data.ves",
+    "tests/vesper/scoped_workers/user_parallel_for.ves",
+];
+
+#[test]
+fn vesper_parallel_for_fixtures_match() {
+    big_stack(|| {
+        let repo = check_harness::repo();
+        for file in PARALLEL_FOR_FIXTURES {
+            let source = std::fs::read_to_string(repo.join(file)).unwrap();
+            let parsed = vesper::parser::parse(&source);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{file}: {:?}",
+                parsed.diagnostics
+            );
+            let checked = vesper::check::check(&parsed.module);
+            assert!(
+                checked.diagnostics.is_empty(),
+                "{file}: {:?}",
+                checked.diagnostics
+            );
+            EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+            let total = both(file, &checked.world, false);
+            let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+            eprintln!("{file}: {}; emitted {names:?}", total.summary());
+            assert!(total.is_clean(), "{file}: {}", total.summary());
+        }
+    });
+}

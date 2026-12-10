@@ -421,6 +421,12 @@ pub fn is_prelude_function(world: &World, name: &str) -> bool {
             })
 }
 
+/// Whether `callee` is the workers prelude's `parallel_for` of `world`, the
+/// sequential loop an object compiles in place of the JIT's pool call.
+pub fn is_worker_loop(world: &World, callee: &str) -> bool {
+    world.workers_prelude && callee == PARALLEL_FOR
+}
+
 /// Whether the call `callee` in `world` is an intercepted atomic operation.
 pub fn intercepted(world: &World, callee: &str) -> Option<AtomicOp> {
     if world.atomic_prelude {

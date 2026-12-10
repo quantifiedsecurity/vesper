@@ -589,6 +589,18 @@ pub fn tagged(x: u64) -> Result[u8, u64] { fail_with(x) }",
         "pub fn digits(n: u64) -> u64 { let mut d: u64 = 1; let mut x = n; loop { if x < 10 { break; } x = x / 10; d = wrapping_add(d, 1); } d }",
         &["digits"],
     ),
+    // The workers prelude's `parallel_for`, expanded in each caller (#7144).
+    (
+        "scoped_workers",
+        "struct Job { total: Atomic[u64] }
+fn worker_pure(in job: Job, i: u64) { job.total.fetch_add(i, MemoryOrder::Relaxed); }
+pub fn run_pure() -> u64 {
+    let job = Job { total: Atomic::new(0) };
+    parallel_for(in job, 4, worker_pure);
+    job.total.load(MemoryOrder::SeqCst)
+}",
+        &["run_pure"],
+    ),
     // A sub-slice view passed as an argument needs no element check.
     (
         "views",

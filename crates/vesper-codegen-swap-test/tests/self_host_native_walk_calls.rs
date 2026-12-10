@@ -697,3 +697,53 @@ fn vesper_closure_call_words_match_plain_call() {
         assert!(total.diffs.is_empty(), "{}", total.diffs.join("\n"));
     });
 }
+
+/// `parallel_for` in an object (#7144): the prelude's sequential loop is
+/// expanded in its caller, so the request lists the inline call word, for
+/// scalar data, a struct and a struct that holds a sequence and an atomic.
+const PARALLEL_FOR_SOURCE: &str = "
+copy struct WorkerData { step: u64, cap: u64 }
+struct Job { xs: ChunkSeq[u64], total: Atomic[u64] }
+fn worker(in data: WorkerData, i: u64) {
+    let _ = wrapping_add(wrapping_mul(data.step, i), data.cap);
+}
+fn scalar_worker(in x: u64, i: u64) {
+    let _ = wrapping_add(x, i);
+}
+fn sum(in job: Job, i: u64) {
+    job.total.fetch_add(i, MemoryOrder::Relaxed);
+}
+fn schedule(n: u64) -> u64 {
+    let data = WorkerData { step: wrapping_add(n, 1), cap: n };
+    parallel_for(in data, n, worker);
+    data.step
+}
+fn scalar_schedule(n: u64) -> u64 {
+    parallel_for(in n, 4, scalar_worker);
+    n
+}
+fn totals() -> u64 {
+    let job = Job { xs: ChunkSeq::new[u64](), total: Atomic::new(0) };
+    parallel_for(in job, 8, sum);
+    job.total.load(MemoryOrder::SeqCst)
+}
+fn main() -> u64 {
+    wrapping_add(wrapping_add(schedule(3), scalar_schedule(5)), totals())
+}
+";
+
+#[test]
+fn vesper_parallel_for_call_words_match_plain_call() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PARALLEL_FOR_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = entry("parallel_for", &checked.world);
+        assert!(
+            total.direct > 0,
+            "the parallel_for source made no direct call"
+        );
+        assert!(total.diffs.is_empty(), "{}", total.diffs.join("\n"));
+    });
+}

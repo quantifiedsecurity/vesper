@@ -1376,7 +1376,7 @@ fn inline_fail_row(world: &World, f: &Function) -> bool {
 fn inline_function_param(world: &World, f: &Function) -> bool {
     let returns_function = matches!(f.result, Type::Function { .. });
     f.effects.instances.is_empty()
-        && f.effects.tail.is_none()
+        && (f.effects.tail.is_none() || crate::atomics::is_worker_loop(world, &f.name))
         && (returns_function
             || f.params
                 .iter()
@@ -5155,12 +5155,25 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && matches!(p.ty, Type::Function { .. })
                 && bound.get(k).is_some_and(Option::is_some)
         };
+        // The data a worker loop hands on (#7144): a struct or enum taken `in`,
+        // which stays in the caller's storage and is passed by address.
+        let worker_data = crate::atomics::is_worker_loop(self.world, callee)
+            && !contains_function(self.world, &f.result);
+        let in_aggregate = |p: &Param| {
+            worker_data
+                && !crate::seq::is_seq_type(&p.ty)
+                && !crate::seq::is_slice_type(&p.ty)
+                && !contains_function(self.world, &p.ty)
+                && !crate::strings::is_text(&p.ty)
+                && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
+        };
         // A function that returns a closure (#6716): its result is the tag.
         (specialized_function(self.world, &f)
             && (scalar_type(&f.result) || matches!(f.result, Type::Function { .. }))
             && args.len() == f.params.len()
             && f.params.iter().zip(args).enumerate().all(|(k, (p, a))| {
                 (p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty))
+                    || (p.pass == Pass::In && a.pass == Pass::In && in_aggregate(p))
                     || (p.pass == Pass::Sink && a.pass == Pass::Sink && scalar_type(&p.ty))
                     || lent_slice(a, p)
                     || viewed_slice(a, p)
@@ -5195,13 +5208,18 @@ impl<M: Module> Codegen<'_, '_, M> {
             return self.dyn_call_word(callee, *slot, args, capability, span);
         }
         let fails = fail_only(self.world, source);
-        let inline_row = inline_expanded(self.world, source);
+        // In an object the prelude's `parallel_for` is its sequential loop,
+        // expanded in the caller like any function of a row variable that
+        // takes a function value (#7144); the JIT hands it to the pool.
+        let worker_loop =
+            crate::atomics::is_worker_loop(self.world, callee) && !is_host_module::<M>();
+        let inline_row = inline_expanded(self.world, source) || worker_loop;
         if capability.is_some()
             || (!capability_only(source) && !fails && !inline_row)
-            || source.effects.tail.is_some()
+            || (source.effects.tail.is_some() && !worker_loop)
             || callee == crate::ffi_lowering::types::PINNED_ADDRESS
             || callee == crate::integer_widths::MUL_WIDE
-            || callee == crate::atomics::PARALLEL_FOR
+            || (callee == crate::atomics::PARALLEL_FOR && !worker_loop)
             || crate::atomics::intercepted(self.world, callee).is_some()
             || crate::integer_widths::bit_builtin(callee).is_some()
             || crate::arrays::table_function(callee).is_some()
