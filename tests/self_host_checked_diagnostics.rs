@@ -5134,6 +5134,11 @@ const DYN_BOX_SOURCES: &[&str] = &[
     "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](true); b.area() }",
     "{T}fn f(in s: dyn Shape) -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](s); b.area() } fn main() -> i64 { f(in 3) }",
     "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Circle { r: 1 }); b.volume() }",
+    // Lending a boxed object to a `dyn` parameter keeps its vtable (#6954):
+    // valid for the same trait, E0608 for another.
+    "{T}fn describe(in s: dyn Shape) -> i64 { wrapping_mul(s.area(), 10) } fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Circle { r: 2 }); describe(in b) }",
+    "{T}fn pump(inout s: dyn Shape) { } fn main() -> i64 { let mut b: Box[dyn Shape] = Box::new[dyn Shape](Rect { w: 3, h: 5 }); pump(inout b); b.area() }",
+    "{T}trait Named { fn id(in self) -> i64; } impl Named for i64 { fn id(in self) -> i64 { self } } fn describe(in s: dyn Named) -> i64 { s.id() } fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Circle { r: 2 }); describe(in b) }",
 ];
 
 #[test]
