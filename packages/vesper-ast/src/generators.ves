@@ -17,9 +17,9 @@ use self::lower::{
     l_for_assembled, integer_fold_bounds, capture_literal_type
 };
 use self::generator_types::{
-    same_generator_type, generator_copy_generics, generator_copy_capture, generator_linear_item,
-    generator_linear_capture, generator_owned_capture, generator_sequence_type,
-    generator_local_mode, generator_slot_owner_type, generator_string_type
+    same_generator_type, generator_copy_generics, generator_owned_generics, generator_copy_capture,
+    generator_linear_item, generator_linear_capture, generator_owned_capture,
+    generator_sequence_type, generator_local_mode, generator_slot_owner_type, generator_string_type
 };
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD, GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD,
@@ -49,6 +49,7 @@ const GENERATOR_DELEGATE_BINDING: Str = "$generator_delegate";
 pub const GENERATOR_SHELL: Str = "$generator_shell";
 const GENERATOR_SHELL_FIELDS: u64 = 3;
 const GENERATOR_NEXT: Str = "next";
+const GENERATOR_TRY_NEXT: Str = "try_next";
 const GENERATOR_SEQUENCE_GET: Str = "try_get";
 const GENERATOR_DRAIN: Str = "drain";
 const GENERATOR_DRAIN_CURSOR: Str = "$generator_drain_cursor";
@@ -564,7 +565,13 @@ fn lower_generator(
     let mut returns: u64 = 0;
     let mut control_nodes = ChunkSeq::new[u32]();
     let captures = mark(in l);
-    let mut supported = generator_copy_generics(in l.ast, constructor.generics, !linear)
+    let mut supported = (
+        if linear {
+            generator_copy_generics(in l.ast, constructor.generics, false)
+        } else {
+            generator_owned_generics(in l.ast, constructor.generics, true)
+        }
+    )
         && (written_mode == NO_AST_MODE
             || written_mode == AFFINE_AST_MODE
             || (linear && (generator_pure(in l.ast, constructor.effects)
@@ -4848,12 +4855,21 @@ fn generator_try_conformance(
     item: u32,
     step: FnNode
 ) {
+    if let Option::Some(method) = generator_try_step(inout l, state, item, step) {
+        let result = type_at(in l.ast, item);
+        generator_conformance(inout l, state, generics, wheres, method, result.b, "TryStream");
+    }
+}
+
+// `TryStream::try_next` of a generator whose item is a `Result`: the step
+// that polls `next` and moves the `Result` outside the `Option`.
+fn generator_try_step(inout l: L, state: u32, item: u32, step: FnNode) -> Option[FnNode] {
     let result = type_at(in l.ast, item);
     if result.kind != TYPE_NAMED
         || !l.ast.names.symbol_eq(symbol_from_id(result.a), in "Result")
         || list_len(in l.ast, result.b) != RESULT_TYPE_ARGUMENTS
     {
-        return;
+        return Option::None;
     }
     let ok = list_at(in l.ast, result.b, 0);
     let error = list_at(in l.ast, result.b, 1);
@@ -4863,10 +4879,10 @@ fn generator_try_conformance(
     push(inout l, error);
     let args = list_from(inout l, args);
     let mut method = generator_forwarder(inout l, state, step);
-    method.name = l.ast.names.intern(in "try_next").id();
+    method.name = l.ast.names.intern(in GENERATOR_TRY_NEXT).id();
     method.result = named(inout l, result.a, args);
     method.body = generator_try_body(inout l, w(step.start), method.body, ok, args);
-    generator_conformance(inout l, state, generics, wheres, method, result.b, "TryStream");
+    Option::Some(method)
 }
 
 fn generator_try_body(inout l: L, start: u64, step: u32, item: u32, args: u32) -> u32 {
@@ -4897,6 +4913,31 @@ pub fn single_payload_pattern(inout l: L, start: u64, variant: Str, payload: u32
     push(inout l, payload);
     let fields = list_from(inout l, fields);
     mkp(inout l, PAT_CONSTRUCTOR, start, start, name, fields, 0)
+}
+
+// Whether the module's text names `try_next`.
+fn source_names_try_next(in l: L) -> bool {
+    let word = GENERATOR_TRY_NEXT.as_bytes();
+    let text = l.p.src.as_slice();
+    if text.len() < word.len() {
+        return false;
+    }
+    let last = text.len() -% word.len();
+    let mut at: u64 = 0;
+    while at <= last {
+        let mut same = true;
+        for k in 0..word.len() {
+            if text.try_get(at +% k) != word.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
 }
 
 // The constructor owns its declared bounds. Their source spans distinguish
@@ -5043,6 +5084,17 @@ fn generator_frame(
     let next = generator_next(inout l, frame, state_ty, original, in steps, in locals, structured);
     let methods = mark(in l);
     push(inout l, next);
+    // A path call `TryStream::try_next(inout state)` applies the state's own
+    // step, as `Stream::next` applies `next`; the conformances themselves
+    // stay out of the checked world. Only a module that names `try_next`
+    // gets the step, so other generators keep their exact items.
+    if !linear && !method && source_names_try_next(in l) {
+        let step = fn_at(in l, next);
+        if let Option::Some(try_step) = generator_try_step(inout l, state_ty, frame.item, step) {
+            let try_step = l.ast.fns.alloc(try_step);
+            push(inout l, try_step.raw());
+        }
+    }
     if linear {
         if generator_copy_capture(in l.ast, original.generics, original.result) {
             let drain = l.ast.names.intern(in GENERATOR_DRAIN).id();
