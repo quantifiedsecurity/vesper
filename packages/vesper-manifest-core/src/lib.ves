@@ -1,0 +1,215 @@
+// @vesper/manifest-core: a Loom.toml read the way `parse_manifest` of
+// @vesper/loom-calculus reads it, for `vesper resolve` and `vesper publish`
+// (crates/vesper-tools/src/{resolve,publish}.rs, #6807, #7073): the manifest's
+// canonical JSON (`serde_json::to_string`) or the JSON of its diagnostics,
+// and the compact JSON scanner of json_text.ves.
+use @vesper/loom-calculus::{validate_manifest};
+use @vesper/loom-calculus::lock_words::{Encoded, manifest_encoded};
+use @vesper/loom-calculus::manifest_toml::{manifest_from_toml};
+use @vesper/tool-kit::{json_string};
+use self::json_text::{NONE};
+
+const MANIFEST_SUBJECT: Str = "Loom.toml";
+pub const MANIFEST_SYNTAX: Str = "manifest_syntax";
+const COMMA: u8 = 44;
+const OBJECT_END: u8 = 125;
+const ARRAY_START: u8 = 91;
+const ARRAY_END: u8 = 93;
+
+// The word cursor over a result.
+pub struct Cursor {
+    pub at: u64,
+}
+
+fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+// The text of string id `id` of a result whose words start with the table.
+pub fn id_text(in enc: Encoded, in words: ChunkSeq[u64], id: u64) -> ChunkSeq[u8] {
+    let occurrence = word_at(in words, wrapping_add(1, id));
+    let offset = word_at(in enc.occ, wrapping_mul(occurrence, 2));
+    let length = word_at(in enc.occ, wrapping_add(wrapping_mul(occurrence, 2), 1));
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in enc.text[offset..wrapping_add(offset, length)]);
+    r#out
+}
+
+pub fn word_at(in words: ChunkSeq[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn next_word(in words: ChunkSeq[u64], inout c: Cursor) -> u64 {
+    let v = word_at(in words, c.at);
+    c.at = wrapping_add(c.at, 1);
+    v
+}
+
+// The cursor just past the id table (`k, occurrence*k`).
+pub fn after_table(in words: ChunkSeq[u64]) -> Cursor {
+    Cursor { at: wrapping_add(1, word_at(in words, 0)) }
+}
+
+// A JSON string of `bytes`.
+pub fn put_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    json_string(inout r#out, in bytes);
+}
+
+// A JSON string of string id `id`.
+pub fn put_id(inout r#out: ChunkSeq[u8], in enc: Encoded, in words: ChunkSeq[u64], id: u64) {
+    let text = id_text(in enc, in words, id);
+    json_string(inout r#out, in text.as_slice());
+}
+
+// A package id or null.
+pub fn put_package(inout r#out: ChunkSeq[u8], in enc: Encoded, in words: ChunkSeq[u64], id: u64) {
+    if id == NONE {
+        put(inout r#out, "null");
+    } else {
+        put_id(inout r#out, in enc, in words, id);
+    }
+}
+
+// A set `n, id*` as a JSON array.
+pub fn put_id_set(
+    inout r#out: ChunkSeq[u8],
+    in enc: Encoded,
+    in words: ChunkSeq[u64],
+    inout c: Cursor
+) {
+    let n = next_word(in words, inout c);
+    r#out.push(ARRAY_START);
+    for k in 0..n {
+        if k > 0 {
+            r#out.push(COMMA);
+        }
+        let id = next_word(in words, inout c);
+        put_id(inout r#out, in enc, in words, id);
+    }
+    r#out.push(ARRAY_END);
+}
+
+// The calculus `Code` names, serde's `snake_case`.
+pub enum Code: u64 {
+    ManifestSyntax = 0,
+    InvalidCapability = 1,
+    UnsupportedBuildPolicy = 2,
+    InvalidFeature = 3,
+    UnknownFeature = 4,
+    UnknownDependency = 5,
+    InvalidSystemRequirement = 6,
+    DuplicatePackage = 7,
+    DuplicateSystemPackage = 8,
+    MissingRoot = 9,
+    MissingDependency = 10,
+    MissingSystemPackage = 11,
+    VersionMismatch = 12,
+    CapabilityEscalation = 13,
+    EdgeCapabilityEscalation = 14,
+    UnsafeFfiForbidden = 15
+}
+
+pub fn code_name(i: u64) -> Str {
+    if i == Code::ManifestSyntax {
+        MANIFEST_SYNTAX
+    } else if i == Code::InvalidCapability {
+        "invalid_capability"
+    } else if i == Code::UnsupportedBuildPolicy {
+        "unsupported_build_policy"
+    } else if i == Code::InvalidFeature {
+        "invalid_feature"
+    } else if i == Code::UnknownFeature {
+        "unknown_feature"
+    } else if i == Code::UnknownDependency {
+        "unknown_dependency"
+    } else if i == Code::InvalidSystemRequirement {
+        "invalid_system_requirement"
+    } else if i == Code::DuplicatePackage {
+        "duplicate_package"
+    } else if i == Code::DuplicateSystemPackage {
+        "duplicate_system_package"
+    } else if i == Code::MissingRoot {
+        "missing_root"
+    } else if i == Code::MissingDependency {
+        "missing_dependency"
+    } else if i == Code::MissingSystemPackage {
+        "missing_system_package"
+    } else if i == Code::VersionMismatch {
+        "version_mismatch"
+    } else if i == Code::CapabilityEscalation {
+        "capability_escalation"
+    } else if i == Code::EdgeCapabilityEscalation {
+        "edge_capability_escalation"
+    } else {
+        "unsafe_ffi_forbidden"
+    }
+}
+
+// The calculus diagnostics `n, (code, package, subject off, len, message
+// off, len)*` as a JSON array of `Diagnostic`s (declaration order); texts
+// index `pool`.
+pub fn diagnostics_json(
+    in enc: Encoded,
+    in words: ChunkSeq[u64],
+    inout c: Cursor,
+    in pool: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let n = next_word(in words, inout c);
+    r#out.push(ARRAY_START);
+    for k in 0..n {
+        if k > 0 {
+            r#out.push(COMMA);
+        }
+        let code = next_word(in words, inout c);
+        let package = next_word(in words, inout c);
+        let subject_at = next_word(in words, inout c);
+        let subject_len = next_word(in words, inout c);
+        let message_at = next_word(in words, inout c);
+        let message_len = next_word(in words, inout c);
+        put(inout r#out, "{\"code\":\"");
+        put(inout r#out, code_name(code));
+        put(inout r#out, "\",\"package\":");
+        put_package(inout r#out, in enc, in words, package);
+        put(inout r#out, ",\"subject\":");
+        put_string(inout r#out, in pool[subject_at..wrapping_add(subject_at, subject_len)]);
+        put(inout r#out, ",\"message\":");
+        put_string(inout r#out, in pool[message_at..wrapping_add(message_at, message_len)]);
+        r#out.push(OBJECT_END);
+    }
+    r#out.push(ARRAY_END);
+    r#out
+}
+
+// `parse_manifest`: the manifest's canonical JSON, or the JSON of its
+// errors (`serde_json::to_string(&errors)`).
+pub fn parse_manifest(
+    in source: Slice[u8],
+    inout json: ChunkSeq[u8],
+    inout errors: ChunkSeq[u8]
+) -> bool {
+    let (ok, body) = manifest_from_toml(in source);
+    if !ok {
+        put(inout errors, "[{\"code\":\"");
+        put(inout errors, MANIFEST_SYNTAX);
+        put(inout errors, "\",\"package\":null,\"subject\":");
+        put_string(inout errors, in MANIFEST_SUBJECT.as_bytes());
+        put(inout errors, ",\"message\":");
+        put_string(inout errors, in body.as_slice());
+        put(inout errors, "}]");
+        return false;
+    }
+    let enc = manifest_encoded(in body.as_slice());
+    let l = validate_manifest(in enc.words.as_slice(), in enc.text.as_slice());
+    let mut c = after_table(in l.r#out);
+    let diagnostics = diagnostics_json(in enc, in l.r#out, inout c, in l.pool);
+    if diagnostics.len() > 2 {
+        errors.extend(in diagnostics.as_slice());
+        return false;
+    }
+    json.extend(in body.as_slice());
+    true
+}

@@ -8,7 +8,6 @@ use @vesper/loom-calculus::lock_json::{catalog_from_json, solution_from_json};
 use @vesper/loom-calculus::lock_words::{
     Encoded, manifest_encoded, request_encoded, solution_encoded, upgrade_encoded
 };
-use @vesper/loom-calculus::manifest_toml::{manifest_from_toml};
 use @vesper/loom-solver::{resolve, validate_locked};
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, error_text, process_id, read_path, replace_compiler_output};
@@ -16,7 +15,13 @@ use @vesper/tool-kit::{
     Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, byte_at,
     json_string, print, push_decimal, report_error, same, starts_with_byte
 };
-use self::json_text::{NONE, decode_string, elements, member_start, render, string_end};
+use @vesper/manifest-core::{
+    Cursor, MANIFEST_SYNTAX, after_table, code_name, diagnostics_json, id_text, next_word,
+    parse_manifest, put_id, put_id_set, put_package, put_string, word_at
+};
+use @vesper/manifest-core::json_text::{
+    NONE, decode_string, elements, member_start, render, string_end
+};
 
 const HELP: Str = "Usage: vesper resolve [Loom.toml] --catalog <catalog.json> [--features a,b] [--json]\n  Fresh resolution: [--max-decisions N] [--baseline old.lock] [-o Loom.lock]\n  Read-only validation: --locked [--lockfile Loom.lock]\n";
 const HELP_LONG: Str = "--help";
@@ -115,11 +120,6 @@ struct Options {
     max_decisions: u64,
     explicit_budget: bool,
     json: bool,
-}
-
-// The word cursor over a result.
-struct Cursor {
-    at: u64,
 }
 
 fn copy_of(in text: Str) -> ChunkSeq[u8] {
@@ -491,197 +491,6 @@ fn write_file(
         },
         Option::None => true,
     }
-}
-
-// ----------------------------------------------------------- documents
-
-// The text of string id `id` of a result whose words start with the table.
-fn id_text(in enc: Encoded, in words: ChunkSeq[u64], id: u64) -> ChunkSeq[u8] {
-    let occurrence = word_at(in words, wrapping_add(1, id));
-    let offset = word_at(in enc.occ, wrapping_mul(occurrence, 2));
-    let length = word_at(in enc.occ, wrapping_add(wrapping_mul(occurrence, 2), 1));
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.extend(in enc.text[offset..wrapping_add(offset, length)]);
-    r#out
-}
-
-fn word_at(in words: ChunkSeq[u64], i: u64) -> u64 {
-    match words.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-fn next_word(in words: ChunkSeq[u64], inout c: Cursor) -> u64 {
-    let v = word_at(in words, c.at);
-    c.at = wrapping_add(c.at, 1);
-    v
-}
-
-// The cursor just past the id table (`k, occurrence*k`).
-fn after_table(in words: ChunkSeq[u64]) -> Cursor {
-    Cursor { at: wrapping_add(1, word_at(in words, 0)) }
-}
-
-// A JSON string of `bytes`.
-fn put_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
-    json_string(inout r#out, in bytes);
-}
-
-// A JSON string of string id `id`.
-fn put_id(inout r#out: ChunkSeq[u8], in enc: Encoded, in words: ChunkSeq[u64], id: u64) {
-    let text = id_text(in enc, in words, id);
-    json_string(inout r#out, in text.as_slice());
-}
-
-// A package id or null.
-fn put_package(inout r#out: ChunkSeq[u8], in enc: Encoded, in words: ChunkSeq[u64], id: u64) {
-    if id == NONE {
-        put(inout r#out, "null");
-    } else {
-        put_id(inout r#out, in enc, in words, id);
-    }
-}
-
-// A set `n, id*` as a JSON array.
-fn put_id_set(
-    inout r#out: ChunkSeq[u8],
-    in enc: Encoded,
-    in words: ChunkSeq[u64],
-    inout c: Cursor
-) {
-    let n = next_word(in words, inout c);
-    r#out.push(ARRAY_START);
-    for k in 0..n {
-        if k > 0 {
-            r#out.push(COMMA);
-        }
-        let id = next_word(in words, inout c);
-        put_id(inout r#out, in enc, in words, id);
-    }
-    r#out.push(ARRAY_END);
-}
-
-// The calculus `Code` names, serde's `snake_case`.
-enum Code: u64 {
-    ManifestSyntax = 0,
-    InvalidCapability = 1,
-    UnsupportedBuildPolicy = 2,
-    InvalidFeature = 3,
-    UnknownFeature = 4,
-    UnknownDependency = 5,
-    InvalidSystemRequirement = 6,
-    DuplicatePackage = 7,
-    DuplicateSystemPackage = 8,
-    MissingRoot = 9,
-    MissingDependency = 10,
-    MissingSystemPackage = 11,
-    VersionMismatch = 12,
-    CapabilityEscalation = 13,
-    EdgeCapabilityEscalation = 14,
-    UnsafeFfiForbidden = 15
-}
-
-fn code_name(i: u64) -> Str {
-    if i == Code::ManifestSyntax {
-        MANIFEST_SYNTAX
-    } else if i == Code::InvalidCapability {
-        "invalid_capability"
-    } else if i == Code::UnsupportedBuildPolicy {
-        "unsupported_build_policy"
-    } else if i == Code::InvalidFeature {
-        "invalid_feature"
-    } else if i == Code::UnknownFeature {
-        "unknown_feature"
-    } else if i == Code::UnknownDependency {
-        "unknown_dependency"
-    } else if i == Code::InvalidSystemRequirement {
-        "invalid_system_requirement"
-    } else if i == Code::DuplicatePackage {
-        "duplicate_package"
-    } else if i == Code::DuplicateSystemPackage {
-        "duplicate_system_package"
-    } else if i == Code::MissingRoot {
-        "missing_root"
-    } else if i == Code::MissingDependency {
-        "missing_dependency"
-    } else if i == Code::MissingSystemPackage {
-        "missing_system_package"
-    } else if i == Code::VersionMismatch {
-        "version_mismatch"
-    } else if i == Code::CapabilityEscalation {
-        "capability_escalation"
-    } else if i == Code::EdgeCapabilityEscalation {
-        "edge_capability_escalation"
-    } else {
-        "unsafe_ffi_forbidden"
-    }
-}
-
-// The calculus diagnostics `n, (code, package, subject off, len, message
-// off, len)*` as a JSON array of `Diagnostic`s (declaration order); texts
-// index `pool`.
-fn diagnostics_json(
-    in enc: Encoded,
-    in words: ChunkSeq[u64],
-    inout c: Cursor,
-    in pool: ChunkSeq[u8]
-) -> ChunkSeq[u8] {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let n = next_word(in words, inout c);
-    r#out.push(ARRAY_START);
-    for k in 0..n {
-        if k > 0 {
-            r#out.push(COMMA);
-        }
-        let code = next_word(in words, inout c);
-        let package = next_word(in words, inout c);
-        let subject_at = next_word(in words, inout c);
-        let subject_len = next_word(in words, inout c);
-        let message_at = next_word(in words, inout c);
-        let message_len = next_word(in words, inout c);
-        put(inout r#out, "{\"code\":\"");
-        put(inout r#out, code_name(code));
-        put(inout r#out, "\",\"package\":");
-        put_package(inout r#out, in enc, in words, package);
-        put(inout r#out, ",\"subject\":");
-        put_string(inout r#out, in pool[subject_at..wrapping_add(subject_at, subject_len)]);
-        put(inout r#out, ",\"message\":");
-        put_string(inout r#out, in pool[message_at..wrapping_add(message_at, message_len)]);
-        r#out.push(OBJECT_END);
-    }
-    r#out.push(ARRAY_END);
-    r#out
-}
-
-// `parse_manifest`: the manifest's canonical JSON, or the JSON of its
-// errors (`serde_json::to_string(&errors)`).
-fn parse_manifest(
-    in source: Slice[u8],
-    inout json: ChunkSeq[u8],
-    inout errors: ChunkSeq[u8]
-) -> bool {
-    let (ok, body) = manifest_from_toml(in source);
-    if !ok {
-        put(inout errors, "[{\"code\":\"");
-        put(inout errors, MANIFEST_SYNTAX);
-        put(inout errors, "\",\"package\":null,\"subject\":");
-        put_string(inout errors, in MANIFEST_SUBJECT.as_bytes());
-        put(inout errors, ",\"message\":");
-        put_string(inout errors, in body.as_slice());
-        put(inout errors, "}]");
-        return false;
-    }
-    let enc = manifest_encoded(in body.as_slice());
-    let l = validate_manifest(in enc.words.as_slice(), in enc.text.as_slice());
-    let mut c = after_table(in l.r#out);
-    let diagnostics = diagnostics_json(in enc, in l.r#out, inout c, in l.pool);
-    if diagnostics.len() > 2 {
-        errors.extend(in diagnostics.as_slice());
-        return false;
-    }
-    json.extend(in body.as_slice());
-    true
 }
 
 // The members of the JSON array at `start` as a `[a, b)` table.
