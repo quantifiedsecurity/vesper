@@ -4,14 +4,20 @@
 // The base answer is @vesper/lsp-features' `hover_answer` (navigation's
 // `hover`) over the Vesper checker's facts of the document: its expression
 // types and its function table. The obligations of the Lens view are added to
-// the text as `hover_with_obligations` does. A document the Vesper checker
-// rejects or declines is declined.
+// the text as `hover_with_obligations` does; a buffer the checker rejects
+// answers navigation's unavailable error with the obligations of the Lens
+// view of its partial world in the error's data. A document the Vesper
+// checker declines is declined.
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{editor_hover_of};
+use @vesper/check-lower-input::{editor_hover_of, editor_lens_partial_of};
 use @vesper/lsp::{NO_TOKEN};
 use @vesper/lsp-features::{hover_session};
-use self::answer::{Answer, document_uri, find_document, invalid_params};
-use self::lens::{OBLIGATIONS_DECLINED, OBLIGATIONS_NONE, obligation_text, read_position};
+use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
+use self::lens::{
+    OBLIGATIONS_DECLINED, OBLIGATIONS_NONE, VIEW_CHECKED, VIEW_SEMANTIC, obligation_text,
+    read_position
+};
+use self::navigation::{snapshot_error};
 use self::publish::{Standing, analyze};
 use @vesper/serde::{Doc};
 use @vesper/lsp::commands::{get};
@@ -21,6 +27,7 @@ const RESULT_TAG: u8 = 82;
 const ERROR_TAG: u8 = 69;
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
+const COMMA: u8 = 44;
 const NEWLINE_ESCAPE: Str = "\\n\\n";
 const VALUE_KEY: Str = "\"value\":\"";
 const NULL_RESULT: Str = "null";
@@ -31,6 +38,12 @@ const ERROR_PARAMS: Str = "{\"code\":-32602,";
 const ERROR_INTERNAL: Str = "{\"code\":-32603,";
 const EMPTY_HOVER_HEAD: Str = "{\"contents\":{\"kind\":\"plaintext\",\"value\":";
 const EMPTY_HOVER_TAIL: Str = "}}";
+// Where `hover_with_obligations` puts the obligations of an unavailable
+// analysis: its `data` is a serde-sorted object, `lens_obligations` between
+// `kind` and `reason`.
+const KIND_SEMANTIC: Str = "\"kind\":\"semantic\",";
+const REASON_KEY: Str = "\"reason\":";
+const OBLIGATIONS_KEY: Str = "\"lens_obligations\":";
 
 fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
     let p = prefix.as_bytes();
@@ -93,6 +106,72 @@ fn append_obligations(
     true
 }
 
+// Adds the obligations `quoted` to the `data` of the unavailable error
+// `error` of a semantic failure, or false when its data is not shaped so.
+fn add_to_data(in error: Slice[u8], in quoted: Slice[u8], inout result: ChunkSeq[u8]) -> bool {
+    let kind = KIND_SEMANTIC.as_bytes();
+    let mut at: u64 = 0;
+    while wrapping_add(at, kind.len()) <= error.len() {
+        let after = wrapping_add(at, kind.len());
+        if starts_with(in error[at..error.len()], in KIND_SEMANTIC)
+            && starts_with(in error[after..error.len()], in REASON_KEY)
+        {
+            result.extend(in error[0..after]);
+            result.extend(in OBLIGATIONS_KEY.as_bytes());
+            result.extend(in quoted);
+            result.push(COMMA);
+            result.extend(in error[after..error.len()]);
+            return true;
+        }
+        at = wrapping_add(at, 1);
+    }
+    false
+}
+
+// A hover over a buffer the Vesper checker rejects: navigation's unavailable
+// error with the obligations of the Lens view of its partial world in the
+// error's data (`hover_with_obligations`).
+fn rejected_hover(
+    in text: Str,
+    in uri: Slice[u8],
+    in docs: Slice[u8],
+    found: Found,
+    line: u64,
+    character: u64,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut code: u64 = NO_DECLINE;
+    let lowered = lower_source(in text);
+    let lens = match editor_lens_partial_of(in text, lowered.ast, inout code) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut obligations = ChunkSeq::new[u8]();
+    let state = obligation_text(
+        in lens,
+        VIEW_SEMANTIC,
+        in uri,
+        in text.as_bytes(),
+        line,
+        character,
+        inout obligations
+    );
+    if state == OBLIGATIONS_DECLINED {
+        return Answer::AnsDeclined;
+    }
+    let answer = snapshot_error(in uri, in docs, found, inout result);
+    if answer != Answer::AnsError || state == OBLIGATIONS_NONE {
+        return answer;
+    }
+    let mut with = ChunkSeq::new[u8]();
+    if !add_to_data(in result.as_slice(), in obligations.as_slice(), inout with) {
+        return Answer::AnsDeclined;
+    }
+    result.truncate(0);
+    result.extend(in with.as_slice());
+    Answer::AnsError
+}
+
 // `textDocument/hover`.
 pub fn hover_result(
     in doc: Doc,
@@ -127,9 +206,17 @@ pub fn hover_result(
     let mut count: u64 = 0;
     let mut fields = ChunkSeq::new[u8]();
     let standing = analyze(in text.as_str(), inout count, inout fields);
-    // A rejected buffer's error carries the Lens view's obligations in its
-    // data (`hover_with_obligations`), read off `View::semantic`, which the
-    // session does not build: only a checked document is answered.
+    if standing == Standing::StRejected {
+        return rejected_hover(
+            in text.as_str(),
+            in uri.as_slice(),
+            in docs,
+            found,
+            line,
+            character,
+            inout result
+        );
+    }
     if standing != Standing::StChecked {
         return Answer::AnsDeclined;
     }
@@ -142,6 +229,7 @@ pub fn hover_result(
     let mut obligations = ChunkSeq::new[u8]();
     let state = obligation_text(
         in h.lens,
+        VIEW_CHECKED,
         in uri.as_slice(),
         in bytes,
         line,
