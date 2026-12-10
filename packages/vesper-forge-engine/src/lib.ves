@@ -34,10 +34,10 @@ use self::classify::{
     V_PASS, V_UNKNOWN, bind_verdict, derive_verdict, function_names, only_functions,
     verdict_is_authority, verdict_message
 };
-use self::render::{ERR_CATEGORY, ERR_NONE, Expanded, expand_macros, identity_map};
+use self::render::{ERR_CATEGORY, ERR_NONE, Expanded, REQ_OVERFLOW, expand_macros, identity_map};
 use self::success::{put_macro_success};
 use self::report::{DEFAULT_PACKAGE, put_rejection, put_success};
-use self::expand::{parse_all};
+use self::expand::{field, parse_all};
 
 // `CompileLimits::default()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
@@ -732,6 +732,70 @@ pub fn forge_source(
     }
 }
 
+const MSG_MIGRATED: Str = "migrated source failed checking: semantic check failed (";
+const MSG_DIAGNOSTICS: Str = " diagnostics)";
+const MSG_E0144: Str = "\nE0144 sugar rule introduces effect 'Fail' outside its declared emits row";
+
+// What the check of the migrated source says when `count` invocations
+// introduce an effect.
+fn migrated_failure(count: u64) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in MSG_MIGRATED.as_bytes());
+    put_u64(inout message, count);
+    message.extend(in MSG_DIAGNOSTICS.as_bytes());
+    for _ in 0..count {
+        message.extend(in MSG_E0144.as_bytes());
+    }
+    message
+}
+
+const MSG_A001_TOKEN: Str = "FORGE-A001 token ";
+const MSG_A001_USE: Str = ": use of pkg1#";
+const MSG_A001_FROM: Str = " from expansion x";
+const MSG_A001_REQUIRES: Str = " requires pkg0::Fail[\"[\\\"vesper.forge.authority-type/1\\\",{\\\"kind\\\":\\\"named\\\",\\\"package\\\":0,\\\"name\\\":\\\"";
+const MSG_A001_REQUIRES_END: Str = "\\\",\\\"args\\\":[]}]\"] (via pkg1#";
+const MSG_A001_ARROW: Str = " -> pkg1#";
+const MSG_A001_DENIED: Str = "), denied by emits of macro pkg1#";
+const MSG_A001_CEILING: Str = " v1; ceiling of pkg1 v1;";
+const NAME_OVERFLOW: Str = "ArithOverflow";
+const NAME_RUNTIME: Str = "RuntimeError";
+
+// The violations of the generated calls, one line each (`Violation`'s
+// display in `authority.rs`).
+fn authority_message(in x: Expanded) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..x.viol_token.len() {
+        if i > 0 {
+            message.push(NEWLINE);
+        }
+        message.extend(in MSG_A001_TOKEN.as_bytes());
+        put_u64(inout message, field(x.viol_token, i));
+        message.extend(in MSG_A001_USE.as_bytes());
+        put_u64(inout message, field(x.viol_item, i));
+        message.extend(in MSG_A001_FROM.as_bytes());
+        let exp = field(x.viol_exp, i);
+        put_u64(inout message, exp);
+        message.extend(in MSG_A001_REQUIRES.as_bytes());
+        if field(x.viol_req, i) == REQ_OVERFLOW {
+            message.extend(in NAME_OVERFLOW.as_bytes());
+        } else {
+            message.extend(in NAME_RUNTIME.as_bytes());
+        }
+        message.extend(in MSG_A001_REQUIRES_END.as_bytes());
+        let first = field(x.viol_path_first, i);
+        for k in 0..field(x.viol_path_count, i) {
+            if k > 0 {
+                message.extend(in MSG_A001_ARROW.as_bytes());
+            }
+            put_u64(inout message, field(x.viol_path, wrapping_add(first, k)));
+        }
+        message.extend(in MSG_A001_DENIED.as_bytes());
+        put_u64(inout message, field(x.mac_item, field(x.ex_def, exp)));
+        message.extend(in MSG_A001_CEILING.as_bytes());
+    }
+    message
+}
+
 const STAGE_EXPAND: Str = "expand";
 const STAGE_RESOLVE: Str = "resolve";
 const MSG_CATEGORY: Str = "typed Expr quotation: Category";
@@ -1040,6 +1104,38 @@ fn checked_run(
             in expanded,
             in x
         );
+    }
+    if x.ok && x.viol_token.len() != 0 {
+        let message = authority_message(in x);
+        return reject_plain(
+            check,
+            in STAGE_AUTHORITY,
+            in message.as_slice(),
+            in source,
+            false,
+            in expanded,
+            in x
+        );
+    }
+    if x.ok && action == ACTION_MIGRATE {
+        if !x.mig_ok {
+            return declined_run();
+        }
+        if x.mig_diags != 0 {
+            let message = migrated_failure(x.mig_diags);
+            return reject_plain(
+                check,
+                in STAGE_CHECK,
+                in message.as_slice(),
+                in source,
+                false,
+                in expanded,
+                in x
+            );
+        }
+        let mut printed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        printed.extend(in x.migrated.as_slice());
+        return ForgeRun { declined: false, stdout: printed, error: ChunkSeq::new[u8]() };
     }
     let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if action == ACTION_CHECK {
