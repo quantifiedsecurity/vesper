@@ -89,7 +89,7 @@ def _required_check_names_and_events_are_preserved(h):
     _absent("strategy", mac)
     _require(windows["name"].startswith("Windows (x86_64 MSVC)"))
     for job in (mac, windows):
-        _equal(job["needs"], "plan")
+        _equal(job["needs"], ["plan", "stage2-objects"])
         _contains("always()", job["if"])
         _contains("!cancelled()", job["if"])
         first = job["steps"][0]
@@ -291,10 +291,14 @@ def _port_harness_runs_once_on_linux(h):
     _equal(fallback["run"], step["run"])
     _absent("VESPER_PORT_HARNESS_SCOPE", step.get("env", {}))
     # One optimized compiler, built once and shared by every shard (#1103).
+    # It is the shipped compiler, the Stage 2-built vesper, not a Rust build
+    # of the root crate (#7075).
     compiler = jobs["ports-compiler"]
     _equal(compiler["needs"], "plan")
-    build = _first([s for s in compiler["steps"] if "cargo build" in s.get("run", "")])
-    _contains("--profile port-compiler --bin vesper", build["run"])
+    _contains("./.github/actions/shipped-compiler", [s.get("uses") for s in compiler["steps"]])
+    _absent("cargo build", "\n".join([s.get("run", "") for s in compiler["steps"]]))
+    upload = _first([s for s in compiler["steps"] if s.get("uses", "").startswith("actions/upload-artifact")])
+    _equal(upload["with"]["path"], "target/shipped-compiler/vesper")
     _equal(step["env"]["VESPER_PORT_COMPILER"], "${{ runner.temp }}/port-compiler/vesper")
     _equal(step["env"]["VESPER_PORT_HARNESS_CRATES"], "${{ needs.plan.outputs.ports }}")
     _absent("cargo build", "\n".join([s.get("run", "") for s in ports["steps"]]))
@@ -596,13 +600,13 @@ def _completion_rules(h):
     _contains("needs.plan.outputs.ports != 'none'", h.platforms["jobs"]["ports"]["if"])
     values = {
         "PLAN_RESULT": "success", "MAC_RESULT": "success",
-        "WINDOWS_RESULT": "success", "SWAP_RESULT": "success",
+        "WINDOWS_RESULT": "success",
         "PORTS_RESULT": "success", "NATIVE": "all",
         "CHECKED_SHA": "a" * 40, "PROFILE": "full",
     }
     work = scratch_dir(h.ctx, "vesper-workflow-test-")
     for status in ["failure", "skipped", "cancelled"]:
-        for failing in ["WINDOWS_RESULT", "SWAP_RESULT", "PORTS_RESULT"]:
+        for failing in ["WINDOWS_RESULT", "PORTS_RESULT"]:
             output = work + "/" + status + "-" + failing
             env = dict(values, GITHUB_OUTPUT = output)
             env[failing] = status
@@ -615,23 +619,27 @@ def _completion_rules(h):
     jobs = h.platforms["jobs"]
     plan = _ids(jobs["plan"]["steps"])["plan"]
     _equal(plan["env"]["PULL_REQUEST"], "${{ inputs.pull_request }}")
-    swap = jobs["codegen-swap"]
-    _equal(swap["runs-on"], "ubuntu-latest")
-    _equal(sorted([row["target"] for row in swap["strategy"]["matrix"]["include"]]),
+    objects = jobs["stage2-objects"]
+    _equal(objects["runs-on"], "ubuntu-latest")
+    _equal(sorted([row["target"] for row in objects["strategy"]["matrix"]["include"]]),
            ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"])
-    compare = _first([step for step in swap["steps"] if "vesper-codegen-swap-test" in step.get("run", "")])
-    _equal(compare["env"]["CODEGEN_SWAP_TARGET"], "${{ matrix.target }}")
-    _contains("codegen-swap", jobs["complete"]["needs"])
-    for name in ["platform", "windows", "codegen-swap"]:
-        _contains("needs.plan.outputs.native != 'none'", jobs[name]["if"])
+    build = _first([step for step in objects["steps"] if step.get("uses") == "./.github/actions/stage2-cli-object"])
+    _equal(build["with"]["target"], "${{ matrix.target }}")
     for name in ["platform", "windows"]:
-        native_step = _first([step for step in jobs[name]["steps"] if step.get("name") == "Test the codegen swap point"])
-        _equal(native_step["env"]["CHECK_HARNESS_STRIDE"], "4")
-        _absent("CODEGEN_SWAP_TARGET", native_step["env"])
+        _contains("stage2-objects", jobs[name]["needs"])
+        _contains("needs.plan.outputs.native != 'none'", jobs[name]["if"])
+        # The native jobs run the Stage 2 vesper linked from the object, and
+        # nothing in them builds the Rust compiler or the root crate (#7075).
+        commands = "\n".join([step.get("run", "") for step in jobs[name]["steps"]])
+        _absent("--bin vesper ", commands + " ")
+        _absent("-p vesper ", commands + " ")
+        _absent("vesper-codegen-swap-test", commands)
+        _contains("target/stage2/vesper", jobs[name]["env"]["VESPER_PORT_COMPILER"])
+    _contains("needs.plan.outputs.native != 'none'", objects["if"])
     for native, state, expected in [("none", "skipped", True), ("all", "skipped", False),
                                      ("", "skipped", False), ("none", "success", True)]:
         output = work + "/native-" + (native or "unset") + "-" + state
-        env = dict(values, NATIVE = native, MAC_RESULT = state, WINDOWS_RESULT = state, SWAP_RESULT = state,
+        env = dict(values, NATIVE = native, MAC_RESULT = state, WINDOWS_RESULT = state,
                    PORTS_RESULT = "skipped", PORTS = "none", GITHUB_OUTPUT = output)
         _equal(h.run(run.split(), env) == 0, expected, "Completion after skipped native jobs")
         _equal(h.ctx.std.fs.exists(output), expected)

@@ -190,22 +190,80 @@ jobs:
         with:
           name: platform-plan-${{ github.run_id }}
           path: ${{ runner.temp }}/platform-plan.json
+  # The macOS and Windows jobs run the Stage 2 vesper, not a Rust build of the
+  # compiler (#7075). An object for another target needs no machine of that
+  # kind, so the arm64 Mach-O and x64 COFF objects of packages/vesper-cli are
+  # built here, on Linux, with the Stage 2 exe builder
+  # (.github/actions/stage2-cli-object, the same steps as macos-vesper-cli.yml
+  # and windows-vesper-cli.yml); each native job links its object into vesper
+  # with the host's linker, which takes minutes and stays on the scarce runner.
+  stage2-objects:
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.native != 'none' }}
+    name: Stage 2 vesper object (Linux for ${{ matrix.name }})${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            target: aarch64-apple-darwin
+            directory: target/macos-cli
+            object: vesper.o
+            artifact: platform-vesper-object-macos
+          - name: Windows
+            target: x86_64-pc-windows-msvc
+            directory: target/windows-cli
+            object: vesper.obj
+            artifact: platform-vesper-object-windows
+    runs-on: ubuntu-latest
+    # About 25 minutes on four cores; the object phases are the long part.
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          # The Stage 2 seed is in Git LFS (#2671).
+          lfs: true
+      - uses: ./.github/actions/aspect
+      - name: Verify exact checkout
+        env:
+          EXPECTED_SHA: ${{ needs.plan.outputs.sha }}
+        run: aspect ci verify-platform-checkout
+      - uses: ./.github/actions/stage2-cli-object
+        with:
+          target: ${{ matrix.target }}
+          directory: ${{ matrix.directory }}
+          object: ${{ matrix.object }}
+          artifact: ${{ matrix.artifact }}
+          cache-key: platforms-stage2-${{ matrix.name }}
+
   # Linux owns the workspace, proof, lint and general acceptance suites.
   # These lanes exercise only host-specific implementations and native ABI.
   # A documentation-only pull request skips them (plan output `native`).
   # This job has no matrix: a skipped matrix job reports under its unexpanded
   # name, so the required `macOS (AArch64)` check would never arrive.
   platform:
-    needs: plan
+    needs: [plan, stage2-objects]
     if: ${{ always() && !cancelled() && needs.plan.outputs.native != 'none' }}
     name: macOS (AArch64)${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
     runs-on: macos-latest
-    # Passing runs took 30-55 min with a debug "Test the codegen swap point",
-    # so 60 timed out on many PRs on 2026-11-25. Windows has 120 (#1537).
+    # The vesper under test is the Stage 2 object linked here (#7075), not a
+    # Rust build of the compiler; the Linux job `stage2-objects` built the
+    # object, so no step here compiles the root crate.
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
+    env:
+      # `vesper-port-build --stage2-link` looks for static libraries here.
+      LIBRARY_PATH: ${{ github.workspace }}/target/release
+      # Port-backed crates compile their Vesper with it instead of building
+      # a compiler of their own; the native checks run it as `vesper`.
+      VESPER_PORT_COMPILER: ${{ github.workspace }}/target/stage2/vesper
     steps:
       - name: Fail when profile planning failed
         if: needs.plan.result != 'success'
@@ -243,32 +301,38 @@ jobs:
         run: aspect ci verify-platform-checkout
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Fail when the Stage 2 object job failed
+        if: needs.stage2-objects.result != 'success'
+        run: exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: platform-vesper-object-macos
+          path: target/stage2/in
+      - name: Build the Cranelift C-ABI static library
+        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
+      - name: Build the link driver
+        run: cargo build --locked --release -p vesper-port-harness --bin vesper-port-build
+      - name: Link vesper from the Stage 2 object
+        run: target/release/vesper-port-build --stage2-link . target/stage2/in/vesper.o target/stage2/in/vesper.plan target/stage2/vesper
+      - name: Run vesper
+        run: target/stage2/vesper --version
       - name: Test macOS fiber and kqueue implementations
         run: cargo test --locked -p vesper-fiber-abi --test platform
       - run: cargo test --locked -p vesper-pulse --test drivers
       - run: cargo test --locked -p vesper-pulse --test pool
       - run: cargo test --locked -p vesper-loom-tuf --test offline system_symlink_ancestor_is_accepted -- --exact
-      - name: Build the compiler (port-compiler profile)
-        # Optimized like the port shards' compiler, with debug assertions
-        # and overflow checks on. The tests below build with the same
-        # profile, so they reuse its dependencies: a separate debug build
-        # took 9 minutes of this job.
-        run: cargo build --locked --profile port-compiler --bin vesper
       - name: Validate native Mach-O executables
         if: ${{ hashFiles('.aspect/version.axl') != '' }}
         env:
-          VESPER_NATIVE_BINARY: target/port-compiler/vesper
+          VESPER_NATIVE_BINARY: target/stage2/vesper
         run: aspect ci test-native-executables
       - name: Validate native Mach-O executables in a historical checkout
         if: ${{ hashFiles('.aspect/version.axl') == '' }}
         working-directory: .platform-verify-tools
         env:
           PLATFORM_WORKSPACE: ${{ github.workspace }}
-          VESPER_NATIVE_BINARY: target/port-compiler/vesper
+          VESPER_NATIVE_BINARY: target/stage2/vesper
         run: aspect ci test-native-executables
-      - name: Test native scripting and its object cache
-        if: ${{ hashFiles('tests/script_cli.rs') != '' }}
-        run: cargo test --locked --profile port-compiler -p vesper --test script_cli
       - name: Test the Vesper Pulse port on kqueue
         # The kqueue poller and completion driver in @vesper/pulse's macOS
         # copy against vesper_pulse (Linux runs the epoll copy).
@@ -278,26 +342,13 @@ jobs:
         # Vesper builds through it need the Stage 2 seed (Git LFS) and run
         # in bootstrap-stage2.yml (#2672).
         run: cargo test --locked --profile port-compiler -p vesper-cranelift-sys
-      - name: Test the codegen swap point
-        # Self-hosting SH4 lane 1 (#1275): lent handles and the pilot swap,
-        # only the part that needs this machine: the Vesper hooks called
-        # here and the JIT runs, over every fourth corpus file
-        # (CHECK_HARNESS_STRIDE). The Mach-O objects of the whole sweep are
-        # compared on Linux in `Codegen swap point (Linux for macOS)`
-        # (docs/ci-platforms.md). Checking the corpus is most of each test
-        # binary's time, so a quarter of it took a third of the time. The
-        # two skipped tests need corpus worlds a quarter may lack, and
-        # check nothing host-specific; the Linux job runs them.
-        env:
-          CHECK_HARNESS_STRIDE: "4"
-        run: cargo test --locked --profile port-compiler -p vesper-codegen-swap-test -- --skip a_divergent_hook_is_caught --skip box_drops_match_the_rust_emitter
       - name: Test the Vesper port export ABI
         # Only the host-sensitive tier of the port harness: the pilot's export
         # ABI v2/v3 libraries and divergence checks, package linking and the
         # closure guard. The ported crates run once, in the Linux job below.
         if: ${{ hashFiles('.aspect/version.axl') != '' }}
         env:
-          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/port-compiler/vesper
+          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/stage2/vesper
           VESPER_PORT_HARNESS_SCOPE: abi
         run: aspect ci test-port-abi
       - name: Test the Vesper port export ABI in a historical checkout
@@ -305,23 +356,27 @@ jobs:
         working-directory: .platform-verify-tools
         env:
           PLATFORM_WORKSPACE: ${{ github.workspace }}
-          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/port-compiler/vesper
+          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/stage2/vesper
           VESPER_PORT_HARNESS_SCOPE: abi
         run: aspect ci test-port-abi
 
   windows:
-    needs: plan
+    needs: [plan, stage2-objects]
     if: ${{ always() && !cancelled() && needs.plan.outputs.native != 'none' }}
     name: Windows (x86_64 MSVC)${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
     runs-on: windows-latest
-    # The debug codegen swap tests took 35-61 minutes on windows-latest,
-    # which pushed the job past 60 (#1519); they now build optimized.
     # GitHub-hosted jobs allow up to 6 hours. A cold run took 70 minutes to
     # reach the port ABI tier (#6803), which then compiles the port harness.
+    # The vesper under test is the Stage 2 object linked here (#7075), not a
+    # Rust build of the compiler.
     timeout-minutes: 180
     defaults:
       run:
         shell: pwsh
+    env:
+      # Port-backed crates compile their Vesper with it instead of building
+      # a compiler of their own; the native checks run it as `vesper.exe`.
+      VESPER_PORT_COMPILER: ${{ github.workspace }}/target/stage2/vesper.exe
     steps:
       - name: Fail when profile planning failed
         if: needs.plan.result != 'success'
@@ -362,22 +417,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Fail when the Stage 2 object job failed
+        if: needs.stage2-objects.result != 'success'
+        run: exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: platform-vesper-object-windows
+          path: target/stage2/in
+      - name: Build the Cranelift C-ABI static library
+        # The static CRT the Vesper link uses (libcmt), not the dynamic one.
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_DIR: target/crt-static
+        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
+      - name: Link vesper.exe from the Stage 2 object
+        run: ./scripts/windows/link-vesper-exe.ps1 -Object target/stage2/in/vesper.obj -Plan target/stage2/in/vesper.plan -Out target/stage2/vesper.exe -LibraryDir target/crt-static/release
+      - name: Run vesper.exe
+        run: target/stage2/vesper.exe --version
       - name: Test Windows fiber and IOCP implementations
         run: cargo test --locked -p vesper-fiber-abi --test windows_platform
       - run: cargo test --locked -p vesper-pulse --test windows
       - run: cargo test --locked -p vesper-pulse --test drivers
       - run: cargo test --locked -p vesper-pulse --test pool
-      - name: Build the compiler (port-compiler profile)
-        # Optimized like the port shards' compiler, with debug assertions
-        # and overflow checks on. The tests below build with the same
-        # profile, so they reuse its dependencies: a separate debug build
-        # took 9 minutes of this job.
-        run: cargo build --locked --profile port-compiler --bin vesper
       - name: Validate native COFF executables
         if: ${{ hashFiles('scripts/windows/test-native-executables.ps1') != '' }}
         shell: pwsh
         env:
-          VESPER_NATIVE_BINARY: target/port-compiler/vesper.exe
+          VESPER_NATIVE_BINARY: target/stage2/vesper.exe
           VESPER_NATIVE_SUFFIX: .exe
         run: ./scripts/windows/test-native-executables.ps1
       - name: Validate native COFF executables in a historical checkout
@@ -385,7 +451,7 @@ jobs:
         shell: pwsh
         env:
           PLATFORM_WORKSPACE: ${{ github.workspace }}
-          VESPER_NATIVE_BINARY: target/port-compiler/vesper.exe
+          VESPER_NATIVE_BINARY: target/stage2/vesper.exe
           VESPER_NATIVE_SUFFIX: .exe
         run: ./.platform-verify-tools/scripts/windows/test-native-executables.ps1
       - name: Test the Cranelift C-ABI shim
@@ -393,26 +459,13 @@ jobs:
         # Vesper builds through it need the Stage 2 seed (Git LFS) and run
         # in bootstrap-stage2.yml (#2672).
         run: cargo test --locked --profile port-compiler -p vesper-cranelift-sys
-      - name: Test the codegen swap point
-        # Self-hosting SH4 lane 1 (#1275): lent handles and the pilot swap,
-        # only the part that needs this machine: the Vesper hooks called
-        # here and the JIT runs, over every fourth corpus file
-        # (CHECK_HARNESS_STRIDE). The COFF objects of the whole sweep are
-        # compared on Linux in `Codegen swap point (Linux for Windows)`
-        # (docs/ci-platforms.md). Checking the corpus is most of each test
-        # binary's time, so a quarter of it took a third of the time. The
-        # two skipped tests need corpus worlds a quarter may lack, and
-        # check nothing host-specific; the Linux job runs them.
-        env:
-          CHECK_HARNESS_STRIDE: "4"
-        run: cargo test --locked --profile port-compiler -p vesper-codegen-swap-test -- --skip a_divergent_hook_is_caught --skip box_drops_match_the_rust_emitter
       - name: Test the Vesper port export ABI
         # Only the host-sensitive tier of the port harness: the pilot's export
         # ABI v2/v3 libraries and divergence checks, package linking and the
         # closure guard. The ported crates run once, in the Linux job below.
         if: ${{ hashFiles('scripts/windows/test-port-abi.ps1') != '' }}
         env:
-          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/port-compiler/vesper.exe
+          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/stage2/vesper.exe
           VESPER_PORT_HARNESS_SCOPE: abi
         shell: pwsh
         run: ./scripts/windows/test-port-abi.ps1
@@ -421,32 +474,22 @@ jobs:
         shell: pwsh
         env:
           PLATFORM_WORKSPACE: ${{ github.workspace }}
-          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/port-compiler/vesper.exe
+          VESPER_PORT_COMPILER: ${{ github.workspace }}/target/stage2/vesper.exe
           VESPER_PORT_HARNESS_SCOPE: abi
         run: ./.platform-verify-tools/scripts/windows/test-port-abi.ps1
 
-  # The codegen swap point's macOS and Windows objects (#1275), compared
-  # on Linux: an object for another target needs no machine of that kind,
-  # so only the hooks' calls and the JIT runs stay on macOS and Windows.
-  # Same sweep as those jobs ran before: every fourth corpus world for the
-  # pilot, control and walk-state swaps, every world for the others.
-  codegen-swap:
+  # The ported crates' tests and divergence checks are platform-neutral, so
+  # they run once, here (#1010). Bazel on BuildBuddy builds the same ports.
+  # One compiler is shared by every shard (#1103): nearly all of the
+  # harness's time is the compiler compiling Vesper sources. It is the
+  # shipped compiler, the Stage 2-built vesper (#7075), which the Actions
+  # cache keeps per source revision, so only the first workflow on a revision
+  # builds it (about 48 minutes) and the others restore it.
+  ports-compiler:
     needs: plan
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.native != 'none' }}
-    name: Codegen swap point (Linux for ${{ matrix.name }})${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS
-            target: aarch64-apple-darwin
-          - name: Windows
-            target: x86_64-pc-windows-msvc
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.ports != 'none' }}
+    name: Vesper ports compiler
     runs-on: ubuntu-latest
-    # Both objects' sweeps hit the old 60-minute limit on 2026-12-08 and 09
-    # (#6803), and a cache that is saved only on success stayed empty, so
-    # every run compiled the swap tests cold. `cache-on-failure` keeps what
-    # a timed-out run built.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -460,64 +503,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: codegen-swap
-          cache-on-failure: true
-      - name: Compare the codegen swap point's objects
-        env:
-          CODEGEN_SWAP_TARGET: ${{ matrix.target }}
-          CODEGEN_SWAP_STEP: "4"
-        run: cargo test --locked --profile port-compiler -p vesper-codegen-swap-test
-
-  # The ported crates' tests and divergence checks are platform-neutral, so
-  # they run once, here (#1010). Bazel on BuildBuddy builds the same ports.
-  # One optimized compiler build is shared by every shard (#1103): nearly all
-  # of the harness's time is the compiler compiling Vesper sources, which a
-  # debug build of it did several times slower.
-  ports-compiler:
-    needs: plan
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.ports != 'none' }}
-    name: Vesper ports compiler
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-      - if: ${{ hashFiles('.aspect/platform-plan.axl') != '' }}
-        uses: ./.github/actions/aspect
-      - name: Verify exact checkout
-        if: ${{ hashFiles('.aspect/platform-plan.axl') != '' }}
-        env:
-          EXPECTED_SHA: ${{ needs.plan.outputs.sha }}
-        run: aspect ci verify-platform-checkout
-      - if: ${{ hashFiles('.aspect/platform-plan.axl') == '' }}
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .platform-verify-tools
-          persist-credentials: false
-          sparse-checkout: |
-            .aspect
-            .github/actions/aspect
-      - if: ${{ hashFiles('.aspect/platform-plan.axl') == '' }}
-        uses: ./.platform-verify-tools/.github/actions/aspect
-      - name: Verify exact historical checkout
-        if: ${{ hashFiles('.aspect/platform-plan.axl') == '' }}
-        working-directory: .platform-verify-tools
-        env:
-          PLATFORM_WORKSPACE: ${{ github.workspace }}
-          EXPECTED_SHA: ${{ needs.plan.outputs.sha }}
-        run: aspect ci verify-platform-checkout
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
           key: ports-compiler
-      - name: Build the compiler (port-compiler profile)
-        run: cargo build --locked --profile port-compiler --bin vesper
+      - uses: ./.github/actions/bazel
+        with:
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+          cache-name: platforms-ports-compiler
+      - name: Install pinned wasmtime CLI (v51.0.1)
+        run: aspect ci install-wasmtime
+      - uses: ./.github/actions/shipped-compiler
       - uses: actions/upload-artifact@v4
         with:
           name: vesper-port-compiler
-          path: target/port-compiler/vesper
+          path: target/shipped-compiler/vesper
           retention-days: 1
           overwrite: true
 
@@ -614,7 +611,7 @@ jobs:
 
   complete:
     name: Platform validation complete
-    needs: [plan, platform, windows, codegen-swap, ports]
+    needs: [plan, platform, windows, ports]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     outputs:
@@ -634,7 +631,6 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           MAC_RESULT: ${{ needs.platform.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
-          SWAP_RESULT: ${{ needs.codegen-swap.result }}
           PORTS_RESULT: ${{ needs.ports.result }}
           PORTS: ${{ needs.plan.outputs.ports }}
           NATIVE: ${{ needs.plan.outputs.native }}

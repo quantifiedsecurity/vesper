@@ -1,0 +1,66 @@
+name: Build the Stage 2 object of vesper for another target
+description: >-
+  Builds the object of packages/vesper-cli for a target that needs no machine
+  of its kind (the arm64 Mach-O object for macOS, the x64 COFF object for
+  Windows) with the Stage 2 exe builder, on a Linux runner, and uploads the
+  object with its link plan as an artifact. The macOS and Windows jobs link it
+  into vesper and vesper.exe, so no job builds the Rust compiler to have a
+  vesper to run (#7075). The job needs a checkout with Git LFS (the Stage 2
+  seed), ./.github/actions/aspect, and RUSTUP_TOOLCHAIN set.
+inputs:
+  target:
+    description: The Rust-style target triple of the object.
+    required: true
+  directory:
+    description: Where the object is built, relative to the workspace.
+    required: true
+  object:
+    description: The object file's name.
+    required: true
+  artifact:
+    description: The name of the artifact that carries the object and its plan.
+    required: true
+  cache-key:
+    description: The rust-cache key of the job.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install the bootstrap toolchain
+      # wasm32-wasip2 builds the Cranelift component Stage 2 calls (#2210).
+      shell: bash
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-wasip2
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.cache-key }}
+    - name: Install pinned wasmtime CLI (v51.0.1)
+      shell: bash
+      run: aspect ci install-wasmtime
+    - name: Install pinned wac CLI (v0.8.1)
+      shell: bash
+      run: aspect ci install-wac
+    - name: Build the Cranelift component
+      shell: bash
+      run: cargo build --locked --release -p vesper-cranelift-component --lib --target wasm32-wasip2
+    - name: Build the exe builder core with the seed, stage A and stage B
+      shell: bash
+      env:
+        WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+      run: aspect bootstrap stage2 -- exe-builder-core ${{ inputs.directory }}/exe_core.wasm ${{ inputs.directory }}/work
+    - name: Compose the exe builder with the Cranelift component
+      shell: bash
+      run: ${{ runner.temp }}/wac/wac plug ${{ inputs.directory }}/exe_core.wasm --plug target/wasm32-wasip2/release/vesper_cranelift_component.wasm -o ${{ inputs.directory }}/exe_builder.wasm
+    - name: Build the driver for the exe builder
+      shell: bash
+      run: cargo build --locked --release -p vesper-port-harness --bin vesper-port-build
+    - name: Build the object of packages/vesper-cli
+      shell: bash
+      run: target/release/vesper-port-build --stage2-object ${{ runner.temp }}/wasmtime/wasmtime ${{ inputs.directory }}/exe_builder.wasm packages/vesper-cli ${{ inputs.target }} ${{ inputs.directory }}/out/${{ inputs.object }} ${{ inputs.directory }}/out/vesper.plan
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: |
+          ${{ inputs.directory }}/out/${{ inputs.object }}
+          ${{ inputs.directory }}/out/vesper.plan
+        retention-days: 3
+        overwrite: true

@@ -19,28 +19,33 @@ The native lanes run only host-specific coverage:
   link Vesper-compiled Mach-O or COFF objects into Rust, so they depend on the
   host's object format and calling convention.
 
-Both lanes build the compiler and every test above it with the
-`port-compiler` Cargo profile: release optimizations with debug assertions
-and overflow checks kept on, and so does the macOS Pulse port test. The
-fiber, `vesper-pulse` and Loom tests and the port ABI tier's Rust tests
+The `vesper-cranelift-sys` shim test builds with the `port-compiler` Cargo
+profile: release optimizations with debug assertions and overflow checks kept
+on. The fiber, `vesper-pulse` and Loom tests and the port ABI tier's Rust tests
 build for debug.
 
-The codegen swap point tests (`vesper-codegen-swap-test`) compare each
-corpus world built by the Rust emitters with the same world built through a
-Vesper hook: CLIF text and object bytes, and for sampled worlds a JIT run.
-Only the hooks' calls and the JIT runs need the host. An object for another
-target needs no machine of that kind, so the comparisons for the macOS and
-Windows objects run on `ubuntu-latest`, in `Codegen swap point (Linux for
-macOS)` and `(Linux for Windows)` (`CODEGEN_SWAP_TARGET`, which skips the JIT
-runs). They keep the sweep the native lanes ran: every fourth world for the
-pilot, control and walk-state swaps (`CODEGEN_SWAP_STEP=4`), every world for
-the others. `Platform validation complete` requires both. The native lanes
-then run the suite over every fourth corpus file (`CHECK_HARNESS_STRIDE=4`),
-skipping the two tests whose corpus worlds a quarter may lack
-(`a_divergent_hook_is_caught` and `box_drops_match_the_rust_emitter`, which
-check the harness and the Linux jobs run). So the drops, calls, scalar and
-sequence sweeps JIT-run about a quarter as many corpus worlds on macOS and
-Windows as before; the pilot, control and walk-state sweeps run as many.
+Neither lane builds the Rust compiler (#7075). The `vesper` they run is the
+Stage 2 build of `packages/vesper-cli`: an object for another target needs
+no machine of that kind, so `Stage 2 vesper object (Linux for macOS)` and
+`(Linux for Windows)` build the arm64 Mach-O and x64 COFF objects on
+`ubuntu-latest` with the Stage 2 exe builder
+(`.github/actions/stage2-cli-object`, also used by `macos-vesper-cli.yml`
+and `windows-vesper-cli.yml`, which upload the linked binaries as the
+`macos-vesper-cli` and `windows-vesper-cli` artifacts). Each native job
+downloads its object, builds the Cranelift C-ABI static library and links
+`target/stage2/vesper` (`vesper-port-build --stage2-link`) or
+`target/stage2/vesper.exe` (`scripts/windows/link-vesper-exe.ps1`, static
+CRT). Every step after the link sees it as `VESPER_PORT_COMPILER`, so the
+port-backed crates (`vesper-pulse`, `vesper-fiber-abi`) compile their Vesper
+with it, and the native-executable checks run it as `VESPER_NATIVE_BINARY`.
+`Platform validation complete` requires both native jobs; a failed object
+job fails the native job that needs it.
+
+The codegen swap point tests (`vesper-codegen-swap-test`) and the native
+scripting test (`script_cli`) used to run here too. They build the Rust
+compiler's crate, so they left these jobs with it; the Rust-versus-Vesper
+comparisons end when the Rust emitters are deleted, and `script_cli` returns
+to these lanes when it moves to `vesper-cli-tests`.
 
 Checking the corpus, not comparing it, is most of each test binary's time.
 Built for debug, the suite took about 55 minutes of a 60 minute macOS job
@@ -79,10 +84,12 @@ workflow and runs the available port tasks against the selected revision.
 
 Nearly all of the harness's time is the compiler compiling Vesper sources:
 the Rust tests themselves finish in seconds. So one `Vesper ports compiler`
-job builds `vesper` once with the `port-compiler` Cargo profile (release
-optimizations without thin LTO, debug assertions and overflow checks kept on)
-and every shard downloads that binary instead of building a debug compiler
-of its own (#1103).
+job provides `vesper` once and every shard downloads that binary instead of
+building a compiler of its own (#1103). It is the shipped compiler, the
+Stage 2-built `//:vesper_shipped_compiler`
+(`.github/actions/shipped-compiler`), which the Actions cache keeps per
+source revision: the first workflow on a revision builds it (about 48
+minutes) and the others restore it (#7075).
 
 On pull requests the plan job also picks the ports to test
 (`aspect ci port-harness-selection`, `VESPER_PORT_HARNESS_CRATES`). If
