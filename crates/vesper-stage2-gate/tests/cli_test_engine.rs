@@ -215,6 +215,17 @@ fn test_passing() -> bool {
         "fn test_value() -> i64 { wrapping_add(40, 2) }\n",
     ),
     (
+        // Bounded generics: the module the checker typed after pass 2 runs.
+        "bounded.ves",
+        "trait Shape {\n    fn area(in self) -> i64;\n}\n\nstruct Sq {\n    s: i64,\n}\n\nstruct Rc {\n    w: i64,\n    h: i64,\n}\n\nimpl Shape for Sq {\n    fn area(in self) -> i64 {\n        wrapping_mul(self.s, self.s)\n    }\n}\n\nimpl Shape for Rc {\n    fn area(in self) -> i64 {\n        wrapping_mul(self.w, self.h)\n    }\n}\n\nfn total[T: Shape](in a: T, in b: T) -> i64 {\n    wrapping_add(a.area(), b.area())\n}\n\nfn main() -> i64 {\n    wrapping_add(total(in Sq { s: 2 }, in Sq { s: 3 }), total(in Rc { w: 2, h: 5 }, in Rc { w: 1, h: 1 }))\n}\n\ntest {\n    @test\n    fn test_bounded_total() -> bool {\n        main() == 24\n    }\n\n    @test\n    fn test_bounded_wrong() -> bool {\n        main() == 25\n    }\n}\n",
+    ),
+    (
+        // A `Box` world runs on its unoptimized IR (the optimizer's `@fip`
+        // facts come from the session).
+        "boxed.ves",
+        "struct N {\n    v: i64,\n}\n\nfn make(v: i64) -> Box[N] {\n    Box::new(N { v: v })\n}\n\nfn open(sink b: Box[N]) -> i64 {\n    match b {\n        Box(n) => n.v,\n    }\n}\n\nfn main() -> i64 {\n    wrapping_add(open(sink make(40)), open(sink make(2)))\n}\n\ntest {\n    @test\n    fn test_box_sum() -> bool {\n        main() == 42\n    }\n\n    @test\n    fn test_box_wrong() -> bool {\n        main() == 41\n    }\n}\n",
+    ),
+    (
         "block.ves",
         "fn main() -> i64 { 7 }\n\ntest {\n    @test\n    fn seven() -> bool {\n        main() == 7\n    }\n}\n",
     ),

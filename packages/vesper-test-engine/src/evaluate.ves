@@ -3,13 +3,13 @@
 // optimizer, the Place IR lowering, the IR optimizer), kept as one lowered
 // program that each test's entry runs on (`run_tests_on_world`).
 
-use @vesper/ast::{Ast};
+use @vesper/ast::{Ast, DYN_TYPE_NAME, TYPE_NAMED, type_at};
 use @vesper/ast::lower::{lower_source_tests};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
 use @vesper/check-lower-input::{
-    TensorModule, checked_complete_of, optimizer_types, post_checks_of, run_lower_input_words_of,
-    tensor_module_of
+    TensorModule, checked_all_of, checked_complete_of, optimizer_types, post_checks_of,
+    run_lower_input_pass_two_of, run_lower_input_words_of, tensor_module_of
 };
 use @vesper/driver-front::ir::{IrStatus, optimize_program};
 use @vesper/optimize::{optimize_checked};
@@ -64,6 +64,35 @@ fn diagnosed(count: u64, in fields: ChunkSeq[u8]) -> Verdict {
     Verdict::VerdictDiagnosed(count, code, message)
 }
 
+// Whether the module `a` writes a `dyn` object type (`dyn Trait`, a named
+// type of `DYN_TYPE_NAME`). The run lowering has no `dyn` objects yet, so such
+// a module is not checked over its typed module, run as an unoptimized `Box`
+// world or run as its pass 2 module: each would run its trait calls as field
+// reads.
+pub fn mentions_dyn(in a: Ast) -> bool {
+    let dyn_name = match a.names.lookup(in DYN_TYPE_NAME) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => return false,
+    };
+    for i in 0..a.types.len() {
+        let node = type_at(in a, wrapping_u32(i));
+        if node.kind == TYPE_NAMED && node.a == dyn_name {
+            return true;
+        }
+    }
+    false
+}
+
+// The checks over the module the front end typed (`checked_all_of`): a
+// module with bounded generics or `dyn` parameters is checked after its
+// instances are planned, which the checks over the parse alone do not do.
+fn typed_module_verdict(in text: Str, in a: Ast) -> Verdict {
+    match checked_all_of(in text, in a) {
+        CheckedFields::Fields(count, fields) => diagnosed(count, in fields),
+        CheckedFields::Declined(_) => Verdict::VerdictUnchecked,
+    }
+}
+
 // `check::check` of the test module `a` of `text`: the Vesper checker's
 // diagnostics as `check_frontend` of the CLI's host answers them.
 pub fn check_module(in text: Str, in a: Ast) -> Verdict {
@@ -75,7 +104,12 @@ pub fn check_module(in text: Str, in a: Ast) -> Verdict {
             }
             match post_checks_of(in text, in a) {
                 CheckedFields::Fields(count, fields) => diagnosed(count, in fields),
-                CheckedFields::Declined(_) => Verdict::VerdictUnchecked,
+                CheckedFields::Declined(_) => {
+                    if mentions_dyn(in a) {
+                        return Verdict::VerdictUnchecked;
+                    }
+                    typed_module_verdict(in text, in a)
+                },
             }
         },
     }
@@ -141,6 +175,22 @@ pub fn lowered_program(in text: Str) -> Option[L] {
 // `text`.
 pub fn lowered_program_of(in text: Str, in parsed: Ast) -> Option[L] {
     let words = run_lower_input_words_of(in text, in parsed);
+    lowered_from_words(in words, !mentions_dyn(in parsed))
+}
+
+// The program of the module the front end typed after pass 2 (bounded
+// generics), with the text its spans index.
+pub fn lowered_pass_two(in text: Str, in parsed: Ast) -> Option[(L, String)] {
+    if mentions_dyn(in parsed) {
+        return Option::None;
+    }
+    let run = run_lower_input_pass_two_of(in text, in parsed)?;
+    let l = lowered_from_words(in run.words, true)?;
+    Option::Some((l, run.text))
+}
+
+// `box_world`: a world with the `Box` prelude may run on its unoptimized IR.
+fn lowered_from_words(in words: ChunkSeq[u64], box_world: bool) -> Option[L] {
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return Option::None;
     }
@@ -153,7 +203,14 @@ pub fn lowered_program_of(in text: Str, in parsed: Ast) -> Option[L] {
     }
     let mut l = l_new(sink ctx, sink ast);
     lower_all(inout l);
-    if l.skipped != 0 || optimize_program(inout l) != IrStatus::Ok {
+    if l.skipped != 0 {
+        return Option::None;
+    }
+    // A world with the `Box` prelude keeps its unoptimized IR: the optimizer
+    // needs `@fip` facts only the session computes, and the evaluator runs
+    // the IR as lowered.
+    let status = optimize_program(inout l);
+    if status != IrStatus::Ok && !(box_world && status == IrStatus::BoxActive) {
         return Option::None;
     }
     Option::Some(l)
