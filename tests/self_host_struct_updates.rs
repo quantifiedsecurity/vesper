@@ -117,6 +117,28 @@ fn main() -> u64 {
 }
 "#;
 
+const LINEAR_BASE_REUSED: &str = "linear struct Ticket { value: u64 }
+linear struct Bundle { ticket: Ticket, extra: u64 }
+fn consume(sink bundle: Bundle) -> u64 {
+    let Bundle { ticket, extra } = bundle;
+    let Ticket { value } = ticket;
+    value +% extra
+}
+fn main() -> u64 {
+    let base = Bundle { ticket: Ticket { value: 20 }, extra: 0 };
+    let first = Bundle { extra: 22, ..base };
+    let second = Bundle { extra: 1, ..base };
+    consume(sink first) +% consume(sink second)
+}";
+
+const LINEAR_RESULT_DROPPED: &str = "linear struct Ticket { value: u64 }
+linear struct Bundle { ticket: Ticket, extra: u64 }
+fn main() -> u64 {
+    let base = Bundle { ticket: Ticket { value: 20 }, extra: 0 };
+    let updated = Bundle { extra: 22, ..base };
+    0
+}";
+
 const SIMPLE: &str = "copy struct Point { x: u64, y: u64, z: u64 }
 fn main() -> u64 {
     let origin = Point { x: 0, y: 0, z: 0 };
@@ -278,7 +300,7 @@ fn main() -> u64 {
 
 /// Every source: whether the chain must answer it (not decline).
 const CASES: &[(&str, &str, bool)] = &[
-    ("plain_affine_reuse", PLAIN_AFFINE_REUSE, false),
+    ("plain_affine_reuse", PLAIN_AFFINE_REUSE, true),
     ("plain_linear", PLAIN_LINEAR, false),
     ("in_methods", IN_METHODS, true),
     ("base_field_of_call", BASE_FIELD_OF_CALL, true),
@@ -287,11 +309,13 @@ const CASES: &[(&str, &str, bool)] = &[
     ("partial_base_field_use", PARTIAL_BASE_FIELD_USE, true),
     ("ordered", ORDERED, true),
     ("arbitrary_bases", ARBITRARY_BASES, false),
-    ("linear", LINEAR, false),
+    ("linear", LINEAR, true),
+    ("linear_base_reused", LINEAR_BASE_REUSED, true),
+    ("linear_result_dropped", LINEAR_RESULT_DROPPED, true),
     ("simple", SIMPLE, true),
     ("affine", AFFINE, true),
-    ("affine_reuse", AFFINE_REUSE, false),
-    ("affine_replaced_label", AFFINE_REPLACED_LABEL, false),
+    ("affine_reuse", AFFINE_REUSE, true),
+    ("affine_replaced_label", AFFINE_REPLACED_LABEL, true),
     ("generic", GENERIC, true),
     ("nested", NESTED, true),
     ("not_a_struct_base", NOT_A_STRUCT_BASE, true),
