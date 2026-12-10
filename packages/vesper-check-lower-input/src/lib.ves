@@ -115,13 +115,16 @@ use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks, sorted_syms};
 use self::isa::{isa_input};
 pub use self::lint_input::{
-    LintFacts, LintWorld, lint_body_start, lint_effect_count, lint_effect_json, lint_facts,
-    lint_name_bytes, lint_opaque_text, lint_param_name, lint_shorthand_candidates,
-    lint_sorted_functions
+    LINT_DECLINED_BODY, LINT_DECLINED_CALLEE, LINT_DECLINED_FUNCTIONS, LINT_DECLINED_SURFACE,
+    LINT_DECLINED_TYPE, LintFacts, LintWorld, lint_body_start, lint_effect_count, lint_effect_json,
+    lint_entry_id, lint_entry_name, lint_entry_self_type, lint_expr_is_tuple, lint_facts,
+    lint_facts_unbudgeted, lint_name_bytes, lint_opaque_text, lint_param_name,
+    lint_shorthand_candidates, lint_sorted_entries, lint_sorted_functions
 };
 pub use self::lint_surface::{
     SURFACE_ADMITTED, SURFACE_UNKNOWN, declares_no_functions, interface_scalar_only, lint_fn_node,
-    lint_surface_ok, lint_surface_text, lint_surface_verdict
+    lint_last_function_end, lint_structure_ok, lint_surface_ok, lint_surface_text,
+    lint_surface_verdict
 };
 use self::markers::{markers_text, with_marker_rows};
 use self::regions::{
@@ -533,7 +536,10 @@ fn typed_for_lowering(
 // (lint_input.ves), or None with the decline code in `code`.
 pub fn lint_world_of(in source: Str, in a: Ast, inout code: u64) -> Option[LintWorld] {
     let mut t = typed_of(in source, in a, inout code)?;
-    let l = lowered_world(inout t, false, false, inout code)?;
+    // Rust numbers the hidden bindings of rewritten `for` loops from past the
+    // module's last function span (`after` in src/check.rs).
+    let after = wrapping_add(lint_last_function_end(in a), 1);
+    let l = lowered_world_from(inout t, false, false, after, inout code)?;
     Option::Some(LintWorld {
         l: l,
         calls: copy_seq(in t.ck.calls),
@@ -1070,6 +1076,18 @@ fn lowered_world(
     verification_regions: bool,
     inout code: u64
 ) -> Option[L] {
+    lowered_world_from(inout t, verification_matches, verification_regions, 0, inout code)
+}
+
+// `lowered_world` whose first hidden `$for{k}` loop binding is `hidden_for`
+// (0: the order-only base the other consumers compare by).
+fn lowered_world_from(
+    inout t: Typed,
+    verification_matches: bool,
+    verification_regions: bool,
+    hidden_for: u64,
+    inout code: u64
+) -> Option[L] {
     let lowering = lower_typed(inout t);
     let first = word_at(in lowering.words, 0);
     if first != PRODUCED {
@@ -1088,6 +1106,9 @@ fn lowered_world(
     let mut l = l_new(sink ctx, sink ast);
     l.verification_matches = verification_matches;
     l.verification_regions = verification_regions && lexical_regions_only(in t.w);
+    if hidden_for != 0 {
+        l.hidden_for = hidden_for;
+    }
     lower_all(inout l);
     if l.skipped != 0 {
         code = DECLINED_LOWERING;

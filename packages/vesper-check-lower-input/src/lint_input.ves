@@ -15,13 +15,13 @@ use @vesper/check-collect::{name_text};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, Types};
 use @vesper/check-data::util::{n32, w};
-use @vesper/check-data::world::{bounds_new, mode_of};
+use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use @vesper/place-ir::{FnRow, Op, Program};
 use @vesper/place-ir-lower::lower::{L};
 use self::effects::{call_key, sorted_calls};
 use self::lint_surface::{
     lint_bytes_eq, lint_effect_decl_node, lint_effect_node, lint_effects_node, lint_fn_node,
-    lint_impl_node, lint_impl_type_name, lint_param_node, lint_surface_ok
+    lint_impl_node, lint_impl_type_name, lint_param_node, lint_structure_ok, lint_surface_ok
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{FnNode, ItemNode, ParamNode};
@@ -848,14 +848,14 @@ fn put_actions(
     in calls: ChunkSeq[u64],
     in call_vars: ChunkSeq[u32],
     in table: CallTable,
-    in user_names: ChunkSeq[u8]
+    in user_names: ChunkSeq[u8],
+    in bounds: Bounds
 ) -> bool {
     let row = l.program.function(fi);
     let header = header_of(in l.program, row);
     let count_at = f.acts.words.len();
     f.acts.words.push(0);
     let first = f.actions;
-    let bounds = bounds_new();
     for b in 0..row.bc {
         let bk = l.program.block(wrapping_add(row.b0, b));
         for k in 0..bk.ic {
@@ -1156,6 +1156,18 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     if !lint_surface_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
+    lint_facts_admitted(in a, inout w)
+}
+
+// `lint_facts` for `vesper tool-facts lint`, which applies no input budget.
+pub fn lint_facts_unbudgeted(in a: Ast, inout w: LintWorld) -> LintFacts {
+    if !lint_structure_ok(in a) {
+        return declined(LINT_DECLINED_SURFACE);
+    }
+    lint_facts_admitted(in a, inout w)
+}
+
+fn lint_facts_admitted(in a: Ast, inout w: LintWorld) -> LintFacts {
     let ids = sorted_entries(in a);
     // The world's functions are the module's own: the lowered program has
     // those and the functions lifted from closures and handlers, nothing else.
@@ -1230,6 +1242,18 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
         if fi == NONE64 {
             return declined(LINT_DECLINED_BODY);
         }
+        // The modes of the generics in scope (`FunctionIr::bounds`).
+        let mut bounds = bounds_new();
+        for g in 0..ng {
+            let gn = generic_node(in a, list_at(in a, node.generics, g));
+            if !gn.row {
+                let spelled = name_text(in a, gn.name);
+                let sym = w.l.ctx.names.lookup(in spelled.as_bytes());
+                if sym != NONE32 {
+                    bounds.set(sym, gn.bound);
+                }
+            }
+        }
         if !put_actions(
             inout f,
             inout w.l,
@@ -1238,7 +1262,8 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
             in w.calls,
             in w.call_vars,
             in table,
-            in user_names
+            in user_names,
+            in bounds
         ) {
             return declined(LINT_DECLINED_CALLEE);
         }
@@ -1458,6 +1483,35 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
 
 pub fn lint_sorted_functions(in a: Ast) -> ChunkSeq[u32] {
     sorted_functions(in a)
+}
+
+// The functions of the facts in name order, each packed as `lint_entry_id`
+// and `lint_entry_owner` read it.
+pub fn lint_sorted_entries(in a: Ast) -> ChunkSeq[u64] {
+    sorted_entries(in a)
+}
+
+// The `FnNode` id of an entry of `lint_sorted_entries`.
+pub fn lint_entry_id(entry: u64) -> u32 {
+    entry_id(entry)
+}
+
+// Whether the checker typed the expression at `start..end` as a tuple, which
+// is what an array `[T; N]` is: `lower_world` (src/arrays.rs) rewrites `len`
+// and `set` calls on such receivers after checking.
+pub fn lint_expr_is_tuple(in w: LintWorld, start: u64, end: u64) -> bool {
+    let t = w.l.ctx.world.expr_type(start, end);
+    t != NONE32 && w.l.ctx.types.kind(t) == TyKind::Tuple
+}
+
+// The type node of the impl block an entry belongs to, or none().
+pub fn lint_entry_self_type(in a: Ast, entry: u64) -> u32 {
+    impl_self_type(in a, entry_owner(entry))
+}
+
+// The name the facts give an entry: `name`, or `Type::name` for a method.
+pub fn lint_entry_name(in a: Ast, entry: u64) -> ChunkSeq[u8] {
+    entry_name(in a, entry)
 }
 
 // The byte offset where a function's body starts (a function without a body

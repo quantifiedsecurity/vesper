@@ -1,0 +1,880 @@
+// `vesper tool-facts lint --source <list> --out <path>` in the Rust-free
+// vesper (#7203, part of #6604): the checked facts `vesper lint` analyzes, for
+// each source a list file names, as src/tool_facts_lint.rs writes them:
+// `{"kind":"lint","programs":[{"facts":{"functions":{..}},"path":..} |
+// {"error":..,"path":..}],"schema":..}`, in the compact sorted JSON of
+// `serde_json::to_value`.
+//
+// A function's `declaration` is written from the parsed module
+// (@vesper/driver-front's facts_json.ves); its `actions` and the
+// `struct_fields` of its parameters come from the lint facts of
+// @vesper/check-lower-input (lint_input.ves, the words @vesper/lint reads),
+// decoded back to JSON here. A source this build cannot answer byte for byte
+// is `Declined`, and one such source hands the whole command back. What it
+// declines: check errors (Rust checks the module after its rewrites, so its
+// rows and spans differ), constants, array writes and `len`/`set` calls and
+// `for` loops over arrays (rewritten after checking), a `match` whose last
+// arm is guarded, and generators with syntax errors.
+use @vesper/ast::{Ast, list_at, none};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{
+    LINT_DECLINED_BODY, LINT_DECLINED_CALLEE, LINT_DECLINED_FUNCTIONS, LINT_DECLINED_SURFACE,
+    LINT_DECLINED_TYPE, LintFacts, checked_all, lint_entry_id, lint_entry_name,
+    lint_entry_self_type, lint_expr_is_tuple, lint_facts_unbudgeted, lint_fn_node, lint_opaque_text,
+    lint_sorted_entries, lint_world_of
+};
+use @vesper/cli-commands::{byte_at, io_error_text, json_string, utf8};
+use @vesper/driver-front::error_word;
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/driver-front::facts_json::{
+    FACTS_JSON_OK, FACTS_JSON_RANGE, FactsJson, facts_array_sites, facts_function_json,
+    facts_param_json, key, put, put_bool, put_comma, put_integer, put_mode, put_pass, put_text,
+    put_u64
+};
+use @vesper-std/fs::{IoError, read_path};
+
+// The words of the lint wire (`Encoded` of crates/vesper-lint/src/port.rs):
+// the tags of a type, of an action, and an absent word.
+const WIRE_INT_LITERAL: u64 = 0;
+const WIRE_NAMED: u64 = 1;
+const WIRE_TUPLE: u64 = 2;
+const WIRE_FUNCTION: u64 = 3;
+const WIRE_ROW: u64 = 4;
+const ACTION_PERFORM: u64 = 0;
+const ACTION_CALL: u64 = 1;
+const ACTION_ACCESS: u64 = 2;
+// The `opaque` code of an action that is not `Opaque`.
+const NOT_OPAQUE: u8 = 255;
+const NONE64: u64 = 18446744073709551615;
+// The magnitude of the least `i64`, the longest negative literal JSON holds.
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
+// Text bytes of a list line to trim (ASCII whitespace).
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const VERTICAL_TAB: u8 = 11;
+const FORM_FEED: u8 = 12;
+const CARRIAGE_RETURN: u8 = 13;
+// What `std::fs` says of a file that is not UTF-8.
+const NOT_UTF8: Str = ": stream did not contain valid UTF-8";
+// The diagnostics' bytes (`push_diag_fields`): their count, then each, as
+// little-endian words and texts.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// `fmt::Debug` of a `str`: its escapes, and the bytes it leaves as they are.
+const DEBUG_DELETE: u8 = 127;
+const DEBUG_FIRST_NON_ASCII: u8 = 128;
+const DEBUG_QUOTE: u8 = 34;
+const DEBUG_BACKSLASH: u8 = 92;
+const NUL: u8 = 0;
+const HEX_LETTER_BASE: u8 = 87;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+// The length of a diagnostic code: `E` and four digits.
+const CODE_LEN: u64 = 5;
+const CONST_FUNCTION: Str = "const$";
+const CHECKER_DECLINES: Str = "the Rust-free checker declines: ";
+const WORLD_DECLINES: Str = "no typed world, code ";
+const GENERATOR_KEYWORD: Str = "gen fn";
+const NUMBER_OUT_OF_RANGE: Str = "number out of range";
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const HEX_DIGIT_LIMIT: u8 = 10;
+// The schema every facts document carries and this kind's name.
+const SCHEMA: Str = "vesper.tool-facts/1";
+const KIND: Str = "lint";
+// Our own reasons for declining, after the codes of `lint_input.ves` (1..6).
+const WHY_NOT_UTF8: u64 = 100;
+const WHY_LOWERING: u64 = 101;
+const WHY_CHECKER: u64 = 102;
+const WHY_WORLD: u64 = 103;
+const WHY_WRITER: u64 = 104;
+const WHY_NON_ASCII: u64 = 105;
+const WHY_CONSTANT: u64 = 106;
+const WHY_ARRAY: u64 = 107;
+const WHY_GENERATOR: u64 = 108;
+const WHY_GUARD: u64 = 110;
+const WHY_CHECK_ERRORS: u64 = 109;
+// The start of the error of a source that does not parse, or check.
+const SYNTAX_ERRORS: Str = "syntax errors: ";
+// The `error` of a source this build does not answer (#7203).
+const DECLINED: Str = "tool-facts lint: not yet answered by the Rust-free vesper (#7203): ";
+
+// A source's answer: the `facts` object, an `error` the Rust command writes
+// too, or that this build does not answer it.
+enum LintAnswer {
+    LintFacts(ChunkSeq[u8]),
+    LintError(ChunkSeq[u8]),
+    LintDeclined(u64),
+    // Declined, with the reason spelled out.
+    LintDeclinedBy(ChunkSeq[u8]),
+}
+
+// ---------------------------------------------------------------- wire reader
+
+fn word(in w: Slice[u64], inout at: u64) -> u64 {
+    let v = w.try_get(at).unwrap_or(0);
+    at = wrapping_add(at, 1);
+    v
+}
+
+// A name as the wire holds it: a blob start and a length.
+fn text(in w: Slice[u64], in blob: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let start = word(in w, inout at);
+    let len = word(in w, inout at);
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r.extend(in blob[start..wrapping_add(start, len)]);
+    r
+}
+
+fn scratch() -> FactsJson {
+    FactsJson { text: ChunkSeq::new[u8](), bad: FACTS_JSON_OK }
+}
+
+fn merge(inout j: FactsJson, in part: FactsJson) {
+    j.text.extend(in part.text.as_slice());
+    if j.bad == FACTS_JSON_OK {
+        j.bad = part.bad;
+    }
+}
+
+// An optional name: a flag word, then the name.
+fn put_opt_name(inout j: FactsJson, in w: Slice[u64], in blob: Slice[u8], inout at: u64) {
+    if word(in w, inout at) == 0 {
+        put(inout j, in "null");
+    } else {
+        let t = text(in w, in blob, inout at);
+        put_text(inout j, in t.as_slice());
+    }
+}
+
+fn put_types(inout j: FactsJson, in w: Slice[u64], in blob: Slice[u8], inout at: u64) {
+    let n = word(in w, inout at);
+    j.text.push(91);
+    for i in 0..n {
+        put_comma(inout j, i);
+        put_type(inout j, in w, in blob, inout at);
+    }
+    j.text.push(93);
+}
+
+// `Effect`: `{"args":..,"label":..,"name":..}` from label, name, args.
+fn put_effect(inout j: FactsJson, in w: Slice[u64], in blob: Slice[u8], inout at: u64) {
+    let mut label = scratch();
+    put_opt_name(inout label, in w, in blob, inout at);
+    let name = text(in w, in blob, inout at);
+    j.text.push(123);
+    key(inout j, true, in "args");
+    put_types(inout j, in w, in blob, inout at);
+    key(inout j, false, in "label");
+    merge(inout j, in label);
+    key(inout j, false, in "name");
+    put_text(inout j, in name.as_slice());
+    j.text.push(125);
+}
+
+// `Effects`: a count, the instances, then the tail.
+fn put_effects(inout j: FactsJson, in w: Slice[u64], in blob: Slice[u8], inout at: u64) {
+    let n = word(in w, inout at);
+    j.text.push(123);
+    key(inout j, true, in "instances");
+    j.text.push(91);
+    for i in 0..n {
+        put_comma(inout j, i);
+        put_effect(inout j, in w, in blob, inout at);
+    }
+    j.text.push(93);
+    key(inout j, false, in "tail");
+    put_opt_name(inout j, in w, in blob, inout at);
+    j.text.push(125);
+}
+
+// The `i128` of two words, as `serde_json::to_value` writes it.
+fn put_wire_integer(inout j: FactsJson, low: u64, high: u64) {
+    if high == 0 {
+        put_integer(inout j, false, 0, low);
+    } else if high == NONE64 && low != 0 {
+        put_integer(inout j, true, 0, wrapping_sub(0, low));
+    } else {
+        put_integer(inout j, true, 1, low);
+    }
+}
+
+fn put_type(inout j: FactsJson, in w: Slice[u64], in blob: Slice[u8], inout at: u64) {
+    let tag = word(in w, inout at);
+    if tag == WIRE_INT_LITERAL {
+        let low = word(in w, inout at);
+        let high = word(in w, inout at);
+        put(inout j, in "{\"IntLiteral\":");
+        put_wire_integer(inout j, low, high);
+        j.text.push(125);
+    } else if tag == WIRE_NAMED {
+        let name = text(in w, in blob, inout at);
+        put(inout j, in "{\"Named\":[");
+        put_text(inout j, in name.as_slice());
+        j.text.push(44);
+        put_types(inout j, in w, in blob, inout at);
+        put(inout j, in "]}");
+    } else if tag == WIRE_TUPLE {
+        put(inout j, in "{\"Tuple\":");
+        put_types(inout j, in w, in blob, inout at);
+        j.text.push(125);
+    } else if tag == WIRE_FUNCTION {
+        let n = word(in w, inout at);
+        let mut params = scratch();
+        params.text.push(91);
+        for i in 0..n {
+            put_comma(inout params, i);
+            params.text.push(91);
+            put_pass(inout params, wrapping_u32(word(in w, inout at)));
+            params.text.push(44);
+            put_type(inout params, in w, in blob, inout at);
+            params.text.push(93);
+        }
+        params.text.push(93);
+        let mut result = scratch();
+        put_type(inout result, in w, in blob, inout at);
+        let mut effects = scratch();
+        put_effects(inout effects, in w, in blob, inout at);
+        let mode = word(in w, inout at);
+        put(inout j, in "{\"Function\":{\"effects\":");
+        merge(inout j, in effects);
+        put(inout j, in ",\"mode\":");
+        put_mode(inout j, wrapping_u32(mode));
+        put(inout j, in ",\"params\":");
+        merge(inout j, in params);
+        put(inout j, in ",\"result\":");
+        merge(inout j, in result);
+        put(inout j, in "}}");
+    } else if tag == WIRE_ROW {
+        put(inout j, in "{\"Row\":");
+        put_effects(inout j, in w, in blob, inout at);
+        j.text.push(125);
+    } else {
+        put(inout j, in "\"Infer\"");
+    }
+}
+
+// A parameter as `Encoded::param` writes it, read and dropped: the
+// declaration writes it from the parsed module.
+fn skip_param(in w: Slice[u64], in blob: Slice[u8], inout at: u64) {
+    let _name = text(in w, in blob, inout at);
+    let _pass = word(in w, inout at);
+    let projections = word(in w, inout at);
+    for i in 0..projections {
+        let n = word(in w, inout at);
+        for k in 0..n {
+            let _segment = text(in w, in blob, inout at);
+        }
+    }
+    let mut dropped = scratch();
+    put_type(inout dropped, in w, in blob, inout at);
+    let _start = word(in w, inout at);
+    let _end = word(in w, inout at);
+}
+
+// ---------------------------------------------------------------- actions
+
+fn put_action(
+    inout j: FactsJson,
+    in w: Slice[u64],
+    in blob: Slice[u8],
+    in opaque: Slice[u8],
+    inout at: u64,
+    index: u64
+) {
+    let tag = word(in w, inout at);
+    if tag == ACTION_PERFORM {
+        put(inout j, in "{\"Perform\":");
+        put_effect(inout j, in w, in blob, inout at);
+        j.text.push(125);
+    } else if tag == ACTION_CALL {
+        let callee = text(in w, in blob, inout at);
+        let n = word(in w, inout at);
+        put(inout j, in "{\"Call\":{\"callee\":");
+        put_text(inout j, in callee.as_slice());
+        put(inout j, in ",\"substitutions\":{");
+        for i in 0..n {
+            put_comma(inout j, i);
+            let name = text(in w, in blob, inout at);
+            put_text(inout j, in name.as_slice());
+            j.text.push(58);
+            put_type(inout j, in w, in blob, inout at);
+        }
+        put(inout j, in "}}}");
+    } else if tag == ACTION_ACCESS {
+        let root = text(in w, in blob, inout at);
+        let n = word(in w, inout at);
+        let mut path = scratch();
+        path.text.push(91);
+        for i in 0..n {
+            put_comma(inout path, i);
+            let segment = text(in w, in blob, inout at);
+            put_text(inout path, in segment.as_slice());
+        }
+        path.text.push(93);
+        let pass = word(in w, inout at);
+        let moves = word(in w, inout at);
+        put(inout j, in "{\"Access\":{\"moves_noncopy\":");
+        put_bool(inout j, moves != 0);
+        put(inout j, in ",\"pass\":");
+        put_pass(inout j, wrapping_u32(pass));
+        put(inout j, in ",\"path\":");
+        merge(inout j, in path);
+        put(inout j, in ",\"root\":");
+        put_text(inout j, in root.as_slice());
+        put(inout j, in "}}");
+    } else {
+        let code = opaque.try_get(index).unwrap_or(NOT_OPAQUE);
+        put(inout j, in "{\"Opaque\":");
+        let reason = lint_opaque_text(code);
+        put_text(inout j, in reason.as_bytes());
+        j.text.push(125);
+    }
+}
+
+// ---------------------------------------------------------------- functions
+
+// One function's record: its words at `at` in the lint facts, `actions` the
+// number of actions of the functions before it.
+fn put_function(
+    inout j: FactsJson,
+    in a: Ast,
+    entry: u64,
+    in facts: LintFacts,
+    in blob: Slice[u8],
+    inout at: u64,
+    inout actions: u64
+) {
+    let w = facts.words.as_slice();
+    let opaque = facts.opaque.as_slice();
+    let id = lint_entry_id(entry);
+    let self_ty = lint_entry_self_type(in a, entry);
+    let name = lint_entry_name(in a, entry);
+    // The header and the signature, which the declaration writes itself:
+    // the name, `source_owned`, a body flag, the span, the generics, the
+    // parameters, the result and the effects.
+    let _name = text(in w, in blob, inout at);
+    let _owned = word(in w, inout at);
+    let _body = word(in w, inout at);
+    let _start = word(in w, inout at);
+    let _end = word(in w, inout at);
+    let generics = word(in w, inout at);
+    for g in 0..generics {
+        let _generic = text(in w, in blob, inout at);
+        let _bound = word(in w, inout at);
+        let _row = word(in w, inout at);
+    }
+    let params = word(in w, inout at);
+    for p in 0..params {
+        skip_param(in w, in blob, inout at);
+    }
+    let mut dropped = scratch();
+    put_type(inout dropped, in w, in blob, inout at);
+    put_effects(inout dropped, in w, in blob, inout at);
+    let count = word(in w, inout at);
+    let mut list = scratch();
+    list.text.push(91);
+    for i in 0..count {
+        put_comma(inout list, i);
+        put_action(inout list, in w, in blob, in opaque, inout at, wrapping_add(actions, i));
+    }
+    list.text.push(93);
+    actions = wrapping_add(actions, count);
+    let declaration = facts_function_json(in a, id, in name.as_slice(), self_ty);
+    let parameter_count = word(in w, inout at);
+    let node = lint_fn_node(in a, id);
+    let mut parameters = scratch();
+    parameters.text.push(91);
+    for p in 0..parameter_count {
+        put_comma(inout parameters, p);
+        skip_param(in w, in blob, inout at);
+        let fields = word(in w, inout at);
+        let mut names = scratch();
+        names.text.push(91);
+        for f in 0..fields {
+            put_comma(inout names, f);
+            let field = text(in w, in blob, inout at);
+            put_text(inout names, in field.as_slice());
+        }
+        names.text.push(93);
+        let param_id = list_at(in a, node.params, p);
+        let parameter = facts_param_json(in a, param_id, self_ty);
+        put(inout parameters, in "{\"parameter\":");
+        merge(inout parameters, in parameter);
+        put(inout parameters, in ",\"struct_fields\":");
+        merge(inout parameters, in names);
+        parameters.text.push(125);
+    }
+    parameters.text.push(93);
+    put_text(inout j, in name.as_slice());
+    put(inout j, in ":{\"actions\":");
+    merge(inout j, in list);
+    put(inout j, in ",\"declaration\":");
+    merge(inout j, in declaration);
+    put(inout j, in ",\"parameters\":");
+    merge(inout j, in parameters);
+    put(inout j, in ",\"source_owned\":true}");
+}
+
+// The facts object of a module that parsed and checked: every function in
+// name order.
+fn put_functions(inout j: FactsJson, in a: Ast, in facts: LintFacts) {
+    let entries = lint_sorted_entries(in a);
+    let blob = facts.blob.as_slice();
+    let mut at: u64 = 1;
+    let mut actions: u64 = 0;
+    put(inout j, in "{\"functions\":{");
+    for i in 0..entries.len() {
+        put_comma(inout j, i);
+        put_function(
+            inout j,
+            in a,
+            entries.try_get(i).unwrap_or(0),
+            in facts,
+            in blob,
+            inout at,
+            inout actions
+        );
+    }
+    put(inout j, in "}}");
+}
+
+// Why there are no facts, by the code of `lint_facts_unbudgeted` or ours.
+fn decline_reason(code: u64) -> Str {
+    if code == LINT_DECLINED_SURFACE {
+        "a module item the lint facts do not cover"
+    } else if code == LINT_DECLINED_FUNCTIONS {
+        "functions the lowering adds or drops"
+    } else if code == LINT_DECLINED_TYPE {
+        "a type the lint wire does not hold"
+    } else if code == LINT_DECLINED_CALLEE {
+        "a call the facts do not model"
+    } else if code == LINT_DECLINED_BODY {
+        "a function without a lowered body"
+    } else if code == WHY_NOT_UTF8 {
+        "a source that is not UTF-8"
+    } else if code == WHY_LOWERING {
+        "a module the lowering reports errors for"
+    } else if code == WHY_CHECKER {
+        "a module the Rust-free checker declines"
+    } else if code == WHY_WORLD {
+        "a module without a typed world"
+    } else if code == WHY_WRITER {
+        "a node the facts writer does not model"
+    } else if code == WHY_CONSTANT {
+        "a module constant, which the checker folds after checking"
+    } else if code == WHY_ARRAY {
+        "an array operation the checker rewrites after checking"
+    } else if code == WHY_GUARD {
+        "a match whose last arm is guarded"
+    } else if code == WHY_GENERATOR {
+        "a generator with syntax errors"
+    } else if code == WHY_CHECK_ERRORS {
+        "check errors, whose rows follow Rust's rewrites"
+    } else {
+        "a diagnostic with non-ASCII text"
+    }
+}
+
+// Whether `needle` occurs in `hay`.
+fn mentions(in hay: Slice[u8], in needle: Str) -> bool {
+    let want = needle.as_bytes();
+    if want.len() > hay.len() {
+        return false;
+    }
+    for at in 0..wrapping_add(wrapping_sub(hay.len(), want.len()), 1) {
+        let mut same = true;
+        for k in 0..want.len() {
+            if byte_at(in hay, wrapping_add(at, k)) != byte_at(in want, k) {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the module declares a constant (a `const$NAME` function).
+fn has_constant(in a: Ast) -> bool {
+    let entries = lint_sorted_entries(in a);
+    let prefix = CONST_FUNCTION.as_bytes();
+    for i in 0..entries.len() {
+        let name = lint_entry_name(in a, entries.try_get(i).unwrap_or(0));
+        let bytes = name.as_slice();
+        let mut same = bytes.len() >= prefix.len();
+        for k in 0..prefix.len() {
+            if byte_at(in bytes, k) != byte_at(in prefix, k) {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// What the facts of `source` are, or why this build has none.
+fn answer_of(in source: ChunkSeq[u8]) -> LintAnswer {
+    let text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return LintAnswer::LintDeclined(WHY_NOT_UTF8),
+    };
+    let words = parse_for(in text.as_str(), false);
+    let syntax = diagnostic_count(in words);
+    if syntax != 0 {
+        // The generator front end's syntax codes are not Rust's.
+        if mentions(in source.as_slice(), in GENERATOR_KEYWORD) {
+            return LintAnswer::LintDeclined(WHY_GENERATOR);
+        }
+        let fields = syntax_fields(in words);
+        return diagnostics_error(in SYNTAX_ERRORS, in fields.as_slice(), syntax, WORD_BYTES);
+    }
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 {
+        return LintAnswer::LintDeclined(WHY_LOWERING);
+    }
+    match checked_all(in text.as_str()) {
+        CheckedFields::Fields(count, fields) => {
+            if count != 0 {
+                // Rust checks the module after its rewrites (loops over
+                // sequences, imports): its rows and spans are not the
+                // diagnostics this checker prints.
+                return LintAnswer::LintDeclined(WHY_CHECK_ERRORS);
+            }
+        },
+        CheckedFields::Declined(why) => {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.extend(in CHECKER_DECLINES.as_bytes());
+            text.extend(in why.as_slice());
+            return LintAnswer::LintDeclinedBy(text);
+        },
+    }
+    if has_constant(in lowered.ast) {
+        return LintAnswer::LintDeclined(WHY_CONSTANT);
+    }
+    let sites = facts_array_sites(in lowered.ast);
+    if sites.writes {
+        return LintAnswer::LintDeclined(WHY_ARRAY);
+    }
+    if sites.guarded_tail {
+        return LintAnswer::LintDeclined(WHY_GUARD);
+    }
+    let mut code: u64 = 1;
+    let mut world = match lint_world_of(in text.as_str(), in lowered.ast, inout code) {
+        Option::Some(w) => w,
+        Option::None => {
+            let mut text = scratch();
+            put(inout text, in WORLD_DECLINES);
+            put_u64(inout text, code);
+            return LintAnswer::LintDeclinedBy(text.text);
+        },
+    };
+    for i in 0..sites.starts.len() {
+        if lint_expr_is_tuple(
+            in world,
+            sites.starts.try_get(i).unwrap_or(0),
+            sites.ends.try_get(i).unwrap_or(0)
+        ) {
+            return LintAnswer::LintDeclined(WHY_ARRAY);
+        }
+    }
+    let facts = lint_facts_unbudgeted(in lowered.ast, inout world);
+    if facts.declined != 0 {
+        return LintAnswer::LintDeclined(facts.declined);
+    }
+    let mut j = scratch();
+    put_functions(inout j, in lowered.ast, in facts);
+    if j.bad == FACTS_JSON_RANGE {
+        // `serde_json::to_value` refuses an integer beyond i64..u64.
+        let mut e = scratch();
+        put(inout e, in NUMBER_OUT_OF_RANGE);
+        return LintAnswer::LintError(e.text);
+    }
+    if j.bad != FACTS_JSON_OK {
+        return LintAnswer::LintDeclined(WHY_WRITER);
+    }
+    LintAnswer::LintFacts(j.text)
+}
+
+// `<path>: <io error>` for the failure word of `error_word`.
+fn path_error(in path: Slice[u8], failed: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in path);
+    line.extend(in ": ".as_bytes());
+    let detail = io_error_text(wrapping_sub(failed, 2));
+    line.extend(in detail.as_slice());
+    line
+}
+
+// The answer for the source at `path`: its bytes are read as
+// `std::fs::read_to_string` does.
+fn program_answer(in path: Slice[u8]) -> LintAnswer eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let failed = handle Fail[IoError] in {
+        bytes = read_path(in path);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed != 0 {
+        return LintAnswer::LintError(path_error(in path, failed));
+    }
+    if !utf8(in bytes.as_slice()) {
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        line.extend(in path);
+        line.extend(in NOT_UTF8.as_bytes());
+        return LintAnswer::LintError(line);
+    }
+    answer_of(in bytes)
+}
+
+fn is_space(c: u8) -> bool {
+    c == SPACE
+        || c == TAB
+        || c == NEWLINE
+        || c == VERTICAL_TAB
+        || c == FORM_FEED
+        || c == CARRIAGE_RETURN
+}
+
+// The member for the source at `path` in the document's `programs`; whether
+// this build answered it.
+fn put_program(inout programs: ChunkSeq[u8], in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let answer = program_answer(in path);
+    let mut answered = true;
+    programs.push(123);
+    match answer {
+        LintAnswer::LintFacts(body) => {
+            programs.extend(in "\"facts\":".as_bytes());
+            programs.extend(in body.as_slice());
+        },
+        LintAnswer::LintError(message) => {
+            programs.extend(in "\"error\":".as_bytes());
+            json_string(inout programs, in message.as_slice());
+        },
+        LintAnswer::LintDeclinedBy(why) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in DECLINED.as_bytes());
+            message.extend(in why.as_slice());
+            programs.extend(in "\"error\":".as_bytes());
+            json_string(inout programs, in message.as_slice());
+            answered = false;
+        },
+        LintAnswer::LintDeclined(reason) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in DECLINED.as_bytes());
+            let why = decline_reason(reason);
+            message.extend(in why.as_bytes());
+            programs.extend(in "\"error\":".as_bytes());
+            json_string(inout programs, in message.as_slice());
+            answered = false;
+        },
+    }
+    programs.extend(in ",\"path\":".as_bytes());
+    json_string(inout programs, in path);
+    programs.push(125);
+    answered
+}
+
+// The document for the list `list` (one path per line, trimmed, the empty
+// lines skipped), or None when this build does not answer every source.
+pub fn lint_facts_document(in list: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut programs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    let mut answered: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(list.len(), 1) {
+        if i == list.len() || byte_at(in list, i) == NEWLINE {
+            let mut from = start;
+            let mut to = i;
+            while from < to && is_space(byte_at(in list, from)) {
+                from = wrapping_add(from, 1);
+            }
+            while to > from && is_space(byte_at(in list, wrapping_sub(to, 1))) {
+                to = wrapping_sub(to, 1);
+            }
+            if from < to {
+                if count != 0 {
+                    programs.push(44);
+                }
+                count = wrapping_add(count, 1);
+                if put_program(inout programs, in list[from..to]) {
+                    answered = wrapping_add(answered, 1);
+                }
+            }
+            start = wrapping_add(i, 1);
+        }
+    }
+    // A document with a source this build does not answer is not partly
+    // right: the whole command is handed back.
+    if answered != count {
+        return Option::None;
+    }
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    document.extend(in "{\"kind\":".as_bytes());
+    json_string(inout document, in KIND.as_bytes());
+    document.extend(in ",\"programs\":[".as_bytes());
+    document.extend(in programs.as_slice());
+    document.extend(in "],\"schema\":".as_bytes());
+    json_string(inout document, in SCHEMA.as_bytes());
+    document.push(125);
+    Option::Some(document)
+}
+
+// ---------------------------------------------------------------- Debug text
+
+fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        value = value
+            | wrapping_shl_u64(
+                widen_u64(byte_at(in f, wrapping_add(pos, k))),
+                wrapping_u32(k * BYTE_BITS)
+            );
+    }
+    pos = wrapping_add(pos, WORD_BYTES);
+    value
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < HEX_DIGIT_LIMIT {
+        wrapping_add(v, DIGIT_ZERO)
+    } else {
+        wrapping_add(v, HEX_LETTER_BASE)
+    }
+}
+
+// `{:?}` of `text`, or false when it holds a non-ASCII character (whether
+// Rust prints it or escapes it is not modeled).
+fn put_debug_text(inout j: FactsJson, in text: Slice[u8]) -> bool {
+    j.text.push(DEBUG_QUOTE);
+    for i in 0..text.len() {
+        let c = byte_at(in text, i);
+        if c >= DEBUG_FIRST_NON_ASCII {
+            return false;
+        }
+        if c == DEBUG_QUOTE || c == DEBUG_BACKSLASH {
+            j.text.push(DEBUG_BACKSLASH);
+            j.text.push(c);
+        } else if c == NEWLINE {
+            put(inout j, in "\\n");
+        } else if c == CARRIAGE_RETURN {
+            put(inout j, in "\\r");
+        } else if c == TAB {
+            put(inout j, in "\\t");
+        } else if c == NUL {
+            put(inout j, in "\\0");
+        } else if c < SPACE || c == DEBUG_DELETE {
+            put(inout j, in "\\u{");
+            if c >> NIBBLE_BITS != 0 {
+                j.text.push(hex_digit(c >> NIBBLE_BITS));
+            }
+            j.text.push(hex_digit(c & NIBBLE_MASK));
+            j.text.push(125);
+        } else {
+            j.text.push(c);
+        }
+    }
+    j.text.push(DEBUG_QUOTE);
+    true
+}
+
+// A text of the diagnostics' bytes at `pos`, as a Debug string.
+fn put_debug_field(inout j: FactsJson, in f: Slice[u8], inout pos: u64) -> bool {
+    let len = read_word(in f, inout pos);
+    let at = pos;
+    pos = wrapping_add(pos, len);
+    put_debug_text(inout j, in f[at..pos])
+}
+
+fn put_debug_span(inout j: FactsJson, start: u64, end: u64) {
+    put_u64(inout j, start);
+    put(inout j, in "..");
+    put_u64(inout j, end);
+}
+
+// Whether the code text at `pos` is `E` and four ASCII digits. The syntax
+// front end packs a code into one digit, so a larger code is not spelled.
+fn code_is_spelled(in f: Slice[u8], pos: u64) -> bool {
+    let mut at = pos;
+    let len = read_word(in f, inout at);
+    if len != CODE_LEN {
+        return false;
+    }
+    for i in 1..CODE_LEN {
+        let c = byte_at(in f, wrapping_add(at, i));
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return false;
+        }
+    }
+    true
+}
+
+// The `count` diagnostics at `pos` of `f` as `{:?}` of a `Vec<Diagnostic>`
+// prints them, or false.
+fn put_debug_diagnostics(inout j: FactsJson, in f: Slice[u8], count: u64, start_at: u64) -> bool {
+    let mut pos = start_at;
+    j.text.push(91);
+    for i in 0..count {
+        if i != 0 {
+            put(inout j, in ", ");
+        }
+        put(inout j, in "Diagnostic { code: ");
+        if !code_is_spelled(in f, pos) || !put_debug_field(inout j, in f, inout pos) {
+            return false;
+        }
+        put(inout j, in ", message: ");
+        if !put_debug_field(inout j, in f, inout pos) {
+            return false;
+        }
+        let start = read_word(in f, inout pos);
+        let end = read_word(in f, inout pos);
+        put(inout j, in ", span: ");
+        put_debug_span(inout j, start, end);
+        put(inout j, in ", related: [");
+        let related = read_word(in f, inout pos);
+        for r in 0..related {
+            if r != 0 {
+                put(inout j, in ", ");
+            }
+            let from = read_word(in f, inout pos);
+            let to = read_word(in f, inout pos);
+            put(inout j, in "DiagnosticLabel { span: ");
+            put_debug_span(inout j, from, to);
+            put(inout j, in ", message: ");
+            if !put_debug_field(inout j, in f, inout pos) {
+                return false;
+            }
+            put(inout j, in " }");
+        }
+        put(inout j, in "], help: ");
+        if read_word(in f, inout pos) == 0 {
+            put(inout j, in "None");
+        } else {
+            put(inout j, in "Some(");
+            if !put_debug_field(inout j, in f, inout pos) {
+                return false;
+            }
+            j.text.push(41);
+        }
+        put(inout j, in " }");
+    }
+    j.text.push(93);
+    true
+}
+
+// The error of a source with `count` diagnostics: `<what>: [Diagnostic {..}]`.
+fn diagnostics_error(in what: Str, in fields: Slice[u8], count: u64, start_at: u64) -> LintAnswer {
+    let mut j = scratch();
+    put(inout j, in what);
+    if !put_debug_diagnostics(inout j, in fields, count, start_at) {
+        return LintAnswer::LintDeclined(WHY_NON_ASCII);
+    }
+    LintAnswer::LintError(j.text)
+}

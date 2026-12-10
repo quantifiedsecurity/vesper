@@ -1,0 +1,1051 @@
+// A checked function as the JSON `vesper tool-facts lint` writes for its
+// `declaration` (#7203, part of #6604): `serde_json::to_value` of an
+// `ast::Function`, so objects have sorted keys, no whitespace, and the
+// `skip_serializing_if` fields of the Rust types are left out when empty.
+// The shapes are the HIR writer's (hir_json.ves, which prints in field order
+// with indentation); Rust's `Value` conversion is stricter about numbers: an
+// integer outside `i64..=u64` is an error (`number out of range`), which
+// `bad` records as `FACTS_JSON_RANGE`.
+use @vesper/ast::{
+    ArgNode, ClauseNode, ExprNode, ParamNode, StmtNode, expr_at, Ast, EffectNode, EffectsNode,
+    list_at, list_len, lit_at, none, pat_at, type_at, FnNode, GenericNode
+};
+use @vesper/serde::json_float::{json_f64};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+// Why a function has no JSON.
+pub const FACTS_JSON_OK: u64 = 0;
+// An integer that `serde_json::to_value` refuses.
+pub const FACTS_JSON_RANGE: u64 = 1;
+// A node the writer does not model.
+pub const FACTS_JSON_UNSUPPORTED: u64 = 2;
+
+// The text and the first reason it is not the whole answer.
+pub struct FactsJson {
+    text: ChunkSeq[u8],
+    bad: u64
+}
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const MINUS: u8 = 45;
+const ZERO: u8 = 48;
+const DIGIT_ZERO: u64 = 48;
+const LOWER_A_LESS_TEN: u8 = 87;
+const DECIMAL_BASE: u64 = 10;
+const FIRST_PRINTABLE: u8 = 32;
+const BACKSPACE: u8 = 8;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const FORM_FEED: u8 = 12;
+const CARRIAGE_RETURN: u8 = 13;
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u8 = 15;
+const HEX_DIGIT_LIMIT: u8 = 10;
+// An `i64`'s least value, as a magnitude.
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
+// `f64`: the sign bit's place, and the exponent field when all ones.
+const F64_EXPONENT_MASK: u64 = 2047;
+const F64_SIGNIFICAND_BITS: u32 = 52;
+const HEX_BIT_PAIRS: u64 = 16;
+const BITS_PER_HEX_DIGIT: u64 = 4;
+// `TypeNode` kinds.
+const TYPE_NAMED: u8 = 1;
+const TYPE_TUPLE: u8 = 2;
+const TYPE_FUNCTION: u8 = 3;
+const TYPE_ROW: u8 = 4;
+const TYPE_INFER: u8 = 5;
+// `Lit` kinds.
+const LIT_INT: u8 = 1;
+const LIT_FLOAT: u8 = 2;
+const LIT_BOOL: u8 = 3;
+const LIT_WIDE_INT: u8 = 5;
+const LIT_BYTE_STRING: u8 = 6;
+// `PatNode` kinds.
+const PAT_WILD: u8 = 1;
+const PAT_BIND: u8 = 2;
+const PAT_LITERAL: u8 = 3;
+const PAT_TUPLE: u8 = 4;
+// `ExprNode` kinds.
+// The array methods `lower_world` rewrites.
+const METHOD_LEN: Str = "len";
+const METHOD_SET: Str = "set";
+const EX_LITERAL: u8 = 1;
+const EX_NAME: u8 = 2;
+const EX_TUPLE: u8 = 3;
+const EX_STRUCT: u8 = 4;
+const EX_BLOCK: u8 = 5;
+const EX_CALL: u8 = 6;
+const EX_FIELD: u8 = 7;
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_UNARY: u8 = 10;
+const EX_BINARY: u8 = 11;
+const EX_ASSIGN: u8 = 12;
+const EX_IF: u8 = 13;
+const EX_MATCH: u8 = 14;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const EX_LOOP: u8 = 17;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const EX_BREAK: u8 = 20;
+const EX_RETURN: u8 = 21;
+// A closure's mode word: the mode, 3 for none, plus this when effects infer.
+const CLOSURE_MODE_MASK: u32 = 255;
+const CLOSURE_NO_MODE: u32 = 3;
+const CLOSURE_INFER_EFFECTS: u32 = 256;
+// A pair list holds two words per element; a projection branch a pass and a
+// path.
+const PAIR_WORDS: u64 = 2;
+const PAIR_SECOND: u64 = 1;
+const PROJECTION_BRANCH_WORDS: u64 = 2;
+const PROJECTION_BRANCH_PATH: u64 = 1;
+const STATEMENT_LET: u8 = 1;
+// A handler's first clause is its return clause.
+const HANDLER_RETURN_CLAUSE: u64 = 0;
+// The names of `float_kind` of a literal pattern.
+const FLOAT_KIND_F32: Str = "f32";
+const FLOAT_KIND_F64: Str = "f64";
+
+pub fn put(inout j: FactsJson, in text: Str) {
+    j.text.extend(in text.as_bytes());
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < HEX_DIGIT_LIMIT {
+        wrapping_add(v, ZERO)
+    } else {
+        wrapping_add(v, LOWER_A_LESS_TEN)
+    }
+}
+
+pub fn put_u64(inout j: FactsJson, v: u64) {
+    if v >= DECIMAL_BASE {
+        put_u64(inout j, v / DECIMAL_BASE);
+    }
+    j.text.push(wrapping_u8(wrapping_add(v % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+pub fn put_bool(inout j: FactsJson, v: bool) {
+    if v {
+        put(inout j, in "true");
+    } else {
+        put(inout j, in "false");
+    }
+}
+
+pub fn put_comma(inout j: FactsJson, index: u64) {
+    if index != 0 {
+        j.text.push(COMMA);
+    }
+}
+
+// A JSON string of `bytes` as serde_json writes it.
+pub fn put_text(inout j: FactsJson, in bytes: Slice[u8]) {
+    j.text.push(QUOTE);
+    for i in 0..bytes.len() {
+        let c = bytes.try_get(i).unwrap_or(0);
+        if c == QUOTE || c == BACKSLASH {
+            j.text.push(BACKSLASH);
+            j.text.push(c);
+        } else if c == BACKSPACE {
+            put(inout j, in "\\b");
+        } else if c == TAB {
+            put(inout j, in "\\t");
+        } else if c == NEWLINE {
+            put(inout j, in "\\n");
+        } else if c == FORM_FEED {
+            put(inout j, in "\\f");
+        } else if c == CARRIAGE_RETURN {
+            put(inout j, in "\\r");
+        } else if c < FIRST_PRINTABLE {
+            put(inout j, in "\\u00");
+            j.text.push(hex_digit(c >> NIBBLE_BITS));
+            j.text.push(hex_digit(c & NIBBLE_MASK));
+        } else {
+            j.text.push(c);
+        }
+    }
+    j.text.push(QUOTE);
+}
+
+// A name, or `null` for an absent one.
+pub fn put_name(inout j: FactsJson, in a: Ast, id: u32) {
+    if id == none() {
+        put(inout j, in "null");
+        return;
+    }
+    let (start, finish) = a.names.span(symbol_from_id(id));
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in start..finish {
+        bytes.push(a.names.text_byte(i).unwrap_or(0));
+    }
+    put_text(inout j, in bytes.as_slice());
+}
+
+// Whether name `id` spells `text`.
+fn name_is(in a: Ast, id: u32, in text: Str) -> bool {
+    if id == none() {
+        return false;
+    }
+    let (start, finish) = a.names.span(symbol_from_id(id));
+    let want = text.as_bytes();
+    if wrapping_sub(finish, start) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if a.names.text_byte(wrapping_add(start, i)).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The receivers of the calls `lower_world` (src/arrays.rs) rewrites when they
+// are arrays: the spans of the base of every `.len(..)` and `.set(..)` call,
+// and of every `for` iterable.
+// `writes` is set when an assignment targets an index (`a[i] = v`), which
+// that pass always rewrites to `Assign("[]=", a, (i, v))`. The facts hold the
+// checked program after the pass, so a source with either is not stated
+// until the writer applies it.
+pub struct ArraySites {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    writes: bool,
+    // A `match` whose last arm has a guard: Rust's lowering reads the
+    // scrutinee once more where that arm falls through.
+    guarded_tail: bool
+}
+
+pub fn facts_array_sites(in a: Ast) -> ArraySites {
+    let mut sites = ArraySites {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        writes: false,
+        guarded_tail: false
+    };
+    for i in 0..a.exprs.len() {
+        let n = expr_at(in a, wrapping_u32(i));
+        if n.kind == EX_ASSIGN {
+            let target = expr_at(in a, n.b);
+            if target.kind == EX_INDEX {
+                sites.writes = true;
+            }
+        } else if n.kind == EX_MATCH {
+            let arms = list_len(in a, n.b) / PAIR_WORDS;
+            if arms != 0 {
+                let last = wrapping_add(
+                    wrapping_mul(wrapping_sub(arms, 1), PAIR_WORDS),
+                    PAIR_SECOND
+                );
+                let body = expr_at(in a, list_at(in a, n.b, last));
+                if body.kind == EX_IF && body.c != none() {
+                    let otherwise = expr_at(in a, body.c);
+                    if otherwise.kind == EX_TUPLE && otherwise.start == otherwise.end {
+                        sites.guarded_tail = true;
+                    }
+                }
+            }
+        } else if n.kind == EX_FOR {
+            // A loop over an array is rewritten to one over its index.
+            let iterable = expr_at(in a, n.b);
+            sites.starts.push(widen_u64(iterable.start));
+            sites.ends.push(widen_u64(iterable.end));
+        } else if n.kind == EX_CALL {
+            let callee = expr_at(in a, n.a);
+            if callee.kind == EX_FIELD
+                && (name_is(in a, callee.b, in METHOD_LEN)
+                    || name_is(in a, callee.b, in METHOD_SET))
+            {
+                let base = expr_at(in a, callee.a);
+                sites.starts.push(widen_u64(base.start));
+                sites.ends.push(widen_u64(base.end));
+            }
+        }
+    }
+    sites
+}
+
+pub fn key(inout j: FactsJson, first: bool, in name: Str) {
+    if !first {
+        j.text.push(COMMA);
+    }
+    j.text.push(QUOTE);
+    put(inout j, in name);
+    j.text.push(QUOTE);
+    j.text.push(COLON);
+}
+
+fn fail(inout j: FactsJson, reason: u64) {
+    if j.bad == FACTS_JSON_OK {
+        j.bad = reason;
+    }
+}
+
+// A magnitude `hi:bits` with sign `neg` as `serde_json::to_value` writes an
+// `i128` (an error outside `i64..=u64`).
+pub fn put_integer(inout j: FactsJson, neg: bool, hi: u64, bits: u64) {
+    if hi != 0 || (neg && bits > I64_MIN_MAGNITUDE) {
+        fail(inout j, FACTS_JSON_RANGE);
+        return;
+    }
+    if neg && bits != 0 {
+        j.text.push(MINUS);
+    }
+    put_u64(inout j, bits);
+}
+
+pub fn put_pass(inout j: FactsJson, value: u32) {
+    if value == 0 {
+        put(inout j, in "\"In\"");
+    } else if value == 1 {
+        put(inout j, in "\"Inout\"");
+    } else {
+        put(inout j, in "\"Sink\"");
+    }
+}
+
+pub fn put_mode(inout j: FactsJson, value: u32) {
+    if value == 0 {
+        put(inout j, in "\"Copy\"");
+    } else if value == 1 {
+        put(inout j, in "\"Affine\"");
+    } else {
+        put(inout j, in "\"Linear\"");
+    }
+}
+
+fn put_span(inout j: FactsJson, start: u32, finish: u32) {
+    put(inout j, in "{\"end\":");
+    put_u64(inout j, widen_u64(finish));
+    put(inout j, in ",\"start\":");
+    put_u64(inout j, widen_u64(start));
+    j.text.push(CLOSE_BRACE);
+}
+
+fn put_names(inout j: FactsJson, in a: Ast, list: u32) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, list) {
+        put_comma(inout j, i);
+        put_name(inout j, in a, list_at(in a, list, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+// ---------------------------------------------------------------- types
+
+fn put_types(inout j: FactsJson, in a: Ast, list: u32) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, list) {
+        put_comma(inout j, i);
+        put_type(inout j, in a, list_at(in a, list, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+fn put_effect(inout j: FactsJson, in a: Ast, effect: u32) {
+    let item = a.effect_nodes.get_or(
+        idx_from_raw[EffectNode](effect),
+        EffectNode { label: none(), name: none(), args: 0 }
+    );
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "args");
+    put_types(inout j, in a, item.args);
+    key(inout j, false, in "label");
+    put_name(inout j, in a, item.label);
+    key(inout j, false, in "name");
+    put_name(inout j, in a, item.name);
+    j.text.push(CLOSE_BRACE);
+}
+
+fn put_effects(inout j: FactsJson, in a: Ast, id: u32) {
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](id), EffectsNode { instances: 0, tail: none() });
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "instances");
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, row.instances) {
+        put_comma(inout j, i);
+        put_effect(inout j, in a, list_at(in a, row.instances, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+    key(inout j, false, in "tail");
+    put_name(inout j, in a, row.tail);
+    j.text.push(CLOSE_BRACE);
+}
+
+fn put_type(inout j: FactsJson, in a: Ast, id: u32) {
+    let t = type_at(in a, id);
+    if t.kind == TYPE_INFER {
+        put(inout j, in "\"Infer\"");
+        return;
+    }
+    j.text.push(OPEN_BRACE);
+    if t.kind == TYPE_NAMED {
+        key(inout j, true, in "Named");
+        j.text.push(OPEN_BRACKET);
+        put_name(inout j, in a, t.a);
+        j.text.push(COMMA);
+        put_types(inout j, in a, t.b);
+        j.text.push(CLOSE_BRACKET);
+    } else if t.kind == TYPE_TUPLE {
+        key(inout j, true, in "Tuple");
+        put_types(inout j, in a, t.a);
+    } else if t.kind == TYPE_FUNCTION {
+        key(inout j, true, in "Function");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "effects");
+        put_effects(inout j, in a, t.c);
+        key(inout j, false, in "mode");
+        put_mode(inout j, t.d);
+        key(inout j, false, in "params");
+        j.text.push(OPEN_BRACKET);
+        for i in 0..(list_len(in a, t.a) / PAIR_WORDS) {
+            put_comma(inout j, i);
+            let pair = wrapping_mul(i, PAIR_WORDS);
+            j.text.push(OPEN_BRACKET);
+            put_pass(inout j, list_at(in a, t.a, pair));
+            j.text.push(COMMA);
+            put_type(inout j, in a, list_at(in a, t.a, wrapping_add(pair, PAIR_SECOND)));
+            j.text.push(CLOSE_BRACKET);
+        }
+        j.text.push(CLOSE_BRACKET);
+        key(inout j, false, in "result");
+        put_type(inout j, in a, t.b);
+        j.text.push(CLOSE_BRACE);
+    } else if t.kind == TYPE_ROW {
+        key(inout j, true, in "Row");
+        put_effects(inout j, in a, t.a);
+    } else {
+        key(inout j, true, in "IntLiteral");
+        let n = lit_at(in a, t.a);
+        put_integer(inout j, n.neg, n.hi, n.bits);
+    }
+    j.text.push(CLOSE_BRACE);
+}
+
+// ---------------------------------------------------------------- literals
+
+// The bytes of a byte string, each interned as the scalar of the same value.
+fn put_byte_string(inout j: FactsJson, in a: Ast, id: u32) {
+    let (start, finish) = a.names.span(symbol_from_id(id));
+    j.text.push(OPEN_BRACKET);
+    let mut at = start;
+    let mut index: u64 = 0;
+    while at < finish {
+        let first = a.names.text_byte(at).unwrap_or(0);
+        at = wrapping_add(at, 1);
+        let value = if first < 128 {
+            first
+        } else {
+            let second = a.names.text_byte(at).unwrap_or(0);
+            at = wrapping_add(at, 1);
+            ((first & 3) << 6) | (second & 63)
+        };
+        put_comma(inout j, index);
+        put_u64(inout j, widen_u64(value));
+        index = wrapping_add(index, 1);
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+// A float: serde_json's shortest text, or the bit pattern of a non-finite
+// one as a string (`float_literal_serde`).
+fn put_float(inout j: FactsJson, bits: u64) {
+    if ((bits >> F64_SIGNIFICAND_BITS) & F64_EXPONENT_MASK) == F64_EXPONENT_MASK {
+        put(inout j, in "\"0x");
+        let mut k = HEX_BIT_PAIRS;
+        while k != 0 {
+            k = wrapping_sub(k, 1);
+            let shift = wrapping_u32(wrapping_mul(k, BITS_PER_HEX_DIGIT));
+            j.text.push(hex_digit(wrapping_u8(wrapping_shr_u64(bits, shift) & 15)));
+        }
+        j.text.push(QUOTE);
+    } else {
+        let text = json_f64(bits);
+        j.text.extend(in text.as_slice());
+    }
+}
+
+fn put_literal(inout j: FactsJson, in a: Ast, id: u32) {
+    let v = lit_at(in a, id);
+    j.text.push(OPEN_BRACE);
+    if v.kind == LIT_INT {
+        key(inout j, true, in "Int");
+        put_integer(inout j, v.neg, v.hi, v.bits);
+    } else if v.kind == LIT_WIDE_INT {
+        key(inout j, true, in "WideInt");
+        fail(inout j, FACTS_JSON_RANGE);
+    } else if v.kind == LIT_FLOAT {
+        key(inout j, true, in "Float");
+        put_float(inout j, v.bits);
+    } else if v.kind == LIT_BOOL {
+        key(inout j, true, in "Bool");
+        put_bool(inout j, v.bits == 1);
+    } else if v.kind == LIT_BYTE_STRING {
+        key(inout j, true, in "ByteString");
+        put_byte_string(inout j, in a, wrapping_u32(v.bits));
+    } else {
+        key(inout j, true, in "String");
+        put_name(inout j, in a, wrapping_u32(v.bits));
+    }
+    j.text.push(CLOSE_BRACE);
+}
+
+// ---------------------------------------------------------------- patterns
+
+fn put_patterns(inout j: FactsJson, in a: Ast, list: u32) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, list) {
+        put_comma(inout j, i);
+        put_pattern(inout j, in a, list_at(in a, list, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+fn put_pattern(inout j: FactsJson, in a: Ast, id: u32) {
+    let n = pat_at(in a, id);
+    j.text.push(OPEN_BRACE);
+    let mut first = true;
+    // `float_kind` and `integer_kind` come before `kind`.
+    let mut float_kind = false;
+    let mut integer_kind = false;
+    if n.kind == PAT_LITERAL && n.b != none() {
+        let sym = symbol_from_id(n.b);
+        if a.names.symbol_eq(sym, in FLOAT_KIND_F32) || a.names.symbol_eq(sym, in FLOAT_KIND_F64) {
+            float_kind = true;
+        } else {
+            integer_kind = true;
+        }
+    }
+    if float_kind {
+        key(inout j, first, in "float_kind");
+        first = false;
+        if a.names.symbol_eq(symbol_from_id(n.b), in FLOAT_KIND_F32) {
+            put(inout j, in "\"F32\"");
+        } else {
+            put(inout j, in "\"F64\"");
+        }
+    }
+    if integer_kind {
+        key(inout j, first, in "integer_kind");
+        first = false;
+        put_name(inout j, in a, n.b);
+    }
+    key(inout j, first, in "kind");
+    if n.kind == PAT_WILD {
+        put(inout j, in "\"Wild\"");
+    } else {
+        j.text.push(OPEN_BRACE);
+        if n.kind == PAT_BIND {
+            key(inout j, true, in "Bind");
+            put_name(inout j, in a, n.a);
+        } else if n.kind == PAT_LITERAL {
+            key(inout j, true, in "Literal");
+            put_literal(inout j, in a, n.a);
+        } else if n.kind == PAT_TUPLE {
+            key(inout j, true, in "Tuple");
+            put_patterns(inout j, in a, n.a);
+        } else {
+            key(inout j, true, in "Constructor");
+            j.text.push(OPEN_BRACE);
+            key(inout j, true, in "fields");
+            j.text.push(OPEN_BRACKET);
+            for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
+                put_comma(inout j, i);
+                let at = wrapping_mul(i, PAIR_WORDS);
+                j.text.push(OPEN_BRACKET);
+                put_name(inout j, in a, list_at(in a, n.b, at));
+                j.text.push(COMMA);
+                put_pattern(inout j, in a, list_at(in a, n.b, wrapping_add(at, PAIR_SECOND)));
+                j.text.push(CLOSE_BRACKET);
+            }
+            j.text.push(CLOSE_BRACKET);
+            key(inout j, false, in "name");
+            put_name(inout j, in a, n.a);
+            key(inout j, false, in "named");
+            put_bool(inout j, n.c == 1);
+            j.text.push(CLOSE_BRACE);
+        }
+        j.text.push(CLOSE_BRACE);
+    }
+    key(inout j, false, in "span");
+    put_span(inout j, n.start, n.end);
+    j.text.push(CLOSE_BRACE);
+}
+
+// ---------------------------------------------------------------- expressions
+
+fn put_optional_expr(inout j: FactsJson, in a: Ast, id: u32) {
+    if id == none() {
+        put(inout j, in "null");
+    } else {
+        put_expr(inout j, in a, id);
+    }
+}
+
+fn put_exprs(inout j: FactsJson, in a: Ast, list: u32) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, list) {
+        put_comma(inout j, i);
+        put_expr(inout j, in a, list_at(in a, list, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+// A list of `[name, expr]` or `[pattern, expr]` pairs.
+fn put_pairs(inout j: FactsJson, in a: Ast, list: u32, patterns_first: bool) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..(list_len(in a, list) / PAIR_WORDS) {
+        put_comma(inout j, i);
+        let at = wrapping_mul(i, PAIR_WORDS);
+        let first = list_at(in a, list, at);
+        j.text.push(OPEN_BRACKET);
+        if patterns_first {
+            put_pattern(inout j, in a, first);
+        } else {
+            put_name(inout j, in a, first);
+        }
+        j.text.push(COMMA);
+        put_expr(inout j, in a, list_at(in a, list, wrapping_add(at, PAIR_SECOND)));
+        j.text.push(CLOSE_BRACKET);
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+fn put_statement(inout j: FactsJson, in a: Ast, id: u32) {
+    let n = match a.stmts.get(idx_from_raw[StmtNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            fail(inout j, FACTS_JSON_UNSUPPORTED);
+            return;
+        },
+    };
+    j.text.push(OPEN_BRACE);
+    if n.kind == STATEMENT_LET {
+        key(inout j, true, in "Let");
+        j.text.push(OPEN_BRACE);
+        let mut first = true;
+        if n.mutable {
+            key(inout j, first, in "mutable");
+            first = false;
+            put(inout j, in "true");
+        }
+        key(inout j, first, in "pat");
+        put_pattern(inout j, in a, n.pat);
+        key(inout j, false, in "ty");
+        put_type(inout j, in a, n.ty);
+        key(inout j, false, in "value");
+        put_expr(inout j, in a, n.value);
+        j.text.push(CLOSE_BRACE);
+    } else {
+        key(inout j, true, in "Expr");
+        put_expr(inout j, in a, n.value);
+    }
+    j.text.push(CLOSE_BRACE);
+}
+
+fn put_arg(inout j: FactsJson, in a: Ast, id: u32) {
+    let n = match a.args.get(idx_from_raw[ArgNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            fail(inout j, FACTS_JSON_UNSUPPORTED);
+            return;
+        },
+    };
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "explicit");
+    put_bool(inout j, n.explicit);
+    key(inout j, false, in "expr");
+    put_expr(inout j, in a, n.expr);
+    key(inout j, false, in "pass");
+    put_pass(inout j, widen_u32(n.pass));
+    let branches = list_len(in a, n.projections) / PROJECTION_BRANCH_WORDS;
+    if branches != 0 {
+        key(inout j, false, in "projections");
+        j.text.push(OPEN_BRACKET);
+        for i in 0..branches {
+            put_comma(inout j, i);
+            let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
+            j.text.push(OPEN_BRACKET);
+            put_names(
+                inout j,
+                in a,
+                list_at(in a, n.projections, wrapping_add(at, PROJECTION_BRANCH_PATH))
+            );
+            j.text.push(COMMA);
+            put_pass(inout j, list_at(in a, n.projections, at));
+            j.text.push(CLOSE_BRACKET);
+        }
+        j.text.push(CLOSE_BRACKET);
+    }
+    j.text.push(CLOSE_BRACE);
+}
+
+fn put_args(inout j: FactsJson, in a: Ast, list: u32) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, list) {
+        put_comma(inout j, i);
+        put_arg(inout j, in a, list_at(in a, list, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+fn put_clause(inout j: FactsJson, in a: Ast, id: u32) {
+    let n = a.clauses
+        .get_or(idx_from_raw[ClauseNode](id), ClauseNode { name: none(), pats: 0, body: none() });
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "body");
+    put_expr(inout j, in a, n.body);
+    key(inout j, false, in "name");
+    put_name(inout j, in a, n.name);
+    key(inout j, false, in "pats");
+    put_patterns(inout j, in a, n.pats);
+    j.text.push(CLOSE_BRACE);
+}
+
+fn put_statements(inout j: FactsJson, in a: Ast, list: u32) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, list) {
+        put_comma(inout j, i);
+        put_statement(inout j, in a, list_at(in a, list, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+fn put_expr(inout j: FactsJson, in a: Ast, id: u32) {
+    let n = expr_at(in a, id);
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "kind");
+    put_expr_kind(inout j, in a, n);
+    key(inout j, false, in "span");
+    put_span(inout j, n.start, n.end);
+    j.text.push(CLOSE_BRACE);
+}
+
+// A tuple variant of two or three fields: a name then expressions.
+fn put_operator(inout j: FactsJson, in a: Ast, n: ExprNode, in tag: Str, operands: u64) {
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in tag);
+    j.text.push(OPEN_BRACKET);
+    put_name(inout j, in a, n.a);
+    j.text.push(COMMA);
+    put_expr(inout j, in a, n.b);
+    if operands == 2 {
+        j.text.push(COMMA);
+        put_expr(inout j, in a, n.c);
+    }
+    j.text.push(CLOSE_BRACKET);
+    j.text.push(CLOSE_BRACE);
+}
+
+fn put_expr_kind(inout j: FactsJson, in a: Ast, n: ExprNode) {
+    let k = n.kind;
+    if k == EX_UNARY {
+        put_operator(inout j, in a, n, in "Unary", 1);
+        return;
+    }
+    if k == EX_BINARY {
+        put_operator(inout j, in a, n, in "Binary", 2);
+        return;
+    }
+    if k == EX_ASSIGN {
+        put_operator(inout j, in a, n, in "Assign", 2);
+        return;
+    }
+    if k > EX_RETURN {
+        put(inout j, in "\"Continue\"");
+        return;
+    }
+    j.text.push(OPEN_BRACE);
+    if k == EX_LITERAL {
+        key(inout j, true, in "Literal");
+        put_literal(inout j, in a, n.a);
+    } else if k == EX_NAME {
+        key(inout j, true, in "Name");
+        put_name(inout j, in a, n.a);
+    } else if k == EX_TUPLE {
+        key(inout j, true, in "Tuple");
+        put_exprs(inout j, in a, n.a);
+    } else if k == EX_STRUCT {
+        key(inout j, true, in "Struct");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "fields");
+        put_pairs(inout j, in a, n.b, false);
+        key(inout j, false, in "name");
+        put_name(inout j, in a, n.a);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_BLOCK {
+        key(inout j, true, in "Block");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "statements");
+        put_statements(inout j, in a, n.a);
+        key(inout j, false, in "tail");
+        put_optional_expr(inout j, in a, n.b);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_CALL {
+        key(inout j, true, in "Call");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "args");
+        put_args(inout j, in a, n.c);
+        key(inout j, false, in "callee");
+        put_expr(inout j, in a, n.a);
+        key(inout j, false, in "types");
+        put_types(inout j, in a, n.b);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_FIELD {
+        key(inout j, true, in "Field");
+        j.text.push(OPEN_BRACKET);
+        put_expr(inout j, in a, n.a);
+        j.text.push(COMMA);
+        put_name(inout j, in a, n.b);
+        j.text.push(CLOSE_BRACKET);
+    } else if k == EX_INDEX {
+        key(inout j, true, in "Index");
+        j.text.push(OPEN_BRACKET);
+        put_expr(inout j, in a, n.a);
+        j.text.push(COMMA);
+        put_expr(inout j, in a, n.b);
+        j.text.push(CLOSE_BRACKET);
+    } else if k == EX_TRY {
+        key(inout j, true, in "Try");
+        put_expr(inout j, in a, n.a);
+    } else if k == EX_IF {
+        key(inout j, true, in "If");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "condition");
+        put_expr(inout j, in a, n.a);
+        key(inout j, false, in "otherwise");
+        put_optional_expr(inout j, in a, n.c);
+        key(inout j, false, in "then");
+        put_expr(inout j, in a, n.b);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_MATCH {
+        key(inout j, true, in "Match");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "arms");
+        put_pairs(inout j, in a, n.b, true);
+        key(inout j, false, in "value");
+        put_expr(inout j, in a, n.a);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_CLOSURE {
+        key(inout j, true, in "Closure");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "body");
+        put_expr(inout j, in a, n.e);
+        key(inout j, false, in "effects");
+        put_effects(inout j, in a, n.d);
+        key(inout j, false, in "infer_effects");
+        put_bool(inout j, n.b >= CLOSURE_INFER_EFFECTS);
+        key(inout j, false, in "mode");
+        if (n.b & CLOSURE_MODE_MASK) == CLOSURE_NO_MODE {
+            put(inout j, in "null");
+        } else {
+            put_mode(inout j, n.b & CLOSURE_MODE_MASK);
+        }
+        key(inout j, false, in "params");
+        put_params(inout j, in a, n.a);
+        key(inout j, false, in "result");
+        put_type(inout j, in a, n.c);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_HANDLE {
+        key(inout j, true, in "Handle");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "body");
+        put_expr(inout j, in a, n.d);
+        key(inout j, false, in "effect");
+        put_effect(inout j, in a, n.a);
+        key(inout j, false, in "ops");
+        j.text.push(OPEN_BRACKET);
+        for i in 1..list_len(in a, n.e) {
+            put_comma(inout j, wrapping_sub(i, 1));
+            put_clause(inout j, in a, list_at(in a, n.e, i));
+        }
+        j.text.push(CLOSE_BRACKET);
+        key(inout j, false, in "ret");
+        put_clause(inout j, in a, list_at(in a, n.e, HANDLER_RETURN_CLAUSE));
+        key(inout j, false, in "state");
+        if n.b == none() {
+            put(inout j, in "null");
+        } else {
+            j.text.push(OPEN_BRACKET);
+            put_pattern(inout j, in a, n.b);
+            j.text.push(COMMA);
+            put_expr(inout j, in a, n.c);
+            j.text.push(CLOSE_BRACKET);
+        }
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_LOOP {
+        key(inout j, true, in "Loop");
+        put_expr(inout j, in a, n.a);
+    } else if k == EX_FOR {
+        key(inout j, true, in "For");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "body");
+        put_expr(inout j, in a, n.c);
+        key(inout j, false, in "iter");
+        put_expr(inout j, in a, n.b);
+        key(inout j, false, in "pat");
+        put_pattern(inout j, in a, n.a);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_RANGE {
+        key(inout j, true, in "Range");
+        j.text.push(OPEN_BRACE);
+        key(inout j, true, in "end");
+        put_expr(inout j, in a, n.b);
+        key(inout j, false, in "inclusive");
+        put_bool(inout j, n.c == 1);
+        key(inout j, false, in "start");
+        put_expr(inout j, in a, n.a);
+        j.text.push(CLOSE_BRACE);
+    } else if k == EX_BREAK {
+        key(inout j, true, in "Break");
+        put_optional_expr(inout j, in a, n.a);
+    } else {
+        key(inout j, true, in "Return");
+        put_optional_expr(inout j, in a, n.a);
+    }
+    j.text.push(CLOSE_BRACE);
+}
+
+// ---------------------------------------------------------------- functions
+
+fn put_param(inout j: FactsJson, in a: Ast, p: ParamNode, self_ty: u32) {
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "name");
+    put_name(inout j, in a, p.name);
+    key(inout j, false, in "pass");
+    put_pass(inout j, widen_u32(p.pass));
+    let passes = list_len(in a, p.projection_passes);
+    if passes != 0 {
+        key(inout j, false, in "projection_passes");
+        j.text.push(OPEN_BRACKET);
+        for i in 0..passes {
+            put_comma(inout j, i);
+            put_pass(inout j, list_at(in a, p.projection_passes, i));
+        }
+        j.text.push(CLOSE_BRACKET);
+    }
+    key(inout j, false, in "projections");
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, p.projections) {
+        put_comma(inout j, i);
+        put_names(inout j, in a, list_at(in a, p.projections, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+    key(inout j, false, in "span");
+    put_span(inout j, p.start, p.end);
+    key(inout j, false, in "ty");
+    let written = type_at(in a, p.ty);
+    let is_self = a.names.symbol_eq(symbol_from_id(p.name), in "self");
+    if self_ty != none() && written.kind == TYPE_INFER && is_self {
+        put_type(inout j, in a, self_ty);
+    } else {
+        put_type(inout j, in a, p.ty);
+    }
+    j.text.push(CLOSE_BRACE);
+}
+
+fn param_node(in a: Ast, id: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](id),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: 0,
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn put_params(inout j: FactsJson, in a: Ast, list: u32) {
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, list) {
+        put_comma(inout j, i);
+        put_param(inout j, in a, param_node(in a, list_at(in a, list, i)), none());
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+// The parameter `id` of a function whose impl type is `self_ty` (or none()).
+pub fn facts_param_json(in a: Ast, id: u32, self_ty: u32) -> FactsJson {
+    let mut j = FactsJson { text: ChunkSeq::new[u8](), bad: FACTS_JSON_OK };
+    put_param(inout j, in a, param_node(in a, id), self_ty);
+    j
+}
+
+fn put_generic(inout j: FactsJson, in a: Ast, id: u32) {
+    let g = a.generics
+        .get_or(idx_from_raw[GenericNode](id), GenericNode { name: none(), bound: 0, row: false });
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "bound");
+    put_mode(inout j, widen_u32(g.bound));
+    key(inout j, false, in "name");
+    put_name(inout j, in a, g.name);
+    key(inout j, false, in "row");
+    put_bool(inout j, g.row);
+    j.text.push(CLOSE_BRACE);
+}
+
+// The function `id` as `ast::Function` serializes: named `name` (the impl
+// type's name and `::` first for a method) and with `self` of the impl type
+// `self_ty` when it is written without one.
+pub fn facts_function_json(in a: Ast, id: u32, in name: Slice[u8], self_ty: u32) -> FactsJson {
+    let mut j = FactsJson { text: ChunkSeq::new[u8](), bad: FACTS_JSON_OK };
+    let n = a.fns.get_or(
+        idx_from_raw[FnNode](id),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    );
+    j.text.push(OPEN_BRACE);
+    key(inout j, true, in "body");
+    put_optional_expr(inout j, in a, n.body);
+    key(inout j, false, in "effects");
+    put_effects(inout j, in a, n.effects);
+    if n.fip {
+        key(inout j, false, in "fip");
+        put(inout j, in "true");
+    }
+    key(inout j, false, in "generics");
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, n.generics) {
+        put_comma(inout j, i);
+        put_generic(inout j, in a, list_at(in a, n.generics, i));
+    }
+    j.text.push(CLOSE_BRACKET);
+    key(inout j, false, in "name");
+    put_text(inout j, in name);
+    key(inout j, false, in "params");
+    j.text.push(OPEN_BRACKET);
+    for i in 0..list_len(in a, n.params) {
+        put_comma(inout j, i);
+        put_param(inout j, in a, param_node(in a, list_at(in a, n.params, i)), self_ty);
+    }
+    j.text.push(CLOSE_BRACKET);
+    key(inout j, false, in "result");
+    put_type(inout j, in a, n.result);
+    key(inout j, false, in "span");
+    put_span(inout j, n.start, n.end);
+    j.text.push(CLOSE_BRACE);
+    j
+}

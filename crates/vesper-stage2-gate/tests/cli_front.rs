@@ -1279,6 +1279,9 @@ const FAMILY_TOOL_FACTS_REFUSALS: &str = "helper-tool-facts-refusals";
 const FAMILY_BUILD_PREFIX: &str = "helper-build-";
 /// Where the tool-facts syntax-error copies go under the scratch directory.
 const TOOL_FACTS_BROKEN_DIR: &str = "tool-facts-broken";
+/// Where the source lists of the `tool-facts lint` cases go under the
+/// fixtures directory.
+const TOOL_FACTS_LISTS_DIR: &str = "lint-lists";
 
 /// The arguments of each case over one source path.
 fn commands(path: &str) -> Vec<Vec<String>> {
@@ -3034,6 +3037,28 @@ fn check_tool_facts(judge: &mut Judge) {
                 &path.to_string_lossy(),
                 "--package",
                 TOOL_FACTS_PACKAGES[at],
+                "--out",
+                "{out}",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+        );
+    }
+    // `lint`: the facts of each source (and of its syntax-error twin) from a
+    // list of one path. A source the Rust-free `vesper` does not answer hands
+    // the whole command back, which the judge counts as a decline.
+    let lists = fixtures.join(TOOL_FACTS_LISTS_DIR);
+    std::fs::create_dir_all(&lists).unwrap();
+    for (label, path) in &inputs {
+        let list = lists.join(format!("{}.txt", label.replace('/', "__")));
+        std::fs::write(&list, format!("{}\n", path.display())).unwrap();
+        cases.push(
+            [
+                "tool-facts",
+                "lint",
+                "--source",
+                &list.to_string_lossy(),
                 "--out",
                 "{out}",
             ]
