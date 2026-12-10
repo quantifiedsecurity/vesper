@@ -1763,6 +1763,21 @@ fn code_lenses_match_rust() {
             json!({"textDocument":{"uri":uri}}),
         );
     }
+    // Modules that reach prelude functions: the lens cannot place them.
+    for (n, text) in PRELUDE_LENS_DOCUMENTS.iter().enumerate() {
+        let docs = [Open {
+            uri: "file:///a.ves",
+            version: 1 + n as i64,
+            text,
+        }];
+        sweep.compare(
+            json!({}),
+            0,
+            &docs,
+            "textDocument/codeLens",
+            json!({"textDocument":{"uri":"file:///a.ves"}}),
+        );
+    }
     let types_only = "struct Point { x: u64, y: u64 }\neffect Log { fn note(n: u64) -> u64; }\n";
     let docs = [Open {
         uri: "file:///a.ves",
@@ -1794,3 +1809,24 @@ const MIN_LENS_ANSWERS: usize = 500;
 
 /// The least number of identical code lens results that hold a lens.
 const MIN_LENS_NONEMPTY: usize = 500;
+
+/// Checked modules whose functions include prelude functions.
+const PRELUDE_LENS_DOCUMENTS: [&str; 13] = [
+    "fn f(s: Str) -> u64 {\n    s.len()\n}\n",
+    "fn f(x: Option[u64]) -> u64 {\n    match x {\n        Option::Some(v) => v,\n        Option::None => 0,\n    }\n}\n",
+    "fn f() -> u64 {\n    let s = String::new();\n    s.len()\n}\n",
+    "fn f(a: u64) -> u64 {\n    wrapping_add(a, 1)\n}\n",
+    "fn f(a: u64) -> u64 {\n    a\n}\nfn g(s: Str) -> u64 {\n    s.len()\n}\n",
+    "struct P { x: u64 }\nfn f(s: Str) -> bool {\n    s.is_empty()\n}\n",
+    // Trailing text past the module's last item: the prelude may start inside
+    // the document, so the lens may be placed.
+    "fn f(s: Str) -> u64 {\n    s.len()\n}\n// a long trailing comment, so the document runs on well past the last item of the module and the string prelude's functions start inside it\n",
+    "fn f(s: Str) -> u64 {\n    s.len()\n}\n                                                                                                                                                                                                                                                        \n",
+    "fn f(s: Str) -> u64 {\n    s.len()\n}\n// \u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\n",
+    // The headerless secret prelude starts at the module's end plus one: the
+    // document ends exactly there, one byte earlier, or runs on.
+    "copy struct SecU64 {\n    value: u64\n}\nfn open(s: SecU64) -> u64 eff [ConstTime] {\n    let SecU64 { value } = s;\n    value\n}\nfn f(b: (u8, u8, u8, u8, u8, u8, u8, u8)) -> u64 eff [ConstTime] {\n    open(load_sec_u64le(b))\n}",
+    "copy struct SecU64 {\n    value: u64\n}\nfn open(s: SecU64) -> u64 eff [ConstTime] {\n    let SecU64 { value } = s;\n    value\n}\nfn f(b: (u8, u8, u8, u8, u8, u8, u8, u8)) -> u64 eff [ConstTime] {\n    open(load_sec_u64le(b))\n}\n",
+    "copy struct SecU64 {\n    value: u64\n}\nfn open(s: SecU64) -> u64 eff [ConstTime] {\n    let SecU64 { value } = s;\n    value\n}\nfn f(b: (u8, u8, u8, u8, u8, u8, u8, u8)) -> u64 eff [ConstTime] {\n    open(load_sec_u64le(b))\n}\n\n",
+    "copy struct SecU64 {\n    value: u64\n}\nfn open(s: SecU64) -> u64 eff [ConstTime] {\n    let SecU64 { value } = s;\n    value\n}\nfn f(b: (u8, u8, u8, u8, u8, u8, u8, u8)) -> u64 eff [ConstTime] {\n    open(load_sec_u64le(b))\n}\n// trailing text that runs the document on past the secret prelude's first bytes\n",
+];

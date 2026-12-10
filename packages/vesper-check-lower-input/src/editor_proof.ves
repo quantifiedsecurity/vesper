@@ -25,6 +25,8 @@ const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
 // Words of one function row of the table.
 const NO_DELTA: u64 = 0;
+// Where a prelude function starts: past any offset of the module's own text.
+pub const FOREIGN_START: u64 = 4294967296;
 // One round of every model, its key hashed here.
 const MODEL_ROUNDS: u64 = 1;
 const HASH_IN_PORT: u64 = 1;
@@ -56,7 +58,12 @@ pub struct EditorProof {
     name_at: ChunkSeq[u64],
     name_len: ChunkSeq[u64],
     start: ChunkSeq[u64],
-    body: ChunkSeq[u8]
+    body: ChunkSeq[u8],
+    // Whether the module reaches a function outside its own text (a prelude
+    // function): its entries start at FOREIGN_START, and there are no models.
+    foreign: bool,
+    // The end of the module's last function: the module ends at or after it.
+    last_end: u64
 }
 
 fn put_word(inout o: ChunkSeq[u8], v: u64) {
@@ -149,22 +156,22 @@ fn find_fn(in own: SourceFns, in name: Slice[u8]) -> u64 {
 pub fn editor_proof_words(in source: Str, in a: Ast, in ck: Ck) -> Option[EditorProof] {
     let own = source_fns(in a)?;
     let sorted = sorted_functions(in ck);
-    if own.fns.len() != sorted.len() {
-        return Option::None;
-    }
-    let mut words = ChunkSeq::new[u64]();
-    put_names(inout words, in ck.ctx.names);
-    put_types(inout words, in ck.ctx.types);
-    put_world(in ck.ctx.world, inout words);
     let mut view = EditorProof {
         models: ChunkSeq::new[u8](),
         names: ChunkSeq::new[u8](),
         name_at: ChunkSeq::new[u64](),
         name_len: ChunkSeq::new[u64](),
         start: ChunkSeq::new[u64](),
-        body: ChunkSeq::new[u8]()
+        body: ChunkSeq::new[u8](),
+        foreign: false,
+        last_end: 0
     };
+    let mut words = ChunkSeq::new[u64]();
+    put_names(inout words, in ck.ctx.names);
+    put_types(inout words, in ck.ctx.types);
+    put_world(in ck.ctx.world, inout words);
     words.push(sorted.len());
+    let mut found_own: u64 = 0;
     for i in 0..sorted.len() {
         let sig = match ck.fns.try_get(widen_u64(u32_at(in sorted, i))) {
             Option::Some(s) => s,
@@ -173,19 +180,36 @@ pub fn editor_proof_words(in source: Str, in a: Ast, in ck: Ck) -> Option[Editor
         let mut name = ChunkSeq::new[u8]();
         ck.ctx.names.write(sig.name, inout name);
         let found = find_fn(in own, in name.as_slice());
+        view.name_at.push(view.names.len());
+        view.name_len.push(name.len());
+        view.names.extend(in name.as_slice());
+        if found == own.fns.len() {
+            // A prelude function: placed past the module's text, with a body.
+            view.foreign = true;
+            view.start.push(FOREIGN_START);
+            view.body.push(1);
+            continue;
+        }
+        found_own = wrapping_add(found_own, 1);
         let f = own.fns.try_get(found)?;
         let flag = if f.body { 1 } else { 0 };
-        words.push(view.names.len());
+        words.push(view.name_at.try_get(i).unwrap_or(0));
         words.push(name.len());
         words.push(widen_u64(f.start));
         words.push(widen_u64(f.end));
         words.push(NO_DELTA);
         words.push(flag);
-        view.name_at.push(view.names.len());
-        view.name_len.push(name.len());
         view.start.push(widen_u64(f.start));
         view.body.push(wrapping_u8(flag));
-        view.names.extend(in name.as_slice());
+        if widen_u64(f.end) > view.last_end {
+            view.last_end = widen_u64(f.end);
+        }
+    }
+    if found_own != own.fns.len() {
+        return Option::None;
+    }
+    if view.foreign {
+        return Option::Some(view);
     }
     words.push(source.len());
     words.push(view.names.len());
