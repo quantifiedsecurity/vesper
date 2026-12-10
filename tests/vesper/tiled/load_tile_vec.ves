@@ -1,0 +1,80 @@
+// Converted from tests/tiled.rs (`load_tile_vec_and_disjoint_projections_match_across_backends`) by the extraction of `aspect maintenance convert-rust-tests`.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+tiled(16) copy struct ByteBatch {
+    hot bytes: u8,
+    cold note: u64,
+}
+
+tiled(8) copy struct Batch {
+    hot vals: u32,
+    hot weights: f64,
+    cold tag: u64,
+}
+
+fn fill_bytes(inout s: TiledSeq[ByteBatch], i: u8) {
+    if widen_u64(i) < 16 {
+        s.push(ByteBatch { bytes: wrapping_add(i, 1), note: widen_u64(i) });
+        fill_bytes(inout s, wrapping_add(i, 1));
+    } else {
+        ()
+    }
+}
+
+fn fill(inout s: TiledSeq[Batch], i: u32) {
+    if widen_u64(i) < 8 {
+        s.push(Batch {
+            vals: wrapping_add(i, 1),
+            weights: 1.5,
+            tag: wrapping_mul(widen_u64(i), 10),
+        });
+        fill(inout s, wrapping_add(i, 1));
+    } else {
+        ()
+    }
+}
+
+fn sum_bytes(in s.{bytes}: TiledSeq[ByteBatch], tile: u64) -> u64 eff [Isa[Baseline128]] {
+    let v: Vec[u8, 16] = s.load_tile_vec[Baseline128, @bytes](tile);
+    widen_u64(Vec::reduce_add(v))
+}
+
+fn sum_tile(in s.{vals}: TiledSeq[Batch], tile: u64) -> u64 eff [Isa[Avx2]] {
+    let v: Vec[u32, 8] = s.load_tile_vec[Avx2, vals](tile);
+    widen_u64(Vec::reduce_add(v))
+}
+
+fn sum_weights(in s.{weights}: TiledSeq[Batch], tile: u64) -> bool eff [Isa[Avx512]] {
+    let vf: Vec[f64, 8] = s.load_tile_vec[Avx512, weights](tile);
+    Vec::reduce_add(vf) == 12.0
+}
+
+fn main() -> u64 {
+    let mut bs: TiledSeq[ByteBatch] = TiledSeq::new[ByteBatch]();
+    fill_bytes(inout bs, 0);
+    let base = if Isa::supported[Baseline128]() {
+        sum_bytes(in bs, 0)
+    } else {
+        0
+    };
+    let mut s: TiledSeq[Batch] = TiledSeq::new[Batch]();
+    fill(inout s, 0);
+    let sum_i = if Isa::supported[Avx2]() {
+        sum_tile(in s, 0)
+    } else {
+        36
+    };
+    let ok_w = if Isa::supported[Avx512]() {
+        sum_weights(in s, 0)
+    } else {
+        true
+    };
+    if ok_w { wrapping_add(base, sum_i) } else { 0 }
+}
+
+test {
+    @test
+    fn load_tile_vec() -> bool {
+        main() == 172
+    }
+}
