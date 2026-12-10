@@ -72,7 +72,10 @@ use @vesper/exe-builder::object::{
     parked_text
 };
 use @vesper-std/env::{os_name, var_bytes};
-use @vesper/msvc::{MsvcTools, apply_library_environment, find_lld_link, find_msvc_if, has_lib_env};
+use @vesper/msvc::{
+    MsvcTools, apply_compile_environment, apply_library_environment, find_lld_link, find_msvc_if,
+    find_on_path, has_lib_env
+};
 use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_path, write_stderr,
@@ -181,6 +184,14 @@ const IMPORT_LIBRARY_SUFFIX: Str = ".lib";
 // as `native_windows::assemble` falls back to (cl.exe and MASM are not
 // found yet).
 const WINDOWS_C_COMPILER: Str = "clang";
+// The compiler a Windows package's C source falls back to when `clang` is
+// not on `PATH`: the installed Visual Studio's `cl.exe` (else the developer
+// shell's), and its flags for one object.
+const MSVC_COMPILER: Str = "cl";
+const CL_NOLOGO: Str = "/nologo";
+const CL_COMPILE: Str = "/c";
+const CL_OPTIMIZE: Str = "/O2";
+const CL_OBJECT_OUT: Str = "/Fo";
 const WINDOWS_TARGET_FLAG: Str = "--target=x86_64-pc-windows-msvc";
 const NO_TARGET_FLAG: Str = "";
 const MASM_SUFFIX: Str = ".asm";
@@ -578,6 +589,32 @@ fn package_object(
     run_package_assembler(sink command, in linker, in file, sink path)
 }
 
+// `package_object` of a C source with `cl.exe`: `cl /nologo /c /O2 /Fo<object> <file>`,
+// in the Visual Studio environment (`INCLUDE`, `LIB`, `PATH`) when `tools` was found
+// outside a developer shell.
+fn package_object_cl(
+    in compiler: Slice[u8],
+    in object: Slice[u8],
+    in file: Slice[u8],
+    index: u64,
+    in tools: MsvcTools,
+    apply_environment: bool
+) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let path = package_object_path(in object, index);
+    let mut command: ProcCommand = command_path(in compiler);
+    arg_bytes(inout command, in CL_NOLOGO.as_bytes());
+    arg_bytes(inout command, in CL_COMPILE.as_bytes());
+    arg_bytes(inout command, in CL_OPTIMIZE.as_bytes());
+    let mut out_flag = str_bytes(in CL_OBJECT_OUT);
+    out_flag.extend(in path.as_slice());
+    arg_bytes(inout command, in out_flag.as_slice());
+    arg_bytes(inout command, in file);
+    if apply_environment {
+        apply_compile_environment(inout command, in tools);
+    }
+    run_package_assembler(sink command, in compiler, in file, sink path)
+}
+
 // `<file>: MASM source (.asm) assembles only for Windows targets; ...`, the
 // answer of a package build for another target that names a `.asm` object.
 fn masm_refused(in file: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
@@ -788,6 +825,22 @@ fn link(
     }
 }
 
+// Whether `plan` names a C source.
+fn plan_has_c_source(in plan: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= plan.len() {
+            return false;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = wrapping_add(end, 1);
+        if starts_with(in line, in PLAN_OBJECT) && ends_with(in line, in C_SOURCE_SUFFIX) {
+            return true;
+        }
+    }
+}
+
 // Whether `plan` names a MASM `.asm` source that needs MSVC `tools.bin`.
 fn plan_has_masm(in plan: Slice[u8]) -> bool {
     let mut at: u64 = 0;
@@ -877,8 +930,25 @@ fn link_windows(
     // Outside a developer shell `LIB` is unset: borrow the installed Visual
     // Studio's library paths, and its `link.exe` when no linker was found.
     let lib_set = has_lib_env();
-    let need_msvc = windows_host && (!lib_set || program.len() == 0 || plan_has_masm(in plan));
+    // A C source goes to `clang`, or to `cl.exe` when `clang` is not on `PATH`.
+    let clang_name = str_bytes(in WINDOWS_C_COMPILER);
+    let clang = if windows_host && plan_has_c_source(in plan) {
+        find_on_path(in clang_name.as_slice(), true)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let c_without_clang = windows_host && plan_has_c_source(in plan) && clang.len() == 0;
+    let need_msvc = windows_host
+        && (!lib_set || program.len() == 0 || plan_has_masm(in plan) || c_without_clang);
     let tools = find_msvc_if(need_msvc);
+    let use_cl = c_without_clang && (tools.found || lib_set);
+    let cl_program = if tools.found {
+        let mut cl: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        cl.extend(in tools.cl.as_slice());
+        cl
+    } else {
+        str_bytes(in MSVC_COMPILER)
+    };
     if program.len() == 0 {
         if tools.found {
             program.extend(in tools.link.as_slice());
@@ -908,6 +978,15 @@ fn link_windows(
         let file = plan_line[file_at..plan_line.len()];
         let (status, made, ours) = if ends_with(in file, in MASM_SUFFIX) {
             masm_package_object(in object, in file, index, in tools)
+        } else if use_cl && ends_with(in file, in C_SOURCE_SUFFIX) {
+            package_object_cl(
+                in cl_program.as_slice(),
+                in object,
+                in file,
+                index,
+                in tools,
+                tools.found && !lib_set
+            )
         } else {
             let compiler = str_bytes(in WINDOWS_C_COMPILER);
             package_object(

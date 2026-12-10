@@ -9,7 +9,7 @@
 // SDK that has the static UCRT holds `ucrt` and `um`.
 use @vesper/driver::{
     msvc_install_path_len, msvc_lib_value, msvc_search_path, msvc_version_newer,
-    windows_lld_link_candidates_nul
+    windows_lld_link_candidates_nul, windows_tool_candidates_nul
 };
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{IoError, is_file_path};
@@ -43,18 +43,30 @@ const MSVC_LINK: Str = "\\link.exe";
 const KITS_LIB: Str = "\\Windows Kits\\10\\Lib";
 const UCRT_X64: Str = "\\ucrt\\x64";
 const UCRT_STATIC: Str = "\\libucrt.lib";
+// `cl.exe` beside `link.exe`, the toolset's headers, and the SDK's header
+// directories (the SDK's version directory is the one of its libraries).
+const MSVC_CL: Str = "\\cl.exe";
+const MSVC_INCLUDE_DIR: Str = "\\include";
+const KITS_INCLUDE: Str = "\\Windows Kits\\10\\Include";
+const SDK_INCLUDE_UCRT: Str = "\\ucrt";
+const SDK_INCLUDE_SHARED: Str = "\\shared";
+const SDK_INCLUDE_UM: Str = "\\um";
+const INCLUDE_SEPARATOR: Str = ";";
 // The environment variables a Visual Studio child needs.
+const INCLUDE_VARIABLE: Str = "INCLUDE";
 const LIB_VARIABLE: Str = "LIB";
 const PATH_VARIABLE: Str = "PATH";
 const NUL: u8 = 0;
 
-// What was found: the `link.exe` path, its directory (for `PATH`) and the
-// `LIB` value. `found` is false when no installation has them.
+// What was found: the `link.exe` and `cl.exe` paths, the directory of both
+// (for `PATH`), the `LIB` value and the `INCLUDE` value. `found` is false when no installation has them.
 pub struct MsvcTools {
     pub found: bool,
     pub link: ChunkSeq[u8],
+    pub cl: ChunkSeq[u8],
     pub bin: ChunkSeq[u8],
     pub lib: ChunkSeq[u8],
+    pub include: ChunkSeq[u8],
 }
 
 fn push_str(inout r#out: ChunkSeq[u8], in s: Str) {
@@ -135,6 +147,31 @@ fn installation(in program_files: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ff
     none
 }
 
+// `;` and the SDK header directory `sdk_dir` + `leaf`, appended to `out`.
+fn push_include(inout r#out: ChunkSeq[u8], in sdk_dir: Slice[u8], in leaf: Str) {
+    push_str(inout r#out, in INCLUDE_SEPARATOR);
+    r#out.extend(in sdk_dir);
+    push_str(inout r#out, in leaf);
+}
+
+// The `INCLUDE` value: the toolset's headers, then the `ucrt`, `shared` and
+// `um` headers of the SDK version `sdk`.
+fn include_value(
+    in program_files: Slice[u8],
+    in toolset: Slice[u8],
+    in sdk: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in toolset);
+    push_str(inout r#out, in MSVC_INCLUDE_DIR);
+    let kits = joined(in program_files, in KITS_INCLUDE, in "".as_bytes());
+    let sdk_dir = joined(in kits.as_slice(), in "\\", in sdk);
+    push_include(inout r#out, in sdk_dir.as_slice(), in SDK_INCLUDE_UCRT);
+    push_include(inout r#out, in sdk_dir.as_slice(), in SDK_INCLUDE_SHARED);
+    push_include(inout r#out, in sdk_dir.as_slice(), in SDK_INCLUDE_UM);
+    r#out
+}
+
 // The x64 `link.exe` and its environment from the newest installed
 // Visual Studio with the x64 C++ tools and a Windows 10 SDK, when `needed`
 // (else nothing is looked up and `found` is false).
@@ -142,8 +179,10 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
     let mut tools = MsvcTools {
         found: false,
         link: ChunkSeq::new[u8](),
+        cl: ChunkSeq::new[u8](),
         bin: ChunkSeq::new[u8](),
         lib: ChunkSeq::new[u8](),
+        include: ChunkSeq::new[u8](),
     };
     if !needed {
         return tools;
@@ -181,6 +220,13 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
     tools.link = joined(in tools.bin.as_slice(), in MSVC_LINK, in "".as_bytes());
     let sdk_dir = joined(in kits.as_slice(), in "\\", in sdk.as_slice());
     tools.lib = msvc_lib_value(in toolset.as_slice(), in sdk_dir.as_slice());
+    tools.cl = joined(in tools.bin.as_slice(), in MSVC_CL, in "".as_bytes());
+    tools
+        .include = include_value(
+            in program_files.as_slice(),
+            in toolset.as_slice(),
+            in sdk.as_slice()
+        );
     tools.found = true;
     tools
 }
@@ -189,12 +235,32 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
 // `Linker::find` tries before the Visual Studio installation. `windows_host`
 // picks how `PATH` splits (`;` on Windows, `:` elsewhere).
 pub fn find_lld_link(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    find_in_path_with(windows_host, in "lld-link".as_bytes(), true)
+}
+
+// The first `<name>` (then `<name>.exe`) file on `PATH`, or empty.
+pub fn find_on_path(
+    in name: Slice[u8],
+    windows_host: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    find_in_path_with(windows_host, in name, false)
+}
+
+fn find_in_path_with(
+    windows_host: bool,
+    in name: Slice[u8],
+    lld: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let path_env = match var_bytes(in PATH_VARIABLE) {
         Option::Some(v) => v,
         Option::None => ChunkSeq::new[u8](),
     };
-    let candidates = windows_lld_link_candidates_nul(in path_env.as_slice(), windows_host);
+    let candidates = if lld {
+        windows_lld_link_candidates_nul(in path_env.as_slice(), windows_host)
+    } else {
+        windows_tool_candidates_nul(in path_env.as_slice(), windows_host, in name)
+    };
     let all = candidates.as_slice();
     let mut start: u64 = 0;
     for i in 0..wrapping_add(all.len(), 1) {
@@ -237,4 +303,57 @@ pub fn apply_library_environment(
         Option::None => msvc_search_path(in tools.bin.as_slice(), false, in "".as_bytes()),
     };
     env_bytes(inout command, in PATH_VARIABLE, in search.as_slice());
+}
+
+// Give `command` the environment a `cl.exe` run needs: what
+// `apply_library_environment` sets, and `INCLUDE`.
+pub fn apply_compile_environment(
+    inout command: ProcCommand,
+    in tools: MsvcTools
+) eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    apply_library_environment(inout command, in tools);
+    env_bytes(inout command, in INCLUDE_VARIABLE, in tools.include.as_slice());
+}
+
+test {
+    fn same(in a: Slice[u8], in b: Str) -> bool {
+        let want = b.as_bytes();
+        if a.len() != want.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_include_value_lists_toolset_then_sdk_headers() -> bool {
+        let value = include_value(
+            in "C:\\Program Files (x86)".as_bytes(),
+            in "C:\\VS\\VC\\Tools\\MSVC\\14.4".as_bytes(),
+            in "10.0.22621.0".as_bytes()
+        );
+        same(
+            in value.as_slice(),
+            in "C:\\VS\\VC\\Tools\\MSVC\\14.4\\include;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.22621.0\\ucrt;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.22621.0\\shared;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.22621.0\\um"
+        )
+    }
+
+    fn test_tool_candidates_try_the_bare_name_then_exe() -> bool {
+        let cands = windows_tool_candidates_nul(
+            in "C:\\a;C:\\b".as_bytes(),
+            true,
+            in "clang".as_bytes()
+        );
+        let mut nul_count: u64 = 0;
+        for i in 0..cands.len() {
+            if cands.as_slice().try_get(i).unwrap_or(1) == 0 {
+                nul_count = wrapping_add(nul_count, 1);
+            }
+        }
+        // Two directories, two spellings: four candidates, three separators.
+        nul_count == 3
+    }
 }
