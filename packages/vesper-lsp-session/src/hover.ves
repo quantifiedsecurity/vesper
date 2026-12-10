@@ -1,0 +1,200 @@
+// `textDocument/hover` of the Rust-free session (#6625, slice 5): the
+// `hover` arm of `Session::request` with `hover_with_obligations`.
+//
+// The base answer is @vesper/lsp-features' `hover_answer` (navigation's
+// `hover`) over the Vesper checker's facts of the document: its expression
+// types and its function table. The obligations of the Lens view are added to
+// the text as `hover_with_obligations` does. A document the Vesper checker
+// rejects or declines is declined.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{editor_hover_of};
+use @vesper/lsp::{NO_TOKEN};
+use @vesper/lsp-features::{hover_session};
+use self::answer::{Answer, document_uri, find_document, invalid_params};
+use self::lens::{OBLIGATIONS_DECLINED, OBLIGATIONS_NONE, obligation_text, read_position};
+use self::publish::{Standing, analyze};
+use @vesper/serde::{Doc};
+use @vesper/lsp::commands::{get};
+
+const NO_DECLINE: u64 = 0;
+const RESULT_TAG: u8 = 82;
+const ERROR_TAG: u8 = 69;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE_ESCAPE: Str = "\\n\\n";
+const VALUE_KEY: Str = "\"value\":\"";
+const NULL_RESULT: Str = "null";
+// Errors of navigation the session answers as they are (no `data`): invalid
+// position and the internal errors. The resource error carries `data` in an
+// order the session writes differently, so it is declined.
+const ERROR_PARAMS: Str = "{\"code\":-32602,";
+const ERROR_INTERNAL: Str = "{\"code\":-32603,";
+const EMPTY_HOVER_HEAD: Str = "{\"contents\":{\"kind\":\"plaintext\",\"value\":";
+const EMPTY_HOVER_TAIL: Str = "}}";
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if p.len() > text.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if text.try_get(i) != p.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Appends the obligations `quoted` (a JSON string with its quotes) to the
+// hover value of `hover` (`{"contents":{"kind":..,"value":"..."},..}`) as
+// `{value}\n\n{obligations}`, or false when the value cannot be found.
+fn append_obligations(
+    in hover: Slice[u8],
+    in quoted: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let key = VALUE_KEY.as_bytes();
+    let mut at: u64 = 0;
+    let mut found = false;
+    while wrapping_add(at, key.len()) <= hover.len() {
+        if starts_with(in hover[at..hover.len()], in VALUE_KEY) {
+            found = true;
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    if !found {
+        return false;
+    }
+    let value_at = wrapping_add(at, key.len());
+    // The end of the value: the first quote that is not escaped.
+    let mut stop = value_at;
+    loop {
+        match hover.try_get(stop) {
+            Option::Some(b) => {
+                if b == BACKSLASH {
+                    stop = wrapping_add(stop, 2);
+                } else if b == QUOTE {
+                    break;
+                } else {
+                    stop = wrapping_add(stop, 1);
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    if quoted.len() < 2 {
+        return false;
+    }
+    result.extend(in hover[0..stop]);
+    result.extend(in NEWLINE_ESCAPE.as_bytes());
+    result.extend(in quoted[1..quoted.len()]);
+    result.extend(in hover[wrapping_add(stop, 1)..hover.len()]);
+    true
+}
+
+// `textDocument/hover`.
+pub fn hover_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let p = get(in doc, in body, params, in "position");
+    if p == NO_TOKEN {
+        return invalid_params(inout result, in "missing position".as_bytes());
+    }
+    let mut line: u64 = 0;
+    let mut character: u64 = 0;
+    if !read_position(in doc, in body, p, inout line, inout character, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let bytes = docs[found.text_at..text_end];
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let standing = analyze(in text.as_str(), inout count, inout fields);
+    // A rejected buffer's error carries the Lens view's obligations in its
+    // data (`hover_with_obligations`), read off `View::semantic`, which the
+    // session does not build: only a checked document is answered.
+    if standing != Standing::StChecked {
+        return Answer::AnsDeclined;
+    }
+    let mut code: u64 = NO_DECLINE;
+    let lowered = lower_source(in text.as_str());
+    let h = match editor_hover_of(in text.as_str(), lowered.ast, inout code) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut obligations = ChunkSeq::new[u8]();
+    let state = obligation_text(
+        in h.lens,
+        in uri.as_slice(),
+        in bytes,
+        line,
+        character,
+        inout obligations
+    );
+    if state == OBLIGATIONS_DECLINED {
+        return Answer::AnsDeclined;
+    }
+    let ctx = h.ctx;
+    let mut base = ChunkSeq::new[u8]();
+    let _ = hover_session(
+        sink text,
+        sink ctx,
+        in h.rows.fn_name,
+        in h.rows.fn_start,
+        in h.rows.fn_end,
+        in h.rows.fn_result,
+        in h.rows.fn_param_count,
+        in h.rows.param_start,
+        in h.rows.param_end,
+        in h.rows.param_name,
+        in h.rows.param_ty,
+        wrapping_u32(line),
+        wrapping_u32(character),
+        inout base
+    );
+    let answer = base.as_slice();
+    result.truncate(0);
+    if answer.try_get(0) == Option::Some(ERROR_TAG) {
+        let object = answer[1..answer.len()];
+        if starts_with(in object, in ERROR_PARAMS) || starts_with(in object, in ERROR_INTERNAL) {
+            result.extend(in object);
+            return Answer::AnsError;
+        }
+        return Answer::AnsDeclined;
+    }
+    if answer.try_get(0) != Option::Some(RESULT_TAG) {
+        return Answer::AnsDeclined;
+    }
+    let value = answer[1..answer.len()];
+    if state == OBLIGATIONS_NONE {
+        result.extend(in value);
+        return Answer::AnsResult;
+    }
+    if starts_with(in value, in NULL_RESULT) {
+        result.extend(in EMPTY_HOVER_HEAD.as_bytes());
+        result.extend(in obligations.as_slice());
+        result.extend(in EMPTY_HOVER_TAIL.as_bytes());
+        return Answer::AnsResult;
+    }
+    if !append_obligations(in value, in obligations.as_slice(), inout result) {
+        return Answer::AnsDeclined;
+    }
+    Answer::AnsResult
+}

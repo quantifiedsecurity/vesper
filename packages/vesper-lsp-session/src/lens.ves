@@ -34,6 +34,10 @@ const BYTE_MASK: u64 = 255;
 const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
 const NO_DECLINE: u64 = 0;
+const NULL_ROW: Str = "null";
+pub const OBLIGATIONS_NONE: u64 = 0;
+pub const OBLIGATIONS_TEXT: u64 = 1;
+pub const OBLIGATIONS_DECLINED: u64 = 2;
 
 // `View` statuses of the request layer's input (`view_setup`): the checker's
 // partial facts of a document with semantic errors (`View::semantic`), the
@@ -45,6 +49,8 @@ const VIEW_CHECKED: u64 = 5;
 // The kinds of request the request layer answers, and their row tags.
 const KIND_COMPLETION: u64 = 0;
 const KIND_INLAY: u64 = 1;
+const KIND_HOVER: u64 = 2;
+const ROW_HOVER: u8 = 72;
 const ROW_COMPLETION: u8 = 67;
 const ROW_INLAY: u8 = 73;
 
@@ -102,7 +108,7 @@ fn starts_with(in text: Slice[u8], at: u64, in prefix: Str) -> bool {
 
 // `position(value)`: the line and character of the position at `p`, or false
 // with the error Rust refuses with written to `result`.
-fn read_position(
+pub fn read_position(
     in doc: Doc,
     in body: Slice[u8],
     p: u64,
@@ -180,14 +186,19 @@ fn request_input(
     put_word(inout o, INDEX_MAX_TEXT_BYTES);
     put_word(inout o, uri.len());
     put_word(inout o, text.len());
-    // The completion positions, the hover positions (none), the inlay ranges.
+    // The completion positions, the hover positions, the inlay ranges.
     if kind == KIND_COMPLETION {
         put_word(inout o, 1);
         put_words(inout o, in positions);
     } else {
         put_word(inout o, 0);
     }
-    put_word(inout o, 0);
+    if kind == KIND_HOVER {
+        put_word(inout o, 1);
+        put_words(inout o, in positions);
+    } else {
+        put_word(inout o, 0);
+    }
     if kind == KIND_INLAY {
         put_word(inout o, 1);
         put_words(inout o, in positions);
@@ -443,4 +454,43 @@ pub fn inlay_result(
         return invalid_params(inout result, in "document URI is not open".as_bytes());
     }
     lens_answer(in uri.as_slice(), in docs, found, KIND_INLAY, in positions, inout result)
+}
+
+// The outstanding linear obligations at the hover position (`obligation_text`):
+// `OBLIGATIONS_NONE`, or `OBLIGATIONS_TEXT` with the text as the JSON string
+// the request layer writes (quotes included) in `text`, or
+// `OBLIGATIONS_DECLINED` when the layer's rows are not the expected ones. The
+// view is the checked one of `lens`.
+pub fn obligation_text(
+    in lens: EditorLens,
+    in uri: Slice[u8],
+    in bytes: Slice[u8],
+    line: u64,
+    character: u64,
+    inout text: ChunkSeq[u8]
+) -> u64 {
+    let mut positions = ChunkSeq::new[u64]();
+    positions.push(line);
+    positions.push(character);
+    let input = request_input(
+        in lens,
+        VIEW_CHECKED,
+        in bytes,
+        in uri,
+        in bytes,
+        KIND_HOVER,
+        in positions
+    );
+    let rows = lens_requests_bytes(in input.as_slice());
+    let dump = rows.as_slice();
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    if !row_span(in dump, ROW_HOVER, inout start, inout end) {
+        return OBLIGATIONS_DECLINED;
+    }
+    if wrapping_sub(end, start) == NULL_ROW.len() && starts_with(in dump, start, in NULL_ROW) {
+        return OBLIGATIONS_NONE;
+    }
+    text.extend(in dump[start..end]);
+    OBLIGATIONS_TEXT
 }

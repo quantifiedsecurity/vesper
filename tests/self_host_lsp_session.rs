@@ -1578,3 +1578,104 @@ fn code_actions_match_rust() {
 
 /// The least number of identical code action results the sweep must see.
 const MIN_ACTION_RESULTS: usize = 100;
+
+/// The most hover positions tried in one document.
+const MAX_HOVER_POSITIONS: usize = 60;
+
+/// Hover positions of `text`: the start and the middle of every word, the
+/// ends of lines, the end of the text and past it.
+fn hover_positions(text: &str) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut previous_word = false;
+    let mut word_start = 0;
+    for (i, c) in text.char_indices() {
+        let word = c.is_alphanumeric() || c == '_';
+        if word && !previous_word {
+            word_start = i;
+            out.push(lsp_position(text, i));
+        } else if word && i == word_start + c.len_utf8() {
+            out.push(lsp_position(text, i));
+        }
+        previous_word = word;
+    }
+    for (i, _) in text.match_indices('\n').step_by(7) {
+        out.push(lsp_position(text, i));
+    }
+    let stride = out.len().div_ceil(MAX_HOVER_POSITIONS).max(1);
+    let mut out: Vec<_> = out.into_iter().step_by(stride).collect();
+    out.push(lsp_position(text, text.len()));
+    out.push((text.matches('\n').count() as u64 + 3, 0));
+    out.push((0, 9_999));
+    out
+}
+
+/// The fewest hover answers (a hover or null) the sweep must compare.
+const MIN_HOVERS: usize = 400;
+
+/// `textDocument/hover` over the Lens documents, their mutations and bad
+/// parameters.
+#[test]
+fn hover_matches_rust() {
+    use serde_json::json;
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut hover = Sweep::default();
+    for (n, text) in lens_documents().iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let docs = [Open {
+            uri,
+            version: 1 + (n as i64 % 9),
+            text,
+        }];
+        for (line, character) in hover_positions(text) {
+            hover.compare(
+                json!({}),
+                0,
+                &docs,
+                "textDocument/hover",
+                json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
+            );
+        }
+    }
+    let text = "fn id(x: u64) -> u64 { x }\nfn main() -> u64 { id(1) }\n";
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text,
+    }];
+    let doc = json!({"uri":"file:///a.ves"});
+    let at = |l: serde_json::Value, c: serde_json::Value| json!({"textDocument":doc,"position":{"line":l,"character":c}});
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":{"uri":"file:///other.ves"},"position":{"line":0,"character":0}}),
+        json!({"textDocument":doc}),
+        json!({"textDocument":doc,"position":1}),
+        json!({"textDocument":doc,"position":{"line":0}}),
+        json!({"textDocument":doc,"position":{"character":0}}),
+        at(json!(-1), json!(0)),
+        at(json!(0), json!("x")),
+        at(json!(4294967296u64), json!(0)),
+        at(json!(0), json!(3)),
+        at(json!(0), json!(6)),
+        at(json!(0), json!(8)),
+        at(json!(0), json!(16)),
+        at(json!(1), json!(4)),
+        at(json!(1), json!(20)),
+        at(json!(2), json!(0)),
+        at(json!(9), json!(0)),
+    ] {
+        hover.compare(json!({}), 0, &docs, "textDocument/hover", params);
+    }
+    hover.report("hover");
+    assert!(
+        hover.results >= MIN_HOVERS,
+        "only {} hover results",
+        hover.results
+    );
+}
