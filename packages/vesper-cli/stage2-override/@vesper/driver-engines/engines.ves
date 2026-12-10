@@ -552,21 +552,34 @@ fn replace_lint_file(
     name.push(DASH);
     push_decimal(inout name, 0);
     let staged = join(in dir.as_slice(), in name.as_slice(), windows);
-    let created: Result[Unit, ChunkSeq[u8]] = handle Fail[IoError] in {
-        create_staged(in staged.as_slice(), in candidate, original.id.perm);
-        Result::Ok(())
-    } with {
-        return v => v,
-        raise(error, _) => Result::Err(error_text(error)),
-    };
-    let _ = created?;
-    let published = publish_lint_file(in path, in staged.as_slice(), in original);
-    match published {
+    // The planner gives no lane to a handler's `Result[Unit, ChunkSeq]` value:
+    // the handlers below return the error text, empty when nothing failed.
+    let staging = stage_lint_file(in staged.as_slice(), in candidate, original.id.perm);
+    if staging.len() != 0 {
+        return Result::Err(staging);
+    }
+    match publish_lint_file(in path, in staged.as_slice(), in original) {
         Result::Ok(_) => Result::Ok(()),
         Result::Err(message) => {
             remove_staged(in staged.as_slice());
             Result::Err(message)
         },
+    }
+}
+
+// Creates the staged copy `staged` of the candidate with the source's
+// permissions: the error text, empty when it was created.
+fn stage_lint_file(
+    in staged: Slice[u8],
+    in candidate: Slice[u8],
+    perm: u32
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_staged(in staged, in candidate, perm);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(error, _) => error_text(error),
     }
 }
 
@@ -584,13 +597,22 @@ fn publish_lint_file(
             in "source changed while lint was validating; original path left untouched"
         ));
     }
+    let renaming = rename_lint_file(in staged, in path);
+    if renaming.len() != 0 {
+        return Result::Err(renaming);
+    }
+    Result::Ok(())
+}
+
+// Renames the staged file over `path`: the error text, empty when it was
+// renamed.
+fn rename_lint_file(in staged: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         rename_path(in staged, in path);
-        let success: Result[Unit, ChunkSeq[u8]] = Result::Ok(());
-        success
+        ChunkSeq::new[u8]()
     } with {
         return v => v,
-        raise(error, _) => Result::Err(error_text(error)),
+        raise(error, _) => error_text(error),
     }
 }
 
