@@ -25,6 +25,10 @@ pub const SEED: &str = "bootstrap/stage2-seed/stage2.wasm";
 const LFS_POINTER: &[u8] = b"version https://git-lfs";
 /// The package Stage 2 is built from, relative to the repository.
 pub const STAGE2_PACKAGE: &str = "packages/vesper-stage2";
+
+/// The `wasmtime` CLI version `tools/bazel/wasmtime.bzl` pins (`wasmtime = "51"`
+/// in Cargo.toml); the gate refuses any other hermetic or `WASMTIME_BIN` CLI.
+pub const PINNED_WASMTIME_VERSION: &str = "51.0.1";
 /// Wasmtime fuel of a run that sets none.
 const DEFAULT_FUEL: u64 = 200_000_000;
 /// The stack of the thread a Stage 2 build runs on.
@@ -324,8 +328,8 @@ pub fn run_stage2_wasmtime_cli(
     );
     if std::env::var_os("TEST_SRCDIR").is_some() || std::env::var_os("WASMTIME_BIN").is_some() {
         assert!(
-            ver_str.contains("50.0.1"),
-            "expected pinned wasmtime 50.0.1 CLI, got: {ver_str}"
+            ver_str.contains(PINNED_WASMTIME_VERSION),
+            "expected pinned wasmtime {PINNED_WASMTIME_VERSION} CLI, got: {ver_str}"
         );
     }
 

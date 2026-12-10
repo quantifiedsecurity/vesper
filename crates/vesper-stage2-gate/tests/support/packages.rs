@@ -701,6 +701,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`@vesper/cranelift`'s builder API in Vesper (SH7 slice 6, #2216), not yet used by Stage 2: its JIT differential is crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs `cranelift_native_builds_the_same_functions`, its CLIF words and edit-script differentials (SH7 step 4, #6825) are `cranelift_native_writes_the_same_clif_words`, `cranelift_native_applies_the_same_clif_edits` and `cranelift_native_outlines_the_same_cold_regions` there, and Stage 2 builds it once the port builder drops the Cranelift component",
     ),
     (
+        "vesper-backend-checks-input",
+        "`@vesper/backend-checks`'s CLIF input written from SH7's tables (#6829, part of #6828), not yet used by Stage 2: it depends on `@vesper/cranelift-native` above, and its differentials against Cranelift's opcodes and `backend_checks_input::clif` are in crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs",
+    ),
+    (
         "vesper-exe-builder",
         "`vesper build`'s object for a package's `main` as one program: Stage 2 builds it into //:vesper-exe-builder.wasm (tools/bazel/stage2_port_builder.bzl), composed with the Cranelift component; crates/vesper-port-harness/tests/stage2_executable.rs links its objects and compares them and the executables with the Rust CLI's (#2752)",
     ),
