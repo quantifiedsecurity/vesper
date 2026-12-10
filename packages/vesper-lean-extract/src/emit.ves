@@ -39,6 +39,9 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 pub const LOOP_REFUSAL: Str = "Lean extraction requires a pure CFG for iterative control flow and a tail expression for returns";
 const GENERATOR_EXHAUST_SUFFIX: Str = "::$generator_exhaust";
 const IDLE_ASSERTION_ERROR: Str = "generator continuation is not idle";
+const GENERATOR_NEXT_SUFFIX: Str = "::next";
+// The two words a generator `next` returns: the item and the frame.
+const NEXT_RESULT_WORDS: u64 = 2;
 const MONAD_BINDERS: u64 = 2;
 const EFFECT_CLASS_PREFIX: Str = "Effect_";
 const SYNC_AND_CALL_STATEMENTS: u64 = 2;
@@ -2336,6 +2339,45 @@ fn idle_assertion(in builder: B, in types: Types, in func: Fun, arms: u64) -> bo
     true
 }
 
+fn name_ends_with(in builder: B, name: u32, in suffix: Slice[u8]) -> bool {
+    let size = builder.names.size(name);
+    if size < suffix.len() {
+        return false;
+    }
+    let start = wrapping_sub(size, suffix.len());
+    for i in 0..suffix.len() {
+        if builder.names.byte(name, add(start, i)) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// A generated `next` of a lowered generator keeps its owned values and locals
+// in `Option` frame slots and takes each with a `match` that has only the
+// `Some` arm: the lowering fills the slot before every poll that reads it, so
+// the `None` case never runs. Lean needs the case written; the arm answers it
+// as an exhausted poll (no item, the frame unchanged), which no encoded frame
+// reaches. A match whose only pattern is a constructor of an enum with other
+// variants and that is in such a `next` gets the arm.
+fn slot_take_gap(inout builder: B, in env: X, in emitter: S, arms: u64, pattern_at: u64) -> bool {
+    if arms != 1 || inout_count(in emitter.func) != 1 {
+        return false;
+    }
+    if !name_ends_with(in builder, emitter.func.row.name, in GENERATOR_NEXT_SUFFIX.as_bytes()) {
+        return false;
+    }
+    if env.program.op(pattern_at) != Pat::Constructor {
+        return false;
+    }
+    let ctor = lookup_constructor(
+        inout builder,
+        in env.world,
+        n32(env.program.op(add(pattern_at, 3)))
+    );
+    ctor != NONE64 && adt_of(in env.world, ctor).vn > 1
+}
+
 // The terminator of block `block_index` (its `pure` result).
 fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block_index: u64) {
     let block = emitter.func.block(in env.program, block_index);
@@ -2364,14 +2406,13 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
     } else if block.term == Term::Match {
         let arm_count = env.program.op(inc(term_at));
         let failure_arm = idle_assertion(in builder, in types, in emitter.func, arm_count);
+        let gap_arm = slot_take_gap(inout builder, in env, in emitter, arm_count, add(term_at, 2));
+        let mut written_arms = arm_count;
+        if failure_arm || gap_arm {
+            written_arms = inc(arm_count);
+        }
         builder.w(T_MATCH);
-        builder.w(
-            if failure_arm {
-                inc(arm_count)
-            } else {
-                arm_count
-            }
-        );
+        builder.w(written_arms);
         value(inout builder, env.program.op(term_at));
         let mut pattern_at = add(term_at, 2);
         for m in 0..arm_count {
@@ -2396,6 +2437,19 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
             builder.w(T_STRING);
             let message = builder.intern(in IDLE_ASSERTION_ERROR);
             builder.sym(message);
+        }
+        if gap_arm {
+            builder.w(P_WILD);
+            pure_app(inout builder);
+            builder.w(T_TUPLE);
+            builder.w(NEXT_RESULT_WORDS);
+            builder.global2(in "Option", in "none");
+            for j in 0..emitter.func.params.len() {
+                let param_row = emitter.func.param(j);
+                if param_row.pass == TyPass::Inout {
+                    builder.sref(param_row.name);
+                }
+            }
         }
     } else {
         builder.fail(in "unreachable control flow has no pure Lean value");

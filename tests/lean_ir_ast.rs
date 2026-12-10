@@ -64,44 +64,6 @@ fn check_lean(rendered: &str) -> Option<String> {
 }
 
 #[test]
-fn linear_generator_corresponds_for_arbitrary_effect_handlers() {
-    let source_semantics =
-        include_str!("../lean/GeneratorSource.lean").replace("import GeneratorPollTrace\n", "");
-    let verify = |source: &str, extra_proofs: &str| {
-        let parsed = parser::parse(source);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let checked = check::check(&parsed.module);
-        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-        let rendered = lean::extract(&checked.world).unwrap();
-        let owned_input = serde_json::to_string(source).unwrap();
-        let proof = format!(
-            "import Lean\n{rendered}\n{}\n{source_semantics}\n{}\n\
-             namespace Vesper.OwnedEffectProof\ndef ownedInput : String := {owned_input}\n\
-             end Vesper.OwnedEffectProof\n{}\n{extra_proofs}",
-            include_str!("../lean/GeneratorPollTrace.lean"),
-            include_str!("../lean/GeneratorEffectTrace.lean"),
-            include_str!("fixtures/lean_extract/owned_effect_trace.proofs.lean"),
-        );
-        check_lean(&proof);
-    };
-    verify(
-        include_str!("fixtures/lean_extract/owned_effect_trace.ves"),
-        include_str!("fixtures/lean_extract/owned_effect_abort.proofs.lean"),
-    );
-    verify(
-        include_str!("fixtures/lean_extract/owned_effect_nested.ves"),
-        "",
-    );
-    verify(
-        include_str!("fixtures/lean_extract/owned_effect_branch.ves"),
-        "",
-    );
-    if let Some(path) = std::env::var_os("VESPER_GENERATOR_TICKET_SOURCE") {
-        verify(&fs::read_to_string(path).unwrap(), "");
-    }
-}
-
-#[test]
 fn generator_slots_and_resumption_state_survive_extraction() {
     agrees(
         r#"

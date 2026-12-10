@@ -11,13 +11,13 @@ private def handled (measure check : UInt64 → Except E UInt64)
   ((«_generator_frame_observed::next» frame (fun f => set f) : Handler E _).run).run frame
 
 theorem abort_measure (check : UInt64 → Except E UInt64) (error : E) (t : Ticket) :
-    handled (fun _ => .error error) check (observed t) = (.error error, encode .idle) := rfl
+    handled (fun _ => .error error) check (observed t) = (.error error, idleFrame) := rfl
 
 theorem abort_check (measured : UInt64) (error : E) (t : Ticket) :
     handled (fun _ => .ok measured) (fun _ => .error error) (observed t) =
-      (.error error, encode .idle) := rfl
+      (.error error, idleFrame) := rfl
 
 theorem repoll_after_abort (measure check : UInt64 → Except E UInt64) :
-    handled measure check (encode .idle) = (.ok (none, encode .idle), encode .idle) := rfl
+    handled measure check idleFrame = (.ok (none, idleFrame), idleFrame) := rfl
 
 end Vesper.OwnedEffectProof

@@ -2784,6 +2784,10 @@ const LEAN_GENERATOR_ANSWERS: &[&str] = &[
     "generator_residual_helper",
     "generator_saturating_casts",
     "generator_try",
+    "linear_generator",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
 ];
 
 /// The answers whose generator takes an effectful callback: the module models
@@ -2795,14 +2799,9 @@ const LEAN_CALLBACK_ANSWERS: &[&str] =
 /// What marks that first-order model in the Lean the extraction writes.
 const LEAN_CALLBACK_MODEL: &str = "Effect_Generator_Invoke_readings";
 
-/// The fixtures with generators it still declines: linear generators whose
-/// frames hold owned captures.
-const LEAN_GENERATOR_DECLINES: &[&str] = &[
-    "linear_generator",
-    "owned_effect_branch",
-    "owned_effect_nested",
-    "owned_effect_trace",
-];
+/// The fixtures with generators it still declines: none since the linear
+/// generator's by-value `for` checks (#6554).
+const LEAN_GENERATOR_DECLINES: &[&str] = &[];
 
 /// Valid variants of the callback fixtures that the first-order model does not
 /// cover (label, fixture, text to replace, replacement): a callback held in a
