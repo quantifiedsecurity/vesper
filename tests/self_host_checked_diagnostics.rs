@@ -8032,13 +8032,205 @@ fn first_left(in v: Slice[Pair]) -> u64 eff [Fail[RuntimeError]] {
 "##,
         false,
     ),
+    (
+        r##"// `?` whose operand leaves its payload or error open: Rust annotates it
+// (`let $try_valueK: Result[default(T), E] = e`, E the function's error) before
+// the match. The Rust-free chain declined every such `?` (reason `early-try`).
+struct Failure {
+    code: u64,
+}
+
+fn open_error(n: u64) -> Result[u64, u64] {
+    let a = Result::Ok(n)?;
+    Result::Ok(a)
+}
+
+fn literal_err() -> Result[u64, u64] {
+    Result::Err(3)?;
+    Result::Ok(1)
+}
+
+fn failing() -> Result[u64, Failure] {
+    Result::Err(Failure { code: 7 })?;
+    Result::Ok(2)
+}
+
+fn pair(n: u64) -> Result[(u64, bool), u64] {
+    let p = Result::Ok((n, true))?;
+    Result::Ok(p)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// An annotated `?` next to type errors: Rust's rows are those of the
+// rewritten module.
+fn open_error(n: u64) -> Result[u64, u64] {
+    let a = Result::Ok(n)?;
+    let b: bool = a;
+    Result::Ok(a)
+}
+
+fn narrow(n: u64) -> Result[u8, u64] {
+    let a = Result::Ok(n)?;
+    Result::Ok(a)
+}
+"##,
+        false,
+    ),
+    (
+        r##"// A literal payload takes its type from later uses in Rust (`u8` here, not
+// the default `i64`): the chain declines it rather than guess.
+fn literal() -> Result[u8, u64] {
+    let a = Result::Ok(5)?;
+    Result::Ok(a)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// `?` in a region block: the rewrite's `return` is E0213.
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn arena_sum(in v: Slice[u64]) -> Result[u64, u64] {
+    region arena(4096) {
+        let a = first(in v)?;
+        Result::Ok(a)
+    }
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` in a handled body whose handler does not take the error: it returns from the function.
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn guarded(in v: Slice[u64]) -> Result[u64, u64] {
+    handle Fail[bool] in {
+        let a = first(in v)?;
+        Result::Ok(a)
+    } with {
+        return value => value,
+        raise(error, resume) => Result::Err(2),
+    }
+}
+"##,
+        true,
+    ),
+    (
+        r##"// `?` in a handler clause: E0213 (and E0404 for the captured slice).
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn guarded(in v: Slice[u64]) -> Result[u64, u64] {
+    handle Fail[bool] in {
+        Result::Ok(3)
+    } with {
+        return value => value,
+        raise(error, resume) => {
+            let a = first(in v)?;
+            Result::Ok(a)
+        },
+    }
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` while an owned linear binding is live: the rewrite's `return` leaves
+// it unconsumed (E0302).
+linear struct Token {
+    id: u64,
+}
+
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn holds(in v: Slice[u64]) -> Result[u64, u64] {
+    let t = Token { id: 1 };
+    let a = first(in v)?;
+    let Token { id } = t;
+    Result::Ok(wrapping_add(a, id))
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` in a closure with a declared result: the rewrite's `return` leaves the
+// closure, not the function.
+fn first(n: u64) -> Result[u64, u64] {
+    if n == 0 { Result::Err(1) } else { Result::Ok(n) }
+}
+
+fn apply(f: fn(u64) -> Result[u64, u64], n: u64) -> Result[u64, u64] {
+    f(n)
+}
+
+fn run(in v: Slice[u64], n: u64) -> Result[u64, u64] {
+    let f = |k: u64| -> Result[u64, u64] {
+        let a = first(k)?;
+        Result::Ok(a)
+    };
+    let g = apply(|m: u64| -> Result[u64, u64] {
+        let a = first(m)?;
+        Result::Ok(wrapping_add(a, n))
+    }, 3);
+    f(n)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// `?` in a closure whose result is inferred, and a closure `?` with a type
+// error: Rust's rows.
+fn first(n: u64) -> Result[u64, u64] {
+    if n == 0 { Result::Err(1) } else { Result::Ok(n) }
+}
+
+fn infer(n: u64) -> Result[u64, u64] {
+    let g = |k: u64| {
+        let a = first(k)?;
+        Result::Ok(a)
+    };
+    g(n)
+}
+
+fn wrong(n: u64) -> Result[u64, u64] {
+    let h = |k: u64| -> Result[u64, u64] {
+        let a = first(k)?;
+        let b: bool = a;
+        Result::Ok(a)
+    };
+    h(n)
+}
+"##,
+        false,
+    ),
 ];
 
 /// How many of `TRY_SOURCES` the chain must certify.
-const MIN_TRY_CERTIFIED: usize = 3;
+const MIN_TRY_CERTIFIED: usize = 7;
 
 /// How many of `TRY_SOURCES` answer with Rust's exact rows.
-const MIN_TRY_MATCHED: usize = 2;
+const MIN_TRY_MATCHED: usize = 5;
 
 #[test]
 fn early_returning_question_marks_match_rust_or_decline() {
@@ -8063,7 +8255,7 @@ fn early_returning_question_marks_match_rust_or_decline() {
         } else {
             assert!(
                 matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
-                "{name}: {answer:?} for {source}"
+                "{name}: {answer:?} vs Rust {rows:?} for {source}"
             );
         }
     }

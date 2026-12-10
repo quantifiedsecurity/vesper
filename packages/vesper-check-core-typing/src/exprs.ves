@@ -628,11 +628,12 @@ pub struct Ck {
     view_base_start: u64,
     view_base_end: u64,
     // Set when a `?` on `Result` returns the error early but its rewrite is
-    // not ported (`EarlyTry::Result` with an annotation, or one that is not
-    // clean): Rust rewrites the module to a match and checks that again.
+    // not ported (one that is not clean, or whose annotation holds a function
+    // or row type): Rust rewrites the module to a match and checks that again.
     early_try: bool,
     // The spans and kinds (start, end, `EARLY_OPTION` or `EARLY_RESULT`) of
-    // each `?` that returns early (`EarlyTry`): Rust rewrites the module to a
+    // each `?` that returns early (`EarlyTry`), each followed by the length and
+    // the words of its annotation (`record_try`): Rust rewrites the module to a
     // match and checks that again (`@vesper/ast::try_option`).
     option_tries: ChunkSeq[u64],
     // The spans (start, end) of each struct update (`C { a: 1, ..base }`):
@@ -5093,6 +5094,48 @@ fn latent_label(inout ck: Ck, in origin: ChunkSeq[u8], effect: u32) -> u32 {
 const EARLY_OPTION: u64 = 0;
 const EARLY_RESULT: u64 = 1;
 
+// The type words of an annotation (`@vesper/ast::try_option`'s `ANN_*`): a
+// named type (tag, its name as text words, its argument count, the arguments),
+// a tuple (tag, count, items) or an open type. False when `ty` holds another
+// kind, which the rewrite cannot build.
+const ANN_NAMED: u64 = 1;
+const ANN_TUPLE: u64 = 2;
+const ANN_INFER: u64 = 5;
+
+fn put_annotation(in ck: Ck, ty: u32, inout words: ChunkSeq[u64]) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Infer {
+        words.push(ANN_INFER);
+        return true;
+    }
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    if node.kind == TyKind::Named {
+        words.push(ANN_NAMED);
+        ck.ctx.names.put_words(node.name, inout words);
+    } else {
+        words.push(ANN_TUPLE);
+    }
+    words.push(widen_u64(node.n));
+    for i in 0..w(node.n) {
+        if !put_annotation(in ck, ck.ctx.types.arg(ty, i), inout words) {
+            return false;
+        }
+    }
+    true
+}
+
+// Records the `?` of `ex` for the rewrite: its span, its kind, the words of
+// its annotation (none, or a type) and then those words.
+fn record_try(inout ck: Ck, ex: Ex, kind: u64, in annotation: ChunkSeq[u64]) {
+    ck.option_tries.push(ex.start);
+    ck.option_tries.push(ex.end);
+    ck.option_tries.push(kind);
+    ck.option_tries.push(annotation.len());
+    ck.option_tries.extend(in annotation.as_slice());
+}
+
 // `e?` unwraps `Result[T, E]`, dispatching the error through a compatible
 // `Fail[E]` capability or an early return. `Option[T]` uses `try_option`.
 fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
@@ -5159,25 +5202,40 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         && ret_err != NONE32
         && compatible(in ck.ctx.types, known, ret_err, error_ty);
     if returns_error {
-        if ck.no_return != 0 {
-            ck.early_try = true;
-            ck.skip = true;
-            return hole;
-        }
         // Rust annotates the operand (`let $try_value: Result[..] = e`) when
-        // its payload or error is still open; that rewrite is not ported, nor
-        // is one that adds rows core typing does not compute (see
-        // `option_try_rewrite_is_clean`).
+        // its payload or error is still open (`annotation_wanted`). A rewrite
+        // that adds rows core typing does not compute is not ported (see
+        // `option_try_rewrite_is_clean`), nor is an annotation core typing
+        // cannot hand on (a function or row type inside it).
         let error_open = error_ty == hole || ck.ctx.types.kind(error_ty) == TyKind::Lit;
-        if ok == hole
-            || (ret_err != hole && error_open)
-            || !option_try_rewrite_is_clean(inout ck, ret_ty)
-        {
+        let annotation_wanted = ok == hole || (ret_err != hole && error_open);
+        if !option_try_rewrite_is_clean(inout ck, ret_ty) {
             ck.early_try = true;
+        } else if annotation_wanted {
+            // `Result[default_type(ok or Unit), the function's error]`.
+            let payload = if ok == hole { ck.ctx.types.unit } else { ok };
+            let defaulted = default_type(inout ck.ctx.types, payload);
+            // A payload still holding an integer literal takes its type from
+            // later uses in Rust (`let a = Ok(5)?; takes_u8(a)` annotates u8):
+            // not ported.
+            let payload = if defaulted == payload {
+                defaulted
+            } else {
+                hole
+            };
+            let mut args = ChunkSeq::new[u32]();
+            args.push(payload);
+            args.push(ret_err);
+            let annotated = ck.ctx.types.named(result_sym, in args);
+            let mut words = ChunkSeq::new[u64]();
+            if payload != hole && put_annotation(in ck, annotated, inout words) {
+                record_try(inout ck, ex, EARLY_RESULT, in words);
+            } else {
+                ck.early_try = true;
+            }
         } else {
-            ck.option_tries.push(ex.start);
-            ck.option_tries.push(ex.end);
-            ck.option_tries.push(EARLY_RESULT);
+            let none = ChunkSeq::new[u64]();
+            record_try(inout ck, ex, EARLY_RESULT, in none);
         }
         if error_ty == hole && ret_err != hole {
             let mut args = ChunkSeq::new[u32]();
@@ -5233,43 +5291,26 @@ fn try_option(inout ck: Ck, ex: Ex, payload: u32) -> u32 {
         ck.skip = true;
         return hole;
     }
-    ck.option_tries.push(ex.start);
-    ck.option_tries.push(ex.end);
-    ck.option_tries.push(EARLY_OPTION);
+    let none = ChunkSeq::new[u64]();
+    record_try(inout ck, ex, EARLY_OPTION, in none);
     payload
 }
 
-// Whether the `return None` Rust's rewrite of this `?` (`try_option::desugar`,
-// checked again as ordinary code) adds no diagnostic this port does not
-// compute: the result is declared (an inferred one joins every return), no
-// clause, region, handled body or closure sits between the `?` and its
-// function (E0213, E0402, the closure's own result), no `inout` argument loan
-// is open (E0402 'return' crosses an active inout argument loan), and no
-// owned linear binding is live (E0302: it must be consumed on every
-// returning path).
+// Whether the `return` Rust's rewrite of this `?` (`try_option::desugar`,
+// checked again as ordinary code) adds no diagnostic the chain does not
+// compute on the rewritten module: the result is declared (an inferred one
+// joins every return), and no `inout` argument loan is open (E0402 'return'
+// crosses an active inout argument loan, which the chain misses). Handlers,
+// regions, clauses, closures with a declared result and live linear bindings
+// are fine: the second round reports E0213, E0302 and the rest as it does for
+// a handwritten `return`.
 fn option_try_rewrite_is_clean(inout ck: Ck, result: u32) -> bool {
     let hole = ck.ctx.types.infer;
     if result == hole || result == NONE32 {
         return false;
     }
-    if ck.no_return != 0 || ck.handlers != 0 || ck.frames.len() != 0 || ck.inout_loans != 0 {
+    if ck.inout_loans != 0 {
         return false;
-    }
-    let barrier = match ck.barriers.try_get(wrapping_sub(ck.barriers.len(), 1)) {
-        Option::Some(kind) => kind,
-        Option::None => BARRIER_FUNCTION,
-    };
-    if barrier != BARRIER_FUNCTION {
-        return false;
-    }
-    for i in 0..ck.env.len() {
-        let local = binding(in ck, n32(i));
-        if local.pass != P_IN
-            && local.pass != P_INOUT
-            && mode(inout ck, local.ty) == TyMode::Linear
-        {
-            return false;
-        }
     }
     true
 }

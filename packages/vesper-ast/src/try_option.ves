@@ -20,8 +20,8 @@
 
 use self::{
     Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ListRef, PatNode,
-    StmtNode, TraitNode, TypeNode, ast_clone_in_heap, expr_at, list_at, list_len, none, EX_NAME,
-    PAT_CONSTRUCTOR
+    StmtNode, TraitNode, TypeNode, TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at, list_at,
+    list_len, none, EX_NAME, PAT_CONSTRUCTOR
 };
 use self::lower::{push_decimal};
 use @vesper-std/arena::{idx_from_raw};
@@ -66,8 +66,21 @@ const SINK_PASS: u8 = 2;
 // A span `fresh` hands out is one byte wide, and the next starts a byte later.
 const FRESH_STRIDE: u64 = 2;
 const FRESH_WIDTH: u64 = 1;
-// The words of one recorded `?`: the span's start and end, and its kind.
-pub const TRY_WORDS: u64 = 3;
+// The words of one recorded `?` before its annotation: the span's start and
+// end, its kind, and the length of the annotation words that follow (none, or
+// the `Result[..]` type of `let $try_valueK: Result[..] = e`).
+pub const TRY_WORDS: u64 = 4;
+const TRY_KIND_WORD: u64 = 2;
+const TRY_ANNOTATION_LEN_WORD: u64 = 3;
+// The tags of an annotation's type words: a named type (its name as text words,
+// its argument count, the arguments), a tuple (count, items) or an open type.
+const ANN_NAMED: u64 = 1;
+const ANN_TUPLE: u64 = 2;
+const ANN_INFER: u64 = 5;
+const TEXT_WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const TRY_VALUE_PREFIX: Str = "$try_value";
 // The kinds of recorded `?` (the third word): the operand's type.
 pub const TRY_OPTION: u64 = 0;
 pub const TRY_RESULT: u64 = 1;
@@ -109,16 +122,23 @@ struct Rewrite {
     field: u32
 }
 
-// The kind recorded for the `?` spanning `start..end`, `NO_TRY` if none.
+// The offset of the `?` spanning `start..end` in `r.tries`, `NO_TRY` if none.
 fn registered(in r: Rewrite, start: u32, end: u32) -> u64 {
-    let n = r.tries.len() / TRY_WORDS;
-    for i in 0..n {
-        let at = wrapping_mul(i, TRY_WORDS);
+    let mut at: u64 = 0;
+    let total = r.tries.len();
+    loop {
+        if at >= total {
+            break;
+        }
         if u64_at(in r.tries, at) == widen_u64(start)
             && u64_at(in r.tries, wrapping_add(at, 1)) == widen_u64(end)
         {
-            return u64_at(in r.tries, wrapping_add(at, 2));
+            return at;
         }
+        at = wrapping_add(
+            wrapping_add(at, TRY_WORDS),
+            u64_at(in r.tries, wrapping_add(at, TRY_ANNOTATION_LEN_WORD))
+        );
     }
     NO_TRY
 }
@@ -270,8 +290,97 @@ fn alloc_sink_arg(inout r: Rewrite, value: u32) -> u32 {
     a.raw()
 }
 
-// The match that replaces the `?` at `id`, of kind `try_kind`.
-fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode, try_kind: u64) {
+fn alloc_type(inout r: Rewrite, kind: u8, a: u32, b: u32) -> u32 {
+    let i = r.ast.types.alloc(TypeNode { kind: kind, a: a, b: b, c: 0, d: 0 });
+    i.raw()
+}
+
+// The type whose words start at `at` in `r.tries` (`ANN_*`); `at` is left past
+// them.
+fn read_type(inout r: Rewrite, inout at: u64) -> u32 {
+    let tag = u64_at(in r.tries, at);
+    at = wrapping_add(at, 1);
+    if tag == ANN_INFER {
+        return alloc_type(inout r, TYPE_INFER, 0, 0);
+    }
+    let mut name: u32 = 0;
+    if tag == ANN_NAMED {
+        let len = u64_at(in r.tries, at);
+        at = wrapping_add(at, 1);
+        let mut text = String::new();
+        for i in 0..len {
+            let word = u64_at(in r.tries, wrapping_add(at, i / TEXT_WORD_BYTES));
+            let shift = wrapping_mul(i % TEXT_WORD_BYTES, BYTE_BITS);
+            text.push_char(wrapping_u32(wrapping_shr_u64(word, wrapping_u32(shift)) & BYTE_MASK));
+        }
+        at = wrapping_add(at, wrapping_add(len, TEXT_WORD_BYTES - 1) / TEXT_WORD_BYTES);
+        name = r.ast.names.intern(in text).id();
+    }
+    let count = u64_at(in r.tries, at);
+    at = wrapping_add(at, 1);
+    let mut items = ChunkSeq::new[u32]();
+    for _i in 0..count {
+        let item = read_type(inout r, inout at);
+        items.push(item);
+    }
+    let list = alloc_list(inout r, in items);
+    if tag == ANN_NAMED {
+        alloc_type(inout r, TYPE_NAMED, name, list)
+    } else {
+        alloc_type(inout r, TYPE_TUPLE, list, 0)
+    }
+}
+
+// `{ let $try_valueK: T = value; $try_valueK }`, the operand Rust annotates
+// when the `?`'s payload or error is still open. `annotation` is the offset of
+// the type's words; `count` is already past this `?`.
+fn annotated_operand(inout r: Rewrite, node: ExprNode, annotation: u64) -> u32 {
+    let name = payload_name(inout r, in TRY_VALUE_PREFIX, r.count);
+    let pat_at = fresh(inout r);
+    let pat = alloc_pat(
+        inout r,
+        PAT_BIND,
+        pat_at,
+        wrapping_add(pat_at, FRESH_WIDTH),
+        name,
+        none(),
+        none()
+    );
+    let tail_at = fresh(inout r);
+    let tail = alloc_expr(
+        inout r,
+        EX_NAME,
+        tail_at,
+        wrapping_add(tail_at, FRESH_WIDTH),
+        name,
+        none(),
+        none()
+    );
+    let mut at = annotation;
+    let ty = read_type(inout r, inout at);
+    let stmt = r.ast
+        .stmts
+        .alloc(StmtNode { kind: STMT_LET, pat: pat, ty: ty, value: node.a, mutable: false });
+    let mut statements = ChunkSeq::new[u32]();
+    statements.push(stmt.raw());
+    let statement_list = alloc_list(inout r, in statements);
+    let block_at = fresh(inout r);
+    alloc_expr(
+        inout r,
+        EX_BLOCK,
+        block_at,
+        wrapping_add(block_at, FRESH_WIDTH),
+        statement_list,
+        tail,
+        none()
+    )
+}
+
+// The match that replaces the `?` at `id`, whose record starts at `at` in
+// `r.tries`.
+fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode, at: u64) {
+    let try_kind = u64_at(in r.tries, wrapping_add(at, TRY_KIND_WORD));
+    let annotation_len = u64_at(in r.tries, wrapping_add(at, TRY_ANNOTATION_LEN_WORD));
     let is_result = try_kind == TRY_RESULT;
     let k = r.count;
     let name = payload_name(inout r, in PAYLOAD_PREFIX, k);
@@ -281,6 +390,11 @@ fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode, try_kind: u64) {
         0
     };
     r.count = wrapping_add(k, 1);
+    let scrutinee = if annotation_len != 0 {
+        annotated_operand(inout r, node, wrapping_add(at, TRY_WORDS))
+    } else {
+        node.a
+    };
     let question_start = if node.end == 0 {
         0
     } else {
@@ -397,7 +511,7 @@ fn rewrite_try(inout r: Rewrite, id: u32, node: ExprNode, try_kind: u64) {
         kind: EX_MATCH,
         start: node.start,
         end: node.end,
-        a: node.a,
+        a: scrutinee,
         b: arm_list,
         c: none(),
         d: none(),
@@ -413,9 +527,9 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
     let node = expr_at(in r.ast, id);
     rewrite_children(inout r, node);
     if node.kind == EX_TRY {
-        let try_kind = registered(in r, node.start, node.end);
-        if try_kind != NO_TRY {
-            rewrite_try(inout r, id, node, try_kind);
+        let at = registered(in r, node.start, node.end);
+        if at != NO_TRY {
+            rewrite_try(inout r, id, node, at);
         }
     }
     if node.kind == EX_STRUCT && r.updates.len() != 0 {
