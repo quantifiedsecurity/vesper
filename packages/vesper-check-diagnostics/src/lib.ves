@@ -45,7 +45,8 @@ use @vesper/ast::{
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::try_option::{desugar_option_tries, functions_end};
 use @vesper/check-collect::{
-    collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
+    collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
+    word32
 };
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
@@ -4466,10 +4467,9 @@ fn checked_package_injected(
             } else {
                 wrapping_add(own_items, extra_from)
             };
-            let reason = checked_core(
+            let reason = checked_core_tensors(
                 in text,
                 in merged,
-                true,
                 builtin_from,
                 injection.user_len,
                 inout d
@@ -4481,6 +4481,45 @@ fn checked_package_injected(
         },
         ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
     }
+}
+
+// `checked_core` over a package's merged module `merged` that holds the builtin
+// items. A module that uses tensor types is lowered first, as `tensor_types::check`
+// lowers it before `pact_frontend::check_module` injects the builtin items; here
+// the items are merged in before the lowering, which copies them unchanged (the
+// lowered module holds the tensor prelude's items before them). A module the
+// lowering does not carry through is declined with the frontend's reason.
+fn checked_core_tensors(
+    in text: Str,
+    in merged: Ast,
+    builtin_from: u64,
+    user_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    if !uses_tensor_types(in merged) {
+        return checked_core(in text, in merged, true, builtin_from, user_len, inout d);
+    }
+    match elaborate_module(in merged) {
+        TensorStage::NoTensors => {},
+        TensorStage::TensorRefused => return reason_text(in REASON_FRONTEND),
+        TensorStage::TensorDiagnosed(found) => {
+            report_tensor(inout d, in found);
+            return ChunkSeq::new[u8]();
+        },
+        TensorStage::TensorLowered(low) => {
+            let prelude = wrapping_sub(low.ast.m_items.len(), merged.m_items.len());
+            let from = if builtin_from == NO_BUILTINS {
+                NO_BUILTINS
+            } else {
+                wrapping_add(builtin_from, prelude)
+            };
+            d.tensor_lowered = true;
+            let reason = checked_core(in text, in low.ast, true, from, user_len, inout d);
+            remap_rows(inout d, in low);
+            return reason;
+        },
+    }
+    checked_core(in text, in merged, true, builtin_from, user_len, inout d)
 }
 
 // `checked`'s answer as `checked_fields`': the diagnostics in `push_diag_fields`'

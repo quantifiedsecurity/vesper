@@ -25,7 +25,8 @@ const CONTINUATION: u32 = 4294967294;
 const HANDLER_CAP_PREFIX: Str = "$cap";
 const REGION_EFFECT: Str = "Region";
 const HANDLER_ROW_SHIFT: u64 = 32;
-const PATH_SEPARATOR_LEN: u64 = 2;
+// Each byte of the path separator `::`.
+const PATH_COLON: u8 = 58;
 // Pattern kinds.
 const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
@@ -521,7 +522,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let mut op = NONE32;
         for i in 0..w(decl.op_count) {
             let sig = ck.fsig(n32(add(w(decl.op_start), i)));
-            if op_short_name(inout ck, sig.name, decl.name) == clause.name {
+            if op_short_name(inout ck, sig.name) == clause.name {
                 op = n32(add(w(decl.op_start), i));
             }
         }
@@ -639,7 +640,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             break;
         }
         let sig = ck.fsig(n32(add(w(decl.op_start), i)));
-        let short = op_short_name(inout ck, sig.name, decl.name);
+        let short = op_short_name(inout ck, sig.name);
         let mut handled = false;
         for j in 0..seen.len() {
             if u32_at(in seen, j) == short {
@@ -683,18 +684,26 @@ fn bind_continuation(inout ck: Ck, pat: u32, ty: u32) {
     }
 }
 
-// The operation's own name in an `Eff::op` symbol.
-fn op_short_name(inout ck: Ck, full: u32, effect: u32) -> u32 {
+// The operation's own name in an `Eff::op` symbol: the text after its last
+// path separator, or all of it when the symbol is already the bare name (as
+// the editor session's table may hold it).
+fn op_short_name(inout ck: Ck, full: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(full, inout text);
-    let mut prefix = ChunkSeq::new[u8]();
-    ck.ctx.names.write(effect, inout prefix);
-    let skip = add(prefix.len(), PATH_SEPARATOR_LEN);
+    let mut skip: u64 = 0;
+    for i in 1..text.len() {
+        if u8_at(in text, i) == PATH_COLON && u8_at(in text, wrapping_sub(i, 1)) == PATH_COLON {
+            skip = wrapping_add(i, 1);
+        }
+    }
     let mut short = ChunkSeq::new[u8]();
     for i in skip..text.len() {
         short.push(u8_at(in text, i));
     }
-    ck.ctx.names.lookup(in short.as_slice())
+    // Interned, not looked up: a bare operation name no source mentions is not
+    // in the table yet, and a row naming it (`missing handler clause 'ask'`)
+    // needs its text.
+    ck.ctx.names.intern(in short.as_slice())
 }
 
 // Whether this round's handler effects differ from the ones it used.

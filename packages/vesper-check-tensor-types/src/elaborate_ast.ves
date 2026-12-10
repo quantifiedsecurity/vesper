@@ -16,11 +16,14 @@
 use @vesper/ast::{
     Ast, ast_new, none, ListRef, ExprNode, PatNode, TypeNode, Lit, StmtNode, ArgNode, ClauseNode,
     ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode,
-    EffectDeclNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, LIT_BYTE_STRING,
-    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+    EffectDeclNode, ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode,
+    ConfNode, ModelUseNode, BoundNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at,
+    lit_at, LIT_BYTE_STRING, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, PROJECTION_BRANCH_WORDS,
+    PROJECTION_BRANCH_PATH
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::util::{add, u32_at, u64_at, u8_at, w};
+use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/preludes::{tensor_source};
 use self::state::{St, dim_exp_at, dim_node, dim_var_at, put};
@@ -30,10 +33,11 @@ use self::kinds::{
 };
 use self::codes::{
     NONE, NONE64, MAX_RANK, KD_DIM, KD_TYPE, ELAB_REMOVED, ELAB_DIMS, ELAB_SHAPE, ITEM_ADT, ITEM_FN,
-    ITEM_EFFECT, EX_LITERAL, EX_NAME, EX_TUPLE, EX_STRUCT, EX_BLOCK, EX_CALL, EX_FIELD, EX_INDEX,
-    EX_TRY, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_IF, EX_MATCH, EX_CLOSURE, EX_HANDLE, EX_LOOP, EX_FOR,
-    EX_RANGE, EX_BREAK, EX_RETURN, PAT_BIND, PAT_TUPLE, PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE,
-    TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL, LIT_INT, STMT_LET, PASS_IN, PAIR
+    ITEM_EFFECT, ITEM_IMPL, ITEM_TRAIT, ITEM_CONFORMANCE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_STRUCT,
+    EX_BLOCK, EX_CALL, EX_FIELD, EX_INDEX, EX_TRY, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_IF, EX_MATCH,
+    EX_CLOSURE, EX_HANDLE, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, PAT_BIND, PAT_TUPLE,
+    PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL, LIT_INT,
+    STMT_LET, PASS_IN, PAIR
 };
 
 // Synthetic spans start this far past the module's last span (`1 << 20` in
@@ -1003,8 +1007,239 @@ fn copy_effect_decl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
         .raw()
 }
 
-// The items of `src` after those copied so far. Items other than types,
-// functions and effect declarations are not carried over.
+// ------------------------------------------------- items Rust leaves as they are
+
+// `elaborate::elaborate` rebuilds the types and functions and clones every other
+// item (`other => other.clone()`), and the module's model uses and trait bounds
+// with it. They are copied here with no erasure: the methods of an impl, a
+// trait or a conformance keep their types and bodies, and no function signature
+// of the tensor analysis (keyed by name) applies to them.
+
+fn copy_generics(inout c: Copier, in src: Ast, list: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, list) {
+        ids.push(copy_generic(inout c, in src, list_at(in src, list, i)));
+    }
+    make_list(inout c, in ids)
+}
+
+fn copy_trait_ref(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = src.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](id),
+        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+    );
+    let package = name(inout c, in src, n.package);
+    let trait_name = name(inout c, in src, n.name);
+    let args = copy_types(inout c, in src, in st, in cx, n.args);
+    c.ast
+        .trait_refs
+        .alloc(TraitRefNode {
+            package: package,
+            name: trait_name,
+            args: args,
+            start: sp(in c, n.start),
+            end: sp(in c, n.end)
+        })
+        .raw()
+}
+
+fn copy_methods(inout c: Copier, in src: Ast, in st: St, in cx: Cx, list: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, list) {
+        ids.push(copy_function(inout c, in src, in st, in cx, list_at(in src, list, i)));
+    }
+    make_list(inout c, in ids)
+}
+
+fn copy_impl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = src.impls
+        .get_or(idx_from_raw[ImplNode](id), ImplNode { ty: none(), generics: 0, methods: 0 });
+    let ty = copy_type(inout c, in src, in st, in cx, n.ty);
+    let generics = copy_generics(inout c, in src, n.generics);
+    let methods = copy_methods(inout c, in src, in st, in cx, n.methods);
+    c.ast.impls.alloc(ImplNode { ty: ty, generics: generics, methods: methods }).raw()
+}
+
+fn copy_trait(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = src.traits.get_or(
+        idx_from_raw[TraitNode](id),
+        TraitNode {
+            name: none(),
+            public: false,
+            generics: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    );
+    let trait_name = name(inout c, in src, n.name);
+    let generics = copy_generics(inout c, in src, n.generics);
+    let mut assoc = ChunkSeq::new[u32]();
+    for k in 0..list_len(in src, n.assoc) {
+        let d = src.assoc_decls.get_or(
+            idx_from_raw[AssocDeclNode](list_at(in src, n.assoc, k)),
+            AssocDeclNode { name: none(), bound: 0, start: 0, end: 0 }
+        );
+        let decl_name = name(inout c, in src, d.name);
+        assoc.push(
+            c.ast
+                .assoc_decls
+                .alloc(AssocDeclNode {
+                    name: decl_name,
+                    bound: d.bound,
+                    start: sp(in c, d.start),
+                    end: sp(in c, d.end)
+                })
+                .raw()
+        );
+    }
+    let assoc_list = make_list(inout c, in assoc);
+    let methods = copy_methods(inout c, in src, in st, in cx, n.methods);
+    c.ast
+        .traits
+        .alloc(TraitNode {
+            name: trait_name,
+            public: n.public,
+            generics: generics,
+            assoc: assoc_list,
+            methods: methods,
+            start: sp(in c, n.start),
+            end: sp(in c, n.end)
+        })
+        .raw()
+}
+
+fn copy_conformance(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = src.confs.get_or(
+        idx_from_raw[ConfNode](id),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: 0,
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    );
+    let model = name(inout c, in src, n.model);
+    let generics = copy_generics(inout c, in src, n.generics);
+    let trait_ref = copy_trait_ref(inout c, in src, in st, in cx, n.trait_ref);
+    let self_ty = copy_type(inout c, in src, in st, in cx, n.self_ty);
+    let mut wheres = ChunkSeq::new[u32]();
+    for k in 0..list_len(in src, n.wheres) {
+        let w = src.wheres.get_or(
+            idx_from_raw[WhereNode](list_at(in src, n.wheres, k)),
+            WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+        );
+        let ty = copy_type(inout c, in src, in st, in cx, w.ty);
+        let tr = copy_trait_ref(inout c, in src, in st, in cx, w.trait_ref);
+        wheres.push(
+            c.ast
+                .wheres
+                .alloc(WhereNode {
+                    ty: ty,
+                    trait_ref: tr,
+                    start: sp(in c, w.start),
+                    end: sp(in c, w.end)
+                })
+                .raw()
+        );
+    }
+    let where_list = make_list(inout c, in wheres);
+    let mut binds = ChunkSeq::new[u32]();
+    for k in 0..list_len(in src, n.assoc) {
+        let b = src.assoc_binds.get_or(
+            idx_from_raw[AssocBindNode](list_at(in src, n.assoc, k)),
+            AssocBindNode { name: none(), ty: none(), start: 0, end: 0 }
+        );
+        let bind_name = name(inout c, in src, b.name);
+        let ty = copy_type(inout c, in src, in st, in cx, b.ty);
+        binds.push(
+            c.ast
+                .assoc_binds
+                .alloc(AssocBindNode {
+                    name: bind_name,
+                    ty: ty,
+                    start: sp(in c, b.start),
+                    end: sp(in c, b.end)
+                })
+                .raw()
+        );
+    }
+    let assoc = make_list(inout c, in binds);
+    let methods = copy_methods(inout c, in src, in st, in cx, n.methods);
+    c.ast
+        .confs
+        .alloc(ConfNode {
+            model: model,
+            public: n.public,
+            generics: generics,
+            trait_ref: trait_ref,
+            self_ty: self_ty,
+            wheres: where_list,
+            assoc: assoc,
+            methods: methods,
+            start: sp(in c, n.start),
+            end: sp(in c, n.end)
+        })
+        .raw()
+}
+
+// The model uses of `src`, after those copied so far.
+fn copy_model_uses(inout c: Copier, in src: Ast) {
+    begin_module(inout c, in src);
+    for i in 0..src.m_model_uses.len() {
+        let u = src.model_uses.get_or(
+            idx_from_raw[ModelUseNode](src.m_model_uses.try_get(i).unwrap_or(none())),
+            ModelUseNode { model: none(), start: 0, end: 0, scope_start: 0, scope_end: 0 }
+        );
+        let model = name(inout c, in src, u.model);
+        let id = c.ast
+            .model_uses
+            .alloc(ModelUseNode {
+                model: model,
+                start: sp(in c, u.start),
+                end: sp(in c, u.end),
+                scope_start: sp(in c, u.scope_start),
+                scope_end: sp(in c, u.scope_end)
+            })
+            .raw();
+        c.ast.m_model_uses.push(id);
+    }
+}
+
+// The trait bounds of `src`, after those copied so far.
+fn copy_bounds(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
+    begin_module(inout c, in src);
+    for i in 0..src.m_bounds.len() {
+        let b = src.bounds.get_or(
+            idx_from_raw[BoundNode](src.m_bounds.try_get(i).unwrap_or(none())),
+            BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+        );
+        let param = name(inout c, in src, b.param);
+        let trait_ref = copy_trait_ref(inout c, in src, in st, in cx, b.trait_ref);
+        let owner = name(inout c, in src, b.owner);
+        let id = c.ast
+            .bounds
+            .alloc(BoundNode {
+                param: param,
+                trait_ref: trait_ref,
+                start: sp(in c, b.start),
+                end: sp(in c, b.end),
+                owner: owner
+            })
+            .raw();
+        c.ast.m_bounds.push(id);
+    }
+}
+
+// Types, functions and effects are lowered (`erase` set); the other items are
+// copied as they are.
 fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
     begin_module(inout c, in src);
     for i in 0..src.m_items.len() {
@@ -1015,6 +1250,21 @@ fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
             copy_function(inout c, in src, in st, in cx, item.node)
         } else if item.kind == ITEM_EFFECT {
             copy_effect_decl(inout c, in src, in st, in cx, item.node)
+        } else if item.kind == ITEM_IMPL
+            || item.kind == ITEM_TRAIT
+            || item.kind == ITEM_CONFORMANCE
+        {
+            let kept_erase = c.erase;
+            c.erase = false;
+            let copied = if item.kind == ITEM_IMPL {
+                copy_impl(inout c, in src, in st, in cx, item.node)
+            } else if item.kind == ITEM_TRAIT {
+                copy_trait(inout c, in src, in st, in cx, item.node)
+            } else {
+                copy_conformance(inout c, in src, in st, in cx, item.node)
+            };
+            c.erase = kept_erase;
+            copied
         } else {
             c.unsupported = true;
             item.node
@@ -1036,6 +1286,55 @@ fn max_end(in src: Ast) -> u64 {
             end = widen_u64(fnn(in src, item.node).end);
         } else if item.kind == ITEM_EFFECT {
             end = widen_u64(effdecln(in src, item.node).end);
+        } else if item.kind == ITEM_IMPL {
+            // `Item::Impl`: the last of its methods' ends.
+            let node = src.impls.get_or(
+                idx_from_raw[ImplNode](item.node),
+                ImplNode { ty: none(), generics: 0, methods: 0 }
+            );
+            for k in 0..list_len(in src, node.methods) {
+                let method_end = widen_u64(fnn(in src, list_at(in src, node.methods, k)).end);
+                if method_end > end {
+                    end = method_end;
+                }
+            }
+        } else if item.kind == ITEM_TRAIT {
+            end = widen_u64(
+                src.traits
+                    .get_or(
+                        idx_from_raw[TraitNode](item.node),
+                        TraitNode {
+                            name: none(),
+                            public: false,
+                            generics: 0,
+                            assoc: 0,
+                            methods: 0,
+                            start: 0,
+                            end: 0
+                        }
+                    )
+                    .end
+            );
+        } else if item.kind == ITEM_CONFORMANCE {
+            end = widen_u64(
+                src.confs
+                    .get_or(
+                        idx_from_raw[ConfNode](item.node),
+                        ConfNode {
+                            model: none(),
+                            public: false,
+                            generics: 0,
+                            trait_ref: none(),
+                            self_ty: none(),
+                            wheres: 0,
+                            assoc: 0,
+                            methods: 0,
+                            start: 0,
+                            end: 0
+                        }
+                    )
+                    .end
+            );
         }
         if end > latest {
             latest = end;
@@ -1069,6 +1368,10 @@ pub fn elaborate_ast(in src: Ast, in st: St, in cx: Cx) -> Elaborated {
     c.shift = 0;
     c.erase = true;
     copy_items(inout c, in src, in st, in cx);
+    // The module's model uses and trait bounds go through as they are.
+    c.erase = false;
+    copy_model_uses(inout c, in src);
+    copy_bounds(inout c, in src, in st, in cx);
     // The module's public names.
     begin_module(inout c, in src);
     for i in 0..src.m_public.len() {

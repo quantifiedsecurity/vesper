@@ -2761,23 +2761,39 @@ fn reserved_tensor_name(in a: Ast, sym: u32) -> bool {
         || name_is(in a, sym, "Bf16")
 }
 
+// Whether `tensor_types::active` is true of `a`: it declares a `wire struct` or
+// names the tensor prelude, and declares none of the prelude's names itself.
+pub fn uses_tensor_types(in a: Ast) -> bool {
+    !declares_tensor_prelude(in a) && (declares_wire_struct(in a) || mentions_tensor_names(in a))
+}
+
 // Elaborations a declaration-only Pact check cannot do from the supplied AST.
 pub fn needs_other_frontend(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, false, false)
+    other_frontend(in source, in a, false, false, false)
 }
 
 // `needs_other_frontend` for a module whose associated type projections the
 // first pass normalizes itself (`pact_ast::pact_pass1_ast`), which declines the
 // projections it cannot resolve.
 pub fn needs_other_frontend_with_projections(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, false, true)
+    other_frontend(in source, in a, false, true, false)
 }
 
 // `needs_other_frontend` for a module that already holds the builtin
 // `Eq`/`Ord`/`Hash` prelude (`builtin_traits::prelude`'s items): the
 // builtin names are the module's own declarations, not a request for them.
 pub fn needs_other_frontend_with_builtins(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, true, false)
+    other_frontend(in source, in a, true, false, false)
+}
+
+// `needs_other_frontend_with_builtins` for a module the caller lowers through
+// `tensor_types` (@vesper/check-tensor-types `elaborate_module`) before the
+// builtin prelude is injected, as Rust does: the module's wire structs, tensor
+// names and shape types are the lowering's to answer, so they are not a reason
+// to decline here. A module the lowering refuses is declined by the checks that
+// follow it.
+pub fn needs_other_frontend_with_builtins_and_tensors(in source: Str, in a: Ast) -> bool {
+    other_frontend(in source, in a, true, false, true)
 }
 
 // The prefix of the hidden type parameter `dyn_trait::lower` makes of a `dyn`
@@ -2812,7 +2828,8 @@ fn other_frontend(
     in source: Str,
     in a: Ast,
     builtins_injected: bool,
-    projections_resolved: bool
+    projections_resolved: bool,
+    tensors_lowered: bool
 ) -> bool {
     match literal_member_names(in a) {
         Option::None => {
@@ -2829,7 +2846,7 @@ fn other_frontend(
         if n.kind == T_NAMED
             && ((name_is(in a, n.a, "dyn") && !dyn_params_lowered(in a))
                 || (!projections_resolved && name_is(in a, n.a, "$projection"))
-                || name_is(in a, n.a, "[]"))
+                || (!tensors_lowered && name_is(in a, n.a, "[]")))
         {
             return true;
         }
@@ -2837,10 +2854,10 @@ fn other_frontend(
     // A module that declares one of the tensor prelude's names is not one
     // `tensor_types::active` elaborates (the lowered tensor modules are such).
     let tensor_declared = declares_tensor_prelude(in a);
-    if !tensor_declared && declares_wire_struct(in a) {
+    if !tensors_lowered && !tensor_declared && declares_wire_struct(in a) {
         return true;
     }
-    if !tensor_declared && mentions_tensor_names(in a) {
+    if !tensors_lowered && !tensor_declared && mentions_tensor_names(in a) {
         return true;
     }
     if !builtins_injected {
