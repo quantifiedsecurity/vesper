@@ -3073,6 +3073,13 @@ pub const BODY_PARAM_ENUM: u64 = 10;
 // keep after the call.
 pub const BODY_PARAM_PINNED: u64 = 11;
 pub const BODY_PARAM_MAPPING_SINK: u64 = 13;
+pub const BODY_PARAM_OPTION_POINTER: u64 = 14;
+pub const BODY_PARAM_STRUCT_POINTER: u64 = 15;
+// The field kinds of a wire layout's words.
+pub const BODY_WIRE_INTEGER: u64 = 0;
+pub const BODY_WIRE_BYTES: u64 = 1;
+pub const BODY_WIRE_PADDING: u64 = 2;
+pub const BODY_WIRE_STRUCT: u64 = 3;
 // Or-ed into the form of the first variadic parameter of a call on an Apple
 // target: Apple arm64 passes variadic arguments on the stack, so the call
 // fills the integer argument registers the fixed words leave with zero words
@@ -3318,6 +3325,56 @@ fn identical_struct(in state: S, lib: u64, name: u32) -> u64 {
     0
 }
 
+// A wire struct's layout words (`plan_probe::wire_words`): its size, its
+// field count, then per field `[BODY_WIRE_INTEGER, offset, scalar, swap]`,
+// `[BODY_WIRE_BYTES, offset, size]`, `[BODY_WIRE_PADDING, offset]` or
+// `[BODY_WIRE_STRUCT, offset, layout...]`. Every target is little-endian,
+// so only big-endian integers wider than a byte are swapped.
+fn wire_words(in state: S, lib: u64, row: u64, inout words: ChunkSeq[u64]) -> bool {
+    let wire = state.ws(row);
+    words.push(wire.size);
+    words.push(wire.field_count);
+    for j in 0..wire.field_count {
+        let f = state.wf(add(wire.field_start, j));
+        if f.kind == F_INT {
+            words.push(BODY_WIRE_INTEGER);
+            words.push(f.offset);
+            words.push(
+                if f.signed {
+                    f.bits | BODY_SIGNED
+                } else {
+                    f.bits
+                }
+            );
+            words.push(
+                if f.endian == E_BIG && f.bits > BITS_8 {
+                    1
+                } else {
+                    0
+                }
+            );
+        } else if f.kind == F_BYTES {
+            words.push(BODY_WIRE_BYTES);
+            words.push(f.offset);
+            words.push(f.size);
+        } else if f.kind == F_PAD {
+            words.push(BODY_WIRE_PADDING);
+            words.push(f.offset);
+        } else {
+            let inner = lib_ws(in state, lib, f.struct_name);
+            if inner == NONE64 {
+                return false;
+            }
+            words.push(BODY_WIRE_STRUCT);
+            words.push(f.offset);
+            if !wire_words(in state, lib, inner, inout words) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn packed_u32_struct_size(in state: S, lib: u64, name: u32) -> u64 {
     let row = lib_ws(in state, lib, name);
     if row == NONE64 {
@@ -3498,9 +3555,26 @@ pub fn body_call(
         {
             words.push(BODY_PARAM_PACKED_U32);
             words.push(packed_u32_struct_size(in state, lib, p.type_name));
+        } else if p.tag == P_POINTER
+            && !p.nullable
+            && p.elem_is_struct
+            && lib_ws(in state, lib, p.type_name) != NONE64
+        {
+            // Any other wire struct is marshalled through a buffer in its C
+            // layout, and its layout joins the tables.
+            let row = lib_ws(in state, lib, p.type_name);
+            words.push(BODY_PARAM_STRUCT_POINTER);
+            words.push(state.ws(row).size);
+            if !wire_words(in state, lib, row, inout enums) {
+                plain = false;
+            }
         } else if p.tag == P_POINTER && !p.nullable && !p.elem_is_struct {
             // A scalar lent through a word of scratch (#2909).
             words.push(BODY_PARAM_SCALAR_POINTER);
+            words.push(body_scalar(p.elem_scalar));
+        } else if p.tag == P_POINTER && p.nullable && !p.elem_is_struct {
+            // An `Option` of a scalar: `NULL` or a scratch word.
+            words.push(BODY_PARAM_OPTION_POINTER);
             words.push(body_scalar(p.elem_scalar));
         } else {
             plain = false;
@@ -3651,6 +3725,8 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
             || form == BODY_PARAM_CWSTR
             || form == BODY_PARAM_POINTER
             || form == BODY_PARAM_SCALAR_POINTER
+            || form == BODY_PARAM_OPTION_POINTER
+            || form == BODY_PARAM_STRUCT_POINTER
             || form == BODY_PARAM_PACKED_U32
         {
             key.push(BITS_64);

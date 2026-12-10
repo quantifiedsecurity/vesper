@@ -2124,12 +2124,32 @@ pub mod plan_probe {
                 } if little && packed_u32_struct(w.layout()) => {
                     words.extend([BODY_PARAM_PACKED_U32, w.layout().size() as u64]);
                 }
+                // Any other wire struct is marshalled through a buffer in its
+                // C layout and copied back when the callee may write it.
+                ParameterType::Pointer {
+                    pointee: sys::Pointee::Struct(w),
+                    nullable: false,
+                    ..
+                } => {
+                    words.extend([BODY_PARAM_STRUCT_POINTER, w.layout().size() as u64]);
+                    // The wire layout joins the enum tables, in parameter
+                    // order.
+                    wire_words(w.layout(), little, &mut enums);
+                }
                 // A scalar lent through a word of scratch (#2909).
                 ParameterType::Pointer {
                     pointee: sys::Pointee::Scalar(s),
                     nullable: false,
                     ..
                 } => words.extend([BODY_PARAM_SCALAR_POINTER, scalar(*s)]),
+                // An `Option` of a scalar, in memory: `None` passes `NULL`,
+                // `Some` a scratch word (written back when the callee may
+                // write it).
+                ParameterType::Pointer {
+                    pointee: sys::Pointee::Scalar(s),
+                    nullable: true,
+                    ..
+                } => words.extend([BODY_PARAM_OPTION_POINTER, scalar(*s)]),
                 _ => return Some((symbol, vec![BODY_CALL_OTHER])),
             }
             if apple && function.variadic_from() == Some(index) {
@@ -2222,6 +2242,36 @@ pub mod plan_probe {
         }
         Some((symbol, words))
     }
+    /// A wire struct's layout words: its size, its field count, then per
+    /// field `[WIRE_INTEGER, offset, scalar, swap]`, `[WIRE_BYTES, offset,
+    /// size]`, `[WIRE_PADDING, offset]` or `[WIRE_STRUCT, offset, layout...]`.
+    /// An integer is byte-swapped when its endianness is not the target's.
+    fn wire_words(layout: &WireLayout, little: bool, words: &mut Vec<u64>) {
+        words.extend([layout.size() as u64, layout.fields().len() as u64]);
+        for f in layout.fields() {
+            match f.kind() {
+                FieldKind::Integer(int) => {
+                    let swap = match int.endian {
+                        Endian::Native => false,
+                        Endian::Little => !little,
+                        Endian::Big => little,
+                    } && int.bits > 8;
+                    words.extend([
+                        WIRE_INTEGER,
+                        f.offset() as u64,
+                        u64::from(int.bits) | u64::from(int.signed) << SIGNED_SHIFT,
+                        u64::from(swap),
+                    ]);
+                }
+                FieldKind::Bytes => words.extend([WIRE_BYTES, f.offset() as u64, f.size() as u64]),
+                FieldKind::Padding => words.extend([WIRE_PADDING, f.offset() as u64]),
+                FieldKind::Struct(inner) => {
+                    words.extend([WIRE_STRUCT, f.offset() as u64]);
+                    wire_words(inner, little, words);
+                }
+            }
+        }
+    }
     /// Whether a direct call of `symbol` with `words` may be planned: a
     /// symbol the runtime does not import, or one whose C signature is
     /// the runtime's word signature (`runtime_import`, #2909), which the
@@ -2288,6 +2338,8 @@ pub mod plan_probe {
                 | BODY_PARAM_CWSTR
                 | BODY_PARAM_POINTER
                 | BODY_PARAM_SCALAR_POINTER
+                | BODY_PARAM_OPTION_POINTER
+                | BODY_PARAM_STRUCT_POINTER
                 | BODY_PARAM_PACKED_U32 => key.push(SIGNATURE_WORD),
                 _ => return None,
             }
@@ -2345,6 +2397,18 @@ pub mod plan_probe {
     /// before the call and its header freed after it; the word is the
     /// element size in bytes.
     pub const BODY_PARAM_MAPPING_SINK: u64 = 13;
+    /// A nullable pointer to a scalar (`Option[T]` in memory); the word is
+    /// the scalar.
+    pub const BODY_PARAM_OPTION_POINTER: u64 = 14;
+    /// A wire struct pointer marshalled through a buffer in its C layout:
+    /// the word is the struct's size, its layout words are in the table
+    /// after the fixed words, in parameter order with the enum tables.
+    pub const BODY_PARAM_STRUCT_POINTER: u64 = 15;
+    /// Field kinds in a wire layout's words.
+    pub const WIRE_INTEGER: u64 = 0;
+    pub const WIRE_BYTES: u64 = 1;
+    pub const WIRE_PADDING: u64 = 2;
+    pub const WIRE_STRUCT: u64 = 3;
     /// Or-ed into the form of the first variadic parameter of a call on an
     /// Apple target: Apple arm64 passes variadic arguments on the stack, so
     /// the call fills the integer argument registers the fixed words leave

@@ -974,6 +974,20 @@ const FOREIGN_PARAM_PINNED: u64 = 11;
 // unregistered before the call and its header freed after it; its word is
 // the element size.
 const FOREIGN_PARAM_MAPPING_SINK: u64 = 13;
+// A nullable pointer to a scalar: `Option[T]` in memory.
+const FOREIGN_PARAM_OPTION_POINTER: u64 = 14;
+const FOREIGN_PARAM_STRUCT_POINTER: u64 = 15;
+// The field kinds of a wire layout's words (`body_wire`).
+const WIRE_INTEGER: u64 = 0;
+const WIRE_BYTES: u64 = 1;
+const WIRE_PADDING: u64 = 2;
+const WIRE_STRUCT: u64 = 3;
+// Words of a wire integer after its kind: offset, scalar, swap, native offset.
+const WIRE_INTEGER_WORDS: u64 = 5;
+const WIRE_BYTES_HEAD_WORDS: u64 = 3;
+const WIRE_STRUCT_HEAD_WORDS: u64 = 3;
+const WIRE_PADDING_WORDS: u64 = 2;
+const WIRE_HEAD_WORDS: u64 = 2;
 // Where a mapping result's word keeps the C argument index of its length,
 // over the element's bytes.
 const MAPPING_LENGTH_SHIFT: u32 = 8;
@@ -1065,6 +1079,172 @@ fn foreign_carrier(scalar: u64) -> Ty {
     } else {
         ty_i64()
     }
+}
+
+// A wire layout's words as the planner sent them, appended to `words`:
+// `[size, count, field...]` (`body_wire`).
+fn read_wire(inout w: Words, inout words: ChunkSeq[u64]) {
+    let size = w.next();
+    let count = w.next();
+    words.push(size);
+    words.push(count);
+    for _ in 0..count {
+        let kind = w.next();
+        let offset = w.next();
+        words.push(kind);
+        words.push(offset);
+        if kind == WIRE_INTEGER {
+            for _ in 0..3 {
+                let word = w.next();
+                words.push(word);
+            }
+        } else if kind == WIRE_BYTES {
+            let bytes = w.next();
+            words.push(bytes);
+            for _ in 0..bytes {
+                let native = w.next();
+                words.push(native);
+            }
+        } else if kind == WIRE_STRUCT {
+            let native = w.next();
+            words.push(native);
+            read_wire(inout w, inout words);
+        }
+    }
+}
+
+// `foreign_write_struct` of the layout at `at`: the native struct's fields
+// into the buffer in the C layout. Returns the index after the layout.
+fn wire_write(
+    inout b: Builder,
+    in wires: ChunkSeq[u64],
+    at: u64,
+    native_ptr: Value,
+    buffer: Value,
+    base: u64
+) -> u64 eff [Ffi[Cranelift]] {
+    let count = at64(in wires, wrapping_add(at, 1));
+    let mut i = wrapping_add(at, WIRE_HEAD_WORDS);
+    for _ in 0..count {
+        let kind = at64(in wires, i);
+        let offset = wrapping_add(base, at64(in wires, wrapping_add(i, 1)));
+        if kind == WIRE_PADDING {
+            i = wrapping_add(i, WIRE_PADDING_WORDS);
+        } else if kind == WIRE_INTEGER {
+            let scalar = at64(in wires, wrapping_add(i, 2));
+            let swap = at64(in wires, wrapping_add(i, 3));
+            let native = at64(in wires, wrapping_add(i, 4));
+            let word = ins_load(inout b, ty_i64(), PLAIN, native_ptr, wrapping_i32(native));
+            let narrowed = if foreign_bits(scalar) == WORD_BITS {
+                word
+            } else {
+                ins_ireduce(inout b, foreign_carrier(scalar), word)
+            };
+            let stored = if swap != 0 {
+                ins_bswap(inout b, narrowed)
+            } else {
+                narrowed
+            };
+            ins_store(inout b, PLAIN, stored, buffer, wrapping_i32(offset));
+            i = wrapping_add(i, WIRE_INTEGER_WORDS);
+        } else if kind == WIRE_BYTES {
+            let bytes = at64(in wires, wrapping_add(i, 2));
+            for j in 0..bytes {
+                let at = wrapping_add(wrapping_add(i, WIRE_BYTES_HEAD_WORDS), j);
+                let native = at64(in wires, at);
+                let word = ins_load(inout b, ty_i64(), PLAIN, native_ptr, wrapping_i32(native));
+                let byte = ins_ireduce(inout b, ty_i8(), word);
+                ins_store(inout b, PLAIN, byte, buffer, wrapping_i32(wrapping_add(offset, j)));
+            }
+            i = wrapping_add(wrapping_add(i, WIRE_BYTES_HEAD_WORDS), bytes);
+        } else {
+            let native = at64(in wires, wrapping_add(i, 2));
+            let inner = ins_iadd_imm(inout b, native_ptr, wrapping_i64(native));
+            i = wire_write(
+                inout b,
+                in wires,
+                wrapping_add(i, WIRE_STRUCT_HEAD_WORDS),
+                inner,
+                buffer,
+                offset
+            );
+        }
+    }
+    i
+}
+
+// `foreign_read_struct`: the buffer's fields widened back into the native
+// struct. Returns the index after the layout.
+fn wire_read(
+    inout b: Builder,
+    in wires: ChunkSeq[u64],
+    at: u64,
+    buffer: Value,
+    base: u64,
+    native_ptr: Value
+) -> u64 eff [Ffi[Cranelift]] {
+    let count = at64(in wires, wrapping_add(at, 1));
+    let mut i = wrapping_add(at, WIRE_HEAD_WORDS);
+    for _ in 0..count {
+        let kind = at64(in wires, i);
+        let offset = wrapping_add(base, at64(in wires, wrapping_add(i, 1)));
+        if kind == WIRE_PADDING {
+            i = wrapping_add(i, WIRE_PADDING_WORDS);
+        } else if kind == WIRE_INTEGER {
+            let scalar = at64(in wires, wrapping_add(i, 2));
+            let swap = at64(in wires, wrapping_add(i, 3));
+            let native = at64(in wires, wrapping_add(i, 4));
+            let word = ins_load(
+                inout b,
+                foreign_carrier(scalar),
+                PLAIN,
+                buffer,
+                wrapping_i32(offset)
+            );
+            let swapped = if swap != 0 {
+                ins_bswap(inout b, word)
+            } else {
+                word
+            };
+            let widened = if foreign_bits(scalar) == WORD_BITS {
+                swapped
+            } else if (scalar & FOREIGN_SIGNED) != 0 {
+                ins_sextend(inout b, ty_i64(), swapped)
+            } else {
+                ins_uextend(inout b, ty_i64(), swapped)
+            };
+            ins_store(inout b, PLAIN, widened, native_ptr, wrapping_i32(native));
+            i = wrapping_add(i, WIRE_INTEGER_WORDS);
+        } else if kind == WIRE_BYTES {
+            let bytes = at64(in wires, wrapping_add(i, 2));
+            for j in 0..bytes {
+                let at = wrapping_add(wrapping_add(i, WIRE_BYTES_HEAD_WORDS), j);
+                let native = at64(in wires, at);
+                let byte = ins_load(
+                    inout b,
+                    ty_i8(),
+                    PLAIN,
+                    buffer,
+                    wrapping_i32(wrapping_add(offset, j))
+                );
+                let widened = ins_uextend(inout b, ty_i64(), byte);
+                ins_store(inout b, PLAIN, widened, native_ptr, wrapping_i32(native));
+            }
+            i = wrapping_add(wrapping_add(i, WIRE_BYTES_HEAD_WORDS), bytes);
+        } else {
+            let native = at64(in wires, wrapping_add(i, 2));
+            let inner = ins_iadd_imm(inout b, native_ptr, wrapping_i64(native));
+            i = wire_read(
+                inout b,
+                in wires,
+                wrapping_add(i, WIRE_STRUCT_HEAD_WORDS),
+                buffer,
+                offset,
+                inner
+            );
+        }
+    }
+    i
 }
 
 // `float_type`: the C carrier of a float of these bits.
@@ -2721,8 +2901,17 @@ impl Body {
         // its C scratch word (`copies` and `restores`).
         let mut lent: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut lent_ptrs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut lent_buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut lent_scalars: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Each scratch word to copy back after the call (`CopyBack`), in
+        // argument order: its guard (an `Option`'s presence, else invalid),
+        // buffer, target place and scalar.
+        let mut copy_guards: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut copy_buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut copy_targets: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut copy_scalars: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // A copied-back struct's wire layout: its index in `wires` plus one,
+        // 0 for a scalar.
+        let mut copy_wires: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut wires: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut packed = ChunkSeq::new[PackedU32Argument]();
         // Each consumed mapping's header, data, length and stride
         // (`released`).
@@ -2989,8 +3178,66 @@ impl Body {
                     ins_ireduce(inout b, foreign_carrier(scalar), word)
                 };
                 ins_store(inout b, PLAIN, narrowed, buffer, 0);
-                lent_buffers.push(buffer.id);
-                lent_scalars.push(scalar);
+                copy_guards.push(invalid());
+                copy_buffers.push(buffer.id);
+                copy_targets.push(at32(in lent_ptrs, wrapping_sub(lent_ptrs.len(), 1)));
+                copy_scalars.push(scalar);
+                copy_wires.push(0);
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(buffer.id);
+            } else if form == FOREIGN_PARAM_OPTION_POINTER {
+                // `foreign_option` and `foreign_pointee` of a scalar: the
+                // `Some` flag and payload place of the `Option`, the payload
+                // word in a zeroed word of scratch, and `NULL` for `None`.
+                let some = w.next();
+                let offset = w.next();
+                let writes = w.next();
+                let size = w.next();
+                // The argument is evaluated by value, which copies the
+                // `Option` to storage of its own: an `in` argument is that
+                // copy, an `inout` one is the place itself and the copy is
+                // dead.
+                let copy = self.storage(inout b, in m, size);
+                self.copy_words(inout b, value, copy, size);
+                let place = if writes != 0 { value } else { copy };
+                let tag = ins_load(inout b, ty_i64(), PLAIN, place, 0);
+                let is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
+                let payload = ins_iadd_imm(inout b, place, wrapping_i64(offset));
+                let buffer = self.zeroed_word(inout b, in m);
+                let word = ins_load(inout b, ty_i64(), PLAIN, payload, 0);
+                let narrowed = if foreign_bits(scalar) == WORD_BITS {
+                    word
+                } else {
+                    ins_ireduce(inout b, foreign_carrier(scalar), word)
+                };
+                ins_store(inout b, PLAIN, narrowed, buffer, 0);
+                if writes != 0 {
+                    copy_guards.push(is_some.id);
+                    copy_buffers.push(buffer.id);
+                    copy_targets.push(payload.id);
+                    copy_scalars.push(scalar);
+                    copy_wires.push(0);
+                }
+                let null = ins_iconst(inout b, module_pointer_type(in m), 0);
+                let passed = ins_select(inout b, is_some, buffer, null);
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(passed.id);
+            } else if form == FOREIGN_PARAM_STRUCT_POINTER {
+                // `foreign_pointee` of a wire struct: its fields written into
+                // a zeroed buffer in the C layout, and read back after the
+                // call when the callee may write it.
+                let writes = w.next();
+                let layout_at = wires.len();
+                read_wire(inout w, inout wires);
+                let buffer = self.zeroed(inout b, in m, at64(in wires, layout_at));
+                let _ = wire_write(inout b, in wires, layout_at, value, buffer, 0);
+                if writes != 0 {
+                    copy_guards.push(invalid());
+                    copy_buffers.push(buffer.id);
+                    copy_targets.push(value.id);
+                    copy_scalars.push(0);
+                    copy_wires.push(wrapping_add(layout_at, 1));
+                }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
             } else if form == FOREIGN_PARAM_PACKED_U32 {
@@ -3224,19 +3471,36 @@ impl Body {
         }
         // Each scratch word copied back to its place (`foreign_copy_back`),
         // then each lent local loaded back and defined (`restores`).
-        for k in 0..lent_buffers.len() {
-            let buffer = Value { id: at32(in lent_buffers, k) };
-            let ptr = Value { id: at32(in lent_ptrs, k) };
-            let narrow = at64(in lent_scalars, k);
-            let word = ins_load(inout b, foreign_carrier(narrow), PLAIN, buffer, 0);
-            let widened = if foreign_bits(narrow) == WORD_BITS {
-                word
-            } else if (narrow & FOREIGN_SIGNED) != 0 {
-                ins_sextend(inout b, ty_i64(), word)
+        for k in 0..copy_buffers.len() {
+            let buffer = Value { id: at32(in copy_buffers, k) };
+            let ptr = Value { id: at32(in copy_targets, k) };
+            let narrow = at64(in copy_scalars, k);
+            let guard = at32(in copy_guards, k);
+            let mut join = Block { id: invalid() };
+            if guard != invalid() {
+                let then = create_block(inout b);
+                join = create_block(inout b);
+                ins_brif0(inout b, Value { id: guard }, then, join);
+                switch_to_block(inout b, then);
+            }
+            let wire = at64(in copy_wires, k);
+            if wire != 0 {
+                let _ = wire_read(inout b, in wires, wrapping_sub(wire, 1), buffer, 0, ptr);
             } else {
-                ins_uextend(inout b, ty_i64(), word)
-            };
-            ins_store(inout b, PLAIN, widened, ptr, 0);
+                let word = ins_load(inout b, foreign_carrier(narrow), PLAIN, buffer, 0);
+                let widened = if foreign_bits(narrow) == WORD_BITS {
+                    word
+                } else if (narrow & FOREIGN_SIGNED) != 0 {
+                    ins_sextend(inout b, ty_i64(), word)
+                } else {
+                    ins_uextend(inout b, ty_i64(), word)
+                };
+                ins_store(inout b, PLAIN, widened, ptr, 0);
+            }
+            if guard != invalid() {
+                ins_jump0(inout b, join);
+                switch_to_block(inout b, join);
+            }
         }
         for k in 0..lent.len() {
             let l = at64(in lent, k);

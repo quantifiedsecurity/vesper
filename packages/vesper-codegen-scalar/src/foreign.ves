@@ -126,6 +126,18 @@ pub const PARAM_FLOAT: u64 = 12;
 // A consumed mapping (`sink`): its sequence's `(data, len)`, unregistered
 // before the call, its header freed after it; its word is the stride.
 pub const PARAM_MAPPING_SINK: u64 = 13;
+// A nullable pointer to a scalar (`Option[T]` in memory): `NULL` for `None`,
+// else a scratch word, written back after an `inout` call.
+pub const PARAM_OPTION_POINTER: u64 = 14;
+// A wire struct pointer marshalled through a buffer in its C layout: its
+// word is the struct's size, its layout is in the table after the fixed
+// words.
+pub const PARAM_STRUCT_POINTER: u64 = 15;
+// The field kinds of a wire layout's words.
+const WIRE_INTEGER: u64 = 0;
+const WIRE_BYTES: u64 = 1;
+const WIRE_PADDING: u64 = 2;
+const WIRE_STRUCT: u64 = 3;
 // Or-ed into the form of the first variadic parameter of a call on an Apple
 // target (`BODY_PARAM_VARIADIC_FIRST`): the call pads the integer argument
 // registers with zero words before it.
@@ -404,7 +416,10 @@ impl Gen {
                 if !self.body_foreign_handle(in h, at, pass, root, inout ops, inout extra) {
                     return false;
                 }
-            } else if form == PARAM_POINTER || form == PARAM_PACKED_U32 {
+            } else if form == PARAM_POINTER
+                || form == PARAM_PACKED_U32
+                || form == PARAM_STRUCT_POINTER
+            {
                 let size = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
                 let packed = form == PARAM_PACKED_U32;
                 if (pass != PASS_IN && pass != PASS_INOUT)
@@ -419,7 +434,11 @@ impl Gen {
                     return false;
                 }
                 let ty = self.body_local_type(in h, l);
-                let native_size = if packed {
+                // A marshalled struct's native size is its own, not the
+                // wire's.
+                let native_size = if form == PARAM_STRUCT_POINTER {
+                    self.body_product_size(ty)
+                } else if packed {
                     wrapping_mul(size / U32_BYTES, WORD_BYTES)
                 } else {
                     size
@@ -468,8 +487,11 @@ impl Gen {
                     return false;
                 }
                 refused = refused || form == PARAM_CSTR || form == PARAM_CWSTR;
-            } else if (form != PARAM_SCALAR && form != PARAM_BOOL && form != PARAM_FLOAT)
-                || pass != PASS_IN
+            } else if (form != PARAM_SCALAR
+                && form != PARAM_BOOL
+                && form != PARAM_FLOAT
+                && form != PARAM_OPTION_POINTER)
+                || (pass != PASS_IN && !(form == PARAM_OPTION_POINTER && pass == PASS_INOUT))
             {
                 return false;
             } else if root == 0 {
@@ -518,6 +540,50 @@ impl Gen {
             }
             extra.push(marked_form);
             extra.push(self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1)));
+            if form == PARAM_OPTION_POINTER {
+                // The `Option`'s `Some` tag and payload offset, and whether
+                // the callee may write the scalar.
+                let option = self.body_two_variants(
+                    n32(u64_at(in h.vty, v)),
+                    in OPTION_SOME,
+                    in OPTION_NONE
+                );
+                if option.first == NONE64 || option.second == NONE64 {
+                    return false;
+                }
+                extra.push(option.first);
+                extra.push(option.first_offset);
+                extra.push(if pass == PASS_INOUT { 1 } else { 0 });
+                extra.push(option.size);
+            }
+            if form == PARAM_STRUCT_POINTER {
+                // Whether the callee may write the struct, then the wire
+                // layout with the source fields' offsets.
+                let ty = n32(u64_at(in h.vty, v));
+                let size = self.body_product_size(ty);
+                if size == 0 {
+                    return false;
+                }
+                let mark = self.layouts.mark();
+                let d = default_type(inout self.ctx.types, ty);
+                let l = layout_of(
+                    inout self.layouts,
+                    inout self.ctx.types,
+                    inout self.ctx.names,
+                    in self.ctx.world,
+                    d
+                );
+                extra.push(if pass == PASS_INOUT { 1 } else { 0 });
+                let ok = size != 0
+                    && size % WORD_BYTES == 0
+                    && l != NONE32
+                    && enum_at < enum_end
+                    && self.body_wire(row, inout enum_at, l, inout extra);
+                self.layouts.reset(mark);
+                if !ok {
+                    return false;
+                }
+            }
             if form == PARAM_ENUM {
                 let count = self.foreign.word(row, enum_at);
                 extra.push(count);
@@ -870,6 +936,75 @@ impl Gen {
             }
         );
         extra.push(l);
+        true
+    }
+
+    // A wire struct's layout words at `at` of the facts row (`wire_words`),
+    // each field with its source field's offset: the source struct's
+    // fields are the wire fields but padding, in order. `[size, count,
+    // field...]` with a field `[WIRE_INTEGER, offset, scalar, swap, native]`,
+    // `[WIRE_BYTES, offset, count, native...]` (one source offset per
+    // byte), `[WIRE_PADDING, offset]` or `[WIRE_STRUCT, offset, native,
+    // layout...]`.
+    fn body_wire(inout self, row: u64, inout at: u64, l: u32, inout extra: ChunkSeq[u64]) -> bool {
+        let node = self.layouts.node(l);
+        if node.kind != L_PRODUCT {
+            return false;
+        }
+        let size = self.foreign.word(row, at);
+        let count = self.foreign.word(row, inc(at));
+        at = add(at, 2);
+        extra.push(size);
+        extra.push(count);
+        let mut native: u64 = 0;
+        for _ in 0..count {
+            let kind = self.foreign.word(row, at);
+            let offset = self.foreign.word(row, inc(at));
+            if kind == WIRE_PADDING {
+                extra.push(WIRE_PADDING);
+                extra.push(offset);
+                at = add(at, 2);
+                continue;
+            }
+            if native >= widen_u64(node.n) {
+                return false;
+            }
+            let field = self.layouts.lfield(add(widen_u64(node.a), native));
+            native = inc(native);
+            let field_at = wrapping_u64(widen_i64(field.offset));
+            if kind == WIRE_INTEGER {
+                extra.push(WIRE_INTEGER);
+                extra.push(offset);
+                extra.push(self.foreign.word(row, add(at, 2)));
+                extra.push(self.foreign.word(row, add(at, 3)));
+                extra.push(field_at);
+                at = add(at, 4);
+            } else if kind == WIRE_BYTES {
+                let bytes = self.foreign.word(row, add(at, 2));
+                let inner = self.layouts.node(field.layout);
+                if inner.kind != L_PRODUCT || widen_u64(inner.n) < bytes {
+                    return false;
+                }
+                extra.push(WIRE_BYTES);
+                extra.push(offset);
+                extra.push(bytes);
+                for j in 0..bytes {
+                    let element = self.layouts.lfield(add(widen_u64(inner.a), j));
+                    extra.push(add(field_at, wrapping_u64(widen_i64(element.offset))));
+                }
+                at = add(at, 3);
+            } else if kind == WIRE_STRUCT {
+                extra.push(WIRE_STRUCT);
+                extra.push(offset);
+                extra.push(field_at);
+                at = add(at, 2);
+                if !self.body_wire(row, inout at, field.layout, inout extra) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
         true
     }
 

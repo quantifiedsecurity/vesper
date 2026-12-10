@@ -5449,6 +5449,91 @@ fn vesper_foreign_floats_and_validated_results_match() {
     });
 }
 
+/// Pointers to wire structs and nullable scalars (#6912): a struct marshalled
+/// through a buffer in its C layout (big-endian, narrow, signed, byte-array
+/// and nested fields; `in`, `inout` and `out`), and an `Option` of a scalar
+/// passed as `NULL` or a scratch word.
+const FFI_POINTERS_VSYS: &str = r#"sys library Ptrs (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "ptrs",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    wire struct Pair { lo: u32, hi: u32 }
+    wire struct Hdr { magic: u32be, version: u8, tag: ByteArray[3], length: u64 }
+    wire struct Inner { a: i16, b: i8, gap: ZeroPad[1] }
+    wire struct Outer { id: u32be, inner: Inner, last: u64 }
+    fn split(value: u64, nocapture out out: Pair) -> ForeignVal[i32];
+    fn hdr_sum(nocapture in h: Hdr) -> ForeignVal[u64];
+    fn hdr_bump(nocapture inout h: Hdr) -> ForeignVal[Unit];
+    fn outer_bump(nocapture inout o: Outer) -> ForeignVal[Unit];
+    fn opt_get(nocapture in p: Option[u32]) -> ForeignVal[u32];
+    fn opt_bump(nocapture inout p: Option[u32]) -> ForeignVal[Unit];
+    fn opt_narrow(nocapture inout p: Option[i16]) -> ForeignVal[Unit];
+}
+"#;
+
+const FFI_POINTERS_SOURCE: &str = r#"
+pub fn structs() -> u64 eff [Ffi[Ptrs]] {
+    let mut pair = Pair { lo: 0, hi: 0 };
+    let ok = Ptrs::split(77309411333, inout pair);
+    let mut h = Hdr { magic: 16909060, version: 5, tag: (1, 2, 3), length: 1000 };
+    let sum = Ptrs::hdr_sum(in h);
+    Ptrs::hdr_bump(inout h);
+    let (t0, _, t2) = h.tag;
+    let mut o = Outer { id: 7, inner: Inner { a: -2, b: 3 }, last: 9 };
+    Ptrs::outer_bump(inout o);
+    let high = wrapping_add(widen_u64(pair.lo), widen_u64(pair.hi));
+    let low = wrapping_add(widen_u64(h.magic), widen_u64(h.version));
+    let tags = wrapping_add(widen_u64(t0), widen_u64(t2));
+    let nested = wrapping_add(widen_u64(o.id), o.last);
+    wrapping_add(wrapping_add(high, low), wrapping_add(wrapping_add(tags, nested), wrapping_add(sum, h.length)))
+}
+
+pub fn options() -> u64 eff [Ffi[Ptrs]] {
+    let mut p: Option[u32] = Some(41);
+    let mut q: Option[u32] = None;
+    let mut r: Option[i16] = Some(-5);
+    let x = Ptrs::opt_get(in p);
+    let y = Ptrs::opt_get(in q);
+    Ptrs::opt_bump(inout p);
+    Ptrs::opt_bump(inout q);
+    Ptrs::opt_narrow(inout r);
+    let after: u32 = match p {
+        Some(v) => v,
+        None => 0,
+    };
+    let gone: u64 = match q {
+        Some(_) => 1,
+        None => 2,
+    };
+    wrapping_add(widen_u64(wrapping_add(x, y)), wrapping_add(widen_u64(after), gone))
+}
+
+pub fn main() -> u64 eff [Ffi[Ptrs]] {
+    wrapping_add(structs(), options())
+}
+"#;
+
+const MIN_FFI_POINTERS_EMITTED: u64 = 2;
+
+#[test]
+fn vesper_foreign_struct_and_option_pointers_match() {
+    big_stack(|| {
+        let (total, emitted) =
+            foreign_bodies(FFI_POINTERS_VSYS, FFI_POINTERS_SOURCE, "ffi_pointers");
+        eprintln!(
+            "foreign pointers: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FFI_POINTERS_EMITTED,
+            "only {emitted} pointer bodies came from Vesper (expected >= {MIN_FFI_POINTERS_EMITTED})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The `tests/ffi` packages the body hook plans (#6912): each with its entry
 /// and the fewest functions that must come from Vesper, at both optimizer
 /// settings. Every package builds with 0 CLIF and 0 object differences; the
@@ -5468,8 +5553,8 @@ const FFI_PACKAGES: &[(&str, &str, u64)] = &[
 const MIN_FFI_FLOATS_EMITTED: u64 = 16;
 /// Every function of `vsys_values` but one.
 const MIN_FFI_VALUES_PACKAGE_EMITTED: u64 = 22;
-/// `bridge` without the struct pointer, slice, record and nullable cases.
-const MIN_FFI_BRIDGE_EMITTED: u64 = 14;
+/// `bridge` without the slice, record and nullable-slice cases.
+const MIN_FFI_BRIDGE_EMITTED: u64 = 16;
 /// Every function of `foreign_memory`: consumed mappings, mapping results
 /// and pinned buffers.
 const MIN_FFI_MEMORY_EMITTED: u64 = 32;
