@@ -552,16 +552,31 @@ pub fn loop_place_touched(in ck: Ck, e: u32, start: u64, end: u64) -> bool {
     false
 }
 
+// Whether the lent loop `e` iterates a sequence place (not a slice binding
+// or a view, which no write can reach).
+pub fn lent_seq_place(inout ck: Ck, e: u32) -> bool {
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == ck.ctx.world.k.chunk_seq
+}
+
 // Whether `e` iterates a sequence place of affine elements with a name or
 // `_` pattern: the loop lends each element as an `in` view
 // (`Plan::Seq { lend }`).
 pub fn lent_iter(inout ck: Ck, e: u32, pat: u32) -> bool {
     let iter = ck.ex(e);
-    if iter.kind != E_NAME && iter.kind != E_FIELD {
+    // A shared whole view of a place (`env.generics.as_slice()`) lends from
+    // a slice, as does a slice binding.
+    let view = shared_view_base(in ck, e);
+    if iter.kind != E_NAME && iter.kind != E_FIELD && view == NONE32 {
         return false;
     }
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if place_of(in ck, e, inout path) == NONE32 {
+    let place = if view != NONE32 { view } else { e };
+    if place_of(in ck, place, inout path) == NONE32 {
         return false;
     }
     let ty = ex_type(in ck, e);
@@ -569,7 +584,9 @@ pub fn lent_iter(inout ck: Ck, e: u32, pat: u32) -> bool {
         return false;
     }
     let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Named || node.name != ck.ctx.world.k.chunk_seq || node.n != 1 {
+    let sequence = node.name == ck.ctx.world.k.chunk_seq && view == NONE32;
+    let slice = node.name == ck.ctx.world.k.slice && (iter.kind == E_NAME || view != NONE32);
+    if node.kind != TyKind::Named || !(sequence || slice) || node.n != 1 {
         return false;
     }
     let kind = ck.pats.pat(pat).kind;

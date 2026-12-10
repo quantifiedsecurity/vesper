@@ -7641,12 +7641,12 @@ const LET_VIEW_SOURCES: &[(&str, bool)] = &[
     ),
     (
         "fn f(in s: ChunkSeq[ChunkSeq[u8]]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = 1; } t }",
-        false,
+        true,
     ),
 ];
 
 /// The valid sources of [`LET_VIEW_SOURCES`].
-const MIN_LET_VIEW_CERTIFIED: usize = 7;
+const MIN_LET_VIEW_CERTIFIED: usize = 8;
 
 #[test]
 fn let_bound_view_for_loops_match_rust_or_decline() {
@@ -7982,4 +7982,96 @@ fn early_returning_question_marks_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(certified >= MIN_TRY_CERTIFIED, "{certified} certified");
     assert!(tally.matched >= MIN_TRY_MATCHED, "{} match", tally.matched);
+}
+
+/// `for x in v` where `v` is an `in` slice binding or a `.as_slice()` view
+/// of an `in` parameter's place, with affine elements lent as `in` views, and
+/// bounded byte views and interval views of slice locals. `true` sources are
+/// valid; the others must match Rust or decline, never certify.
+const LENT_VIEW_SOURCES: &[(&str, bool)] = &[
+    (
+        "pub affine struct EnvG { pub name: String, pub row: bool } pub struct Env { pub generics: ChunkSeq[EnvG] } fn f(in env: Env) -> u64 { let mut t: u64 = 0; for g in env.generics.as_slice() { if g.row { t = wrapping_add(t, 1); } } t }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn f(in s: S) -> u64 { let retained = s.vals.as_slice(); let mut t: u64 = 0; for current in retained { t = wrapping_add(t, current.number); } t }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn f(in vs: Slice[V]) -> u64 { let mut t: u64 = 0; for v in vs { t = wrapping_add(t, v.number); } t }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in vs: Slice[V]) -> u64 { let mut t: u64 = 0; for v in vs { t = wrapping_add(t, keep(in v)); } t }",
+        true,
+    ),
+    (
+        "fn f(in name: Str) -> bool { let bytes = name.as_bytes(); if bytes.len() == 0 { return false; } for byte in bytes { if byte == 1 { return false; } } true }",
+        true,
+    ),
+    (
+        "pub copy struct Blk { p: u32, n: u32 } pub struct S { pub blks: ChunkSeq[Blk] } fn f(in s: S, b: u64) -> u32 { if b < s.blks.len() { let view = s.blks.as_slice(); for row in view[b..wrapping_add(b, 1)] { return row.p; } } 0 }",
+        true,
+    ),
+    (
+        "pub struct S { pub paths: ChunkSeq[u8] } fn f(in s: S, a: u64, b: u64) -> u64 { let path = s.paths[a..b]; let mut t: u64 = 0; for byte in path[1..path.len()] { t = wrapping_add(t, widen_u64(byte)); } t }",
+        true,
+    ),
+    (
+        "fn f(in pointer: ChunkSeq[u8], prefix: Str) -> bool { let suffix = pointer[prefix.len()..pointer.len()]; let mut empty = true; for byte in suffix { if byte == 47 { empty = false; } } empty }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn take(sink v: V) {} fn f(in s: S) -> u64 { let retained = s.vals.as_slice(); for current in retained { take(current); } 0 }",
+        false,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { s.clear(); t = wrapping_add(t, v.number); } t }",
+        false,
+    ),
+];
+
+/// The valid sources of [`LENT_VIEW_SOURCES`].
+const MIN_LENT_VIEW_CERTIFIED: usize = 8;
+
+#[test]
+fn lent_slice_and_byte_view_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in LENT_VIEW_SOURCES.iter().enumerate() {
+        let name = format!("lent view {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+            assert_ne!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("lent view sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LENT_VIEW_CERTIFIED,
+        "{certified} certified"
+    );
 }

@@ -5324,9 +5324,16 @@ fn for_view(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     let element = seq_elem(in ck, actual);
-    if unresolved(in ck.ctx.types, element) || mode(inout ck, element) != TyMode::Copy {
-        ck.skip = true;
-        return hole;
+    // An affine element is lent as an `in` element view, which is sound for
+    // a view of an `in` parameter's place: it cannot change during the loop
+    // (Rust binds such a view to a hidden binding and lends from that).
+    let source = binding(in ck, lookup(in ck, root));
+    let bound_source = source.pat == NONE32 && source.pass == P_IN;
+    if !(bound_source && lendable_element(inout ck, ex, element)) {
+        if unresolved(in ck.ctx.types, element) || mode(inout ck, element) != TyMode::Copy {
+            ck.skip = true;
+            return hole;
+        }
     }
     // The view reads its receiver (a shared loan, not a write).
     let set = ck.shared_view_args.try_set(w(ex.x), true);
@@ -5519,7 +5526,9 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     } else {
         seq_elem(in ck, b.ty)
     };
-    let lent_whole_seq = seq_place && iter.kind == E_NAME && is_seq(in ck, b.ty);
+    // A whole sequence place or slice binding lends affine elements.
+    let lent_whole_seq = iter.kind == E_NAME
+        && ((seq_place && is_seq(in ck, b.ty)) || (!seq_place && is_slice(in ck, b.ty)));
     let element_ok = if lent_whole_seq {
         lendable_element(inout ck, ex, element)
     } else {
@@ -5539,6 +5548,11 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         ck.skip = true;
         ck.lent_loop = false;
         return hole;
+    }
+    if b.bound_bytes_view {
+        // Reading a bounded byte view by index is a shared read of it.
+        let read = if interval { iter.x } else { ex.x };
+        let set = ck.shared_view_args.try_set(w(read), true);
     }
     for_body(inout ck, ex, element)
 }
