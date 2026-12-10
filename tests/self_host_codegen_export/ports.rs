@@ -234,13 +234,29 @@ pub fn listed(script: &str, list: &str) -> Vec<String> {
         .collect()
 }
 
+/// `path` with each `..` folded over the component before it, without the
+/// file system: a port's path can climb out of a crate directory that a
+/// Bazel runfiles tree does not hold (`crates/<crate>/../../packages/<package>`).
+fn lexical(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                folded.pop();
+            }
+            other => folded.push(other),
+        }
+    }
+    folded
+}
+
 /// The source `vesper build --lib` compiles for `port`: its path, or the
 /// joined files written to `scratch/<library>.ves`.
 pub fn port_input(port: &Port, repo: &Path, scratch: &Path) -> Result<PathBuf, String> {
     let (krate, library, source, _, _) = *port;
     let dir = repo.join("crates").join(krate);
     let input = match source {
-        Source::Path(p) => dir.join(p),
+        Source::Path(p) => lexical(&dir.join(p)),
         Source::Joined {
             list,
             dir: sub,
