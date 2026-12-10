@@ -2438,6 +2438,21 @@ fn threaded_off_builds_no_shared_memory() {
     );
 }
 
+/// 32 workers in a 1 GiB heap (16384 pages): their slabs share a quarter of the
+/// memory, so the module still builds and runs.
+#[test]
+fn many_workers_in_a_small_heap_share_a_quarter_of_it() {
+    const SMALL_HEAP_PAGES: u32 = 16_384;
+    const MANY_WORKERS: u64 = 32;
+    let options = WasmOptions {
+        max_memory_pages: SMALL_HEAP_PAGES,
+        ..WasmOptions::default()
+    };
+    let core = threaded_core_with(THREADED_ATOMICS_SOURCE, MANY_WORKERS, &options);
+    let (got, _) = run_threaded(&core);
+    assert_eq!(got, evaluator_number(THREADED_ATOMICS_SOURCE));
+}
+
 #[test]
 fn threaded_atomics_run_like_the_evaluator() {
     let core = threaded_core(THREADED_ATOMICS_SOURCE, 2);

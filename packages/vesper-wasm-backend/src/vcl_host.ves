@@ -27,6 +27,7 @@ const NONE32: u32 = 4294967295;
 const OP_SELECT: u8 = 27;
 const OP_I64_LOAD32_U: u8 = 53;
 const OP_I64_NE: u8 = 82;
+const OP_I64_ADD: u8 = 124;
 const OP_I64_MUL: u8 = 126;
 const OP_I64_AND: u8 = 131;
 const OP_I64_SHR_U: u8 = 136;
@@ -276,6 +277,21 @@ pub fn result_offsets(row: u64) -> ChunkSeq[u64] {
 }
 
 impl L {
+    // The heap address `offset` bytes into the return area: a constant, or in
+    // a threaded module the running thread's own (`Host::ret_global`).
+    fn ret_area_at(inout self, offset: u64) {
+        if self.host.ret_global == NONE32 {
+            self.cur_fn.code.addr_const(add(self.host.ret_area, offset));
+            return;
+        }
+        self.cur_fn.code.global_get(self.host.ret_global);
+        if offset != 0 {
+            self.cur_fn.code.i64_const(wrapping_i64(offset));
+            self.cur_fn.code.op(OP_I64_ADD);
+        }
+        self.cur_fn.code.addr();
+    }
+
     // A call of a Cranelift function (#2210): the import of its row
     // (src/vcl_host.ves) on the arguments marshalled by the row's shapes,
     // with handed-back slices copied over the caller's buffers and `Option`
@@ -424,7 +440,13 @@ impl L {
         }
         let through_memory = backs.len() > 0;
         if through_memory {
-            self.cur_fn.code.i32_const(wrapping_i64(self.host.ret_area));
+            if self.host.ret_global == NONE32 {
+                self.cur_fn.code.i32_const(wrapping_i64(self.host.ret_area));
+            } else {
+                // The thread's own return area (`ret_global`).
+                self.cur_fn.code.global_get(self.host.ret_global);
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+            }
         }
         let import = wrapping_add(self.host.i_vcl, wrapping_u32(row));
         let ret_val = self.local();
@@ -438,7 +460,7 @@ impl L {
             let offsets = result_offsets(row);
             let mut part: u64 = 0;
             if ret == RET_WORD32 || ret == RET_WORD64 || ret == RET_OPTION {
-                self.cur_fn.code.addr_const(self.host.ret_area);
+                self.ret_area_at(0);
                 if ret == RET_WORD32 {
                     self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, 0);
                 } else {
@@ -451,7 +473,7 @@ impl L {
                 self.cur_fn.code.set(ret_val);
             }
             for j in 0..backs.len() {
-                let at = add(self.host.ret_area, u64_at(in offsets, add(part, j)));
+                let at = u64_at(in offsets, add(part, j));
                 // memory.copy(view address, list address, list length * size)
                 self.cur_fn.code.get(u32_at(in backs, j));
                 if wide {
@@ -460,10 +482,10 @@ impl L {
                 } else {
                     self.cur_fn.code.op(OP_I32_WRAP_I64);
                 }
-                self.cur_fn.code.addr_const(at);
+                self.ret_area_at(at);
                 self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_PTR_OFFSET);
                 self.cur_fn.code.addr();
-                self.cur_fn.code.addr_const(at);
+                self.ret_area_at(at);
                 self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_LEN_OFFSET);
                 self.cur_fn.code.i64_const(wrapping_i64(u64_at(in back_sizes, j)));
                 self.cur_fn.code.op(OP_I64_MUL);
