@@ -1,0 +1,512 @@
+// `vesper-simd scan FILE --delimiter BYTE [--profile baseline128] [--json]`:
+// count a delimiter byte and XOR every byte of a file, and report the
+// Baseline128 scanner that does it (crates/vesper-tools/src/simd.rs).
+use @vesper-std/env::{os, os_linux, os_macos, os_windows};
+use @vesper-std/fs::{
+    IoError, arch, arch_aarch64, arch_x86_64, close_reader, error_text, open_reader, read_chunk
+};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, json_member,
+    json_string, print, push_decimal, report_error, same, starts_with_byte
+};
+
+const HELP: Str = "Usage: vesper simd scan <file> --delimiter <0..255> [--profile baseline128] [--json]\n\nCount delimiter bytes and XOR all input bytes with a runtime-checked native\nBaseline128 scanner. Reads in bounded chunks. Unsupported CPU profiles fail\nexplicitly. This host tool does not implement source-language Isa effects.\n";
+const EXPECTED: Str = "expected 'simd scan'; ";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const SCAN: Str = "scan";
+const DASH_DASH: Str = "--";
+const DELIMITER_FLAG: Str = "--delimiter";
+const PROFILE_FLAG: Str = "--profile";
+const JSON_FLAG: Str = "--json";
+const OPTION_START: u8 = 45;
+const LINE_FEED: u8 = 10;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const QUOTE: u8 = 39;
+const SCHEMA_VERSION: u64 = 1;
+// The read size of a chunk of the file: 64 KiB, the Rust tool's buffer.
+const CHUNK_BYTES: u64 = 65536;
+const MAX_DELIMITER: u64 = 255;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+// The profile names the tool takes and `IsaProfileKind`'s `{:?}` of each.
+const PROFILE_BASELINE128: Str = "baseline128";
+const PROFILE_AVX2: Str = "avx2";
+const PROFILE_AVX512: Str = "avx512";
+const PROFILE_SVE2: Str = "sve2";
+const PROFILE_RVV1: Str = "rvv1";
+const DEBUG_AVX2: Str = "Avx2";
+const DEBUG_AVX512: Str = "Avx512";
+const DEBUG_SVE2: Str = "Sve2";
+const DEBUG_RVV1: Str = "Rvv1";
+const PROFILE_CODE_BASELINE128: u64 = 0;
+const PROFILE_CODE_AVX2: u64 = 1;
+const PROFILE_CODE_AVX512: u64 = 2;
+const PROFILE_CODE_SVE2: u64 = 3;
+const PROFILE_CODE_RVV1: u64 = 4;
+
+// The scanner's metadata (crates/vesper-simd/src/lib.rs): the Vesper native
+// backend's block-program encoder.
+const EXECUTION: Str = "native_jit";
+const ABI: Str = "v1:C:(ptr,u64,u8,ptr-to-u8)->u64";
+const CODEGEN_VERSION: Str = "vesper-native-backend/block-program-v1";
+const TAIL_STRATEGY: Str = "scalar-checked-remainder";
+const VECTOR_BITS: u64 = 128;
+const SETTING_BLOCKS: Str = "blocks=scanner-words-v1";
+const SETTING_REGISTERS: Str = "registers=stack-homes";
+const SETTING_RELOCATIONS: Str = "relocations=none";
+const FLAG_SSE3: Str = "has_sse3";
+const FLAG_SSE41: Str = "has_sse41";
+const FLAG_SSE42: Str = "has_sse42";
+const FLAG_SSSE3: Str = "has_ssse3";
+const TARGET_X86_64_LINUX: Str = "x86_64-unknown-linux-gnu";
+const TARGET_X86_64_MACOS: Str = "x86_64-apple-darwin";
+const TARGET_X86_64_WINDOWS: Str = "x86_64-pc-windows-msvc";
+const TARGET_AARCH64_LINUX: Str = "aarch64-unknown-linux-gnu";
+const TARGET_AARCH64_MACOS: Str = "aarch64-apple-darwin";
+const UNSUPPORTED_HOST: Str = "SIMD JIT requires an x86_64 or AArch64 host with 64-bit pointers";
+
+// What the arguments ask for.
+struct Scan {
+    input: ChunkSeq[u8],
+    delimiter: u8,
+    profile: u64,
+    json: bool
+}
+
+enum Request {
+    Help,
+    Run(Scan),
+    Rejected(ChunkSeq[u8]),
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn is_help(in text: Slice[u8]) -> bool {
+    same(in text, in HELP_LONG.as_bytes()) || same(in text, in HELP_SHORT.as_bytes())
+}
+
+// The profile `name` selects, or false for an unknown one.
+fn profile_of(in name: Slice[u8], inout code: u64) -> bool {
+    if same(in name, in PROFILE_BASELINE128.as_bytes()) {
+        code = PROFILE_CODE_BASELINE128;
+        return true;
+    }
+    if same(in name, in PROFILE_AVX2.as_bytes()) {
+        code = PROFILE_CODE_AVX2;
+        return true;
+    }
+    if same(in name, in PROFILE_AVX512.as_bytes()) {
+        code = PROFILE_CODE_AVX512;
+        return true;
+    }
+    if same(in name, in PROFILE_SVE2.as_bytes()) {
+        code = PROFILE_CODE_SVE2;
+        return true;
+    }
+    if same(in name, in PROFILE_RVV1.as_bytes()) {
+        code = PROFILE_CODE_RVV1;
+        return true;
+    }
+    false
+}
+
+// Whether `text` is non-empty and all ASCII digits.
+fn all_digits(in text: Slice[u8]) -> bool {
+    if text.len() == 0 {
+        return false;
+    }
+    for i in 0..text.len() {
+        let b = match text.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        if b < DIGIT_ZERO || b > DIGIT_NINE {
+            return false;
+        }
+    }
+    true
+}
+
+// `text.parse::<u8>()` of digits only: false when the value exceeds 255.
+fn parse_byte(in text: Slice[u8], inout value: u8) -> bool {
+    let mut total: u64 = 0;
+    for i in 0..text.len() {
+        let b = match text.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        total = wrapping_add(
+            wrapping_mul(total, DECIMAL_BASE),
+            widen_u64(wrapping_sub(b, DIGIT_ZERO))
+        );
+        if total > MAX_DELIMITER {
+            return false;
+        }
+    }
+    value = wrapping_u8(total);
+    true
+}
+
+fn rejected_text(in text: Str) -> Request {
+    Request::Rejected(copy_of(text))
+}
+
+fn parse_arguments(in args: Arguments) -> Request {
+    let count = argument_count(in args);
+    let first = argument(in args, 0);
+    if count > 0 && is_help(in first.as_slice()) {
+        return Request::Help;
+    }
+    if count == 0 || !same(in first.as_slice(), in SCAN.as_bytes()) {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in EXPECTED.as_bytes());
+        message.extend(in HELP.as_bytes());
+        return Request::Rejected(message);
+    }
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut have_input = false;
+    let mut delimiter: u8 = 0;
+    let mut have_delimiter = false;
+    let mut profile: u64 = PROFILE_CODE_BASELINE128;
+    let mut have_profile = false;
+    let mut json = false;
+    let mut positional_only = false;
+    let mut i: u64 = 1;
+    loop {
+        if i >= count {
+            break;
+        }
+        let a = argument(in args, i);
+        let text = a.as_slice();
+        i = wrapping_add(i, 1);
+        if !positional_only {
+            if is_help(in text) {
+                return Request::Help;
+            }
+            if same(in text, in DASH_DASH.as_bytes()) {
+                positional_only = true;
+                continue;
+            }
+            if same(in text, in DELIMITER_FLAG.as_bytes()) {
+                if have_delimiter {
+                    return rejected_text("--delimiter may only be supplied once");
+                }
+                if i >= count {
+                    return rejected_text("--delimiter requires a byte (0..255)");
+                }
+                let v = argument(in args, i);
+                i = wrapping_add(i, 1);
+                if !all_digits(in v.as_slice()) {
+                    return rejected_text("--delimiter requires a decimal byte (0..255)");
+                }
+                if !parse_byte(in v.as_slice(), inout delimiter) {
+                    return rejected_text("delimiter exceeds 255");
+                }
+                have_delimiter = true;
+                continue;
+            }
+            if same(in text, in PROFILE_FLAG.as_bytes()) {
+                if have_profile {
+                    return rejected_text("--profile may only be supplied once");
+                }
+                let mut known = false;
+                if i < count {
+                    let v = argument(in args, i);
+                    known = profile_of(in v.as_slice(), inout profile);
+                }
+                i = wrapping_add(i, 1);
+                if !known {
+                    return rejected_text("unknown or missing SIMD profile");
+                }
+                have_profile = true;
+                continue;
+            }
+            if same(in text, in JSON_FLAG.as_bytes()) {
+                if json {
+                    return rejected_text("--json may only be supplied once");
+                }
+                json = true;
+                continue;
+            }
+            if starts_with_byte(in text, OPTION_START) {
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                message.extend(in "unknown simd option '".as_bytes());
+                message.extend(in text);
+                message.push(QUOTE);
+                return Request::Rejected(message);
+            }
+        }
+        if have_input {
+            return rejected_text("simd scan accepts one input file");
+        }
+        input.extend(in text);
+        have_input = true;
+    }
+    if !have_input {
+        return rejected_text("simd scan requires an input file");
+    }
+    if !have_delimiter {
+        return rejected_text("simd scan requires --delimiter <0..255>");
+    }
+    Request::Run(Scan { input: input, delimiter: delimiter, profile: profile, json: json })
+}
+
+// `IsaProfileKind`'s `{:?}` for the profiles the scanner does not have.
+fn profile_debug(code: u64) -> Str {
+    if code == PROFILE_CODE_AVX2 {
+        DEBUG_AVX2
+    } else if code == PROFILE_CODE_AVX512 {
+        DEBUG_AVX512
+    } else if code == PROFILE_CODE_SVE2 {
+        DEBUG_SVE2
+    } else {
+        DEBUG_RVV1
+    }
+}
+
+// Why the host cannot run the scanner: the error text, or nothing. Only
+// x86-64 and AArch64 on Linux and macOS, and x86-64 Windows, have one.
+fn unsupported_host() -> bool {
+    let a = arch();
+    let system = os();
+    if a == arch_x86_64() {
+        return !(system == os_linux() || system == os_macos() || system == os_windows());
+    }
+    if a == arch_aarch64() {
+        return !(system == os_linux() || system == os_macos());
+    }
+    true
+}
+
+// The target the scanner is for: the host's, `Baseline128`'s object triple.
+fn host_target() -> Str {
+    let system = os();
+    if arch() == arch_x86_64() {
+        if system == os_windows() {
+            return TARGET_X86_64_WINDOWS;
+        }
+        if system == os_macos() {
+            return TARGET_X86_64_MACOS;
+        }
+        return TARGET_X86_64_LINUX;
+    }
+    if system == os_macos() {
+        return TARGET_AARCH64_MACOS;
+    }
+    TARGET_AARCH64_LINUX
+}
+
+// Count `data`'s delimiters and XOR its bytes into the running totals.
+fn scan(in data: Slice[u8], delimiter: u8, inout matches: u64, inout xor: u8) {
+    for i in 0..data.len() {
+        let b = match data.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        if b == delimiter {
+            matches = wrapping_add(matches, 1);
+        }
+        xor = xor ^ b;
+    }
+}
+
+fn indent(inout r#out: ChunkSeq[u8], levels: u64) {
+    for _ in 0..levels {
+        r#out.extend(in "  ".as_bytes());
+    }
+}
+
+// A string element of a pretty-printed array at depth 3, with its comma.
+fn array_item(inout r#out: ChunkSeq[u8], in text: Str, last: bool) {
+    r#out.push(LINE_FEED);
+    indent(inout r#out, 3);
+    json_string(inout r#out, in text.as_bytes());
+    if !last {
+        r#out.push(44);
+    }
+}
+
+// A member of the `code` object at depth 2: its comma, the line feed, the
+// indent and the quoted key.
+fn code_member(inout r#out: ChunkSeq[u8], in key: Str, first: bool) {
+    if !first {
+        r#out.push(44);
+    }
+    r#out.push(LINE_FEED);
+    indent(inout r#out, 2);
+    json_string(inout r#out, in key.as_bytes());
+    r#out.extend(in ": ".as_bytes());
+}
+
+fn code_text(inout r#out: ChunkSeq[u8], in key: Str, in value: Str, first: bool) {
+    code_member(inout r#out, in key, first);
+    json_string(inout r#out, in value.as_bytes());
+}
+
+// `serde_json::to_string_pretty` of the scan report, then a line feed.
+fn report(bytes: u64, delimiter: u8, matches: u64, xor: u8) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let x86 = arch() == arch_x86_64();
+    r#out.push(123);
+    json_member(inout r#out, in "bytes", true);
+    push_decimal(inout r#out, bytes);
+    json_member(inout r#out, in "code", false);
+    r#out.push(123);
+    code_text(inout r#out, in "abi", in ABI, true);
+    code_member(inout r#out, in "codegen_settings", false);
+    r#out.push(91);
+    array_item(inout r#out, in SETTING_BLOCKS, false);
+    array_item(inout r#out, in SETTING_REGISTERS, false);
+    array_item(inout r#out, in SETTING_RELOCATIONS, true);
+    r#out.push(LINE_FEED);
+    indent(inout r#out, 2);
+    r#out.push(93);
+    code_text(inout r#out, in "codegen_version", in CODEGEN_VERSION, false);
+    code_member(inout r#out, in "enabled_isa_flags", false);
+    r#out.push(91);
+    if x86 {
+        array_item(inout r#out, in FLAG_SSE3, false);
+        array_item(inout r#out, in FLAG_SSE41, false);
+        array_item(inout r#out, in FLAG_SSE42, false);
+        array_item(inout r#out, in FLAG_SSSE3, true);
+        r#out.push(LINE_FEED);
+        indent(inout r#out, 2);
+    }
+    r#out.push(93);
+    code_text(inout r#out, in "profile", in PROFILE_BASELINE128, false);
+    code_text(inout r#out, in "tail_strategy", in TAIL_STRATEGY, false);
+    code_text(inout r#out, in "target", in host_target(), false);
+    code_member(inout r#out, in "vector_bits", false);
+    push_decimal(inout r#out, VECTOR_BITS);
+    r#out.push(LINE_FEED);
+    indent(inout r#out, 1);
+    r#out.push(125);
+    json_member(inout r#out, in "delimiter", false);
+    push_decimal(inout r#out, widen_u64(delimiter));
+    json_member(inout r#out, in "execution", false);
+    json_string(inout r#out, in EXECUTION.as_bytes());
+    json_member(inout r#out, in "matches", false);
+    push_decimal(inout r#out, matches);
+    json_member(inout r#out, in "schema_version", false);
+    push_decimal(inout r#out, SCHEMA_VERSION);
+    json_member(inout r#out, in "xor", false);
+    push_decimal(inout r#out, widen_u64(xor));
+    r#out.push(LINE_FEED);
+    r#out.push(125);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+// `bytes=… delimiter=… matches=… xor=…` and a line feed.
+fn line(bytes: u64, delimiter: u8, matches: u64, xor: u8) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in "bytes=".as_bytes());
+    push_decimal(inout r#out, bytes);
+    r#out.extend(in " delimiter=".as_bytes());
+    push_decimal(inout r#out, widen_u64(delimiter));
+    r#out.extend(in " matches=".as_bytes());
+    push_decimal(inout r#out, matches);
+    r#out.extend(in " xor=".as_bytes());
+    push_decimal(inout r#out, widen_u64(xor));
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+// Scan the file in chunks of `CHUNK_BYTES`: its length, matches and XOR, or
+// the I/O error. The reader is closed on every path.
+fn scan_file(
+    in path: Slice[u8],
+    delimiter: u8,
+    inout bytes: u64,
+    inout matches: u64,
+    inout xor: u8
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let mut reader = open_reader(in path);
+        let mut chunk: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        loop {
+            let n = read_chunk(inout reader, inout chunk, CHUNK_BYTES);
+            if n == 0 {
+                break;
+            }
+            bytes = wrapping_add(bytes, n);
+            scan(in chunk.as_slice(), delimiter, inout matches, inout xor);
+        }
+        close_reader(sink reader);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn failed(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    report_error(in message);
+    EXIT_FAILED
+}
+
+fn printed(in text: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    if print(in text) { EXIT_OK } else { EXIT_PANIC }
+}
+
+fn execute(in request: Scan) -> u64 eff [Ffi[StdFs]] {
+    if request.profile != PROFILE_CODE_BASELINE128 {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in "SIMD profile ".as_bytes());
+        message.extend(in profile_debug(request.profile).as_bytes());
+        message.extend(in " is not implemented".as_bytes());
+        return failed(in message.as_slice());
+    }
+    if unsupported_host() {
+        return failed(in UNSUPPORTED_HOST.as_bytes());
+    }
+    let mut bytes: u64 = 0;
+    let mut matches: u64 = 0;
+    let mut xor: u8 = 0;
+    match scan_file(
+        in request.input.as_slice(),
+        request.delimiter,
+        inout bytes,
+        inout matches,
+        inout xor
+    ) {
+        Option::Some(e) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in request.input.as_slice());
+            message.push(COLON);
+            message.push(SPACE);
+            let text = error_text(e);
+            message.extend(in text.as_slice());
+            return failed(in message.as_slice());
+        },
+        Option::None => (),
+    }
+    if request.json {
+        let text = report(bytes, request.delimiter, matches, xor);
+        return printed(in text.as_slice());
+    }
+    let text = line(bytes, request.delimiter, matches, xor);
+    printed(in text.as_slice())
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    match parse_arguments(in args) {
+        Request::Help => printed(in HELP.as_bytes()),
+        Request::Rejected(message) => failed(in message.as_slice()),
+        Request::Run(request) => execute(in request),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

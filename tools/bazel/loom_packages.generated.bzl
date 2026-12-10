@@ -185,6 +185,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-resolve",
     "packages/vesper-tool-sbom",
     "packages/vesper-tool-semver",
+    "packages/vesper-tool-simd",
     "packages/vesper-tool-tee",
     "packages/vesper-tool-traceparent",
     "packages/vesper-tour",

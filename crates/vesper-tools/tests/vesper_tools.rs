@@ -3275,7 +3275,120 @@ const ATTEST_CASES: &[Case] = &[
     ),
 ];
 
+const SCAN_INPUT: &str = "input";
+const SCAN_TEXT: &[u8] = b"a,b,,c\n";
+/// Bytes of every value, in a pattern that crosses the 16-byte vector and
+/// the 64 KiB read-chunk boundaries (65 536, 65 537 and more than two chunks).
+const fn scan_pattern<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    let mut at = 0;
+    while at < N {
+        bytes[at] = ((at * 131 + 7) % 256) as u8;
+        at += 1;
+    }
+    bytes
+}
+const SCAN_16: &[u8] = &scan_pattern::<16>();
+const SCAN_17: &[u8] = &scan_pattern::<17>();
+const SCAN_CHUNK: &[u8] = &scan_pattern::<65_536>();
+const SCAN_CHUNK_PLUS_1: &[u8] = &scan_pattern::<65_537>();
+const SCAN_MANY: &[u8] = &scan_pattern::<131_089>();
+
+/// A run of `args` over `input` holding `contents`.
+macro_rules! scan_case {
+    ($args:expr, $contents:expr $(,)?) => {
+        with_files($args, &[(SCAN_INPUT, $contents)], &[])
+    };
+}
+
+const SIMD_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&[]),
+    args(&["bogus"]),
+    args(&["scan", "--help"]),
+    args(&["scan"]),
+    args(&["scan", SCAN_INPUT]),
+    args(&["scan", "--delimiter", "1"]),
+    args(&["scan", SCAN_INPUT, "--delimiter"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "x"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", ""]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "256"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "99999999999999999999999"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--delimiter", "2"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--profile", "avx2"]),
+    args(&["scan", "missing", "--delimiter", "1", "--profile", "avx512"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--profile", "sve2"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--profile", "rvv1"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--profile", "nope"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--profile"]),
+    args(&[
+        "scan",
+        SCAN_INPUT,
+        "--delimiter",
+        "1",
+        "--profile",
+        "baseline128",
+        "--profile",
+        "baseline128",
+    ]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--json", "--json"]),
+    args(&["scan", SCAN_INPUT, "other", "--delimiter", "1"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "-x"]),
+    args(&["scan", "--delimiter", "1", "--", "-x"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "1", "--help"]),
+    args(&["scan", SCAN_INPUT, "--delimiter", "--json"]),
+    args(&["scan", "missing", "--delimiter", "1"]),
+    args(&["scan", "missing", "--delimiter", "1", "--json"]),
+    with_files(
+        &["scan", "dir", "--delimiter", "1"],
+        &[("dir/file", b"x")],
+        &[],
+    ),
+    scan_case!(&["scan", SCAN_INPUT, "--delimiter", "44"], SCAN_TEXT),
+    scan_case!(
+        &["scan", SCAN_INPUT, "--delimiter", "044", "--json"],
+        SCAN_TEXT
+    ),
+    scan_case!(
+        &["scan", "--delimiter", "44", "--json", SCAN_INPUT],
+        SCAN_TEXT
+    ),
+    scan_case!(&["scan", "--", SCAN_INPUT, "--delimiter", "10"], SCAN_TEXT),
+    scan_case!(&["scan", SCAN_INPUT, "--delimiter", "0"], b""),
+    scan_case!(&["scan", SCAN_INPUT, "--delimiter", "0", "--json"], b""),
+    scan_case!(
+        &[
+            "scan",
+            SCAN_INPUT,
+            "--delimiter",
+            "255",
+            "--profile",
+            "baseline128"
+        ],
+        SCAN_16
+    ),
+    scan_case!(&["scan", SCAN_INPUT, "--delimiter", "7", "--json"], SCAN_17),
+    scan_case!(&["scan", SCAN_INPUT, "--delimiter", "7"], SCAN_CHUNK),
+    scan_case!(
+        &["scan", SCAN_INPUT, "--delimiter", "138", "--json"],
+        SCAN_CHUNK_PLUS_1
+    ),
+    scan_case!(&["scan", SCAN_INPUT, "--delimiter", "0"], SCAN_MANY),
+    scan_case!(
+        &["scan", SCAN_INPUT, "--delimiter", "255", "--json"],
+        SCAN_MANY
+    ),
+];
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "simd",
+        rust: env!("CARGO_BIN_EXE_vesper-simd"),
+        package: "vesper-tool-simd",
+        cases: SIMD_CASES,
+        generated: no_generated,
+    },
     Tool {
         name: "audit",
         rust: env!("CARGO_BIN_EXE_vesper-audit"),
