@@ -1424,8 +1424,9 @@ fn check_forge_programs(judge: &mut Judge) {
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
 /// functions over scalars, tuples, slices and type parameters, rows of
 /// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// `with_struct` and the nested, linear and generic types are outside it and
-/// are declined, so are the doc comments with a link or a non-ASCII text.
+/// Structs and enums of scalar fields are in it (slice 4); nested, linear and
+/// generic types are outside it and declined, so are the doc comments with a
+/// link or a non-ASCII text.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1503,10 +1504,10 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 17;
+const MIN_DOC_JSON_ANSWERS: usize = 36;
 
-/// `doc --json` of [`DOC_JSON_SOURCES`] answers as recorded from the shipped
-/// compiler, byte for byte, or declines.
+/// `doc --json` and `doc` (the page) of [`DOC_JSON_SOURCES`] answer as recorded
+/// from the shipped compiler, byte for byte, or decline.
 fn check_doc_json(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("doc-json");
@@ -1514,12 +1515,14 @@ fn check_doc_json(judge: &mut Judge) {
     for (name, text) in DOC_JSON_SOURCES {
         let path = work.join(format!("{name}.ves"));
         std::fs::write(&path, text).unwrap();
-        let args = vec![
-            String::from("doc"),
-            String::from("--json"),
-            path.to_string_lossy().into_owned(),
-        ];
-        judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        for json in [true, false] {
+            let mut args = vec![String::from("doc")];
+            if json {
+                args.push(String::from("--json"));
+            }
+            args.push(path.to_string_lossy().into_owned());
+            judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        }
     }
     eprintln!(
         "doc json: {} answered, {} declined",

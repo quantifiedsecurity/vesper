@@ -23,7 +23,11 @@ use self::types::{
     adt_name, max_types, plain_adt, put_type_badges, put_type_heatmaps, put_types, put_visuals,
     sorted_adts
 };
-use self::emit::{bytes_equal, bytes_less, hex_digit, is_scalar, put, put_json_string, put_number};
+use self::codex::{codex_page};
+use self::emit::{
+    bytes_equal, bytes_less, is_scalar, push_bytes, push_hex_byte, push_word, put, put_json_string,
+    put_number
+};
 use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::preflight::{extend_range};
 use self::walk::{
@@ -37,7 +41,6 @@ const MAX_NAME_BYTES: u64 = 32;
 // `Limits::default().max_output_bytes`.
 const MAX_OUTPUT_BYTES: u64 = 2097152;
 // Bytes of the budget word that leads a request of `pretty_json`.
-const WORD_BYTES: u64 = 8;
 // The status byte that leads a result of `pretty_json`.
 const RESULT_OK: u8 = 0;
 
@@ -92,6 +95,7 @@ const TYPE_SLICE: Str = "Slice";
 const TYPE_CHUNK_SEQ: Str = "ChunkSeq";
 const TYPE_RUNTIME_ERROR: Str = "RuntimeError";
 const TYPE_ARITH_OVERFLOW: Str = "ArithOverflow";
+const MODE_CROSSINGS_EMPTY: Str = "{\"tables\":[],\"unsupported\":[]}";
 const GENERIC_SEARCH_NOTE: Str = "generic/row binder instantiation is unsupported by search";
 const ABORTABLE_EVIDENCE: Str = "Fail may abort the call; no linear parameter stays live across it";
 
@@ -136,15 +140,6 @@ fn limitation(i: u64) -> Str {
         return LIMITATION_5;
     }
     LIMITATION_6
-}
-
-// A little-endian `u64` word.
-fn push_word(inout o: ChunkSeq[u8], value: u64) {
-    let mut rest = value;
-    for _i in 0..WORD_BYTES {
-        o.push(wrapping_u8(rest & 255));
-        rest = rest >> 8;
-    }
 }
 
 fn put_literal_string(inout o: ChunkSeq[u8], in text: Str) {
@@ -1161,11 +1156,19 @@ fn put_target(inout o: ChunkSeq[u8], in name: Slice[u8], in kind: Str) {
     put(inout o, in "\"}");
 }
 
-// The link targets: functions and types together, in path order.
-fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32], in adts: ChunkSeq[u32]) {
+// The mask of a node id in `target_order`.
+const TARGET_ID_MASK: u32 = 2147483647;
+const ANCHOR_PREFIX: Str = "vesper-doc-";
+
+// A type in `target_order`: the node id with this bit set.
+const TARGET_TYPE: u32 = 2147483648;
+
+// The link targets: functions and types together, in path order; a type is
+// its node id with `TARGET_TYPE` set.
+fn target_order(in a: Ast, in order: ChunkSeq[u32], in adts: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut all: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut f: u64 = 0;
     let mut t: u64 = 0;
-    let mut first = true;
     loop {
         if f >= order.len() && t >= adts.len() {
             break;
@@ -1182,18 +1185,64 @@ fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32], in adt
         };
         let take_type = f >= order.len()
             || (t < adts.len() && bytes_less(in tname.as_bytes(), in fname.as_bytes()));
-        if !first {
-            o.push(44);
-        }
-        first = false;
         if take_type {
-            put_target(inout o, in tname.as_bytes(), in "type");
+            all.push(adts.try_get(t).unwrap_or(none()) | TARGET_TYPE);
             t = wrapping_add(t, 1);
         } else {
-            put_target(inout o, in fname.as_bytes(), in "function");
+            all.push(order.try_get(f).unwrap_or(none()));
             f = wrapping_add(f, 1);
         }
     }
+    all
+}
+
+fn target_name(in a: Ast, target: u32) -> String {
+    if target >= TARGET_TYPE {
+        return adt_name(in a, target & TARGET_ID_MASK);
+    }
+    fn_name(in a, target)
+}
+
+fn target_kind(target: u32) -> Str {
+    if target >= TARGET_TYPE {
+        return "type";
+    }
+    "function"
+}
+
+fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in all: ChunkSeq[u32]) {
+    for i in 0..all.len() {
+        if i != 0 {
+            o.push(44);
+        }
+        let target = all.try_get(i).unwrap_or(none());
+        let name = target_name(in a, target);
+        put(inout o, in "{\"path\":");
+        put_json_string(inout o, in name.as_bytes());
+        put(inout o, in ",\"kind\":\"");
+        put(inout o, in target_kind(target));
+        put(inout o, in "\"}");
+    }
+}
+
+// The targets of a `linked_page` request: per target its anchor id
+// (`vesper-doc-<kind>-<hex of the path>`) and its path.
+fn encode_targets(in a: Ast, in all: ChunkSeq[u32]) -> ChunkSeq[u8] {
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..all.len() {
+        let target = all.try_get(i).unwrap_or(none());
+        let name = target_name(in a, target);
+        let mut anchor: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout anchor, in ANCHOR_PREFIX);
+        put(inout anchor, in target_kind(target));
+        anchor.push(45);
+        for k in 0..name.len() {
+            push_hex_byte(inout anchor, name.as_bytes().try_get(k).unwrap_or(0));
+        }
+        push_bytes(inout r, in anchor.as_slice());
+        push_bytes(inout r, in name.as_bytes());
+    }
+    r
 }
 
 // `Document.module_docs` and `doc_comments`, as the JSON members that follow
@@ -1247,6 +1296,7 @@ fn put_document(
     in a: Ast,
     in order: ChunkSeq[u32],
     in adts: ChunkSeq[u32],
+    in targets: ChunkSeq[u32],
     in source: Slice[u8],
     in t: Tokens,
     in scan: DocScan
@@ -1295,7 +1345,7 @@ fn put_document(
     put(inout o, in "],\"intra_doc_links\":{\"status\":\"resolved\",\"source_bytes\":");
     put_number(inout o, source_bytes);
     put(inout o, in ",\"targets\":[");
-    put_targets(inout o, in a, in order, in adts);
+    put_targets(inout o, in a, in targets);
     put(inout o, in "],\"references\":[],\"diagnostics\":[]}}");
 }
 
@@ -1519,9 +1569,9 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
 
 // ---------------------------------------------------------------- entry
 
-// The report of a module the class covers, as `vesper doc --json` prints
-// it, or a decline.
-pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens) -> Report {
+// The report of a module the class covers, as `vesper doc --json` prints it
+// (`json`) or as the page `vesper doc` prints, or a decline.
+pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens, json: bool) -> Report {
     if !admits(in a, in source) {
         return declined_report();
     }
@@ -1531,33 +1581,79 @@ pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens) -> Report {
     }
     let order = sorted_functions(in a);
     let adts = sorted_adts(in a);
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    // The request of `pretty_json`: the output budget, then the compact JSON.
-    push_word(inout o, MAX_OUTPUT_BYTES);
-    put(inout o, in "{\"schema_version\":1,\"status\":\"valid\",\"document\":");
-    put_document(inout o, in a, in order, in adts, in source, in t, in scan);
-    put(inout o, in ",\"search\":null,\"visuals\":");
-    put_visuals(inout o, in a, in adts);
+    let targets = target_order(in a, in order, in adts);
+    // The parts of the report, each as the compact JSON serde writes.
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_document(inout document, in a, in order, in adts, in targets, in source, in t, in scan);
+    let mut visuals: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_visuals(inout visuals, in a, in adts);
     put(
-        inout o,
-        in "\"unsupported_layouts\":[],\"typestate_edges\":[],\"typestates\":[],\"typestate_labels\":[]},"
+        inout visuals,
+        in "\"unsupported_layouts\":[],\"typestate_edges\":[],\"typestates\":[],\"typestate_labels\":[]}"
     );
-    put(inout o, in "\"badges\":[");
-    put_badges(inout o, in a, in order);
-    put_type_badges(inout o, in a, in adts, order.len() == 0);
-    put(inout o, in "],\"proof_audits\":[],\"heatmaps\":{\"heatmaps\":[],\"unsupported\":[");
-    put_type_heatmaps(inout o, in a, in adts);
-    put(inout o, in "]},");
-    put(inout o, in "\"may_use\":{\"functions\":[");
-    if !put_may_use(inout o, in a, in order) {
+    let mut badges: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout badges, in "[");
+    put_badges(inout badges, in a, in order);
+    put_type_badges(inout badges, in a, in adts, order.len() == 0);
+    put(inout badges, in "]");
+    let mut heatmap: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout heatmap, in "{\"heatmaps\":[],\"unsupported\":[");
+    put_type_heatmaps(inout heatmap, in a, in adts);
+    put(inout heatmap, in "]}");
+    let mut may_use: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout may_use, in "{\"functions\":[");
+    if !put_may_use(inout may_use, in a, in order) {
         return declined_report();
     }
-    put(inout o, in "],\"unsupported\":[]},\"mode_crossings\":{\"tables\":[],\"unsupported\":[]},");
-    put(inout o, in "\"capabilities\":{\"items\":[");
-    put_capabilities(inout o, in a, in order);
-    put(inout o, in "]},\"impl_methods\":[],\"search_index\":");
-    put_search_index(inout o, in a, in order);
-    put(inout o, in ",\"certificates\":[]}");
+    put(inout may_use, in "],\"unsupported\":[]}");
+    let mut caps: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout caps, in "{\"items\":[");
+    put_capabilities(inout caps, in a, in order);
+    put(inout caps, in "]}");
+    let mut index: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_search_index(inout index, in a, in order);
+    // The whole report, compact.
+    let mut compact: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout compact, in "{\"schema_version\":1,\"status\":\"valid\",\"document\":");
+    compact.extend(in document.as_slice());
+    put(inout compact, in ",\"search\":null,\"visuals\":");
+    compact.extend(in visuals.as_slice());
+    put(inout compact, in ",\"badges\":");
+    compact.extend(in badges.as_slice());
+    put(inout compact, in ",\"proof_audits\":[],\"heatmaps\":");
+    compact.extend(in heatmap.as_slice());
+    put(inout compact, in ",\"may_use\":");
+    compact.extend(in may_use.as_slice());
+    put(
+        inout compact,
+        in ",\"mode_crossings\":{\"tables\":[],\"unsupported\":[]},\"capabilities\":"
+    );
+    compact.extend(in caps.as_slice());
+    put(inout compact, in ",\"impl_methods\":[],\"search_index\":");
+    compact.extend(in index.as_slice());
+    put(inout compact, in ",\"certificates\":[]}");
+    if !json {
+        let encoded = encode_targets(in a, in targets);
+        let page = codex_page(
+            in a,
+            in adts,
+            in source,
+            in scan,
+            in compact.as_slice(),
+            targets.len(),
+            in encoded.as_slice(),
+            in badges.as_slice(),
+            in heatmap.as_slice(),
+            in may_use.as_slice(),
+            in MODE_CROSSINGS_EMPTY.as_bytes(),
+            in caps.as_slice()
+        );
+        return Report { declined: page.declined, bytes: page.bytes };
+    }
+    // The request of `pretty_json`: the output budget, then the compact JSON.
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_word(inout o, MAX_OUTPUT_BYTES);
+    o.extend(in compact.as_slice());
     let result = pretty_json(in o.as_slice());
     if result.try_get(0).unwrap_or(1) != RESULT_OK {
         return declined_report();

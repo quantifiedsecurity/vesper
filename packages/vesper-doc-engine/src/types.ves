@@ -9,7 +9,10 @@ use @vesper/ast::{Ast, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at}
 use @vesper/check-collect::{name_text};
 use self::docs::{docs_before};
 use self::preflight::{extend_range};
-use self::emit::{bytes_equal, bytes_less, is_scalar, put, put_json_string, put_number};
+use self::emit::{
+    bytes_equal, bytes_less, is_scalar, push_hex_byte, put, put_json_string, put_number
+};
+use @vesper/doc::{layout_svg};
 use self::walk::{adt_node, field_node, item_node, variant_node};
 use @vesper/front::{Tokens};
 
@@ -36,6 +39,8 @@ const MIN_LAYOUT_BYTES: u64 = 8;
 // Bytes of a cache line (`CACHE_LINE_BYTES`).
 const CACHE_LINE_BYTES: u64 = 64;
 
+// The status byte that leads an OK result of a renderer.
+const RESULT_OK: u8 = 0;
 // Ends each interned name.
 const NAME_END: u8 = 0;
 
@@ -346,54 +351,27 @@ fn same_range(in text: Slice[u8], from: u64, to: u64, in name: Slice[u8]) -> boo
     true
 }
 
-// `visuals.symbols` and `visuals.layouts`: the layout diagram of every struct
-// (an enum has no single byte ruler and is left out), the symbols its field
-// names intern in order. `Some` text of the two members, joined by the
-// caller, would need two passes: both are written here, symbols first.
-pub fn put_visuals(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
+// The symbol table of the layouts: every field name of every struct, in the
+// order the layouts intern them (NUL-ended).
+fn symbol_table(in a: Ast, in adts: ChunkSeq[u32]) -> ChunkSeq[u8] {
     let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut layouts: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut first = true;
     for k in 0..adts.len() {
-        let id = adts.try_get(k).unwrap_or(none());
-        let n = adt_node(in a, id);
+        let n = adt_node(in a, adts.try_get(k).unwrap_or(none()));
         if n.is_enum {
             continue;
         }
-        if !first {
-            layouts.push(44);
-        }
-        first = false;
-        let name = name_text(in a, n.name);
-        put(inout layouts, in "{\"name\":");
-        put_json_string(inout layouts, in name.as_bytes());
-        put(inout layouts, in ",\"source\":\"native\",\"bytes\":");
-        put_number(inout layouts, layout_bytes(in a, id));
-        put(inout layouts, in ",\"alignment\":8,\"spans\":[");
         let variant = variant_node(in a, list_at(in a, n.variants, 0));
-        let mut offset: u64 = 0;
         for i in 0..list_len(in a, variant.fields) {
-            if i != 0 {
-                layouts.push(44);
-            }
             let f = field_node(in a, list_at(in a, variant.fields, i));
             let fname = name_text(in a, f.name);
-            let sym = intern(inout names, in fname.as_bytes());
-            let bytes = field_bytes(in a, f.ty);
-            put(inout layouts, in "{\"byte_offset\":");
-            put_number(inout layouts, offset);
-            put(inout layouts, in ",\"byte_width\":");
-            put_number(inout layouts, bytes);
-            put(inout layouts, in ",\"cache_line_idx\":");
-            put_number(inout layouts, offset / CACHE_LINE_BYTES);
-            put(inout layouts, in ",\"endian_tag\":0,\"is_hot_tile_col\":0,\"field_sym_id\":");
-            put_number(inout layouts, sym);
-            o_close(inout layouts);
-            offset = wrapping_add(offset, bytes);
+            let _ = intern(inout names, in fname.as_bytes());
         }
-        put(inout layouts, in "]}");
     }
-    put(inout o, in "{\"symbols\":{\"names\":[");
+    names
+}
+
+fn put_names_json(inout o: ChunkSeq[u8], in names: ChunkSeq[u8]) {
+    put(inout o, in "{\"names\":[");
     let mut start: u64 = 0;
     for i in 0..names.len() {
         if names.try_get(i).unwrap_or(1) == NAME_END {
@@ -406,13 +384,157 @@ pub fn put_visuals(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
             start = wrapping_add(i, 1);
         }
     }
-    put(inout o, in "]},\"layouts\":[");
-    o.extend(in layouts.as_slice());
+    put(inout o, in "]}");
+}
+
+// One `LayoutDiagram` of a struct.
+fn put_layout_object(inout o: ChunkSeq[u8], in a: Ast, id: u32, in names: ChunkSeq[u8]) {
+    let n = adt_node(in a, id);
+    let name = name_text(in a, n.name);
+    put(inout o, in "{\"name\":");
+    put_json_string(inout o, in name.as_bytes());
+    put(inout o, in ",\"source\":\"native\",\"bytes\":");
+    put_number(inout o, layout_bytes(in a, id));
+    put(inout o, in ",\"alignment\":8,\"spans\":[");
+    let variant = variant_node(in a, list_at(in a, n.variants, 0));
+    let mut offset: u64 = 0;
+    for i in 0..list_len(in a, variant.fields) {
+        if i != 0 {
+            o.push(44);
+        }
+        let f = field_node(in a, list_at(in a, variant.fields, i));
+        let fname = name_text(in a, f.name);
+        let sym = lookup(in names, in fname.as_bytes());
+        let bytes = field_bytes(in a, f.ty);
+        put(inout o, in "{\"byte_offset\":");
+        put_number(inout o, offset);
+        put(inout o, in ",\"byte_width\":");
+        put_number(inout o, bytes);
+        put(inout o, in ",\"cache_line_idx\":");
+        put_number(inout o, offset / CACHE_LINE_BYTES);
+        put(inout o, in ",\"endian_tag\":0,\"is_hot_tile_col\":0,\"field_sym_id\":");
+        put_number(inout o, sym);
+        o.push(125);
+        offset = wrapping_add(offset, bytes);
+    }
+    put(inout o, in "]}");
+}
+
+// `visuals.symbols` and `visuals.layouts`: the layout diagram of every struct
+// (an enum has no single byte ruler and is left out) and the symbols its
+// field names intern, written as the members up to and including `layouts`.
+pub fn put_visuals(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
+    let names = symbol_table(in a, in adts);
+    put(inout o, in "{\"symbols\":");
+    put_names_json(inout o, in names);
+    put(inout o, in ",\"layouts\":[");
+    let mut first = true;
+    for k in 0..adts.len() {
+        let id = adts.try_get(k).unwrap_or(none());
+        if adt_node(in a, id).is_enum {
+            continue;
+        }
+        if !first {
+            o.push(44);
+        }
+        first = false;
+        put_layout_object(inout o, in a, id, in names);
+    }
     put(inout o, in "],");
 }
 
-fn o_close(inout o: ChunkSeq[u8]) {
-    o.push(125);
+// `<section id="codex-layouts">` of the page: a heading, the ruler and the
+// record table of every struct layout. `false` when a ruler cannot be drawn
+// (the page then says why; this slice leaves such a page to Rust).
+pub fn put_layout_section(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) -> bool {
+    let names = symbol_table(in a, in adts);
+    put(inout o, in "<section id=\"codex-layouts\"><h2>Byte layouts</h2>");
+    for k in 0..adts.len() {
+        let id = adts.try_get(k).unwrap_or(none());
+        let n = adt_node(in a, id);
+        if n.is_enum {
+            continue;
+        }
+        let name = name_text(in a, n.name);
+        let bytes = layout_bytes(in a, id);
+        put(inout o, in "<article><h3>");
+        o.extend(in name.as_bytes());
+        put(inout o, in " (native ABI layout, ");
+        put_number(inout o, bytes);
+        put(inout o, in " bytes, align 8)</h3>");
+        let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout request, in "{\"diagram\":");
+        put_layout_object(inout request, in a, id, in names);
+        put(inout request, in ",\"symbols\":");
+        put_names_json(inout request, in names);
+        request.push(125);
+        let svg = layout_svg(in request.as_slice());
+        if svg.try_get(0).unwrap_or(1) != RESULT_OK {
+            return false;
+        }
+        extend_range(inout o, in svg.as_slice(), 1, svg.len());
+        put(
+            inout o,
+            in "<table><tr><th>Field</th><th>Offset</th><th>Width</th><th>Line</th><th>Endian</th><th>Record</th></tr>"
+        );
+        let variant = variant_node(in a, list_at(in a, n.variants, 0));
+        let mut offset: u64 = 0;
+        for i in 0..list_len(in a, variant.fields) {
+            let f = field_node(in a, list_at(in a, variant.fields, i));
+            let fname = name_text(in a, f.name);
+            let width = field_bytes(in a, f.ty);
+            let sym = lookup(in names, in fname.as_bytes());
+            put(inout o, in "<tr><td>");
+            o.extend(in fname.as_bytes());
+            put(inout o, in "</td><td>");
+            put_number(inout o, offset);
+            put(inout o, in "</td><td>");
+            put_number(inout o, width);
+            put(inout o, in "</td><td>");
+            put_number(inout o, offset / CACHE_LINE_BYTES);
+            put(inout o, in "</td><td>native</td><td><code>");
+            put_record_hex(inout o, offset, width, sym);
+            put(inout o, in "</code></td></tr>");
+            offset = wrapping_add(offset, width);
+        }
+        put(inout o, in "</table></article>");
+    }
+    true
+}
+
+// The 16-byte span record of the page, as lowercase hex: offset, width
+// (little-endian words), the cache line (two bytes), the endian and hot
+// tile bytes (both 0) and the symbol (a word).
+fn put_record_hex(inout o: ChunkSeq[u8], offset: u64, width: u64, sym: u64) {
+    put_le_hex(inout o, offset, 4);
+    put_le_hex(inout o, width, 4);
+    put_le_hex(inout o, offset / CACHE_LINE_BYTES, 2);
+    put_le_hex(inout o, 0, 2);
+    put_le_hex(inout o, sym, 4);
+}
+
+fn put_le_hex(inout o: ChunkSeq[u8], value: u64, bytes: u64) {
+    let mut rest = value;
+    for _i in 0..bytes {
+        push_hex_byte(inout o, wrapping_u8(rest & 255));
+        rest = rest >> 8;
+    }
+}
+
+// The 1-based index of `name` among the interned names, 0 when absent.
+fn lookup(in names: ChunkSeq[u8], in name: Slice[u8]) -> u64 {
+    let mut index: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(1) == NAME_END {
+            index = wrapping_add(index, 1);
+            if same_range(in names.as_slice(), start, i, in name) {
+                return index;
+            }
+            start = wrapping_add(i, 1);
+        }
+    }
+    0
 }
 
 // The badge of every type, as `put_badges` writes a function's.
