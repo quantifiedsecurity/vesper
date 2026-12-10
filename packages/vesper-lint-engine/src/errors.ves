@@ -6,7 +6,10 @@
 // engine cannot tell is left to the analysis, which declines it.
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
-use @vesper/check-lower-input::{checked_complete, lint_surface_ok, post_checks_from_source};
+use @vesper/check-lower-input::{
+    SURFACE_ADMITTED, SURFACE_UNKNOWN, checked_complete, lint_surface_text, lint_surface_verdict,
+    post_checks_from_source
+};
 use @vesper/front::{Diags};
 use self::preflight::{
     VERDICT_ADMITTED, VERDICT_BYTES, VERDICT_CONDITIONALS, VERDICT_IDENTIFIER, VERDICT_LEXICAL,
@@ -276,6 +279,29 @@ fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
     refused_with(sink error)
 }
 
+const GENERATOR_FN: Str = "gen fn";
+
+// Whether `text` holds `needle`.
+fn has_text(in text: Slice[u8], in needle: Str) -> bool {
+    let n = needle.as_bytes();
+    if text.len() < n.len() {
+        return false;
+    }
+    for at in 0..wrapping_add(wrapping_sub(text.len(), n.len()), 1) {
+        let mut same = true;
+        for k in 0..n.len() {
+            if text.try_get(wrapping_add(at, k)).unwrap_or(0) != n.try_get(k).unwrap_or(1) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
 // The error `lint` of the file `bytes` ends with before the analysis, when
 // the source is refused by the preflight, the parser or the checker. A
 // source none of them refuses, or that the engine cannot decide, is not
@@ -296,8 +322,18 @@ pub fn lint_refusal(in bytes: Slice[u8]) -> Refusal {
         put_diags(inout error, in lowered.p.d);
         return refused_with(sink error);
     }
-    if lowered.desync != 0 || !lint_surface_ok(in lowered.ast) {
+    // A generator is lowered to items the Rust parser does not make.
+    if lowered.desync != 0 || has_text(in bytes, in GENERATOR_FN) {
         return none_found();
+    }
+    let surface = lint_surface_verdict(in lowered.ast);
+    if surface == SURFACE_UNKNOWN {
+        return none_found();
+    }
+    if surface != SURFACE_ADMITTED {
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout error, in lint_surface_text(surface));
+        return refused_with(sink error);
     }
     match checked_diagnostics_of(in text.as_str()) {
         CheckedFields::Fields(count, fields) => {

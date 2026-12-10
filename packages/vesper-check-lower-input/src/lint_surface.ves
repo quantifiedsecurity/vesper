@@ -1,15 +1,18 @@
-// `surface_expansion` of src/tooling/lint.rs for the modules the lint facts
-// cover (#6616): the parsed module is admitted only when the Rust check
-// certainly admits it too. Anything this walk is unsure of is refused, and
-// the caller leaves the source to the Rust compiler. A refusal here is
-// never an answer: the Rust texts of the refusals are not reproduced.
+// `surface_expansion` of src/tooling/lint.rs over the parsed module (#6616):
+// `lint_surface_verdict` walks the module in Rust's order and answers what
+// the Rust check answers: admitted, or the code of the refusal text it ends
+// with (`lint_surface_text`), or `SURFACE_UNKNOWN` for a form this walk does
+// not model (the caller then leaves the source to the analysis, which
+// declines it). `lint_surface_ok` is the verdict plus the shapes the lint
+// facts cover.
 use @vesper/ast::{
     Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, list_at,
     list_len, none, type_at, PROJECTION_TYPE_NAME, TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED,
     TYPE_ROW, TYPE_TUPLE
 };
 use @vesper/ast::{
-    AdtNode, EffectDeclNode, FieldNode, FnNode, ImplNode, ItemNode, ParamNode, VariantNode
+    AdtNode, ConfNode, EffectDeclNode, FieldNode, FnNode, GenericNode, ImplNode, ItemNode,
+    ParamNode, TraitNode, TraitRefNode, VariantNode, WhereNode
 };
 use @vesper/check-collect::{name_text};
 use @vesper-std/arena::{idx_from_raw};
@@ -19,6 +22,8 @@ const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_EFFECT: u8 = 3;
 const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONFORMANCE: u8 = 6;
 
 // The limits of `surface_expansion`.
 const MAX_ITEMS: u64 = 256;
@@ -190,6 +195,55 @@ pub fn lint_bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
     true
 }
 
+// What `lint_surface_verdict` answers: admitted, a form it does not model,
+// or the refusal whose text `lint_surface_text` gives.
+pub const SURFACE_ADMITTED: u64 = 0;
+pub const SURFACE_UNKNOWN: u64 = 1;
+const SURFACE_ITEM_LIMIT: u64 = 2;
+const SURFACE_UNRESOLVED: u64 = 3;
+const SURFACE_ASSOCIATED: u64 = 4;
+const SURFACE_DUPLICATING: u64 = 5;
+const SURFACE_MULTI_PARAMETER: u64 = 6;
+const SURFACE_BUDGET: u64 = 7;
+const SURFACE_DEPTH: u64 = 8;
+const SURFACE_RECURSIVE: u64 = 9;
+const SURFACE_TUPLE: u64 = 10;
+const SURFACE_RESULT: u64 = 11;
+const SURFACE_GENERIC_IMPL: u64 = 12;
+const SURFACE_CONFORMANCE: u64 = 13;
+
+// The text of a refusal (`Err(..)` of `surface_expansion`); empty for a
+// code that is no refusal.
+pub fn lint_surface_text(code: u64) -> Str {
+    if code == SURFACE_ITEM_LIMIT {
+        "lint source item limit (256)"
+    } else if code == SURFACE_UNRESOLVED {
+        "lint unresolved result/type inference unsupported"
+    } else if code == SURFACE_ASSOCIATED {
+        "lint associated type expansion unsupported"
+    } else if code == SURFACE_DUPLICATING {
+        "lint duplicating generic result/field inference unsupported"
+    } else if code == SURFACE_MULTI_PARAMETER {
+        "lint multi-parameter generic ADT inference unsupported"
+    } else if code == SURFACE_BUDGET {
+        "lint nominal expansion budget (8192)"
+    } else if code == SURFACE_DEPTH {
+        "lint nominal expansion depth (32)"
+    } else if code == SURFACE_RECURSIVE {
+        "lint recursive nominal expansion unsupported"
+    } else if code == SURFACE_TUPLE {
+        "lint inferred composite tuple construction unsupported"
+    } else if code == SURFACE_RESULT {
+        "lint Result construction requires explicit closed type arguments"
+    } else if code == SURFACE_GENERIC_IMPL {
+        "lint generic inherent impl inference unsupported"
+    } else if code == SURFACE_CONFORMANCE {
+        "lint generic conformance/associated inference unsupported"
+    } else {
+        ""
+    }
+}
+
 fn is_name(in a: Ast, sym: u32, in text: Str) -> bool {
     if sym == none() {
         return false;
@@ -198,10 +252,42 @@ fn is_name(in a: Ast, sym: u32, in text: Str) -> bool {
     lint_bytes_eq(in t.as_bytes(), in text.as_bytes())
 }
 
-// `occurrences` of src/tooling/lint.rs over a module without generics:
-// whether the type is one Rust counts without an error and with at most
-// one occurrence of `Self` (the only variable left).
-fn closed_type(in a: Ast, t: u32) -> bool {
+// The name symbols of a list of generics.
+fn push_generic_names(in a: Ast, list: u32, inout names: ChunkSeq[u32]) {
+    if list == none() {
+        return;
+    }
+    for i in 0..list_len(in a, list) {
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](list_at(in a, list, i)),
+            GenericNode { name: none(), bound: 0, row: false }
+        );
+        names.push(g.name);
+    }
+}
+
+fn is_variable(in a: Ast, in variables: ChunkSeq[u32], sym: u32) -> bool {
+    if sym == none() {
+        return false;
+    }
+    for i in 0..variables.len() {
+        if variables.try_get(i).unwrap_or(none()) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+// The result of `occurrences`: a refusal code (`SURFACE_ADMITTED` for none)
+// and the count of variable occurrences.
+copy struct Occurrences {
+    refusal: u64,
+    count: u64,
+}
+
+// `occurrences` of src/tooling/lint.rs: the variables of `variables` (and
+// `Self`) a type mentions, or the refusal it ends with.
+fn occurrences(in a: Ast, t: u32, in variables: ChunkSeq[u32], with_self: bool) -> Occurrences {
     let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
     stack.push(t);
     let mut count: u64 = 0;
@@ -212,13 +298,15 @@ fn closed_type(in a: Ast, t: u32) -> bool {
         };
         let n = type_at(in a, top);
         if n.kind == TYPE_INFER || n.kind == TYPE_INT_LITERAL {
-            return false;
+            return Occurrences { refusal: SURFACE_UNRESOLVED, count: 0 };
         }
         if n.kind == TYPE_NAMED {
             if is_name(in a, n.a, in PROJECTION_TYPE_NAME) {
-                return false;
+                return Occurrences { refusal: SURFACE_ASSOCIATED, count: 0 };
             }
-            if is_name(in a, n.a, in SELF_TYPE) {
+            if is_variable(in a, in variables, n.a)
+                || (with_self && is_name(in a, n.a, in SELF_TYPE))
+            {
                 count = wrapping_add(count, 1);
             }
             for i in 0..list_len(in a, n.b) {
@@ -239,21 +327,34 @@ fn closed_type(in a: Ast, t: u32) -> bool {
                 k = wrapping_add(k, PAIR_WORDS);
             }
             stack.push(n.b);
-            push_effect_args(in a, n.c, inout stack);
+            count = wrapping_add(
+                count,
+                row_occurrences(in a, n.c, in variables, with_self, inout stack)
+            );
         } else if n.kind == TYPE_ROW {
-            push_effect_args(in a, n.a, inout stack);
+            count = wrapping_add(
+                count,
+                row_occurrences(in a, n.a, in variables, with_self, inout stack)
+            );
         }
         if count > 1 {
-            return false;
+            return Occurrences { refusal: SURFACE_DUPLICATING, count: count };
         }
     }
-    true
+    Occurrences { refusal: SURFACE_ADMITTED, count: count }
 }
 
-// The argument types of the instances of the `Effects` node `row`.
-fn push_effect_args(in a: Ast, row: u32, inout stack: ChunkSeq[u32]) {
+// The argument types of the instances of the `Effects` node `row` pushed on
+// `stack`; 1 when its tail is a variable, else 0.
+fn row_occurrences(
+    in a: Ast,
+    row: u32,
+    in variables: ChunkSeq[u32],
+    with_self: bool,
+    inout stack: ChunkSeq[u32]
+) -> u64 {
     if row == none() {
-        return;
+        return 0;
     }
     let r = lint_effects_node(in a, row);
     for i in 0..list_len(in a, r.instances) {
@@ -262,6 +363,13 @@ fn push_effect_args(in a: Ast, row: u32, inout stack: ChunkSeq[u32]) {
             stack.push(list_at(in a, e.args, j));
         }
     }
+    if r.tail != none()
+        && (is_variable(in a, in variables, r.tail)
+            || (with_self && is_name(in a, r.tail, in SELF_TYPE)))
+    {
+        return 1;
+    }
+    0
 }
 
 // The nominal expansion of `Expansion` in src/tooling/lint.rs: the budget
@@ -273,41 +381,38 @@ struct Expansion {
     path: ChunkSeq[u32],
 }
 
-fn adt_index(in a: Ast, in x: Expansion, name: u32) -> u64 {
-    let text = name_text(in a, name);
+fn adt_index(in x: Expansion, name: u32) -> u64 {
     for i in 0..x.adt_names.len() {
-        let other = name_text(in a, x.adt_names.try_get(i).unwrap_or(none()));
-        if lint_bytes_eq(in other.as_bytes(), in text.as_bytes()) {
+        if x.adt_names.try_get(i).unwrap_or(none()) == name {
             return i;
         }
     }
     x.adt_names.len()
 }
 
-fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> bool {
+// `Expansion::visit`: `SURFACE_ADMITTED` or the refusal.
+fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> u64 {
     if x.remaining == 0 {
-        return false;
+        return SURFACE_BUDGET;
     }
     x.remaining = wrapping_sub(x.remaining, 1);
     if depth > MAX_NOMINAL_DEPTH {
-        return false;
+        return SURFACE_DEPTH;
     }
     let n = type_at(in a, t);
     if n.kind == TYPE_NAMED {
         for i in 0..list_len(in a, n.b) {
-            if !visit_type(in a, inout x, list_at(in a, n.b, i), wrapping_add(depth, 1)) {
-                return false;
+            let r = visit_type(in a, inout x, list_at(in a, n.b, i), wrapping_add(depth, 1));
+            if r != SURFACE_ADMITTED {
+                return r;
             }
         }
-        let at = adt_index(in a, in x, n.a);
+        let at = adt_index(in x, n.a);
         if at < x.adt_names.len() {
             let sym = x.adt_names.try_get(at).unwrap_or(none());
             for k in 0..x.path.len() {
-                let on_path = x.path.try_get(k).unwrap_or(none());
-                let on_text = name_text(in a, on_path);
-                let sym_text = name_text(in a, sym);
-                if lint_bytes_eq(in on_text.as_bytes(), in sym_text.as_bytes()) {
-                    return false;
+                if x.path.try_get(k).unwrap_or(none()) == sym {
+                    return SURFACE_RECURSIVE;
                 }
             }
             x.path.push(sym);
@@ -316,8 +421,9 @@ fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> bool {
                 let variant = variant_node(in a, list_at(in a, adt.variants, v));
                 for f in 0..list_len(in a, variant.fields) {
                     let field = field_node(in a, list_at(in a, variant.fields, f));
-                    if !visit_type(in a, inout x, field.ty, wrapping_add(depth, 1)) {
-                        return false;
+                    let r = visit_type(in a, inout x, field.ty, wrapping_add(depth, 1));
+                    if r != SURFACE_ADMITTED {
+                        return r;
                     }
                 }
             }
@@ -325,8 +431,9 @@ fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> bool {
         }
     } else if n.kind == TYPE_TUPLE {
         for i in 0..list_len(in a, n.a) {
-            if !visit_type(in a, inout x, list_at(in a, n.a, i), wrapping_add(depth, 1)) {
-                return false;
+            let r = visit_type(in a, inout x, list_at(in a, n.a, i), wrapping_add(depth, 1));
+            if r != SURFACE_ADMITTED {
+                return r;
             }
         }
     } else if n.kind == TYPE_FUNCTION {
@@ -337,39 +444,38 @@ fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> bool {
                 break;
             }
             let at = list_at(in a, n.a, wrapping_add(k, PAIR_SECOND));
-            if !visit_type(in a, inout x, at, wrapping_add(depth, 1)) {
-                return false;
+            let r = visit_type(in a, inout x, at, wrapping_add(depth, 1));
+            if r != SURFACE_ADMITTED {
+                return r;
             }
             k = wrapping_add(k, PAIR_WORDS);
         }
-        if !visit_type(in a, inout x, n.b, wrapping_add(depth, 1)) {
-            return false;
+        let r = visit_type(in a, inout x, n.b, wrapping_add(depth, 1));
+        if r != SURFACE_ADMITTED {
+            return r;
         }
-        if !visit_effect_args(in a, inout x, n.c, wrapping_add(depth, 1)) {
-            return false;
-        }
+        return visit_effect_args(in a, inout x, n.c, wrapping_add(depth, 1));
     } else if n.kind == TYPE_ROW {
-        if !visit_effect_args(in a, inout x, n.a, wrapping_add(depth, 1)) {
-            return false;
-        }
+        return visit_effect_args(in a, inout x, n.a, wrapping_add(depth, 1));
     }
-    true
+    SURFACE_ADMITTED
 }
 
-fn visit_effect_args(in a: Ast, inout x: Expansion, row: u32, child_depth: u64) -> bool {
+fn visit_effect_args(in a: Ast, inout x: Expansion, row: u32, child_depth: u64) -> u64 {
     if row == none() {
-        return true;
+        return SURFACE_ADMITTED;
     }
     let r = lint_effects_node(in a, row);
     for i in 0..list_len(in a, r.instances) {
         let e = lint_effect_node(in a, list_at(in a, r.instances, i));
         for j in 0..list_len(in a, e.args) {
-            if !visit_type(in a, inout x, list_at(in a, e.args, j), child_depth) {
-                return false;
+            let found = visit_type(in a, inout x, list_at(in a, e.args, j), child_depth);
+            if found != SURFACE_ADMITTED {
+                return found;
             }
         }
     }
-    true
+    SURFACE_ADMITTED
 }
 
 fn is_result_ctor(in a: Ast, callee: ExprNode) -> bool {
@@ -382,30 +488,41 @@ fn is_result_ctor(in a: Ast, callee: ExprNode) -> bool {
         || is_name(in a, callee.a, in "Result::Err")
 }
 
-// `Expansion::function` for the function `f`: its signature types and
-// its body's expression walk. False for any refusal (and for a form
-// the walk does not model).
-fn visit_function(in a: Ast, inout x: Expansion, f: FnNode) -> bool {
-    if f.generics != none() && list_len(in a, f.generics) != 0 {
-        return false;
+// `Expansion::function` for the function `f` with the generics of its
+// enclosing declaration `outer`: its signature types and its body's
+// expression walk.
+fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
+    let mut variables: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    push_generic_names(in a, outer, inout variables);
+    push_generic_names(in a, f.generics, inout variables);
+    let own = occurrences(in a, f.result, in variables, true);
+    if own.refusal != SURFACE_ADMITTED {
+        return own.refusal;
     }
-    if !closed_type(in a, f.result) || !visit_type(in a, inout x, f.result, 0) {
-        return false;
+    let first = visit_type(in a, inout x, f.result, 0);
+    if first != SURFACE_ADMITTED {
+        return first;
     }
     for i in 0..list_len(in a, f.params) {
         let p = lint_param_node(in a, list_at(in a, f.params, i));
-        if !visit_type(in a, inout x, p.ty, 0) {
-            return false;
+        let r = visit_type(in a, inout x, p.ty, 0);
+        if r != SURFACE_ADMITTED {
+            return r;
         }
     }
-    if !visit_effect_args(in a, inout x, f.effects, 0) {
-        return false;
+    let effects = visit_effect_args(in a, inout x, f.effects, 0);
+    if effects != SURFACE_ADMITTED {
+        return effects;
     }
     if f.body == none() {
-        return true;
+        return SURFACE_ADMITTED;
     }
+    visit_body(in a, inout x, f.body, in variables)
+}
+
+fn visit_body(in a: Ast, inout x: Expansion, body: u32, in variables: ChunkSeq[u32]) -> u64 {
     let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    stack.push(f.body);
+    stack.push(body);
     loop {
         let top = match stack.pop() {
             Option::Some(e) => e,
@@ -420,7 +537,7 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode) -> bool {
             if n > 1 {
                 for i in 0..n {
                     if expr_at(in a, list_at(in a, e.a, i)).kind != X_LITERAL {
-                        return false;
+                        return SURFACE_TUPLE;
                     }
                 }
             }
@@ -441,8 +558,9 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode) -> bool {
             for i in 0..list_len(in a, e.a) {
                 let s = stmt_node(in a, list_at(in a, e.a, i));
                 if s.kind == STMT_LET {
-                    if !visit_type(in a, inout x, s.ty, 0) {
-                        return false;
+                    let r = visit_type(in a, inout x, s.ty, 0);
+                    if r != SURFACE_ADMITTED {
+                        return r;
                     }
                 }
                 stack.push(s.value);
@@ -452,23 +570,20 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode) -> bool {
             let callee = expr_at(in a, e.a);
             if is_result_ctor(in a, callee) {
                 if list_len(in a, e.b) != RESULT_TYPE_ARGS {
-                    return false;
+                    return SURFACE_RESULT;
                 }
                 for i in 0..list_len(in a, e.b) {
-                    if !closed_type(in a, list_at(in a, e.b, i)) {
-                        return false;
-                    }
-                    // `Self` is the one variable of a module without
-                    // generics: a type naming it is not closed.
-                    if mentions_self(in a, list_at(in a, e.b, i)) {
-                        return false;
+                    let o = occurrences(in a, list_at(in a, e.b, i), in variables, true);
+                    if o.refusal != SURFACE_ADMITTED || o.count != 0 {
+                        return SURFACE_RESULT;
                     }
                 }
             }
             stack.push(e.a);
             for i in 0..list_len(in a, e.b) {
-                if !visit_type(in a, inout x, list_at(in a, e.b, i), 0) {
-                    return false;
+                let r = visit_type(in a, inout x, list_at(in a, e.b, i), 0);
+                if r != SURFACE_ADMITTED {
+                    return r;
                 }
             }
             for i in 0..list_len(in a, e.c) {
@@ -516,19 +631,26 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode) -> bool {
         } else if e.kind == X_CLOSURE {
             for i in 0..list_len(in a, e.a) {
                 let p = lint_param_node(in a, list_at(in a, e.a, i));
-                if !visit_type(in a, inout x, p.ty, 0) {
-                    return false;
+                let r = visit_type(in a, inout x, p.ty, 0);
+                if r != SURFACE_ADMITTED {
+                    return r;
                 }
             }
-            if !visit_type(in a, inout x, e.c, 0) || !visit_effect_args(in a, inout x, e.d, 0) {
-                return false;
+            let result = visit_type(in a, inout x, e.c, 0);
+            if result != SURFACE_ADMITTED {
+                return result;
+            }
+            let effects = visit_effect_args(in a, inout x, e.d, 0);
+            if effects != SURFACE_ADMITTED {
+                return effects;
             }
             stack.push(e.e);
         } else if e.kind == X_HANDLE {
             let effect = lint_effect_node(in a, e.a);
             for i in 0..list_len(in a, effect.args) {
-                if !visit_type(in a, inout x, list_at(in a, effect.args, i), 0) {
-                    return false;
+                let r = visit_type(in a, inout x, list_at(in a, effect.args, i), 0);
+                if r != SURFACE_ADMITTED {
+                    return r;
                 }
             }
             if e.b != none() {
@@ -543,45 +665,84 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode) -> bool {
                 stack.push(clause.body);
             }
         } else if e.kind == X_LITERAL || e.kind == X_NAME || e.kind == X_CONTINUE {} else {
-            return false;
+            return SURFACE_UNKNOWN;
         }
     }
-    true
+    SURFACE_ADMITTED
 }
 
-fn mentions_self(in a: Ast, t: u32) -> bool {
-    let n = type_at(in a, t);
-    if n.kind == TYPE_NAMED {
-        if is_name(in a, n.a, in SELF_TYPE) {
-            return true;
+fn trait_node(in a: Ast, i: u32) -> TraitNode {
+    a.traits.get_or(
+        idx_from_raw[TraitNode](i),
+        TraitNode {
+            name: none(),
+            public: false,
+            generics: none(),
+            assoc: none(),
+            methods: none(),
+            start: 0,
+            end: 0
         }
-        for i in 0..list_len(in a, n.b) {
-            if mentions_self(in a, list_at(in a, n.b, i)) {
-                return true;
-            }
+    )
+}
+
+fn conf_node(in a: Ast, i: u32) -> ConfNode {
+    a.confs.get_or(
+        idx_from_raw[ConfNode](i),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: none(),
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: none(),
+            assoc: none(),
+            methods: none(),
+            start: 0,
+            end: 0
         }
-    } else if n.kind == TYPE_TUPLE {
-        for i in 0..list_len(in a, n.a) {
-            if mentions_self(in a, list_at(in a, n.a, i)) {
-                return true;
-            }
+    )
+}
+
+fn trait_ref_node(in a: Ast, i: u32) -> TraitRefNode {
+    a.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](i),
+        TraitRefNode { package: none(), name: none(), args: none(), start: 0, end: 0 }
+    )
+}
+
+fn where_node(in a: Ast, i: u32) -> WhereNode {
+    a.wheres.get_or(
+        idx_from_raw[WhereNode](i),
+        WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+    )
+}
+
+// The types of a trait reference's arguments.
+fn visit_trait_args(in a: Ast, inout x: Expansion, reference: u32) -> u64 {
+    let r = trait_ref_node(in a, reference);
+    for i in 0..list_len(in a, r.args) {
+        let found = visit_type(in a, inout x, list_at(in a, r.args, i), 0);
+        if found != SURFACE_ADMITTED {
+            return found;
         }
     }
-    false
+    SURFACE_ADMITTED
 }
 
-// Whether the parsed module `a` is one the lint facts cover and Rust's
-// `surface_expansion` admits: functions, inherent impls, ADTs and effects
-// only, no generics or aliases.
-pub fn lint_surface_ok(in a: Ast) -> bool {
+// `surface_expansion`: the refusal src/tooling/lint.rs ends with before it
+// checks the module, `SURFACE_ADMITTED` when it admits it, or
+// `SURFACE_UNKNOWN` for a module with forms this walk does not model (uses,
+// aliases, constants, bounds, models, repeated type names).
+pub fn lint_surface_verdict(in a: Ast) -> u64 {
     if a.m_items.len() > MAX_ITEMS {
-        return false;
+        return SURFACE_ITEM_LIMIT;
     }
     if a.m_uses.len() != 0 || a.m_model_uses.len() != 0 || a.m_bounds.len() != 0 {
-        return false;
+        return SURFACE_UNKNOWN;
     }
     if a.type_aliases.len() != 0 || a.constants.len() != 0 {
-        return false;
+        return SURFACE_UNKNOWN;
     }
     let mut x = Expansion {
         remaining: MAX_NOMINAL_VISITS,
@@ -589,47 +750,70 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
         adt_nodes: ChunkSeq::new[u32](),
         path: ChunkSeq::new[u32](),
     };
+    // The generic parameters and field types of each ADT, in item order.
     for i in 0..a.m_items.len() {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
-        if item.kind == ITEM_ADT {
-            let adt = adt_node(in a, item.node);
-            if adt.generics != none() && list_len(in a, adt.generics) != 0 {
-                return false;
-            }
-            x.adt_names.push(adt.name);
-            x.adt_nodes.push(item.node);
-        } else if item.kind != ITEM_FUNCTION && item.kind != ITEM_EFFECT && item.kind != ITEM_IMPL {
-            return false;
+        if item.kind != ITEM_ADT {
+            continue;
         }
-    }
-    // Field types: no inference or integer literal types.
-    for k in 0..x.adt_nodes.len() {
-        let adt = adt_node(in a, x.adt_nodes.try_get(k).unwrap_or(none()));
+        let adt = adt_node(in a, item.node);
+        if adt.generics != none() && list_len(in a, adt.generics) > 1 {
+            return SURFACE_MULTI_PARAMETER;
+        }
+        let mut variables: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        push_generic_names(in a, adt.generics, inout variables);
         for v in 0..list_len(in a, adt.variants) {
             let variant = variant_node(in a, list_at(in a, adt.variants, v));
             for f in 0..list_len(in a, variant.fields) {
                 let field = field_node(in a, list_at(in a, variant.fields, f));
-                if !closed_type(in a, field.ty) {
-                    return false;
+                let o = occurrences(in a, field.ty, in variables, false);
+                if o.refusal != SURFACE_ADMITTED {
+                    return o.refusal;
                 }
             }
         }
+        if adt_index(in x, adt.name) < x.adt_names.len() {
+            return SURFACE_UNKNOWN;
+        }
+        x.adt_names.push(adt.name);
+        x.adt_nodes.push(item.node);
     }
-    for k in 0..x.adt_names.len() {
-        // `expansion.ty(&Type::named(name))`: one visit, then the fields.
+    // Each ADT's own expansion, in the order of the names (a `BTreeMap`).
+    let mut done: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _k in 0..x.adt_names.len() {
+        done.push(false);
+    }
+    for _round in 0..x.adt_names.len() {
+        let mut best = x.adt_names.len();
+        for k in 0..x.adt_names.len() {
+            if done.try_get(k).unwrap_or(true) {
+                continue;
+            }
+            if best == x.adt_names.len() {
+                best = k;
+                continue;
+            }
+            let candidate = name_text(in a, x.adt_names.try_get(k).unwrap_or(none()));
+            let current = name_text(in a, x.adt_names.try_get(best).unwrap_or(none()));
+            if text_less(in candidate.as_bytes(), in current.as_bytes()) {
+                best = k;
+            }
+        }
+        done.try_set(best, true);
         if x.remaining == 0 {
-            return false;
+            return SURFACE_BUDGET;
         }
         x.remaining = wrapping_sub(x.remaining, 1);
-        let sym = x.adt_names.try_get(k).unwrap_or(none());
+        let sym = x.adt_names.try_get(best).unwrap_or(none());
         x.path.push(sym);
-        let adt = adt_node(in a, x.adt_nodes.try_get(k).unwrap_or(none()));
+        let adt = adt_node(in a, x.adt_nodes.try_get(best).unwrap_or(none()));
         for v in 0..list_len(in a, adt.variants) {
             let variant = variant_node(in a, list_at(in a, adt.variants, v));
             for f in 0..list_len(in a, variant.fields) {
                 let field = field_node(in a, list_at(in a, variant.fields, f));
-                if !visit_type(in a, inout x, field.ty, 1) {
-                    return false;
+                let r = visit_type(in a, inout x, field.ty, 1);
+                if r != SURFACE_ADMITTED {
+                    return r;
                 }
             }
         }
@@ -637,27 +821,134 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
     }
     for i in 0..a.m_items.len() {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
-        if item.kind == ITEM_FUNCTION {
-            if !visit_function(in a, inout x, lint_fn_node(in a, item.node)) {
+        let r = if item.kind == ITEM_FUNCTION {
+            visit_function(in a, inout x, lint_fn_node(in a, item.node), none())
+        } else if item.kind == ITEM_EFFECT {
+            let decl = lint_effect_decl_node(in a, item.node);
+            let mut found = SURFACE_ADMITTED;
+            for j in 0..list_len(in a, decl.ops) {
+                let op = lint_fn_node(in a, list_at(in a, decl.ops, j));
+                found = visit_function(in a, inout x, op, decl.generics);
+                if found != SURFACE_ADMITTED {
+                    break;
+                }
+            }
+            found
+        } else if item.kind == ITEM_IMPL {
+            let block = lint_impl_node(in a, item.node);
+            if block.generics != none() && list_len(in a, block.generics) != 0 {
+                return SURFACE_GENERIC_IMPL;
+            }
+            let mut found = visit_type(in a, inout x, block.ty, 0);
+            if found == SURFACE_ADMITTED {
+                for j in 0..list_len(in a, block.methods) {
+                    let method = lint_fn_node(in a, list_at(in a, block.methods, j));
+                    found = visit_function(in a, inout x, method, block.generics);
+                    if found != SURFACE_ADMITTED {
+                        break;
+                    }
+                }
+            }
+            found
+        } else if item.kind == ITEM_TRAIT {
+            let decl = trait_node(in a, item.node);
+            if decl.assoc != none() && list_len(in a, decl.assoc) != 0 {
+                return SURFACE_ASSOCIATED;
+            }
+            let mut found = SURFACE_ADMITTED;
+            for j in 0..list_len(in a, decl.methods) {
+                let method = lint_fn_node(in a, list_at(in a, decl.methods, j));
+                found = visit_function(in a, inout x, method, decl.generics);
+                if found != SURFACE_ADMITTED {
+                    break;
+                }
+            }
+            found
+        } else if item.kind == ITEM_CONFORMANCE {
+            let c = conf_node(in a, item.node);
+            if (c.generics != none() && list_len(in a, c.generics) != 0)
+                || (c.assoc != none() && list_len(in a, c.assoc) != 0)
+            {
+                return SURFACE_CONFORMANCE;
+            }
+            let mut found = visit_type(in a, inout x, c.self_ty, 0);
+            if found == SURFACE_ADMITTED {
+                found = visit_trait_args(in a, inout x, c.trait_ref);
+            }
+            if found == SURFACE_ADMITTED {
+                for j in 0..list_len(in a, c.wheres) {
+                    let clause = where_node(in a, list_at(in a, c.wheres, j));
+                    found = visit_type(in a, inout x, clause.ty, 0);
+                    if found == SURFACE_ADMITTED {
+                        found = visit_trait_args(in a, inout x, clause.trait_ref);
+                    }
+                    if found != SURFACE_ADMITTED {
+                        break;
+                    }
+                }
+            }
+            if found == SURFACE_ADMITTED {
+                for j in 0..list_len(in a, c.methods) {
+                    let method = lint_fn_node(in a, list_at(in a, c.methods, j));
+                    found = visit_function(in a, inout x, method, c.generics);
+                    if found != SURFACE_ADMITTED {
+                        break;
+                    }
+                }
+            }
+            found
+        } else {
+            SURFACE_ADMITTED
+        };
+        if r != SURFACE_ADMITTED {
+            return r;
+        }
+    }
+    SURFACE_ADMITTED
+}
+
+// Whether `x` sorts before `y` as `str` compares (bytewise).
+fn text_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    let n = if x.len() < y.len() { x.len() } else { y.len() };
+    for i in 0..n {
+        let p = x.try_get(i).unwrap_or(0);
+        let q = y.try_get(i).unwrap_or(0);
+        if p != q {
+            return p < q;
+        }
+    }
+    x.len() < y.len()
+}
+
+// Whether the parsed module `a` is one the lint facts cover and Rust's
+// `surface_expansion` admits: functions, inherent impls, ADTs and effects
+// only, no generics or aliases.
+pub fn lint_surface_ok(in a: Ast) -> bool {
+    if lint_surface_verdict(in a) != SURFACE_ADMITTED {
+        return false;
+    }
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind == ITEM_ADT {
+            let adt = adt_node(in a, item.node);
+            if adt.generics != none() && list_len(in a, adt.generics) != 0 {
+                return false;
+            }
+        } else if item.kind == ITEM_FUNCTION {
+            let f = lint_fn_node(in a, item.node);
+            if f.generics != none() && list_len(in a, f.generics) != 0 {
                 return false;
             }
         } else if item.kind == ITEM_IMPL {
-            // `Item::Impl`: no generics, the type, then each method.
             let block = lint_impl_node(in a, item.node);
-            if block.generics != none() && list_len(in a, block.generics) != 0 {
-                return false;
-            }
             // The facts name a method `Type::name`: the type is a plain name.
             let impl_ty = type_at(in a, block.ty);
             if impl_ty.kind != TYPE_NAMED || list_len(in a, impl_ty.b) != 0 {
                 return false;
             }
-            if !visit_type(in a, inout x, block.ty, 0) {
-                return false;
-            }
             for j in 0..list_len(in a, block.methods) {
                 let method = lint_fn_node(in a, list_at(in a, block.methods, j));
-                if !visit_function(in a, inout x, method) {
+                if method.generics != none() && list_len(in a, method.generics) != 0 {
                     return false;
                 }
             }
@@ -668,10 +959,12 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
             }
             for j in 0..list_len(in a, decl.ops) {
                 let op = lint_fn_node(in a, list_at(in a, decl.ops, j));
-                if !visit_function(in a, inout x, op) {
+                if op.generics != none() && list_len(in a, op.generics) != 0 {
                     return false;
                 }
             }
+        } else {
+            return false;
         }
     }
     true
