@@ -44,7 +44,9 @@ $work = [IO.Directory]::CreateTempSubdirectory('vesper-vesperw-')
 try {
     $launcher = Join-Path $work.FullName 'vesperw.exe'
     Copy-Item -LiteralPath $compiler -Destination (Join-Path $work.FullName 'vesper.exe')
-    & $compiler build (Join-Path $root 'packages/vesper-vesperw') -o $launcher
+    # Forward slashes: the loader folds a package path's own backslashes
+    # only since #7129 (a backslash package path lost its directory part).
+    & $compiler build (($root -replace '\\', '/') + '/packages/vesper-vesperw') -o $launcher
     if ($LASTEXITCODE -ne 0) {
         throw "building vesperw.exe failed with exit code $LASTEXITCODE"
     }
