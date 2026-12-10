@@ -1,0 +1,679 @@
+// `cmd"..."` command literals of a script, lowered to the process library's
+// calls as src/packages/script/command.rs does (`command::lower`). Only the
+// plain cooked literals that Rust accepts are lowered here; a pipeline
+// (`cmd"a" | cmd"b"`), an escape this port does not decode and every
+// literal Rust rejects (its E0116 text) stay with the Rust launcher, which
+// is why there are no diagnostics and no span mappings.
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{k_l_brace, k_lower, k_pipe, k_r_brace, k_string};
+use @vesper/front::lex::{hard_source_bytes, lex, token_end, trivia_kind};
+
+pub enum CmdLowering {
+    // No command literal in the source.
+    CmdNone,
+    // The source with every literal replaced.
+    CmdText(ChunkSeq[u8]),
+    // A literal or a pipeline this port leaves to the Rust launcher.
+    CmdDecline
+}
+
+const TAG_STRING: Str = "cmd\"";
+const TAG_NAME: Str = "cmd";
+const FRESH_PREFIX: Str = "__vesper_cmd_";
+const FRESH_SUFFIX: Str = "_";
+const MAX_INTERPOLATIONS: u64 = 256;
+// The bytes of literal text all interpolation scans together may cover
+// (`MAX_TEMPLATE_WORK_BYTES`).
+const MAX_TEMPLATE_WORK_BYTES: u64 = 33554432;
+// The shortest token of a triple-quoted string: its two delimiters.
+const TRIPLE_QUOTED_MIN_BYTES: u64 = 6;
+const MAX_PREFIX_TRIES: u64 = 64;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const QUOTE: u8 = 34;
+const SINGLE_QUOTE: u8 = 39;
+const BACKSLASH: u8 = 92;
+const NUL: u8 = 0;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const SPACE: u8 = 32;
+const FORM_FEED: u8 = 12;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const STAR: u8 = 42;
+const FIRST_PRINTABLE: u8 = 32;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const LETTER_N: u8 = 110;
+const LETTER_R: u8 = 114;
+const LETTER_T: u8 = 116;
+const DIGIT_ZERO: u8 = 48;
+
+copy struct Tok {
+    kind: u8,
+    start: u64,
+    end: u64
+}
+
+// A literal: where it is in the source and where its decoded text is in
+// the shared text buffer (a copy struct: a struct holding a sequence is not
+// copied soundly out of a `ChunkSeq` natively).
+copy struct Literal {
+    start: u64,
+    end: u64,
+    text_start: u64,
+    text_end: u64
+}
+
+// A found interpolation: the expression's range in the text.
+copy struct Interpolation {
+    ok: bool,
+    start: u64,
+    end: u64
+}
+
+// The words of one literal while it is split: the code goes straight to
+// `emitted`, so no sequence is ever replaced.
+struct Split {
+    prefix: ChunkSeq[u8],
+    emitted: ChunkSeq[u8],
+    parts: u64,
+    words: u64,
+    started: bool,
+    text_open: bool
+}
+
+fn push_str(inout target: ChunkSeq[u8], in text: Str) {
+    target.extend(in text.as_bytes());
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, ASCII_ZERO)));
+}
+
+fn has_bytes(in hay: Slice[u8], in needle: Str) -> bool {
+    let want = needle.as_bytes();
+    if want.len() > hay.len() {
+        return false;
+    }
+    let last = wrapping_sub(hay.len(), want.len());
+    let mut i: u64 = 0;
+    loop {
+        if i > last {
+            return false;
+        }
+        let mut hit = true;
+        for j in 0..want.len() {
+            if hay.try_get(wrapping_add(i, j)).unwrap_or(0) != want.try_get(j).unwrap_or(1) {
+                hit = false;
+                break;
+            }
+        }
+        if hit {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn has_slice(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let last = wrapping_sub(hay.len(), needle.len());
+    let mut i: u64 = 0;
+    loop {
+        if i > last {
+            return false;
+        }
+        let mut hit = true;
+        for j in 0..needle.len() {
+            if hay.try_get(wrapping_add(i, j)).unwrap_or(0) != needle.try_get(j).unwrap_or(1) {
+                hit = false;
+                break;
+            }
+        }
+        if hit {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The tokens that are not trivia.
+fn code_tokens(in source: Slice[u8]) -> ChunkSeq[Tok] {
+    let mut diagnostics = diags_new();
+    let lexed = lex(in source, inout diagnostics);
+    let mut tokens = ChunkSeq::new[Tok]();
+    for i in 0..lexed.kind.len() {
+        let kind = match lexed.kind.try_get(i) {
+            Option::Some(k) => k,
+            Option::None => continue,
+        };
+        if trivia_kind(kind) {
+            continue;
+        }
+        let start = match lexed.start.try_get(i) {
+            Option::Some(s) => widen_u64(s),
+            Option::None => continue,
+        };
+        tokens.push(Tok { kind: kind, start: start, end: token_end(in lexed, i) });
+    }
+    tokens
+}
+
+// The text of a plain cooked string token (`string_literal_value`): the
+// escapes `\"`, `\'`, `\\`, `\n`, `\r`, `\t` and `\0`; anything else (raw
+// and multi-line strings, `\x` and `\u`, a control byte) is not decoded.
+fn decode(in token: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let n = token.len();
+    if n < 2
+        || token.try_get(0).unwrap_or(0) != QUOTE
+        || token.try_get(wrapping_sub(n, 1)).unwrap_or(0) != QUOTE
+    {
+        return Option::None;
+    }
+    if n >= TRIPLE_QUOTED_MIN_BYTES
+        && token.try_get(1).unwrap_or(0) == QUOTE
+        && token.try_get(2).unwrap_or(0) == QUOTE
+    {
+        return Option::None;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    let mut i: u64 = 1;
+    let end = wrapping_sub(n, 1);
+    loop {
+        if i >= end {
+            break;
+        }
+        let c = token.try_get(i).unwrap_or(0);
+        if c < FIRST_PRINTABLE {
+            return Option::None;
+        }
+        if c != BACKSLASH {
+            text.push(c);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let e = token.try_get(wrapping_add(i, 1)).unwrap_or(0);
+        i = wrapping_add(i, 2);
+        if e == QUOTE || e == SINGLE_QUOTE || e == BACKSLASH {
+            text.push(e);
+        } else if e == LETTER_N {
+            text.push(NEWLINE);
+        } else if e == LETTER_R {
+            text.push(CARRIAGE_RETURN);
+        } else if e == LETTER_T {
+            text.push(TAB);
+        } else if e == DIGIT_ZERO {
+            text.push(NUL);
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(text)
+}
+
+fn is_space(c: u8) -> bool {
+    c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN || c == FORM_FEED
+}
+
+// The expression of the interpolation whose `{` is at `opening`: up to the
+// matching `}`, the lexer deciding what is a brace.
+fn interpolation(in text: Slice[u8], opening: u64) -> Interpolation {
+    let start = wrapping_add(opening, 1);
+    let mut diagnostics = diags_new();
+    let lexed = lex(in text[start..text.len()], inout diagnostics);
+    let mut depth: u64 = 1;
+    for i in 0..lexed.kind.len() {
+        let kind = lexed.kind.try_get(i).unwrap_or(0);
+        if kind == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                let at = widen_u64(lexed.start.try_get(i).unwrap_or(0));
+                let end = wrapping_add(start, at);
+                let mut a = start;
+                let mut b = end;
+                loop {
+                    if a < b && is_space(text.try_get(a).unwrap_or(0)) {
+                        a = wrapping_add(a, 1);
+                    } else {
+                        break;
+                    }
+                }
+                loop {
+                    if b > a && is_space(text.try_get(wrapping_sub(b, 1)).unwrap_or(0)) {
+                        b = wrapping_sub(b, 1);
+                    } else {
+                        break;
+                    }
+                }
+                if a >= b {
+                    return Interpolation { ok: false, start: 0, end: 0 };
+                }
+                return Interpolation { ok: true, start: a, end: end };
+            }
+        }
+    }
+    Interpolation { ok: false, start: 0, end: 0 }
+}
+
+// One byte of a Vesper string literal's body (`parser::quote_string_literal`).
+fn push_escaped(inout emitted: ChunkSeq[u8], c: u8) {
+    let hex = HEX_DIGITS.as_bytes();
+    if c == QUOTE || c == BACKSLASH {
+        emitted.push(BACKSLASH);
+        emitted.push(c);
+    } else if c == NUL {
+        push_str(inout emitted, in "\\0");
+    } else if c == NEWLINE {
+        push_str(inout emitted, in "\\n");
+    } else if c == CARRIAGE_RETURN {
+        push_str(inout emitted, in "\\r");
+    } else if c == TAB {
+        push_str(inout emitted, in "\\t");
+    } else if c < FIRST_PRINTABLE {
+        push_str(inout emitted, in "\\u{");
+        let high = c >> NIBBLE_BITS;
+        if high != 0 {
+            emitted.push(hex.try_get(widen_u64(high)).unwrap_or(0));
+        }
+        emitted.push(hex.try_get(widen_u64(c & NIBBLE_MASK)).unwrap_or(0));
+        emitted.push(CLOSE_BRACE);
+    } else {
+        emitted.push(c);
+    }
+}
+
+// The word starts: its value is a sequence the parts are appended to.
+fn open_word(inout st: Split) {
+    if st.started {
+        return;
+    }
+    st.started = true;
+    if st.words == 0 {
+        push_str(inout st.emitted, in "let ");
+        st.emitted.extend(in st.prefix.as_slice());
+        push_str(inout st.emitted, in "program = ");
+    } else {
+        st.emitted.extend(in st.prefix.as_slice());
+        push_str(inout st.emitted, in "args.push(");
+    }
+    push_str(inout st.emitted, in "{ let mut ");
+    st.emitted.extend(in st.prefix.as_slice());
+    push_str(inout st.emitted, in "value = ChunkSeq::new[u8](); ");
+}
+
+// A literal byte of the word, inside an open `.extend(in "..")`.
+fn push_text(inout st: Split, c: u8) {
+    open_word(inout st);
+    if !st.text_open {
+        st.emitted.extend(in st.prefix.as_slice());
+        push_str(inout st.emitted, in "value.extend(in \"");
+        st.text_open = true;
+        st.parts = wrapping_add(st.parts, 1);
+    }
+    push_escaped(inout st.emitted, c);
+}
+
+fn close_text(inout st: Split) {
+    if st.text_open {
+        push_str(inout st.emitted, in "\".as_bytes()); ");
+        st.text_open = false;
+    }
+}
+
+// The word ends: the program for the first, a pushed argument after it.
+// False for a first word without parts (`''`).
+fn finish_word(inout st: Split) -> bool {
+    close_text(inout st);
+    if st.words == 0 && st.parts == 0 {
+        return false;
+    }
+    st.emitted.extend(in st.prefix.as_slice());
+    push_str(inout st.emitted, in "value }");
+    if st.words == 0 {
+        push_str(inout st.emitted, in "; let mut ");
+        st.emitted.extend(in st.prefix.as_slice());
+        push_str(inout st.emitted, in "args = ChunkSeq::new[ChunkSeq[u8]](); ");
+    } else {
+        push_str(inout st.emitted, in "); ");
+    }
+    st.words = wrapping_add(st.words, 1);
+    st.parts = 0;
+    st.started = false;
+    true
+}
+
+// `prepare_command` over `split_words`: false for every text Rust rejects.
+fn prepare(
+    in text: Slice[u8],
+    in prefix: Slice[u8],
+    inout work: u64,
+    inout prepared: ChunkSeq[u8]
+) -> bool {
+    let mut st = Split {
+        prefix: ChunkSeq::new[u8](),
+        emitted: ChunkSeq::new[u8](),
+        parts: 0,
+        words: 0,
+        started: false,
+        text_open: false
+    };
+    st.prefix.extend(in prefix);
+    let mut quote: u8 = 0;
+    let mut interpolations: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        let ch = text.try_get(at).unwrap_or(0);
+        let next = text.try_get(wrapping_add(at, 1)).unwrap_or(0);
+        if is_space(ch) && quote == 0 {
+            if st.started && !finish_word(inout st) {
+                return false;
+            }
+            at = wrapping_add(at, 1);
+            continue;
+        }
+        if ch == NUL {
+            return false;
+        }
+        if ch == OPEN_BRACE && next == OPEN_BRACE {
+            push_text(inout st, OPEN_BRACE);
+            at = wrapping_add(at, 2);
+            continue;
+        }
+        if ch == CLOSE_BRACE && next == CLOSE_BRACE {
+            push_text(inout st, CLOSE_BRACE);
+            at = wrapping_add(at, 2);
+            continue;
+        }
+        let splice = ch == STAR && next == OPEN_BRACE;
+        if splice || ch == OPEN_BRACE {
+            interpolations = wrapping_add(interpolations, 1);
+            if interpolations > MAX_INTERPOLATIONS {
+                return false;
+            }
+            let opening = if splice { wrapping_add(at, 1) } else { at };
+            // Each scan covers the rest of the text: the budget is shared by
+            // every literal, as Rust's is.
+            let scan = wrapping_sub(text.len(), opening);
+            if scan > work {
+                return false;
+            }
+            work = wrapping_sub(work, scan);
+            let found = interpolation(in text, opening);
+            if !found.ok {
+                return false;
+            }
+            at = wrapping_add(found.end, 1);
+            if splice {
+                if st.started || quote != 0 {
+                    return false;
+                }
+                if at < text.len() && !is_space(text.try_get(at).unwrap_or(0)) {
+                    return false;
+                }
+                // The executable cannot be a splice.
+                if st.words == 0 {
+                    return false;
+                }
+                st.emitted.extend(in st.prefix.as_slice());
+                push_str(inout st.emitted, in "splice(inout ");
+                st.emitted.extend(in st.prefix.as_slice());
+                push_str(inout st.emitted, in "args, in (");
+                st.emitted.extend(in text[found.start..found.end]);
+                push_str(inout st.emitted, in ")); ");
+            } else {
+                open_word(inout st);
+                close_text(inout st);
+                st.emitted.extend(in st.prefix.as_slice());
+                push_str(inout st.emitted, in "write(inout ");
+                st.emitted.extend(in st.prefix.as_slice());
+                push_str(inout st.emitted, in "value, in (");
+                st.emitted.extend(in text[found.start..found.end]);
+                push_str(inout st.emitted, in ")); ");
+                st.parts = wrapping_add(st.parts, 1);
+            }
+            continue;
+        }
+        if ch == CLOSE_BRACE {
+            return false;
+        }
+        if quote == ch {
+            quote = 0;
+            open_word(inout st);
+        } else if quote == 0 && (ch == SINGLE_QUOTE || ch == QUOTE) {
+            quote = ch;
+            open_word(inout st);
+        } else {
+            push_text(inout st, ch);
+        }
+        at = wrapping_add(at, 1);
+    }
+    if quote != 0 {
+        return false;
+    }
+    if st.started && !finish_word(inout st) {
+        return false;
+    }
+    if st.words == 0 {
+        return false;
+    }
+    push_str(inout prepared, in "({ ");
+    prepared.extend(in st.emitted.as_slice());
+    push_str(inout prepared, in "(");
+    prepared.extend(in prefix);
+    push_str(inout prepared, in "program, ");
+    prepared.extend(in prefix);
+    push_str(inout prepared, in "args) })");
+    true
+}
+
+fn count_lines(in text: Slice[u8]) -> u64 {
+    let mut lines: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(0) == NEWLINE {
+            lines = wrapping_add(lines, 1);
+        }
+    }
+    lines
+}
+
+// A name for the lowering's own bindings that the source does not use.
+fn fresh_prefix(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut index: u64 = 0;
+    loop {
+        if index >= MAX_PREFIX_TRIES {
+            return Option::None;
+        }
+        let mut prefix = ChunkSeq::new[u8]();
+        push_str(inout prefix, in FRESH_PREFIX);
+        push_number(inout prefix, index);
+        push_str(inout prefix, in FRESH_SUFFIX);
+        if !has_slice(in source, in prefix.as_slice()) {
+            return Option::Some(prefix);
+        }
+        index = wrapping_add(index, 1);
+    }
+}
+
+// The command literals of `source` and the text of the source with each
+// replaced by the process library's calls.
+pub fn lower_commands(in source: Slice[u8], header_end: u64) -> CmdLowering {
+    if !has_bytes(in source, in TAG_STRING) {
+        return CmdLowering::CmdNone;
+    }
+    let tokens = code_tokens(in source);
+    let mut literals = ChunkSeq::new[Literal]();
+    let mut texts = ChunkSeq::new[u8]();
+    let tag = TAG_NAME.as_bytes();
+    for i in 0..tokens.len() {
+        let t = match tokens.try_get(i) {
+            Option::Some(t) => t,
+            Option::None => continue,
+        };
+        if t.kind != k_lower() || wrapping_sub(t.end, t.start) != tag.len() {
+            continue;
+        }
+        if !has_slice(in source[t.start..t.end], in tag) {
+            continue;
+        }
+        let literal = match tokens.try_get(wrapping_add(i, 1)) {
+            Option::Some(l) => l,
+            Option::None => continue,
+        };
+        if literal.kind != k_string() || literal.start != t.end {
+            continue;
+        }
+        // A pipeline: Rust groups the literals around `|` into one.
+        if i > 0 {
+            match tokens.try_get(wrapping_sub(i, 1)) {
+                Option::Some(before) => {
+                    if before.kind == k_pipe() {
+                        return CmdLowering::CmdDecline;
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        match tokens.try_get(wrapping_add(i, 2)) {
+            Option::Some(after) => {
+                if after.kind == k_pipe() {
+                    return CmdLowering::CmdDecline;
+                }
+            },
+            Option::None => (),
+        }
+        let decoded = match decode(in source[literal.start..literal.end]) {
+            Option::Some(d) => d,
+            Option::None => return CmdLowering::CmdDecline,
+        };
+        let text_start = texts.len();
+        texts.extend(in decoded.as_slice());
+        literals.push(Literal {
+            start: t.start,
+            end: literal.end,
+            text_start: text_start,
+            text_end: texts.len()
+        });
+    }
+    if literals.len() == 0 {
+        return CmdLowering::CmdNone;
+    }
+    let prefix = match fresh_prefix(in source) {
+        Option::Some(p) => p,
+        Option::None => return CmdLowering::CmdDecline,
+    };
+    let mut lowered = ChunkSeq::new[u8]();
+    lowered.extend(in source[0..header_end]);
+    // The lowering's own bindings; the process packages still go through
+    // the script manifest's ordinary dependency checks.
+    push_str(inout lowered, in "use @vesper-std/process::{command_path as ");
+    lowered.extend(in prefix.as_slice());
+    push_str(inout lowered, in "make, arg_bytes as ");
+    lowered.extend(in prefix.as_slice());
+    push_str(inout lowered, in "append}; use @vesper-std/script::{append_arg as ");
+    lowered.extend(in prefix.as_slice());
+    push_str(inout lowered, in "write, append_splice as ");
+    lowered.extend(in prefix.as_slice());
+    push_str(inout lowered, in "splice}; ");
+    let mut work = MAX_TEMPLATE_WORK_BYTES;
+    let mut at = header_end;
+    for i in 0..literals.len() {
+        let literal = match literals.try_get(i) {
+            Option::Some(l) => l,
+            Option::None => return CmdLowering::CmdDecline,
+        };
+        let mut prepared = ChunkSeq::new[u8]();
+        if !prepare(
+            in texts.as_slice()[literal.text_start..literal.text_end],
+            in prefix.as_slice(),
+            inout work,
+            inout prepared
+        ) {
+            return CmdLowering::CmdDecline;
+        }
+        let mut replacement = ChunkSeq::new[u8]();
+        push_str(inout replacement, in "({ let (");
+        replacement.extend(in prefix.as_slice());
+        push_str(inout replacement, in "prepared_program, ");
+        replacement.extend(in prefix.as_slice());
+        push_str(inout replacement, in "prepared_args) = ");
+        replacement.extend(in prepared.as_slice());
+        push_str(inout replacement, in "; ");
+        push_make_with(inout replacement, in prefix.as_slice());
+        push_str(inout replacement, in " })");
+        lowered.extend(in source[at..literal.start]);
+        lowered.extend(in replacement.as_slice());
+        // Keep the later lines where they were.
+        let before = count_lines(in source[literal.start..literal.end]);
+        let after = count_lines(in replacement.as_slice());
+        let mut pad = before;
+        if after >= pad {
+            pad = 0;
+        } else {
+            pad = wrapping_sub(pad, after);
+        }
+        for _k in 0..pad {
+            lowered.push(NEWLINE);
+        }
+        at = literal.end;
+        // Rust refuses an expansion past the compiler's source limit.
+        if lowered.len() > hard_source_bytes() {
+            return CmdLowering::CmdDecline;
+        }
+    }
+    lowered.extend(in source[at..source.len()]);
+    if lowered.len() > hard_source_bytes() {
+        return CmdLowering::CmdDecline;
+    }
+    CmdLowering::CmdText(lowered)
+}
+
+// The command of the prepared program and arguments.
+fn push_make_with(inout emitted: ChunkSeq[u8], in prefix: Slice[u8]) {
+    let mut program = ChunkSeq::new[u8]();
+    program.extend(in prefix);
+    push_str(inout program, in "prepared_program");
+    let mut args = ChunkSeq::new[u8]();
+    args.extend(in prefix);
+    push_str(inout args, in "prepared_args");
+    push_make_bytes(inout emitted, in prefix, in program.as_slice(), in args.as_slice());
+}
+
+fn push_make_bytes(
+    inout emitted: ChunkSeq[u8],
+    in prefix: Slice[u8],
+    in program: Slice[u8],
+    in args: Slice[u8]
+) {
+    push_str(inout emitted, in "{ let mut ");
+    emitted.extend(in prefix);
+    push_str(inout emitted, in "command = ");
+    emitted.extend(in prefix);
+    push_str(inout emitted, in "make(in ");
+    emitted.extend(in program);
+    push_str(inout emitted, in ".as_slice()); for ");
+    emitted.extend(in prefix);
+    push_str(inout emitted, in "arg in ");
+    emitted.extend(in args);
+    push_str(inout emitted, in " { ");
+    emitted.extend(in prefix);
+    push_str(inout emitted, in "append(inout ");
+    emitted.extend(in prefix);
+    push_str(inout emitted, in "command, in ");
+    emitted.extend(in prefix);
+    push_str(inout emitted, in "arg.as_slice()); } ");
+    emitted.extend(in prefix);
+    push_str(inout emitted, in "command }");
+}

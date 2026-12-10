@@ -38,6 +38,7 @@ use self::frontmatter::{
     trim, valid_utf8
 };
 use self::script_deps::{plain_graph, scratch_manifest, script_directory};
+use self::script_cmd::{CmdLowering, lower_commands};
 use self::script_embed::{embedded_source};
 use self::script_sandbox::{default_budget, has_effect_syntax, run_sandboxed};
 use self::script_std::{StdUse, rows_fit, run_native, std_use};
@@ -230,7 +231,6 @@ fn needs_lowering(in source: Slice[u8]) -> bool {
         || contains(in source, in SYNTAX_CLI_ANNOTATION)
         || contains(in source, in SYNTAX_OS_STR_VIEW)
         || contains(in source, in SYNTAX_STD_CLI)
-        || contains(in source, in SYNTAX_MARKER_SCRIPT)
 }
 
 // The script's arguments after the argument at `from` (the path or the
@@ -560,13 +560,23 @@ fn run_script(
     if front.kind == front_error() {
         return io_text_failed(in path, in front.message.as_slice());
     }
-    // Scripting syntax is not handled here, but the standard libraries'
-    // imports are (`run_std`).
+    // Command literals are lowered to the process library's calls; the
+    // other scripting syntax is not handled here, but the standard
+    // libraries' imports are (`run_std`).
+    let lowering = lower_commands(in bytes.as_slice(), front.header_end);
+    let mut bytes = bytes;
+    match lowering {
+        CmdLowering::CmdNone => (),
+        CmdLowering::CmdDecline => return Launched::LaunchDeclined,
+        CmdLowering::CmdText(text) => {
+            bytes = text;
+        },
+    }
     if needs_lowering(in bytes.as_slice()) {
         return Launched::LaunchDeclined;
     }
     let used = std_use(in bytes.as_slice());
-    let std_script = used.env || used.fs || used.process;
+    let std_script = used.env || used.fs || used.process || used.script;
     let mut resolved = tier;
     if resolved == script_tier_none() {
         if agent_mode() {

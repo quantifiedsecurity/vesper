@@ -1337,6 +1337,26 @@ const STD_SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
         "fence_nocap.ves",
         b"//! ```loom\n//! capability_ceiling = [\"Fail\", \"Alloc\"]\n//! [dependencies]\n//! \"@vesper-std/fs\" = { version = \"^0.1\", effects = [\"Fail\", \"Alloc\", \"Ffi[StdFs]\"] }\n//! ```\nuse @vesper-std/fs::{IoError, write_stdout};\nfn main() -> i64 eff [Ffi[StdFs]] { handle Fail[IoError] in { write_stdout(\"x\\n\".as_bytes()); 3 } with { return v => v, raise(_e, _) => 1, } }\n",
     ),
+    (
+        "cmd_basic.ves",
+        b"use @vesper-std/fs::{IoError, write_stdout};\nuse @vesper-std/process::{output, success};\n\nfn main() -> i64 eff [Ffi[StdProcess], Ffi[StdFs]] {\n    handle Fail[IoError] in {\n        let result = output(cmd\"/usr/bin/printf '%s|%s' hello 'two words'\");\n        write_stdout(result.stdout.as_slice());\n        if success(result.status) { 0 } else { 3 }\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
+    (
+        "cmd_args.ves",
+        b"use @vesper-std/fs::{IoError, write_stdout};\nuse @vesper-std/process::{output};\nuse @vesper-std/script::{OsStr, os_text};\n\nfn main() -> i64 eff [Ffi[StdProcess], Ffi[StdFs]] {\n    handle Fail[IoError] in {\n        let value = \";two words|\";\n        let count: i64 = 7;\n        let mut more = ChunkSeq::new[OsStr]();\n        more.push(os_text(in \"one two\"));\n        more.push(os_text(in \"three\"));\n        let result = output(cmd\"/usr/bin/printf '<%s>' {value} --label={value} *{more.as_slice()} '' {{tag}} {count}\");\n        write_stdout(result.stdout.as_slice());\n        0\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
+    (
+        "cmd_fail.ves",
+        b"#!/usr/bin/env vesper\n//! A script whose command fails.\nuse @vesper-std/fs::IoError;\nuse @vesper-std/process::{output, success};\n\nfn main() -> i64 eff [Ffi[StdProcess]] {\n    handle Fail[IoError] in {\n        let result = output(cmd\"/usr/bin/false\");\n        if success(result.status) { 0 } else { 5 }\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
+    (
+        "cmd_empty.ves",
+        b"use @vesper-std/process::{output};\n\nfn main() -> i64 eff [Ffi[StdProcess]] {\n    let _c = cmd\"\";\n    0\n}\n",
+    ),
+    (
+        "cmd_pipe.ves",
+        b"use @vesper-std/fs::{IoError, write_stdout};\nuse @vesper-std/process::{pipeline, run_checked};\n\nfn main() -> i64 eff [Ffi[StdProcess], Ffi[StdFs]] {\n    handle Fail[IoError] in {\n        let both = cmd\"/usr/bin/printf abc\" | cmd\"/usr/bin/wc -c\";\n        match run_checked(sink both) {\n            Result::Ok(result) => { write_stdout(result.stdout.as_slice()); 0 },\n            Result::Err(_e) => 2,\n        }\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
 ];
 
 /// Launcher argument lists over `STD_SCRIPT_FIXTURES`.
@@ -1357,9 +1377,15 @@ const STD_SCRIPT_CASES: &[&[&str]] = &[
     &["run", "fence_fs.ves", "--", "z"],
     &["fence_short.ves"],
     &["fence_nocap.ves"],
+    &["cmd_basic.ves"],
+    &["cmd_args.ves"],
+    &["--aot", "cmd_args.ves"],
+    &["cmd_fail.ves"],
+    &["cmd_empty.ves"],
+    &["cmd_pipe.ves"],
 ];
 /// The fewest standard-import cases the Rust-free `vesper` must run.
-const STD_SCRIPT_MIN_COMPARED: usize = 11;
+const STD_SCRIPT_MIN_COMPARED: usize = 15;
 
 /// Scripts that import the standard scripting libraries: the native
 /// Rust-free `vesper` builds and runs them with the script's path as its
