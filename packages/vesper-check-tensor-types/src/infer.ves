@@ -1,8 +1,9 @@
 // Shape inference and the static tensor rules (src/tensor_types/infer.rs):
 // signatures, obligations, the body checker and `analyze`.
 
-use @vesper/ast::{Ast, lit_at, list_len, list_at, type_at, expr_at, pat_at};
+use @vesper/ast::{Ast, PatNode, lit_at, list_len, list_at, type_at, expr_at, pat_at};
 use @vesper/check-data::util::{push_decimal};
+use @vesper/check-data::names::OR_PATTERN;
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use self::state::{
     St,
@@ -106,13 +107,13 @@ use self::codes::{
     NONE, T_TENSOR, T_LEASE, T_SEQ, T_ADT, T_TUPLE, T_FN, T_VAR, T_BASE, T_UNKNOWN, KD_DIM,
     KD_DTYPE, KD_NONE, ARG_TY, ARG_DIM, ARG_DTYPE, DT_F32, DT_BF16, DT_BLOCK, DT_VAR,
     DT_NAME_STRIDE, DT_VAR_BIT, C_KIND, C_DIM, C_SHAPE, C_INFER, C_OBLIGATION, C_DTYPE, C_WIRE,
-    C_OPAQUE, C_HANDLER, C_UNSUPPORTED, C_POOL, OB_EVEN, OB_DIVIDES, OB_FAILED, ELAB_DIMS,
-    ELAB_SHAPE, WIRE_ABSENT, WIRE_MISMATCH, KV_ARGS, ITEM_ADT, ITEM_FN, ITEM_EFFECT, ITEM_IMPL,
-    ITEM_TRAIT, ITEM_CONFORMANCE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_STRUCT, EX_BLOCK, EX_CALL,
-    EX_FIELD, EX_INDEX, EX_TRY, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_IF, EX_MATCH, EX_CLOSURE,
-    EX_HANDLE, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, PAT_BIND, PAT_TUPLE, PAT_CONSTRUCTOR,
-    TYPE_INFER, LIT_INT, LIT_FLOAT, LIT_BOOL, LIT_WIDE_INT, STMT_LET, MODE_LINEAR, PAIR,
-    PATH_SEPARATOR_LEN, DECIMAL, APOSTROPHE, CLOSE_PAREN, DIGIT_ZERO, DIGIT_NINE, QUESTION,
+    C_OPAQUE, C_HANDLER, C_UNSUPPORTED, C_POOL, C_OR_BINDINGS, OB_EVEN, OB_DIVIDES, OB_FAILED,
+    ELAB_DIMS, ELAB_SHAPE, WIRE_ABSENT, WIRE_MISMATCH, KV_ARGS, ITEM_ADT, ITEM_FN, ITEM_EFFECT,
+    ITEM_IMPL, ITEM_TRAIT, ITEM_CONFORMANCE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_STRUCT, EX_BLOCK,
+    EX_CALL, EX_FIELD, EX_INDEX, EX_TRY, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_IF, EX_MATCH,
+    EX_CLOSURE, EX_HANDLE, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, PAT_BIND, PAT_TUPLE,
+    PAT_CONSTRUCTOR, TYPE_INFER, LIT_INT, LIT_FLOAT, LIT_BOOL, LIT_WIDE_INT, STMT_LET, MODE_LINEAR,
+    PAIR, PATH_SEPARATOR_LEN, DECIMAL, APOSTROPHE, CLOSE_PAREN, DIGIT_ZERO, DIGIT_NINE, QUESTION,
     CLOSE_BRACKET
 };
 
@@ -133,6 +134,7 @@ const PRECONDITION_ROUNDS: u64 = 16;
 const UNKNOWN_POOL_OP: u64 = 9;
 
 // `field_index`: no index, and the most digits it reads.
+const OR_BINDINGS_MESSAGE: Str = "or-pattern alternatives must bind the same names";
 const NO_INDEX: u64 = 18446744073709551615;
 const MAX_INDEX_DIGITS: u64 = 18;
 
@@ -994,9 +996,109 @@ fn variant_fields(
     }
 }
 
+// Index of the last binding named `name` in `names`, or NONE (a later
+// binding of a name replaces an earlier one, as in Rust's map).
+fn last_binding(in names: ChunkSeq[u32], name: u32) -> u64 {
+    let mut i = names.len();
+    loop {
+        if i == 0 {
+            return NO_INDEX;
+        }
+        i = wrapping_sub(i, 1);
+        if u32_at(in names, i) == name {
+            return i;
+        }
+    }
+}
+
+// The alternatives of an or-pattern (`Body::pattern`'s `alternatives()`
+// arm): each binds in its own scope; every later alternative must bind the
+// same names, with types that unify with the first's. The first's bindings
+// enter the enclosing scope.
+fn or_pattern(inout state: St, inout ctx: Cx, in ast: Ast, node: PatNode, ty: u32) {
+    let mut first_names = ChunkSeq::new[u32]();
+    let mut first_tys = ChunkSeq::new[u32]();
+    let mut seen_first = false;
+    let count = list_len(in ast, node.b) >> 1;
+    for i in 0..count {
+        let choice_id = list_at(in ast, node.b, inc(wrapping_mul(i, PAIR)));
+        let choice = pat_at(in ast, choice_id);
+        let base = ctx.env_names.len();
+        pattern(inout state, inout ctx, in ast, choice_id, ty);
+        let mut names = ChunkSeq::new[u32]();
+        let mut tys = ChunkSeq::new[u32]();
+        for k in base..ctx.env_names.len() {
+            names.push(u32_at(in ctx.env_names, k));
+            tys.push(u32_at(in ctx.env_tys, k));
+        }
+        ctx.env_names.truncate(base);
+        ctx.env_tys.truncate(base);
+        if !seen_first {
+            seen_first = true;
+            first_names = names;
+            first_tys = tys;
+            continue;
+        }
+        let mut same = true;
+        for k in 0..names.len() {
+            if last_binding(in first_names, u32_at(in names, k)) == NO_INDEX {
+                same = false;
+            }
+        }
+        for k in 0..first_names.len() {
+            if last_binding(in names, u32_at(in first_names, k)) == NO_INDEX {
+                same = false;
+            }
+        }
+        if !same {
+            let mut message = ChunkSeq::new[u8]();
+            put(inout message, in OR_BINDINGS_MESSAGE);
+            push_diag(
+                inout state,
+                C_OR_BINDINGS,
+                widen_u64(choice.start),
+                widen_u64(choice.end),
+                in message
+            );
+            continue;
+        }
+        for k in 0..names.len() {
+            let name = u32_at(in names, k);
+            if last_binding(in names, name) != k {
+                continue;
+            }
+            let at = last_binding(in first_names, name);
+            let original = u32_at(in first_tys, at);
+            let actual = u32_at(in tys, k);
+            if original == state.unknown {
+                let _ = first_tys.try_set(at, actual);
+            } else {
+                expect_s(
+                    inout state,
+                    in ctx,
+                    original,
+                    actual,
+                    widen_u64(choice.start),
+                    widen_u64(choice.end),
+                    in "or-pattern binding"
+                );
+            }
+        }
+    }
+    for k in 0..first_names.len() {
+        bind(inout ctx, u32_at(in first_names, k), u32_at(in first_tys, k));
+    }
+}
+
 // `Body::pattern`.
 fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
     let node = pat_at(in ast, pat_id);
+    if node.kind == PAT_CONSTRUCTOR
+        && state.names.spells(nm(in state, node.a), in OR_PATTERN.as_bytes())
+    {
+        or_pattern(inout state, inout ctx, in ast, node, ty);
+        return;
+    }
     if node.kind == PAT_BIND {
         bind(inout ctx, nm(in state, node.a), ty);
     } else if node.kind == PAT_TUPLE {

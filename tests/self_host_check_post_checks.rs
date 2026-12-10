@@ -760,6 +760,51 @@ fn error_world_sources_match_rust_or_decline() {
     assert!(tally.matched >= 3, "{} match", tally.matched);
 }
 
+/// Or-patterns: each alternative opens a secret's payload on its own (E0707
+/// once per alternative) and binds the same types (E0763 for tensor shapes).
+/// The CLI path answers Rust's rows for every one (#6998), valid or not.
+const OR_PATTERN_SOURCES: &[&str] = &[
+    "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 { match s { Option::Some(Secret { value }) | Option::Some(Secret { value }) => value, Option::None => 0 } } fn main() -> u64 { 0 }",
+    "fn f(s: Option[u64]) -> u64 { match s { Option::Some(x) | Option::None => 0 } } fn main() -> u64 { 0 }",
+    "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 { match s { Option::Some(Secret { value }) => value, Option::None => 0 } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]) } fn select(sink value: Shape) -> Tensor[F32, [2]] { match value { Shape::A(t) | Shape::B(t) => t } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [2]]) } fn select(sink value: Shape) -> Tensor[F32, [2]] { match value { Shape::A(t) | Shape::B(t) => t } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]) } fn select(sink value: Shape) -> u64 { match value { Shape::A(_) | Shape::B(_) => 1 } } fn main() -> u64 { 0 }",
+    "enum E { A(u64), B(bool) } fn f(e: E) -> u64 { match e { E::A(x) | E::B(x) => 0 } } fn main() -> u64 { 0 }",
+    "enum E { A(u64), B(u64), C } fn f(e: E) -> u64 { match e { E::A(x) | E::B(x) => x, E::C => 0 } } fn main() -> u64 { 0 }",
+    "fn f(p: (Option[u64], Option[u64])) -> u64 { match p { (Option::Some(x), _) | (_, Option::Some(x)) => x, _ => 0 } } fn main() -> u64 { 0 }",
+    "fn f(s: Option[u64]) -> u64 { match s { Option::Some(x) | Option::None => x } } fn main() -> u64 { 0 }",
+    "fn f(s: Option[u64]) -> u64 { match s { Option::Some(x) | Option::Some(y) => x, Option::None => 0 } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]), C } fn select(sink value: Shape) -> u64 { match value { Shape::A(t) | Shape::C => 1, Shape::B(u) => 2 } } fn main() -> u64 { 0 }",
+];
+
+const MIN_OR_PATTERN_MATCHED: usize = 9;
+
+#[test]
+fn or_pattern_rows_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in OR_PATTERN_SOURCES.iter().enumerate() {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            tally.left_out += 1;
+            continue;
+        };
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => tally.matched += 1,
+            Ok(Ok(_)) => tally.differ.push(format!("{i}: rust {:?}", r)),
+            Ok(Err(reason)) => *tally.declined.entry(reason).or_default() += 1,
+            Err(_) => tally.differ.push(format!("{i}: the Vesper chain failed")),
+        }
+    }
+    tally.report("or-pattern sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_OR_PATTERN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// The valid corpus files the CLI's `check` still declines, each with the
 /// cause and the lane that owns it. The test fails when a file leaves the list
 /// (delete its line) or joins it, so the list only shrinks.

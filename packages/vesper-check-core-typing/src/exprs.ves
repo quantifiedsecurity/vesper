@@ -3980,6 +3980,115 @@ fn expand_or_pattern(inout ck: Ck, pat_id: u32) -> ChunkSeq[u32] {
     r#out
 }
 
+// The bindings `env[mark..]` made by one pattern, ordered by name text
+// (Rust keeps them in a map): names, types and passes.
+fn record_bindings(
+    in ck: Ck,
+    mark: u64,
+    inout names: ChunkSeq[u32],
+    inout tys: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8]
+) {
+    for k in mark..ck.env.len() {
+        let b = match ck.env.try_get(k) {
+            Option::Some(b) => b,
+            Option::None => continue,
+        };
+        names.push(b.name);
+        tys.push(b.ty);
+        passes.push(b.pass);
+        // Bubble the new entry down to its place by name text.
+        let mut at = wrapping_sub(names.len(), 1);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let before = wrapping_sub(at, 1);
+            if text_order(in ck, u32_at(in names, at), u32_at(in names, before)) >= 0 {
+                break;
+            }
+            swap_binding(inout names, inout tys, inout passes, at, before);
+            at = before;
+        }
+    }
+}
+
+fn swap_binding(
+    inout names: ChunkSeq[u32],
+    inout tys: ChunkSeq[u32],
+    inout passes: ChunkSeq[u8],
+    a: u64,
+    b: u64
+) {
+    let name_a = u32_at(in names, a);
+    let name_b = u32_at(in names, b);
+    let ty_a = u32_at(in tys, a);
+    let ty_b = u32_at(in tys, b);
+    let pass_a = u8_at(in passes, a);
+    let pass_b = u8_at(in passes, b);
+    let _ = names.try_set(a, name_b);
+    let _ = names.try_set(b, name_a);
+    let _ = tys.try_set(a, ty_b);
+    let _ = tys.try_set(b, ty_a);
+    let _ = passes.try_set(a, pass_b);
+    let _ = passes.try_set(b, pass_a);
+}
+
+// Whether `env[mark..]` binds the names, types and passes recorded.
+fn binds_like(
+    in ck: Ck,
+    mark: u64,
+    in names: ChunkSeq[u32],
+    in tys: ChunkSeq[u32],
+    in passes: ChunkSeq[u8]
+) -> bool {
+    let mut other_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut other_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut other_passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    record_bindings(in ck, mark, inout other_names, inout other_tys, inout other_passes);
+    if other_names.len() != names.len() {
+        return false;
+    }
+    for j in 0..names.len() {
+        if u32_at(in other_names, j) != u32_at(in names, j)
+            || u32_at(in other_tys, j) != u32_at(in tys, j)
+            || u8_at(in other_passes, j) != u8_at(in passes, j)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Byte order of two symbols' text: -1, 0 or 1.
+fn text_order(in ck: Ck, a: u32, b: u32) -> i64 {
+    if a == b {
+        return 0;
+    }
+    let mut x = ChunkSeq::new[u8]();
+    ck.ctx.names.write(a, inout x);
+    let mut y = ChunkSeq::new[u8]();
+    ck.ctx.names.write(b, inout y);
+    let mut n = x.len();
+    if y.len() < n {
+        n = y.len();
+    }
+    for i in 0..n {
+        let p = u8_at(in x, i);
+        let q = u8_at(in y, i);
+        if p != q {
+            return if p < q { -1 } else { 1 };
+        }
+    }
+    if x.len() < y.len() {
+        -1
+    } else if x.len() > y.len() {
+        1
+    } else {
+        0
+    }
+}
+
 fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -4034,11 +4143,45 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
     }
     let mut result = named(inout ck, known.never);
+    // The first row of the arm being checked: the rows of one or-pattern
+    // arm share a body and must bind alike (E0214).
+    let mut group_pat = NONE32;
+    let mut group_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut group_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut group_passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut group_out = 0;
     for i in 0..arm_pats.len() {
         let pat = u32_at(in arm_pats, i);
         let body = u32_at(in arm_bodies, i);
         let mark = ck.env.len();
         bind_mode(inout ck, pat, scrutinee_ty, P_SINK);
+        if i > 0 && u32_at(in arm_bodies, wrapping_sub(i, 1)) == body {
+            if !binds_like(in ck, mark, in group_names, in group_tys, in group_passes) {
+                if ck.r#out.len() != group_out {
+                    // Rows from the first alternative's body would precede
+                    // the mismatch in Rust's order.
+                    ck.skip = true;
+                    return hole;
+                }
+                let alternative = ck.patx(pat);
+                error(
+                    inout ck,
+                    "E0214 every alternative of an or-pattern must bind the same names, types and modes",
+                    alternative.start,
+                    alternative.end
+                );
+                group_out = ck.r#out.len();
+                ck.env.truncate(mark);
+                bind_mode(inout ck, group_pat, scrutinee_ty, P_SINK);
+            }
+        } else {
+            group_pat = pat;
+            group_names.clear();
+            group_tys.clear();
+            group_passes.clear();
+            record_bindings(in ck, mark, inout group_names, inout group_tys, inout group_passes);
+            group_out = ck.r#out.len();
+        }
         let guarded = match_guard(in ck, body);
         let arm_body = if guarded != NONE32 {
             // `Expr::match_guard`: the guard is a `bool` condition and the
