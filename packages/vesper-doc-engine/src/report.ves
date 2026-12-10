@@ -24,9 +24,16 @@ use self::types::{
     sorted_adts
 };
 use self::codex::{codex_page};
+use self::effects::{
+    effect_decl, effect_decl_id, effect_decl_name, find_effect, is_effect_item, op_count, op_id,
+    sorted_effect_decls
+};
+use self::sets::{
+    put_set_strings, set_add, set_clone, set_difference, set_has, set_remove, set_union
+};
 use self::emit::{
-    bytes_equal, bytes_less, is_scalar, push_bytes, push_hex_byte, push_word, put, put_json_string,
-    put_number
+    JSON_CLOSE_BRACKET, JSON_COMMA, JSON_OPEN_BRACKET, JSON_QUOTE, bytes_equal, bytes_less,
+    is_scalar, push_bytes, push_hex_byte, push_word, put, put_json_string, put_number
 };
 use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::preflight::{extend_range};
@@ -38,6 +45,13 @@ use self::walk::{
 // the link, search and output budgets of the Rust report.
 const MAX_FUNCTIONS: u64 = 32;
 const MAX_NAME_BYTES: u64 = 32;
+// How many effects a row names, effect declarations a module holds and
+// operations one effect declares.
+const MAX_ROW_EFFECTS: u64 = 4;
+const MAX_EFFECT_DECLS: u64 = 8;
+const MAX_EFFECT_OPS: u64 = 8;
+// The separator of an effect and its operation in a call path.
+const PATH_SEPARATOR: Str = "::";
 // `Limits::default().max_output_bytes`.
 const MAX_OUTPUT_BYTES: u64 = 2097152;
 // Bytes of the budget word that leads a request of `pretty_json`.
@@ -47,6 +61,7 @@ const RESULT_OK: u8 = 0;
 // `ItemNode` kind of a function.
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
 
 // Expression kinds beyond the exported ones.
 const X_ASSIGN: u8 = 12;
@@ -91,12 +106,16 @@ const WIDEN_PREFIX: Str = "widen_";
 const BIT_PREFIX: Str = "bit_";
 const FAIL_RAISE: Str = "Fail::raise";
 const EFFECT_FAIL: Str = "Fail";
+// Effects the capability badges treat specially; rows naming them are declined.
+const EFFECT_ALLOC: Str = "Alloc";
+const EFFECT_CANCEL: Str = "Cancel";
 const TYPE_SLICE: Str = "Slice";
 const TYPE_CHUNK_SEQ: Str = "ChunkSeq";
 const TYPE_RUNTIME_ERROR: Str = "RuntimeError";
 const TYPE_ARITH_OVERFLOW: Str = "ArithOverflow";
 const MODE_CROSSINGS_EMPTY: Str = "{\"tables\":[],\"unsupported\":[]}";
 const GENERIC_SEARCH_NOTE: Str = "generic/row binder instantiation is unsupported by search";
+const LINEAR_TEXT: Str = "Linear";
 const ABORTABLE_EVIDENCE: Str = "Fail may abort the call; no linear parameter stays live across it";
 
 // The limitations of `build_document`, in order.
@@ -289,10 +308,10 @@ fn signature_nodes(in a: Ast, id: u32) -> u64 {
         let p = param_node(in a, list_at(in a, f.params, i));
         count = wrapping_add(count, type_nodes(in a, p.ty, 0));
     }
-    if has_fail(in a, id) {
-        let row = effects_node(in a, f.effects);
-        let e = effect_node(in a, list_at(in a, row.instances, 0));
-        count = wrapping_add(count, type_nodes(in a, list_at(in a, e.args, 0), 0));
+    for k in 0..row_len(in a, id) {
+        if is_fail_instance(in a, id, k) {
+            count = wrapping_add(count, type_nodes(in a, row_arg(in a, id, k), 0));
+        }
     }
     count
 }
@@ -339,26 +358,40 @@ fn effects_ok(in a: Ast, gens: u32, row_id: u32) -> bool {
         return false;
     }
     let count = list_len(in a, row.instances);
-    if count == 0 {
-        return true;
-    }
-    if count != 1 {
+    if count > MAX_ROW_EFFECTS {
         return false;
     }
-    let e = effect_node(in a, list_at(in a, row.instances, 0));
-    if e.label != none() || list_len(in a, e.args) != 1 {
-        return false;
+    let mut seen: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..count {
+        let e = effect_node(in a, list_at(in a, row.instances, k));
+        if e.label != none() {
+            return false;
+        }
+        let name = name_text(in a, e.name);
+        if set_has(in seen.as_slice(), in name.as_bytes()) {
+            return false;
+        }
+        set_add(inout seen, in name.as_bytes());
+        if bytes_equal(in name.as_bytes(), in EFFECT_FAIL.as_bytes()) {
+            if list_len(in a, e.args) != 1 {
+                return false;
+            }
+            // A type parameter in a row is an entry the search index leaves out.
+            let arg = list_at(in a, e.args, 0);
+            if type_mentions_generic(in a, gens, arg) || type_mode(in a, gens, arg) == NO_MODE {
+                return false;
+            }
+        } else if bytes_equal(in name.as_bytes(), in EFFECT_ALLOC.as_bytes())
+            || bytes_equal(in name.as_bytes(), in EFFECT_CANCEL.as_bytes())
+        {
+            // Alloc drops the zero_alloc badge and Cancel adds abortable_checkpoint evidence.
+            return false;
+        } else if list_len(in a, e.args) != 0 || find_effect(in a, in name.as_bytes()) == none() {
+            // Only the effects this module declares, with no arguments.
+            return false;
+        }
     }
-    let name = name_text(in a, e.name);
-    if !bytes_equal(in name.as_bytes(), in EFFECT_FAIL.as_bytes()) {
-        return false;
-    }
-    // A type parameter in a row is an entry the search index leaves out.
-    let arg = list_at(in a, e.args, 0);
-    if type_mentions_generic(in a, gens, arg) {
-        return false;
-    }
-    type_mode(in a, gens, arg) != NO_MODE
+    true
 }
 
 fn type_mentions_generic(in a: Ast, gens: u32, t: u32) -> bool {
@@ -386,18 +419,105 @@ fn type_mentions_generic(in a: Ast, gens: u32, t: u32) -> bool {
 }
 
 // Whether the function row holds `Fail`.
-fn has_fail(in a: Ast, id: u32) -> bool {
+// The number of instances in the row of function `id`.
+fn row_len(in a: Ast, id: u32) -> u64 {
     let f = fn_node(in a, id);
     if f.effects == none() {
-        return false;
+        return 0;
     }
-    let row = effects_node(in a, f.effects);
-    list_len(in a, row.instances) != 0
+    list_len(in a, effects_node(in a, f.effects).instances)
 }
 
-fn plain_function(in a: Ast, id: u32) -> bool {
+fn row_name(in a: Ast, id: u32, k: u64) -> String {
     let f = fn_node(in a, id);
-    if f.fip || f.name == none() || f.body == none() || f.result == none() {
+    let row = effects_node(in a, f.effects);
+    let e = effect_node(in a, list_at(in a, row.instances, k));
+    name_text(in a, e.name)
+}
+
+// The type argument of instance `k`, `none()` when it has none.
+fn row_arg(in a: Ast, id: u32, k: u64) -> u32 {
+    let f = fn_node(in a, id);
+    let row = effects_node(in a, f.effects);
+    let e = effect_node(in a, list_at(in a, row.instances, k));
+    if list_len(in a, e.args) == 0 {
+        return none();
+    }
+    list_at(in a, e.args, 0)
+}
+
+fn is_fail_instance(in a: Ast, id: u32, k: u64) -> bool {
+    let name = row_name(in a, id, k);
+    bytes_equal(in name.as_bytes(), in EFFECT_FAIL.as_bytes())
+}
+
+fn has_fail(in a: Ast, id: u32) -> bool {
+    for k in 0..row_len(in a, id) {
+        if is_fail_instance(in a, id, k) {
+            return true;
+        }
+    }
+    false
+}
+
+// The index of the `Fail` instance, else the length of the row.
+fn fail_index(in a: Ast, id: u32) -> u64 {
+    for k in 0..row_len(in a, id) {
+        if is_fail_instance(in a, id, k) {
+            return k;
+        }
+    }
+    row_len(in a, id)
+}
+
+// The names of the row, as a sorted set.
+fn row_names(in a: Ast, id: u32) -> ChunkSeq[u8] {
+    let mut set: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..row_len(in a, id) {
+        let name = row_name(in a, id, k);
+        set_add(inout set, in name.as_bytes());
+    }
+    set
+}
+
+// The rendered instances of the row (`Fail[T]`, `Name`), as a sorted set.
+fn row_texts(in a: Ast, id: u32) -> ChunkSeq[u8] {
+    let mut set: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..row_len(in a, id) {
+        let name = row_name(in a, id, k);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        text.extend(in name.as_bytes());
+        if is_fail_instance(in a, id, k) {
+            text.push(JSON_OPEN_BRACKET);
+            put_type_text(inout text, in a, row_arg(in a, id, k));
+            text.push(JSON_CLOSE_BRACKET);
+        }
+        set_add(inout set, in text.as_slice());
+    }
+    set
+}
+
+// The resumption mode of instance `k`: `Fail` is affine; a local effect is
+// linear when it was declared `linear`.
+fn row_resumption(in a: Ast, id: u32, k: u64) -> Str {
+    if is_fail_instance(in a, id, k) {
+        return "Affine";
+    }
+    let name = row_name(in a, id, k);
+    let decl = find_effect(in a, in name.as_bytes());
+    if effect_decl(in a, decl).linear {
+        return "Linear";
+    }
+    "Affine"
+}
+
+fn plain_function(in a: Ast, id: u32, op: bool) -> bool {
+    let f = fn_node(in a, id);
+    if f.fip || f.name == none() || f.result == none() {
+        return false;
+    }
+    // A function has a body; an operation of an effect has none and no row.
+    if op != (f.body == none()) || (op && row_len(in a, id) != 0) {
         return false;
     }
     let name = name_text(in a, f.name);
@@ -437,6 +557,34 @@ fn plain_function(in a: Ast, id: u32) -> bool {
     true
 }
 
+// Whether the effect declaration `id` is one the report covers: no type
+// parameters and plain operations.
+fn plain_effect(in a: Ast, id: u32) -> bool {
+    let e = effect_decl(in a, id);
+    if list_len(in a, e.generics) != 0 || op_count(in a, id) > MAX_EFFECT_OPS {
+        return false;
+    }
+    let name = effect_decl_name(in a, id);
+    if name.len() > MAX_NAME_BYTES {
+        return false;
+    }
+    for k in 0..op_count(in a, id) {
+        if !plain_function(in a, op_id(in a, id, k), true) {
+            return false;
+        }
+    }
+    true
+}
+
+// The nodes of every type of the operations' signatures.
+fn effect_nodes(in a: Ast, id: u32) -> u64 {
+    let mut count: u64 = 0;
+    for k in 0..op_count(in a, id) {
+        count = wrapping_add(count, signature_nodes(in a, op_id(in a, id, k)));
+    }
+    count
+}
+
 fn admits(in a: Ast, in source: Slice[u8]) -> bool {
     if a.m_uses.len() != 0 || a.m_model_uses.len() != 0 || a.m_bounds.len() != 0 {
         return false;
@@ -451,11 +599,23 @@ fn admits(in a: Ast, in source: Slice[u8]) -> bool {
     let mut nodes: u64 = 0;
     let mut functions: u64 = 0;
     let mut types: u64 = 0;
+    let mut effects: u64 = 0;
     for i in 0..n {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT {
             types = wrapping_add(types, 1);
             if types > max_types() || !plain_adt(in a, item.node) {
+                return false;
+            }
+            continue;
+        }
+        if item.kind == ITEM_EFFECT {
+            effects = wrapping_add(effects, 1);
+            if effects > MAX_EFFECT_DECLS || !plain_effect(in a, item.node) {
+                return false;
+            }
+            nodes = wrapping_add(nodes, effect_nodes(in a, item.node));
+            if nodes > MAX_MODULE_TYPE_NODES {
                 return false;
             }
             continue;
@@ -469,25 +629,48 @@ fn admits(in a: Ast, in source: Slice[u8]) -> bool {
         }
         // The depth and node guards come first: `type_mode` recurses.
         nodes = wrapping_add(nodes, signature_nodes(in a, item.node));
-        if nodes > MAX_MODULE_TYPE_NODES || !plain_function(in a, item.node) {
+        if nodes > MAX_MODULE_TYPE_NODES || !plain_function(in a, item.node, false) {
             return false;
         }
     }
     ! name_clash(in a)
 }
 
-// Whether a function and a type share a name (the targets of the links
-// would be ambiguous).
+// Whether two items share a name, or an effect declares an operation twice
+// (the targets of the links would be ambiguous).
 fn name_clash(in a: Ast) -> bool {
-    let adts = sorted_adts(in a);
+    let mut seen: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let order = sorted_functions(in a);
     for i in 0..order.len() {
         let name = fn_name(in a, order.try_get(i).unwrap_or(none()));
-        for k in 0..adts.len() {
-            let other = adt_name(in a, adts.try_get(k).unwrap_or(none()));
-            if bytes_equal(in name.as_bytes(), in other.as_bytes()) {
+        if set_has(in seen.as_slice(), in name.as_bytes()) {
+            return true;
+        }
+        set_add(inout seen, in name.as_bytes());
+    }
+    let adts = sorted_adts(in a);
+    for i in 0..adts.len() {
+        let name = adt_name(in a, adts.try_get(i).unwrap_or(none()));
+        if set_has(in seen.as_slice(), in name.as_bytes()) {
+            return true;
+        }
+        set_add(inout seen, in name.as_bytes());
+    }
+    let effects = sorted_effect_decls(in a);
+    for i in 0..effects.len() {
+        let id = effects.try_get(i).unwrap_or(none());
+        let name = effect_decl_name(in a, id);
+        if set_has(in seen.as_slice(), in name.as_bytes()) {
+            return true;
+        }
+        set_add(inout seen, in name.as_bytes());
+        let mut ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for k in 0..op_count(in a, id) {
+            let op = name_text(in a, fn_node(in a, op_id(in a, id, k)).name);
+            if set_has(in ops.as_slice(), in op.as_bytes()) {
                 return true;
             }
+            set_add(inout ops, in op.as_bytes());
         }
     }
     false
@@ -543,7 +726,7 @@ fn put_type_json(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
         put(inout o, in "{\"Tuple\":[");
         for i in 0..list_len(in a, n.a) {
             if i != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             put_type_json(inout o, in a, list_at(in a, n.a, i));
         }
@@ -556,7 +739,7 @@ fn put_type_json(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
     put(inout o, in ",[");
     for i in 0..list_len(in a, n.b) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_type_json(inout o, in a, list_at(in a, n.b, i));
     }
@@ -570,7 +753,7 @@ fn put_index_type(inout o: ChunkSeq[u8], in a: Ast, gens: u32, t: u32) {
         put(inout o, in "{\"tuple\":{\"items\":[");
         for i in 0..list_len(in a, n.a) {
             if i != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             put_index_type(inout o, in a, gens, list_at(in a, n.a, i));
         }
@@ -589,7 +772,7 @@ fn put_index_type(inout o: ChunkSeq[u8], in a: Ast, gens: u32, t: u32) {
     put(inout o, in ",\"args\":[");
     for i in 0..list_len(in a, n.b) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_index_type(inout o, in a, gens, list_at(in a, n.b, i));
     }
@@ -613,14 +796,14 @@ fn put_type_text(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
     let name = name_text(in a, n.a);
     o.extend(in name.as_bytes());
     if list_len(in a, n.b) != 0 {
-        o.push(91);
+        o.push(JSON_OPEN_BRACKET);
         for i in 0..list_len(in a, n.b) {
             if i != 0 {
                 put(inout o, in ", ");
             }
             put_type_text(inout o, in a, list_at(in a, n.b, i));
         }
-        o.push(93);
+        o.push(JSON_CLOSE_BRACKET);
     }
 }
 
@@ -690,7 +873,8 @@ struct Walk {
     counted: ChunkSeq[u8],
     // The module functions, by name, to read their passes and rows.
     order: ChunkSeq[u32],
-    performs_fail: bool,
+    // The effects performed so far, as a sorted set of names.
+    performed: ChunkSeq[u8],
     complete: bool,
     // The walk met a form the report does not follow.
     unsupported: bool,
@@ -795,6 +979,27 @@ fn bind_pattern(inout w: Walk, in a: Ast, p: u32) {
 // What the callee of a call adds: `call_effects` of footprints.rs, for the
 // callees the report covers (module functions, `Fail::raise`, the integer
 // intrinsics); any other callee ends the report.
+fn perform_fail(inout w: Walk) {
+    set_add(inout w.performed, in EFFECT_FAIL.as_bytes());
+}
+
+// The offset of the first `::` in `name`, else its length.
+fn separator_at(in name: Slice[u8]) -> u64 {
+    let sep = PATH_SEPARATOR.as_bytes();
+    if name.len() < sep.len() {
+        return name.len();
+    }
+    let last = wrapping_sub(name.len(), sep.len());
+    for at in 0..wrapping_add(last, 1) {
+        if name.try_get(at).unwrap_or(0) == sep.try_get(0).unwrap_or(1)
+            && name.try_get(wrapping_add(at, 1)).unwrap_or(0) == sep.try_get(1).unwrap_or(1)
+        {
+            return at;
+        }
+    }
+    name.len()
+}
+
 fn call_effects(inout w: Walk, in a: Ast, callee: u32) {
     let c = expr_at(in a, callee);
     if c.kind != EX_NAME {
@@ -816,15 +1021,21 @@ fn call_effects(inout w: Walk, in a: Ast, callee: u32) {
     }
     let id = module_function(in a, in w, c.a);
     if id != none() {
-        let f = fn_node(in a, id);
-        if has_fail(in a, id) {
-            w.performs_fail = true;
+        for k in 0..row_len(in a, id) {
+            let name = row_name(in a, id, k);
+            set_add(inout w.performed, in name.as_bytes());
         }
         return;
     }
     let name = name_text(in a, c.a);
+    let at = separator_at(in name.as_bytes());
+    let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    extend_range(inout prefix, in name.as_bytes(), 0, at);
     if path_is(in name.as_bytes(), in FAIL_RAISE) {
-        w.performs_fail = true;
+        perform_fail(inout w);
+    } else if at < name.len() && find_effect(in a, in prefix.as_slice()) != none() {
+        // An operation of an effect the module declares.
+        set_add(inout w.performed, in prefix.as_slice());
     } else if starts_with(in name.as_bytes(), in BIT_PREFIX)
         || starts_with(in name.as_bytes(), in WIDEN_PREFIX)
     {
@@ -837,12 +1048,41 @@ fn call_effects(inout w: Walk, in a: Ast, callee: u32) {
 
 // The pass of the `k`th parameter of the module function the callee names,
 // else `NO_MODE`.
+// The function node of the operation `Effect::op` names, else `none()`.
+fn op_function(in a: Ast, in name: Slice[u8]) -> u32 {
+    let at = separator_at(in name);
+    if at >= name.len() {
+        return none();
+    }
+    let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    extend_range(inout prefix, in name, 0, at);
+    let decl = find_effect(in a, in prefix.as_slice());
+    if decl == none() {
+        return none();
+    }
+    let mut op: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    extend_range(inout op, in name, wrapping_add(at, PATH_SEPARATOR.len()), name.len());
+    for k in 0..op_count(in a, decl) {
+        let id = op_id(in a, decl, k);
+        let f = fn_node(in a, id);
+        let fname = name_text(in a, f.name);
+        if bytes_equal(in fname.as_bytes(), in op.as_slice()) {
+            return id;
+        }
+    }
+    none()
+}
+
 fn declared_pass(in a: Ast, in w: Walk, callee: u32, k: u64) -> u8 {
     let c = expr_at(in a, callee);
     if c.kind != EX_NAME {
         return NO_MODE;
     }
-    let id = module_function(in a, in w, c.a);
+    let mut id = module_function(in a, in w, c.a);
+    if id == none() {
+        let name = name_text(in a, c.a);
+        id = op_function(in a, in name.as_bytes());
+    }
     if id == none() {
         return NO_MODE;
     }
@@ -885,18 +1125,23 @@ fn place_root(in a: Ast, e: u32) -> u32 {
 fn walk_handle(inout w: Walk, in a: Ast, x: ExprNode, next: u64) {
     let effect = effect_node(in a, x.a);
     let effect_name = name_text(in a, effect.name);
-    if !path_is(in effect_name.as_bytes(), in EFFECT_FAIL) {
+    if !path_is(in effect_name.as_bytes(), in EFFECT_FAIL)
+        && find_effect(in a, in effect_name.as_bytes()) == none()
+    {
         w.unsupported = true;
         return;
     }
     if x.b != none() {
         walk_expr(inout w, in a, x.c, CTX_VALUE, next);
     }
-    let outer = w.performs_fail;
-    w.performs_fail = false;
+    let outer = set_clone(in w.performed.as_slice());
+    w.performed = ChunkSeq::new[u8]();
     walk_expr(inout w, in a, x.d, CTX_VALUE, next);
     // The handled effect leaves the body's row.
-    w.performs_fail = outer;
+    let mut inner = set_clone(in w.performed.as_slice());
+    set_remove(inout inner, in effect_name.as_bytes());
+    w.performed = outer;
+    set_union(inout w.performed, in inner.as_slice());
     for i in 0..list_len(in a, x.e) {
         let clause = clause_node(in a, list_at(in a, x.e, i));
         let mark = w.locals.len();
@@ -979,20 +1224,20 @@ fn walk_expr(inout w: Walk, in a: Ast, e: u32, ctx: u8, depth: u64) {
     } else if x.kind == EX_UNARY {
         let op = name_text(in a, x.a);
         if path_is(in op.as_bytes(), in NEGATE) {
-            w.performs_fail = true;
+            perform_fail(inout w);
         }
         walk_expr(inout w, in a, x.b, CTX_VALUE, next);
     } else if x.kind == EX_BINARY {
         let op = name_text(in a, x.a);
         if checked_operator(in op.as_bytes()) {
-            w.performs_fail = true;
+            perform_fail(inout w);
         }
         walk_expr(inout w, in a, x.b, CTX_VALUE, next);
         walk_expr(inout w, in a, x.c, CTX_VALUE, next);
     } else if x.kind == X_ASSIGN {
         let op = name_text(in a, x.a);
         if !path_is(in op.as_bytes(), in PLAIN_ASSIGN) {
-            w.performs_fail = true;
+            perform_fail(inout w);
         }
         walk_expr(inout w, in a, x.c, CTX_VALUE, next);
         walk_expr(inout w, in a, x.b, CTX_WRITE, next);
@@ -1047,7 +1292,7 @@ fn walk_function(in a: Ast, id: u32, in order: ChunkSeq[u32]) -> Walk {
         locals: ChunkSeq::new[u32](),
         counted: ChunkSeq::new[u8](),
         order: ChunkSeq::new[u32](),
-        performs_fail: false,
+        performed: ChunkSeq::new[u8](),
         complete: true,
         unsupported: false,
         nodes: 0
@@ -1070,7 +1315,7 @@ fn walk_function(in a: Ast, id: u32, in order: ChunkSeq[u32]) -> Walk {
 fn put_generics_json(inout o: ChunkSeq[u8], in a: Ast, gens: u32) {
     for i in 0..list_len(in a, gens) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let g = generic_node(in a, list_at(in a, gens, i));
         let name = name_text(in a, g.name);
@@ -1084,13 +1329,18 @@ fn put_generics_json(inout o: ChunkSeq[u8], in a: Ast, gens: u32) {
 
 // `Effects`' serde form.
 fn put_effects_json(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
-    let f = fn_node(in a, id);
     put(inout o, in "{\"instances\":[");
-    if has_fail(in a, id) {
-        let row = effects_node(in a, f.effects);
-        let e = effect_node(in a, list_at(in a, row.instances, 0));
-        put(inout o, in "{\"label\":null,\"name\":\"Fail\",\"args\":[");
-        put_type_json(inout o, in a, list_at(in a, e.args, 0));
+    for k in 0..row_len(in a, id) {
+        if k != 0 {
+            o.push(JSON_COMMA);
+        }
+        let name = row_name(in a, id, k);
+        put(inout o, in "{\"label\":null,\"name\":");
+        put_json_string(inout o, in name.as_bytes());
+        put(inout o, in ",\"args\":[");
+        if is_fail_instance(in a, id, k) {
+            put_type_json(inout o, in a, row_arg(in a, id, k));
+        }
         put(inout o, in "]}");
     }
     put(inout o, in "],\"tail\":null}");
@@ -1113,7 +1363,7 @@ fn put_function(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: To
     put(inout o, in "],\"parameters\":[");
     for i in 0..list_len(in a, f.params) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let p = param_node(in a, list_at(in a, f.params, i));
         let pname = name_text(in a, p.name);
@@ -1136,8 +1386,13 @@ fn put_function(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: To
     put(inout o, in "\",\"effects\":");
     put_effects_json(inout o, in a, id);
     put(inout o, in ",\"effect_resumptions\":[");
-    if has_fail(in a, id) {
-        put(inout o, in "\"Affine\"");
+    for k in 0..row_len(in a, id) {
+        if k != 0 {
+            o.push(JSON_COMMA);
+        }
+        o.push(JSON_QUOTE);
+        put(inout o, in row_resumption(in a, id, k));
+        o.push(JSON_QUOTE);
     }
     put(inout o, in "],\"unsupported\":[");
     if list_len(in a, f.generics) != 0 {
@@ -1156,66 +1411,146 @@ fn put_target(inout o: ChunkSeq[u8], in name: Slice[u8], in kind: Str) {
     put(inout o, in "\"}");
 }
 
-// The mask of a node id in `target_order`.
-const TARGET_ID_MASK: u32 = 2147483647;
 const ANCHOR_PREFIX: Str = "vesper-doc-";
 
-// A type in `target_order`: the node id with this bit set.
-const TARGET_TYPE: u32 = 2147483648;
+// A link target is a `u64`: its kind in the top byte, then two 28-bit node
+// ids (`TARGET_ID_BITS` each): the effect (operations only) and the node.
+const TARGET_FUNCTION: u64 = 0;
+const TARGET_TYPE: u64 = 1;
+const TARGET_EFFECT: u64 = 2;
+const TARGET_OPERATION: u64 = 3;
+const TARGET_KIND_SHIFT: u64 = 56;
+const TARGET_ID_BITS: u64 = 28;
+const TARGET_ID_MASK: u64 = 268435455;
 
-// The link targets: functions and types together, in path order; a type is
-// its node id with `TARGET_TYPE` set.
-fn target_order(in a: Ast, in order: ChunkSeq[u32], in adts: ChunkSeq[u32]) -> ChunkSeq[u32] {
-    let mut all: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut f: u64 = 0;
-    let mut t: u64 = 0;
-    loop {
-        if f >= order.len() && t >= adts.len() {
-            break;
-        }
-        let fname = if f < order.len() {
-            fn_name(in a, order.try_get(f).unwrap_or(none()))
-        } else {
-            String::new()
+fn make_target(kind: u64, owner: u32, id: u32) -> u64 {
+    (kind << TARGET_KIND_SHIFT) | (widen_u64(owner) << TARGET_ID_BITS) | widen_u64(id)
+}
+
+fn target_kind_of(target: u64) -> u64 {
+    target >> TARGET_KIND_SHIFT
+}
+
+fn target_owner(target: u64) -> u32 {
+    wrapping_u32((target >> TARGET_ID_BITS) & TARGET_ID_MASK)
+}
+
+fn target_id(target: u64) -> u32 {
+    wrapping_u32(target & TARGET_ID_MASK)
+}
+
+fn target_name(in a: Ast, target: u64) -> String {
+    let kind = target_kind_of(target);
+    if kind == TARGET_TYPE {
+        return adt_name(in a, target_id(target));
+    }
+    if kind == TARGET_EFFECT {
+        return effect_decl_name(in a, target_id(target));
+    }
+    if kind == TARGET_OPERATION {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let owner = effect_decl_name(in a, target_owner(target));
+        text.extend(in owner.as_bytes());
+        put(inout text, in PATH_SEPARATOR);
+        let op = fn_name(in a, target_id(target));
+        text.extend(in op.as_bytes());
+        return match String::from_utf8(in text.as_slice()) {
+            Option::Some(joined) => joined,
+            Option::None => String::new(),
         };
-        let tname = if t < adts.len() {
-            adt_name(in a, adts.try_get(t).unwrap_or(none()))
-        } else {
-            String::new()
-        };
-        let take_type = f >= order.len()
-            || (t < adts.len() && bytes_less(in tname.as_bytes(), in fname.as_bytes()));
-        if take_type {
-            all.push(adts.try_get(t).unwrap_or(none()) | TARGET_TYPE);
-            t = wrapping_add(t, 1);
-        } else {
-            all.push(order.try_get(f).unwrap_or(none()));
-            f = wrapping_add(f, 1);
+    }
+    fn_name(in a, target_id(target))
+}
+
+// The `kind` the report writes for a target.
+fn target_kind(target: u64) -> Str {
+    let kind = target_kind_of(target);
+    if kind == TARGET_TYPE {
+        return "type";
+    }
+    if kind == TARGET_EFFECT {
+        return "effect";
+    }
+    if kind == TARGET_OPERATION {
+        return "effect_operation";
+    }
+    "function"
+}
+
+// The kind word of the anchor id of a target (`links::anchor_id`).
+fn target_anchor_tag(target: u64) -> Str {
+    if target_kind_of(target) == TARGET_OPERATION {
+        return "operation";
+    }
+    target_kind(target)
+}
+
+// The link targets: every function, type, effect and operation, in path
+// order (`BTreeMap` of the targets by path).
+fn target_order(
+    in a: Ast,
+    in order: ChunkSeq[u32],
+    in adts: ChunkSeq[u32],
+    in effects: ChunkSeq[u32]
+) -> ChunkSeq[u64] {
+    let mut all: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..order.len() {
+        insert_target(
+            inout all,
+            in a,
+            make_target(TARGET_FUNCTION, 0, order.try_get(i).unwrap_or(none()))
+        );
+    }
+    for i in 0..adts.len() {
+        insert_target(
+            inout all,
+            in a,
+            make_target(TARGET_TYPE, 0, adts.try_get(i).unwrap_or(none()))
+        );
+    }
+    for i in 0..effects.len() {
+        let id = effects.try_get(i).unwrap_or(none());
+        insert_target(inout all, in a, make_target(TARGET_EFFECT, 0, id));
+        for k in 0..op_count(in a, id) {
+            insert_target(inout all, in a, make_target(TARGET_OPERATION, id, op_id(in a, id, k)));
         }
     }
     all
 }
 
-fn target_name(in a: Ast, target: u32) -> String {
-    if target >= TARGET_TYPE {
-        return adt_name(in a, target & TARGET_ID_MASK);
+// Inserts `target` before the first one whose path is greater.
+fn insert_target(inout all: ChunkSeq[u64], in a: Ast, target: u64) {
+    let name = target_name(in a, target);
+    let mut at = all.len();
+    loop {
+        if at == 0 {
+            break;
+        }
+        let before = target_name(in a, all.try_get(wrapping_sub(at, 1)).unwrap_or(0));
+        if !bytes_less(in name.as_bytes(), in before.as_bytes()) {
+            break;
+        }
+        at = wrapping_sub(at, 1);
     }
-    fn_name(in a, target)
+    all.push(target);
+    let mut k = wrapping_sub(all.len(), 1);
+    loop {
+        if k <= at {
+            break;
+        }
+        let prev = all.try_get(wrapping_sub(k, 1)).unwrap_or(0);
+        let _ = all.try_set(k, prev);
+        k = wrapping_sub(k, 1);
+    }
+    let _ = all.try_set(at, target);
 }
 
-fn target_kind(target: u32) -> Str {
-    if target >= TARGET_TYPE {
-        return "type";
-    }
-    "function"
-}
-
-fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in all: ChunkSeq[u32]) {
+fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in all: ChunkSeq[u64]) {
     for i in 0..all.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
-        let target = all.try_get(i).unwrap_or(none());
+        let target = all.try_get(i).unwrap_or(0);
         let name = target_name(in a, target);
         put(inout o, in "{\"path\":");
         put_json_string(inout o, in name.as_bytes());
@@ -1227,14 +1562,14 @@ fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in all: ChunkSeq[u32]) {
 
 // The targets of a `linked_page` request: per target its anchor id
 // (`vesper-doc-<kind>-<hex of the path>`) and its path.
-fn encode_targets(in a: Ast, in all: ChunkSeq[u32]) -> ChunkSeq[u8] {
+fn encode_targets(in a: Ast, in all: ChunkSeq[u64]) -> ChunkSeq[u8] {
     let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..all.len() {
-        let target = all.try_get(i).unwrap_or(none());
+        let target = all.try_get(i).unwrap_or(0);
         let name = target_name(in a, target);
         let mut anchor: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout anchor, in ANCHOR_PREFIX);
-        put(inout anchor, in target_kind(target));
+        put(inout anchor, in target_anchor_tag(target));
         anchor.push(45);
         for k in 0..name.len() {
             push_hex_byte(inout anchor, name.as_bytes().try_get(k).unwrap_or(0));
@@ -1268,7 +1603,7 @@ fn put_doc_members(inout o: ChunkSeq[u8], in source: Slice[u8], in scan: DocScan
     put(inout o, in ",\"doc_comments\":[");
     for i in 0..scan.kind.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let from = widen_u64(scan.from.try_get(i).unwrap_or(0));
         let to = widen_u64(scan.to.try_get(i).unwrap_or(0));
@@ -1291,12 +1626,46 @@ fn put_doc_members(inout o: ChunkSeq[u8], in source: Slice[u8], in scan: DocScan
     put(inout o, in "],\"functions\":[");
 }
 
+// `Document.effects`: every effect declaration with its operations.
+fn put_effect_docs(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in source: Slice[u8],
+    in t: Tokens,
+    in effects: ChunkSeq[u32]
+) {
+    for i in 0..effects.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let id = effects.try_get(i).unwrap_or(none());
+        let e = effect_decl(in a, id);
+        let name = effect_decl_name(in a, id);
+        put(inout o, in "{\"name\":");
+        put_json_string(inout o, in name.as_bytes());
+        put(inout o, in ",\"docs\":");
+        let docs = docs_before(in source, in t, widen_u64(e.start));
+        put_json_string(inout o, in docs.as_slice());
+        put(inout o, in ",\"generics\":[],\"linear\":");
+        put_bool(inout o, e.linear);
+        put(inout o, in ",\"operations\":[");
+        for k in 0..op_count(in a, id) {
+            if k != 0 {
+                o.push(JSON_COMMA);
+            }
+            put_function(inout o, in a, in source, in t, op_id(in a, id, k));
+        }
+        put(inout o, in "]}");
+    }
+}
+
 fn put_document(
     inout o: ChunkSeq[u8],
     in a: Ast,
     in order: ChunkSeq[u32],
     in adts: ChunkSeq[u32],
-    in targets: ChunkSeq[u32],
+    in effects: ChunkSeq[u32],
+    in targets: ChunkSeq[u64],
     in source: Slice[u8],
     in t: Tokens,
     in scan: DocScan
@@ -1307,13 +1676,15 @@ fn put_document(
     put_doc_members(inout o, in source, in scan);
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_function(inout o, in a, in source, in t, order.try_get(i).unwrap_or(none()));
     }
     put(inout o, in "],\"types\":[");
     put_types(inout o, in a, in source, in t, in adts);
-    put(inout o, in "],\"effects\":[],\"traits\":[],\"conformances\":[],");
+    put(inout o, in "],\"effects\":[");
+    put_effect_docs(inout o, in a, in source, in t, in effects);
+    put(inout o, in "],\"traits\":[],\"conformances\":[],");
     put(
         inout o,
         in "\"source_conformances\":[],\"graph\":{\"states\":[],\"edges\":[],\"omitted\":["
@@ -1324,7 +1695,7 @@ fn put_document(
         let f = fn_node(in a, id);
         if list_len(in a, f.generics) != 0 {
             if !first {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             first = false;
             let name = name_text(in a, f.name);
@@ -1338,7 +1709,7 @@ fn put_document(
     put(inout o, in "\"reachability\":[],\"limitations\":[");
     for i in 0..LIMITATION_COUNT {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_literal_string(inout o, in limitation(i));
     }
@@ -1352,7 +1723,7 @@ fn put_document(
 fn put_badges(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let name = fn_name(in a, order.try_get(i).unwrap_or(none()));
         put(inout o, in "{\"item\":");
@@ -1379,7 +1750,7 @@ fn put_may_use(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) -> boo
             return false;
         }
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let name = name_text(in a, f.name);
         put(inout o, in "{\"function\":");
@@ -1387,7 +1758,7 @@ fn put_may_use(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) -> boo
         put(inout o, in ",\"parameters\":[");
         for k in 0..list_len(in a, f.params) {
             if k != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             let p = param_node(in a, list_at(in a, f.params, k));
             let pname = name_text(in a, p.name);
@@ -1405,24 +1776,62 @@ fn put_may_use(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) -> boo
             put(inout o, in "],\"unused_declared\":[]}");
         }
         put(inout o, in "],\"performed_effects\":[");
-        if w.performs_fail {
-            put(inout o, in "\"Fail\"");
-        }
+        put_set_strings(inout o, in w.performed.as_slice());
         put(inout o, in "],\"effects_complete\":");
         put_bool(inout o, w.complete);
         put(inout o, in ",\"declared_unperformed\":[");
-        if w.complete && has_fail(in a, id) && !w.performs_fail {
-            put(inout o, in "\"Fail\"");
+        if w.complete {
+            let declared = row_names(in a, id);
+            let missing = set_difference(in declared.as_slice(), in w.performed.as_slice());
+            put_set_strings(inout o, in missing.as_slice());
         }
         put(inout o, in "]}");
     }
     true
 }
 
+// The `uncancellable_linear_io` badge: the linear effects of the row in
+// declaration order, plus the note of the inferred body row.
+fn put_linear_capability(inout o: ChunkSeq[u8], in a: Ast, id: u32, in order: ChunkSeq[u32]) {
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut first: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    for k in 0..row_len(in a, id) {
+        if bytes_equal(in row_resumption(in a, id, k).as_bytes(), in LINEAR_TEXT.as_bytes()) {
+            let name = row_name(in a, id, k);
+            if count == 0 {
+                first.extend(in name.as_bytes());
+            } else {
+                put(inout names, in ", ");
+            }
+            names.extend(in name.as_bytes());
+            count = wrapping_add(count, 1);
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let w = walk_function(in a, id, in order);
+    put(inout o, in ",{\"capability\":\"uncancellable_linear_io\",\"evidence\":");
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout text, in "linear effect(s) ");
+    text.extend(in names.as_slice());
+    put(inout text, in " resume exactly once.");
+    if w.complete {
+        if set_has(in w.performed.as_slice(), in first.as_slice()) {
+            put(inout text, in " The body performs it.");
+        } else {
+            put(inout text, in " The inferred body row does not perform it.");
+        }
+    }
+    put_json_string(inout o, in text.as_slice());
+    put(inout o, in "}");
+}
+
 fn put_capabilities(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let id = order.try_get(i).unwrap_or(none());
         let f = fn_node(in a, id);
@@ -1430,23 +1839,35 @@ fn put_capabilities(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
         put(inout o, in "{\"item\":");
         put_json_string(inout o, in name.as_bytes());
         put(inout o, in ",\"effects\":[");
-        if has_fail(in a, id) {
-            put(inout o, in "\"Fail\"");
-        }
+        let names = row_names(in a, id);
+        put_set_strings(inout o, in names.as_slice());
         put(inout o, in "],\"badges\":[");
-        if !has_fail(in a, id) {
+        if row_len(in a, id) == 0 {
             put(inout o, in "{\"capability\":\"pure\",\"evidence\":\"checked row is eff []\"},");
         }
         put(
             inout o,
             in "{\"capability\":\"zero_alloc\",\"evidence\":\"Alloc is absent from the checked row\"}"
         );
+        put_linear_capability(inout o, in a, id, in order);
         if has_fail(in a, id) {
             put(inout o, in ",{\"capability\":\"abortable_checkpoint\",\"evidence\":");
             put_literal_string(inout o, in ABORTABLE_EVIDENCE);
             put(inout o, in "}");
         }
         put(inout o, in "]}");
+    }
+}
+
+// The names of a set joined by `, `.
+fn put_joined_set(inout o: ChunkSeq[u8], in set: Slice[u8]) {
+    for i in 0..set.len() {
+        let c = set.try_get(i).unwrap_or(0);
+        if c != 0 {
+            o.push(c);
+        } else if wrapping_add(i, 1) < set.len() {
+            put(inout o, in ", ");
+        }
     }
 }
 
@@ -1458,7 +1879,7 @@ fn put_signature(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
     let name = name_text(in a, f.name);
     text.extend(in name.as_bytes());
     if list_len(in a, f.generics) != 0 {
-        text.push(91);
+        text.push(JSON_OPEN_BRACKET);
         for i in 0..list_len(in a, f.generics) {
             if i != 0 {
                 put(inout text, in ", ");
@@ -1472,7 +1893,7 @@ fn put_signature(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
                 put(inout text, in ": mod copy");
             }
         }
-        text.push(93);
+        text.push(JSON_CLOSE_BRACKET);
     }
     text.push(40);
     for i in 0..list_len(in a, f.params) {
@@ -1489,12 +1910,11 @@ fn put_signature(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
     }
     put(inout text, in ") -> ");
     put_type_text(inout text, in a, f.result);
-    if has_fail(in a, id) {
-        put(inout text, in " eff [Fail[");
-        let row = effects_node(in a, f.effects);
-        let e = effect_node(in a, list_at(in a, row.instances, 0));
-        put_type_text(inout text, in a, list_at(in a, e.args, 0));
-        put(inout text, in "]]");
+    if row_len(in a, id) != 0 {
+        put(inout text, in " eff [");
+        let texts = row_texts(in a, id);
+        put_joined_set(inout text, in texts.as_slice());
+        text.push(JSON_CLOSE_BRACKET);
     }
     put_json_string(inout o, in text.as_slice());
 }
@@ -1503,7 +1923,7 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
     put(inout o, in "{\"format\":\"vesper-codex-search\",\"version\":2,\"entries\":[");
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let id = order.try_get(i).unwrap_or(none());
         let f = fn_node(in a, id);
@@ -1515,7 +1935,7 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
         put(inout o, in ",\"kind\":\"function\",\"file\":null,\"href\":null,\"generics\":[");
         for k in 0..list_len(in a, f.generics) {
             if k != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             let g = generic_node(in a, list_at(in a, f.generics, k));
             let gname = name_text(in a, g.name);
@@ -1530,7 +1950,7 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
         put(inout o, in ",\"params\":[");
         for k in 0..list_len(in a, f.params) {
             if k != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             let p = param_node(in a, list_at(in a, f.params, k));
             let pname = name_text(in a, p.name);
@@ -1553,15 +1973,8 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
         put(inout o, in ",\"result_mode\":\"");
         put(inout o, in mode_text(type_mode(in a, f.generics, f.result)));
         put(inout o, in "\",\"effects\":[");
-        if has_fail(in a, id) {
-            let row = effects_node(in a, f.effects);
-            let e = effect_node(in a, list_at(in a, row.instances, 0));
-            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put(inout text, in "Fail[");
-            put_type_text(inout text, in a, list_at(in a, e.args, 0));
-            text.push(93);
-            put_json_string(inout o, in text.as_slice());
-        }
+        let texts = row_texts(in a, id);
+        put_set_strings(inout o, in texts.as_slice());
         put(inout o, in "],\"badge\":\"unverified\"}");
     }
     put(inout o, in "],\"unsupported\":[]}");
@@ -1581,10 +1994,21 @@ pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens, json: bool) ->
     }
     let order = sorted_functions(in a);
     let adts = sorted_adts(in a);
-    let targets = target_order(in a, in order, in adts);
+    let effects = sorted_effect_decls(in a);
+    let targets = target_order(in a, in order, in adts, in effects);
     // The parts of the report, each as the compact JSON serde writes.
     let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_document(inout document, in a, in order, in adts, in targets, in source, in t, in scan);
+    put_document(
+        inout document,
+        in a,
+        in order,
+        in adts,
+        in effects,
+        in targets,
+        in source,
+        in t,
+        in scan
+    );
     let mut visuals: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_visuals(inout visuals, in a, in adts);
     put(

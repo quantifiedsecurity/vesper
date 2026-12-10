@@ -1,0 +1,151 @@
+// Sorted sets of names (a `BTreeSet<String>`), kept as one byte sequence of
+// NUL-ended names in byte order, for the effect rows and the may-use walk of
+// the report (#6617).
+use self::emit::{JSON_COMMA, bytes_equal, bytes_less, put_json_string};
+use self::preflight::{extend_range};
+
+// Ends each name of a set.
+const NAME_END: u8 = 0;
+
+// The end of the entry that starts at `from` (the helpers below scan the
+// set by hand).
+fn entry_end(in set: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    loop {
+        if at >= set.len() {
+            return set.len();
+        }
+        if set.try_get(at).unwrap_or(NAME_END) == NAME_END {
+            return at;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+fn entry_text(in set: Slice[u8], from: u64, to: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    extend_range(inout text, in set, from, to);
+    text
+}
+
+pub fn set_clone(in set: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in set);
+    copy
+}
+
+pub fn set_has(in set: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut from: u64 = 0;
+    loop {
+        if from >= set.len() {
+            return false;
+        }
+        let to = entry_end(in set, from);
+        let text = entry_text(in set, from, to);
+        if bytes_equal(in text.as_slice(), in name) {
+            return true;
+        }
+        from = wrapping_add(to, 1);
+    }
+    false
+}
+
+// Adds `name`, keeping the order; no-op when present.
+pub fn set_add(inout set: ChunkSeq[u8], in name: Slice[u8]) {
+    let mut res: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut placed = false;
+    let mut from: u64 = 0;
+    loop {
+        if from >= set.len() {
+            break;
+        }
+        let to = entry_end(in set.as_slice(), from);
+        let text = entry_text(in set.as_slice(), from, to);
+        if !placed && !bytes_less(in text.as_slice(), in name) {
+            if bytes_equal(in text.as_slice(), in name) {
+                return;
+            }
+            res.extend(in name);
+            res.push(NAME_END);
+            placed = true;
+        }
+        res.extend(in text.as_slice());
+        res.push(NAME_END);
+        from = wrapping_add(to, 1);
+    }
+    if !placed {
+        res.extend(in name);
+        res.push(NAME_END);
+    }
+    set = res;
+}
+
+pub fn set_remove(inout set: ChunkSeq[u8], in name: Slice[u8]) {
+    let mut res: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut from: u64 = 0;
+    loop {
+        if from >= set.len() {
+            break;
+        }
+        let to = entry_end(in set.as_slice(), from);
+        let text = entry_text(in set.as_slice(), from, to);
+        if !bytes_equal(in text.as_slice(), in name) {
+            res.extend(in text.as_slice());
+            res.push(NAME_END);
+        }
+        from = wrapping_add(to, 1);
+    }
+    set = res;
+}
+
+pub fn set_union(inout set: ChunkSeq[u8], in other: Slice[u8]) {
+    let mut from: u64 = 0;
+    loop {
+        if from >= other.len() {
+            break;
+        }
+        let to = entry_end(in other, from);
+        let text = entry_text(in other, from, to);
+        set_add(inout set, in text.as_slice());
+        from = wrapping_add(to, 1);
+    }
+}
+
+// The names of `set`, as the elements of a JSON array.
+pub fn put_set_strings(inout o: ChunkSeq[u8], in set: Slice[u8]) {
+    let mut from: u64 = 0;
+    let mut first = true;
+    loop {
+        if from >= set.len() {
+            break;
+        }
+        let to = entry_end(in set, from);
+        let text = entry_text(in set, from, to);
+        if !first {
+            o.push(JSON_COMMA);
+        }
+        first = false;
+        put_json_string(inout o, in text.as_slice());
+        from = wrapping_add(to, 1);
+    }
+}
+
+// The names of `set` that are not in `other`.
+pub fn set_difference(in set: Slice[u8], in other: Slice[u8]) -> ChunkSeq[u8] {
+    let mut res: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut from: u64 = 0;
+    loop {
+        if from >= set.len() {
+            break;
+        }
+        let to = entry_end(in set, from);
+        let text = entry_text(in set, from, to);
+        if !set_has(in other, in text.as_slice()) {
+            res.extend(in text.as_slice());
+            res.push(NAME_END);
+        }
+        from = wrapping_add(to, 1);
+    }
+    res
+}

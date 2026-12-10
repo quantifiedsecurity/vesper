@@ -1590,9 +1590,50 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
         "types_generic",
         "struct G[T] { a: T }\nfn f() -> i64 { 0 }\n",
     ),
+    (
+        "effects_plain",
+        "effect Plain {\n    fn a() -> bool;\n}\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_sorted_docs",
+        "effect Zed { fn z(x: u8, y: i64) -> u8; fn a() -> bool; }\nlinear effect Tok { fn take() -> i64; }\n/// docs\neffect Plain {\n    /// op docs\n    fn a() -> bool;\n}\nfn work(x: u64) -> u64 eff [Plain, Fail[ArithOverflow]] { Plain::a(); x + 1 }\nfn idle(x: u64) -> u64 eff [Plain] { x }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_linear_handled",
+        "linear effect Counter {\n    fn next() -> i64;\n}\n\nfn tick() -> i64 eff [Counter] { Counter::next() }\n\nfn main() -> i64 {\n    handle Fail[ArithOverflow] in {\n        handle Counter state counter = 0 in {\n            tick() + Counter::next()\n        } with {\n            return (value, counter) => value + counter,\n            next(counter, resume) => resume(counter, wrapping_add(counter, 1)),\n        }\n    } with {\n        return value => value,\n        raise(overflow, resume) => -1,\n    }\n}\n",
+    ),
+    (
+        "effects_handled_row",
+        "effect Log { fn put(x: u32) -> bool; }\nfn emit(x: u32) -> bool eff [Log] { Log::put(x) }\nfn twice(x: u32) -> bool eff [Log] { emit(x); emit(x) }\nfn quiet(x: u32) -> bool { handle Log in { twice(x) } with { return v => v, put(x, resume) => resume(true) } }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_row_order",
+        "effect A { fn a() -> bool; }\neffect B { fn b(x: u8) -> u8; }\nfn both() -> u8 eff [B, A] { A::a(); B::b(1) }\nfn only_b() -> u8 eff [B, A] { B::b(2) }\n",
+    ),
+    (
+        "effects_name_clash",
+        "effect A { fn a() -> bool; }\nfn a() -> i64 { 1 }\nstruct A { x: u8 }\n",
+    ),
+    (
+        "effects_generic",
+        "effect G[T] { fn g(x: T) -> bool; }\nfn main() -> i64 { 1 }\n",
+    ),
+    ("effects_only", "effect Only { fn go(x: u8) -> u8; }\n"),
+    (
+        "effects_alloc_row",
+        "effect Alloc { fn alloc() -> i64; }\nfn f() -> i64 eff [Alloc] { Alloc::alloc() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_cancel_row",
+        "effect Cancel { fn check() -> bool; }\nfn f() -> bool eff [Cancel] { Cancel::check() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_local_handle",
+        "effect E { fn op(x: u64) -> u64; }\nstruct S { a: u8 }\nfn f(v: u64) -> u64 eff [E] { let x = E::op(v); handle E in { E::op(2) } with { return r => r, op(x, resume) => resume(x) } }\n",
+    ),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 36;
+const MIN_DOC_JSON_ANSWERS: usize = 50;
 
 /// `doc --json` and `doc` (the page) of [`DOC_JSON_SOURCES`] answer as recorded
 /// from the shipped compiler, byte for byte, or decline.
