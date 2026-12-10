@@ -629,6 +629,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-grammar, `vesper-grammar` in Vesper (#6805, part of #6647): Protobuf, DER and Arrow IPC checks over @vesper/grammar and @vesper/serde, built by the shipped compiler and compared with the Rust tool on every invocation of GRAMMAR_CASES in crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-tool-highlight",
+        "@vesper/tool-highlight, `vesper-highlight` in Vesper (#7072, part of #6647): Chroma highlighting (html, ansi, json, css) over @vesper/highlight's Tier 0 classes, with the Tier 1 facts asked of the shipped compiler as the Rust tool does, built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-audit",
         "@vesper/tool-audit, `vesper-audit` in Vesper (#6647, #6810): the offline dependency audit over @vesper/loom-audit with serde_json-exact readers, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),

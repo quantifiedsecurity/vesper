@@ -1,0 +1,387 @@
+// The shipped `vesper`, asked over a process boundary
+// (crates/vesper-tools/src/compiler.rs, #2670): `vesper tool-facts <kind>
+// --source <file> --out <file>` writes one JSON document. The compiler is
+// the `vesper` that started the tool (`VESPER_COMPILER`, set by `vesper
+// <tool>`), else a `vesper` beside the tool, else one on `PATH`.
+use self::mini::{NOT_FOUND, field, is_string, read_string};
+use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
+use @vesper-std/fs::{
+    IoError, error_text, kind_file, metadata_path, process_id, read_path, remove_staged, write_path
+};
+use @vesper-std/process::{ExitStatus, arg, arg_bytes, command_path, release, spawn, success, wait};
+use @vesper/tool-kit::{byte_at, push_decimal, same};
+
+// `COMPILER_ENV`: the variable `vesper <tool>` sets to its own path.
+const COMPILER_ENV: Str = "VESPER_COMPILER";
+// `FACTS_COMMAND` and `FACTS_SCHEMA`.
+const FACTS_COMMAND: Str = "tool-facts";
+const FACTS_SCHEMA: Str = "vesper.tool-facts/1";
+const OPTION_SOURCE: Str = "--source";
+const OPTION_OUT: Str = "--out";
+const SOURCE_EXTENSION: Str = "ves";
+const ANSWER_EXTENSION: Str = "json";
+const FIELD_SCHEMA: Str = "schema";
+const FIELD_ERROR: Str = "error";
+const EXE_SUFFIX: Str = ".exe";
+const COMPILER_NAME: Str = "vesper";
+const UNIX_TEMP_DIR: Str = "/tmp";
+const WINDOWS_TEMP_DIR: Str = "C:\\Windows";
+const PARENT_DIR: Str = "..";
+const BIN_DIR: Str = "bin";
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const COLON: u8 = 58;
+const SEMICOLON: u8 = 59;
+const HYPHEN: u8 = 45;
+const DOT: u8 = 46;
+const SPACE: u8 = 32;
+const CLOSE_PAREN: u8 = 41;
+
+fn is_separator(byte: u8, windows: bool) -> bool {
+    byte == SLASH || (windows && byte == BACKSLASH)
+}
+
+// `Path::join` of a relative `name`.
+fn join(in dir: Slice[u8], in name: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    if dir.len() != 0 && !is_separator(byte_at(in dir, wrapping_sub(dir.len(), 1)), windows) {
+        if windows {
+            path.push(BACKSLASH);
+        } else {
+            path.push(SLASH);
+        }
+    }
+    path.extend(in name);
+    path
+}
+
+// The directory of `path` (`Path::parent`, for a path with a separator).
+fn parent(in path: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let mut cut = path.len();
+    while cut > 0 {
+        if is_separator(byte_at(in path, wrapping_sub(cut, 1)), windows) {
+            break;
+        }
+        cut = wrapping_sub(cut, 1);
+    }
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if cut > 1 {
+        dir.extend(in path[0..wrapping_sub(cut, 1)]);
+    } else if cut == 1 {
+        dir.push(byte_at(in path, 0));
+    }
+    dir
+}
+
+// `Path::is_file`: a regular file, following links.
+fn is_file(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = metadata_path(in path);
+        meta.kind == kind_file()
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn compiler_name() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in COMPILER_NAME.as_bytes());
+    if os() == os_windows() {
+        name.extend(in EXE_SUFFIX.as_bytes());
+    }
+    name
+}
+
+// Where the compiler is: `VESPER_COMPILER`, beside this tool, or on `PATH`;
+// empty when there is none.
+fn locate() -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os() == os_windows();
+    match var_bytes(in COMPILER_ENV) {
+        Option::Some(path) => {
+            if path.len() != 0 {
+                return path;
+            }
+        },
+        Option::None => (),
+    }
+    let name = compiler_name();
+    let exe = handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    match exe {
+        Option::Some(path) => {
+            let dir = parent(in path.as_slice(), windows);
+            // Cargo puts the tools beside `vesper`, and test executables in
+            // `deps/` below it. Bazel puts the tools in
+            // `<bin>/crates/vesper-tools/bin/`, and `vesper` in `<bin>/bin/`.
+            let beside = join(in dir.as_slice(), in name.as_slice(), windows);
+            if is_file(in beside.as_slice()) {
+                return beside;
+            }
+            let up = join(in dir.as_slice(), in PARENT_DIR.as_bytes(), windows);
+            let above = join(in up.as_slice(), in name.as_slice(), windows);
+            if is_file(in above.as_slice()) {
+                return above;
+            }
+            let up2 = join(in up.as_slice(), in PARENT_DIR.as_bytes(), windows);
+            let up3 = join(in up2.as_slice(), in PARENT_DIR.as_bytes(), windows);
+            let bin = join(in up3.as_slice(), in BIN_DIR.as_bytes(), windows);
+            let in_bin = join(in bin.as_slice(), in name.as_slice(), windows);
+            if is_file(in in_bin.as_slice()) {
+                return in_bin;
+            }
+        },
+        Option::None => (),
+    }
+    let list = match var_bytes(in "PATH") {
+        Option::Some(p) => p,
+        Option::None => return ChunkSeq::new[u8](),
+    };
+    let separator = if windows { SEMICOLON } else { COLON };
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(list.len(), 1) {
+        if i == list.len() || byte_at(in list.as_slice(), i) == separator {
+            let candidate = join(in list[start..i], in name.as_slice(), windows);
+            if is_file(in candidate.as_slice()) {
+                return candidate;
+            }
+            start = wrapping_add(i, 1);
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// `env::temp_dir`.
+fn temp_dir() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if os() == os_windows() {
+        for key in ["TMP", "TEMP", "USERPROFILE"] {
+            match var_bytes(in key) {
+                Option::Some(v) => {
+                    if v.len() != 0 && dir.len() == 0 {
+                        dir.extend(in v.as_slice());
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        if dir.len() == 0 {
+            dir.extend(in WINDOWS_TEMP_DIR.as_bytes());
+        }
+        return dir;
+    }
+    match var_bytes(in "TMPDIR") {
+        Option::Some(v) => dir.extend(in v.as_slice()),
+        Option::None => (),
+    }
+    if dir.len() == 0 {
+        dir.extend(in UNIX_TEMP_DIR.as_bytes());
+    }
+    dir
+}
+
+// `vesper-tool-facts-<pid>-<n>.<extension>` in the temporary directory.
+fn temp_path(in extension: Str, n: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in "vesper-tool-facts-".as_bytes());
+    push_decimal(inout name, widen_u64(process_id()));
+    name.push(HYPHEN);
+    push_decimal(inout name, n);
+    name.push(DOT);
+    name.extend(in extension.as_bytes());
+    let dir = temp_dir();
+    join(in dir.as_slice(), in name.as_slice(), os() == os_windows())
+}
+
+// Writes `data` to the file `path`.
+pub fn write_text(in path: Slice[u8], in data: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Reads the whole file `path` into `data`.
+pub fn read_whole(
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8]
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path(in path);
+        data.extend(in bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `{path}: {io error}`.
+pub fn path_error(in path: Slice[u8], e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    let piece1 = error_text(e);
+    message.extend(in piece1.as_slice());
+    message
+}
+
+// `ExitStatus`'s `Display`.
+fn status_text(s: ExitStatus) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if s.exited {
+        text.extend(in "exit status: ".as_bytes());
+        push_decimal(inout text, wrapping_u64(s.code));
+    } else {
+        text.extend(in "signal: ".as_bytes());
+        push_decimal(inout text, widen_u64(s.signal));
+    }
+    text
+}
+
+// Runs the compiler's `tool-facts <kind>` on `source` into `out_path`;
+// false, with the message in `failure`, when it did not succeed.
+fn run_facts(
+    in program: Slice[u8],
+    in kind: Str,
+    in source: Slice[u8],
+    in out_path: Slice[u8],
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut c = command_path(in program);
+    arg(inout c, in FACTS_COMMAND);
+    arg(inout c, in kind);
+    arg(inout c, in OPTION_SOURCE);
+    arg_bytes(inout c, in source);
+    arg(inout c, in OPTION_OUT);
+    arg_bytes(inout c, in out_path);
+    match spawn(sink c) {
+        Result::Err(e) => {
+            failure.extend(in program);
+            failure.extend(in ": ".as_bytes());
+            let piece2 = error_text(e);
+            failure.extend(in piece2.as_slice());
+            false
+        },
+        Result::Ok(child) => {
+            let mut ch = child;
+            let waited = wait(inout ch);
+            release(sink ch);
+            match waited {
+                Result::Err(e) => {
+                    failure.extend(in program);
+                    failure.extend(in ": ".as_bytes());
+                    let piece3 = error_text(e);
+                    failure.extend(in piece3.as_slice());
+                    false
+                },
+                Result::Ok(status) => {
+                    if success(status) {
+                        return true;
+                    }
+                    failure.extend(in program);
+                    failure.push(SPACE);
+                    failure.extend(in FACTS_COMMAND.as_bytes());
+                    failure.push(SPACE);
+                    failure.extend(in kind.as_bytes());
+                    failure.extend(in " failed (".as_bytes());
+                    let piece4 = status_text(status);
+                    failure.extend(in piece4.as_slice());
+                    failure.push(CLOSE_PAREN);
+                    false
+                },
+            }
+        },
+    }
+}
+
+// Whether the string at `at` of `answer` spells `text`.
+fn string_is(in answer: Slice[u8], at: u64, in text: Str) -> bool {
+    if at == NOT_FOUND || !is_string(in answer, at) {
+        return false;
+    }
+    let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    read_string(in answer, at, inout decoded);
+    same(in decoded.as_slice(), in text.as_bytes())
+}
+
+// `facts_about`: the compiler's answer of `kind` about `text` (a snippet
+// the tool holds in memory), as the JSON document it wrote, or the message
+// of the failure (an answer that reports `error`, another schema, a
+// process that failed). `n` tells the temporary files of calls apart.
+pub fn facts_about(
+    in kind: Str,
+    in text: Slice[u8],
+    n: u64,
+    inout failure: ChunkSeq[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let program = locate();
+    if program.len() == 0 {
+        failure.extend(
+            in "this tool asks the vesper compiler, which was not found: set VESPER_COMPILER, or install vesper beside the tool or on PATH"
+                .as_bytes()
+        );
+        return Option::None;
+    }
+    let source = temp_path(SOURCE_EXTENSION, n);
+    let answer_path = temp_path(ANSWER_EXTENSION, n);
+    match write_text(in source.as_slice(), in text) {
+        Option::Some(e) => {
+            let piece5 = path_error(in source.as_slice(), e);
+            failure.extend(in piece5.as_slice());
+            remove_staged(in source.as_slice());
+            return Option::None;
+        },
+        Option::None => (),
+    }
+    let ran = run_facts(
+        in program.as_slice(),
+        in kind,
+        in source.as_slice(),
+        in answer_path.as_slice(),
+        inout failure
+    );
+    remove_staged(in source.as_slice());
+    if !ran {
+        remove_staged(in answer_path.as_slice());
+        return Option::None;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_whole(in answer_path.as_slice(), inout bytes) {
+        Option::Some(e) => {
+            remove_staged(in answer_path.as_slice());
+            let piece6 = path_error(in answer_path.as_slice(), e);
+            failure.extend(in piece6.as_slice());
+            return Option::None;
+        },
+        Option::None => (),
+    }
+    remove_staged(in answer_path.as_slice());
+    let schema = field(in bytes.as_slice(), 0, in FIELD_SCHEMA);
+    if !string_is(in bytes.as_slice(), schema, in FACTS_SCHEMA) {
+        failure.extend(in FACTS_COMMAND.as_bytes());
+        failure.push(SPACE);
+        failure.extend(in kind.as_bytes());
+        failure
+            .extend(in ": the compiler answered another schema; use a matching vesper".as_bytes());
+        return Option::None;
+    }
+    let reported = field(in bytes.as_slice(), 0, in FIELD_ERROR);
+    if reported != NOT_FOUND {
+        if is_string(in bytes.as_slice(), reported) {
+            read_string(in bytes.as_slice(), reported, inout failure);
+        }
+        return Option::None;
+    }
+    Option::Some(bytes)
+}

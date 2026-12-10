@@ -3385,6 +3385,186 @@ const SIMD_CASES: &[Case] = &[
     ),
 ];
 
+/// The one source file of a `vesper-highlight` case.
+const HIGHLIGHT_FILE: &str = "a.ves";
+const HIGHLIGHT_OUTPUT: &str = "out.txt";
+
+/// Sources that parse and check (Tier 1 has facts), with a hover, a live linear
+/// binding, field leaves read and mutated, and linear and abortable effects.
+const HIGHLIGHT_ARITH: &[u8] = b"// demo\nfn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\nfn main() -> i64 {\n    let s = \"hi\";\n    add(1, 2)\n}\n";
+const HIGHLIGHT_LINEAR: &[u8] =
+    b"fn take(x: i64) {}\nfn good(sink f: fn @linear() -> i64) {\n    take(f());\n}\n";
+const HIGHLIGHT_FIELDS: &[u8] = b"copy struct Q {\n    a: i64\n}\ncopy struct P {\n    q: Q,\n    b: bool\n}\nfn bump(inout p: P) {\n    p.q.a = 7;\n}\nfn main() -> i64 {\n    let mut p = P { q: Q { a: 5 }, b: false };\n    bump(inout p);\n    p.q.a\n}\n";
+const HIGHLIGHT_EFFECTS: &[u8] = b"//! [Channel] has two genuine local declaration kinds.\ncopy struct Channel {}\nlinear effect Channel {\n    fn read() -> i64;\n}\neffect Clock {\n    fn tick() -> u64;\n}\nfn main() -> i64 {\n    42\n}\n";
+const HIGHLIGHT_SHADOW: &[u8] =
+    b"fn main() -> i64 {\n    let x = 1;\n    let x = wrapping_add(x, 1);\n    x\n}\n";
+/// Sources that do not parse or check: Tier 0 with a fallback reason.
+const HIGHLIGHT_SYNTAX: &[u8] = b"fn a( {";
+const HIGHLIGHT_CHECK: &[u8] = b"fn main() -> i64 { let x: i64 = \"s\"; x }\n";
+/// Text the HTML and JSON writers escape, and non-ASCII text.
+const HIGHLIGHT_SPECIAL: &[u8] =
+    "fn \u{e9}() -> i64 { \"<&>\\\"\" }\n// \u{1f600} <b>\t\u{1}\n".as_bytes();
+/// Line terminators: CRLF, lone CR, LF then CR, a mix, and none.
+const HIGHLIGHT_CRLF: &[u8] = b"fn a() {\r\n  let x = 1;\r\n}\r\n";
+const HIGHLIGHT_CR: &[u8] = b"fn a() {\r  let x = 1;\r}";
+const HIGHLIGHT_LF_CR: &[u8] = b"fn a() {\n\r  let x = 1;\n}\n\n\n";
+const HIGHLIGHT_MIXED: &[u8] = b"fn t() { // a\r\n// b\r}\n";
+const HIGHLIGHT_EMPTY: &[u8] = b"";
+const HIGHLIGHT_ONE_BYTE: &[u8] = b"x";
+const HIGHLIGHT_LONE_CR: &[u8] = b"\r";
+const HIGHLIGHT_LONE_CRLF: &[u8] = b"\r\n";
+const HIGHLIGHT_BLANK_LINES: &[u8] = b"\n\n\n";
+/// More than nine lines, so the line numbers are two digits wide.
+const HIGHLIGHT_TWELVE_LINES: &[u8] = b"fn a() -> i64 {\n    let b = 1;\n    let c = 2;\n    let d = 3;\n    let e = 4;\n    let f = 5;\n    let g = 6;\n    let h = 7;\n    let i = 8;\n    let j = 9;\n    b + c\n}\n";
+/// Not UTF-8.
+const HIGHLIGHT_NOT_UTF8: &[u8] = b"fn \xff() {}";
+
+/// The line numbers of a source of this many lines are three digits wide.
+const HIGHLIGHT_LONG_LINES: usize = 105;
+
+/// Each source in each way of writing it.
+const HIGHLIGHT_FORMATS: &[&[&str]] = &[
+    &["--html"],
+    &["--html", "--theme", "dawn", "--no-line-numbers"],
+    &["--ansi"],
+    &["--ansi", "--theme", "dawn", "--tier", "0"],
+    &["--json"],
+    &["--json", "--tier", "0", "--theme", "vesper-dawn"],
+    &["--html", "--tier", "0"],
+];
+
+/// The cases that vary in the source: every format over each source.
+fn highlight_generated() -> Vec<Case> {
+    let long: &'static [u8] = {
+        let mut text = String::new();
+        for line in 0..HIGHLIGHT_LONG_LINES {
+            text.push_str(&format!("fn f{line}() -> i64 {{ {line} }}\n"));
+        }
+        Box::leak(text.into_bytes().into_boxed_slice())
+    };
+    let sources: [&'static [u8]; 22] = [
+        HIGHLIGHT_ARITH,
+        HIGHLIGHT_LINEAR,
+        HIGHLIGHT_FIELDS,
+        HIGHLIGHT_EFFECTS,
+        HIGHLIGHT_SHADOW,
+        HIGHLIGHT_SYNTAX,
+        HIGHLIGHT_CHECK,
+        HIGHLIGHT_SPECIAL,
+        HIGHLIGHT_CRLF,
+        HIGHLIGHT_CR,
+        HIGHLIGHT_LF_CR,
+        HIGHLIGHT_MIXED,
+        HIGHLIGHT_EMPTY,
+        HIGHLIGHT_ONE_BYTE,
+        HIGHLIGHT_LONE_CR,
+        HIGHLIGHT_LONE_CRLF,
+        HIGHLIGHT_BLANK_LINES,
+        HIGHLIGHT_TWELVE_LINES,
+        HIGHLIGHT_NOT_UTF8,
+        long,
+        b"// only a comment",
+        b"fn main() -> i64 { 1 }",
+    ];
+    let mut cases = vec![];
+    for source in sources {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(HIGHLIGHT_FILE, source)]));
+        for format in HIGHLIGHT_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.push(HIGHLIGHT_FILE);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[]));
+        }
+    }
+    cases
+}
+
+const HIGHLIGHT_SOURCE_FILES: &[(&str, &[u8])] = &[(HIGHLIGHT_FILE, HIGHLIGHT_ARITH)];
+
+const HIGHLIGHT_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&["--html", "-h", "--tier", "9"]),
+    args(&[]),
+    args(&["--css"]),
+    args(&["--css", "--css"]),
+    args(&["--css", "--theme", "dawn"]),
+    args(&["--css", HIGHLIGHT_FILE]),
+    args(&["--css", "--html"]),
+    args(&["--html", "--ansi", HIGHLIGHT_FILE]),
+    args(&["--ansi", "--json", HIGHLIGHT_FILE]),
+    args(&["--json", "--css"]),
+    args(&["--html", "--html"]),
+    args(&["--theme"]),
+    args(&["--theme", "midnight", HIGHLIGHT_FILE]),
+    args(&["--theme", "dusk", "--theme", "dawn", HIGHLIGHT_FILE]),
+    args(&["--tier"]),
+    args(&["--tier", "2", HIGHLIGHT_FILE]),
+    args(&["--tier", "", HIGHLIGHT_FILE]),
+    args(&["-o"]),
+    args(&["--bogus"]),
+    args(&["-x", HIGHLIGHT_FILE]),
+    args(&["-"]),
+    args(&[HIGHLIGHT_FILE, "other.ves"]),
+    args(&["missing.ves"]),
+    args(&["--html", "missing.ves"]),
+    args(&["."]),
+    args(&[""]),
+    with_files(&["--css", "-o", HIGHLIGHT_OUTPUT], &[], &[HIGHLIGHT_OUTPUT]),
+    with_files(&["--css", "-o", "missing/dir/out.css"], &[], &[]),
+    with_files(
+        &["--html", "-o", HIGHLIGHT_OUTPUT, HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[HIGHLIGHT_OUTPUT],
+    ),
+    with_files(
+        &["-o", HIGHLIGHT_OUTPUT, "--json", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[HIGHLIGHT_OUTPUT],
+    ),
+    with_files(
+        &[
+            "--ansi",
+            "-o",
+            HIGHLIGHT_OUTPUT,
+            "--tier",
+            "0",
+            HIGHLIGHT_FILE,
+        ],
+        HIGHLIGHT_SOURCE_FILES,
+        &[HIGHLIGHT_OUTPUT],
+    ),
+    with_files(
+        &["--html", "-o", "", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(&[HIGHLIGHT_FILE], HIGHLIGHT_SOURCE_FILES, &[]),
+    with_files(
+        &["--ansi", HIGHLIGHT_FILE, "--theme", "dawn"],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--no-line-numbers", "--html", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--no-line-numbers", "--json", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--tier", "1", "--tier", "0", "--html", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "simd",
@@ -3455,6 +3635,13 @@ const TOOLS: &[Tool] = &[
         package: "vesper-tool-resolve",
         cases: RESOLVE_CASES,
         generated: no_generated,
+    },
+    Tool {
+        name: "highlight",
+        rust: None,
+        package: "vesper-tool-highlight",
+        cases: HIGHLIGHT_CASES,
+        generated: highlight_generated,
     },
     Tool {
         name: "attest",

@@ -1,0 +1,528 @@
+// `vesper-highlight`: Chroma semantic highlighting (design §43) of a Vesper
+// source as HTML, ANSI, JSON or the CSS sheet (crates/vesper-tools/src/
+// highlight.rs). Tier 0 classifies the lossless CST of any snippet (the
+// classes @vesper/highlight computes). Tier 1, the default, decorates them
+// with the checker's facts, which the shipped compiler answers
+// (`vesper tool-facts chroma`); a snippet that does not parse or check
+// falls back to Tier 0 and says why.
+//
+// The Rust tool classifies a source that the lexer's token ceiling refuses
+// with a flat stream. This one reports it as an error instead.
+use self::compiler::{facts_about, path_error, read_whole, write_text};
+use self::facts::{Facts, decorate, first_bad_range, read_facts, too_many_hovers};
+use self::mini::{NOT_FOUND, field, is_null, is_string, number, read_string};
+use self::model::{
+    FALLBACK_BUDGET, FALLBACK_CHECK, FALLBACK_NONE, FALLBACK_NOT_REQUESTED, FALLBACK_SYNTAX,
+    Fallback, Highlight, TIER_LOSSLESS, no_fallback, tier0_highlight
+};
+use self::render::{
+    PALETTE_NAME_DAWN, PALETTE_NAME_DUSK, THEME_NAME_DAWN, THEME_NAME_DUSK, render_ansi,
+    render_html, render_json, stylesheet
+};
+use @vesper-std/fs::{IoError, error_text, metadata_path, write_stderr, write_stdout};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, argument, argument_count, arguments, push_decimal,
+    report_error, same, starts_with_byte
+};
+
+const HELP: Str = "Usage: vesper highlight [--html|--ansi|--json] [--theme dusk|dawn] [--tier 0|1] [--no-line-numbers] [-o PATH] FILE\n       vesper highlight --css [-o PATH]\n\nChroma semantic highlighting (design §43). Tier 0 classifies the lossless CST of any snippet,\ncomplete or not. Tier 1 (the default) also marks live linear bindings, mutated versus read-only\nFieldTree leaves and linear versus abortable effects when the snippet checks; otherwise it falls\nback to Tier 0 and reports why (in --json, and on stderr).\n\n  --html   Semantic HTML styled by vesper-chroma.css custom properties (copy-exact text)\n  --ansi   24-bit terminal colours (default)\n  --json   The 16-byte ChromaTokenSpanWire records (schema vesper.chroma.spans/1)\n  --css    The vesper-chroma.css sheet with both themes\n";
+
+// The highlighter's default byte budget (`DEFAULT_MAX_SOURCE_BYTES`).
+const MAX_BYTES: u64 = 1048576;
+// The `vesper tool-facts` kind with Chroma's Tier 1 facts.
+const CHROMA_FACTS: Str = "chroma";
+// The budget fallback of a source past `MAX_BYTES`.
+const BUDGET_CODE: Str = "E0003";
+const BUDGET_MESSAGE: Str = "source exceeds the highlighter budget";
+
+// The output formats (`Format`).
+const FORMAT_NONE: u64 = 0;
+const FORMAT_HTML: u64 = 1;
+const FORMAT_ANSI: u64 = 2;
+const FORMAT_JSON: u64 = 3;
+const FORMAT_CSS: u64 = 4;
+// The themes.
+const THEME_DUSK: u64 = 0;
+const THEME_DAWN: u64 = 1;
+// What `--tier` takes.
+const TIER_SYNTAX_ONLY: u64 = 0;
+const TIER_WITH_FACTS: u64 = 1;
+const LINE_FEED: u8 = 10;
+// The first byte of an option.
+const OPTION_START: u8 = 45;
+
+// What the arguments ask for.
+struct Options {
+    format: u64,
+    theme: u64,
+    tier: u64,
+    line_numbers: bool,
+    has_output: bool,
+    output: ChunkSeq[u8],
+    has_input: bool,
+    input: ChunkSeq[u8]
+}
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn is_arg(in a: Slice[u8], in text: Str) -> bool {
+    same(in a, in text.as_bytes())
+}
+
+// Reads the arguments as `run` of the Rust tool does. Returns None when it
+// answers (help printed, or an error in `failure`); `helped` says which.
+fn parse(
+    in args: Arguments,
+    inout options: Options,
+    inout failure: ChunkSeq[u8],
+    inout helped: bool
+) -> bool {
+    let count = argument_count(in args);
+    let mut i: u64 = 0;
+    while i < count {
+        let a = argument(in args, i);
+        let text = a.as_slice();
+        i = wrapping_add(i, 1);
+        if is_arg(in text, in "-h") || is_arg(in text, in "--help") {
+            helped = true;
+            return false;
+        }
+        let mut chosen: u64 = FORMAT_NONE;
+        if is_arg(in text, in "--html") {
+            chosen = FORMAT_HTML;
+        } else if is_arg(in text, in "--ansi") {
+            chosen = FORMAT_ANSI;
+        } else if is_arg(in text, in "--json") {
+            chosen = FORMAT_JSON;
+        } else if is_arg(in text, in "--css") {
+            chosen = FORMAT_CSS;
+        }
+        if chosen != FORMAT_NONE {
+            if options.format != FORMAT_NONE && options.format != chosen {
+                failure.extend(in "choose one of --html, --ansi, --json, --css".as_bytes());
+                return false;
+            }
+            options.format = chosen;
+        } else if is_arg(in text, in "--no-line-numbers") {
+            options.line_numbers = false;
+        } else if is_arg(in text, in "--theme") {
+            let value = if i < count {
+                argument(in args, i)
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            i = wrapping_add(i, 1);
+            if is_arg(in value.as_slice(), in "dusk")
+                || is_arg(in value.as_slice(), in "vesper-dusk")
+            {
+                options.theme = THEME_DUSK;
+            } else if is_arg(in value.as_slice(), in "dawn")
+                || is_arg(in value.as_slice(), in "vesper-dawn")
+            {
+                options.theme = THEME_DAWN;
+            } else {
+                failure.extend(in "--theme takes dusk or dawn".as_bytes());
+                return false;
+            }
+        } else if is_arg(in text, in "--tier") {
+            let value = if i < count {
+                argument(in args, i)
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            i = wrapping_add(i, 1);
+            if is_arg(in value.as_slice(), in "0") {
+                options.tier = TIER_SYNTAX_ONLY;
+            } else if is_arg(in value.as_slice(), in "1") {
+                options.tier = TIER_WITH_FACTS;
+            } else {
+                failure.extend(in "--tier takes 0 or 1".as_bytes());
+                return false;
+            }
+        } else if is_arg(in text, in "-o") {
+            if i >= count {
+                failure.extend(in "-o takes a path".as_bytes());
+                return false;
+            }
+            options.output = argument(in args, i);
+            options.has_output = true;
+            i = wrapping_add(i, 1);
+        } else if starts_with_byte(in text, OPTION_START) {
+            failure.extend(in "unknown highlight option ".as_bytes());
+            failure.extend(in text);
+            return false;
+        } else if options.has_input {
+            failure.extend(in "highlight takes one FILE".as_bytes());
+            return false;
+        } else {
+            options.input = argument(in args, wrapping_sub(i, 1));
+            options.has_input = true;
+        }
+    }
+    true
+}
+
+// Writes `bytes` to standard output.
+fn write_to_stdout(in bytes: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in bytes);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// The size of the file `path`.
+fn size_of(in path: Slice[u8], inout size: u64) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = metadata_path(in path);
+        size = meta.size;
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Writes `bytes` to the file `output` (`has_output`) or to standard output;
+// the failure's text in `failure`, false when it failed.
+fn write_out(
+    has_output: bool,
+    in output: Slice[u8],
+    in bytes: Slice[u8],
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if has_output {
+        match write_text(in output, in bytes) {
+            Option::Some(e) => {
+                let piece1 = path_error(in output, e);
+                failure.extend(in piece1.as_slice());
+                return false;
+            },
+            Option::None => return true,
+        }
+    }
+    match write_to_stdout(in bytes) {
+        Option::Some(e) => {
+            let piece2 = error_text(e);
+            failure.extend(in piece2.as_slice());
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn eprint(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// The `Fallback` of a `{"fallback":{...}}` answer (`WireFallback`).
+fn read_fallback(in b: Slice[u8], at: u64) -> Fallback {
+    let mut f = no_fallback();
+    let kind = field(in b, at, in "kind");
+    let mut kind_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if kind != NOT_FOUND && is_string(in b, kind) {
+        read_string(in b, kind, inout kind_name);
+    }
+    let code = field(in b, at, in "code");
+    let message = field(in b, at, in "message");
+    if code != NOT_FOUND && is_string(in b, code) {
+        read_string(in b, code, inout f.code);
+    }
+    if message != NOT_FOUND && is_string(in b, message) {
+        read_string(in b, message, inout f.message);
+    }
+    let span = field(in b, at, in "span");
+    if span != NOT_FOUND && !is_null(in b, span) {
+        let start = field(in b, span, in "start");
+        let end = field(in b, span, in "end");
+        if start != NOT_FOUND && end != NOT_FOUND {
+            f.start = number(in b, start);
+            f.end = number(in b, end);
+        }
+    }
+    if is_arg(in kind_name.as_slice(), in "syntax") {
+        f.kind = FALLBACK_SYNTAX;
+    } else if is_arg(in kind_name.as_slice(), in "check") {
+        f.kind = FALLBACK_CHECK;
+    } else {
+        f.kind = FALLBACK_BUDGET;
+        f.start = 0;
+        f.end = 0;
+    }
+    f
+}
+
+fn budget(in message: Str) -> Fallback {
+    let mut f = no_fallback();
+    f.kind = FALLBACK_BUDGET;
+    f.message.extend(in message.as_bytes());
+    f
+}
+
+// What the compiler's facts amount to: the facts (Tier 1), or why not.
+enum Outcome {
+    Semantic(Facts),
+    Unavailable(Fallback),
+}
+
+// `facts`: asks the shipped compiler for the Tier 1 facts of `source`.
+fn facts_of(in source: Slice[u8]) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if source.len() > MAX_BYTES {
+        let mut f = no_fallback();
+        f.kind = FALLBACK_SYNTAX;
+        f.code.extend(in BUDGET_CODE.as_bytes());
+        f.message.extend(in BUDGET_MESSAGE.as_bytes());
+        return Outcome::Unavailable(f);
+    }
+    let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let answer = match facts_about(in CHROMA_FACTS, in source, 0, inout failure) {
+        Option::Some(a) => a,
+        Option::None => {
+            let mut f = no_fallback();
+            f.kind = FALLBACK_BUDGET;
+            f.message = failure;
+            return Outcome::Unavailable(f);
+        },
+    };
+    let b = answer.as_slice();
+    let reason = field(in b, 0, in "fallback");
+    if reason != NOT_FOUND {
+        return Outcome::Unavailable(read_fallback(in b, reason));
+    }
+    let wire = field(in b, 0, in "facts");
+    if wire == NOT_FOUND {
+        return Outcome::Unavailable(budget(in "chroma facts: no facts"));
+    }
+    match read_facts(in b, wire) {
+        Option::Some(f) => Outcome::Semantic(f),
+        Option::None => Outcome::Unavailable(budget(in "chroma facts: malformed facts")),
+    }
+}
+
+// `highlight_source`: Tier 1 when requested and the snippet checks, else
+// Tier 0 with a reason. None, with the message in `failure`, on an error.
+fn highlight_source(
+    in source: Str,
+    tier: u64,
+    inout failure: ChunkSeq[u8]
+) -> Option[Highlight] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let text = source.as_bytes();
+    let mut reason = no_fallback();
+    let mut semantic: Option[Facts] = Option::None;
+    if tier == TIER_SYNTAX_ONLY {
+        reason.kind = FALLBACK_NOT_REQUESTED;
+    } else {
+        match facts_of(in text) {
+            Outcome::Semantic(f) => semantic = Option::Some(f),
+            Outcome::Unavailable(r) => reason = r,
+        }
+    }
+    let highlighted = tier0_highlight(in source, TIER_LOSSLESS, sink reason);
+    let mut h = match highlighted {
+        Option::Some(h) => h,
+        Option::None => {
+            failure.extend(
+                in "highlight input has more tokens than the Vesper classifier takes".as_bytes()
+            );
+            return Option::None;
+        },
+    };
+    match semantic {
+        Option::None => (),
+        Option::Some(f) => {
+            let mut bad_start: u64 = 0;
+            let mut bad_end: u64 = 0;
+            if first_bad_range(in text, in f, inout bad_start, inout bad_end) {
+                failure.extend(in "semantic fact range ".as_bytes());
+                push_decimal(inout failure, bad_start);
+                failure.extend(in "..".as_bytes());
+                push_decimal(inout failure, bad_end);
+                failure.extend(in " is not in the source".as_bytes());
+                return Option::None;
+            }
+            if too_many_hovers(in f) {
+                failure.extend(in "hover table has ".as_bytes());
+                push_decimal(inout failure, f.hover_start.len());
+                failure.extend(in " entries".as_bytes());
+                return Option::None;
+            }
+            decorate(inout h, in text, in f);
+        },
+    }
+    Option::Some(h)
+}
+
+// `describe`: why Tier 1 is unavailable, for standard error.
+fn describe(in f: Fallback) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if f.kind == FALLBACK_SYNTAX {
+        text.extend(in "syntax error ".as_bytes());
+        text.extend(in f.code.as_slice());
+        text.extend(in ": ".as_bytes());
+        text.extend(in f.message.as_slice());
+    } else if f.kind == FALLBACK_CHECK {
+        text.extend(in "check error ".as_bytes());
+        text.extend(in f.code.as_slice());
+        text.extend(in ": ".as_bytes());
+        text.extend(in f.message.as_slice());
+    } else if f.kind == FALLBACK_BUDGET {
+        text.extend(in "analysis budget exceeded: ".as_bytes());
+        text.extend(in f.message.as_slice());
+    } else {
+        text.extend(in "not requested".as_bytes());
+    }
+    text
+}
+
+// `run`: the message of the error it ends with, or None.
+fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut options = Options {
+        format: FORMAT_NONE,
+        theme: THEME_DUSK,
+        tier: TIER_WITH_FACTS,
+        line_numbers: true,
+        has_output: false,
+        output: ChunkSeq::new[u8](),
+        has_input: false,
+        input: ChunkSeq::new[u8]()
+    };
+    let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut helped = false;
+    if !parse(in args, inout options, inout failure, inout helped) {
+        if helped {
+            let mut ignored: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !write_out(false, in "".as_bytes(), in HELP.as_bytes(), inout ignored) {
+                return Option::Some(ignored);
+            }
+            return Option::None;
+        }
+        return Option::Some(failure);
+    }
+    let format = if options.format == FORMAT_NONE {
+        FORMAT_ANSI
+    } else {
+        options.format
+    };
+    if format == FORMAT_CSS {
+        if options.has_input {
+            return Option::Some(copy_of(in "--css takes no FILE"));
+        }
+        let sheet = stylesheet();
+        if !write_out(
+            options.has_output,
+            in options.output.as_slice(),
+            in sheet.as_slice(),
+            inout failure
+        ) {
+            return Option::Some(failure);
+        }
+        return Option::None;
+    }
+    if !options.has_input {
+        return Option::Some(copy_of(in "missing source file; see vesper highlight --help"));
+    }
+    let input = options.input.as_slice();
+    let mut size: u64 = 0;
+    match size_of(in input, inout size) {
+        Option::Some(e) => return Option::Some(path_error(in input, e)),
+        Option::None => (),
+    }
+    if size > MAX_BYTES {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in input);
+        message.extend(in ": highlight input exceeds ".as_bytes());
+        push_decimal(inout message, MAX_BYTES);
+        message.extend(in " bytes".as_bytes());
+        return Option::Some(message);
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_whole(in input, inout bytes) {
+        Option::Some(e) => return Option::Some(path_error(in input, e)),
+        Option::None => (),
+    }
+    let source = match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in input);
+            message.extend(in ": not UTF-8".as_bytes());
+            return Option::Some(message);
+        },
+    };
+    let highlighted = match highlight_source(in source.as_str(), options.tier, inout failure) {
+        Option::Some(h) => h,
+        Option::None => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in input);
+            message.extend(in ": ".as_bytes());
+            message.extend(in failure.as_slice());
+            return Option::Some(message);
+        },
+    };
+    if highlighted.fallback.kind != FALLBACK_NONE && options.tier == TIER_WITH_FACTS {
+        let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        note.extend(in "vesper highlight: Tier 1 unavailable (".as_bytes());
+        let piece3 = describe(in highlighted.fallback);
+        note.extend(in piece3.as_slice());
+        note.extend(in "), using Tier 0".as_bytes());
+        note.push(LINE_FEED);
+        eprint(in note.as_slice());
+    }
+    let text = bytes.as_slice();
+    let mut rendered: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if format == FORMAT_HTML {
+        let theme_name = if options.theme == THEME_DUSK {
+            THEME_NAME_DUSK
+        } else {
+            THEME_NAME_DAWN
+        };
+        rendered = render_html(
+            in text,
+            in highlighted,
+            in theme_name.as_bytes(),
+            options.line_numbers
+        );
+    } else if format == FORMAT_ANSI {
+        rendered = render_ansi(in text, in highlighted, options.theme);
+    } else {
+        let palette = if options.theme == THEME_DUSK {
+            PALETTE_NAME_DUSK
+        } else {
+            PALETTE_NAME_DAWN
+        };
+        rendered = render_json(in highlighted, in palette);
+    }
+    if !write_out(
+        options.has_output,
+        in options.output.as_slice(),
+        in rendered.as_slice(),
+        inout failure
+    ) {
+        return Option::Some(failure);
+    }
+    Option::None
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = arguments();
+    match run(in args) {
+        Option::None => EXIT_OK,
+        Option::Some(message) => {
+            report_error(in message.as_slice());
+            EXIT_FAILED
+        },
+    }
+}

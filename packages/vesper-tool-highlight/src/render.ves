@@ -1,0 +1,640 @@
+// The four outputs of `vesper highlight`: `--html`, `--ansi`, `--json` and
+// `--css` (crates/vesper-highlight/src/{html,ansi,json,css,palette}.rs).
+use self::model::{
+    CLASS_COMMENT_TRIVIA, CLASS_DOC_PROOF_ANCHOR, CLASS_EFFECT_ABORTABLE, CLASS_EFFECT_LINEAR,
+    CLASS_FIELD_LEAF_MUT, CLASS_FIELD_LEAF_READ, CLASS_KEYWORD_CONTROL, CLASS_LINEAR_BINDING,
+    CLASS_LITERAL_SCALAR, CLASS_MODAL_SPECIFIER, CLASS_PASS_MODE_IN, CLASS_PASS_MODE_INOUT,
+    CLASS_PASS_MODE_SINK, CLASS_PUNCT_LIGATURE, CLASS_TYPE_NOMINAL, CLASS_WHITESPACE,
+    CLASS_WIRE_ENDIAN_SCALAR, CLASS_FUNCTION_IDENT, FALLBACK_BUDGET, FALLBACK_CHECK, FALLBACK_NONE,
+    FALLBACK_SYNTAX, FLAG_LINEAR_UNDERLINE, Highlight, NO_HOVER, TIER_SEMANTIC, WIRE_NO_HOVER,
+    fallback_kind_name
+};
+use @vesper/tool-kit::{hex_digit, push_decimal};
+
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const AMPERSAND: u8 = 38;
+const LESS_THAN: u8 = 60;
+const GREATER_THAN: u8 = 62;
+const DOUBLE_QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const SPACE: u8 = 32;
+const NIBBLE_MASK: u64 = 15;
+const NIBBLE_BITS: u64 = 4;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+// The six hex digits of a colour.
+const COLOR_HEX_DIGITS: u32 = 6;
+const NIBBLE_SHIFT: u32 = 4;
+const BYTE_SHIFT: u32 = 8;
+const THEME_DUSK: u64 = 0;
+const THEME_DAWN: u64 = 1;
+const COMMA: u8 = 44;
+const SEMICOLON: u8 = 59;
+const CLOSE_BRACE: u8 = 125;
+const LOWER_M: u8 = 109;
+const TAB: u8 = 9;
+const NIBBLE_BITS_U8: u8 = 4;
+// The widths of the wire record's fields, in bytes.
+const WIRE_U32_BYTES: u64 = 4;
+const WIRE_U16_BYTES: u64 = 2;
+// The red channel of 0xRRGGBB.
+const RED_SHIFT: u64 = 16;
+
+// The theme palettes' sRGB fallbacks (`vesper_dusk` and `vesper_dawn` of
+// palette.rs): background card, then the foreground roles.
+pub const DUSK_BG_CARD: u64 = 0x111625;
+pub const DUSK_FG_DEFAULT: u64 = 0xE2E8F5;
+pub const DUSK_LINEAR_AMBER: u64 = 0xFFB454;
+pub const DUSK_INOUT_CYAN: u64 = 0x5CCFE6;
+pub const DUSK_EFFECT_IRIS: u64 = 0xD2A6FF;
+pub const DUSK_WIRE_EMERALD: u64 = 0x6EE7B7;
+pub const DUSK_KEYWORD_ROSE: u64 = 0xFF8F9C;
+pub const DUSK_COMMENT_SLATE: u64 = 0x8B97B3;
+pub const DAWN_BG_CARD: u64 = 0xFAF8F5;
+pub const DAWN_FG_DEFAULT: u64 = 0x1B2030;
+pub const DAWN_LINEAR_AMBER: u64 = 0x8B3C00;
+pub const DAWN_INOUT_CYAN: u64 = 0x015C6F;
+pub const DAWN_EFFECT_IRIS: u64 = 0x6627D0;
+pub const DAWN_WIRE_EMERALD: u64 = 0x016137;
+pub const DAWN_KEYWORD_ROSE: u64 = 0xA71132;
+pub const DAWN_COMMENT_SLATE: u64 = 0x55607A;
+
+// `SwatchRole`s the classes map to (`role_for`).
+const ROLE_FG_DEFAULT: u64 = 0;
+const ROLE_LINEAR_AMBER: u64 = 1;
+const ROLE_INOUT_CYAN: u64 = 2;
+const ROLE_EFFECT_IRIS: u64 = 3;
+const ROLE_WIRE_EMERALD: u64 = 4;
+const ROLE_KEYWORD_ROSE: u64 = 5;
+const ROLE_COMMENT_SLATE: u64 = 6;
+
+// The theme names the output uses.
+pub const THEME_NAME_DUSK: Str = "dusk";
+pub const THEME_NAME_DAWN: Str = "dawn";
+pub const PALETTE_NAME_DUSK: Str = "vesper-dusk";
+pub const PALETTE_NAME_DAWN: Str = "vesper-dawn";
+
+// The wire record of `--json` (§43.2): 16 bytes.
+const WIRE_RECORD_BYTES: u64 = 16;
+const JSON_SCHEMA: Str = "vesper.chroma.spans/1";
+
+// `ChromaPalette::swatch_for(class).srgb_hex` of the theme.
+fn role_of(class: u64) -> u64 {
+    if class == CLASS_KEYWORD_CONTROL {
+        ROLE_KEYWORD_ROSE
+    } else if class == CLASS_MODAL_SPECIFIER
+        || class == CLASS_PASS_MODE_SINK
+        || class == CLASS_LINEAR_BINDING
+    {
+        ROLE_LINEAR_AMBER
+    } else if class == CLASS_PASS_MODE_INOUT || class == CLASS_FIELD_LEAF_MUT {
+        ROLE_INOUT_CYAN
+    } else if class == CLASS_EFFECT_LINEAR || class == CLASS_EFFECT_ABORTABLE {
+        ROLE_EFFECT_IRIS
+    } else if class == CLASS_WIRE_ENDIAN_SCALAR || class == CLASS_DOC_PROOF_ANCHOR {
+        ROLE_WIRE_EMERALD
+    } else if class == CLASS_COMMENT_TRIVIA {
+        ROLE_COMMENT_SLATE
+    } else {
+        ROLE_FG_DEFAULT
+    }
+}
+
+fn swatch_hex(theme: u64, class: u64) -> u64 {
+    let role = role_of(class);
+    if theme == THEME_DUSK {
+        if role == ROLE_KEYWORD_ROSE {
+            DUSK_KEYWORD_ROSE
+        } else if role == ROLE_LINEAR_AMBER {
+            DUSK_LINEAR_AMBER
+        } else if role == ROLE_INOUT_CYAN {
+            DUSK_INOUT_CYAN
+        } else if role == ROLE_EFFECT_IRIS {
+            DUSK_EFFECT_IRIS
+        } else if role == ROLE_WIRE_EMERALD {
+            DUSK_WIRE_EMERALD
+        } else if role == ROLE_COMMENT_SLATE {
+            DUSK_COMMENT_SLATE
+        } else {
+            DUSK_FG_DEFAULT
+        }
+    } else if role == ROLE_KEYWORD_ROSE {
+        DAWN_KEYWORD_ROSE
+    } else if role == ROLE_LINEAR_AMBER {
+        DAWN_LINEAR_AMBER
+    } else if role == ROLE_INOUT_CYAN {
+        DAWN_INOUT_CYAN
+    } else if role == ROLE_EFFECT_IRIS {
+        DAWN_EFFECT_IRIS
+    } else if role == ROLE_WIRE_EMERALD {
+        DAWN_WIRE_EMERALD
+    } else if role == ROLE_COMMENT_SLATE {
+        DAWN_COMMENT_SLATE
+    } else {
+        DAWN_FG_DEFAULT
+    }
+}
+
+// `css::class_name`; empty for whitespace, which has no element.
+fn class_name(class: u64) -> Str {
+    if class == CLASS_KEYWORD_CONTROL {
+        "vc-k"
+    } else if class == CLASS_MODAL_SPECIFIER {
+        "vc-m"
+    } else if class == CLASS_PASS_MODE_IN {
+        "vc-i"
+    } else if class == CLASS_PASS_MODE_INOUT {
+        "vc-io"
+    } else if class == CLASS_PASS_MODE_SINK {
+        "vc-s"
+    } else if class == CLASS_LINEAR_BINDING {
+        "vc-l"
+    } else if class == CLASS_FIELD_LEAF_MUT {
+        "vc-fm"
+    } else if class == CLASS_FIELD_LEAF_READ {
+        "vc-fr"
+    } else if class == CLASS_EFFECT_LINEAR {
+        "vc-el"
+    } else if class == CLASS_EFFECT_ABORTABLE {
+        "vc-ea"
+    } else if class == CLASS_TYPE_NOMINAL {
+        "vc-t"
+    } else if class == CLASS_WIRE_ENDIAN_SCALAR {
+        "vc-w"
+    } else if class == CLASS_FUNCTION_IDENT {
+        "vc-f"
+    } else if class == CLASS_LITERAL_SCALAR {
+        "vc-n"
+    } else if class == CLASS_DOC_PROOF_ANCHOR {
+        "vc-p"
+    } else if class == CLASS_PUNCT_LIGATURE {
+        "vc-o"
+    } else if class == CLASS_COMMENT_TRIVIA {
+        "vc-c"
+    } else {
+        ""
+    }
+}
+
+// `token_class_name`: the lower-case class name of `--json`.
+fn token_class_name(class: u64) -> Str {
+    if class == CLASS_KEYWORD_CONTROL {
+        "keyword-control"
+    } else if class == CLASS_MODAL_SPECIFIER {
+        "modal-specifier"
+    } else if class == CLASS_PASS_MODE_IN {
+        "pass-mode-in"
+    } else if class == CLASS_PASS_MODE_INOUT {
+        "pass-mode-inout"
+    } else if class == CLASS_PASS_MODE_SINK {
+        "pass-mode-sink"
+    } else if class == CLASS_LINEAR_BINDING {
+        "linear-binding"
+    } else if class == CLASS_FIELD_LEAF_MUT {
+        "field-leaf-mut"
+    } else if class == CLASS_FIELD_LEAF_READ {
+        "field-leaf-read"
+    } else if class == CLASS_EFFECT_LINEAR {
+        "effect-linear"
+    } else if class == CLASS_EFFECT_ABORTABLE {
+        "effect-abortable"
+    } else if class == CLASS_TYPE_NOMINAL {
+        "type-nominal"
+    } else if class == CLASS_WIRE_ENDIAN_SCALAR {
+        "wire-endian-scalar"
+    } else if class == CLASS_FUNCTION_IDENT {
+        "function-ident"
+    } else if class == CLASS_LITERAL_SCALAR {
+        "literal-scalar"
+    } else if class == CLASS_DOC_PROOF_ANCHOR {
+        "doc-proof-anchor"
+    } else if class == CLASS_PUNCT_LIGATURE {
+        "punct-ligature"
+    } else if class == CLASS_COMMENT_TRIVIA {
+        "comment-trivia"
+    } else {
+        "whitespace"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTML.
+
+// `html::escape_into`: `&`, `<`, `>`, `"` and carriage return.
+fn escape_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], from: u64, to: u64) {
+    for i in from..to {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == AMPERSAND {
+            r#out.extend(in "&amp;".as_bytes());
+        } else if c == LESS_THAN {
+            r#out.extend(in "&lt;".as_bytes());
+        } else if c == GREATER_THAN {
+            r#out.extend(in "&gt;".as_bytes());
+        } else if c == DOUBLE_QUOTE {
+            r#out.extend(in "&quot;".as_bytes());
+        } else if c == CARRIAGE_RETURN {
+            r#out.extend(in "&#13;".as_bytes());
+        } else {
+            r#out.push(c);
+        }
+    }
+}
+
+// The number of lines `render` numbers: a lone CR or a LF not after a CR
+// starts one.
+fn count_lines(in text: Slice[u8]) -> u64 {
+    let mut lines: u64 = 1;
+    let mut previous_cr = false;
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == CARRIAGE_RETURN || (c == LINE_FEED && !previous_cr) {
+            lines = wrapping_add(lines, 1);
+        }
+        previous_cr = c == CARRIAGE_RETURN;
+    }
+    lines
+}
+
+fn decimal_width(n: u64) -> u64 {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout digits, n);
+    digits.len()
+}
+
+fn push_gutter(inout r#out: ChunkSeq[u8], line: u64, width: u64) {
+    r#out.extend(in "<span class=\"vc-gutter\" aria-hidden=\"true\">".as_bytes());
+    let mut number: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout number, line);
+    let mut pad = number.len();
+    while pad < width {
+        r#out.push(SPACE);
+        pad = wrapping_add(pad, 1);
+    }
+    r#out.extend(in number.as_slice());
+    r#out.extend(in " </span>".as_bytes());
+}
+
+// The first CR or LF of `text[from..to]`, or `NO_HOVER` (no break).
+fn find_line_break(in text: Slice[u8], from: u64, to: u64) -> u64 {
+    for i in from..to {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == CARRIAGE_RETURN || c == LINE_FEED {
+            return i;
+        }
+    }
+    NO_HOVER
+}
+
+// `html::render`: a `<pre class="vc">` block; `theme` is the
+// `data-vesper-theme` ("" for none).
+pub fn render_html(
+    in text: Slice[u8],
+    in h: Highlight,
+    in theme: Slice[u8],
+    line_numbers: bool
+) -> ChunkSeq[u8] {
+    let lines = count_lines(in text);
+    let width = decimal_width(lines);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in "<pre class=\"vc\"".as_bytes());
+    if theme.len() != 0 {
+        r#out.extend(in " data-vesper-theme=\"".as_bytes());
+        escape_range(inout r#out, in theme, 0, theme.len());
+        r#out.push(DOUBLE_QUOTE);
+    }
+    if h.tier == TIER_SEMANTIC {
+        r#out.extend(in " data-vc-tier=\"1\"".as_bytes());
+    } else {
+        r#out.extend(in " data-vc-tier=\"0\"".as_bytes());
+    }
+    r#out.extend(in "><code>".as_bytes());
+    let mut line: u64 = 1;
+    if text.len() != 0 && line_numbers {
+        push_gutter(inout r#out, line, width);
+    }
+    for i in 0..h.starts.len() {
+        let start = h.starts.try_get(i).unwrap_or(0);
+        let end = h.ends.try_get(i).unwrap_or(0);
+        let class = h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE);
+        let name = class_name(class);
+        let has_open = name.len() != 0;
+        let mut open: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if has_open {
+            open.extend(in "<span class=\"".as_bytes());
+            open.extend(in name.as_bytes());
+            if h.live.try_get(i).unwrap_or(false) {
+                open.extend(in " vc-lin-live".as_bytes());
+            }
+            open.push(DOUBLE_QUOTE);
+            let row = h.hovers.try_get(i).unwrap_or(NO_HOVER);
+            if row != NO_HOVER && row < h.title_start.len() {
+                open.extend(in " title=\"".as_bytes());
+                let from = h.title_start.try_get(row).unwrap_or(0);
+                let to = h.title_end.try_get(row).unwrap_or(0);
+                escape_range(inout open, in h.texts.as_slice(), from, to);
+                open.push(DOUBLE_QUOTE);
+            }
+            open.push(GREATER_THAN);
+        }
+        let mut offset = start;
+        while offset < end {
+            let brk = find_line_break(in text, offset, end);
+            let mut seg_end = end;
+            let mut terminator: u8 = 0;
+            let mut has_terminator = false;
+            if brk != NO_HOVER {
+                seg_end = wrapping_add(brk, 1);
+                terminator = text.try_get(brk).unwrap_or(0);
+                has_terminator = true;
+            }
+            let segment_start = offset;
+            offset = seg_end;
+            // A CRLF is one terminator even when the two bytes belong to
+            // different highlight spans. Defer its gutter until after LF,
+            // and only emit a visual line break for a lone CR.
+            let is_crlf = has_terminator
+                && terminator == CARRIAGE_RETURN
+                && text.try_get(offset).unwrap_or(0) == LINE_FEED
+                && offset < text.len();
+            if has_open {
+                r#out.extend(in open.as_slice());
+            }
+            if has_terminator && terminator == CARRIAGE_RETURN {
+                escape_range(inout r#out, in text, segment_start, wrapping_sub(seg_end, 1));
+                if is_crlf {
+                    r#out.extend(in "<span class=\"vc-cr\">&#13;</span>".as_bytes());
+                } else {
+                    r#out.extend(in "<span class=\"vc-cr vc-cr-br\">&#13;</span>".as_bytes());
+                }
+            } else {
+                escape_range(inout r#out, in text, segment_start, seg_end);
+            }
+            if has_open {
+                r#out.extend(in "</span>".as_bytes());
+            }
+            let line_end = has_terminator
+                && (terminator == LINE_FEED || (terminator == CARRIAGE_RETURN && !is_crlf));
+            if line_end {
+                line = wrapping_add(line, 1);
+                if offset < text.len() && line_numbers {
+                    push_gutter(inout r#out, line, width);
+                }
+            }
+        }
+    }
+    r#out.extend(in "</code></pre>\n".as_bytes());
+    r#out
+}
+
+// ---------------------------------------------------------------------------
+// ANSI.
+
+// ESC, which starts every SGR sequence.
+const ESCAPE: u8 = 27;
+
+fn push_escape(inout r#out: ChunkSeq[u8]) {
+    r#out.push(ESCAPE);
+}
+
+fn push_sgr_color(inout r#out: ChunkSeq[u8], hex: u64) {
+    push_escape(inout r#out);
+    r#out.extend(in "[38;2;".as_bytes());
+    push_decimal(inout r#out, (hex >> RED_SHIFT) & BYTE_MASK);
+    r#out.push(SEMICOLON);
+    push_decimal(inout r#out, (hex >> BYTE_BITS) & BYTE_MASK);
+    r#out.push(SEMICOLON);
+    push_decimal(inout r#out, hex & BYTE_MASK);
+    r#out.push(LOWER_M);
+}
+
+// `ansi::render`: 24-bit colours, an underline for a live linear
+// obligation, italics for an abortable effect; whitespace stays bare.
+pub fn render_ansi(in text: Slice[u8], in h: Highlight, theme: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..h.starts.len() {
+        let start = h.starts.try_get(i).unwrap_or(0);
+        let end = h.ends.try_get(i).unwrap_or(0);
+        let class = h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE);
+        if class == CLASS_WHITESPACE {
+            r#out.extend(in text[start..end]);
+            continue;
+        }
+        push_sgr_color(inout r#out, swatch_hex(theme, class));
+        if h.live.try_get(i).unwrap_or(false) {
+            push_escape(inout r#out);
+            r#out.extend(in "[4m".as_bytes());
+        }
+        if class == CLASS_EFFECT_ABORTABLE {
+            push_escape(inout r#out);
+            r#out.extend(in "[3m".as_bytes());
+        }
+        r#out.extend(in text[start..end]);
+        push_escape(inout r#out);
+        r#out.extend(in "[0m".as_bytes());
+    }
+    r#out
+}
+
+// ---------------------------------------------------------------------------
+// JSON.
+
+// `json::string_into`: `"` `\` `\n` `\r` `\t` escaped, other control bytes
+// as `\u00xx`, everything else as is.
+fn push_json_string(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.push(DOUBLE_QUOTE);
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == DOUBLE_QUOTE || c == BACKSLASH {
+            r#out.push(BACKSLASH);
+            r#out.push(c);
+        } else if c == LINE_FEED {
+            r#out.extend(in "\\n".as_bytes());
+        } else if c == CARRIAGE_RETURN {
+            r#out.extend(in "\\r".as_bytes());
+        } else if c == TAB {
+            r#out.extend(in "\\t".as_bytes());
+        } else if c < SPACE {
+            r#out.extend(in "\\u00".as_bytes());
+            r#out.push(hex_digit(c >> NIBBLE_BITS_U8));
+            r#out.push(hex_digit(c));
+        } else {
+            r#out.push(c);
+        }
+    }
+    r#out.push(DOUBLE_QUOTE);
+}
+
+fn push_key(inout r#out: ChunkSeq[u8], in key: Str) {
+    r#out.extend(in key.as_bytes());
+}
+
+// `wire::encode`'s record of one span, as hex.
+fn push_le_hex(inout hex: ChunkSeq[u8], value: u64, bytes: u64) {
+    for k in 0..bytes {
+        let b = wrapping_shr_u64(value, wrapping_mul(wrapping_u32(k), BYTE_SHIFT)) & BYTE_MASK;
+        hex.push(hex_digit(wrapping_u8(b >> NIBBLE_BITS)));
+        hex.push(hex_digit(wrapping_u8(b & NIBBLE_MASK)));
+    }
+}
+
+// `json::render`: the wire records as JSON (schema `vesper.chroma.spans/1`),
+// the hover table and the records in hexadecimal.
+pub fn render_json(in h: Highlight, in theme: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in "{\"schema\":".as_bytes());
+    push_json_string(inout r#out, in JSON_SCHEMA.as_bytes());
+    r#out.extend(in ",\"theme\":".as_bytes());
+    push_json_string(inout r#out, in theme.as_bytes());
+    r#out.extend(in ",\"tier\":".as_bytes());
+    push_decimal(inout r#out, h.tier);
+    r#out.extend(in ",\"fallback\":".as_bytes());
+    if h.fallback.kind == FALLBACK_NONE {
+        r#out.extend(in "null".as_bytes());
+    } else {
+        r#out.extend(in "{\"kind\":".as_bytes());
+        let kind_name = fallback_kind_name(h.fallback.kind);
+        push_json_string(inout r#out, in kind_name.as_bytes());
+        r#out.extend(in ",\"code\":".as_bytes());
+        // Syntax and check reasons carry a code; the others spell none.
+        if h.fallback.kind == FALLBACK_SYNTAX || h.fallback.kind == FALLBACK_CHECK {
+            push_json_string(inout r#out, in h.fallback.code.as_slice());
+        } else {
+            push_json_string(inout r#out, in "".as_bytes());
+        }
+        if h.fallback.kind == FALLBACK_SYNTAX || h.fallback.kind == FALLBACK_CHECK {
+            r#out.extend(in ",\"message\":".as_bytes());
+            push_json_string(inout r#out, in h.fallback.message.as_slice());
+            r#out.extend(in ",\"start\":".as_bytes());
+            push_decimal(inout r#out, h.fallback.start);
+            r#out.extend(in ",\"end\":".as_bytes());
+            push_decimal(inout r#out, h.fallback.end);
+        }
+        if h.fallback.kind == FALLBACK_BUDGET {
+            r#out.extend(in ",\"message\":".as_bytes());
+            push_json_string(inout r#out, in h.fallback.message.as_slice());
+        }
+        r#out.push(CLOSE_BRACE);
+    }
+    r#out.extend(in ",\"spans\":[".as_bytes());
+    for i in 0..h.starts.len() {
+        let start = h.starts.try_get(i).unwrap_or(0);
+        let end = h.ends.try_get(i).unwrap_or(0);
+        let class = h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE);
+        let raw = h.flags.try_get(i).unwrap_or(0);
+        let mut flags = wrapping_sub(raw, raw & FLAG_LINEAR_UNDERLINE);
+        if h.live.try_get(i).unwrap_or(false) {
+            flags = flags | FLAG_LINEAR_UNDERLINE;
+        }
+        let row = h.hovers.try_get(i).unwrap_or(NO_HOVER);
+        let mut wire_row = WIRE_NO_HOVER;
+        if row != NO_HOVER {
+            wire_row = row;
+        }
+        let len = wrapping_sub(end, start);
+        push_le_hex(inout hex, start, WIRE_U32_BYTES);
+        push_le_hex(inout hex, len, WIRE_U32_BYTES);
+        push_le_hex(inout hex, class, WIRE_U16_BYTES);
+        push_le_hex(inout hex, flags, WIRE_U16_BYTES);
+        push_le_hex(inout hex, wire_row, WIRE_U32_BYTES);
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        r#out.extend(in "{\"byte_start\":".as_bytes());
+        push_decimal(inout r#out, start);
+        r#out.extend(in ",\"byte_len\":".as_bytes());
+        push_decimal(inout r#out, len);
+        r#out.extend(in ",\"token_class\":".as_bytes());
+        push_decimal(inout r#out, class);
+        r#out.extend(in ",\"class\":\"".as_bytes());
+        push_key(inout r#out, in token_class_name(class));
+        r#out.extend(in "\",\"semantic_flags\":".as_bytes());
+        push_decimal(inout r#out, flags);
+        r#out.extend(in ",\"hover_sym_id\":".as_bytes());
+        if wire_row == WIRE_NO_HOVER {
+            r#out.extend(in "null}".as_bytes());
+        } else {
+            push_decimal(inout r#out, wire_row);
+            r#out.push(CLOSE_BRACE);
+        }
+    }
+    r#out.extend(in "],\"hovers\":[".as_bytes());
+    for i in 0..h.hover_start.len() {
+        if i > 0 {
+            r#out.push(COMMA);
+        }
+        r#out.extend(in "{\"start\":".as_bytes());
+        push_decimal(inout r#out, h.hover_start.try_get(i).unwrap_or(0));
+        r#out.extend(in ",\"end\":".as_bytes());
+        push_decimal(inout r#out, h.hover_end.try_get(i).unwrap_or(0));
+        r#out.extend(in ",\"text\":".as_bytes());
+        let from = h.title_start.try_get(i).unwrap_or(0);
+        let to = h.title_end.try_get(i).unwrap_or(0);
+        push_json_string(inout r#out, in h.texts[from..to]);
+        r#out.push(CLOSE_BRACE);
+    }
+    r#out.extend(in "],\"wire_hex\":\"".as_bytes());
+    r#out.extend(in hex.as_slice());
+    r#out.extend(in "\"}\n".as_bytes());
+    r#out
+}
+
+// ---------------------------------------------------------------------------
+// CSS.
+
+// `vesper-chroma.css`'s custom properties of a theme (`vars`).
+fn push_css_var(inout r#out: ChunkSeq[u8], in name: Str, hex: u64, separator: bool) {
+    if separator {
+        r#out.push(SEMICOLON);
+    }
+    r#out.extend(in name.as_bytes());
+    r#out.extend(in ":#".as_bytes());
+    let mut k = COLOR_HEX_DIGITS;
+    while k > 0 {
+        k = wrapping_sub(k, 1);
+        let digit = wrapping_shr_u64(hex, wrapping_mul(k, NIBBLE_SHIFT)) & NIBBLE_MASK;
+        r#out.push(hex_digit(wrapping_u8(digit)));
+    }
+}
+
+fn push_css_vars(inout r#out: ChunkSeq[u8], theme: u64) {
+    if theme == THEME_DUSK {
+        push_css_var(inout r#out, in "--vc-bg-card", DUSK_BG_CARD, false);
+        push_css_var(inout r#out, in "--vc-fg-primary", DUSK_FG_DEFAULT, true);
+        push_css_var(inout r#out, in "--vc-linear", DUSK_LINEAR_AMBER, true);
+        push_css_var(inout r#out, in "--vc-inout", DUSK_INOUT_CYAN, true);
+        push_css_var(inout r#out, in "--vc-effect", DUSK_EFFECT_IRIS, true);
+        push_css_var(inout r#out, in "--vc-wire-proof", DUSK_WIRE_EMERALD, true);
+        push_css_var(inout r#out, in "--vc-keyword", DUSK_KEYWORD_ROSE, true);
+        push_css_var(inout r#out, in "--vc-comment", DUSK_COMMENT_SLATE, true);
+    } else {
+        push_css_var(inout r#out, in "--vc-bg-card", DAWN_BG_CARD, false);
+        push_css_var(inout r#out, in "--vc-fg-primary", DAWN_FG_DEFAULT, true);
+        push_css_var(inout r#out, in "--vc-linear", DAWN_LINEAR_AMBER, true);
+        push_css_var(inout r#out, in "--vc-inout", DAWN_INOUT_CYAN, true);
+        push_css_var(inout r#out, in "--vc-effect", DAWN_EFFECT_IRIS, true);
+        push_css_var(inout r#out, in "--vc-wire-proof", DAWN_WIRE_EMERALD, true);
+        push_css_var(inout r#out, in "--vc-keyword", DAWN_KEYWORD_ROSE, true);
+        push_css_var(inout r#out, in "--vc-comment", DAWN_COMMENT_SLATE, true);
+    }
+}
+
+// The rules after the themes' variables.
+const CSS_RULES: Str = ".vc{white-space:pre;background:var(--vc-bg-card);color:var(--vc-fg-primary)}.vc-k{color:var(--vc-keyword)}.vc-m,.vc-s,.vc-l{color:var(--vc-linear)}.vc-io,.vc-fm{color:var(--vc-inout)}.vc-el,.vc-ea{color:var(--vc-effect)}.vc-ea{font-style:italic}.vc-w,.vc-p{color:var(--vc-wire-proof)}.vc-c,.vc-gutter{color:var(--vc-comment)}.vc-lin-live{text-decoration:underline wavy var(--vc-linear) 1.5px;text-underline-offset:4px}.vc-gutter,.vc-twoslash-pin{user-select:none}.vc-cr{font-size:0;line-height:0}.vc-cr-br::after{content:\"\\A\"}";
+
+// `css::stylesheet`: both themes as custom properties.
+pub fn stylesheet() -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in ":root,[data-vesper-theme=dusk]{".as_bytes());
+    push_css_vars(inout r#out, THEME_DUSK);
+    r#out.extend(in "}[data-vesper-theme=dawn]{".as_bytes());
+    push_css_vars(inout r#out, THEME_DAWN);
+    r#out.extend(
+        in "}@media(prefers-color-scheme:light){:root:not([data-vesper-theme]){".as_bytes()
+    );
+    push_css_vars(inout r#out, THEME_DAWN);
+    r#out.extend(in "}}".as_bytes());
+    r#out.extend(in CSS_RULES.as_bytes());
+    r#out
+}

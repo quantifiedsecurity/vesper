@@ -179,6 +179,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-audit",
     "packages/vesper-tool-cas",
     "packages/vesper-tool-grammar",
+    "packages/vesper-tool-highlight",
     "packages/vesper-tool-json",
     "packages/vesper-tool-kit",
     "packages/vesper-tool-replay",
