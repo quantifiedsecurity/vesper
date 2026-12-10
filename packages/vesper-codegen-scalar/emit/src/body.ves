@@ -65,7 +65,7 @@ use @vesper/cranelift::{
     ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, Data,
     data_align, data_define, data_func_addr, data_new, declare_data, define_data,
     append_block_params_for_function_params, block_param, builder_new, define_function,
-    linkage_preemptible, seal_all_blocks
+    define_trampoline, linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
@@ -546,6 +546,9 @@ const ZEROED_CALL: u64 = 68719476736;
 // `codegen_swap::body::INLINE_CALL` (#5108): a callee the Rust walk expands
 // in its caller; the body declines until the inline arm exists.
 const INLINE_CALL: u64 = 17592186044416;
+// `codegen_swap::body::TRAMPOLINE_CALL`: the foreign call's callee word names
+// the function it hands to C as a trampoline (the low 32 bits are its id).
+const TRAMPOLINE_CALL: u64 = 35184372088832;
 // A `Fail` handler (#2657): its handled body and clauses as nested graphs.
 const INST_HANDLE: u64 = 60;
 // `codegen_swap::body::NESTED_CALLS_SHIFT` (#2657): the callee count word
@@ -973,6 +976,9 @@ const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
 // A word field of a split local: its leaf's variable, coerced to the field's
 // kind.
 const FOREIGN_SOURCE_SPLIT: u64 = 12;
+// A function value handed to C: the call's index, whose callee word is the
+// target's id under `TRAMPOLINE_CALL`.
+const FOREIGN_SOURCE_FUNCTION: u64 = 14;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
 const FOREIGN_PARAM_PACKED_U32: u64 = 9;
 const FOREIGN_PARAM_ENUM: u64 = 10;
@@ -998,6 +1004,13 @@ const WIRE_BYTES_HEAD_WORDS: u64 = 3;
 const WIRE_STRUCT_HEAD_WORDS: u64 = 3;
 const WIRE_PADDING_WORDS: u64 = 2;
 const WIRE_HEAD_WORDS: u64 = 2;
+// A function handed to C as a trampoline of a callback type: its word is the
+// callback's key, then come the callback's C signature words.
+const FOREIGN_PARAM_FUNCTION: u64 = 16;
+// Or-ed into a callback signature word of a float: the width is below it.
+const FOREIGN_CARRIER_FLOAT: u64 = 65536;
+// The width of a callback signature word's float bits.
+const FOREIGN_CARRIER_BITS_MASK: u64 = 65535;
 // Where a mapping result's word keeps the C argument index of its length,
 // over the element's bytes.
 const MAPPING_LENGTH_SHIFT: u32 = 8;
@@ -2869,6 +2882,65 @@ impl Body {
     // read at the call) and narrowed to its C carrier, the import of the C
     // symbol under its C signature (`foreign_import`), the call, then the
     // result widened back to a word (`foreign_result`).
+    // The address of the C-ABI trampoline of the function the foreign call
+    // `call_idx` hands to C (`foreign_trampoline`): the callback's C
+    // signature words follow in `w` (its parameters, then whether it returns
+    // and its result), and `key` is the callback type's. The shim defines
+    // the trampoline on first use (`define_trampoline`).
+    fn trampoline(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        call_idx: u64,
+        key: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let params = w.next();
+        let c_sig = sig_new(inout m, call_conv_default());
+        for _ in 0..params {
+            let word = w.next();
+            if (word & FOREIGN_CARRIER_FLOAT) != 0 {
+                sig_param_ext(
+                    inout m,
+                    c_sig,
+                    float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
+                    ext_none()
+                );
+            } else {
+                sig_param_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
+            }
+        }
+        let returns = w.next();
+        if returns != 0 {
+            let word = w.next();
+            if (word & FOREIGN_CARRIER_FLOAT) != 0 {
+                sig_return_ext(
+                    inout m,
+                    c_sig,
+                    float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
+                    ext_none()
+                );
+            } else {
+                sig_return_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
+            }
+        }
+        if call_idx >= self.callees.len() {
+            return Value { id: invalid() };
+        }
+        let word = at64(in self.callees, call_idx);
+        if (word & TRAMPOLINE_CALL) == 0 {
+            return Value { id: invalid() };
+        }
+        let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+        match define_trampoline(inout m, target, key, c_sig) {
+            Option::Some(trampoline) => {
+                let f = import_function(inout b, inout m, trampoline);
+                ins_func_addr(inout b, module_pointer_type(in m), f)
+            }
+            Option::None => Value { id: invalid() },
+        }
+    }
+
     fn foreign(
         inout self,
         inout b: Builder,
@@ -2934,6 +3006,8 @@ impl Body {
         let mut pad_at: u64 = 0;
         let mut pad_count: u64 = 0;
         let mut ti: u64 = 0;
+        // The call index of the function handed to C, if any.
+        let mut function_call: u64 = 0;
         for k in 0..nargs {
             // Argument `k`'s value is operand `k` (`ir_inline::operands`),
             // read before the call; a temporary source uses its copy.
@@ -3056,6 +3130,16 @@ impl Body {
                 let read = w.next();
                 let raw = use_var(inout b, leaf);
                 body_coerce(inout b, raw, read, self.optimize)
+            } else if source == FOREIGN_SOURCE_FUNCTION {
+                // `foreign_trampoline` evaluates the function value (its
+                // temporary is already made) and passes the address of the
+                // trampoline of its target instead.
+                function_call = w.next();
+                if ti >= temps.len() {
+                    return Value { id: invalid() };
+                }
+                ti = wrapping_add(ti, 1);
+                Value { id: invalid() }
             } else if source == FOREIGN_SOURCE_SCALAR_INOUT {
                 // `expr` of the local, then its address
                 // (`Codegen::address`: its own, or a scratch word holding
@@ -3159,6 +3243,14 @@ impl Body {
                     args.push(view.id);
                     args.push(len.id);
                 }
+            } else if form == FOREIGN_PARAM_FUNCTION {
+                // The callback's C signature, then its trampoline's address.
+                let trampoline = self.trampoline(inout b, inout m, inout w, function_call, scalar);
+                if is_invalid(trampoline) {
+                    return trampoline;
+                }
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_PINNED || form == FOREIGN_PARAM_MAPPING_SINK {
                 // `foreign_buffer` of the sequence header the `Pinned`
                 // struct (or the mapping handle) holds: its data, then its

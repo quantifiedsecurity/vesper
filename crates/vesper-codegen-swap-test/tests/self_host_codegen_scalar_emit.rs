@@ -213,6 +213,7 @@ fn emit(lent: &mut Lent<'_, '_>, request: u32, args: &[u64]) -> Result<bool, Str
         lent.builder,
         &mut *lent.module,
         lent.readonly_data,
+        lent.trampolines,
         request,
         args,
         |call| {

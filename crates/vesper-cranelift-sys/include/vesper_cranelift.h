@@ -130,6 +130,7 @@ vcl_module *vcl_jit_module_new(const uint8_t *flags, size_t flags_len, const uin
 uint32_t vcl_module_finalize(vcl_module *m);
 uint64_t vcl_function_address(vcl_module *m, uint32_t func);
 uint32_t vcl_jit_invoke_scalar(vcl_module *m, uint32_t func, uint32_t ty, uint64_t *out, size_t out_len);
+uint32_t vcl_define_trampoline(vcl_module *m, uint32_t target, uint64_t key, uint32_t sig);
 uint32_t vcl_module_function_count(const vcl_module *m);
 uint64_t vcl_module_function_name(const vcl_module *m, uint32_t func, uint8_t *out, size_t out_len);
 /* The function declared as `name`, or UINT32_MAX. */

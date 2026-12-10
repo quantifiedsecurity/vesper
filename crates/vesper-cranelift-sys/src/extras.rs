@@ -32,8 +32,9 @@ use crate::{
 };
 use cranelift_codegen::FinalizedMachReloc;
 use cranelift_codegen::FinalizedRelocTarget;
-use cranelift_codegen::ir::{self, ExternalName, KnownSymbol, LibCall};
-use cranelift_module::{DataId, FuncId, ModuleReloc, ModuleRelocTarget};
+use cranelift_codegen::ir::{self, ExternalName, InstBuilder as _, KnownSymbol, LibCall};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{DataId, FuncId, Linkage, ModuleReloc, ModuleRelocTarget};
 
 /// Words per relocation.
 pub const RELOC_WORDS: usize = 5;
@@ -395,4 +396,143 @@ pub unsafe extern "C" fn vcl_module_last_call_sites(
 pub unsafe extern "C" fn vcl_module_last_frame_size(m: *const Module) -> u64 {
     // SAFETY: a live handle.
     unsafe { m.as_ref() }.map_or(0, |m| m.last_frame_size)
+}
+
+/// The symbol of the runtime function a trampoline calls after its target in
+/// a JIT module: C may call from any thread, so a sequence fault recorded per
+/// thread is handed to the entry's `finish`.
+const CALLBACK_RETURN_SYMBOL: &str = "vesper_callback_return";
+
+impl Module {
+    /// The trampoline index made for `(target, key)`, if any.
+    fn trampoline(&self, target: u32, key: u64) -> Option<u32> {
+        match self.lent_trampolines {
+            // SAFETY: a lent memo lives for the whole call to `lend_parts`.
+            Some(memo) => unsafe { memo.as_ref() }
+                .borrow()
+                .get(&(target, key))
+                .copied(),
+            None => self.trampolines.get(&(target, key)).copied(),
+        }
+    }
+    fn remember_trampoline(&mut self, target: u32, key: u64, trampoline: u32) {
+        match self.lent_trampolines {
+            // SAFETY: as in `trampoline`.
+            Some(memo) => {
+                unsafe { memo.as_ref() }
+                    .borrow_mut()
+                    .insert((target, key), trampoline);
+            }
+            None => {
+                self.trampolines.insert((target, key), trampoline);
+            }
+        }
+    }
+}
+
+/// Converts word `v` to the integer type `to`: sign or zero extension, or
+/// truncation (`ireduce`); a value of the type already is returned as is.
+fn convert_word(
+    b: &mut FunctionBuilder<'_>,
+    v: ir::Value,
+    to: ir::Type,
+    signed: bool,
+) -> ir::Value {
+    let from = b.func.dfg.value_type(v);
+    if from == to {
+        v
+    } else if from.bits() > to.bits() {
+        b.ins().ireduce(to, v)
+    } else if signed {
+        b.ins().sextend(to, v)
+    } else {
+        b.ins().uextend(to, v)
+    }
+}
+
+/// The C-ABI trampoline of function `target` under callback key `key`, with
+/// C signature `sig` (`Codegen::define_trampoline` of the native walk): an
+/// anonymous function that takes C's words, widens or narrows each to the
+/// target's own parameter, calls it, and hands its result back as C's. One
+/// trampoline per `(target, key)` of a module, made on first use; returns
+/// its function index, or `INVALID` when the target's compiled signature
+/// takes another number of words than C passes or returns more than one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_define_trampoline(
+    m: *mut Module,
+    target: u32,
+    key: u64,
+    sig: u32,
+) -> u32 {
+    with_module(m, INVALID, |m| {
+        let callee_id = func_id(m, target)?;
+        if let Some(existing) = m.trampoline(target, key) {
+            return Ok(existing);
+        }
+        let c_sig = sig_mut(m, sig)?.clone();
+        let jit = m.jit;
+        let module = m.get_mut();
+        let trampoline = module
+            .declare_anonymous_function(&c_sig)
+            .map_err(|e| format!("trampoline of function {target}: {e}"))?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = c_sig.clone();
+        let mut fbctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+            let block = b.create_block();
+            b.append_block_params_for_function_params(block);
+            b.switch_to_block(block);
+            let c_args = b.block_params(block).to_vec();
+            let callee = module.declare_func_in_func(callee_id, b.func);
+            let v_sig = b.func.dfg.signatures[b.func.dfg.ext_funcs[callee].signature].clone();
+            if v_sig.params.len() != c_args.len() || v_sig.returns.len() > 1 {
+                return Err(format!(
+                    "function {target} cannot be called by C: its compiled signature takes {} words, C passes {}",
+                    v_sig.params.len(),
+                    c_args.len()
+                ));
+            }
+            let signed = |p: &ir::AbiParam| p.extension == ir::ArgumentExtension::Sext;
+            let args: Vec<ir::Value> = c_args
+                .iter()
+                .zip(&v_sig.params)
+                .zip(&c_sig.params)
+                .map(|((v, p), c)| convert_word(&mut b, *v, p.value_type, signed(c)))
+                .collect();
+            let call = b.ins().call(callee, &args);
+            let results = b.inst_results(call).to_vec();
+            if jit {
+                let no_words = module.make_signature();
+                let finish = module
+                    .declare_function(CALLBACK_RETURN_SYMBOL, Linkage::Import, &no_words)
+                    .map_err(|e| format!("trampoline of function {target}: {e}"))?;
+                let finish = module.declare_func_in_func(finish, b.func);
+                b.ins().call(finish, &[]);
+            }
+            match (c_sig.returns.first(), results.first()) {
+                (Some(ret), Some(r)) => {
+                    let r = convert_word(&mut b, *r, ret.value_type, signed(ret));
+                    b.ins().return_(&[r]);
+                }
+                (None, _) => {
+                    b.ins().return_(&[]);
+                }
+                (Some(_), None) => {
+                    return Err(format!(
+                        "function {target} returns nothing, but C expects a value"
+                    ));
+                }
+            }
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        module
+            .define_function(trampoline, &mut ctx)
+            .map_err(|e| format!("trampoline of function {target}: {e}"))?;
+        module.clear_context(&mut ctx);
+        let index = func_index(m, trampoline);
+        m.remember_trampoline(target, key, index);
+        Ok(index)
+    })
 }

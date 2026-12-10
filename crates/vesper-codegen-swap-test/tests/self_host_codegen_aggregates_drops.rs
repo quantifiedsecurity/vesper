@@ -76,6 +76,7 @@ fn drops(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         jit: lent.jit,
         optimize: lent.optimize,
         readonly_data: lent.readonly_data,
+        trampolines: lent.trampolines,
     };
     let handled = vesper_hook(&mut with_type, hook())?;
     if handled {

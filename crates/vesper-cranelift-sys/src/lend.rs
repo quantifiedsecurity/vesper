@@ -28,7 +28,7 @@
 //! `vcl_module_finish`, `vcl_module_free`) refuse or ignore them, and
 //! nothing is counted in [`crate::live_handles`]. A failed call poisons the
 //! lent builder or module as usual; `lend` reports the error.
-use crate::{Backend, Builder, Module, ModuleKind, ReadOnlyData, slice_mut};
+use crate::{Backend, Builder, Module, ModuleKind, ReadOnlyData, Trampolines, slice_mut};
 use cranelift_frontend::FunctionBuilder;
 use std::cell::RefCell;
 use std::ptr::NonNull;
@@ -90,20 +90,32 @@ pub fn lend_as<R>(
     args: &[u64],
     hook: impl FnOnce(u64) -> R,
 ) -> (R, Crossing) {
-    lend_with_readonly_data(kind, fb, m, None, op, args, hook)
+    lend_with_readonly_data(kind, fb, m, None, None, op, args, hook)
 }
 
-/// Lend a module with its host-owned pool of immutable payloads.
+/// Lend a module with its host-owned pool of immutable payloads and its
+/// host-owned memo of C-ABI trampolines.
+#[allow(clippy::too_many_arguments)]
 pub fn lend_with_readonly_data<R>(
     kind: ModuleKind,
     fb: &mut FunctionBuilder<'_>,
     m: &mut dyn cranelift_module::Module,
     readonly_data: Option<&RefCell<ReadOnlyData>>,
+    trampolines: Option<&RefCell<Trampolines>>,
     op: u32,
     args: &[u64],
     hook: impl FnOnce(u64) -> R,
 ) -> (R, Crossing) {
-    lend_parts(Some(fb), kind, m, readonly_data, op, args, hook)
+    lend_parts(
+        Some(fb),
+        kind,
+        m,
+        readonly_data,
+        trampolines,
+        op,
+        args,
+        hook,
+    )
 }
 
 /// [`lend`] with no builder: a module-level request (data, declarations,
@@ -125,14 +137,16 @@ pub fn lend_module_as<R>(
     args: &[u64],
     hook: impl FnOnce(u64) -> R,
 ) -> (R, Crossing) {
-    lend_parts(None, kind, m, None, op, args, hook)
+    lend_parts(None, kind, m, None, None, op, args, hook)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lend_parts<R>(
     fb: Option<&mut FunctionBuilder<'_>>,
     kind: ModuleKind,
     m: &mut dyn cranelift_module::Module,
     readonly_data: Option<&RefCell<ReadOnlyData>>,
+    trampolines: Option<&RefCell<Trampolines>>,
     op: u32,
     args: &[u64],
     hook: impl FnOnce(u64) -> R,
@@ -165,6 +179,7 @@ fn lend_parts<R>(
     let mut module = Module::empty(Backend::Lent(m));
     module.jit = kind == ModuleKind::Jit;
     module.lent_readonly_data = readonly_data.map(NonNull::from);
+    module.lent_trampolines = trampolines.map(NonNull::from);
     let mut call = Call {
         magic: MAGIC,
         op,

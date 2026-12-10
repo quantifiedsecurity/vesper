@@ -205,6 +205,7 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         lent.builder,
         &mut *lent.module,
         lent.readonly_data,
+        lent.trampolines,
         codegen_swap::body::FUNCTION,
         &args,
         |call| {
@@ -5543,6 +5544,8 @@ const FFI_ENTRY_SEPARATOR: char = ',';
 /// floor rises as the hook covers more of the packages' foreign forms.
 const FFI_PACKAGES: &[(&str, &str, u64)] = &[
     ("tests/ffi/floats", "main", MIN_FFI_FLOATS_EMITTED),
+    ("tests/ffi/callbacks", "main", MIN_FFI_CALLBACKS_EMITTED),
+    ("tests/ffi/threads", "main", MIN_FFI_THREADS_EMITTED),
     (
         "tests/ffi/vsys_values",
         "main",
@@ -5569,8 +5572,15 @@ const FFI_HANDLES_ENTRIES: &str =
 /// optimizer settings together.
 const MIN_FFI_HANDLES_EMITTED: u64 = 34;
 
-/// `floats` without its callback and pointer cases.
-const MIN_FFI_FLOATS_EMITTED: u64 = 16;
+/// Every function of `floats`: its callback and pointer cases hand C a
+/// trampoline (#7069) or a plain pointer.
+const MIN_FFI_FLOATS_EMITTED: u64 = 20;
+/// Every function of `callbacks`: host callbacks, the loader's function
+/// handles and signal handlers, at both optimizer settings.
+const MIN_FFI_CALLBACKS_EMITTED: u64 = 16;
+/// `threads` without `spawn`, whose `pthread_create` also takes an
+/// `Option[u64]` out pointer.
+const MIN_FFI_THREADS_EMITTED: u64 = 8;
 /// Every function of `vsys_values` but one.
 const MIN_FFI_VALUES_PACKAGE_EMITTED: u64 = 22;
 /// `bridge` without the slice, record and nullable-slice cases.

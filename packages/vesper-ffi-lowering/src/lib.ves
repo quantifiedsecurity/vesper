@@ -3080,6 +3080,21 @@ pub const BODY_WIRE_INTEGER: u64 = 0;
 pub const BODY_WIRE_BYTES: u64 = 1;
 pub const BODY_WIRE_PADDING: u64 = 2;
 pub const BODY_WIRE_STRUCT: u64 = 3;
+// A function handed to C as a trampoline of a callback type: its word is the
+// callback's key (`callback_key`), and the callback's C signature follows
+// the call's other tail words (`callback_words`).
+pub const BODY_PARAM_FUNCTION: u64 = 16;
+// Or-ed into a callback signature word of a float: the width is below it.
+pub const BODY_CARRIER_FLOAT: u64 = 65536;
+// A callback signature's result flag: nothing returned, or a value (then
+// its word).
+pub const BODY_CALLBACK_NO_RESULT: u64 = 0;
+pub const BODY_CALLBACK_RESULT: u64 = 1;
+// The FNV-1a 64-bit offset basis and prime of `callback_key`, and the
+// separator of `library::callback`.
+const CALLBACK_KEY_BASIS: u64 = 14695981039346656037;
+const CALLBACK_KEY_PRIME: u64 = 1099511628211;
+const CALLBACK_KEY_SEPARATOR: Str = "::";
 // Or-ed into the form of the first variadic parameter of a call on an Apple
 // target: Apple arm64 passes variadic arguments on the stack, so the call
 // fills the integer argument registers the fixed words leave with zero words
@@ -3419,6 +3434,99 @@ fn effect_lib(in state: S, eff_name: u32) -> u64 {
     lib
 }
 
+// FNV-1a of `bytes`, from `hash`.
+fn fnv_bytes(hash: u64, in bytes: Slice[u8]) -> u64 {
+    let mut h = hash;
+    for i in 0..bytes.len() {
+        h = wrapping_mul(h ^ widen_u64(bytes.try_get(i).unwrap_or(0)), CALLBACK_KEY_PRIME);
+    }
+    h
+}
+
+// The identity of callback type `callback` of library `lib` in a trampoline's
+// memo (`plan_probe::callback_key`): FNV-1a over `library::callback`.
+fn callback_key(in state: S, lib: u64, callback: u32) -> u64 {
+    let lib_row = state.lib(lib);
+    let mut h = CALLBACK_KEY_BASIS;
+    h = fnv_bytes(h, in state.text[state.start(lib_row.name).. state.end(lib_row.name)]);
+    h = fnv_bytes(h, in CALLBACK_KEY_SEPARATOR.as_bytes());
+    fnv_bytes(h, in state.text[state.start(callback).. state.end(callback)])
+}
+
+// The convention that extends narrow unsigned words (RISC-V's `lp64d`).
+fn is_lp64d(in state: S, triple: u32) -> bool {
+    let os = triple_os(in state, triple);
+    os != TargetOs::Windows
+        && os != TargetOs::Darwin
+        && !is_x86(in state, triple)
+        && is_riscv64(in state, triple)
+}
+
+// A callback signature's carrier word: a scalar's, or a float's width over
+// `BODY_CARRIER_FLOAT`. NONE64 for any other value type.
+fn callback_carrier(in state: S, vt: Vt) -> u64 {
+    if vt.tag == VT_SCALAR {
+        body_scalar(vt.scalar)
+    } else if vt.tag == VT_FLOAT {
+        BODY_CARRIER_FLOAT | body_float_bits(in state, vt.name)
+    } else {
+        NONE64
+    }
+}
+
+// `plan_probe::callback_words`: callback type `callback` of library `lib`'s
+// key, and the tail `[n, parameter..., result flag, result?]` of its C
+// signature after the call's other tail words. False for a callback the
+// body plans leave to the walk (the pointer is the callback row's first
+// parameter).
+fn callback_words(
+    in state: S,
+    lib: u64,
+    callback: u32,
+    inout key: u64,
+    inout tail: ChunkSeq[u64]
+) -> bool {
+    let lib_row = state.lib(lib);
+    if is_lp64d(in state, lib_row.triple) {
+        return false;
+    }
+    let mut fi = NONE64;
+    for i in 0..lib_row.fun_count {
+        let func = state.fun(add(lib_row.fun_start, i));
+        if func.indirect && func.sym == callback {
+            fi = add(lib_row.fun_start, i);
+        }
+    }
+    if fi == NONE64 {
+        return false;
+    }
+    let func = state.fun(fi);
+    tail.push(wrapping_sub(func.param_count, 1));
+    for j in 1..func.param_count {
+        let param = state.par(add(func.param_start, j));
+        if param.tag != P_VALUE {
+            return false;
+        }
+        let word = callback_carrier(in state, param.value_ty);
+        if word == NONE64 {
+            return false;
+        }
+        tail.push(word);
+    }
+    if func.result.tag == VT_UNIT {
+        tail.push(BODY_CALLBACK_NO_RESULT);
+    } else {
+        let word = callback_carrier(in state, func.result);
+        if word == NONE64 {
+            return false;
+        }
+        tail.push(BODY_CALLBACK_RESULT);
+        tail.push(word);
+    }
+    key = callback_key(in state, lib, callback);
+    true
+}
+
 // `plan_probe::body_call` of operation `op` of `eff_name`: the C symbol a
 // direct call imports (NONE when the plan has no such operation), with
 // its words in `words`: BODY_CALL_DIRECT (BODY_CALL_INDIRECT for a
@@ -3576,6 +3684,15 @@ pub fn body_call(
             // An `Option` of a scalar: `NULL` or a scratch word.
             words.push(BODY_PARAM_OPTION_POINTER);
             words.push(body_scalar(p.elem_scalar));
+        } else if p.tag == P_FUNCTION {
+            // A function handed to C as a trampoline of a callback type.
+            let mut key: u64 = 0;
+            if callback_words(in state, lib, p.type_name, inout key, inout enums) {
+                words.push(BODY_PARAM_FUNCTION);
+                words.push(key);
+            } else {
+                plain = false;
+            }
         } else {
             plain = false;
         }

@@ -61,10 +61,11 @@ pub mod seam;
 pub mod seq_extras;
 pub mod trace;
 pub use extras::{
-    vcl_define_function_bytes, vcl_module_data_at, vcl_module_data_count, vcl_module_data_linkage,
-    vcl_module_data_name, vcl_module_function_at, vcl_module_function_linkage,
-    vcl_module_function_signature, vcl_module_last_call_sites, vcl_module_last_clif,
-    vcl_module_last_frame_size, vcl_module_last_relocs, vcl_sig_param_ext, vcl_sig_return_ext,
+    vcl_define_function_bytes, vcl_define_trampoline, vcl_module_data_at, vcl_module_data_count,
+    vcl_module_data_linkage, vcl_module_data_name, vcl_module_function_at,
+    vcl_module_function_linkage, vcl_module_function_signature, vcl_module_last_call_sites,
+    vcl_module_last_clif, vcl_module_last_frame_size, vcl_module_last_relocs, vcl_sig_param_ext,
+    vcl_sig_return_ext,
 };
 pub use lend::{
     Crossing, lend, lend_as, lend_module, lend_module_as, lend_with_readonly_data, vcl_call_arg,
@@ -204,6 +205,10 @@ pub struct Module {
     datas: Vec<DataId>,
     readonly_data: ReadOnlyData,
     lent_readonly_data: Option<NonNull<RefCell<ReadOnlyData>>>,
+    /// The C-ABI trampolines made so far ([`Trampolines`]); a lent module
+    /// uses the host's, which outlives each lend.
+    trampolines: Trampolines,
+    lent_trampolines: Option<NonNull<RefCell<Trampolines>>>,
     /// Made on first use, so a lent module costs no allocation.
     ctx: Option<Context>,
     error: Option<String>,
@@ -235,6 +240,11 @@ pub struct Module {
 
 /// Pool of data declarations for immutable payloads and their alignments.
 pub type ReadOnlyData = HashMap<u64, HashMap<Box<[u8]>, DataId>>;
+
+/// The C-ABI trampolines of a module: the index of the trampoline of a
+/// function (its module index) under a callback type's key, per
+/// (function, key).
+pub type Trampolines = HashMap<(u32, u64), u32>;
 
 /// What kind of module a handle is (`vcl_module_kind`): Cranelift's
 /// modules only differ in how they link, which a lowering must know to
@@ -336,6 +346,8 @@ impl Module {
             datas: Vec::new(),
             readonly_data: ReadOnlyData::new(),
             lent_readonly_data: None,
+            trampolines: Trampolines::new(),
+            lent_trampolines: None,
             ctx: None,
             error: None,
             keep_clif: false,
@@ -3980,6 +3992,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_module_function_at,
         vcl_module_function_linkage,
         vcl_module_function_signature,
+        vcl_define_trampoline,
         vcl_module_data_count,
         vcl_module_data_at,
         vcl_module_data_name,

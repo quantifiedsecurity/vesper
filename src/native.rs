@@ -5038,6 +5038,30 @@ impl<M: Module> Codegen<'_, '_, M> {
             PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
+    /// The word of a foreign (`.vsys`) call that hands C a function through a
+    /// callback type: [`crate::codegen_swap::body::TRAMPOLINE_CALL`] over the
+    /// id of the one top-level function its one statically bound argument
+    /// names (`foreign_trampoline`), or `None` inside when that argument is a
+    /// closure or no function the walk compiles (which leaves the body to the
+    /// walk). The outer `None` is any other call, or one with no bound
+    /// argument or several. The planner leaves a foreign call that has no
+    /// body plan to the walk, whatever its word.
+    fn foreign_callback_word(&self, callee: &str, bound: &[Option<String>]) -> Option<Option<u64>> {
+        let (effect, _) = callee.split_once("::")?;
+        if !crate::ffi_lowering::is_foreign_effect(effect) {
+            return None;
+        }
+        let mut named = bound.iter().flatten();
+        let name = named.next()?;
+        if named.next().is_some() {
+            return Some(None);
+        }
+        if name.starts_with(CLOSURE_GRAPH_PREFIX) {
+            return Some(None);
+        }
+        let id = self.ids.get(&instance_key(name, &BTreeMap::new()));
+        Some(id.map(|id| u64::from(id.as_u32()) | crate::codegen_swap::body::TRAMPOLINE_CALL))
+    }
     /// The word of an indirect call of the closure whose body is `graph`
     /// (#5717): the walk expands the graph in the caller
     /// (`invoke_closure_body`), so the word is
@@ -5602,7 +5626,12 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let inner = owner.map(|o| (*o.vars).clone()).unwrap_or_default();
                 std::mem::replace(&mut self.generic_vars, inner)
             });
-            let word = if callee.starts_with(CLOSURE_GRAPH_PREFIX) {
+            let word = if let Some(word) = (!is_nested(inst))
+                .then(|| self.foreign_callback_word(callee, &site.bound))
+                .flatten()
+            {
+                word
+            } else if callee.starts_with(CLOSURE_GRAPH_PREFIX) {
                 self.closure_call_word(callee, args)
             } else {
                 self.plain_call(callee, args, capability, &inst.span, locals, &site.bound)

@@ -147,25 +147,55 @@ pub struct Lent<'a, 'f> {
     pub optimize: bool,
     /// Shared literal pool for the module being emitted.
     pub readonly_data: Option<&'a RefCell<ReadOnlyData>>,
+    /// The C-ABI trampolines made in the module being emitted, shared with
+    /// the walk (`Codegen::foreign_trampoline`).
+    pub trampolines: Option<&'a RefCell<Trampolines>>,
 }
 
 /// Immutable, relocation-free payloads indexed by their required alignment.
 pub type ReadOnlyData = HashMap<u64, HashMap<Box<[u8]>, DataId>>;
 
+/// The C-ABI trampolines of a module, by (function, callback key):
+/// `vesper_cranelift_sys::Trampolines`.
+pub type Trampolines = vesper_cranelift_sys::Trampolines;
+
 thread_local! {
     static READ_ONLY_DATA: RefCell<Option<Rc<RefCell<ReadOnlyData>>>> = const { RefCell::new(None) };
+    static TRAMPOLINES: RefCell<Option<Rc<RefCell<Trampolines>>>> = const { RefCell::new(None) };
 }
 
-pub(crate) struct ReadOnlyDataScope(Option<Rc<RefCell<ReadOnlyData>>>);
+pub(crate) struct ReadOnlyDataScope(
+    Option<Rc<RefCell<ReadOnlyData>>>,
+    Option<Rc<RefCell<Trampolines>>>,
+);
 
 pub(crate) fn readonly_data_scope() -> ReadOnlyDataScope {
-    ReadOnlyDataScope(READ_ONLY_DATA.replace(Some(Rc::default())))
+    ReadOnlyDataScope(
+        READ_ONLY_DATA.replace(Some(Rc::default())),
+        TRAMPOLINES.replace(Some(Rc::default())),
+    )
 }
 
 impl Drop for ReadOnlyDataScope {
     fn drop(&mut self) {
         READ_ONLY_DATA.replace(self.0.take());
+        TRAMPOLINES.replace(self.1.take());
     }
+}
+
+/// The module index of the trampoline of function `target` for callback
+/// `key` made in the module being emitted, if any.
+pub(crate) fn trampoline(target: u32, key: u64) -> Option<u32> {
+    TRAMPOLINES.with_borrow(|scope| scope.as_ref()?.borrow().get(&(target, key)).copied())
+}
+
+/// Records the trampoline made for `(target, key)`.
+pub(crate) fn remember_trampoline(target: u32, key: u64, trampoline: u32) {
+    TRAMPOLINES.with_borrow(|scope| {
+        if let Some(scope) = scope {
+            scope.borrow_mut().insert((target, key), trampoline);
+        }
+    });
 }
 
 pub(crate) fn intern_readonly_data(
@@ -545,6 +575,7 @@ pub fn body_request(
     let previous = LENT_INSTANCE.replace(instance);
     let mut results = Vec::new();
     let readonly_data = READ_ONLY_DATA.with_borrow(Clone::clone);
+    let trampolines = TRAMPOLINES.with_borrow(Clone::clone);
     let handled = hook(&mut Lent {
         builder,
         module,
@@ -561,6 +592,7 @@ pub fn body_request(
         jit: JIT.with(Cell::get),
         optimize: OPTIMIZE.with(Cell::get),
         readonly_data: readonly_data.as_deref(),
+        trampolines: trampolines.as_deref(),
     });
     LENT_INSTANCE.set(previous);
     if matches!(handled, Ok(true)) {
@@ -632,6 +664,7 @@ pub fn request(
     };
     let mut results = Vec::new();
     let readonly_data = READ_ONLY_DATA.with_borrow(Clone::clone);
+    let trampolines = TRAMPOLINES.with_borrow(Clone::clone);
     let handled = hook(&mut Lent {
         builder,
         module,
@@ -645,6 +678,7 @@ pub fn request(
         jit: JIT.with(Cell::get),
         optimize: OPTIMIZE.with(Cell::get),
         readonly_data: readonly_data.as_deref(),
+        trampolines: trampolines.as_deref(),
     })?;
     Ok(handled.then_some(results))
 }
@@ -1456,6 +1490,13 @@ pub mod body {
     /// function id; the callee is named by its call instruction. A body
     /// hook that cannot inline it declines the body.
     pub const INLINE_CALL: u64 = 1 << 44;
+
+    /// A callee word's flag for a foreign (`.vsys`) call that hands C one of
+    /// the program's functions through a callback type
+    /// (`Codegen::foreign_trampoline`): the word names that function (the
+    /// low 32 bits are its `FuncId`), not a function the call calls. The hook
+    /// defines the function's C-ABI trampoline (`vcl_define_trampoline`).
+    pub const TRAMPOLINE_CALL: u64 = 1 << 45;
 
     /// [`FUNCTION`]'s leading flags, `status` and `locations`: the words
     /// before the parameter count.

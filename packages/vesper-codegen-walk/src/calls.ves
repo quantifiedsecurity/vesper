@@ -43,6 +43,8 @@ use @vesper/codegen-calls::abi::{
 use self::frame::{enum_words};
 
 const NONE32: u32 = 4294967295;
+// `ffi_lowering::EFFECT_PREFIX`: a `.vsys` library's effect is `Ffi$Lib`.
+const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 // `enum_words` for a type with no enum shape.
 const NONE64: u64 = 18446744073709551615;
 // `codegen_swap::body::NO_CALLEE`: a call the walk does not make directly.
@@ -56,6 +58,9 @@ pub const SRET_CALL: u64 = 34359738368;
 // `codegen_swap::body::INLINE_CALL` (#5108): a callee the Rust walk expands
 // in its caller, named by its call instruction.
 pub const INLINE_CALL: u64 = 17592186044416;
+// `codegen_swap::body::TRAMPOLINE_CALL`: a foreign call's callee word naming
+// the function whose C-ABI trampoline it hands C (#7069).
+pub const TRAMPOLINE_CALL: u64 = 35184372088832;
 // `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
 // plain data, whose fresh storage is zeroed (#2962).
 pub const ZEROED_CALL: u64 = 68719476736;
@@ -1329,6 +1334,51 @@ fn plain_words(in ls: Layouts, in t: Types, in wd: World, l: u32) -> bool {
     true
 }
 
+// `Codegen::foreign_callback_word`: the word of a call of a foreign
+// (`.vsys`) operation that hands C one statically bound function, its
+// instance with `TRAMPOLINE_CALL`. A closure, a second bound function or a
+// function that has no instance leaves the call to the walk (`NO_CALLEE`).
+fn trampoline_word(
+    inout t: Types,
+    inout names: Names,
+    in d: Calls,
+    in p: Program,
+    in task: Task,
+    f: FnRow,
+    in locals: Locals,
+    a: u64,
+    bound: u64
+) -> u64 {
+    if !names.has_prefix(n32(p.op(a)), in FOREIGN_EFFECT_PREFIX.as_bytes()) {
+        return NO_CALLEE;
+    }
+    let nargs = p.op(inc(a));
+    let mut target: u64 = 0;
+    for j in 0..nargs {
+        if !is_bound(bound, j) {
+            continue;
+        }
+        if target != 0 {
+            return NO_CALLEE;
+        }
+        let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
+        target = static_function(in d, in p, in t, f, in locals, p.op(inc(at)));
+        if target == 0 || target >= CLOSURE_TARGET {
+            return NO_CALLEE;
+        }
+    }
+    if target == 0 {
+        return NO_CALLEE;
+    }
+    let none = ivars_new();
+    let key = instance_key(inout names, in t, n32(wrapping_sub(target, 1)), in none);
+    let i = task.instance(key);
+    if i == NO_CALLEE {
+        return NO_CALLEE;
+    }
+    i | TRAMPOLINE_CALL
+}
+
 // The call words of program function `fi`'s graph, appended to `o` after
 // their count.
 fn graph_calls(
@@ -1359,6 +1409,22 @@ fn graph_calls(
                 continue;
             }
             let bound = bound_args(in d, in p, in t, f, in locals, inst.a);
+            let tramp = trampoline_word(
+                inout t,
+                inout names,
+                in d,
+                in p,
+                in task,
+                f,
+                in locals,
+                inst.a,
+                bound
+            );
+            if tramp != NO_CALLEE {
+                o.push(tramp);
+                n = inc(n);
+                continue;
+            }
             o.push(plain_call(
                 inout ls,
                 inout t,

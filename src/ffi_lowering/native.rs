@@ -201,13 +201,14 @@ impl<M: Module> Codegen<'_, '_, M> {
             .ids
             .get(&instance_key(&function, &BTreeMap::new()))
             .ok_or_else(|| format!("callback function '{function}' was not compiled"))?;
-        let key = (function.clone(), library.to_owned(), callback.to_owned());
-        let existing = ffi::TRAMPOLINES.with(|t| t.borrow().get(&key).copied());
-        let trampoline = match existing {
+        // The memo the body hook shares (`vcl_define_trampoline`): per
+        // function and callback type.
+        let key = ffi::plan_probe::callback_key(library, callback);
+        let trampoline = match crate::codegen_swap::trampoline(id.as_u32(), key) {
             Some(t) => FuncId::from_u32(t),
             None => {
                 let t = self.define_trampoline(&function, id, library, callback)?;
-                ffi::TRAMPOLINES.with(|m| m.borrow_mut().insert(key, t.as_u32()));
+                crate::codegen_swap::remember_trampoline(id.as_u32(), key, t.as_u32());
                 t
             }
         };

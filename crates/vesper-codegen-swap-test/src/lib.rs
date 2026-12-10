@@ -246,6 +246,7 @@ pub fn vesper_hook(
         lent.builder,
         &mut *lent.module,
         lent.readonly_data,
+        lent.trampolines,
         lent.op,
         lent.args,
         // SAFETY: `f` takes one word, the lent call's address, which is
