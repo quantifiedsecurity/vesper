@@ -5449,6 +5449,48 @@ fn vesper_foreign_floats_and_validated_results_match() {
     });
 }
 
+/// The `tests/ffi` packages the body hook plans (#6912): each with its entry
+/// and the fewest functions that must come from Vesper, at both optimizer
+/// settings. Every package builds with 0 CLIF and 0 object differences; the
+/// floor rises as the hook covers more of the packages' foreign forms.
+const FFI_PACKAGES: &[(&str, &str, u64)] = &[
+    ("tests/ffi/floats", "main", MIN_FFI_FLOATS_EMITTED),
+    (
+        "tests/ffi/vsys_values",
+        "main",
+        MIN_FFI_VALUES_PACKAGE_EMITTED,
+    ),
+    ("tests/ffi/bridge", "main", MIN_FFI_BRIDGE_EMITTED),
+    ("tests/ffi/foreign_memory", "main", MIN_FFI_MEMORY_EMITTED),
+];
+
+/// `floats` without its callback and pointer cases.
+const MIN_FFI_FLOATS_EMITTED: u64 = 16;
+/// Every function of `vsys_values` but one.
+const MIN_FFI_VALUES_PACKAGE_EMITTED: u64 = 22;
+/// `bridge` without the struct pointer, slice, record and nullable cases.
+const MIN_FFI_BRIDGE_EMITTED: u64 = 14;
+/// Every function of `foreign_memory`: consumed mappings, mapping results
+/// and pinned buffers.
+const MIN_FFI_MEMORY_EMITTED: u64 = 32;
+
+#[test]
+fn vesper_ffi_test_packages_match() {
+    big_stack(|| {
+        for &(dir, entry, floor) in FFI_PACKAGES {
+            vesper();
+            let checked = foreign_package(&check_harness::repo(), dir);
+            let (total, emitted) = checked_bodies(&checked, entry, dir);
+            eprintln!("{dir}: {}; {emitted} emitted", total.summary());
+            assert!(
+                emitted >= floor,
+                "{dir}: only {emitted} bodies came from Vesper (expected >= {floor})"
+            );
+            assert!(total.is_clean(), "{dir}: {}", total.summary());
+        }
+    });
+}
+
 /// Pinned buffers (#5959): imports taking a `Pinned[u8]` pass its
 /// sequence's `(data, len)`.
 const PINNED_VSYS: &str = r#"sys library Pin (

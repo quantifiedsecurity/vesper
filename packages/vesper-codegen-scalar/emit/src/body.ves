@@ -945,6 +945,8 @@ const FOREIGN_RESULT_HANDLE: u64 = 9;
 // A handle the library promised: `NULL` traps (`ffi::NULL_HANDLE_TRAP`).
 const FOREIGN_RESULT_NONNULL_HANDLE: u64 = 8;
 const NULL_HANDLE_TRAP: u32 = 6;
+// A mapping header's allocation failing (`ffi::MAPPING_ALLOC_TRAP`).
+const MAPPING_ALLOC_TRAP: u32 = 8;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
 // A runtime symbol called through the runtime's declaration (`foreign_import`).
 const FOREIGN_CALL_SHARED: u64 = 3;
@@ -968,6 +970,16 @@ const FOREIGN_PARAM_ENUM: u64 = 10;
 const FOREIGN_ENUM_BYTES: u64 = 8;
 // A pinned buffer: its sequence's `(data, len)`.
 const FOREIGN_PARAM_PINNED: u64 = 11;
+// A consumed mapping: `(data, len)` like a pinned buffer, its range
+// unregistered before the call and its header freed after it; its word is
+// the element size.
+const FOREIGN_PARAM_MAPPING_SINK: u64 = 13;
+// Where a mapping result's word keeps the C argument index of its length,
+// over the element's bytes.
+const MAPPING_LENGTH_SHIFT: u32 = 8;
+const MAPPING_STRIDE_MASK: u64 = 255;
+// A sequence header's bytes: length, capacity, data.
+const SEQ_HEADER_BYTES: u64 = 24;
 // A floating-point value: its word is the width.
 const FOREIGN_PARAM_FLOAT: u64 = 12;
 // A float's width, 32 bits or 64.
@@ -2712,6 +2724,10 @@ impl Body {
         let mut lent_buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut lent_scalars: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut packed = ChunkSeq::new[PackedU32Argument]();
+        // Each consumed mapping's header, data, length and stride
+        // (`released`).
+        let mut released: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut released_strides: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let nargs = w.next();
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         // Where an Apple target's zero words go among the arguments, and how
@@ -2944,15 +2960,22 @@ impl Body {
                     args.push(view.id);
                     args.push(len.id);
                 }
-            } else if form == FOREIGN_PARAM_PINNED {
+            } else if form == FOREIGN_PARAM_PINNED || form == FOREIGN_PARAM_MAPPING_SINK {
                 // `foreign_buffer` of the sequence header the `Pinned`
-                // struct holds: its data, then its length.
+                // struct (or the mapping handle) holds: its data, then its
+                // length.
                 let data = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_DATA);
                 let len = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_LEN);
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 sig_param_ext(inout m, sig, ty_i64(), ext_none());
                 args.push(data.id);
                 args.push(len.id);
+                if form == FOREIGN_PARAM_MAPPING_SINK {
+                    released.push(value.id);
+                    released.push(data.id);
+                    released.push(len.id);
+                    released_strides.push(scalar);
+                }
             } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
                 pointer = value;
             } else if form == FOREIGN_PARAM_SCALAR_POINTER {
@@ -3046,6 +3069,8 @@ impl Body {
         let mut some: u64 = 0;
         let mut some_offset: u64 = 0;
         let mut none: u64 = 0;
+        // A mapping result's element bytes and length argument.
+        let mut mapping: u64 = 0;
         let option_pointer = result == FOREIGN_RESULT_OPTION_HANDLE
             || result == FOREIGN_RESULT_CWSTR
             || result == FOREIGN_RESULT_CSTR;
@@ -3054,6 +3079,9 @@ impl Body {
             some = w.next();
             some_offset = w.next();
             none = w.next();
+            if result == FOREIGN_RESULT_OPTION_HANDLE {
+                mapping = w.next();
+            }
             sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
         } else {
             scalar = w.next();
@@ -3147,16 +3175,44 @@ impl Body {
             switch_to_block(inout b, call_block);
             seal_block(inout b, call_block);
         }
+        // Each consumed mapping's range is unregistered right before the
+        // call (`foreign_range_unregister`).
+        for j in 0..released_strides.len() {
+            let data = Value { id: at32(in released, wrapping_add(wrapping_mul(j, 3), 1)) };
+            let len = Value { id: at32(in released, wrapping_add(wrapping_mul(j, 3), 2)) };
+            if !range_unregister(inout b, inout m, data, len, at64(in released_strides, j)) {
+                return Value { id: invalid() };
+            }
+        }
         if indirect || shared {
             let _ = ins_call_indirect(inout b, SigRef { id: callee }, pointer, in args.as_slice());
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in args.as_slice());
         }
-        let raw = if option_pointer || result != FOREIGN_RESULT_UNIT {
+        let mut raw = if option_pointer || result != FOREIGN_RESULT_UNIT {
             inst_result(inout b, 0)
         } else {
             Value { id: invalid() }
         };
+        if mapping != 0 {
+            let index = mapping >> MAPPING_LENGTH_SHIFT;
+            if pad_count != 0 || index >= args.len() {
+                return Value { id: invalid() };
+            }
+            let length = Value { id: at32(in args, index) };
+            raw = self.mapping_header(inout b, inout m, raw, length, mapping & MAPPING_STRIDE_MASK);
+            if raw.id == invalid() {
+                return raw;
+            }
+        }
+        // The headers of the consumed mappings are Vesper's: freed after
+        // the call.
+        for j in 0..released_strides.len() {
+            let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+            let mut one: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            one.push(at32(in released, wrapping_mul(j, 3)));
+            let _ = ins_call(inout b, free, in one.as_slice());
+        }
         // The OS error code, read right after the call.
         let code = if errno != FOREIGN_ERRNO_NONE {
             self.os_error(inout b, inout m, errno)
@@ -3309,6 +3365,54 @@ impl Body {
             let _ = ins_call(inout b, free, in one.as_slice());
         }
         value
+    }
+
+    // `foreign_mapping`: the handle word of a mapping result at `address`
+    // of `length` elements, a fresh `{len, cap, data}` sequence header over
+    // the foreign memory, or 0 (`None`) for `NULL` or `MAP_FAILED`. The
+    // invalid value when the range helpers cannot be defined.
+    fn mapping_header(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        address: Value,
+        length: Value,
+        stride: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let len = if value_type(inout b, length).code == ty_i64().code {
+            length
+        } else {
+            ins_uextend(inout b, ty_i64(), length)
+        };
+        let null = ins_icmp_imm(inout b, cc_eq(), address, 0);
+        let failed = ins_icmp_imm(inout b, cc_eq(), address, -1);
+        let absent = ins_bor(inout b, null, failed);
+        let make = create_block(inout b);
+        let join = create_block(inout b);
+        let _ = append_block_param(inout b, join, ty_i64());
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        let none_args = vals1(zero);
+        let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_brif(inout b, absent, join, in none_args.as_slice(), make, in no_args.as_slice());
+        switch_to_block(inout b, make);
+        seal_block(inout b, make);
+        if !range_register(inout b, inout m, address, len, stride) {
+            return Value { id: invalid() };
+        }
+        let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
+        let size = ins_iconst(inout b, ty_i64(), wrapping_i64(SEQ_HEADER_BYTES));
+        let sizes = vals1(size);
+        let _ = ins_call(inout b, malloc, in sizes.as_slice());
+        let header = inst_result(inout b, 0);
+        ins_trapz(inout b, header, trap_user(MAPPING_ALLOC_TRAP));
+        ins_store(inout b, PLAIN, len, header, HEADER_LEN);
+        ins_store(inout b, PLAIN, len, header, HEADER_CAP);
+        ins_store(inout b, PLAIN, address, header, HEADER_DATA);
+        let joined = vals1(header);
+        ins_jump(inout b, join, in joined.as_slice());
+        switch_to_block(inout b, join);
+        seal_block(inout b, join);
+        block_param(inout b, join, 0)
     }
 
     // `foreign_result` of a validated result: `raw` checked against what

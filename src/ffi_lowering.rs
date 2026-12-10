@@ -2089,6 +2089,18 @@ pub mod plan_probe {
                 ParameterType::Handle { handle, .. } if handle.mapping().is_none() => {
                     words.extend([BODY_PARAM_HANDLE, 0])
                 }
+                // A mapping passes its sequence's `(data, len)` as a pinned
+                // buffer does; a consumed one is also unregistered before the
+                // call and its header freed after it (the word is the stride).
+                ParameterType::Handle { handle, access }
+                    if let Some(element) = handle.mapping() =>
+                {
+                    if *access == sys::HandleAccess::Sink {
+                        words.extend([BODY_PARAM_MAPPING_SINK, u64::from(element.bits()) / 8])
+                    } else {
+                        words.extend([BODY_PARAM_PINNED, 0])
+                    }
+                }
                 ParameterType::Slice { element, .. } => {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
                 }
@@ -2128,6 +2140,28 @@ pub mod plan_probe {
             sys::ValueType::Unit => words.extend([BODY_RESULT_UNIT, 0]),
             sys::ValueType::Scalar(s) => words.extend([BODY_RESULT_SCALAR, scalar(*s)]),
             sys::ValueType::CWStr => words.extend([BODY_RESULT_CWSTR, 0]),
+            // A mapping result (`Option[M[len]]`) is built over the memory
+            // the library returned: its word is the element's bytes and
+            // the C argument that gives the length.
+            sys::ValueType::Handle {
+                handle,
+                nullable: true,
+            } if let (Some(element), Some(length)) =
+                (handle.mapping(), function.mapping_length()) =>
+            {
+                let at = function.parameters()[..length]
+                    .iter()
+                    .map(|p| match p.ty() {
+                        ParameterType::Slice { .. } | ParameterType::Pinned { .. } => 2,
+                        ParameterType::Handle { handle, .. } if handle.mapping().is_some() => 2,
+                        _ => 1,
+                    })
+                    .sum::<u64>();
+                words.extend([
+                    BODY_RESULT_OPTION_HANDLE,
+                    (u64::from(element.bits()) / 8) | (at << BODY_MAPPING_LENGTH_SHIFT),
+                ])
+            }
             sys::ValueType::Handle { nullable: true, .. } => {
                 words.extend([BODY_RESULT_OPTION_HANDLE, 0])
             }
@@ -2167,7 +2201,11 @@ pub mod plan_probe {
         // call is a fixed one.
         let plain = plan.handler == Handler::Direct
             && !(apple && function.variadic_from().is_some() && function.is_indirect())
-            && function.mapping_length().is_none()
+            && (function.mapping_length().is_none()
+                || matches!(
+                    function.result(),
+                    sys::ValueType::Handle { nullable: true, .. }
+                ))
             && (function.is_indirect()
                 || cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none()));
         if !plain {
@@ -2241,7 +2279,7 @@ pub mod plan_probe {
                 BODY_PARAM_SCALAR | BODY_PARAM_ENUM => key.push(carrier(*word)),
                 BODY_PARAM_BOOL => key.push(SIGNATURE_BOOL),
                 BODY_PARAM_FLOAT => key.push(SIGNATURE_FLOAT | *word),
-                BODY_PARAM_SLICE | BODY_PARAM_PINNED => {
+                BODY_PARAM_SLICE | BODY_PARAM_PINNED | BODY_PARAM_MAPPING_SINK => {
                     key.extend([SIGNATURE_WORD, SIGNATURE_WORD])
                 }
                 BODY_PARAM_HANDLE
@@ -2303,6 +2341,10 @@ pub mod plan_probe {
     /// A pinned buffer (`Pinned[T]`): its sequence's `(data, len)`, C's to
     /// keep after the call.
     pub const BODY_PARAM_PINNED: u64 = 11;
+    /// A consumed mapping (`sink`): `(data, len)`, its range unregistered
+    /// before the call and its header freed after it; the word is the
+    /// element size in bytes.
+    pub const BODY_PARAM_MAPPING_SINK: u64 = 13;
     /// Or-ed into the form of the first variadic parameter of a call on an
     /// Apple target: Apple arm64 passes variadic arguments on the stack, so
     /// the call fills the integer argument registers the fixed words leave
@@ -2313,6 +2355,9 @@ pub mod plan_probe {
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+    /// Where a mapping result's word keeps the C argument index of its
+    /// length, over the element's bytes.
+    pub const BODY_MAPPING_LENGTH_SHIFT: u32 = 8;
     pub const BODY_RESULT_CWSTR: u64 = 3;
     /// A C string: an `Option` of a `ChunkSeq[u8]` copy, `None` for `NULL`.
     pub const BODY_RESULT_CSTR: u64 = 4;
