@@ -1,0 +1,919 @@
+// The `forge check` success document of a macro run (#6623, slice 3b): the
+// bindings identity and the authority graph of src/forge_frontend/
+// authority.rs (`bind_source`, `derive_inner`), the audit of each expanded
+// function (`check_authority`), and the provenance table, for the programs
+// whose functions are all in the Forge expression grammar. Every function is
+// then pure, the graph holds only call edges, and every requirement set is
+// empty; anything else is declined by the caller.
+use @vesper/front::kinds::{
+    k_arrow, k_colon, k_comma, k_eff, k_fn, k_in, k_inout, k_l_bracket, k_l_paren, k_lower,
+    k_r_bracket, k_r_paren, k_sink, k_upper
+};
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper-std/hash::blake3::{blake3, digest_bytes, digest_hex};
+use self::expand::{NONE, Rows, SigRange, Toks, field, rows_of, sig_range, toks_of};
+use self::render::{Expanded, MAP_GENERATED};
+use self::report::{DEFAULT_PACKAGE, put_canonical_digest, put_hash, put_span};
+
+const AUTHORITY_DOMAIN: Str = "vesper.forge.compiler-authority/1";
+const SOURCE_SCHEMA: Str = "vesper.forge.source/1";
+const PROVENANCE_SCHEMA: Str = "vesper.forge.provenance/1";
+const FUN_SPAN: u64 = 0;
+const FUN_BODY: u64 = 2;
+const FUN_WORDS: u64 = 8;
+// The builtin definitions in item order: `wrapping_add`, `wrapping_mul`,
+// `wrapping_sub`; the graph lists the intrinsics add, sub, mul.
+const BUILTIN_ADD: u64 = 2;
+const BUILTIN_MUL: u64 = 3;
+const BUILTIN_SUB: u64 = 4;
+const PACKAGE_BUILTIN_ID: u64 = 0;
+const PACKAGE_SOURCE_ID: u64 = 1;
+// The deepest type the header parser follows.
+const MAX_TYPE_DEPTH: u64 = 8;
+const PASS_IN: u64 = 0;
+const PASS_INOUT: u64 = 1;
+const PASS_SINK: u64 = 2;
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(NONE)
+}
+
+// ------------------------------------------------------------ the headers
+
+struct Cur {
+    k: u64,
+    bad: bool
+}
+
+fn kind_here(in t: Toks, in range: SigRange, in c: Cur) -> u64 {
+    if c.k >= range.count {
+        return NONE;
+    }
+    field(t.kind, field(t.sig, wrapping_add(range.first, c.k)))
+}
+
+fn token_here(in t: Toks, in range: SigRange, in c: Cur) -> u64 {
+    field(t.sig, wrapping_add(range.first, c.k))
+}
+
+fn take(inout c: Cur, in t: Toks, in range: SigRange, kind: u64) -> bool {
+    if kind_here(in t, in range, in c) != kind {
+        c.bad = true;
+        return false;
+    }
+    c.k = wrapping_add(c.k, 1);
+    true
+}
+
+fn is_name(kind: u64) -> bool {
+    kind == widen_u64(k_lower()) || kind == widen_u64(k_upper())
+}
+
+// The `Type` of one type expression: a name with optional arguments, or a
+// tuple of at least two.
+fn put_type(
+    inout out_: ChunkSeq[u8],
+    inout c: Cur,
+    in t: Toks,
+    in range: SigRange,
+    in src: Slice[u8],
+    depth: u64
+) {
+    if c.bad || depth > MAX_TYPE_DEPTH {
+        c.bad = true;
+        return;
+    }
+    let kind = kind_here(in t, in range, in c);
+    if is_name(kind) {
+        let token = token_here(in t, in range, in c);
+        put(inout out_, in "{\"Named\":[");
+        put_string(inout out_, in src[field(t.start, token)..field(t.end, token)]);
+        put(inout out_, in ",[");
+        c.k = wrapping_add(c.k, 1);
+        if kind_here(in t, in range, in c) == widen_u64(k_l_bracket()) {
+            c.k = wrapping_add(c.k, 1);
+            put_type_list(
+                inout out_,
+                inout c,
+                in t,
+                in range,
+                in src,
+                depth,
+                widen_u64(k_r_bracket())
+            );
+        }
+        put(inout out_, in "]]}");
+        return;
+    }
+    if kind == widen_u64(k_l_paren()) {
+        c.k = wrapping_add(c.k, 1);
+        put(inout out_, in "{\"Tuple\":[");
+        let count = put_type_list(
+            inout out_,
+            inout c,
+            in t,
+            in range,
+            in src,
+            depth,
+            widen_u64(k_r_paren())
+        );
+        if count == 1 {
+            // `(T)` is a group or a one-tuple: not decided here.
+            c.bad = true;
+        }
+        put(inout out_, in "]}");
+        return;
+    }
+    c.bad = true;
+}
+
+// Types separated by commas up to the closing token (consumed); how many.
+fn put_type_list(
+    inout out_: ChunkSeq[u8],
+    inout c: Cur,
+    in t: Toks,
+    in range: SigRange,
+    in src: Slice[u8],
+    depth: u64,
+    close: u64
+) -> u64 {
+    let mut count: u64 = 0;
+    if kind_here(in t, in range, in c) == close {
+        c.k = wrapping_add(c.k, 1);
+        return 0;
+    }
+    loop {
+        if count > 0 {
+            put(inout out_, in ",");
+        }
+        put_type(inout out_, inout c, in t, in range, in src, wrapping_add(depth, 1));
+        if c.bad {
+            return count;
+        }
+        count = wrapping_add(count, 1);
+        let kind = kind_here(in t, in range, in c);
+        if kind == close {
+            c.k = wrapping_add(c.k, 1);
+            return count;
+        }
+        if kind != widen_u64(k_comma()) {
+            c.bad = true;
+            return count;
+        }
+        c.k = wrapping_add(c.k, 1);
+        // A trailing comma is not decided here.
+        if kind_here(in t, in range, in c) == close {
+            c.bad = true;
+            return count;
+        }
+    }
+}
+
+// `FunctionHeader` of function `fi` as its JSON; false when the header is
+// outside the plain shape (generics, projections, labels, attributes).
+fn put_header(
+    inout out_: ChunkSeq[u8],
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    in r: Rows,
+    fi: u64
+) -> bool {
+    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+    let range = sig_range(
+        in t,
+        word(in w, wrapping_add(row, FUN_SPAN)),
+        word(in w, wrapping_add(row, FUN_BODY))
+    );
+    let mut c = Cur { k: 0, bad: false };
+    take(inout c, in t, in range, widen_u64(k_fn()));
+    if c.bad || kind_here(in t, in range, in c) != widen_u64(k_lower()) {
+        return false;
+    }
+    let name = token_here(in t, in range, in c);
+    put(inout out_, in "{\"name\":");
+    put_string(inout out_, in src[field(t.start, name)..field(t.end, name)]);
+    put(inout out_, in ",\"generics\":[],\"params\":[");
+    c.k = wrapping_add(c.k, 1);
+    take(inout c, in t, in range, widen_u64(k_l_paren()));
+    let mut count: u64 = 0;
+    if !c.bad && kind_here(in t, in range, in c) == widen_u64(k_r_paren()) {
+        c.k = wrapping_add(c.k, 1);
+    } else {
+        loop {
+            if c.bad {
+                return false;
+            }
+            if count > 0 {
+                put(inout out_, in ",");
+            }
+            let mut pass: u64 = PASS_IN;
+            let mode = kind_here(in t, in range, in c);
+            if mode == widen_u64(k_in()) {
+                c.k = wrapping_add(c.k, 1);
+            } else if mode == widen_u64(k_inout()) {
+                pass = PASS_INOUT;
+                c.k = wrapping_add(c.k, 1);
+            } else if mode == widen_u64(k_sink()) {
+                pass = PASS_SINK;
+                c.k = wrapping_add(c.k, 1);
+            }
+            if kind_here(in t, in range, in c) != widen_u64(k_lower()) {
+                return false;
+            }
+            let p = token_here(in t, in range, in c);
+            put(inout out_, in "{\"name\":");
+            put_string(inout out_, in src[field(t.start, p)..field(t.end, p)]);
+            if pass == PASS_INOUT {
+                put(inout out_, in ",\"pass\":\"Inout\",\"ty\":");
+            } else if pass == PASS_SINK {
+                put(inout out_, in ",\"pass\":\"Sink\",\"ty\":");
+            } else {
+                put(inout out_, in ",\"pass\":\"In\",\"ty\":");
+            }
+            c.k = wrapping_add(c.k, 1);
+            take(inout c, in t, in range, widen_u64(k_colon()));
+            put_type(inout out_, inout c, in t, in range, in src, 0);
+            put(inout out_, in ",\"projections\":[]}");
+            count = wrapping_add(count, 1);
+            if c.bad {
+                return false;
+            }
+            let next = kind_here(in t, in range, in c);
+            if next == widen_u64(k_r_paren()) {
+                c.k = wrapping_add(c.k, 1);
+                break;
+            }
+            if next != widen_u64(k_comma()) {
+                return false;
+            }
+            c.k = wrapping_add(c.k, 1);
+        }
+    }
+    put(inout out_, in "],\"result\":");
+    if kind_here(in t, in range, in c) == widen_u64(k_arrow()) {
+        c.k = wrapping_add(c.k, 1);
+        put_type(inout out_, inout c, in t, in range, in src, 0);
+    } else {
+        put(inout out_, in "{\"Tuple\":[]}");
+    }
+    put(inout out_, in ",\"effects\":{\"instances\":[");
+    if kind_here(in t, in range, in c) == widen_u64(k_eff()) {
+        c.k = wrapping_add(c.k, 1);
+        take(inout c, in t, in range, widen_u64(k_l_bracket()));
+        let mut n: u64 = 0;
+        loop {
+            if c.bad || !is_name(kind_here(in t, in range, in c)) {
+                return false;
+            }
+            if n > 0 {
+                put(inout out_, in ",");
+            }
+            n = wrapping_add(n, 1);
+            let e = token_here(in t, in range, in c);
+            put(inout out_, in "{\"label\":null,\"name\":");
+            put_string(inout out_, in src[field(t.start, e)..field(t.end, e)]);
+            put(inout out_, in ",\"args\":[");
+            c.k = wrapping_add(c.k, 1);
+            if kind_here(in t, in range, in c) == widen_u64(k_l_bracket()) {
+                c.k = wrapping_add(c.k, 1);
+                put_type_list(
+                    inout out_,
+                    inout c,
+                    in t,
+                    in range,
+                    in src,
+                    0,
+                    widen_u64(k_r_bracket())
+                );
+            }
+            put(inout out_, in "]}");
+            if c.bad {
+                return false;
+            }
+            let next = kind_here(in t, in range, in c);
+            if next == widen_u64(k_r_bracket()) {
+                c.k = wrapping_add(c.k, 1);
+                break;
+            }
+            if next != widen_u64(k_comma()) {
+                return false;
+            }
+            c.k = wrapping_add(c.k, 1);
+        }
+    }
+    put(inout out_, in "],\"tail\":null}}");
+    !c.bad && c.k == range.count
+}
+
+// ------------------------------------------------------------- small JSON
+
+// A digest as a JSON array of its 32 bytes.
+fn put_digest_array(inout out_: ChunkSeq[u8], in data: Slice[u8]) {
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in data), inout raw);
+    put_byte_array(inout out_, in raw.as_slice());
+}
+
+fn put_byte_array(inout out_: ChunkSeq[u8], in bytes: Slice[u8]) {
+    put(inout out_, in "[");
+    for i in 0..bytes.len() {
+        if i > 0 {
+            put(inout out_, in ",");
+        }
+        put_u64(inout out_, widen_u64(bytes.try_get(i).unwrap_or(0)));
+    }
+    put(inout out_, in "]");
+}
+
+fn put_def_id(inout out_: ChunkSeq[u8], package: u64, item: u64) {
+    put(inout out_, in "{\"package\":");
+    put_u64(inout out_, package);
+    put(inout out_, in ",\"item\":");
+    put_u64(inout out_, item);
+    put(inout out_, in "}");
+}
+
+fn put_range(inout out_: ChunkSeq[u8], s: u64, e: u64) {
+    put_span(inout out_, s, e);
+}
+
+fn text_of(in src: Slice[u8], s: u64, e: u64) -> ChunkSeq[u8] {
+    let mut out_: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out_.extend(in src[s..e]);
+    out_
+}
+
+fn put_hex_digest(inout out_: ChunkSeq[u8], in data: Slice[u8]) {
+    let mut hex = String::new();
+    digest_hex(blake3(in data), inout hex);
+    out_.extend(in hex.as_bytes());
+}
+
+// The definition a call or an operation names, as a `DefId`.
+fn put_callee(inout out_: ChunkSeq[u8], in x: Expanded, package: u64, item: u64) {
+    if package == PACKAGE_BUILTIN_ID {
+        put_def_id(inout out_, package, item);
+    } else {
+        put_def_id(inout out_, package, field(x.fn_item, item));
+    }
+}
+
+// ------------------------------------------------------------- the graph
+
+// The functions in name order (their definition numbers ascend with it
+// among the source's definitions): the function numbers.
+fn functions_by_name(in x: Expanded) -> ChunkSeq[u64] {
+    let n = x.fn_item.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        order.push(i);
+    }
+    for i in 1..n {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let a = field(order, wrapping_sub(j, 1));
+            let b = field(order, j);
+            if field(x.fn_item, a) <= field(x.fn_item, b) {
+                break;
+            }
+            order.try_set(wrapping_sub(j, 1), b);
+            order.try_set(j, a);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    order
+}
+
+fn put_node(inout out_: ChunkSeq[u8], package: u64, item: u64) {
+    put(inout out_, in "{\"def\":");
+    put_def_id(inout out_, package, item);
+    put(inout out_, in ",\"direct\":[],\"residual_row\":[],\"edges\":[");
+}
+
+// `graph_version` of the graph of the expanded file.
+fn graph_version(
+    inout out_: ChunkSeq[u8],
+    in x: Expanded,
+    in source: Slice[u8],
+    in expanded: Slice[u8],
+    in identity: Slice[u8],
+    in order: Slice[u64]
+) {
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout json, in "[");
+    put_string(inout json, in AUTHORITY_DOMAIN.as_bytes());
+    put(inout json, in ",");
+    put_string(inout json, in DEFAULT_PACKAGE.as_bytes());
+    put(inout json, in ",");
+    put_byte_array(inout json, in identity);
+    put(inout json, in ",");
+    put_digest_array(inout json, in expanded);
+    put(inout json, in ",[");
+    // The wrapping intrinsics: add, sub, mul.
+    put_node(inout json, PACKAGE_BUILTIN_ID, BUILTIN_ADD);
+    put(inout json, in "]},");
+    put_node(inout json, PACKAGE_BUILTIN_ID, BUILTIN_SUB);
+    put(inout json, in "]},");
+    put_node(inout json, PACKAGE_BUILTIN_ID, BUILTIN_MUL);
+    put(inout json, in "]}");
+    for q in 0..order.len() {
+        let fi = field_of(order, q);
+        put(inout json, in ",");
+        put_node(inout json, PACKAGE_SOURCE_ID, field(x.fn_item, fi));
+        let first = field(x.fn_calls_first, fi);
+        for e in 0..field(x.fn_calls_count, fi) {
+            if e > 0 {
+                put(inout json, in ",");
+            }
+            put(inout json, in "{\"Call\":");
+            put_def_id(
+                inout json,
+                PACKAGE_SOURCE_ID,
+                field(x.fn_item, field(x.calls, wrapping_add(first, e)))
+            );
+            put(inout json, in "}");
+        }
+        put(inout json, in "]}");
+    }
+    put(inout json, in "]]");
+    put(inout out_, in AUTHORITY_DOMAIN);
+    put(inout out_, in ":");
+    put_hex_digest(inout out_, in json.as_slice());
+}
+
+fn field_of(in col: Slice[u64], i: u64) -> u64 {
+    col.try_get(i).unwrap_or(NONE)
+}
+
+// The bindings identity of the original source.
+fn identity_of(
+    inout out_: ChunkSeq[u8],
+    in x: Expanded,
+    in source: Slice[u8],
+    in headers: Slice[u8],
+    in h_s: Slice[u64],
+    in h_e: Slice[u64],
+    in order: Slice[u64]
+) {
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout json, in "[");
+    put_string(inout json, in AUTHORITY_DOMAIN.as_bytes());
+    put(inout json, in ",");
+    put_string(inout json, in DEFAULT_PACKAGE.as_bytes());
+    put(inout json, in ",");
+    put_digest_array(inout json, in source);
+    put(
+        inout json,
+        in ",{\"schema_version\":1,\"packages\":[{\"id\":0,\"name\":\"@vesper/builtin\",\"dependencies\":[]},{\"id\":1,\"name\":"
+    );
+    put_string(inout json, in DEFAULT_PACKAGE.as_bytes());
+    put(inout json, in ",\"dependencies\":[0]}],\"definitions\":[");
+    put(
+        inout json,
+        in "{\"id\":{\"package\":0,\"item\":0},\"path\":\"Fail\",\"kind\":\"Effect\",\"visibility\":\"Public\"},"
+    );
+    put(
+        inout json,
+        in "{\"id\":{\"package\":0,\"item\":1},\"path\":\"Fail::raise\",\"kind\":\"EffectOp\",\"visibility\":\"Public\"},"
+    );
+    put(
+        inout json,
+        in "{\"id\":{\"package\":0,\"item\":2},\"path\":\"wrapping_add\",\"kind\":\"Function\",\"visibility\":\"Public\"},"
+    );
+    put(
+        inout json,
+        in "{\"id\":{\"package\":0,\"item\":3},\"path\":\"wrapping_mul\",\"kind\":\"Function\",\"visibility\":\"Public\"},"
+    );
+    put(
+        inout json,
+        in "{\"id\":{\"package\":0,\"item\":4},\"path\":\"wrapping_sub\",\"kind\":\"Function\",\"visibility\":\"Public\"}"
+    );
+    let total = wrapping_add(x.fn_item.len(), x.mac_item.len());
+    for item in 0..total {
+        put(inout json, in ",{\"id\":");
+        put_def_id(inout json, PACKAGE_SOURCE_ID, item);
+        put(inout json, in ",\"path\":");
+        let mut is_function = false;
+        let mut name_s = NONE;
+        let mut name_e = NONE;
+        let mut found = false;
+        for fi in 0..x.fn_item.len() {
+            if field(x.fn_item, fi) == item {
+                is_function = true;
+                name_s = field(x.fn_name_s, fi);
+                name_e = field(x.fn_name_e, fi);
+                found = true;
+            }
+        }
+        if !found {
+            for di in 0..x.mac_item.len() {
+                if field(x.mac_item, di) == item {
+                    name_s = field(x.mac_name_s, di);
+                    name_e = field(x.mac_name_e, di);
+                }
+            }
+        }
+        put_string(inout json, in source[name_s..name_e]);
+        if is_function {
+            put(inout json, in ",\"kind\":\"Function\",\"visibility\":\"Public\"}");
+        } else {
+            put(inout json, in ",\"kind\":\"Macro\",\"visibility\":\"Public\"}");
+        }
+    }
+    put(inout json, in "]},{");
+    for q in 0..order.len() {
+        let fi = field_of(order, q);
+        if q > 0 {
+            put(inout json, in ",");
+        }
+        put_string(inout json, in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)]);
+        put(inout json, in ":");
+        let hs = field_of(h_s, fi);
+        let he = field_of(h_e, fi);
+        put_byte_array(inout json, in headers[hs..he]);
+    }
+    put(inout json, in "},{},{}]");
+    digest_bytes(blake3(in json.as_slice()), inout out_);
+}
+
+// ------------------------------------------------------------- the audits
+
+fn put_expansion_id(inout out_: ChunkSeq[u8], index: u64) {
+    put(inout out_, in "{\"session\":1,\"index\":");
+    put_u64(inout out_, index);
+    put(inout out_, in "}");
+}
+
+fn put_use(inout out_: ChunkSeq[u8], in x: Expanded, op: u64) {
+    put(inout out_, in "{\"Use\":{\"def\":");
+    put_callee(inout out_, in x, field(x.op_pkg, op), field(x.op_item, op));
+    put(inout out_, in "}}");
+}
+
+// The `AuthorityAudit` of function `fi`, which has invocations.
+fn put_audit(inout out_: ChunkSeq[u8], in x: Expanded, fi: u64, in version: Slice[u8]) {
+    put(inout out_, in "{\"schema_version\":1,\"session\":1,\"graph_version\":");
+    put_string(inout out_, in version);
+    put(inout out_, in ",\"policies\":[");
+    let mut n: u64 = 0;
+    for e in 0..x.ex_fn.len() {
+        if field(x.ex_fn, e) == fi {
+            if n > 0 {
+                put(inout out_, in ",");
+            }
+            n = wrapping_add(n, 1);
+            put(inout out_, in "{\"expansion\":");
+            put_expansion_id(inout out_, e);
+            put(inout out_, in ",\"macro_def\":");
+            put_def_id(inout out_, PACKAGE_SOURCE_ID, field(x.mac_item, field(x.ex_def, e)));
+            put(
+                inout out_,
+                in ",\"macro_policy_version\":1,\"caller\":1,\"caller_ceiling_version\":1}"
+            );
+        }
+    }
+    put(inout out_, in "],\"operations\":[");
+    let mut m: u64 = 0;
+    for op in 0..x.op_fn.len() {
+        if field(x.op_fn, op) == fi && field(x.op_exp_count, op) > 0 {
+            if m > 0 {
+                put(inout out_, in ",");
+            }
+            m = wrapping_add(m, 1);
+            put(inout out_, in "{\"token\":");
+            put_u64(inout out_, field(x.op_token, op));
+            put(inout out_, in ",\"operation\":");
+            put_use(inout out_, in x, op);
+            put(inout out_, in ",\"expansions\":[");
+            let first = field(x.op_exp_first, op);
+            for q in 0..field(x.op_exp_count, op) {
+                if q > 0 {
+                    put(inout out_, in ",");
+                }
+                put_expansion_id(inout out_, field(x.op_exps, wrapping_add(first, q)));
+            }
+            put(inout out_, in "],\"requirements\":[]}");
+        }
+    }
+    put(inout out_, in "],\"source_operations\":[");
+    let mut k: u64 = 0;
+    for op in 0..x.op_fn.len() {
+        if field(x.op_fn, op) == fi && field(x.op_exp_count, op) == 0 {
+            if k > 0 {
+                put(inout out_, in ",");
+            }
+            k = wrapping_add(k, 1);
+            put_use(inout out_, in x, op);
+        }
+    }
+    put(inout out_, in "]}");
+}
+
+// ----------------------------------------------------------- provenance
+
+fn put_record(
+    inout out_: ChunkSeq[u8],
+    in x: Expanded,
+    in source: Slice[u8],
+    in w: Slice[u64],
+    in r: Rows,
+    e: u64
+) {
+    let irow = wrapping_add(r.invs_at, wrapping_mul(e, INV_WORDS));
+    put(inout out_, in "{\"ordinal\":");
+    put_u64(inout out_, e);
+    put(inout out_, in ",\"macro\":");
+    put_string(inout out_, in source[field(x.inv_name_s, e)..field(x.inv_name_e, e)]);
+    put(inout out_, in ",\"invocation\":");
+    put_range(
+        inout out_,
+        word(in w, wrapping_add(irow, INV_SPAN)),
+        word(in w, wrapping_add(irow, wrapping_add(INV_SPAN, 1)))
+    );
+    put(inout out_, in ",\"host_function\":");
+    let host = field(x.ex_fn, e);
+    put_string(inout out_, in source[field(x.fn_name_s, host)..field(x.fn_name_e, host)]);
+    put(inout out_, in ",\"generated\":[");
+    let mut n: u64 = 0;
+    for i in 0..x.m_kind.len() {
+        if field(x.m_kind, i) == MAP_GENERATED && field(x.m_inv, i) == e {
+            if n > 0 {
+                put(inout out_, in ",");
+            }
+            n = wrapping_add(n, 1);
+            put_range(inout out_, field(x.m_es, i), field(x.m_ee, i));
+        }
+    }
+    put(inout out_, in "]}");
+}
+
+const INV_SPAN: u64 = 4;
+const INV_WORDS: u64 = 8;
+
+fn hosts_any(in x: Expanded, fi: u64) -> bool {
+    for e in 0..x.ex_fn.len() {
+        if field(x.ex_fn, e) == fi {
+            return true;
+        }
+    }
+    false
+}
+
+// The digest of a function's provenance record.
+fn put_function_digest(
+    inout out_: ChunkSeq[u8],
+    in x: Expanded,
+    in source: Slice[u8],
+    in w: Slice[u64],
+    in r: Rows,
+    in source_hash: Slice[u8],
+    in expanded_hash: Slice[u8],
+    fi: u64
+) {
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout json, in "{\"source_blake3\":\"");
+    json.extend(in source_hash);
+    put(inout json, in "\",\"expanded_blake3\":\"");
+    json.extend(in expanded_hash);
+    put(inout json, in "\",\"function\":");
+    put_string(inout json, in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)]);
+    if hosts_any(in x, fi) {
+        put(inout json, in ",\"origin\":\"expanded\",\"expansions\":[");
+    } else {
+        put(inout json, in ",\"origin\":\"source\",\"expansions\":[");
+    }
+    let mut n: u64 = 0;
+    for e in 0..x.ex_fn.len() {
+        if field(x.ex_fn, e) == fi {
+            if n > 0 {
+                put(inout json, in ",");
+            }
+            n = wrapping_add(n, 1);
+            put_record(inout json, in x, in source, in w, in r, e);
+        }
+    }
+    put(inout json, in "]}");
+    put_canonical_digest(inout out_, in json.as_slice());
+}
+
+fn put_table(
+    inout out_: ChunkSeq[u8],
+    in x: Expanded,
+    in source: Slice[u8],
+    in w: Slice[u64],
+    in r: Rows,
+    in order: Slice[u64],
+    in source_hash: Slice[u8],
+    in expanded_hash: Slice[u8],
+    in digest: Slice[u8]
+) {
+    put(inout out_, in "{\"schema\":");
+    put_string(inout out_, in PROVENANCE_SCHEMA.as_bytes());
+    put(inout out_, in ",\"package\":");
+    put_string(inout out_, in DEFAULT_PACKAGE.as_bytes());
+    put(inout out_, in ",\"source_blake3\":\"");
+    out_.extend(in source_hash);
+    put(inout out_, in "\",\"expanded_blake3\":\"");
+    out_.extend(in expanded_hash);
+    put(inout out_, in "\",\"expansions\":[");
+    for e in 0..x.ex_fn.len() {
+        if e > 0 {
+            put(inout out_, in ",");
+        }
+        put_record(inout out_, in x, in source, in w, in r, e);
+    }
+    put(inout out_, in "],\"functions\":[");
+    for q in 0..order.len() {
+        let fi = field_of(order, q);
+        if q > 0 {
+            put(inout out_, in ",");
+        }
+        put(inout out_, in "{\"function\":");
+        put_string(inout out_, in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)]);
+        if hosts_any(in x, fi) {
+            put(inout out_, in ",\"origin\":\"expanded\",\"expansions\":[");
+        } else {
+            put(inout out_, in ",\"origin\":\"source\",\"expansions\":[");
+        }
+        let mut n: u64 = 0;
+        for e in 0..x.ex_fn.len() {
+            if field(x.ex_fn, e) == fi {
+                if n > 0 {
+                    put(inout out_, in ",");
+                }
+                n = wrapping_add(n, 1);
+                put_u64(inout out_, e);
+            }
+        }
+        put(inout out_, in "],\"digest\":\"");
+        put_function_digest(
+            inout out_,
+            in x,
+            in source,
+            in w,
+            in r,
+            in source_hash,
+            in expanded_hash,
+            fi
+        );
+        put(inout out_, in "\"}");
+    }
+    put(inout out_, in "],\"digest\":\"");
+    out_.extend(in digest);
+    put(inout out_, in "\"}");
+}
+
+// ----------------------------------------------------------- the document
+
+fn put_map(inout out_: ChunkSeq[u8], in x: Expanded, in source: Slice[u8]) {
+    for i in 0..x.m_kind.len() {
+        if i > 0 {
+            put(inout out_, in ",");
+        }
+        put(inout out_, in "{\"expanded\":");
+        put_range(inout out_, field(x.m_es, i), field(x.m_ee, i));
+        put(inout out_, in ",\"original\":");
+        put_range(inout out_, field(x.m_os, i), field(x.m_oe, i));
+        if field(x.m_kind, i) == MAP_GENERATED {
+            let e = field(x.m_inv, i);
+            put(inout out_, in ",\"kind\":\"generated\",\"macro\":");
+            put_string(inout out_, in source[field(x.inv_name_s, e)..field(x.inv_name_e, e)]);
+            put(inout out_, in "}");
+        } else {
+            put(inout out_, in ",\"kind\":\"source\",\"macro\":null}");
+        }
+    }
+}
+
+// The success line of `forge check` for a macro run, or false when the
+// program is outside what the graph port models.
+pub fn put_macro_success(
+    inout out_: ChunkSeq[u8],
+    in source: Slice[u8],
+    in w: Slice[u64],
+    in x: Expanded
+) -> bool {
+    if !x.graph_ok {
+        return false;
+    }
+    let r = rows_of(in w);
+    let t = toks_of(in w, r, source.len());
+    let expanded = x.text.as_slice();
+    // The headers of the original source's functions.
+    let mut headers: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut h_s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut h_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..r.funs {
+        h_s.push(headers.len());
+        if !put_header(inout headers, in w, in source, in t, in r, fi) {
+            return false;
+        }
+        h_e.push(headers.len());
+    }
+    let order = functions_by_name(in x);
+    let mut identity: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    identity_of(
+        inout identity,
+        in x,
+        in source,
+        in headers.as_slice(),
+        in h_s.as_slice(),
+        in h_e.as_slice(),
+        in order.as_slice()
+    );
+    let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    graph_version(
+        inout version,
+        in x,
+        in source,
+        in expanded,
+        in identity.as_slice(),
+        in order.as_slice()
+    );
+    let mut source_hash: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_hash(inout source_hash, in source);
+    let mut expanded_hash: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_hash(inout expanded_hash, in expanded);
+    let mut unsigned: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_table(
+        inout unsigned,
+        in x,
+        in source,
+        in w,
+        in r,
+        in order.as_slice(),
+        in source_hash.as_slice(),
+        in expanded_hash.as_slice(),
+        in "".as_bytes()
+    );
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_canonical_digest(inout digest, in unsigned.as_slice());
+    put(inout out_, in "{\"schema\":");
+    put_string(inout out_, in SOURCE_SCHEMA.as_bytes());
+    put(inout out_, in ",\"status\":\"expanded_checked\",\"scope\":\"tier1_source\",\"package\":");
+    put_string(inout out_, in DEFAULT_PACKAGE.as_bytes());
+    put(inout out_, in ",\"source_blake3\":\"");
+    out_.extend(in source_hash.as_slice());
+    put(inout out_, in "\",\"expanded_blake3\":\"");
+    out_.extend(in expanded_hash.as_slice());
+    put(inout out_, in "\",\"source_bytes\":");
+    put_u64(inout out_, source.len());
+    put(inout out_, in ",\"expanded_bytes\":");
+    put_u64(inout out_, expanded.len());
+    put(inout out_, in ",\"macro_definitions\":");
+    put_u64(inout out_, r.defs);
+    put(inout out_, in ",\"invocations\":");
+    put_u64(inout out_, r.invs);
+    put(inout out_, in ",\"expanded_source\":");
+    put_string(inout out_, in expanded);
+    put(inout out_, in ",\"source_map\":[");
+    put_map(inout out_, in x, in source);
+    put(inout out_, in "],\"audits\":[");
+    let mut n: u64 = 0;
+    for fi in 0..r.funs {
+        if !hosts_any(in x, fi) {
+            continue;
+        }
+        let mut audit: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_audit(inout audit, in x, fi, in version.as_slice());
+        for e in 0..x.ex_fn.len() {
+            if field(x.ex_fn, e) != fi {
+                continue;
+            }
+            if n > 0 {
+                put(inout out_, in ",");
+            }
+            n = wrapping_add(n, 1);
+            let irow = wrapping_add(r.invs_at, wrapping_mul(e, INV_WORDS));
+            put(inout out_, in "{\"macro\":");
+            put_string(inout out_, in source[field(x.inv_name_s, e)..field(x.inv_name_e, e)]);
+            put(inout out_, in ",\"invocation\":");
+            put_range(
+                inout out_,
+                word(in w, wrapping_add(irow, INV_SPAN)),
+                word(in w, wrapping_add(irow, wrapping_add(INV_SPAN, 1)))
+            );
+            put(inout out_, in ",\"scope\":\"expanded_function\",\"audit\":");
+            out_.extend(in audit.as_slice());
+            put(inout out_, in "}");
+        }
+    }
+    put(inout out_, in "],\"provenance\":");
+    put_table(
+        inout out_,
+        in x,
+        in source,
+        in w,
+        in r,
+        in order.as_slice(),
+        in source_hash.as_slice(),
+        in expanded_hash.as_slice(),
+        in digest.as_slice()
+    );
+    put(inout out_, in "}\n");
+    true
+}

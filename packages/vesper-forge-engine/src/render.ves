@@ -14,7 +14,7 @@ use self::expand::{
 };
 use self::scope::{
     D_FUNCTION, PACKAGE_BUILTIN, PACKAGE_SOURCE, Defs, OP_WORDS, Out, Walk, binder_ok, builtin_defs,
-    bytes_equal, def_add, def_find, def_name, defs_new, emit_node, local_name, out_new,
+    bytes_equal, bytes_less, def_add, def_find, def_name, defs_new, emit_node, local_name, out_new,
     reserved_name, walk_new, walk_node
 };
 use @vesper/front::kinds::{
@@ -75,7 +75,37 @@ pub struct Expanded {
     // The invocations' definition rows and name ranges, in row order (the
     // macro each map segment names).
     pub inv_name_s: ChunkSeq[u64],
-    pub inv_name_e: ChunkSeq[u64]
+    pub inv_name_e: ChunkSeq[u64],
+    // What the authority graph and the audits need. `graph_ok` holds when
+    // every function body of the file is in the grammar and resolved; the
+    // rest is meaningful only then.
+    pub graph_ok: bool,
+    // Each function's name range and its definition number among the
+    // source's definitions (functions and macros in name order).
+    pub fn_name_s: ChunkSeq[u64],
+    pub fn_name_e: ChunkSeq[u64],
+    pub fn_item: ChunkSeq[u64],
+    // Each macro's definition number.
+    pub mac_item: ChunkSeq[u64],
+    pub mac_name_s: ChunkSeq[u64],
+    pub mac_name_e: ChunkSeq[u64],
+    // The source functions each function calls, in evaluation order.
+    pub fn_calls_first: ChunkSeq[u64],
+    pub fn_calls_count: ChunkSeq[u64],
+    pub calls: ChunkSeq[u64],
+    // The operations of the bodies with invocations, in order: the function,
+    // the token, the definition (package and item) and the expansions that
+    // wrote it (`op_exp_count` of them from `op_exp_first`).
+    pub op_fn: ChunkSeq[u64],
+    pub op_token: ChunkSeq[u64],
+    pub op_pkg: ChunkSeq[u64],
+    pub op_item: ChunkSeq[u64],
+    pub op_exp_first: ChunkSeq[u64],
+    pub op_exp_count: ChunkSeq[u64],
+    pub op_exps: ChunkSeq[u64],
+    // Each invocation's (that is, expansion's) macro and host function.
+    pub ex_def: ChunkSeq[u64],
+    pub ex_fn: ChunkSeq[u64]
 }
 
 // The map of a run that expanded nothing: empty, which reads as identity.
@@ -94,7 +124,26 @@ fn failed() -> Expanded {
         m_kind: ChunkSeq::new[u64](),
         m_inv: ChunkSeq::new[u64](),
         inv_name_s: ChunkSeq::new[u64](),
-        inv_name_e: ChunkSeq::new[u64]()
+        inv_name_e: ChunkSeq::new[u64](),
+        graph_ok: false,
+        fn_name_s: ChunkSeq::new[u64](),
+        fn_name_e: ChunkSeq::new[u64](),
+        fn_item: ChunkSeq::new[u64](),
+        mac_item: ChunkSeq::new[u64](),
+        mac_name_s: ChunkSeq::new[u64](),
+        mac_name_e: ChunkSeq::new[u64](),
+        fn_calls_first: ChunkSeq::new[u64](),
+        fn_calls_count: ChunkSeq::new[u64](),
+        calls: ChunkSeq::new[u64](),
+        op_fn: ChunkSeq::new[u64](),
+        op_token: ChunkSeq::new[u64](),
+        op_pkg: ChunkSeq::new[u64](),
+        op_item: ChunkSeq::new[u64](),
+        op_exp_first: ChunkSeq::new[u64](),
+        op_exp_count: ChunkSeq::new[u64](),
+        op_exps: ChunkSeq::new[u64](),
+        ex_def: ChunkSeq::new[u64](),
+        ex_fn: ChunkSeq::new[u64]()
     }
 }
 
@@ -326,12 +375,29 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         inv_name_s.push(word(in w, wrapping_add(row, INV_NAME)));
         inv_name_e.push(word(in w, wrapping_add(row, wrapping_add(INV_NAME, 1))));
     }
+    // The graph data (see `Expanded`).
+    let mut graph_ok = true;
+    let mut g_calls_first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_calls_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_calls: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_op_fn: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_op_token: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_op_pkg: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_op_item: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_op_exp_first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_op_exp_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut g_op_exps: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The expansion of each invocation, numbered across the whole run.
     let mut expansion: u64 = 0;
     for fi in 0..r.funs {
         let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
         let inv_count = word(in w, wrapping_add(row, FUN_INV_COUNT));
         if inv_count == 0 {
+            g_calls_first.push(g_calls.len());
+            if !plain_calls(in w, in src, in t, in r, in defs, fi, inout g_calls) {
+                graph_ok = false;
+            }
+            g_calls_count.push(wrapping_sub(g_calls.len(), field(g_calls_first, fi)));
             continue;
         }
         let first_inv = word(in w, wrapping_add(row, FUN_FIRST_INV));
@@ -485,6 +551,35 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
                 }
             }
         }
+        // The calls to source functions and every operation, for the graph
+        // and the audit.
+        g_calls_first.push(g_calls.len());
+        for q in 0..wk.calls.len() {
+            let callee = field(wk.calls, q);
+            if field(defs.pkg, callee) == PACKAGE_SOURCE {
+                g_calls.push(field(defs.item, callee));
+            }
+        }
+        g_calls_count.push(wrapping_sub(g_calls.len(), field(g_calls_first, fi)));
+        for o in 0..ops {
+            let at = wrapping_mul(o, OP_WORDS);
+            let def = field(wk.ops, wrapping_add(at, 1));
+            g_op_fn.push(fi);
+            g_op_token.push(field(wk.ops, at));
+            g_op_pkg.push(field(defs.pkg, def));
+            g_op_item.push(field(defs.item, def));
+            g_op_exp_first.push(g_op_exps.len());
+            let origins = field(wk.ops, wrapping_add(at, 2));
+            let mut written: u64 = 0;
+            for q in 0..origins {
+                let origin = field(wk.ops, wrapping_add(wrapping_add(at, 3), q));
+                if origin != 0 {
+                    g_op_exps.push(wrapping_sub(origin, 1));
+                    written = wrapping_add(written, 1);
+                }
+            }
+            g_op_exp_count.push(written);
+        }
         let mut rendered = out_new();
         emit_node(inout rendered, in bf, in src, in defs, in tree, root);
         if rendered.failed {
@@ -548,10 +643,72 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
     // Lay the file out.
     let mut x = failed();
     x.ok = true;
+    x.graph_ok = graph_ok;
     for i in 0..r.invs {
         x.inv_name_s.push(field(inv_name_s, i));
         x.inv_name_e.push(field(inv_name_e, i));
+        let irow = wrapping_add(r.invs_at, wrapping_mul(i, INV_WORDS));
+        x.ex_def.push(word(in w, irow));
+        x.ex_fn.push(word(in w, wrapping_add(irow, 1)));
     }
+    // The definition numbers: the source's functions and macros in the byte
+    // order of their names.
+    for fi in 0..r.funs {
+        x.fn_name_s.push(field(fn_name_s, fi));
+        x.fn_name_e.push(field(fn_name_e, fi));
+    }
+    for fi in 0..r.funs {
+        let mut rank: u64 = 0;
+        for fj in 0..r.funs {
+            if bytes_less(
+                in src[field(fn_name_s, fj)..field(fn_name_e, fj)],
+                in src[field(fn_name_s, fi)..field(fn_name_e, fi)]
+            ) {
+                rank = wrapping_add(rank, 1);
+            }
+        }
+        for di in 0..r.defs {
+            let drow = wrapping_add(r.defs_at, wrapping_mul(di, DEF_WORDS));
+            let ds = word(in w, wrapping_add(drow, DEF_NAME));
+            let de = word(in w, wrapping_add(drow, wrapping_add(DEF_NAME, 1)));
+            if bytes_less(in src[ds..de], in src[field(fn_name_s, fi)..field(fn_name_e, fi)]) {
+                rank = wrapping_add(rank, 1);
+            }
+        }
+        x.fn_item.push(rank);
+    }
+    for di in 0..r.defs {
+        let drow = wrapping_add(r.defs_at, wrapping_mul(di, DEF_WORDS));
+        let ds = word(in w, wrapping_add(drow, DEF_NAME));
+        let de = word(in w, wrapping_add(drow, wrapping_add(DEF_NAME, 1)));
+        let mut rank: u64 = 0;
+        for fj in 0..r.funs {
+            if bytes_less(in src[field(fn_name_s, fj)..field(fn_name_e, fj)], in src[ds..de]) {
+                rank = wrapping_add(rank, 1);
+            }
+        }
+        for dj in 0..r.defs {
+            let jrow = wrapping_add(r.defs_at, wrapping_mul(dj, DEF_WORDS));
+            let js = word(in w, wrapping_add(jrow, DEF_NAME));
+            let je = word(in w, wrapping_add(jrow, wrapping_add(DEF_NAME, 1)));
+            if bytes_less(in src[js..je], in src[ds..de]) {
+                rank = wrapping_add(rank, 1);
+            }
+        }
+        x.mac_item.push(rank);
+        x.mac_name_s.push(ds);
+        x.mac_name_e.push(de);
+    }
+    x.fn_calls_first.extend(in g_calls_first.as_slice());
+    x.fn_calls_count.extend(in g_calls_count.as_slice());
+    x.calls.extend(in g_calls.as_slice());
+    x.op_fn.extend(in g_op_fn.as_slice());
+    x.op_token.extend(in g_op_token.as_slice());
+    x.op_pkg.extend(in g_op_pkg.as_slice());
+    x.op_item.extend(in g_op_item.as_slice());
+    x.op_exp_first.extend(in g_op_exp_first.as_slice());
+    x.op_exp_count.extend(in g_op_exp_count.as_slice());
+    x.op_exps.extend(in g_op_exps.as_slice());
     let mut cursor: u64 = 0;
     // Which body (by position) each body edit is, to find its pieces.
     let mut body_at: u64 = 0;
@@ -587,8 +744,8 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
             };
             for q in seg_from..seg_to {
                 let inv = field(b_seg_org, q);
-                let ks = wrapping_add(offset, wrapping_sub(field(b_seg_s, q), from));
-                let ke = wrapping_add(offset, wrapping_sub(field(b_seg_e, q), from));
+                let ks = wrapping_add(offset, field(b_seg_s, q));
+                let ke = wrapping_add(offset, field(b_seg_e, q));
                 if inv == NONE {
                     push_map(
                         inout x,
@@ -784,4 +941,66 @@ fn shadowed(
         }
     }
     false
+}
+
+// The calls to source functions a function without invocations makes, in
+// evaluation order (`calls` gets the callee's function number). False when its
+// body is outside the grammar or does not resolve.
+fn plain_calls(
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    in r: Rows,
+    in defs: Defs,
+    fi: u64,
+    inout calls: ChunkSeq[u64]
+) -> bool {
+    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+    let range = sig_range(
+        in t,
+        word(in w, wrapping_add(row, FUN_BODY)),
+        word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)))
+    );
+    let mut bf = frag_new();
+    for k in 0..range.count {
+        push_source_token(inout bf, in t, in src, field(t.sig, wrapping_add(range.first, k)));
+    }
+    let mut tree = tree_new();
+    let root = parse_all(in bf, in src, inout tree, false);
+    if root == NONE || field(tree.kind, root) != N_BLOCK {
+        return false;
+    }
+    let name_count = word(in w, wrapping_add(row, FUN_NAME_COUNT));
+    let first_name = word(in w, wrapping_add(row, FUN_FIRST_NAME));
+    let mut wk = walk_new();
+    for p in 0..name_count {
+        let nrow = wrapping_add(r.names_at, wrapping_mul(wrapping_add(first_name, p), NAME_WORDS));
+        let token = bf.class.len();
+        frag_push(
+            inout bf,
+            F_IDENT,
+            word(in w, nrow),
+            word(in w, wrapping_add(nrow, 1)),
+            0,
+            widen_u64(k_lower())
+        );
+        if !binder_ok(in bf, in src, token) {
+            return false;
+        }
+        wk.sc_tok.push(token);
+        wk.sc_bid.push(p);
+        wk.sc_org.push(0);
+        wk.b_tok.push(token);
+    }
+    walk_node(inout wk, in bf, in src, in defs, inout tree, root);
+    if wk.failed {
+        return false;
+    }
+    for q in 0..wk.calls.len() {
+        let callee = field(wk.calls, q);
+        if field(defs.pkg, callee) == PACKAGE_SOURCE {
+            calls.push(field(defs.item, callee));
+        }
+    }
+    true
 }
