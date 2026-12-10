@@ -2307,10 +2307,12 @@ const THREADED_MEMORY: (&str, &str) = ("env", "memory");
 fn run_threaded(core: &[u8]) -> (String, usize) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use wasmtime::{Config, Engine, Linker, MemoryType, Module, SharedMemory, Store, Val};
+    use wasmtime::{Config, Engine, Linker, Module, SharedMemory, Store, Val};
     let mut config = Config::new();
     config.wasm_threads(true);
     config.shared_memory(true);
+    config.wasm_memory64(true);
+    config.memory_reservation(THREADED_RESERVATION_BYTES);
     let engine = Engine::new(&config).expect("engine");
     let module = Module::new(&engine, core).expect("the threaded module validates");
     let import = module
@@ -2321,12 +2323,7 @@ fn run_threaded(core: &[u8]) -> (String, usize) {
         panic!("env.memory is not a memory");
     };
     assert!(ty.is_shared(), "the memory import is not shared");
-    let memory = SharedMemory::new(
-        &engine,
-        MemoryType::shared(ty.minimum() as u32, ty.maximum().expect("a maximum") as u32)
-            .expect("shared memory type"),
-    )
-    .expect("shared memory");
+    let memory = SharedMemory::new(&engine, ty).expect("shared memory");
     let mut linker = Linker::<()>::new(&engine);
     linker
         .define(
@@ -2402,16 +2399,19 @@ fn run_threaded(core: &[u8]) -> (String, usize) {
 
 /// The port's core module for `source` with `threads` workers.
 fn threaded_core(source: &str, threads: u64) -> Vec<u8> {
+    threaded_core_with(source, threads, &WasmOptions::default())
+}
+
+/// The port's core module for `source` with `threads` workers under `options`.
+fn threaded_core_with(source: &str, threads: u64, options: &WasmOptions) -> Vec<u8> {
     let port = package().entry("wasm_backend_compile", false);
     let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = vesper::check::check(&parsed.module);
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    let options = WasmOptions::default();
-    let program = backend_program(&checked.world, &options).expect("program");
-    let input =
-        wasm_words::wasm_input_threaded(&checked.world, &program, "main", &options, threads)
-            .expect("input");
+    let program = backend_program(&checked.world, options).expect("program");
+    let input = wasm_words::wasm_input_threaded(&checked.world, &program, "main", options, threads)
+        .expect("input");
     match outcome(&port.words(&input)) {
         Outcome::Module { core, .. } => core,
         result => panic!("port refused {source}: {result:?}"),
@@ -2487,4 +2487,53 @@ fn threaded_modules_with_static_data_validate_and_run() {
         "wasm vs evaluator"
     );
     assert_eq!(workers, 0, "no parallel_for, so no thread starts");
+}
+
+/// The memory a wide threaded module may reserve in the test host, in bytes:
+/// room for `WIDE_THREADED_PAGES` 64 KiB pages.
+const THREADED_RESERVATION_BYTES: u64 = 8 << 30;
+
+/// The first page limit past 32-bit addressing: the heap is memory64, the
+/// canonical ABI window a separate 32-bit memory.
+const WIDE_THREADED_PAGES: u32 = 65_537;
+
+/// Wide (memory64) heap and threads together: the shared heap is 64-bit, each
+/// instance has its own window, and every worker has a window slice of its own.
+fn wide_threaded_options() -> WasmOptions {
+    WasmOptions {
+        max_memory_pages: WIDE_THREADED_PAGES,
+        ..WasmOptions::default()
+    }
+}
+
+#[test]
+fn wide_threaded_modules_export_the_worker_entry() {
+    let core = threaded_core_with(THREADED_POOL_SOURCE, 3, &wide_threaded_options());
+    let names = core_export_names(&core);
+    assert!(names.iter().any(|n| n == "wasi_thread_start"), "{names:?}");
+}
+
+#[test]
+fn wide_threaded_static_data_and_atomics_run_like_the_evaluator() {
+    for source in [THREADED_DATA_SOURCE, THREADED_ATOMICS_SOURCE] {
+        let core = threaded_core_with(source, 2, &wide_threaded_options());
+        let (got, workers) = run_threaded(&core);
+        assert_eq!(got, evaluator_number(source), "wasm vs evaluator");
+        assert_eq!(workers, 0, "no parallel_for, so no thread starts");
+    }
+}
+
+#[test]
+fn wide_threaded_parallel_for_runs_like_the_evaluator() {
+    const WORKERS: u64 = 3;
+    let core = threaded_core_with(THREADED_POOL_SOURCE, WORKERS, &wide_threaded_options());
+    for run in 0..THREADED_POOL_RUNS {
+        let (got, workers) = run_threaded(&core);
+        assert_eq!(
+            got,
+            evaluator_number(THREADED_POOL_SOURCE),
+            "run {run}: wasm vs evaluator"
+        );
+        assert_eq!(workers as u64, WORKERS, "run {run}: one pool, started once");
+    }
 }

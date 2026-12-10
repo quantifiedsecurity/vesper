@@ -170,8 +170,6 @@ def _stage2_threaded_builder(ctx):
     # shared memory and `vesper:cranelift/vcl`, which crates/vesper-stage2-runner
     # runs and serves natively, so nothing plugs the Cranelift component in.
     package = ctx.attr.package[VesperPackageInfo]
-    if ctx.attr.heap_pages > STAGE2_DEFAULT_HEAP_PAGES:
-        fail("a threaded builder has a 32-bit shared memory: heap_pages is at most %d" % STAGE2_DEFAULT_HEAP_PAGES)
     path = _package_path(package)
     _stage2_run(
         ctx,
@@ -250,8 +248,8 @@ stage2_port_builder = rule(
             doc = "Worker threads beside the main one: builds a threaded core module " +
                   "(VESPER_STAGE2_THREADS) for crates/vesper-stage2-runner instead of a " +
                   "component composed with the Cranelift component, so `out` is that " +
-                  "module and `precompiled` is unused. Its memory is a 32-bit shared one: " +
-                  "heap_pages stays at most 65536 (#6984). 0 builds the component.",
+                  "module and `precompiled` is unused. A heap above 65536 pages is a shared 64-bit one, with a " +
+                  "32-bit window per thread for the canonical ABI (#6991). 0 builds the component.",
         ),
         "out": attr.output(mandatory = True, doc = "The composed component (`//:vesper-port-builder.wasm`)."),
         "precompiled": attr.output(doc = "The composed component precompiled for the execution platform."),

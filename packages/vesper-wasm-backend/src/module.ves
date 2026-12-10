@@ -4,8 +4,8 @@
 // byte as wasm-encoder writes them.
 
 use self::enc::{
-    ABI_MEMORY, Code, ValTy, append, code_new, function_bytes, put_bytes, put_valtype, sleb, uleb,
-    uleb_size, vt
+    ABI_MEMORY, Code, ValTy, append, code_for, code_new, function_bytes, put_bytes, put_valtype,
+    sleb, uleb, uleb_size, vt
 };
 use self::err::{WErr, werr};
 
@@ -478,6 +478,11 @@ impl Builder {
         0
     }
 
+    // The workers of a threaded module beside its main thread (0 otherwise).
+    pub fn worker_count(in self) -> u64 {
+        self.workers
+    }
+
     // The address of the first worker slab.
     pub fn slab_base(in self, max_pages: u64) -> u64 {
         wrapping_add(self.data_end(), self.cell_stack_bytes(max_pages))
@@ -496,9 +501,9 @@ impl Builder {
     // The start function of a threaded module (see `finish`): the first
     // instance to run it copies each passive data segment to its address and
     // publishes `INIT_READY`; the others wait until it has.
-    fn init_function(in self) -> ChunkSeq[u8] {
-        let mut code = code_new();
-        code.i32_const(CTL_INIT_STATE);
+    fn init_function(in self, wide: bool) -> ChunkSeq[u8] {
+        let mut code = code_for(wide);
+        code.addr_const(wrapping_u64(CTL_INIT_STATE));
         code.i32_const(INIT_UNSET);
         code.i32_const(INIT_RUNNING);
         code.atomic(ATOMIC_I32_CMPXCHG, ALIGN_WORD32, 0);
@@ -509,35 +514,32 @@ impl Builder {
         } else {
             self.gap_at
         };
-        code.i32_const(wrapping_i64(self.data_start));
+        code.addr_const(self.data_start);
         code.i32_const(0);
         code.i32_const(wrapping_i64(first_len));
         code.memory_init(0);
         if self.gap != 0 {
-            code.i32_const(wrapping_i64(wrapping_add(
-                wrapping_add(self.data_start, self.gap_at),
-                self.gap
-            )));
-            code.i32_const(wrapping_i64(first_len));
+            code.addr_const(wrapping_add(wrapping_add(self.data_start, self.gap_at), self.gap));
+            code.i32_const(0);
             code.i32_const(wrapping_i64(wrapping_sub(self.data.len(), first_len)));
             code.memory_init(1);
         }
-        code.i32_const(CTL_INIT_STATE);
+        code.addr_const(wrapping_u64(CTL_INIT_STATE));
         code.i32_const(INIT_READY);
         code.atomic(ATOMIC_I32_STORE, ALIGN_WORD32, 0);
-        code.i32_const(CTL_INIT_STATE);
+        code.addr_const(wrapping_u64(CTL_INIT_STATE));
         code.i32_const(WAIT_FOREVER);
         code.atomic(ATOMIC_NOTIFY, ALIGN_WORD32, 0);
         code.op(OP_DROP);
         code.op(OP_ELSE);
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
-        code.i32_const(CTL_INIT_STATE);
+        code.addr_const(wrapping_u64(CTL_INIT_STATE));
         code.atomic(ATOMIC_I32_LOAD, ALIGN_WORD32, 0);
         code.i32_const(INIT_READY);
         code.op(OP_I32_EQ);
         code.br_if(1);
-        code.i32_const(CTL_INIT_STATE);
+        code.addr_const(wrapping_u64(CTL_INIT_STATE));
         code.i32_const(INIT_RUNNING);
         code.i64_const(WAIT_FOREVER);
         code.atomic(ATOMIC_WAIT32, ALIGN_WORD32, 0);
@@ -708,7 +710,13 @@ impl Builder {
                 put_bytes(inout body, in THREADED_MEMORY_MODULE.as_bytes());
                 put_bytes(inout body, in THREADED_MEMORY_NAME.as_bytes());
                 body.push(IMPORT_MEMORY);
-                body.push(LIMITS_SHARED_WITH_MAX);
+                body.push(
+                    if wide {
+                        LIMITS_SHARED_WITH_MAX | LIMITS_MEMORY64
+                    } else {
+                        LIMITS_SHARED_WITH_MAX
+                    }
+                );
                 uleb(inout body, self.min_pages(max_pages));
                 uleb(inout body, max_pages);
             }
@@ -746,8 +754,11 @@ impl Builder {
         }
         body.clear();
         if self.is_threaded() {
-            // The memory is imported; the table above is the last section
-            // before it.
+            // The heap is imported; on a wide heap only the canonical ABI's
+            // window is a memory of the module's own (one per instance).
+            if wide {
+                uleb(inout body, 1);
+            }
         } else if wide {
             uleb(inout body, WIDE_MEMORIES);
             body.push(LIMITS_WITH_MAX | LIMITS_MEMORY64);
@@ -762,16 +773,20 @@ impl Builder {
         if wide {
             // Memory 1 mirrors the static data up to the end of the gap,
             // the window the host calls see (`host.ves`).
-            let window_end = wrapping_add(wrapping_add(DATA_START, self.gap_at), self.gap);
+            let window_end = wrapping_add(wrapping_add(self.data_start, self.gap_at), self.gap);
             let mut abi_pages = wrapping_add(window_end, wrapping_sub(PAGE_BYTES, 1)) / PAGE_BYTES;
             if abi_pages == 0 {
                 abi_pages = 1;
+            }
+            // The window is a 32-bit memory.
+            if abi_pages > WASM32_MAX_PAGES {
+                Fail::raise(werr(K_INVALID, 0, 4));
             }
             body.push(LIMITS_WITH_MAX);
             uleb(inout body, abi_pages);
             uleb(inout body, abi_pages);
         }
-        if !self.is_threaded() {
+        if !self.is_threaded() || wide {
             section(inout r#out, S_MEMORY, in body);
         }
         if self.tags.len() != 0 {
@@ -907,7 +922,7 @@ impl Builder {
         // Only row metadata is needed to size the section. Walk it again
         // to stream each encoded function directly into the final module.
         let init_body = if starts {
-            self.init_function()
+            self.init_function(wide)
         } else {
             ChunkSeq::new[u8]()
         };

@@ -435,6 +435,13 @@ pub struct Host {
     abi_top: u32,
     abi_base: u64,
     abi_end: u64,
+    // A threaded wide heap gives every thread its own window, so these three
+    // per-instance globals hold what is a constant elsewhere: the first mirrored
+    // address, the address `abi_reset_code` returns to and the window's end
+    // (all NONE32 when the module is not threaded).
+    abi_lo_global: u32,
+    abi_base_global: u32,
+    abi_end_global: u32,
 }
 
 // The most one `descriptor.read` or `descriptor.write` call moves. The
@@ -465,6 +472,11 @@ const ABI_WINDOW_BYTES: u64 = 1073741824;
 const DATA_START: u64 = 16;
 const ABI_ALIGN_BYTES: i64 = 8;
 const ABI_ALIGN_MASK: i64 = 7;
+// A threaded wide heap's workers each get a window of their own after the main
+// thread's (`abi_window`): staged slices and results only, 64 MiB each.
+pub const WORKER_ABI_WINDOW_BYTES: u64 = 67108864;
+// `module::THREADED_DATA_START`: where a threaded module's static data starts.
+const THREADED_DATA_START: u64 = 4096;
 
 // On a wide heap, reserve the window after the host's static areas: it and
 // they are what memory 1 mirrors around a host call.
@@ -472,9 +484,23 @@ fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
     if !wide {
         return;
     }
-    host.abi_base = builder.reserve_gap(ABI_WINDOW_BYTES);
+    let workers = builder.worker_count();
+    host.abi_base = builder.reserve_gap(wrapping_add(
+        ABI_WINDOW_BYTES,
+        wrapping_mul(workers, WORKER_ABI_WINDOW_BYTES)
+    ));
     host.abi_end = wrapping_add(host.abi_base, ABI_WINDOW_BYTES);
     host.abi_top = builder.global(wrapping_i64(host.abi_base));
+    if workers != 0 {
+        host.abi_lo_global = builder.global(wrapping_i64(THREADED_DATA_START));
+        host.abi_base_global = builder.global(wrapping_i64(host.abi_base));
+        host.abi_end_global = builder.global(wrapping_i64(host.abi_end));
+    }
+}
+
+// Whether the windows are per thread (`abi_lo_global` and its two).
+pub fn abi_per_thread(in host: Host) -> bool {
+    host.abi_lo_global != NONE32
 }
 
 pub fn abi_wide(in host: Host) -> bool {
@@ -531,6 +557,9 @@ pub fn host_none() -> Host {
         abi_top: NONE32,
         abi_base: 0,
         abi_end: 0,
+        abi_lo_global: NONE32,
+        abi_base_global: NONE32,
+        abi_end_global: NONE32,
     }
 }
 
@@ -989,30 +1018,54 @@ pub fn active(in host: Host) -> bool {
 pub fn abi_call(inout code: Code, in host: Host, func: u32, saved: u32) {
     code.global_get(host.abi_top);
     code.set(saved);
-    code.i32_const(wrapping_i64(DATA_START));
-    code.u64_const(DATA_START);
+    window_lo32(inout code, in host);
+    window_lo(inout code, in host);
     window_span(inout code, in host);
     code.memory_copy_between(ABI_MEMORY, HEAP_MEMORY);
     code.call(func);
-    code.u64_const(DATA_START);
-    code.i32_const(wrapping_i64(DATA_START));
+    window_lo(inout code, in host);
+    window_lo32(inout code, in host);
     window_span(inout code, in host);
     code.memory_copy_between(HEAP_MEMORY, ABI_MEMORY);
     code.get(saved);
     code.global_set(host.abi_top);
 }
 
+// The first mirrored address as an `i64`: `DATA_START`, or in a threaded module
+// the instance's own (`abi_lo_global`).
+fn window_lo(inout code: Code, in host: Host) {
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_lo_global);
+    } else {
+        code.u64_const(DATA_START);
+    }
+}
+
+// The same address as the `i32` the canonical ABI's memory takes.
+fn window_lo32(inout code: Code, in host: Host) {
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_lo_global);
+        code.op(OP_I32_WRAP_I64);
+    } else {
+        code.i32_const(wrapping_i64(DATA_START));
+    }
+}
+
 // The mirrored span's length, as `memory.copy` between the two memories
 // takes it (`i32`).
 fn window_span(inout code: Code, in host: Host) {
     code.global_get(host.abi_top);
-    code.u64_const(DATA_START);
+    window_lo(inout code, in host);
     code.op(OP_I64_SUB);
     code.op(OP_I32_WRAP_I64);
 }
 
 pub fn abi_reset_code(inout code: Code, in host: Host) {
-    code.u64_const(host.abi_base);
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_base_global);
+    } else {
+        code.u64_const(host.abi_base);
+    }
     code.global_set(host.abi_top);
 }
 
@@ -1029,7 +1082,11 @@ pub fn abi_stage(inout code: Code, in host: Host, src: u32, n: u32, dst: u32) {
     code.op(OP_I64_ADD);
     code.global_set(host.abi_top);
     code.global_get(host.abi_top);
-    code.u64_const(host.abi_end);
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_end_global);
+    } else {
+        code.u64_const(host.abi_end);
+    }
     code.op(OP_I64_GT_U);
     code.open(OP_IF);
     code.op(OP_UNREACHABLE);

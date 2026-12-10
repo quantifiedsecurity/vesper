@@ -35,6 +35,7 @@ use self::enc::{
 };
 use self::err::{WErr};
 use self::lower::{L, body_n, i64s};
+use self::host::{WORKER_ABI_WINDOW_BYTES, abi_per_thread};
 use self::module::{Builder, WORKER_SLAB_BYTES};
 
 // Consts do not cross modules here: src/enc.ves, src/module.ves.
@@ -178,9 +179,9 @@ impl L {
         let alloc_body = body_n(2, in self.alloc_limited());
         let pool_body = body_n(3, in self.pool_code(workers));
         let drain_body = body_n(2, in self.drain_code());
-        let worker_body = body_n(3, in self.worker_code());
+        let worker_body = body_n(4, in self.worker_code());
         let stop = self.stop_fn();
-        let stop_body = body_n(0, in stop_code());
+        let stop_body = body_n(0, in stop_code(self.heap_wide()));
         self.builder.define(alloc, in alloc_body);
         self.builder.define(pool, in pool_body);
         self.builder.define(drain, in drain_body);
@@ -193,7 +194,7 @@ impl L {
     // `__alloc` of tables.ves with a check against the instance's heap
     // limit: a worker's heap ends with its slab.
     fn alloc_limited(in self) -> Code {
-        let mut code = code_for(false);
+        let mut code = code_for(self.heap_wide());
         code.global_get(self.heap);
         code.tee(1);
         code.get(0);
@@ -210,14 +211,14 @@ impl L {
         code.op(OP_UNREACHABLE);
         code.op(OP_END);
         code.memory_size();
-        code.op(OP_I64_EXTEND_I32_U);
+        pages_i64(inout code);
         code.i64_const(PAGE_SHIFT);
         code.op(OP_I64_SHL);
         code.op(OP_I64_GT_U);
         code.open(OP_IF);
         code.get(2);
         code.memory_size();
-        code.op(OP_I64_EXTEND_I32_U);
+        pages_i64(inout code);
         code.i64_const(PAGE_SHIFT);
         code.op(OP_I64_SHL);
         code.op(OP_I64_SUB);
@@ -227,8 +228,7 @@ impl L {
         code.op(OP_I64_SHR_U);
         code.addr();
         code.memory_grow();
-        code.i32_const(-1);
-        code.op(OP_I32_EQ);
+        grow_failed(inout code);
         code.open(OP_IF);
         code.op(OP_UNREACHABLE);
         code.op(OP_END);
@@ -243,11 +243,11 @@ impl L {
     // The call of the body's callable block `c` with `(c, data, i)`.
     fn call_body(in self, inout code: Code, callable: u32, data_at: i64, index: u32) {
         code.get(callable);
-        code.i32_const(data_at);
+        code.addr_const(wrapping_u64(data_at));
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
         code.get(index);
         code.get(callable);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
         code.op(OP_I32_WRAP_I64);
     }
@@ -256,18 +256,18 @@ impl L {
     // Locals: 0 the iteration, 1 the callable block.
     fn drain_code(inout self) -> Code {
         let ty = self.indirect_type(2);
-        let mut code = code_for(false);
+        let mut code = code_for(self.heap_wide());
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
-        code.i32_const(CTL_NEXT_IDX);
+        code.addr_const(wrapping_u64(CTL_NEXT_IDX));
         code.i64_const(1);
         code.atomic(AT_I64_RMW_ADD, ALIGN_64, 0);
         code.tee(0);
-        code.i32_const(CTL_JOB_TOTAL_N);
+        code.addr_const(wrapping_u64(CTL_JOB_TOTAL_N));
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
         code.op(OP_I64_GE_U);
         code.br_if(1);
-        code.i32_const(CTL_JOB_CALLABLE);
+        code.addr_const(wrapping_u64(CTL_JOB_CALLABLE));
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
         code.set(1);
         self.call_body(inout code, 1, CTL_JOB_DATA, 0);
@@ -284,7 +284,7 @@ impl L {
     // counter, 5 the active workers last seen.
     fn pool_code(inout self, workers: u64) -> Code {
         let ty = self.indirect_type(2);
-        let mut code = code_for(false);
+        let mut code = code_for(self.heap_wide());
         // A job inside a job, or one iteration: run in place.
         code.get(2);
         code.i64_const(MIN_PARALLEL_ITERATIONS);
@@ -304,7 +304,7 @@ impl L {
         code.get(1);
         code.get(3);
         code.get(0);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
         code.op(OP_I32_WRAP_I64);
         code.call_indirect(ty);
@@ -320,7 +320,7 @@ impl L {
         code.op(OP_RETURN);
         code.op(OP_END);
         // The first job spawns the workers, which take arguments 1..=workers.
-        code.i32_const(CTL_POOL_STARTED);
+        code.addr_const(wrapping_u64(CTL_POOL_STARTED));
         code.i32_const(0);
         code.i32_const(1);
         code.atomic(AT_I32_RMW_CMPXCHG, ALIGN_32, 0);
@@ -351,26 +351,26 @@ impl L {
         code.op(OP_END);
         code.op(OP_END);
         // Publish the job, wake the workers, take iterations, wait for them.
-        code.i32_const(CTL_JOB_CALLABLE);
+        code.addr_const(wrapping_u64(CTL_JOB_CALLABLE));
         code.get(0);
         code.mem(OP_I64_STORE, ALIGN_64, 0);
-        code.i32_const(CTL_JOB_DATA);
+        code.addr_const(wrapping_u64(CTL_JOB_DATA));
         code.get(1);
         code.mem(OP_I64_STORE, ALIGN_64, 0);
-        code.i32_const(CTL_JOB_TOTAL_N);
+        code.addr_const(wrapping_u64(CTL_JOB_TOTAL_N));
         code.get(2);
         code.atomic(AT_I64_STORE, ALIGN_64, 0);
-        code.i32_const(CTL_NEXT_IDX);
+        code.addr_const(wrapping_u64(CTL_NEXT_IDX));
         code.i64_const(0);
         code.atomic(AT_I64_STORE, ALIGN_64, 0);
-        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS));
         code.i32_const(wrapping_i64(workers));
         code.atomic(AT_I32_STORE, ALIGN_32, 0);
-        code.i32_const(CTL_EPOCH);
+        code.addr_const(wrapping_u64(CTL_EPOCH));
         code.i32_const(1);
         code.atomic(AT_I32_RMW_ADD, ALIGN_32, 0);
         code.op(OP_DROP);
-        code.i32_const(CTL_EPOCH);
+        code.addr_const(wrapping_u64(CTL_EPOCH));
         code.i32_const(NOTIFY_ALL);
         code.atomic(AT_NOTIFY, ALIGN_32, 0);
         code.op(OP_DROP);
@@ -381,18 +381,18 @@ impl L {
         code.global_set(self.in_job_global());
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
-        code.i32_const(CTL_TRAP_FLAG);
+        code.addr_const(wrapping_u64(CTL_TRAP_FLAG));
         code.atomic(AT_I32_LOAD, ALIGN_32, 0);
         code.open(OP_IF);
         code.op(OP_UNREACHABLE);
         code.op(OP_END);
-        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS));
         code.atomic(AT_I32_LOAD, ALIGN_32, 0);
         code.op(OP_I64_EXTEND_I32_U);
         code.tee(5);
         code.op(OP_I64_EQZ);
         code.br_if(1);
-        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS));
         code.get(5);
         code.op(OP_I32_WRAP_I64);
         code.i64_const(WAIT_FOREVER);
@@ -406,11 +406,35 @@ impl L {
         code
     }
 
+    // On a wide heap each worker has a window for host calls of its own
+    // (`host::abi_window`): worker `arg` takes the `arg - 1`th after the main
+    // thread's. Local 5 is its base.
+    fn worker_window(in self, inout code: Code) {
+        code.get(1);
+        code.op(OP_I64_EXTEND_I32_U);
+        code.i64_const(1);
+        code.op(OP_I64_SUB);
+        code.u64_const(WORKER_ABI_WINDOW_BYTES);
+        code.op(OP_I64_MUL);
+        code.u64_const(self.host.abi_end);
+        code.op(OP_I64_ADD);
+        code.tee(5);
+        code.global_set(self.host.abi_base_global);
+        code.get(5);
+        code.global_set(self.host.abi_lo_global);
+        code.get(5);
+        code.global_set(self.host.abi_top);
+        code.get(5);
+        code.u64_const(WORKER_ABI_WINDOW_BYTES);
+        code.op(OP_I64_ADD);
+        code.global_set(self.host.abi_end_global);
+    }
+
     // `wasi_thread_start(tid, arg)`: the worker `arg` (1-based) takes slab
     // `arg - 1` and serves jobs for ever. Locals: 2 the epoch it served last,
     // 3 the epoch it read, 4 its slab.
     fn worker_code(inout self) -> Code {
-        let mut code = code_for(false);
+        let mut code = code_for(self.heap_wide());
         code.get(1);
         code.op(OP_I64_EXTEND_I32_U);
         code.i64_const(1);
@@ -432,19 +456,22 @@ impl L {
         code.u64_const(WORKER_SLAB_BYTES);
         code.op(OP_I64_ADD);
         code.global_set(self.heap_limit_global());
+        if abi_per_thread(in self.host) {
+            self.worker_window(inout code);
+        }
         code.i64_const(1);
         code.global_set(self.in_job_global());
         code.i64_const(0);
         code.set(2);
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
-        code.i32_const(CTL_EPOCH);
+        code.addr_const(wrapping_u64(CTL_EPOCH));
         code.get(2);
         code.op(OP_I32_WRAP_I64);
         code.i64_const(WAIT_FOREVER);
         code.atomic(AT_WAIT32, ALIGN_32, 0);
         code.op(OP_DROP);
-        code.i32_const(CTL_EPOCH);
+        code.addr_const(wrapping_u64(CTL_EPOCH));
         code.atomic(AT_I32_LOAD, ALIGN_32, 0);
         code.op(OP_I64_EXTEND_I32_U);
         code.tee(3);
@@ -453,13 +480,13 @@ impl L {
         code.br_if(0);
         code.get(3);
         code.set(2);
-        code.i32_const(CTL_STOP);
+        code.addr_const(wrapping_u64(CTL_STOP));
         code.atomic(AT_I32_LOAD, ALIGN_32, 0);
         code.open(OP_IF);
         code.op(OP_RETURN);
         code.op(OP_END);
         code.call(self.drain_fn());
-        code.i32_const(CTL_ACTIVE_WORKERS);
+        code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS));
         code.i32_const(1);
         code.atomic(AT_I32_RMW_SUB, ALIGN_32, 0);
         code.i32_const(1);
@@ -499,19 +526,38 @@ impl L {
 }
 
 fn at_notify_all(inout code: Code, addr: i64) {
-    code.i32_const(addr);
+    code.addr_const(wrapping_u64(addr));
     code.i32_const(NOTIFY_ALL);
     code.atomic(AT_NOTIFY, ALIGN_32, 0);
     code.op(OP_DROP);
 }
 
+// `memory.size` and `memory.grow` count pages in an `i64` on a wide heap and an
+// `i32` otherwise: the count as an `i64`.
+fn pages_i64(inout code: Code) {
+    if !code.is_wide() {
+        code.op(OP_I64_EXTEND_I32_U);
+    }
+}
+
+// Whether `memory.grow` failed (it gave -1).
+fn grow_failed(inout code: Code) {
+    if code.is_wide() {
+        code.i64_const(-1);
+        code.op(OP_I64_EQ);
+    } else {
+        code.i32_const(-1);
+        code.op(OP_I32_EQ);
+    }
+}
+
 // `vesper_pool_stop()`: the workers wake, see the stop word and return.
-fn stop_code() -> Code {
-    let mut code = code_for(false);
-    code.i32_const(CTL_STOP);
+fn stop_code(wide: bool) -> Code {
+    let mut code = code_for(wide);
+    code.addr_const(wrapping_u64(CTL_STOP));
     code.i32_const(1);
     code.atomic(AT_I32_STORE, ALIGN_32, 0);
-    code.i32_const(CTL_EPOCH);
+    code.addr_const(wrapping_u64(CTL_EPOCH));
     code.i32_const(1);
     code.atomic(AT_I32_RMW_ADD, ALIGN_32, 0);
     code.op(OP_DROP);
