@@ -531,6 +531,29 @@ fn source_slices_only_for_packed_elements() {
     assert_eq!(e.kind, FfiErrorKind::SliceArgument, "{e}");
 }
 
+/// A handle may share its name with a builtin trait: a source `impl Hash`
+/// still gets the builtin trait, and the slice argument still has its type
+/// (#6924).
+#[test]
+fn handle_named_like_a_builtin_trait_keeps_its_slice_types() {
+    let vsys = format!(
+        "sys library Mix (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"mix\", artifact = \"blake3:{ZERO}\") {{
+            linear extern type Hash;
+            fn mix_new() -> ForeignVal[Option[Hash]];
+            fn mix_digest(in h: Hash, nocapture inout out: CSlice[u8]) -> ForeignVal[u32];
+            fn mix_free(sink h: Hash);
+        }}"
+    );
+    let mut imports = Imports::new();
+    imports.add(&vsys, Handler::Direct).unwrap();
+    let source = "struct Digest { a: u64 }
+        impl Hash for Digest {}
+        fn digest_hash(in d: Digest) -> u64 { Hash::hash(d) }
+        fn fill(in h: Hash, inout buf: Slice[u8]) -> u32 eff [Ffi[Mix]] { Mix::mix_digest(in h, inout buf) }";
+    let checked = ffi_lowering::check_source(source, &imports).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(checked.calls()[0].slice_lengths, vec![usize::MAX]);
+}
+
 // ---------------------------------------------------------------------------
 // Objects: linked with a C library and a C host (Linux x86-64).
 

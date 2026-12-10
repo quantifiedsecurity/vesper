@@ -1303,8 +1303,13 @@ impl Frontend {
     fn collect_local(&mut self) {
         let module = self.module.clone();
         let mut names: BTreeMap<String, &'static str> = BTreeMap::new();
-        for n in self.base_world.adts.keys() {
-            names.insert(n.clone(), "type");
+        for (n, adt) in &self.base_world.adts {
+            // A generated declaration (an imported `.vsys` handle) has no
+            // source of its own: a trait may share its name, since a name
+            // in a trait position is never read as the handle type.
+            if adt.span != builtin_traits::GENERATED_SPAN {
+                names.insert(n.clone(), "type");
+            }
         }
         for n in self.base_world.effects.keys() {
             names.insert(n.clone(), "effect");

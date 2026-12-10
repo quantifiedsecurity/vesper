@@ -38,6 +38,8 @@ use std::collections::BTreeMap;
 
 /// Names a package must not declare for the builtins to be injected.
 pub(super) const BUILTIN_NAMES: [&str; 4] = ["Eq", "Ord", "Hash", "Ordering"];
+/// The span of a declaration the compiler generates (it has no source).
+pub(super) const GENERATED_SPAN: Span = 0..0;
 const TRAITS: [&str; 3] = ["Eq", "Ord", "Hash"];
 const SCALARS: [&str; 5] = ["u8", "u32", "u64", "i64", "bool"];
 /// FNV-1a 64-bit offset basis and prime.
@@ -58,7 +60,9 @@ const I64_WORD: &str = "vesper_builtin_i64_word";
 /// any of the builtin names itself.
 pub(super) fn wanted(module: &Module) -> bool {
     let declares = module.items.iter().any(|i| match i {
-        Item::Adt(a) => BUILTIN_NAMES.contains(&a.name.as_str()),
+        // A generated declaration (an imported `.vsys` handle, enum or struct,
+        // span 0..0) lives apart from source and does not shadow a builtin.
+        Item::Adt(a) => BUILTIN_NAMES.contains(&a.name.as_str()) && a.span != GENERATED_SPAN,
         Item::Trait(t) => BUILTIN_NAMES.contains(&t.name.as_str()),
         Item::Effect(e) => BUILTIN_NAMES.contains(&e.name.as_str()),
         Item::Conformance(c) => matches!(
