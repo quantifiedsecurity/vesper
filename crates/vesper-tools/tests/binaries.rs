@@ -21,7 +21,6 @@ fn every_tool_prints_its_usage() {
         (env!("CARGO_BIN_EXE_vesper-highlight"), "highlight"),
         (env!("CARGO_BIN_EXE_vesper-migrate"), "migrate"),
         (env!("CARGO_BIN_EXE_vesper-refute"), "refute"),
-        (env!("CARGO_BIN_EXE_vesper-simd"), "simd"),
         (env!("CARGO_BIN_EXE_vesper-top"), "top"),
     ] {
         let out = run(exe, &["--help"]);

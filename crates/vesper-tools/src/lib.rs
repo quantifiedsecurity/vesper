@@ -19,7 +19,7 @@
 //! left too.
 //!
 //! The tools that are Vesper packages (`audit`, `cas`, `grammar`, `json`, `replay`,
-//! `resolve`, `sbom`, `semver`, `tee` and `traceparent`, #6647) have no Rust
+//! `resolve`, `sbom`, `semver`, `simd`, `tee` and `traceparent`, #6647) have no Rust
 //! binary any more: `tests/vesper_tools.rs` checks each package against the
 //! recorded answers of its Rust twin (`goldens/`).
 pub mod atomic_file;
@@ -34,7 +34,6 @@ pub mod proof_gate;
 pub mod publish;
 pub mod sbom;
 pub mod shot;
-pub mod simd;
 pub mod top;
 
 use std::process;
@@ -87,7 +86,6 @@ mod compiler_free {
         ("publish.rs", include_str!("publish.rs"), false),
         ("sbom.rs", include_str!("sbom.rs"), false),
         ("shot.rs", include_str!("shot.rs"), false),
-        ("simd.rs", include_str!("simd.rs"), false),
         ("top.rs", include_str!("top.rs"), false),
     ];
 
