@@ -1,0 +1,295 @@
+// A tiny-skia style path (verbs and points) with the builders the card
+// needs (tiny-skia-path's PathBuilder): rectangles, rounded rectangles as
+// cubics, circles as conics chopped into quads, and the TrueType outline
+// verbs.
+use self::fixed::at_f32;
+
+pub const VERB_MOVE: u64 = 0;
+pub const VERB_LINE: u64 = 1;
+pub const VERB_QUAD: u64 = 2;
+pub const VERB_CUBIC: u64 = 3;
+pub const VERB_CLOSE: u64 = 4;
+
+// The root of 2 over 2 (SCALAR_ROOT_2_OVER_2): the weight of a quarter circle.
+const ROOT_2_OVER_2: f32 = 0.707106781;
+// How far a chopped conic may stray from the true arc, in px.
+const CONIC_TOLERANCE: f32 = 0.25;
+const MAX_CONIC_POW2: u64 = 4;
+// Each subdivided quad advances two points (four floats) along `points`.
+const QUAD_STRIDE_FLOATS: u64 = 4;
+const HALF: f32 = 0.5;
+
+pub struct RPath {
+    pub verbs: ChunkSeq[u64],
+    pub xs: ChunkSeq[f32],
+    pub ys: ChunkSeq[f32],
+    pub last_move: u64,
+    pub need_move: bool
+}
+
+pub fn rpath_new() -> RPath {
+    RPath {
+        verbs: ChunkSeq::new[u64](),
+        xs: ChunkSeq::new[f32](),
+        ys: ChunkSeq::new[f32](),
+        last_move: 0,
+        need_move: true
+    }
+}
+
+pub fn path_move_to(inout p: RPath, x: f32, y: f32) {
+    let n = p.verbs.len();
+    if n > 0 && p.verbs.try_get(wrapping_sub(n, 1)).unwrap_or(VERB_LINE) == VERB_MOVE {
+        let last = wrapping_sub(p.xs.len(), 1);
+        let ok_x = p.xs.try_set(last, x);
+        let ok_y = p.ys.try_set(last, y);
+    } else {
+        p.last_move = p.xs.len();
+        p.need_move = false;
+        p.verbs.push(VERB_MOVE);
+        p.xs.push(x);
+        p.ys.push(y);
+    }
+}
+
+fn inject_move(inout p: RPath) {
+    if p.need_move {
+        if p.last_move < p.xs.len() {
+            let x = at_f32(in p.xs, p.last_move);
+            let y = at_f32(in p.ys, p.last_move);
+            path_move_to(inout p, x, y);
+        } else {
+            path_move_to(inout p, 0.0, 0.0);
+        }
+    }
+}
+
+pub fn path_line_to(inout p: RPath, x: f32, y: f32) {
+    inject_move(inout p);
+    p.verbs.push(VERB_LINE);
+    p.xs.push(x);
+    p.ys.push(y);
+}
+
+pub fn path_quad_to(inout p: RPath, x1: f32, y1: f32, x: f32, y: f32) {
+    inject_move(inout p);
+    p.verbs.push(VERB_QUAD);
+    p.xs.push(x1);
+    p.ys.push(y1);
+    p.xs.push(x);
+    p.ys.push(y);
+}
+
+pub fn path_cubic_to(inout p: RPath, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+    inject_move(inout p);
+    p.verbs.push(VERB_CUBIC);
+    p.xs.push(x1);
+    p.ys.push(y1);
+    p.xs.push(x2);
+    p.ys.push(y2);
+    p.xs.push(x);
+    p.ys.push(y);
+}
+
+pub fn path_close(inout p: RPath) {
+    let n = p.verbs.len();
+    if n > 0 && p.verbs.try_get(wrapping_sub(n, 1)).unwrap_or(VERB_MOVE) != VERB_CLOSE {
+        p.verbs.push(VERB_CLOSE);
+    }
+    p.need_move = true;
+}
+
+// `PathBuilder::finish` succeeds with more than a lone move.
+pub fn path_usable(in p: RPath) -> bool {
+    p.verbs.len() > 1
+}
+
+// `Rect::from_xywh` accepts a box that does not run backwards.
+pub fn rect_valid(l: f32, t: f32, r: f32, b: f32) -> bool {
+    l <= r && t <= b
+}
+
+// `PathBuilder::push_rect` of the rectangle at `x`, `y` of size `w` by `h`.
+pub fn path_push_rect(inout p: RPath, x: f32, y: f32, w: f32, h: f32) {
+    let right = x + w;
+    let bottom = y + h;
+    if !rect_valid(x, y, right, bottom) {
+        return;
+    }
+    path_move_to(inout p, x, y);
+    path_line_to(inout p, right, y);
+    path_line_to(inout p, right, bottom);
+    path_line_to(inout p, x, bottom);
+    path_close(inout p);
+}
+
+// ------------------------------------------------------------------ conics
+
+struct Conic {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    w: f32
+}
+
+fn between(a: f32, b: f32, c: f32) -> bool {
+    (a - b) * (c - b) <= 0.0
+}
+
+fn conic_new(x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, w: f32) -> Conic {
+    Conic { x0: x0, y0: y0, x1: x1, y1: y1, x2: x2, y2: y2, w: w }
+}
+
+// The conic halves (`Conic::chop`).
+fn conic_chop(in c: Conic, inout left: Conic, inout right: Conic) {
+    let scale = 1.0 / (1.0 + c.w);
+    let new_w = sqrt(HALF + c.w * HALF);
+    let wp1x = c.w * c.x1;
+    let wp1y = c.w * c.y1;
+    let mx = ((c.x0 + (wp1x + wp1x) + c.x2) * scale) * HALF;
+    let my = ((c.y0 + (wp1y + wp1y) + c.y2) * scale) * HALF;
+    left = conic_new(c.x0, c.y0, (c.x0 + wp1x) * scale, (c.y0 + wp1y) * scale, mx, my, new_w);
+    right = conic_new(mx, my, (wp1x + c.x2) * scale, (wp1y + c.y2) * scale, c.x2, c.y2, new_w);
+}
+
+// Appends the control and end points of the quads approximating `c`
+// (`subdivide`).
+fn conic_subdivide(in c: Conic, level: u64, inout points: ChunkSeq[f32]) {
+    if level == 0 {
+        points.push(c.x1);
+        points.push(c.y1);
+        points.push(c.x2);
+        points.push(c.y2);
+        return;
+    }
+    let mut left = conic_new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut right = conic_new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    conic_chop(in c, inout left, inout right);
+    let start_y = c.y0;
+    let end_y = c.y2;
+    if between(start_y, c.y1, end_y) {
+        let mid_y = left.y2;
+        if !between(start_y, mid_y, end_y) {
+            let mut closer = end_y;
+            if abs(mid_y - start_y) < abs(mid_y - end_y) {
+                closer = start_y;
+            }
+            left.y2 = closer;
+            right.y0 = closer;
+        }
+        if !between(start_y, left.y1, left.y2) {
+            left.y1 = start_y;
+        }
+        if !between(right.y0, right.y1, end_y) {
+            right.y1 = end_y;
+        }
+    }
+    let next = wrapping_sub(level, 1);
+    conic_subdivide(in left, next, inout points);
+    conic_subdivide(in right, next, inout points);
+}
+
+// How many times to halve the conic so its quads stay within the tolerance
+// (`compute_quad_pow2`, never below 1).
+fn conic_quad_pow2(in c: Conic) -> u64 {
+    let a = c.w - 1.0;
+    let k = a / (4.0 * (2.0 + a));
+    let x = k * (c.x0 - 2.0 * c.x1 + c.x2);
+    let y = k * (c.y0 - 2.0 * c.y1 + c.y2);
+    let mut error = sqrt(x * x + y * y);
+    let mut pow2: u64 = 0;
+    let mut round: u64 = 0;
+    while round < MAX_CONIC_POW2 {
+        if error <= CONIC_TOLERANCE {
+            break;
+        }
+        error = error * 0.25;
+        pow2 = wrapping_add(pow2, 1);
+        round = wrapping_add(round, 1);
+    }
+    if pow2 < 1 {
+        return 1;
+    }
+    pow2
+}
+
+// `PathBuilder::conic_to` with the weight of a quarter circle.
+fn path_conic_to(inout p: RPath, x1: f32, y1: f32, x: f32, y: f32, w: f32) {
+    inject_move(inout p);
+    let last = wrapping_sub(p.xs.len(), 1);
+    let c = conic_new(at_f32(in p.xs, last), at_f32(in p.ys, last), x1, y1, x, y, w);
+    let pow2 = conic_quad_pow2(in c);
+    let mut points = ChunkSeq::new[f32]();
+    conic_subdivide(in c, pow2, inout points);
+    let quads = wrapping_shl_u64(1, wrapping_u32(pow2));
+    let mut i: u64 = 0;
+    while i < quads {
+        let at = wrapping_mul(i, QUAD_STRIDE_FLOATS);
+        path_quad_to(
+            inout p,
+            at_f32(in points, at),
+            at_f32(in points, wrapping_add(at, 1)),
+            at_f32(in points, wrapping_add(at, 2)),
+            at_f32(in points, wrapping_add(at, 3))
+        );
+        i = wrapping_add(i, 1);
+    }
+}
+
+// `PathBuilder::push_circle`.
+pub fn path_push_circle(inout p: RPath, x: f32, y: f32, r: f32) {
+    let left = x - r;
+    let top = y - r;
+    let right = left + (r + r);
+    let bottom = top + (r + r);
+    if !rect_valid(left, top, right, bottom) {
+        return;
+    }
+    let cx = left * HALF + right * HALF;
+    let cy = top * HALF + bottom * HALF;
+    path_move_to(inout p, right, cy);
+    path_conic_to(inout p, right, bottom, cx, bottom, ROOT_2_OVER_2);
+    path_conic_to(inout p, left, bottom, left, cy, ROOT_2_OVER_2);
+    path_conic_to(inout p, left, top, cx, top, ROOT_2_OVER_2);
+    path_conic_to(inout p, right, top, right, cy, ROOT_2_OVER_2);
+    path_close(inout p);
+}
+
+// ------------------------------------------------------------ transforms
+
+// Maps every point `x * sx + tx`, `y * sy + ty`.
+pub fn path_map(inout p: RPath, sx: f32, sy: f32, tx: f32, ty: f32) {
+    let mut i: u64 = 0;
+    while i < p.xs.len() {
+        let x = at_f32(in p.xs, i) * sx + tx;
+        let y = at_f32(in p.ys, i) * sy + ty;
+        let ok_x = p.xs.try_set(i, x);
+        let ok_y = p.ys.try_set(i, y);
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The path's points bounds (`left`, `top`, `right`, `bottom`).
+pub fn path_bounds(in p: RPath, inout bounds: ChunkSeq[f32]) {
+    let mut left = at_f32(in p.xs, 0);
+    let mut right = left;
+    let mut top = at_f32(in p.ys, 0);
+    let mut bottom = top;
+    let mut i: u64 = 1;
+    while i < p.xs.len() {
+        let x = at_f32(in p.xs, i);
+        let y = at_f32(in p.ys, i);
+        left = min(left, x);
+        right = max(right, x);
+        top = min(top, y);
+        bottom = max(bottom, y);
+        i = wrapping_add(i, 1);
+    }
+    bounds.push(left);
+    bounds.push(top);
+    bounds.push(right);
+    bounds.push(bottom);
+}

@@ -4410,6 +4410,65 @@ const SHOT_FORMATS: &[&[&str]] = &[
     ],
 ];
 
+const SHOT_PNG_OUTPUT: &str = "out.png";
+/// The cache store of the cache cases, in the case's directory.
+const SHOT_STORE: &str = "cache";
+/// The layout marker of a store, and the record of a card of
+/// `SHOT_VERIFY_OK` drawn as SVG with the default theme (in the shard its key
+/// gives), whose output object a store of these two files lacks.
+const SHOT_STORE_MARKER: &[u8] = b"vesper-loom-cas layout 1\n";
+const SHOT_RECORD_PATH: &str =
+    "cache/derivations/v1/c5/c58a99917b5de6408913f5f0c666ff71069452ace92798324907eabdde80cfba";
+const SHOT_RECORD: &[u8] = b"VLDR\x01\x00\x00\x00\x03\x01\x85\x9c\x09\xe2&\xb8\xb4\xb5\xef\xae\x1f\xf7Z\x9eu\x1d\xb3\xff\xd5h1f\x91\xf5\xa5\xfc$\xe1A=\xe9\xadVLDI\x01\x00\x00\x00\x03\x0b\x00\x00\x00vesper-shot\x13\x00\x00\x00vesper-shot-cache/1\x00\x02\x00\x00\x00\x06\x00\x00\x00format\x03\x00\x00\x00svg\x03\x00\x00\x00key@\x00\x00\x009b3909aa5a98748294e35fd317b5739d55cf2de05e2f42b7783e13b485c4a0ce\x01\x00\x00\x00\x06\x00\x00\x00source\x01\x01\xc1\x5c\xd9y\x09\x98\xc5{\xbc\x86\x1bg\x0d\xa4\xfdu\x0a:jIz\xc2\x92\x16\x12eEr\xae\xbaKZ";
+/// The flags of a run that draws into the store, and what changes between
+/// the run that fills it and the run that reads it: (first flags, second
+/// flags, output).
+const SHOT_CACHE_RUNS: &[(&[&str], &[&str], &str)] = &[
+    (&[], &[], SHOT_OUTPUT),
+    (&[], &["--json"], SHOT_OUTPUT),
+    (&["--json"], &["--json"], SHOT_OUTPUT),
+    (&[], &["--theme", "dawn"], SHOT_OUTPUT),
+    (&[], &["--embed-font", "--json"], SHOT_OUTPUT),
+    (&[], &["--title", "another"], SHOT_OUTPUT),
+    (&["--verify"], &["--verify", "--json"], SHOT_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "2"], SHOT_PNG_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "2", "--json"], SHOT_PNG_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "3", "--json"], SHOT_PNG_OUTPUT),
+];
+/// A string of this many characters makes a card of about 2,600 pixels.
+const SHOT_WIDE_CHARS: usize = 300;
+/// Scaled by 4 it is wider than a pixmap fills at once; by 2 it is not.
+const SHOT_WIDE_DPIS: [&str; 2] = ["2", "4"];
+
+/// The PNG formats: both themes, every scale, text and JSON.
+const SHOT_PNG_FORMATS: &[&[&str]] = &[
+    &["--no-cache"],
+    &["--no-cache", "--json", "--theme", "dawn"],
+    &["--no-cache", "--dpi", "2"],
+    &["--no-cache", "--dpi", "3", "--json"],
+    &[
+        "--no-cache",
+        "--dpi",
+        "4",
+        "--theme",
+        "dawn",
+        "--title",
+        "A <b> & \"c\"",
+    ],
+];
+
+/// The cards drawn as PNG: queries and notes (callouts and pins), a linear
+/// token (the wavy underline), ligatures, other scripts, tabs and a long line.
+const SHOT_PNG_SOURCES: &[&[u8]] = &[
+    SHOT_QUERY,
+    SHOT_NOTES,
+    SHOT_COUNTER,
+    SHOT_LIGATURES,
+    SHOT_UNICODE,
+    SHOT_TABS,
+    SHOT_BLANKS,
+];
+
 /// The cases that vary in the source: each format over the sources that
 /// render, and the sources that do not.
 fn shot_generated() -> Vec<Case> {
@@ -4441,6 +4500,90 @@ fn shot_generated() -> Vec<Case> {
             cases.push(with_files(args, files, &[SHOT_OUTPUT]));
         }
     }
+    // The same cards as PNG files: compared by decoded pixels.
+    for &source in SHOT_PNG_SOURCES {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for format in SHOT_PNG_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.extend([SHOT_FILE, "-o", SHOT_PNG_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+        }
+    }
+    // A card wider than the 8191 device pixels a pixmap is filled in one go.
+    let wide: &'static [u8] = Box::leak(
+        format!(
+            "fn main() {{ let s = \"{}\"; }}\n",
+            "w".repeat(SHOT_WIDE_CHARS)
+        )
+        .into_bytes()
+        .into_boxed_slice(),
+    );
+    let files: &'static [(&'static str, &'static [u8])] = Box::leak(Box::new([(SHOT_FILE, wide)]));
+    for dpi in SHOT_WIDE_DPIS {
+        let args: &'static [&'static str] = Box::leak(Box::new([
+            "--no-cache",
+            "--dpi",
+            dpi,
+            SHOT_FILE,
+            "-o",
+            SHOT_PNG_OUTPUT,
+        ]));
+        cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+    }
+    // The cache: a first run draws the card into the store, a second finds it
+    // there or, when the key differs, draws again.
+    let leaked = |parts: &[&'static str], tail: &[&'static str]| -> &'static [&'static str] {
+        let mut all: Vec<&'static str> = vec!["--store", SHOT_STORE];
+        all.extend(parts);
+        all.extend(tail);
+        Box::leak(all.into_boxed_slice())
+    };
+    for source in [SHOT_VERIFY_OK, SHOT_NOTES] {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for &(first, second, output) in SHOT_CACHE_RUNS {
+            let tail = [SHOT_FILE, "-o", output];
+            let setup: &'static [&'static [&'static str]] =
+                Box::leak(Box::new([leaked(first, &tail)]));
+            let outputs: &'static [&'static str] = Box::leak(Box::new([output]));
+            cases.push(after(setup, leaked(second, &tail), files, outputs));
+        }
+    }
+    // Stores that cannot be used, and records that do not hold up.
+    let bad_stores: [&'static [(&'static str, &'static [u8])]; 4] = [
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            (SHOT_STORE, b"not a directory"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", b"other layout\n"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", SHOT_STORE_MARKER),
+            (SHOT_RECORD_PATH, b"not a record"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", SHOT_STORE_MARKER),
+            (SHOT_RECORD_PATH, SHOT_RECORD),
+        ],
+    ];
+    for files in bad_stores {
+        cases.push(with_files(
+            leaked(&[], &[SHOT_FILE, "-o", SHOT_OUTPUT]),
+            files,
+            &[SHOT_OUTPUT],
+        ));
+    }
+    cases.push(with_files(
+        &["--store", "missing/store", SHOT_FILE, "-o", SHOT_OUTPUT],
+        Box::leak(Box::new([(SHOT_FILE, SHOT_VERIFY_OK)])),
+        &[SHOT_OUTPUT],
+    ));
     // The doctest verdict: passing, failing the run, failing the check, and
     // a fence in the example.
     for source in [
@@ -4834,6 +4977,55 @@ fn without_render_time(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A card written as a PNG: the encoder decides the byte count, so the
+/// tools are compared by what the image shows (its size and decoded pixels).
+const PNG_SUFFIX: &str = ".png";
+/// Where the byte count of a PNG card stands in what the tool prints.
+const PNG_BYTES_KEYS: &[&[u8]] = &[b"\"bytes\":", b".png ("];
+
+/// `bytes` with the digits after each of [`PNG_BYTES_KEYS`] replaced by 0.
+fn without_png_size(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    for key in PNG_BYTES_KEYS {
+        let mut next = vec![];
+        let mut rest = &out[..];
+        while let Some(at) = rest.windows(key.len()).position(|window| window == *key) {
+            let end = at + key.len();
+            next.extend_from_slice(&rest[..end]);
+            next.extend_from_slice(RENDER_TIME_ZERO);
+            let digits = rest[end..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            rest = &rest[end + digits..];
+        }
+        next.extend_from_slice(rest);
+        out = next;
+    }
+    out
+}
+
+/// The text standing for a PNG file: its size, sample layout and the digest
+/// of the decoded pixels; the bytes themselves when they do not decode.
+fn png_pixels(bytes: &[u8]) -> Vec<u8> {
+    decoded_png(bytes).map_or_else(|| bytes.to_vec(), String::into_bytes)
+}
+
+fn decoded_png(bytes: &[u8]) -> Option<String> {
+    let mut reader = png::Decoder::new(bytes).read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    pixels.truncate(info.buffer_size());
+    Some(format!(
+        "png {}x{} {:?} {:?} pixels blake3:{}",
+        info.width,
+        info.height,
+        info.color_type,
+        info.bit_depth,
+        blake3::hash(&pixels).to_hex()
+    ))
+}
+
 /// What stands for the run directory in a message that names it (its name has
 /// the process number in it).
 const RUN_DIR: &[u8] = b"<run>";
@@ -5095,14 +5287,27 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
         .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
     child.stdin.take().unwrap().write_all(case.stdin).unwrap();
     let output = child.wait_with_output().unwrap();
+    let writes_png = case.outputs.iter().any(|name| name.ends_with(PNG_SUFFIX));
+    let stdout = without_render_time(&without_run_dir(&output.stdout, dir));
     Outcome {
         status: output.status.code(),
-        stdout: without_render_time(&without_run_dir(&output.stdout, dir)),
+        stdout: if writes_png {
+            without_png_size(&stdout)
+        } else {
+            stdout
+        },
         stderr: without_run_dir(&without_staging_names(&output.stderr), dir),
         outputs: case
             .outputs
             .iter()
-            .map(|name| fs::read(dir.join(name)).ok())
+            .map(|name| {
+                let file = fs::read(dir.join(name)).ok();
+                if name.ends_with(PNG_SUFFIX) {
+                    file.map(|bytes| png_pixels(&bytes))
+                } else {
+                    file
+                }
+            })
             .collect(),
     }
 }

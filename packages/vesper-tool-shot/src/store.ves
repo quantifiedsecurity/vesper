@@ -1,0 +1,235 @@
+// The on-disk cache of `vesper shot` (`run` of crates/vesper-tools/src/shot.rs):
+// the displayed source is kept as a source blob, and the card as an artifact
+// blob that a derivation records under `vesper-shot`, with the cache key and
+// the format as its options and the source as its one input. All of it is
+// the loom CAS store (@vesper/cas-store), read and written as the Rust tool
+// does, so either tool finds the other's SVG cards (a PNG card is the
+// encoder's own, see `PNG_ENCODER`).
+use self::args::Args;
+use self::cache::KEY_CONTEXT;
+use @vesper-std/env::var_bytes;
+use @vesper/cas-fs::cfs_sep;
+use @vesper/cas-store::{
+    is_ok, store_lookup_derivation, store_open, store_publish_derivation, store_put_blob, store_read
+};
+use @vesper/cas-store::report::error_text_of;
+use @vesper/loom-cas-codec::DrvErr;
+use @vesper/loom-cas-codec::drv::drv_encode_into;
+
+const BUILDER: Str = "vesper-shot";
+const OPTION_ENCODER: Str = "encoder";
+const OPTION_FORMAT: Str = "format";
+const OPTION_KEY: Str = "key";
+const INPUT_SOURCE: Str = "source";
+const FORMAT_SVG: Str = "svg";
+const FORMAT_PNG: Str = "png";
+// The PNG bytes of this tool are its own encoder's, not the Rust tool's: a
+// PNG card is recorded under this encoder, so the two tools never record
+// different bytes under one derivation. Bumped whenever the encoder's output
+// changes. (An SVG card is the same bytes from either tool.)
+const PNG_ENCODER: Str = "vesper-png/1";
+const STORE_DIR_ENV: Str = "VESPER_STORE";
+const HOME_ENV: Str = "HOME";
+const PROFILE_ENV: Str = "USERPROFILE";
+const STATE_DIR: Str = ".vesper";
+const STORE_DIR: Str = "store";
+const OPEN_FAILED: Str = "shot cache store ";
+// The store's domain tags.
+const DOMAIN_SOURCE: u8 = 1;
+const DOMAIN_ARTIFACT: u8 = 3;
+// An object id is its domain tag, its kind tag and a 32-byte digest.
+const ID_BYTES: u64 = 34;
+const KIND_BLOB: u8 = 1;
+// The options and inputs of a card's derivation.
+const SVG_OPTION_COUNT: u64 = 2;
+const PNG_OPTION_COUNT: u64 = 3;
+const INPUT_COUNT: u64 = 1;
+// A lookup answers 1 and the output id when the derivation is recorded.
+const FOUND: u8 = 1;
+
+// The cache of one run: whether a store is in use, its root, the
+// derivation's input encoding (once the source is stored) and, on a hit,
+// the card.
+pub struct Cache {
+    pub on: bool,
+    pub root: ChunkSeq[u8],
+    pub enc: ChunkSeq[u8],
+    pub hit: bool,
+    pub image: ChunkSeq[u8],
+}
+
+pub fn cache_empty() -> Cache {
+    Cache {
+        on: false,
+        root: ChunkSeq::new[u8](),
+        enc: ChunkSeq::new[u8](),
+        hit: false,
+        image: ChunkSeq::new[u8](),
+    }
+}
+
+// `default_store`: $VESPER_STORE, else ~/.vesper/store. False when there is
+// no home.
+fn default_store(inout dir: ChunkSeq[u8]) -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in STORE_DIR_ENV) {
+        Option::Some(v) => {
+            dir.extend(in v.as_slice());
+            return true;
+        },
+        Option::None => (),
+    }
+    let home = match var_bytes(in HOME_ENV) {
+        Option::Some(v) => v,
+        Option::None => match var_bytes(in PROFILE_ENV) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        },
+    };
+    dir.extend(in home.as_slice());
+    dir.push(cfs_sep());
+    dir.extend(in STATE_DIR.as_bytes());
+    dir.push(cfs_sep());
+    dir.extend(in STORE_DIR.as_bytes());
+    true
+}
+
+// A store reply's message as the failure; false.
+fn failed_reply(in reply: Slice[u8], inout failure: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let message = error_text_of(in reply);
+    failure.extend(in message.as_slice());
+    false
+}
+
+// The encoding of the derivation of the card `key` (64 hex digits) in the
+// given format from the source object `source`: the Rust tool's, and for a
+// PNG one more option naming the encoder.
+fn derivation_encoding(png: bool, in key: Slice[u8], in source: Slice[u8]) -> ChunkSeq[u8] {
+    let format = if png { FORMAT_PNG } else { FORMAT_SVG };
+    let mut strs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // Builder, its version, then each option's key and value (in key order)
+    // and the input's name.
+    strs.extend(in BUILDER.as_bytes());
+    ends.push(strs.len());
+    strs.extend(in KEY_CONTEXT.as_bytes());
+    ends.push(strs.len());
+    let mut options = SVG_OPTION_COUNT;
+    if png {
+        options = PNG_OPTION_COUNT;
+        strs.extend(in OPTION_ENCODER.as_bytes());
+        ends.push(strs.len());
+        strs.extend(in PNG_ENCODER.as_bytes());
+        ends.push(strs.len());
+    }
+    strs.extend(in OPTION_FORMAT.as_bytes());
+    ends.push(strs.len());
+    strs.extend(in format.as_bytes());
+    ends.push(strs.len());
+    strs.extend(in OPTION_KEY.as_bytes());
+    ends.push(strs.len());
+    strs.extend(in key);
+    ends.push(strs.len());
+    strs.extend(in INPUT_SOURCE.as_bytes());
+    ends.push(strs.len());
+    let mut info: u64 = 0;
+    handle Fail[DrvErr] in {
+        drv_encode_into(
+            DOMAIN_ARTIFACT,
+            false,
+            options,
+            INPUT_COUNT,
+            in strs.as_slice(),
+            in ends.as_slice(),
+            in source,
+            inout info
+        )
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    }
+}
+
+// Open the cache for a card: the store of `args` (none with --no-cache),
+// the displayed source kept in it and the derivation looked up. On a hit
+// `cache.image` is the stored card.
+pub fn open_cache(
+    in args: Args,
+    in display: Slice[u8],
+    png: bool,
+    in key: Slice[u8],
+    inout cache: Cache,
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3]] {
+    if args.no_cache {
+        return true;
+    }
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if args.has_store {
+        dir.extend(in args.store.as_slice());
+    } else if !default_store(inout dir) {
+        return true;
+    }
+    let opened = store_open(in dir.as_slice(), true);
+    if !is_ok(in opened.as_slice()) {
+        failure.extend(in OPEN_FAILED.as_bytes());
+        failure.extend(in dir.as_slice());
+        failure.extend(in ": ".as_bytes());
+        return failed_reply(in opened.as_slice(), inout failure);
+    }
+    cache.on = true;
+    cache.root.extend(in opened[0..wrapping_sub(opened.len(), 1)]);
+    let root = cache.root.as_slice();
+    let stored = store_put_blob(in root, true, DOMAIN_SOURCE, in display);
+    if !is_ok(in stored.as_slice()) {
+        return failed_reply(in stored.as_slice(), inout failure);
+    }
+    cache.enc = derivation_encoding(png, in key, in stored[0..ID_BYTES]);
+    let found = store_lookup_derivation(in root, in cache.enc.as_slice());
+    if !is_ok(in found.as_slice()) {
+        return failed_reply(in found.as_slice(), inout failure);
+    }
+    if byte(in found.as_slice(), 0) != FOUND {
+        return true;
+    }
+    let read = store_read(in root, in found[1..wrapping_add(1, ID_BYTES)], KIND_BLOB);
+    if !is_ok(in read.as_slice()) {
+        return failed_reply(in read.as_slice(), inout failure);
+    }
+    cache.hit = true;
+    cache.image.extend(in read[0..wrapping_sub(read.len(), 1)]);
+    true
+}
+
+// Record a freshly rendered card: the card as an artifact blob and the
+// derivation that names it.
+pub fn publish_cache(
+    in cache: Cache,
+    in image: Slice[u8],
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    if !cache.on {
+        return true;
+    }
+    let root = cache.root.as_slice();
+    let stored = store_put_blob(in root, true, DOMAIN_ARTIFACT, in image);
+    if !is_ok(in stored.as_slice()) {
+        return failed_reply(in stored.as_slice(), inout failure);
+    }
+    let published = store_publish_derivation(
+        in root,
+        true,
+        in cache.enc.as_slice(),
+        in stored[0..ID_BYTES]
+    );
+    if !is_ok(in published.as_slice()) {
+        return failed_reply(in published.as_slice(), inout failure);
+    }
+    true
+}
+
+fn byte(in b: Slice[u8], at: u64) -> u8 {
+    match b.try_get(at) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}

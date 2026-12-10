@@ -1,0 +1,443 @@
+// TrueType glyph outlines as ttf-parser 0.25 emits them (src/tables/glyf.rs):
+// simple and composite glyphs, with the implied on-curve points of
+// consecutive off-curve ones, as quads on an `RPath` in font units.
+use self::font::{Font, i16_at, u16_at, u32_at};
+use self::rpath::{
+    RPath, rpath_new, path_close, path_line_to, path_move_to, path_quad_to, path_usable
+};
+
+// A component chain deeper than this is refused (ttf-parser's own limit).
+const MAX_COMPONENTS: u64 = 32;
+const GLYPH_HEADER_BYTES: u64 = 10;
+const SHORT_LOCA_UNIT: u64 = 2;
+const LOCA_SHORT_BYTES: u64 = 2;
+const LOCA_LONG_BYTES: u64 = 4;
+const WORD_BYTES: u64 = 2;
+// A component record: the flags and the glyph index, then its arguments (two
+// words or two bytes) and an optional transform, each field an F2DOT14.
+const COMPONENT_HEADER_BYTES: u64 = 4;
+const ARGS_WORDS_BYTES: u64 = 4;
+const ARGS_BYTES_BYTES: u64 = 2;
+const F2DOT14_SECOND: u64 = 2;
+const F2DOT14_THIRD: u64 = 4;
+const F2DOT14_FOURTH: u64 = 6;
+const SCALE_BYTES: u64 = 2;
+const XY_SCALE_BYTES: u64 = 4;
+const TWO_BY_TWO_BYTES: u64 = 8;
+const MIN_POINTS: u64 = 2;
+const HALF: f32 = 0.5;
+// Simple glyph flags.
+const FLAG_ON_CURVE: u64 = 1;
+const FLAG_X_SHORT: u64 = 2;
+const FLAG_Y_SHORT: u64 = 4;
+const FLAG_REPEAT: u64 = 8;
+const FLAG_X_SAME: u64 = 16;
+const FLAG_Y_SAME: u64 = 32;
+// Composite flags.
+const COMPOSITE_WORDS: u64 = 1;
+const COMPOSITE_XY_VALUES: u64 = 2;
+const COMPOSITE_SCALE: u64 = 8;
+const COMPOSITE_MORE: u64 = 32;
+const COMPOSITE_XY_SCALE: u64 = 64;
+const COMPOSITE_TWO_BY_TWO: u64 = 128;
+const F2DOT14_UNIT: f32 = 16384.0;
+const SIGN_BYTE: u64 = 128;
+const BYTE_MODULUS: u64 = 256;
+const WORD_MODULUS_I32: i32 = 65536;
+const WORD_SIGN_I32: i32 = 32768;
+const WORD_MASK_I32: i32 = 65535;
+
+struct Xform {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32
+}
+
+fn xform_identity() -> Xform {
+    Xform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+fn xform_is_default(in t: Xform) -> bool {
+    t.a == 1.0 && t.b == 0.0 && t.c == 0.0 && t.d == 1.0 && t.e == 0.0 && t.f == 0.0
+}
+
+fn xform_combine(in t1: Xform, in t2: Xform) -> Xform {
+    Xform {
+        a: t1.a * t2.a + t1.c * t2.b,
+        b: t1.b * t2.a + t1.d * t2.b,
+        c: t1.a * t2.c + t1.c * t2.d,
+        d: t1.b * t2.c + t1.d * t2.d,
+        e: t1.a * t2.e + t1.c * t2.f + t1.e,
+        f: t1.b * t2.e + t1.d * t2.f + t1.f
+    }
+}
+
+// The contour state of `glyf::Builder`.
+struct Builder {
+    path: RPath,
+    has_first_on: bool,
+    first_on_x: f32,
+    first_on_y: f32,
+    has_first_off: bool,
+    first_off_x: f32,
+    first_off_y: f32,
+    has_last_off: bool,
+    last_off_x: f32,
+    last_off_y: f32
+}
+
+fn builder_new() -> Builder {
+    Builder {
+        path: rpath_new(),
+        has_first_on: false,
+        first_on_x: 0.0,
+        first_on_y: 0.0,
+        has_first_off: false,
+        first_off_x: 0.0,
+        first_off_y: 0.0,
+        has_last_off: false,
+        last_off_x: 0.0,
+        last_off_y: 0.0
+    }
+}
+
+fn mapped_x(in t: Xform, x: f32, y: f32) -> f32 {
+    t.a * x + t.c * y + t.e
+}
+
+fn mapped_y(in t: Xform, x: f32, y: f32) -> f32 {
+    t.b * x + t.d * y + t.f
+}
+
+fn b_move_to(inout b: Builder, in t: Xform, x: f32, y: f32) {
+    if xform_is_default(in t) {
+        path_move_to(inout b.path, x, y);
+    } else {
+        path_move_to(inout b.path, mapped_x(in t, x, y), mapped_y(in t, x, y));
+    }
+}
+
+fn b_line_to(inout b: Builder, in t: Xform, x: f32, y: f32) {
+    if xform_is_default(in t) {
+        path_line_to(inout b.path, x, y);
+    } else {
+        path_line_to(inout b.path, mapped_x(in t, x, y), mapped_y(in t, x, y));
+    }
+}
+
+fn b_quad_to(inout b: Builder, in t: Xform, x1: f32, y1: f32, x: f32, y: f32) {
+    if xform_is_default(in t) {
+        path_quad_to(inout b.path, x1, y1, x, y);
+    } else {
+        path_quad_to(
+            inout b.path,
+            mapped_x(in t, x1, y1),
+            mapped_y(in t, x1, y1),
+            mapped_x(in t, x, y),
+            mapped_y(in t, x, y)
+        );
+    }
+}
+
+fn lerp(a: f32, b: f32) -> f32 {
+    a + HALF * (b - a)
+}
+
+fn finish_contour(inout b: Builder, in t: Xform) {
+    if b.has_first_off && b.has_last_off {
+        b.has_last_off = false;
+        let mx = lerp(b.last_off_x, b.first_off_x);
+        let my = lerp(b.last_off_y, b.first_off_y);
+        b_quad_to(inout b, in t, b.last_off_x, b.last_off_y, mx, my);
+    }
+    if b.has_first_on && b.has_first_off {
+        b_quad_to(inout b, in t, b.first_off_x, b.first_off_y, b.first_on_x, b.first_on_y);
+    } else if b.has_first_on && b.has_last_off {
+        b_quad_to(inout b, in t, b.last_off_x, b.last_off_y, b.first_on_x, b.first_on_y);
+    } else if b.has_first_on {
+        b_line_to(inout b, in t, b.first_on_x, b.first_on_y);
+    }
+    b.has_first_on = false;
+    b.has_first_off = false;
+    b.has_last_off = false;
+    path_close(inout b.path);
+}
+
+fn push_point(inout b: Builder, in t: Xform, x: f32, y: f32, on_curve: bool, last_point: bool) {
+    if b.has_first_on == false {
+        if on_curve {
+            b.has_first_on = true;
+            b.first_on_x = x;
+            b.first_on_y = y;
+            b_move_to(inout b, in t, x, y);
+        } else if b.has_first_off {
+            let mx = lerp(b.first_off_x, x);
+            let my = lerp(b.first_off_y, y);
+            b.has_first_on = true;
+            b.first_on_x = mx;
+            b.first_on_y = my;
+            b.has_last_off = true;
+            b.last_off_x = x;
+            b.last_off_y = y;
+            b_move_to(inout b, in t, mx, my);
+        } else {
+            b.has_first_off = true;
+            b.first_off_x = x;
+            b.first_off_y = y;
+        }
+    } else if b.has_last_off {
+        if on_curve {
+            b.has_last_off = false;
+            b_quad_to(inout b, in t, b.last_off_x, b.last_off_y, x, y);
+        } else {
+            let mx = lerp(b.last_off_x, x);
+            let my = lerp(b.last_off_y, y);
+            b_quad_to(inout b, in t, b.last_off_x, b.last_off_y, mx, my);
+            b.last_off_x = x;
+            b.last_off_y = y;
+        }
+    } else if on_curve {
+        b_line_to(inout b, in t, x, y);
+    } else {
+        b.has_last_off = true;
+        b.last_off_x = x;
+        b.last_off_y = y;
+    }
+    if last_point {
+        finish_contour(inout b, in t);
+    }
+}
+
+// The byte range of the glyph in `glyf` (`loca::Table::glyph_range`).
+fn glyph_range(in font: Font, glyph: u64, inout from: u64, inout to: u64) -> bool {
+    if glyph >= font.glyph_count || font.loca == 0 || font.glyf == 0 {
+        return false;
+    }
+    let b = font.bytes.as_slice();
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    if font.loca_long {
+        start = u32_at(in b, wrapping_add(font.loca, wrapping_mul(glyph, LOCA_LONG_BYTES)));
+        end = u32_at(
+            in b,
+            wrapping_add(font.loca, wrapping_mul(wrapping_add(glyph, 1), LOCA_LONG_BYTES))
+        );
+    } else {
+        start = wrapping_mul(
+            u16_at(in b, wrapping_add(font.loca, wrapping_mul(glyph, LOCA_SHORT_BYTES))),
+            SHORT_LOCA_UNIT
+        );
+        end = wrapping_mul(
+            u16_at(
+                in b,
+                wrapping_add(font.loca, wrapping_mul(wrapping_add(glyph, 1), LOCA_SHORT_BYTES))
+            ),
+            SHORT_LOCA_UNIT
+        );
+    }
+    if start >= end {
+        return false;
+    }
+    from = wrapping_add(font.glyf, start);
+    to = wrapping_add(font.glyf, end);
+    true
+}
+
+fn byte_at(in b: Slice[u8], at: u64) -> u64 {
+    match b.try_get(at) {
+        Option::Some(c) => widen_u64(c),
+        Option::None => 0,
+    }
+}
+
+// One signed coordinate delta of a simple glyph (`CoordsIter::next`).
+fn coord_delta(in b: Slice[u8], inout at: u64, short: bool, same: bool) -> i32 {
+    let mut n: i32 = 0;
+    if short {
+        n = wrapping_i32(byte_at(in b, at));
+        at = wrapping_add(at, 1);
+        if same == false {
+            n = wrapping_sub(0, n);
+        }
+    } else if same == false {
+        let raw = wrapping_add(
+            wrapping_mul(byte_at(in b, at), BYTE_MODULUS),
+            byte_at(in b, wrapping_add(at, 1))
+        );
+        at = wrapping_add(at, WORD_BYTES);
+        n = wrapping_i32(raw);
+        if n >= WORD_SIGN_I32 {
+            n = wrapping_sub(n, WORD_MODULUS_I32);
+        }
+    }
+    n
+}
+
+fn wrap_i16(v: i32) -> i32 {
+    let m = v & WORD_MASK_I32;
+    if m >= WORD_SIGN_I32 {
+        return wrapping_sub(m, WORD_MODULUS_I32);
+    }
+    m
+}
+
+// Feeds the points of the simple glyph at `at` (past its header).
+fn simple_outline(in font: Font, at: u64, contours: u64, in t: Xform, inout b: Builder) -> bool {
+    let bytes = font.bytes.as_slice();
+    let last_end = u16_at(
+        in bytes,
+        wrapping_add(at, wrapping_mul(wrapping_sub(contours, 1), WORD_BYTES))
+    );
+    let total = wrapping_add(last_end, 1);
+    if total == 1 {
+        return true;
+    }
+    let after_ends = wrapping_add(at, wrapping_mul(contours, WORD_BYTES));
+    let instructions = u16_at(in bytes, after_ends);
+    let mut p = wrapping_add(wrapping_add(after_ends, WORD_BYTES), instructions);
+    // The flags, repeats expanded; the lengths of the coordinate arrays.
+    let mut flags = ChunkSeq::new[u64]();
+    let mut x_len: u64 = 0;
+    let mut y_len: u64 = 0;
+    while flags.len() < total {
+        let f = byte_at(in bytes, p);
+        p = wrapping_add(p, 1);
+        let mut repeats: u64 = 1;
+        if (f & FLAG_REPEAT) != 0 {
+            repeats = wrapping_add(byte_at(in bytes, p), 1);
+            p = wrapping_add(p, 1);
+        }
+        if repeats > wrapping_sub(total, flags.len()) {
+            return false;
+        }
+        let mut r: u64 = 0;
+        while r < repeats {
+            flags.push(f);
+            if (f & FLAG_X_SHORT) != 0 {
+                x_len = wrapping_add(x_len, 1);
+            } else if (f & FLAG_X_SAME) == 0 {
+                x_len = wrapping_add(x_len, WORD_BYTES);
+            }
+            if (f & FLAG_Y_SHORT) != 0 {
+                y_len = wrapping_add(y_len, 1);
+            } else if (f & FLAG_Y_SAME) == 0 {
+                y_len = wrapping_add(y_len, WORD_BYTES);
+            }
+            r = wrapping_add(r, 1);
+        }
+    }
+    let mut xp = p;
+    let mut yp = wrapping_add(p, x_len);
+    let mut x: i32 = 0;
+    let mut y: i32 = 0;
+    let mut contour: u64 = 0;
+    let mut i: u64 = 0;
+    while i < total {
+        let f = flags.try_get(i).unwrap_or(0);
+        let dx = coord_delta(in bytes, inout xp, (f & FLAG_X_SHORT) != 0, (f & FLAG_X_SAME) != 0);
+        let dy = coord_delta(in bytes, inout yp, (f & FLAG_Y_SHORT) != 0, (f & FLAG_Y_SAME) != 0);
+        x = wrap_i16(wrapping_add(x, dx));
+        y = wrap_i16(wrapping_add(y, dy));
+        let mut last = false;
+        let end = u16_at(in bytes, wrapping_add(at, wrapping_mul(contour, WORD_BYTES)));
+        if i == end {
+            last = true;
+            contour = wrapping_add(contour, 1);
+        }
+        push_point(inout b, in t, nearest_f32(x), nearest_f32(y), (f & FLAG_ON_CURVE) != 0, last);
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+fn f2dot14(in bytes: Slice[u8], at: u64) -> f32 {
+    nearest_f32(i16_at(in bytes, at)) / F2DOT14_UNIT
+}
+
+fn outline_impl(in font: Font, from: u64, depth: u64, in t: Xform, inout b: Builder) -> bool {
+    if depth >= MAX_COMPONENTS {
+        return false;
+    }
+    let bytes = font.bytes.as_slice();
+    let contours = i16_at(in bytes, from);
+    let body = wrapping_add(from, GLYPH_HEADER_BYTES);
+    if contours > 0 {
+        return simple_outline(in font, body, wrapping_u64(contours), in t, inout b);
+    }
+    if contours < 0 {
+        let mut p = body;
+        let mut more = true;
+        while more {
+            let flags = u16_at(in bytes, p);
+            let component = u16_at(in bytes, wrapping_add(p, WORD_BYTES));
+            p = wrapping_add(p, COMPONENT_HEADER_BYTES);
+            let mut ts = xform_identity();
+            if (flags & COMPOSITE_XY_VALUES) != 0 {
+                if (flags & COMPOSITE_WORDS) != 0 {
+                    ts.e = nearest_f32(i16_at(in bytes, p));
+                    ts.f = nearest_f32(i16_at(in bytes, wrapping_add(p, WORD_BYTES)));
+                    p = wrapping_add(p, ARGS_WORDS_BYTES);
+                } else {
+                    let mut ex = byte_at(in bytes, p);
+                    let mut fy = byte_at(in bytes, wrapping_add(p, 1));
+                    ts.e = nearest_f32(ex);
+                    ts.f = nearest_f32(fy);
+                    if ex >= SIGN_BYTE {
+                        ts.e = ts.e - nearest_f32(BYTE_MODULUS);
+                    }
+                    if fy >= SIGN_BYTE {
+                        ts.f = ts.f - nearest_f32(BYTE_MODULUS);
+                    }
+                    p = wrapping_add(p, ARGS_BYTES_BYTES);
+                }
+            }
+            if (flags & COMPOSITE_TWO_BY_TWO) != 0 {
+                ts.a = f2dot14(in bytes, p);
+                ts.b = f2dot14(in bytes, wrapping_add(p, F2DOT14_SECOND));
+                ts.c = f2dot14(in bytes, wrapping_add(p, F2DOT14_THIRD));
+                ts.d = f2dot14(in bytes, wrapping_add(p, F2DOT14_FOURTH));
+                p = wrapping_add(p, TWO_BY_TWO_BYTES);
+            } else if (flags & COMPOSITE_XY_SCALE) != 0 {
+                ts.a = f2dot14(in bytes, p);
+                ts.d = f2dot14(in bytes, wrapping_add(p, F2DOT14_SECOND));
+                p = wrapping_add(p, XY_SCALE_BYTES);
+            } else if (flags & COMPOSITE_SCALE) != 0 {
+                ts.a = f2dot14(in bytes, p);
+                ts.d = ts.a;
+                p = wrapping_add(p, SCALE_BYTES);
+            }
+            more = (flags & COMPOSITE_MORE) != 0;
+            let mut cfrom: u64 = 0;
+            let mut cto: u64 = 0;
+            if glyph_range(in font, component, inout cfrom, inout cto) {
+                let combined = xform_combine(in t, in ts);
+                if outline_impl(in font, cfrom, wrapping_add(depth, 1), in combined, inout b)
+                    == false
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// The outline of `glyph` in font units (y up), or None-like false with an
+// empty path (a space, a missing glyph, a malformed one).
+pub fn glyph_path(in font: Font, glyph: u64, inout path: RPath) -> bool {
+    let mut from: u64 = 0;
+    let mut to: u64 = 0;
+    if glyph_range(in font, glyph, inout from, inout to) == false {
+        return false;
+    }
+    let mut b = builder_new();
+    let ident = xform_identity();
+    let ok = outline_impl(in font, from, 0, in ident, inout b);
+    path.verbs.extend(in b.path.verbs.as_slice());
+    path.xs.extend(in b.path.xs.as_slice());
+    path.ys.extend(in b.path.ys.as_slice());
+    ok && path_usable(in path)
+}

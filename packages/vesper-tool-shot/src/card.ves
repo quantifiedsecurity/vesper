@@ -3,6 +3,7 @@
 // checker's facts, lay out the card and write it.
 use self::args::Args;
 use self::cache::{cache_key, key_hex};
+use self::store::{Cache, cache_empty, open_cache, publish_cache};
 use self::facts::{highlight_and_pins, highlighted_empty};
 use @vesper-std/fs::{IoError, error_text};
 use @vesper-std/process::monotonic_nanos;
@@ -17,10 +18,14 @@ use @vesper/shot-core::font::{Font, font_empty};
 use @vesper/shot-core::gaps::{first_gap, gap_table};
 use @vesper/shot-core::limits::MAX_SOURCE_BYTES;
 use @vesper/shot-core::scene::{Scene, build_code_card_scene, scene_empty};
+use @vesper/shot-core::png::encode_png;
+use @vesper/shot-core::raster::paint_scene;
 use @vesper/shot-core::svg::render_svg;
 use @vesper/tool-kit::{json_bool, json_string, push_decimal};
 
 const DEFAULT_DPI: u64 = 4;
+// `ShotLimits::default().max_raster_pixels`: 64 Mi pixels.
+const MAX_RASTER_PIXELS: u64 = 67108864;
 const NANOS_PER_MICRO: u64 = 1000;
 const SLASH: u8 = 47;
 const CLOSE_BRACE: u8 = 125;
@@ -35,8 +40,22 @@ const DOT: u8 = 46;
 const FORMAT_SVG: u64 = 1;
 const FORMAT_PNG: u64 = 2;
 const CACHE_OFF: Str = "off";
+const CACHE_HIT: Str = "hit";
+const CACHE_MISS: Str = "miss";
+const JSON_NULL: Str = "null";
 const THEME_ID_DUSK: Str = "vesper-dusk";
 const THEME_ID_DAWN: Str = "vesper-dawn";
+
+// `hit`, `miss` (a store was in use and the card was drawn) or `off`.
+fn cache_state(in cache: Cache) -> Str {
+    if cache.hit {
+        CACHE_HIT
+    } else if cache.on {
+        CACHE_MISS
+    } else {
+        CACHE_OFF
+    }
+}
 
 fn byte(in b: Slice[u8], at: u64) -> u8 {
     match b.try_get(at) {
@@ -135,7 +154,7 @@ fn theme_id(theme: u64) -> Str {
 pub fn render_card(
     in args: Args,
     inout failure: ChunkSeq[u8]
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
     let output = args.output.as_slice();
     let mut ext_from: u64 = 0;
     let mut ext_to: u64 = 0;
@@ -245,39 +264,66 @@ pub fn render_card(
         args.embed_font,
         in font
     );
-    // No store yet: every render is a cache-off render.
-    let started = match monotonic_nanos() {
-        Option::Some(t) => t,
-        Option::None => 0,
-    };
-    if format == FORMAT_PNG {
-        failure.extend(
-            in "PNG output is not available in this vesper-shot yet; write an .svg".as_bytes()
-        );
-        return false;
-    }
-    let mut scene = scene_empty();
-    if !build_code_card_scene(
-        in title.as_slice(),
+    let mut key_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    key_hex(in key, inout key_text);
+    let mut cache = cache_empty();
+    if !open_cache(
+        in args,
         in doc.display.as_slice(),
-        in doc.line_starts,
-        in highlighted.spans,
-        in highlighted.live,
-        in pins,
-        theme,
-        dpi,
-        in font,
-        inout scene,
+        format == FORMAT_PNG,
+        in key_text.as_slice(),
+        inout cache,
         inout failure
     ) {
         return false;
     }
-    let svg = render_svg(in scene, in font, args.embed_font);
+    let started = match monotonic_nanos() {
+        Option::Some(t) => t,
+        Option::None => 0,
+    };
+    let mut scene = scene_empty();
+    let mut image = ChunkSeq::new[u8]();
+    if cache.hit {
+        image.extend(in cache.image.as_slice());
+    } else {
+        if !build_code_card_scene(
+            in title.as_slice(),
+            in doc.display.as_slice(),
+            in doc.line_starts,
+            in highlighted.spans,
+            in highlighted.live,
+            in pins,
+            theme,
+            dpi,
+            in font,
+            inout scene,
+            inout failure
+        ) {
+            return false;
+        }
+        if format == FORMAT_PNG {
+            let pixels = wrapping_mul(
+                wrapping_mul(scene.width_px, dpi),
+                wrapping_mul(scene.height_px, dpi)
+            );
+            if pixels > MAX_RASTER_PIXELS {
+                failure.extend(in "shot limit exceeded: raster pixels".as_bytes());
+                return false;
+            }
+            let pm = paint_scene(in scene, in font, dpi);
+            image = encode_png(in pm.data.as_slice(), pm.width, pm.height);
+        } else {
+            image = render_svg(in scene, in font, args.embed_font);
+        }
+        if !publish_cache(in cache, in image.as_slice(), inout failure) {
+            return false;
+        }
+    }
     let elapsed = match monotonic_nanos() {
         Option::Some(t) => wrapping_sub(t, started),
         Option::None => 0,
     };
-    match write_text(in output, in svg.as_slice()) {
+    match write_text(in output, in image.as_slice()) {
         Option::Some(e) => {
             let message = path_error(in output, e);
             failure.extend(in message.as_slice());
@@ -288,15 +334,27 @@ pub fn render_card(
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if args.json {
         line.extend(in "{\"bytes\":".as_bytes());
-        push_decimal(inout line, svg.len());
+        push_decimal(inout line, image.len());
         line.extend(in ",\"cache\":\"".as_bytes());
-        line.extend(in CACHE_OFF.as_bytes());
+        line.extend(in cache_state(in cache).as_bytes());
         line.extend(in "\",\"callouts\":".as_bytes());
         push_decimal(inout line, pins.lines.len());
-        line.extend(in ",\"dpi\":null,\"format\":\"svg\",\"height\":".as_bytes());
-        push_decimal(inout line, scene.height_px);
+        if format == FORMAT_PNG {
+            line.extend(in ",\"dpi\":".as_bytes());
+            push_decimal(inout line, dpi);
+            line.extend(in ",\"format\":\"png\",\"height\":".as_bytes());
+        } else {
+            line.extend(in ",\"dpi\":null,\"format\":\"svg\",\"height\":".as_bytes());
+        }
+        if cache.hit {
+            line.extend(in JSON_NULL.as_bytes());
+        } else if format == FORMAT_PNG {
+            push_decimal(inout line, wrapping_mul(scene.height_px, dpi));
+        } else {
+            push_decimal(inout line, scene.height_px);
+        }
         line.extend(in ",\"key\":\"".as_bytes());
-        key_hex(in key, inout line);
+        line.extend(in key_text.as_slice());
         line.extend(in "\",\"output\":".as_bytes());
         json_string(inout line, in output);
         line.extend(in ",\"render_us\":".as_bytes());
@@ -306,15 +364,21 @@ pub fn render_card(
         line.extend(in "\",\"verified\":".as_bytes());
         json_bool(inout line, args.verify);
         line.extend(in ",\"width\":".as_bytes());
-        push_decimal(inout line, scene.width_px);
+        if cache.hit {
+            line.extend(in JSON_NULL.as_bytes());
+        } else if format == FORMAT_PNG {
+            push_decimal(inout line, wrapping_mul(scene.width_px, dpi));
+        } else {
+            push_decimal(inout line, scene.width_px);
+        }
         line.push(CLOSE_BRACE);
     } else {
         line.extend(in "wrote ".as_bytes());
         line.extend(in output);
         line.extend(in " (".as_bytes());
-        push_decimal(inout line, svg.len());
+        push_decimal(inout line, image.len());
         line.extend(in " bytes, cache ".as_bytes());
-        line.extend(in CACHE_OFF.as_bytes());
+        line.extend(in cache_state(in cache).as_bytes());
         if args.verify {
             line.extend(in ", verified".as_bytes());
         }

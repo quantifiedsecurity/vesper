@@ -28,6 +28,9 @@ pub const PRIM_CIRCLE: u64 = 1;
 pub const PRIM_TRIANGLE: u64 = 2;
 pub const PRIM_TEXT: u64 = 3;
 pub const PRIM_WAVY: u64 = 4;
+// A translucent shadow layer: a rectangle in the SVG, the ring outside the
+// card in the raster.
+pub const PRIM_SHADOW: u64 = 5;
 // `f32` slots a primitive owns in `nums`.
 pub const PRIM_SLOTS: u64 = 6;
 // What each number of a primitive is: the position first, then by kind.
@@ -184,7 +187,22 @@ pub struct Scene {
     pub ligatures: ChunkSeq[bool],
     pub text_at: ChunkSeq[u64],
     pub text_end: ChunkSeq[u64],
-    pub texts: ChunkSeq[u8]
+    pub texts: ChunkSeq[u8],
+    // The raster scale the card was laid out for.
+    pub dpi: u64,
+    // The card rectangle (x, y, width, height, radius) the shadow rings leave out.
+    pub card_x: f32,
+    pub card_y: f32,
+    pub card_w: f32,
+    pub card_h: f32,
+    pub card_radius: f32,
+    // The shaped glyphs of the text primitives: per primitive the range
+    // `glyph_at..glyph_end` of glyph ids and pen positions (px at 1x).
+    pub glyph_at: ChunkSeq[u64],
+    pub glyph_end: ChunkSeq[u64],
+    pub glyph_ids: ChunkSeq[u64],
+    pub glyph_xs: ChunkSeq[f32],
+    pub glyph_ys: ChunkSeq[f32]
 }
 
 pub fn scene_empty() -> Scene {
@@ -201,7 +219,18 @@ pub fn scene_empty() -> Scene {
         ligatures: ChunkSeq::new[bool](),
         text_at: ChunkSeq::new[u64](),
         text_end: ChunkSeq::new[u64](),
-        texts: ChunkSeq::new[u8]()
+        texts: ChunkSeq::new[u8](),
+        dpi: MIN_DPI,
+        card_x: 0.0,
+        card_y: 0.0,
+        card_w: 0.0,
+        card_h: 0.0,
+        card_radius: 0.0,
+        glyph_at: ChunkSeq::new[u64](),
+        glyph_end: ChunkSeq::new[u64](),
+        glyph_ids: ChunkSeq::new[u64](),
+        glyph_xs: ChunkSeq::new[f32](),
+        glyph_ys: ChunkSeq::new[f32]()
     }
 }
 
@@ -231,6 +260,19 @@ fn prim(
     s.ligatures.push(false);
     s.text_at.push(s.texts.len());
     s.text_end.push(s.texts.len());
+    s.glyph_at.push(s.glyph_ids.len());
+    s.glyph_end.push(s.glyph_ids.len());
+}
+
+// Records one shaped glyph of the primitive being built.
+fn push_glyph(inout s: Scene, id: u64, x: f32, y: f32) {
+    s.glyph_ids.push(id);
+    s.glyph_xs.push(x);
+    s.glyph_ys.push(y);
+}
+
+fn shadow(inout s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u64, alpha: u64) {
+    prim(inout s, PRIM_SHADOW, x, y, w, h, radius, 0.0, rgb, alpha);
 }
 
 fn rect(inout s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u64, alpha: u64) {
@@ -276,6 +318,15 @@ fn text_run(
     s.text_at.try_set(last, s.texts.len());
     s.texts.extend(in text);
     s.text_end.try_set(last, s.texts.len());
+    // The glyphs, each at its pen position (`Layout::run`).
+    let mut pen: u64 = 0;
+    let mut g: u64 = 0;
+    while g < shaped.glyphs.len() {
+        push_glyph(inout s, at_u64(in shaped.glyphs, g), x + nearest_f32(pen) * k, y);
+        pen = wrapping_add(pen, at_u64(in shaped.advances, g));
+        g = wrapping_add(g, 1);
+    }
+    s.glyph_end.try_set(last, s.glyph_ids.len());
 }
 
 // Width of `text` as a run, without appending it.
@@ -470,6 +521,18 @@ pub fn build_code_card_scene(
                 code.text_at.try_set(last, code.texts.len());
                 code.texts.extend(in display[abs..run_end]);
                 code.text_end.try_set(last, code.texts.len());
+                // The line-level glyphs of the run (`run.glyphs`).
+                let mut gi = i;
+                while gi < j {
+                    push_glyph(
+                        inout code,
+                        at_u64(in shaped.glyphs, gi),
+                        code_x + pen_at(in pen, gi),
+                        baseline
+                    );
+                    gi = wrapping_add(gi, 1);
+                }
+                code.glyph_end.try_set(last, code.glyph_ids.len());
             }
             i = j;
         }
@@ -645,7 +708,7 @@ pub fn build_code_card_scene(
     let mut layer = SHADOW_LAYERS;
     while layer >= 1 {
         let grow = nearest_f32(layer) * SHADOW_STEP;
-        rect(
+        shadow(
             inout scene,
             card_x - grow,
             card_y - grow + SHADOW_DROP,
@@ -713,6 +776,12 @@ pub fn build_code_card_scene(
     }
     scene.width_px = saturating_u64(width);
     scene.height_px = saturating_u64(height);
+    scene.dpi = dpi_scale;
+    scene.card_x = card_x;
+    scene.card_y = card_y;
+    scene.card_w = card_w;
+    scene.card_h = card_h;
+    scene.card_radius = RADIUS;
     true
 }
 
@@ -792,6 +861,20 @@ fn append(inout s: Scene, in src: Scene) {
         s.text_at.push(s.texts.len());
         s.texts.extend(in src.texts[from..to]);
         s.text_end.push(s.texts.len());
+        let gfrom = at_u64(in src.glyph_at, i);
+        let gto = at_u64(in src.glyph_end, i);
+        s.glyph_at.push(s.glyph_ids.len());
+        let mut g = gfrom;
+        while g < gto {
+            push_glyph(
+                inout s,
+                at_u64(in src.glyph_ids, g),
+                at_f32(in src.glyph_xs, g),
+                at_f32(in src.glyph_ys, g)
+            );
+            g = wrapping_add(g, 1);
+        }
+        s.glyph_end.push(s.glyph_ids.len());
         i = wrapping_add(i, 1);
     }
 }

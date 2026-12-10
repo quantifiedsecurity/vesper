@@ -17,7 +17,9 @@
 // 0, or an error's fields (`rep_*`) and then its code (the last byte);
 // src/report.ves reads them back into the message the Rust `CasError` shows.
 // An object id is its 34 bytes (domain tag, kind tag, digest).
-use @vesper/loom-cas-codec::id::{context, hex_into};
+use @vesper/loom-cas-codec::id::{context, hex_into, DERIVATION_CONTEXT};
+use @vesper/loom-cas-codec::drv::drv_scan;
+use @vesper/loom-cas-codec::DrvErr;
 use self::tree::{tree_scan, tree_encode_into};
 use @vesper/loom-cas-codec::name::{is_utf8, name_code};
 use self::fold::fold_into;
@@ -29,7 +31,9 @@ use @vesper/cas-fs::{
     cfs_set_workspace_mode, cfs_sync, cfs_sync_dir, cfs_unique_parts, cfs_write, KIND_EXISTS,
     KIND_NOT_FOUND
 };
-use @vesper-std/hash-sys::{hasher_new_derive_key, update, finalize_xof, hasher_free};
+use @vesper-std/hash-sys::{
+    hasher_new_derive_key, update, finalize_xof, hasher_free, derive_key_hash
+};
 
 pub copy enum CasStoreErr {
     CasRaised
@@ -722,15 +726,23 @@ fn object_lock_name(in id: Slice[u8]) -> ChunkSeq[u8] {
     n
 }
 
-// Whether the object at `path` still does not verify, under the repair
-// lock.
+// Whether the entry at `path` is still invalid, under the repair lock:
+// an object (`record` false: `id` and `size`) that does not verify, or a
+// derivation record (`id` is its key) that is corrupt.
 fn still_invalid(
     inout r: ChunkSeq[u8],
+    in root: Slice[u8],
+    record: bool,
     in id: Slice[u8],
     size: u64,
     in path: Slice[u8]
 ) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
-    check_existing(inout r, in id, in path, size) == 1
+    if !record {
+        return check_existing(inout r, in id, in path, size) == 1;
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut enc: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    read_record(inout r, in root, in id, in path, inout r#out, inout enc) == 2
 }
 
 // `Store::repair`: move a failed entry into quarantine/, serialized per
@@ -740,6 +752,7 @@ fn repair(
     in root: Slice[u8],
     in path: Slice[u8],
     in lock_name: Slice[u8],
+    record: bool,
     in id: Slice[u8],
     size: u64
 ) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
@@ -759,7 +772,7 @@ fn repair(
     // 0 valid, 1 still invalid, 2 the check raised. (A handler's raise arm
     // answers a value: assignments made in it do not reach this frame.)
     let verdict: u8 = handle Fail[CasStoreErr] in {
-        if still_invalid(inout r, in id, size, in path) {
+        if still_invalid(inout r, in root, record, in id, size, in path) {
             1
         } else {
             0
@@ -865,7 +878,7 @@ fn publish_object_at(
         }
         if existing == 1 {
             let lock = object_lock_name(in id);
-            repair(inout r, in root, in dest, in lock.as_slice(), in id, size);
+            repair(inout r, in root, in dest, in lock.as_slice(), false, in id, size);
         }
     }
     begin(inout r);
@@ -1178,6 +1191,337 @@ pub fn read_verified(
     if !same(in actual.as_slice(), in id) {
         fail_corrupt(inout r, in id, in actual.as_slice(), in path.as_slice());
     }
+    r.push(0);
+}
+
+// ---------------------------------------------------------------------------
+// Derivations.
+
+// Bytes of the derivation record header: "VLDR", the schema (1, 0, 0, 0)
+// and then the output id.
+const RECORD_MAGIC: Str = "VLDR";
+const RECORD_SCHEMA: u8 = 1;
+const RECORD_MAGIC_BYTES: u64 = 4;
+const RECORD_HEADER_PAD: u64 = 8;
+const DERIVATION_KEY_BYTES: u64 = 32;
+// The object tags a record's output id may start with: domains source (1) to
+// artifact (3), kinds blob (1) and tree (2).
+const DOMAIN_FIRST: u8 = 1;
+const DOMAIN_LAST: u8 = 3;
+const KIND_FIRST: u8 = 1;
+const KIND_LAST: u8 = 2;
+// Words of a scanned derivation encoding: domain tag, has_target, option
+// count, input count, then the strings and the input offsets.
+const DRV_WORD_DOMAIN: u64 = 0;
+const DRV_WORD_INPUTS: u64 = 3;
+// The domain tag is the first byte of an encoding.
+const DRV_DOMAIN_AT: u64 = 8;
+
+fn derivation_key(in enc: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut r#out = ChunkSeq::with_capacity[u8](DERIVATION_KEY_BYTES);
+    derive_key_hash(in DERIVATION_CONTEXT.as_bytes(), in enc, DERIVATION_KEY_BYTES, inout r#out);
+    r#out
+}
+
+fn record_path(
+    in root: Slice[u8],
+    in key: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+    let mut p = under2(in root, in "derivations".as_bytes(), in "v1".as_bytes());
+    shard_path(inout p, in key);
+    p
+}
+
+fn record_lock_name(in key: Slice[u8]) -> ChunkSeq[u8] {
+    let mut n = copy_of(in "drv-".as_bytes());
+    hex_into(in key, inout n);
+    n
+}
+
+fn fail_record(
+    inout r: ChunkSeq[u8],
+    in key: Slice[u8],
+    in path: Slice[u8]
+) eff [Fail[CasStoreErr]] {
+    begin(inout r);
+    r.extend(in key);
+    rep_bytes(inout r, in path);
+    raise_code(inout r, E_CORRUPT_RECORD);
+}
+
+// Whether `bytes` start with the record header.
+fn has_record_header(in bytes: Slice[u8]) -> bool {
+    let header = wrapping_add(RECORD_HEADER_PAD, ID_BYTES);
+    if bytes.len() < header {
+        return false;
+    }
+    let magic = RECORD_MAGIC.as_bytes();
+    let mut i: u64 = 0;
+    while i < RECORD_MAGIC_BYTES {
+        if byte(in bytes, i) != byte(in magic, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if byte(in bytes, RECORD_MAGIC_BYTES) != RECORD_SCHEMA {
+        return false;
+    }
+    let mut pad = wrapping_add(RECORD_MAGIC_BYTES, 1);
+    while pad < RECORD_HEADER_PAD {
+        if byte(in bytes, pad) != 0 {
+            return false;
+        }
+        pad = wrapping_add(pad, 1);
+    }
+    true
+}
+
+// `read_record`: 0 no record, 1 a valid one (its output id to `out` and
+// its inputs encoding to `enc`), 2 corrupt.
+fn read_record(
+    inout r: ChunkSeq[u8],
+    in root: Slice[u8],
+    in key: Slice[u8],
+    in path: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    inout enc: ChunkSeq[u8]
+) -> u8 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
+    let mut m = new_meta();
+    let err = meta_of(in path, inout m);
+    if err != 0 {
+        if not_found(err) {
+            return 0;
+        }
+        fail_io(inout r, OP_INSPECT_DERIVATION, in path, err);
+    }
+    if m.kind != K_FILE {
+        return 2;
+    }
+    let mut oerr: u64 = 0;
+    let mut f = match cfs_open_regular(in path, inout oerr) {
+        Option::Some(f) => f,
+        Option::None => {
+            if not_found(oerr) {
+                return 0;
+            }
+            return 2;
+        },
+    };
+    let mut rerr: u64 = 0;
+    let bytes = read_all(inout f, inout rerr);
+    cfs_close(sink f);
+    if rerr != 0 {
+        fail_io(inout r, OP_READ_DERIVATION, in path, rerr);
+    }
+    if !has_record_header(in bytes.as_slice()) {
+        return 2;
+    }
+    let header = wrapping_add(RECORD_HEADER_PAD, ID_BYTES);
+    let dom = byte(in bytes.as_slice(), RECORD_HEADER_PAD);
+    let knd = byte(in bytes.as_slice(), wrapping_add(RECORD_HEADER_PAD, 1));
+    if dom < DOMAIN_FIRST || dom > DOMAIN_LAST || knd < KIND_FIRST || knd > KIND_LAST {
+        return 2;
+    }
+    let e = copy_of(in bytes[header..bytes.len()]);
+    let mut info: u64 = 0;
+    let mut info2: u64 = 0;
+    let mut scanned_domain: u64 = 0;
+    let ok = handle Fail[DrvErr] in {
+        let words = drv_scan(in e.as_slice(), inout info, inout info2);
+        scanned_domain = word(in words.as_slice(), DRV_WORD_DOMAIN);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !ok {
+        return 2;
+    }
+    let k = derivation_key(in e.as_slice());
+    if !same(in k.as_slice(), in key) || scanned_domain != widen_u64(dom) {
+        return 2;
+    }
+    let id_at = RECORD_HEADER_PAD;
+    r#out = copy_of(in bytes[id_at..header]);
+    enc = e;
+    1
+}
+
+// The ids of a valid derivation encoding's inputs, 34 bytes each.
+fn input_ids(in e: Slice[u8]) -> ChunkSeq[u8] eff [Fail[DrvErr]] {
+    let mut info: u64 = 0;
+    let mut info2: u64 = 0;
+    let words = drv_scan(in e, inout info, inout info2);
+    let w = words.as_slice();
+    let n_inp = word(in w, DRV_WORD_INPUTS);
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_mul(n_inp, ID_BYTES));
+    let first = wrapping_sub(w.len(), n_inp);
+    let mut i: u64 = 0;
+    loop {
+        if i >= n_inp {
+            return r#out;
+        }
+        let at = word(in w, wrapping_add(first, i));
+        r#out.extend(in e[at..wrapping_add(at, ID_BYTES)]);
+        i = wrapping_add(i, 1);
+    }
+}
+
+// `publish_derivation`: `enc` is the inputs' (valid) encoding. Answers the
+// key and whether the record is new.
+pub fn publish_derivation(
+    inout r: ChunkSeq[u8],
+    in root: Slice[u8],
+    durable: bool,
+    in enc: Slice[u8],
+    in output: Slice[u8]
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
+    let key = derivation_key(in enc);
+    let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut domain: u8 = 0;
+    let ok = handle Fail[DrvErr] in {
+        ids = input_ids(in enc);
+        domain = byte(in enc, DRV_DOMAIN_AT);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if byte(in output, 0) != domain {
+        begin(inout r);
+        r.push(domain);
+        r.push(byte(in output, 0));
+        raise_code(inout r, E_DOMAIN_MISMATCH);
+    }
+    let n = ids.len() / ID_BYTES;
+    let mut i: u64 = 0;
+    loop {
+        if i > n {
+            break;
+        }
+        let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if i < n {
+            let at = wrapping_mul(i, ID_BYTES);
+            id.extend(in ids[at..wrapping_add(at, ID_BYTES)]);
+        } else {
+            id.extend(in output);
+        }
+        if !contains(inout r, in root, in id.as_slice()) {
+            fail_id(inout r, E_NOT_FOUND, in id.as_slice());
+        }
+        i = wrapping_add(i, 1);
+    }
+    let mut record = ChunkSeq::with_capacity[u8](wrapping_add(
+        wrapping_add(RECORD_HEADER_PAD, ID_BYTES),
+        enc.len()
+    ));
+    record.extend(in RECORD_MAGIC.as_bytes());
+    record.push(RECORD_SCHEMA);
+    let mut pad = wrapping_add(RECORD_MAGIC_BYTES, 1);
+    while pad < RECORD_HEADER_PAD {
+        record.push(0);
+        pad = wrapping_add(pad, 1);
+    }
+    record.extend(in output);
+    record.extend(in enc);
+    let dest = record_path(in root, in key.as_slice());
+    let cut = parent_len(in dest.as_slice());
+    create_dir_all(inout r, in dest[0..cut], OP_CREATE_SHARD);
+    let mut attempt: u64 = 0;
+    loop {
+        if attempt >= PUBLISH_ATTEMPTS {
+            break;
+        }
+        attempt = wrapping_add(attempt, 1);
+        let staged = stage_bytes(inout r, in root, durable, in record.as_slice());
+        let mut err: u64 = 0;
+        let p = cfs_publish(in staged.as_slice(), in dest.as_slice(), false, inout err);
+        if p == 2 {
+            discard(in staged.as_slice());
+            fail_io(inout r, OP_PUBLISH_DERIVATION, in dest.as_slice(), err);
+        }
+        if p == 0 {
+            sync_dir(inout r, durable, in dest[0..cut], OP_SYNC_SHARD);
+            begin(inout r);
+            r.extend(in key.as_slice());
+            r.push(1);
+            r.push(0);
+            return;
+        }
+        discard(in staged.as_slice());
+        let mut existing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut stored: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let got = read_record(
+            inout r,
+            in root,
+            in key.as_slice(),
+            in dest.as_slice(),
+            inout existing,
+            inout stored
+        );
+        if got == 1 {
+            if same(in existing.as_slice(), in output) {
+                begin(inout r);
+                r.extend(in key.as_slice());
+                r.push(0);
+                r.push(0);
+                return;
+            }
+            begin(inout r);
+            r.extend(in key.as_slice());
+            r.extend(in existing.as_slice());
+            r.extend(in output);
+            raise_code(inout r, E_DERIVATION_CONFLICT);
+        }
+        if got == 2 {
+            let lock = record_lock_name(in key.as_slice());
+            repair(
+                inout r,
+                in root,
+                in dest.as_slice(),
+                in lock.as_slice(),
+                true,
+                in key.as_slice(),
+                0
+            );
+        }
+    }
+    fail_id(inout r, E_CONTENTION, in output);
+}
+
+// `lookup_derivation`: answers 0, or 1 and the output id.
+pub fn lookup_derivation(
+    inout r: ChunkSeq[u8],
+    in root: Slice[u8],
+    in enc: Slice[u8]
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
+    let key = derivation_key(in enc);
+    let path = record_path(in root, in key.as_slice());
+    let mut output: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut stored: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let got = read_record(
+        inout r,
+        in root,
+        in key.as_slice(),
+        in path.as_slice(),
+        inout output,
+        inout stored
+    );
+    if got == 0 {
+        begin(inout r);
+        r.push(0);
+        r.push(0);
+        return;
+    }
+    if got == 2 || !same(in stored.as_slice(), in enc) {
+        fail_record(inout r, in key.as_slice(), in path.as_slice());
+    }
+    if !contains(inout r, in root, in output.as_slice()) {
+        fail_id(inout r, E_NOT_FOUND, in output.as_slice());
+    }
+    begin(inout r);
+    r.push(1);
+    r.extend(in output.as_slice());
     r.push(0);
 }
 

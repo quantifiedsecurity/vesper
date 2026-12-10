@@ -1,0 +1,306 @@
+// Paints a card scene into an RGBA pixmap the way crates/vesper-highlight's
+// raster.rs does with tiny-skia: rectangles, rounded rectangles, shadow rings,
+// circles, triangles, wavy underlines and glyph outlines, anti-aliased, at
+// a whole-number scale.
+use self::callouts::at_u64;
+use self::fixed::{at_f32, at_u64 as seq_u64};
+use self::font::Font;
+use self::glyf::glyph_path;
+use self::rpath::{
+    RPath, path_close, path_cubic_to, path_line_to, path_map, path_move_to, path_push_circle,
+    path_push_rect, path_quad_to, rect_valid, rpath_new
+};
+use self::rscan::{Paint, Pixmap, fill_path, paint_rgba8, pixmap_fill, pixmap_new};
+use self::scene::{
+    PRIM_CIRCLE, PRIM_RECT, PRIM_SHADOW, PRIM_SLOTS, PRIM_TEXT, PRIM_TRIANGLE, PRIM_WAVY,
+    SLOT_CORNER, SLOT_FONT_SIZE, SLOT_HEIGHT, SLOT_RADIUS, SLOT_WAVE_Y, SLOT_WIDTH, SLOT_X, SLOT_Y,
+    Scene
+};
+use self::stroke::wavy_path;
+
+const OPAQUE: u64 = 255;
+// The straight middle, left and right pieces of a rounded rect, and its corners.
+const INTERIOR_PIECES: u64 = 3;
+const PIECE_LEFT: u64 = 1;
+const PIECE_RIGHT: u64 = 2;
+const CORNERS: u64 = 4;
+const CORNER_TOP_RIGHT: u64 = 1;
+const CORNER_BOTTOM_LEFT: u64 = 2;
+const CORNER_BOTTOM_RIGHT: u64 = 3;
+const HALF: f32 = 0.5;
+// The control offset of a quarter circle as a cubic: 4/3 (sqrt 2 - 1).
+const QUARTER_CUBIC: f32 = 0.5522848;
+const TRIANGLE_SLOTS: u64 = 3;
+const POINT_SLOTS: u64 = 2;
+
+fn nums_at(in s: Scene, prim: u64, slot: u64) -> f32 {
+    at_f32(in s.nums, wrapping_add(wrapping_mul(prim, PRIM_SLOTS), slot))
+}
+
+// `push_rounded_rect`: a rectangle with quarter-circle corners as cubics.
+fn push_rounded_rect(inout p: RPath, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    let r = max(min(min(radius, w / 2.0), h / 2.0), 0.0);
+    if r == 0.0 {
+        path_push_rect(inout p, x, y, w, h);
+        return;
+    }
+    let k = r * QUARTER_CUBIC;
+    path_move_to(inout p, x + r, y);
+    path_line_to(inout p, x + w - r, y);
+    path_cubic_to(inout p, x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    path_line_to(inout p, x + w, y + h - r);
+    path_cubic_to(inout p, x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    path_line_to(inout p, x + r, y + h);
+    path_cubic_to(inout p, x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    path_line_to(inout p, x, y + r);
+    path_cubic_to(inout p, x, y + r - k, x + r - k, y, x + r, y);
+    path_close(inout p);
+}
+
+// Maps a user-space path to device space by the whole-number `scale`.
+fn to_device(inout p: RPath, scale: f32) {
+    if scale != 1.0 {
+        path_map(inout p, scale, scale, 0.0, 0.0);
+    }
+}
+
+fn fill_user(
+    inout pm: Pixmap,
+    inout p: RPath,
+    scale: f32,
+    even_odd: bool,
+    in paint: Paint,
+    aa: bool
+) {
+    to_device(inout p, scale);
+    fill_path(inout pm, in p, even_odd, in paint, aa);
+}
+
+fn is_aligned(v: f32, scale: f32) -> bool {
+    let scaled = v * scale;
+    scaled - floor(scaled) == 0.0
+}
+
+// `fill_rect` with the scale transform: a path of the rectangle.
+fn fill_rect_user(
+    inout pm: Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    in paint: Paint,
+    aa: bool
+) {
+    let mut p = rpath_new();
+    path_push_rect(inout p, x, y, w, h);
+    fill_user(inout pm, inout p, scale, false, in paint, aa);
+}
+
+// `fill_rounded`: opaque fills paint the straight interior as rectangles
+// and only the four corners as paths.
+fn fill_rounded(
+    inout pm: Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    rgb: u64,
+    alpha: u64,
+    scale: f32
+) {
+    let r = max(min(min(radius, w / 2.0), h / 2.0), 0.0);
+    let paint = paint_rgba8(rgb, alpha);
+    if alpha == OPAQUE && r > 0.0 {
+        let mut piece: u64 = 0;
+        while piece < INTERIOR_PIECES {
+            let mut rx = x + r;
+            let mut ry = y;
+            let mut rw = w - 2.0 * r;
+            let mut rh = h;
+            if piece == PIECE_LEFT {
+                rx = x;
+                ry = y + r;
+                rw = r;
+                rh = h - 2.0 * r;
+            } else if piece == PIECE_RIGHT {
+                rx = x + w - r;
+                ry = y + r;
+                rw = r;
+                rh = h - 2.0 * r;
+            }
+            if rect_valid(rx, ry, rx + rw, ry + rh) {
+                let aligned = is_aligned(rx, scale)
+                    && is_aligned(ry, scale)
+                    && is_aligned(rw, scale)
+                    && is_aligned(rh, scale);
+                fill_rect_user(inout pm, rx, ry, rw, rh, scale, in paint, aligned == false);
+            }
+            piece = wrapping_add(piece, 1);
+        }
+        let k = r * QUARTER_CUBIC;
+        let mut corner: u64 = 0;
+        while corner < CORNERS {
+            let mut cx = x + r;
+            let mut cy = y + r;
+            let mut sx: f32 = -1.0;
+            let mut sy: f32 = -1.0;
+            if corner == CORNER_TOP_RIGHT {
+                cx = x + w - r;
+                sx = 1.0;
+            } else if corner == CORNER_BOTTOM_LEFT {
+                cy = y + h - r;
+                sy = 1.0;
+            } else if corner == CORNER_BOTTOM_RIGHT {
+                cx = x + w - r;
+                cy = y + h - r;
+                sx = 1.0;
+                sy = 1.0;
+            }
+            let mut p = rpath_new();
+            path_move_to(inout p, cx, cy);
+            path_line_to(inout p, cx + sx * r, cy);
+            path_cubic_to(
+                inout p,
+                cx + sx * r,
+                cy + sy * k,
+                cx + sx * k,
+                cy + sy * r,
+                cx,
+                cy + sy * r
+            );
+            path_close(inout p);
+            fill_user(inout pm, inout p, scale, false, in paint, true);
+            corner = wrapping_add(corner, 1);
+        }
+    } else {
+        let mut p = rpath_new();
+        push_rounded_rect(inout p, x, y, w, h, radius);
+        fill_user(inout pm, inout p, scale, false, in paint, true);
+    }
+}
+
+// Paints `scene` at `scale` (1 to 4) over a fresh pixmap.
+pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
+    let width = wrapping_mul(scene.width_px, scale_px);
+    let height = wrapping_mul(scene.height_px, scale_px);
+    let mut pm = pixmap_new(width, height);
+    let scale = nearest_f32(scale_px);
+    let units = nearest_f32(font.units_per_em);
+    let canvas_w = nearest_f32(scene.width_px);
+    let canvas_h = nearest_f32(scene.height_px);
+    let mut i: u64 = 0;
+    while i < scene.kinds.len() {
+        let kind = at_u64(in scene.kinds, i);
+        let rgb = at_u64(in scene.rgbs, i);
+        let alpha = at_u64(in scene.alphas, i);
+        if kind == PRIM_RECT {
+            let x = nums_at(in scene, i, SLOT_X);
+            let y = nums_at(in scene, i, SLOT_Y);
+            let w = nums_at(in scene, i, SLOT_WIDTH);
+            let h = nums_at(in scene, i, SLOT_HEIGHT);
+            let covers = x <= 0.0 && y <= 0.0 && w >= canvas_w && h >= canvas_h;
+            if covers && alpha == OPAQUE {
+                let paint = paint_rgba8(rgb, OPAQUE);
+                pixmap_fill(inout pm, in paint);
+            } else {
+                fill_rounded(
+                    inout pm,
+                    x,
+                    y,
+                    w,
+                    h,
+                    nums_at(in scene, i, SLOT_CORNER),
+                    rgb,
+                    alpha,
+                    scale
+                );
+            }
+        } else if kind == PRIM_SHADOW {
+            let mut p = rpath_new();
+            push_rounded_rect(
+                inout p,
+                nums_at(in scene, i, SLOT_X),
+                nums_at(in scene, i, SLOT_Y),
+                nums_at(in scene, i, SLOT_WIDTH),
+                nums_at(in scene, i, SLOT_HEIGHT),
+                nums_at(in scene, i, SLOT_CORNER)
+            );
+            push_rounded_rect(
+                inout p,
+                scene.card_x,
+                scene.card_y,
+                scene.card_w,
+                scene.card_h,
+                scene.card_radius
+            );
+            let paint = paint_rgba8(rgb, alpha);
+            fill_user(inout pm, inout p, scale, true, in paint, true);
+        } else if kind == PRIM_CIRCLE {
+            let mut p = rpath_new();
+            path_push_circle(
+                inout p,
+                nums_at(in scene, i, SLOT_X),
+                nums_at(in scene, i, SLOT_Y),
+                nums_at(in scene, i, SLOT_RADIUS)
+            );
+            let paint = paint_rgba8(rgb, alpha);
+            fill_user(inout pm, inout p, scale, false, in paint, true);
+        } else if kind == PRIM_TRIANGLE {
+            let mut p = rpath_new();
+            let mut n: u64 = 0;
+            while n < TRIANGLE_SLOTS {
+                let px = nums_at(in scene, i, wrapping_mul(n, POINT_SLOTS));
+                let py = nums_at(in scene, i, wrapping_add(wrapping_mul(n, POINT_SLOTS), 1));
+                if n == 0 {
+                    path_move_to(inout p, px, py);
+                } else {
+                    path_line_to(inout p, px, py);
+                }
+                n = wrapping_add(n, 1);
+            }
+            path_close(inout p);
+            let paint = paint_rgba8(rgb, alpha);
+            fill_user(inout pm, inout p, scale, false, in paint, true);
+        } else if kind == PRIM_WAVY {
+            let x0 = nums_at(in scene, i, SLOT_X);
+            let x1 = nums_at(in scene, i, SLOT_Y);
+            let y = nums_at(in scene, i, SLOT_WAVE_Y);
+            let mut p = rpath_new();
+            wavy_path(inout p, x0, x1, y, scale);
+            let paint = paint_rgba8(rgb, alpha);
+            fill_user(inout pm, inout p, scale, false, in paint, true);
+        } else if kind == PRIM_TEXT {
+            let font_px = nums_at(in scene, i, SLOT_FONT_SIZE);
+            let k = font_px / units;
+            let paint = paint_rgba8(rgb, OPAQUE);
+            let from = at_u64(in scene.glyph_at, i);
+            let to = at_u64(in scene.glyph_end, i);
+            let mut g = from;
+            while g < to {
+                let id = seq_u64(in scene.glyph_ids, g);
+                let gx = at_f32(in scene.glyph_xs, g);
+                let gy = at_f32(in scene.glyph_ys, g);
+                let mut glyph = rpath_new();
+                if glyph_path(in font, id, inout glyph) {
+                    if scale == 1.0 {
+                        path_map(inout glyph, k, 0.0 - k, gx, gy);
+                    } else {
+                        path_map(
+                            inout glyph,
+                            scale * k,
+                            scale * (0.0 - k),
+                            scale * gx + 0.0,
+                            scale * gy + 0.0
+                        );
+                    }
+                    fill_path(inout pm, in glyph, false, in paint, true);
+                }
+                g = wrapping_add(g, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    pm
+}
