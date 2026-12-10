@@ -92,8 +92,8 @@ use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_modul
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
     checked_typing_input_words_of, lowering_typing_input_words_of, plain_conformance_input_words_of,
-    typing_input_words, typing_input_words_of, verification_typing_input_words,
-    without_generated_bodies
+    plain_lowering_input_words_of, typing_input_words, typing_input_words_of,
+    verification_typing_input_words, without_generated_bodies
 };
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -309,6 +309,116 @@ fn lean_lower_input_words_kind(in source: Str, in a: Ast, generators: bool) -> C
         Option::Some(t) => t,
         Option::None => return status(code),
     };
+    lean_lower_words_typed(inout t)
+}
+
+// The module the Pact front end ends with for the lowered module `a` of
+// `source` (its generators lowered by `lower_shells`): the instances that stand
+// in place of its bounded functions (pass 2), or its plain conformance module.
+// None when the front end finds a diagnostic, declines, or leaves a module
+// whose trait calls the resolver still has to rewrite.
+pub fn pact_lowering_module(in source: Str, in a: Ast) -> Option[InjectedModule] {
+    match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::CleanModule(m) => {
+            if m.second || m.plain {
+                return Option::Some(m);
+            }
+            Option::None
+        },
+        DeferredFields::Complete(_) => Option::None,
+        DeferredFields::WorldPending(_, _, _) => Option::None,
+    }
+}
+
+// `ExprKind` of a `handle` block.
+const EX_HANDLE: u8 = 16;
+
+// Whether the handlers of the module can shadow one another: one is labelled,
+// or two handle the same effect. Rust's checked world then labels the effect
+// row of a call under them with the scope's handler (`$capN` in an instance's
+// key), evidence the instances here do not carry, so a generator created in
+// one scope and polled in another would read its handlers from the poll site.
+pub fn handler_scopes_ambiguous(in a: Ast) -> bool {
+    let mut seen = ChunkSeq::new[u32]();
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind != EX_HANDLE {
+            continue;
+        }
+        let effect = match a.effect_nodes.get(idx_from_raw[EffectNode](e.a)) {
+            Option::Some(node) => node,
+            Option::None => return true,
+        };
+        if effect.label != none() {
+            return true;
+        }
+        for j in 0..seen.len() {
+            if seen.try_get(j).unwrap_or(none()) == effect.name {
+                return true;
+            }
+        }
+        seen.push(effect.name);
+    }
+    false
+}
+
+// `m` with its module replaced by `module` (the optimizer's rewrite of it).
+pub fn pact_with_module(sink m: InjectedModule, sink module: Ast) -> InjectedModule {
+    let mut r = m;
+    r.module = module;
+    r
+}
+
+// The typed world of an elaborated module read for a lowering: every body is
+// typed, the lowered generators' glue included.
+fn typed_pact_lowering(in m: InjectedModule, inout code: u64) -> Option[Typed] {
+    let typing = if m.plain {
+        plain_lowering_input_words_of(in m.text.as_str(), in m.module)
+    } else {
+        lowering_typing_input_words_of(in m.text.as_str(), in m.module)
+    };
+    if word_at(in typing, 0) != PRODUCED {
+        code = DECLINED_WORLD;
+        return Option::None;
+    }
+    let w = checked_collected_of(in m.module);
+    let (answers, answer_texts) = injected_answers(in m, in typing);
+    typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )
+}
+
+// `lean_lower_input_words_lowered_of` of an elaborated module (`pact_lowering_module`).
+pub fn lean_lower_input_words_pact(in m: InjectedModule) -> ChunkSeq[u64] {
+    let mut code = PRODUCED;
+    let mut t = match typed_pact_lowering(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    lean_lower_words_typed(inout t)
+}
+
+// `optimizer_types_lowered` of an elaborated module.
+pub fn optimizer_types_pact(in m: InjectedModule) -> Option[OptimizerTypes] {
+    let mut code = PRODUCED;
+    let mut t = match typed_pact_lowering(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let mut scratch = String::new();
+    let ast = ast_clone_in_heap(in m.module, inout scratch);
+    optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
+}
+
+fn lean_lower_words_typed(inout t: Typed) -> ChunkSeq[u64] {
     let lower = lower_typed(inout t);
     if word_at(in lower.words, 0) != PRODUCED {
         return lower.words;

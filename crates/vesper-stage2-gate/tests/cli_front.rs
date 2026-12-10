@@ -2779,17 +2779,17 @@ const LEAN_GENERATOR_ANSWERS: &[&str] = &[
     "generator_negation",
     "generator_open_row",
     "generator_overflow",
+    "generator_residual_helper",
     "generator_saturating_casts",
     "generator_try",
 ];
 
 /// The fixtures with generators it still declines: callbacks that the
-/// extraction has no model for yet, a trait-bound generator that needs the
-/// Pact front end, and linear generators whose frames hold owned captures.
+/// extraction has no model for yet, and linear generators whose frames hold
+/// owned captures.
 const LEAN_GENERATOR_DECLINES: &[&str] = &[
     "generator_captured_callback",
     "generator_residual_callback",
-    "generator_residual_helper",
     "linear_generator",
     "owned_effect_branch",
     "owned_effect_nested",

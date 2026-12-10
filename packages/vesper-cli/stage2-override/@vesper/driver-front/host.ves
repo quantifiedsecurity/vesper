@@ -14,10 +14,14 @@ use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
     TensorModule, checked_all, checked_all_of, emit_ir_input_words_of,
-    lean_lower_input_words_lowered_of, lean_lower_input_words_of, optimizer_types,
-    optimizer_types_lowered, run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
+    lean_lower_input_words_lowered_of, lean_lower_input_words_of, handler_scopes_ambiguous,
+    lean_lower_input_words_pact, optimizer_types, optimizer_types_pact, pact_lowering_module,
+    pact_with_module, optimizer_types_lowered, run_lower_input_words_of, tensor_diagnostics_debug,
+    tensor_module_of
 };
-use @vesper/check-collect::{decls_bytes_of, has_generator, name_text};
+use @vesper/check-collect::{
+    decls_bytes_of, has_generator, name_text, typing_declined_with_lowered_generators
+};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
@@ -632,6 +636,15 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if arg.try_get(0).unwrap_or(0) != EMIT_LEAN_LOWER_INPUT {
         return not_yet(inout s);
     }
+    match pact_lean_words(in s) {
+        PactLean::PactNone => {},
+        PactLean::PactDeclined => return not_yet(inout s),
+        PactLean::PactWords(words) => {
+            s.text.clear();
+            push_word_bytes(inout s.text, in words, 1);
+            return EMIT_LEAN_GENERATOR_RESULT;
+        },
+    }
     let (text, parsed) = match lowering_module_of(in s, true) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
@@ -658,6 +671,79 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
         return EMIT_LEAN_GENERATOR_RESULT;
     }
     EMIT_LEAN_LOWER_RESULT
+}
+
+// What `pact_lean_words` finds.
+enum PactLean {
+    // The module needs no Pact front end (or holds no generator): the plain
+    // lowering reads it.
+    PactNone,
+    // The front end or the optimizer does not answer the module yet.
+    PactDeclined,
+    // The lowering input (`INPUT_PRODUCED`, then the words).
+    PactWords(ChunkSeq[u64])
+}
+
+// The lowering input of a single-file module with generators that needs the
+// Pact front end (trait bounds, conformances): the module its front end ends
+// with, the instances in place of the bounded functions, is what the AST
+// optimizer and the extraction read, as Rust's elaborated world is.
+fn pact_lean_words(in s: HostSession) -> PactLean {
+    if s.expansion.len() != 0 || s.include_tests || s.packaged {
+        return PactLean::PactNone;
+    }
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return PactLean::PactNone,
+    };
+    let parsed = match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return PactLean::PactNone,
+    };
+    if !has_generator(in parsed) {
+        return PactLean::PactNone;
+    }
+    let ambiguous = handler_scopes_ambiguous(in parsed);
+    let lowered = match lower_shells(in text.as_str(), sink parsed) {
+        ShellLowering::Lowered(lowered) => lowered,
+        ShellLowering::Refused(_) => return PactLean::PactNone,
+    };
+    if !typing_declined_with_lowered_generators(in text.as_str(), in lowered) {
+        return PactLean::PactNone;
+    }
+    if ambiguous {
+        return PactLean::PactDeclined;
+    }
+    let first = match pact_lowering_module(in text.as_str(), in lowered) {
+        Option::Some(m) => m,
+        Option::None => return PactLean::PactDeclined,
+    };
+    let m = if s.ast_optimize {
+        let typed = match optimizer_types_pact(in first) {
+            Option::Some(t) => t,
+            Option::None => return PactLean::PactDeclined,
+        };
+        let (optimized, changed) = optimize_checked(
+            sink typed.ast,
+            in typed.codes,
+            in typed.inferred
+        );
+        if changed {
+            pact_with_module(sink first, sink optimized)
+        } else {
+            first
+        }
+    } else {
+        first
+    };
+    if has_linear_capture(in m.module) {
+        return PactLean::PactDeclined;
+    }
+    let words = lean_lower_input_words_pact(in m);
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return PactLean::PactDeclined;
+    }
+    PactLean::PactWords(words)
 }
 
 // Whether a lowered generator keeps an owned value in a linear capture slot
