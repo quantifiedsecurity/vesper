@@ -150,6 +150,7 @@ fn manifest(rng: &mut Rng, own: &str) -> Manifest {
             } else {
                 vec![]
             },
+            windows_subsystem: rng.chance(10).then(|| "windows".to_owned()),
         },
         features,
         dependencies,

@@ -42,6 +42,7 @@ fn manifest(
             forbid_unsafe_ffi: true,
             vsys: vec![],
             objects: vec![],
+            windows_subsystem: None,
         },
         features: BTreeMap::new(),
         dependencies: dep_map,

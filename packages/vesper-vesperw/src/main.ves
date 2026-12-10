@@ -1,0 +1,77 @@
+// `vesperw.exe`: the Windows GUI-subsystem launcher for unattended Vesper
+// scripts (src/bin/vesperw.rs, #7036). It starts the `vesper.exe` beside it
+// with its own arguments and no console window, in a job object of its own
+// that kills the child when the launcher goes away, and exits with the
+// child's status. Run from a program without a console (a scheduled task, a
+// shell association) a console `vesper.exe` would otherwise flash a window.
+// A launcher has no console to print to either, so a failure to start the
+// interpreter is only the exit status.
+use @vesper-std/env::{arg_bytes, arg_count, current_exe_bytes};
+use @vesper-std/fs::{IoError};
+use @vesper-std/process::{
+    arg_bytes as process_arg, command_path, hide_window, process_group, release, spawn, wait
+};
+
+// The console interpreter that sits beside this launcher.
+const INTERPRETER: Str = "vesper.exe";
+const BACKSLASH: u8 = 92;
+const SLASH: u8 = 47;
+// The status of a launcher that could not start its interpreter.
+const EXIT_FAILED: u64 = 1;
+// Argument 0 is the launcher's own name; the interpreter gets the rest.
+const FIRST_FORWARDED: u64 = 1;
+
+// `launcher` with its file name replaced by `name`.
+fn beside(in launcher: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut end = launcher.len();
+    loop {
+        if end == 0 {
+            break;
+        }
+        let b = match launcher.try_get(wrapping_sub(end, 1)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if b == BACKSLASH || b == SLASH {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in launcher[0..end]);
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let launcher = handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    };
+    if launcher.len() == 0 {
+        return EXIT_FAILED;
+    }
+    let program = beside(in launcher.as_slice(), in INTERPRETER);
+    let mut command = command_path(in program.as_slice());
+    let count = arg_count();
+    for i in FIRST_FORWARDED..count {
+        match arg_bytes(i) {
+            Option::Some(text) => process_arg(inout command, in text.as_slice()),
+            Option::None => {},
+        }
+    }
+    process_group(inout command);
+    hide_window(inout command);
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => wrapping_u64(status.code),
+        Result::Err(_) => EXIT_FAILED,
+    }
+}

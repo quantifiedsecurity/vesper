@@ -23,6 +23,7 @@ fn package(s: &str, version: &str) -> Manifest {
             forbid_unsafe_ffi: true,
             vsys: vec![],
             objects: vec![],
+            windows_subsystem: None,
         },
         features: Default::default(),
         dependencies: Default::default(),

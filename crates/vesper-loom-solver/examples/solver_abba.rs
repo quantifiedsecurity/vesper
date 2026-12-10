@@ -123,6 +123,7 @@ fn request(n: usize) -> ResolveRequest {
                     forbid_unsafe_ffi: !ceiling.contains("Ffi[LibA]"),
                     vsys: vec![],
                     objects: vec![],
+                    windows_subsystem: None,
                 },
                 features,
                 dependencies,

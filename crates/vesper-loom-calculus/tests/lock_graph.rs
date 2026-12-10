@@ -516,6 +516,7 @@ fn solution(rng: &mut Rng) -> Solution {
                     forbid_unsafe_ffi: rng.chance(70),
                     vsys: vec![],
                     objects: vec![],
+                    windows_subsystem: None,
                 },
                 features,
                 dependencies,

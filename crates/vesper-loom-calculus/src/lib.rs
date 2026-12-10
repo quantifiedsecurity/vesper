@@ -103,8 +103,15 @@ pub struct Package {
     /// and links them into every executable that depends on the package.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<String>,
+    /// The PE subsystem a Windows executable of this package is linked for,
+    /// `"console"` (the default) or `"windows"` (no console window): what
+    /// `vesper build` reads for the `vesperw.exe` launcher (#7036). Loom
+    /// does not resolve with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_subsystem: Option<String>,
 }
-/// As derived, except that an empty `vsys` or `objects` is left out, so the
+/// As derived, except that an empty `vsys` or `objects` and an absent
+/// `windows_subsystem` are left out, so the
 /// debug text of a manifest without them (which differential digests hash)
 /// is what it was before the fields existed.
 impl std::fmt::Debug for Package {
@@ -121,6 +128,9 @@ impl std::fmt::Debug for Package {
         }
         if !self.objects.is_empty() {
             s.field("objects", &self.objects);
+        }
+        if self.windows_subsystem.is_some() {
+            s.field("windows_subsystem", &self.windows_subsystem);
         }
         s.finish()
     }

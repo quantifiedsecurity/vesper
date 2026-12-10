@@ -103,6 +103,7 @@ fn solution(n: usize, bump: u64) -> Solution {
                     forbid_unsafe_ffi: !ceiling.contains("Ffi[LibA]"),
                     vsys: vec![],
                     objects: vec![],
+                    windows_subsystem: None,
                 },
                 features,
                 dependencies,

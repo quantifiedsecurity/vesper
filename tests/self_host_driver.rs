@@ -729,6 +729,36 @@ fn windows_link_matches_rust() {
     }
 }
 
+#[test]
+fn windows_link_subsystem_changes_only_the_subsystem_arguments() {
+    use vesper::native::windows::link_args;
+
+    let entry = driver().entry("windows_link_subsystem_check", true);
+    let output = "out/app.exe";
+    let words = entry.words(output.as_bytes());
+    let mut at = 0;
+    let console = String::from_utf8(unpack(&words, &mut at)).unwrap();
+    let gui = String::from_utf8(unpack(&words, &mut at)).unwrap();
+    assert_eq!(at, words.len());
+
+    let want_console: Vec<String> = link_args(&[PathBuf::from("a.obj")], Path::new(output))
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(console, want_console.join("\0"));
+
+    // The GUI link swaps the console subsystem for the window subsystem and
+    // names `main`'s startup stub as the entry; nothing else moves.
+    let mut want_gui = want_console.clone();
+    let at = want_gui
+        .iter()
+        .position(|arg| arg == "/SUBSYSTEM:CONSOLE")
+        .expect("console subsystem argument");
+    want_gui[at] = "/SUBSYSTEM:WINDOWS".into();
+    want_gui.insert(at + 1, "/ENTRY:mainCRTStartup".into());
+    assert_eq!(gui, want_gui.join("\0"));
+}
+
 fn encode_diagnostics_stream(ds: &[vesper::ast::Diagnostic]) -> Vec<u8> {
     let mut out = Vec::new();
     let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());

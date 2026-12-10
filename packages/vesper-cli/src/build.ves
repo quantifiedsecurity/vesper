@@ -41,9 +41,10 @@ use @vesper/driver::{
     lib_instance_directives, lib_job_checks, lib_mode, list_instance, list_link_search, parse,
     parsed_help, parsed_ok, slot_codegen, slot_entry, slot_input, slot_interface, slot_lib_name,
     slot_linker, slot_output, slot_policy, slot_rust_binding, slot_rust_types, slot_target,
-    slot_target_features, value_end, value_start, windows_link_args_nul, windows_linker_flavor,
-    with_extension
+    slot_target_features, value_end, value_start, windows_link_args_subsystem_nul,
+    windows_linker_flavor, with_extension, WindowsSubsystem
 };
+use @vesper-std/toml::{parse as parse_toml};
 use @vesper/ast::{Ast};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -101,6 +102,14 @@ const OBJECT_EXTENSION: Str = "vesper.o";
 const ENTRY: Str = "main";
 // A package is a directory with this manifest.
 const MANIFEST: Str = "/Loom.toml";
+// `[package] windows_subsystem` of the program's manifest: which PE subsystem
+// a Windows executable is linked for, `"console"` (the default) or
+// `"windows"`, which starts without a console window.
+const PACKAGE_KEY: Str = "package";
+const SUBSYSTEM_KEY: Str = "windows_subsystem";
+const SUBSYSTEM_CONSOLE: Str = "console";
+const SUBSYSTEM_WINDOWS: Str = "windows";
+const SUBSYSTEM_UNKNOWN: Str = "Loom.toml: `windows_subsystem` must be \"console\" or \"windows\"";
 // The link's arguments after the object.
 const LINK_OUTPUT_FLAG: Str = "-o";
 const LINK_LIBM: Str = "-lm";
@@ -803,6 +812,48 @@ fn windows_linker(
     find_lld_link(windows_host)
 }
 
+// The PE subsystem of the executable built from the package at `root`: its
+// manifest's `[package] windows_subsystem`, or the console. `Err` is the
+// message of an unknown value. Only a Windows target reads it.
+fn package_subsystem(in root: Slice[u8]) -> Result[u8, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in root);
+    path.extend(in MANIFEST.as_bytes());
+    let bytes = handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    };
+    let doc = parse_toml(in bytes.as_slice());
+    let table = match doc.root_id() {
+        Option::Some(root_id) => doc.field(root_id, in PACKAGE_KEY),
+        Option::None => Option::None,
+    };
+    let id = match table {
+        Option::Some(table_id) => doc.field(table_id, in SUBSYSTEM_KEY),
+        Option::None => Option::None,
+    };
+    let value_id = match id {
+        Option::Some(value_id) => value_id,
+        Option::None => {
+            return Result::Ok(WindowsSubsystem::Console);
+        },
+    };
+    match doc.string_bytes(value_id) {
+        Option::Some(text) => {
+            if eq(in text.as_slice(), in SUBSYSTEM_WINDOWS.as_bytes()) {
+                Result::Ok(WindowsSubsystem::Windows)
+            } else if eq(in text.as_slice(), in SUBSYSTEM_CONSOLE.as_bytes()) {
+                Result::Ok(WindowsSubsystem::Console)
+            } else {
+                Result::Err(str_bytes(in SUBSYSTEM_UNKNOWN))
+            }
+        },
+        Option::None => Result::Err(str_bytes(in SUBSYSTEM_UNKNOWN)),
+    }
+}
+
 // `native_windows::link` for the one object: the MSVC-style link of
 // `object` into `path`. 0, or the failed command's status once its error
 // is printed.
@@ -812,7 +863,8 @@ fn link_windows(
     in path: Slice[u8],
     in plan: Slice[u8],
     in o: Options,
-    windows_host: bool
+    windows_host: bool,
+    subsystem: u8
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let mut program = windows_linker(in linker, windows_host);
     // Outside a developer shell `LIB` is unset: borrow the installed Visual
@@ -828,7 +880,7 @@ fn link_windows(
         }
     }
     let flavor = windows_linker_flavor(in program.as_slice());
-    let arguments = windows_link_args_nul(flavor, in path, in object);
+    let arguments = windows_link_args_subsystem_nul(flavor, subsystem, in path, in object);
     let all = arguments.as_slice();
     // The package objects: a prebuilt object as it is, a source compiled.
     let mut package_objects: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
@@ -1156,6 +1208,19 @@ fn build_executable(
     if triple.len() == 0 {
         return not_yet_str(in NOT_YET_HOST);
     }
+    // A package's manifest picks the Windows subsystem; any other build links
+    // for the console.
+    let mut subsystem = WindowsSubsystem::Console;
+    if package && is_windows(in triple.as_slice()) {
+        match package_subsystem(in root) {
+            Result::Ok(chosen) => {
+                subsystem = chosen;
+            },
+            Result::Err(message) => {
+                return error(in message.as_slice());
+            },
+        }
+    }
     let path = if has(in o, slot_output()) {
         value(in o, slot_output())
     } else {
@@ -1245,7 +1310,8 @@ fn build_executable(
             in path.as_slice(),
             in plan.as_slice(),
             in o,
-            windows_host
+            windows_host,
+            subsystem
         )
     } else {
         link(

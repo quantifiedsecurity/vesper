@@ -709,6 +709,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-traceparent, `vesper-traceparent` in Vesper (#6647): built by the shipped compiler and compared with the Rust tool on 38 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-vesperw",
+        "@vesper/vesperw, the Windows GUI-subsystem launcher in Vesper (#7036): a Windows-only executable (`windows_subsystem = \"windows\"`), built by the shipped compiler for x86_64-pc-windows-msvc; not part of the Stage 2 corpus",
+    ),
+    (
         "vesper-msvc",
         "@vesper/msvc, Visual Studio discovery for the Windows link (#6518): built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and of @vesper/driver-passes",
     ),
