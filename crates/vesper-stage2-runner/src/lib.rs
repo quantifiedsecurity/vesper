@@ -19,6 +19,7 @@ pub mod ctl;
 pub mod shared;
 pub mod sources;
 pub mod threads;
+pub mod vcl;
 pub mod wasi;
 
 pub use threads::{RunOptions, RunReport, run};

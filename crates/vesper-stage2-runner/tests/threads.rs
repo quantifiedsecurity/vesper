@@ -286,7 +286,7 @@ fn decommit_zeroes_pages_and_returns_them() {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
     use vesper_stage2_runner::shared::{DECOMMIT_SLABS, SharedEnv};
     const FILL_PAGES: usize = 1024; // 64 MiB
-    let engine = vesper_stage2_runner::threads::build_engine(&options()).unwrap();
+    let engine = vesper_stage2_runner::threads::build_engine(&options(), true).unwrap();
     let slabs = wasmtime::SharedMemory::new(
         &engine,
         wasmtime::MemoryType::shared(FILL_PAGES as u32, FILL_PAGES as u32 * 2).unwrap(),
@@ -298,6 +298,7 @@ fn decommit_zeroes_pages_and_returns_them() {
         mem_world: None,
         mem_slabs: Some(slabs.clone()),
         protected_world_bytes: AtomicU32::new(0),
+        threaded: true,
         max_threads: 0,
         next_tid: AtomicI32::new(1),
         aborted: AtomicBool::new(false),

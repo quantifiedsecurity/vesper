@@ -55,3 +55,38 @@ yet.
 vesper-stage2-runner --report --dir "$PWD=." --dir /tmp/out=/out \
   bootstrap/stage2-seed/stage2.wasm packages/vesper-stage2 /out/stage2.wasm main
 ```
+
+## Builders on the runner: the `vcl` imports (#6969)
+
+A port builder, exe builder or `vesper` itself imports the Cranelift
+interface `vesper:cranelift/vcl@0.1.0` (143 functions). Under `wasmtime run`
+it is composed with the Cranelift wasm component (`wac plug`); on the runner
+the imports are served by the native shim (`vesper-cranelift-sys`), so
+Cranelift runs as native code outside the guest's memory.
+
+`build.rs` generates the host functions from
+`packages/vesper-cranelift/cranelift.vsys`, the file the Vesper side is
+generated from, so a new function cannot be forgotten
+(`every_vcl_function_has_an_import` checks the list against the WIT). The
+mapping is the component's: a handle is a 64-bit address (0 is none); a `u8`
+slice is a pointer and length into guest memory, passed to the shim without a
+copy; any other slice is a list of 64-bit words; a mutable slice comes back
+through the return area (the scalar first, then a pointer/length pair per
+slice); `vcl_object_publish` returns an id that `take_published` redeems.
+
+Run a builder:
+
+```sh
+vesper-stage2-runner --report --memory-reservation 17179869184 \
+  --env VESPER_STAGE2_HEAP_PAGES=131072 --dir "$OUT=/w" \
+  port-builder.wasm port-builder /w/in aegis x86_64-unknown-linux-gnu \
+  /w/aegis.o /w/aegis.iface /w/aegis.binding /w/vesper_aegis.status
+```
+
+`tests/builder.rs` does this for `vesper-aegis` and compares with the
+component path (needs `VESPER_PORT_BUILDER`, `VESPER_PORT_BUILDER_COMPOSED`
+and `VESPER_WASMTIME`; skipped otherwise).
+
+Epoch interruption (needed so a trap in one thread stops the others) costs
+about 20% of single-threaded speed, so the engine enables it only for modules
+that import `wasi.thread-spawn`.

@@ -233,13 +233,26 @@ fn write_at(f: &File, buf: &[u8], off: u64) -> std::io::Result<usize> {
 
 /// The guest's linear memory as raw bytes. It is re-read after every guest
 /// call, because `cabi_realloc` may grow (and move) it.
-struct Guest {
+pub(crate) struct Guest {
     ptr: *mut u8,
     len: usize,
 }
 
-fn guest(c: &mut Caller<'_, HostState>) -> wasmtime::Result<Guest> {
-    match c.get_export(MEMORY_EXPORT) {
+pub(crate) fn guest(c: &mut Caller<'_, HostState>) -> wasmtime::Result<Guest> {
+    // Looking the export up by name costs a hash per call; the handle is
+    // the same for the life of the instance.
+    let cached = c.data().memory.get().cloned();
+    let export = match cached {
+        Some(e) => Some(e),
+        None => {
+            let e = c.get_export(MEMORY_EXPORT);
+            if let Some(found) = e.clone() {
+                let _ = c.data().memory.set(found);
+            }
+            e
+        }
+    };
+    match export {
         Some(Extern::Memory(m)) => Ok(Guest {
             ptr: m.data_ptr(&*c),
             len: m.data_size(&*c),
@@ -256,7 +269,10 @@ fn guest(c: &mut Caller<'_, HostState>) -> wasmtime::Result<Guest> {
 }
 
 impl Guest {
-    fn slice(&self, at: u32, len: u32) -> wasmtime::Result<&[u8]> {
+    pub(crate) fn base(&self) -> *mut u8 {
+        self.ptr
+    }
+    pub(crate) fn slice(&self, at: u32, len: u32) -> wasmtime::Result<&[u8]> {
         let end = at as usize + len as usize;
         if end > self.len {
             wasmtime::bail!("guest pointer {at:#x}+{len:#x} is out of bounds");
@@ -265,7 +281,7 @@ impl Guest {
         // on this thread.
         Ok(unsafe { std::slice::from_raw_parts(self.ptr.add(at as usize), len as usize) })
     }
-    fn put(&self, at: u32, bytes: &[u8]) -> wasmtime::Result<()> {
+    pub(crate) fn put(&self, at: u32, bytes: &[u8]) -> wasmtime::Result<()> {
         let end = at as usize + bytes.len();
         if end > self.len {
             wasmtime::bail!("guest pointer {at:#x}+{:#x} is out of bounds", bytes.len());
