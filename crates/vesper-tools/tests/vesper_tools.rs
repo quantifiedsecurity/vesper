@@ -4278,6 +4278,334 @@ const REFUTE_CASES: &[Case] = &[
     ),
 ];
 
+/// The source file and the card of a `vesper-shot` case.
+const SHOT_FILE: &str = "a.ves";
+const SHOT_OUTPUT: &str = "out.svg";
+
+/// A program whose queries the checker answers (a binding site, from the
+/// hover table) and whose caret lines point at tokens.
+const SHOT_QUERY: &[u8] = b"fn add(a: u64, b: u64) -> u64 {\n    let c = wrapping_add(a, b);\n      //^?\n    c\n}\nfn main() -> u64 {\n    let x = add(1, 2);\n      //^?\n    x\n}\n";
+/// The checker answers nothing for `add`; the author's fallback is shown.
+const SHOT_FALLBACK: &[u8] = b"fn add(a: u64, b: u64) -> u64 {\n    wrapping_add(a, b)\n}\nfn main() -> u64 {\n    add(1, 2)\n//  ^? an author's fallback\n}\n";
+const SHOT_NOTES: &[u8] = b"@shot(title = 'notes <&>', theme = \"dawn\", dpi = 2,)\nfn main() -> u64 {\n    let x = 1; //^! trailing note\n    //  ^! a note under x\n    x\n}\n";
+const SHOT_COUNTER: &[u8] = b"@shot(title = 'counter.vsp \xe2\x80\x94 a linear effect with handler state')\nlinear effect Counter {\n    fn next() -> i64;\n}\n\nfn main() -> i64 {\n    handle Fail[ArithOverflow] in {\n        handle Counter state counter = 0 in {\n            Counter::next() + Counter::next()\n        } with {\n            return (value, counter) => value + counter,\n            next(counter, resume) => resume(counter, wrapping_add(counter, 1)), //^! one-shot resume\n        }\n    } with {\n        return value => value,\n        raise(overflow, resume) => -1,\n    }\n}\n";
+const SHOT_LIGATURES: &[u8] = b"fn f(a: i64, b: i64) -> bool {\n    a != b && a <= b || a >= b || a == b => a -> b :: c .. d |> e <- f /* g */ // h\n}\n";
+const SHOT_UNICODE: &[u8] = "fn \u{e9}\u{e8}() -> u64 {\n    // \u{a7} \u{2190} \u{ab} \u{bb} \u{1f980} \u{2227} \u{2192} \u{b7} \u{ac} \u{3b1}\n    let s = \"caf\u{e9} \u{1f600}\";\n    0\n}\n".as_bytes();
+const SHOT_TABS: &[u8] = b"fn main() {\n\tlet x = 1;\n\t\tlet y\t= 2;\n}\n";
+const SHOT_CRLF: &[u8] = b"fn main() {\r\n    let x = 1;\r\n    //  ^! note\r\n}\r\n";
+const SHOT_BLANKS: &[u8] = b"\n\n  \nfn a() {}\n\n\nfn b() {}\n\n\n";
+const SHOT_NO_NEWLINE: &[u8] = b"fn a() {}";
+const SHOT_CHECK_FAILS: &[u8] = b"fn main() -> i64 { let x: i64 = \"s\"; x }\n";
+const SHOT_SYNTAX_FAILS: &[u8] = b"fn a( {\n";
+const SHOT_VERIFY_OK: &[u8] = b"fn main() -> u64 {\n    0\n}\n";
+const SHOT_VERIFY_RUNTIME: &[u8] = b"fn main() -> u64 {\n    1\n}\n";
+const SHOT_VERIFY_FENCE: &[u8] = b"fn main() {\n  ```\n}\n";
+const SHOT_VERIFY_TILDE: &[u8] = b"fn main() {\n    ~~~\n}\n";
+const SHOT_STRING_DIRECTIVE: &[u8] = b"fn main() {\n    let s = \"\n    //^? not a directive\n\";\n    /* \n    //^! nor this\n    */\n}\n";
+const SHOT_NOT_UTF8: &[u8] = b"fn \xff() {}\n";
+
+/// The sources of the directive errors and their limits.
+const SHOT_BAD_SOURCES: &[&[u8]] = &[
+    b"",
+    b"\n\n",
+    b"@shot(title = 'only a header')\n",
+    b"@shot(title = 'a')\n@shot(title = 'b')\nfn a() {}\n",
+    b"fn a() {}\n@shot(title = 'late')\n",
+    b"@shot(\nfn a() {}\n",
+    b"@shot title = 'x')\nfn a() {}\n",
+    b"@shot(theme = \"midnight\")\nfn a() {}\n",
+    b"@shot(dpi = 0)\nfn a() {}\n",
+    b"@shot(dpi = 5)\nfn a() {}\n",
+    b"@shot(dpi = x)\nfn a() {}\n",
+    b"@shot(colour = 'red')\nfn a() {}\n",
+    b"@shot(title = unquoted)\nfn a() {}\n",
+    b"@shot(title = 'open)\nfn a() {}\n",
+    b"@shot(title = 'a', title = 'b')\nfn a() {}\n",
+    b"@shot(title = 'a' theme = 'dusk')\nfn a() {}\n",
+    b"@shot()\nfn a() {}\n",
+    b"@shot(title = 'esc \\' \\\\ \\n')\nfn a() {}\n",
+    b"//^! no code above\nfn a() {}\n",
+    b"fn a() {}\n\n//^! blank above\n",
+    b"fn a() {}\n   //^! beyond the end of the line above here\n",
+    b"fn a() {}\n//  ^! \n",
+    b"fn a() {}  //^? trailing query\n",
+    b"fn a() {}  //^!\n",
+    b"fn a() {}\n//^?\n",
+    b"fn a() {\n// ^?\n}\n",
+    b"fn a() {}\x01\n",
+    b"fn a() {}\x7f\n",
+    b"fn a() {}\n\xc2\x85\n",
+];
+
+/// Sources that run into a limit, built at run time.
+fn shot_limit_sources() -> Vec<&'static [u8]> {
+    let mut sources: Vec<&'static [u8]> = vec![];
+    let lines = |n: usize| -> String { (0..n).map(|i| format!("fn f{i}() {{}}\n")).collect() };
+    sources.push(Box::leak(lines(400).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(lines(401).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(
+        format!("{}\n", "x".repeat(320))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("{}\n", "x".repeat(321))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("{}\n", "\u{e9}".repeat(321))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    let notes = |n: usize| -> String {
+        let mut text = String::from("fn a() {}\n");
+        for _ in 0..n {
+            text.push_str("//  ^! note\n");
+        }
+        text
+    };
+    sources.push(Box::leak(notes(32).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(notes(33).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(
+        format!("fn a() {{}}\n//^! {}\n", "n".repeat(160))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("fn a() {{}}\n//^! {}\n", "n".repeat(161))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("@shot(title = '{}')\nfn a() {{}}\n", "t".repeat(160))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("@shot(title = '{}')\nfn a() {{}}\n", "t".repeat(161))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    // The file size ceiling, 64 KiB: at it and one byte over.
+    let mut at_limit = vec![b'\n'; 65536];
+    at_limit[..9].copy_from_slice(b"fn a() {}");
+    sources.push(Box::leak(at_limit.into_boxed_slice()));
+    sources.push(Box::leak(vec![b'\n'; 65537].into_boxed_slice()));
+    sources
+}
+
+/// Each way of drawing a card that works from any source.
+const SHOT_FORMATS: &[&[&str]] = &[
+    &["--no-cache"],
+    &["--no-cache", "--json"],
+    &["--no-cache", "--theme", "dawn", "--embed-font"],
+    &[
+        "--no-cache",
+        "--dpi",
+        "2",
+        "--title",
+        "A <b> & \"c\"",
+        "--json",
+    ],
+];
+
+/// The cases that vary in the source: each format over the sources that
+/// render, and the sources that do not.
+fn shot_generated() -> Vec<Case> {
+    let drawn: [&'static [u8]; 15] = [
+        SHOT_QUERY,
+        SHOT_FALLBACK,
+        SHOT_NOTES,
+        SHOT_COUNTER,
+        SHOT_LIGATURES,
+        SHOT_UNICODE,
+        SHOT_TABS,
+        SHOT_CRLF,
+        SHOT_BLANKS,
+        SHOT_NO_NEWLINE,
+        SHOT_CHECK_FAILS,
+        SHOT_SYNTAX_FAILS,
+        SHOT_STRING_DIRECTIVE,
+        SHOT_VERIFY_OK,
+        SHOT_VERIFY_RUNTIME,
+    ];
+    let mut cases = vec![];
+    for source in drawn {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for format in SHOT_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.extend([SHOT_FILE, "-o", SHOT_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_OUTPUT]));
+        }
+    }
+    // The doctest verdict: passing, failing the run, failing the check, and
+    // a fence in the example.
+    for source in [
+        SHOT_VERIFY_OK,
+        SHOT_VERIFY_RUNTIME,
+        SHOT_CHECK_FAILS,
+        SHOT_SYNTAX_FAILS,
+        SHOT_VERIFY_FENCE,
+        SHOT_VERIFY_TILDE,
+        SHOT_QUERY,
+        SHOT_FALLBACK,
+        SHOT_COUNTER,
+    ] {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for extra in [
+            &["--verify"][..],
+            &["--verify", "--json", "--theme", "dawn"][..],
+        ] {
+            let mut args: Vec<&'static str> = vec!["--no-cache"];
+            args.extend(extra);
+            args.extend([SHOT_FILE, "-o", SHOT_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_OUTPUT]));
+        }
+    }
+    let mut bad: Vec<&'static [u8]> = SHOT_BAD_SOURCES.to_vec();
+    bad.extend(shot_limit_sources());
+    bad.push(SHOT_NOT_UTF8);
+    for source in bad {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        cases.push(with_files(
+            &["--no-cache", SHOT_FILE, "-o", SHOT_OUTPUT],
+            files,
+            &[SHOT_OUTPUT],
+        ));
+    }
+    cases
+}
+
+const SHOT_SOURCE_FILES: &[(&str, &[u8])] = &[(SHOT_FILE, SHOT_QUERY)];
+
+const SHOT_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&["--theme", "midnight", "-h"]),
+    args(&[]),
+    args(&["-o"]),
+    args(&["-o", "a.svg"]),
+    args(&[SHOT_FILE]),
+    args(&[SHOT_FILE, "-o"]),
+    args(&["-o", "a.svg", "-o", "b.svg", SHOT_FILE]),
+    args(&["--theme"]),
+    args(&["--theme", "midnight", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi"]),
+    args(&["--dpi", "0", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "5", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "-1", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "x", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--title"]),
+    args(&["--store"]),
+    args(&["--store", "s", "--no-cache", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--no-cache", "--store", "s", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--bogus", SHOT_FILE]),
+    args(&["-x"]),
+    args(&["-"]),
+    args(&[SHOT_FILE, "other.ves", "-o", "x.svg"]),
+    args(&["missing.ves", "-o", "x.svg"]),
+    args(&["--no-cache", "missing.ves", "-o", "x.svg"]),
+    args(&["--no-cache", ".", "-o", "x.svg"]),
+    args(&["--no-cache", "", "-o", "x.svg"]),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.png.txt"],
+        SHOT_SOURCE_FILES,
+        &["x.png.txt"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x"],
+        SHOT_SOURCE_FILES,
+        &["x"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", ".svg"],
+        SHOT_SOURCE_FILES,
+        &[".svg"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.SVG"],
+        SHOT_SOURCE_FILES,
+        &["x.SVG"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.svg/"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "missing/dir/x.svg"],
+        SHOT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.svg", "--theme", "dawn"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["-o", "x.svg", "--no-cache", "--embed-font", SHOT_FILE],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "--output", "x.svg", SHOT_FILE, "--dpi", "3"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "--title", "", SHOT_FILE, "-o", "x.svg"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &[
+            "--no-cache",
+            "--title",
+            "t",
+            "--title",
+            "u",
+            SHOT_FILE,
+            "-o",
+            "x.svg",
+        ],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &[
+            "--no-cache",
+            "--theme",
+            "dusk",
+            "--theme",
+            "dawn",
+            SHOT_FILE,
+            "-o",
+            "x.svg",
+        ],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "dir/a.ves", "-o", "x.svg"],
+        &[("dir/a.ves", SHOT_QUERY)],
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "dir/", "-o", "x.svg"],
+        &[("dir/a.ves", SHOT_QUERY)],
+        &["x.svg"],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "fuzz",
@@ -4362,6 +4690,13 @@ const TOOLS: &[Tool] = &[
         package: "vesper-tool-resolve",
         cases: RESOLVE_CASES,
         generated: no_generated,
+    },
+    Tool {
+        name: "shot",
+        rust: None,
+        package: "vesper-tool-shot",
+        cases: SHOT_CASES,
+        generated: shot_generated,
     },
     Tool {
         name: "highlight",
@@ -4467,6 +4802,33 @@ fn without_staging_names(bytes: &[u8]) -> Vec<u8> {
             .take_while(|b| b.is_ascii_hexdigit() || **b == b'-')
             .count();
         rest = &rest[end + unique..];
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// What `vesper-shot --json` prints for how long the render took, which
+/// differs every run.
+const RENDER_TIME_KEY: &[u8] = b"\"render_us\":";
+const RENDER_TIME_ZERO: &[u8] = b"0";
+
+/// `bytes` with the digits after each [`RENDER_TIME_KEY`] replaced by
+/// [`RENDER_TIME_ZERO`].
+fn without_render_time(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut rest = bytes;
+    while let Some(at) = rest
+        .windows(RENDER_TIME_KEY.len())
+        .position(|window| window == RENDER_TIME_KEY)
+    {
+        let end = at + RENDER_TIME_KEY.len();
+        out.extend_from_slice(&rest[..end]);
+        out.extend_from_slice(RENDER_TIME_ZERO);
+        let digits = rest[end..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        rest = &rest[end + digits..];
     }
     out.extend_from_slice(rest);
     out
@@ -4735,7 +5097,7 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
     let output = child.wait_with_output().unwrap();
     Outcome {
         status: output.status.code(),
-        stdout: without_run_dir(&output.stdout, dir),
+        stdout: without_render_time(&without_run_dir(&output.stdout, dir)),
         stderr: without_run_dir(&without_staging_names(&output.stderr), dir),
         outputs: case
             .outputs

@@ -1,0 +1,801 @@
+// `@shot(...)` header and `//^?` / `//^!` callout directives
+// (crates/vesper-highlight/src/shot/directives.rs). They are read from the
+// source text; the header line and the callout comments are removed from the
+// displayed text and every other byte is kept.
+use self::limits::{
+    LIMIT_CALLOUT_COUNT, LIMIT_CALLOUT_TEXT, LIMIT_LINE_COUNT, LIMIT_LINE_LENGTH,
+    LIMIT_SOURCE_BYTES, LIMIT_TITLE_LENGTH, MAX_CALLOUTS, MAX_CALLOUT_CHARS, MAX_LINES,
+    MAX_LINE_CHARS, MAX_SOURCE_BYTES, MAX_TITLE_CHARS
+};
+use self::text::{
+    NO_OFFSET, byte_at, byte_u8, count_chars, decode_char, is_control, nth_char_offset, trim_end,
+    trim_start
+};
+
+pub const THEME_DUSK: u64 = 0;
+pub const THEME_DAWN: u64 = 1;
+// What a callout asks.
+pub const CALLOUT_QUERY: u64 = 0;
+pub const CALLOUT_NOTE: u64 = 1;
+
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u64 = 9;
+const SPACE: u8 = 32;
+const SLASH: u8 = 47;
+const STAR: u8 = 42;
+const QUOTE: u8 = 34;
+const APOSTROPHE: u8 = 39;
+const BACKSLASH: u8 = 92;
+const CARET: u8 = 94;
+const QUESTION: u8 = 63;
+const BACKTICK: u8 = 96;
+// The two bytes of `//`, `/*`, `*/` and of an escape.
+const PAIR_BYTES: u64 = 2;
+// In a comment starting at `//`: the caret, the kind after it and the bytes
+// of a trailing `//^?`.
+const COMMENT_CARET_AT: u64 = 2;
+const COMMENT_KIND_AT: u64 = 3;
+const TRAILING_MARKER_BYTES: u64 = 4;
+const BANG: u8 = 33;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const COMMA: u8 = 44;
+const EQUALS: u8 = 61;
+const UNDERSCORE: u8 = 95;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const TAB_STOP: u64 = 4;
+const DPI_MIN: u64 = 1;
+const DPI_MAX: u64 = 4;
+const DECIMAL_BASE: u64 = 10;
+const U64_MAX: u64 = 18446744073709551615;
+const HEX_DIGITS: Str = "0123456789ABCDEF";
+const CONTROL_MIN_HEX_DIGITS: u64 = 4;
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u64 = 15;
+// `@shot`, the callout markers and the length of `//`.
+const SHOT_MARKER: Str = "@shot";
+const COMMENT_MARKER_BYTES: u64 = 2;
+const CALLOUT_MARKER_BYTES: u64 = 2;
+
+// What the header and the callouts of a source said, and the text to show.
+pub struct ShotDocument {
+    pub has_title: bool,
+    pub title: ChunkSeq[u8],
+    pub has_theme: bool,
+    pub theme: u64,
+    pub has_dpi: bool,
+    pub dpi: u64,
+    pub display: ChunkSeq[u8],
+    // Byte offset of the start of each display line, and the 1-based source
+    // line each came from.
+    pub line_starts: ChunkSeq[u64],
+    pub source_lines: ChunkSeq[u64],
+    // One entry per callout: kind, source line, display line, caret column
+    // (a byte offset in the display line, `NO_OFFSET` for a trailing note),
+    // whether it has text, and the text in `callout_text[at..end]`.
+    pub callout_kinds: ChunkSeq[u64],
+    pub callout_source_lines: ChunkSeq[u64],
+    pub callout_display_lines: ChunkSeq[u64],
+    pub callout_columns: ChunkSeq[u64],
+    pub callout_has_text: ChunkSeq[u64],
+    pub callout_text_at: ChunkSeq[u64],
+    pub callout_text_end: ChunkSeq[u64],
+    pub callout_text: ChunkSeq[u8],
+}
+
+pub fn document_empty() -> ShotDocument {
+    ShotDocument {
+        has_title: false,
+        title: ChunkSeq::new[u8](),
+        has_theme: false,
+        theme: THEME_DUSK,
+        has_dpi: false,
+        dpi: 0,
+        display: ChunkSeq::new[u8](),
+        line_starts: ChunkSeq::new[u64](),
+        source_lines: ChunkSeq::new[u64](),
+        callout_kinds: ChunkSeq::new[u64](),
+        callout_source_lines: ChunkSeq::new[u64](),
+        callout_display_lines: ChunkSeq::new[u64](),
+        callout_columns: ChunkSeq::new[u64](),
+        callout_has_text: ChunkSeq::new[u64](),
+        callout_text_at: ChunkSeq::new[u64](),
+        callout_text_end: ChunkSeq::new[u64](),
+        callout_text: ChunkSeq::new[u8](),
+    }
+}
+
+// The theme `name` names, `NO_OFFSET` for none.
+pub fn theme_named(in name: Slice[u8]) -> u64 {
+    if same_text(in name, in "dusk") || same_text(in name, in "vesper-dusk") {
+        return THEME_DUSK;
+    }
+    if same_text(in name, in "dawn") || same_text(in name, in "vesper-dawn") {
+        return THEME_DAWN;
+    }
+    NO_OFFSET
+}
+
+pub fn same_text(in a: Slice[u8], in b: Str) -> bool {
+    let want = b.as_bytes();
+    if a.len() != want.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < a.len() {
+        if byte_at(in a, i) != byte_at(in want, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+fn starts_with_at(in b: Slice[u8], at: u64, end: u64, in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    if wrapping_add(at, want.len()) > end {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < want.len() {
+        if byte_at(in b, wrapping_add(at, i)) != byte_at(in want, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+fn push_decimal_text(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_decimal_text(inout r#out, value / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
+}
+
+// `@shot directive at line {line}: {reason}`.
+fn directive_error(inout error: ChunkSeq[u8], line: u64) {
+    error.extend(in "@shot directive at line ".as_bytes());
+    push_decimal_text(inout error, line);
+    error.extend(in ": ".as_bytes());
+}
+
+fn callout_error(inout error: ChunkSeq[u8], line: u64) {
+    error.extend(in "callout at line ".as_bytes());
+    push_decimal_text(inout error, line);
+    error.extend(in ": ".as_bytes());
+}
+
+fn limit_error(inout error: ChunkSeq[u8], in what: Str) {
+    error.extend(in "shot limit exceeded: ".as_bytes());
+    error.extend(in what.as_bytes());
+}
+
+fn fail_directive(inout error: ChunkSeq[u8], line: u64, in reason: Str) -> bool {
+    directive_error(inout error, line);
+    error.extend(in reason.as_bytes());
+    false
+}
+
+fn fail_callout(inout error: ChunkSeq[u8], line: u64, in reason: Str) -> bool {
+    callout_error(inout error, line);
+    error.extend(in reason.as_bytes());
+    false
+}
+
+// Strings and (nested) block comments open at the end of a line.
+struct LexState {
+    in_string: bool,
+    block_depth: u64
+}
+
+fn in_code(in lex: LexState) -> bool {
+    !lex.in_string && lex.block_depth == 0
+}
+
+// Advances over the line `b[start..end]` and returns the byte (an absolute
+// offset) where a line comment starts in code, `NO_OFFSET` for none.
+fn scan_line(inout lex: LexState, in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut i = start;
+    while i < end {
+        let c = byte_u8(in b, i);
+        let has_pair = wrapping_add(i, 1) < end;
+        let d = wrapping_u8(byte_at(in b, wrapping_add(i, 1)));
+        if lex.block_depth > 0 {
+            if has_pair && c == SLASH && d == STAR {
+                lex.block_depth = wrapping_add(lex.block_depth, 1);
+                i = wrapping_add(i, PAIR_BYTES);
+            } else if has_pair && c == STAR && d == SLASH {
+                lex.block_depth = wrapping_sub(lex.block_depth, 1);
+                i = wrapping_add(i, PAIR_BYTES);
+            } else {
+                i = wrapping_add(i, 1);
+            }
+        } else if lex.in_string {
+            if c == BACKSLASH {
+                i = wrapping_add(i, PAIR_BYTES);
+            } else if c == QUOTE {
+                lex.in_string = false;
+                i = wrapping_add(i, 1);
+            } else {
+                i = wrapping_add(i, 1);
+            }
+        } else if has_pair && c == SLASH && d == SLASH {
+            return i;
+        } else if has_pair && c == SLASH && d == STAR {
+            lex.block_depth = 1;
+            i = wrapping_add(i, PAIR_BYTES);
+        } else if c == QUOTE {
+            lex.in_string = true;
+            i = wrapping_add(i, 1);
+        } else {
+            i = wrapping_add(i, 1);
+        }
+    }
+    NO_OFFSET
+}
+
+// A header value.
+struct Value {
+    is_text: bool,
+    text: ChunkSeq[u8],
+    number: u64,
+    // The end of the value in the line.
+    end: u64
+}
+
+// Reads the value at `at`; false (with `error` set) when there is none.
+fn parse_value(
+    in b: Slice[u8],
+    at: u64,
+    end: u64,
+    line: u64,
+    inout value: Value,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let first = byte_at(in b, at);
+    if at < end && (first == widen_u64(QUOTE) || first == widen_u64(APOSTROPHE)) {
+        let mut i = wrapping_add(at, 1);
+        while i < end {
+            let mut length: u64 = 1;
+            let c = decode_char(in b, i, inout length);
+            if c == widen_u64(BACKSLASH) {
+                let next = wrapping_add(i, 1);
+                let e = byte_at(in b, next);
+                if next < end
+                    && (e == widen_u64(BACKSLASH)
+                        || e == widen_u64(APOSTROPHE)
+                        || e == widen_u64(QUOTE))
+                {
+                    value.text.push(wrapping_u8(e));
+                    i = wrapping_add(next, 1);
+                } else {
+                    return fail_directive(inout error, line, in "unsupported escape in string");
+                }
+            } else if c == first {
+                value.is_text = true;
+                value.end = wrapping_add(i, 1);
+                return true;
+            } else {
+                let mut k: u64 = 0;
+                while k < length {
+                    value.text.push(wrapping_u8(byte_at(in b, wrapping_add(i, k))));
+                    k = wrapping_add(k, 1);
+                }
+                i = wrapping_add(i, length);
+            }
+        }
+        return fail_directive(inout error, line, in "unterminated string");
+    }
+    if at < end && first >= widen_u64(DIGIT_ZERO) && first <= widen_u64(DIGIT_NINE) {
+        let mut n: u64 = 0;
+        let mut i = at;
+        let mut overflow = false;
+        while i < end {
+            let d = byte_at(in b, i);
+            if d < widen_u64(DIGIT_ZERO) || d > widen_u64(DIGIT_NINE) {
+                break;
+            }
+            let digit = wrapping_sub(d, widen_u64(DIGIT_ZERO));
+            if n > wrapping_sub(U64_MAX, digit) / DECIMAL_BASE {
+                overflow = true;
+            }
+            n = wrapping_add(wrapping_mul(n, DECIMAL_BASE), digit);
+            i = wrapping_add(i, 1);
+        }
+        if overflow {
+            return fail_directive(inout error, line, in "integer out of range");
+        }
+        value.is_text = false;
+        value.number = n;
+        value.end = i;
+        return true;
+    }
+    fail_directive(inout error, line, in "expected a quoted string or an integer")
+}
+
+fn is_key_byte(c: u64) -> bool {
+    (c >= widen_u64(LOWER_A) && c <= widen_u64(LOWER_Z)) || c == widen_u64(UNDERSCORE)
+}
+
+// Parses the header `b[start..end]` (starting with `@shot`) into `doc`.
+fn parse_header(
+    in b: Slice[u8],
+    start: u64,
+    end: u64,
+    line: u64,
+    inout doc: ShotDocument,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let mut p = wrapping_add(start, SHOT_MARKER.len());
+    p = trim_start(in b, p, end);
+    if p >= end || byte_u8(in b, p) != OPEN_PAREN {
+        return fail_directive(inout error, line, in "expected `@shot(`");
+    }
+    p = wrapping_add(p, 1);
+    loop {
+        p = trim_start(in b, p, end);
+        if p < end && byte_u8(in b, p) == CLOSE_PAREN {
+            let rest = trim_start(in b, wrapping_add(p, 1), end);
+            if rest < end {
+                return fail_directive(inout error, line, in "unexpected text after `)`");
+            }
+            return true;
+        }
+        let key_start = p;
+        while p < end && is_key_byte(byte_at(in b, p)) {
+            p = wrapping_add(p, 1);
+        }
+        if p == key_start {
+            return fail_directive(inout error, line, in "expected a key or `)`");
+        }
+        let key_end = p;
+        p = trim_start(in b, p, end);
+        if p >= end || byte_u8(in b, p) != EQUALS {
+            directive_error(inout error, line);
+            error.extend(in "expected `=` after `".as_bytes());
+            error.extend(in b[key_start..key_end]);
+            error.push(BACKTICK);
+            return false;
+        }
+        p = trim_start(in b, wrapping_add(p, 1), end);
+        let mut value = Value { is_text: false, text: ChunkSeq::new[u8](), number: 0, end: 0 };
+        if !parse_value(in b, p, end, line, inout value, inout error) {
+            return false;
+        }
+        p = trim_start(in b, value.end, end);
+        let key = b[key_start..key_end];
+        if same_text(in key, in "title") && value.is_text {
+            if doc.has_title {
+                return fail_directive(inout error, line, in "duplicate key `title`");
+            }
+            if count_chars(in value.text.as_slice(), 0, value.text.len()) > MAX_TITLE_CHARS {
+                limit_error(inout error, in LIMIT_TITLE_LENGTH);
+                return false;
+            }
+            doc.has_title = true;
+            doc.title.extend(in value.text.as_slice());
+        } else if same_text(in key, in "theme") && value.is_text {
+            if doc.has_theme {
+                return fail_directive(inout error, line, in "duplicate key `theme`");
+            }
+            let theme = theme_named(in value.text.as_slice());
+            if theme == NO_OFFSET {
+                directive_error(inout error, line);
+                error.extend(in "unknown theme `".as_bytes());
+                error.extend(in value.text.as_slice());
+                error.push(BACKTICK);
+                return false;
+            }
+            doc.has_theme = true;
+            doc.theme = theme;
+        } else if same_text(in key, in "dpi") && !value.is_text {
+            if doc.has_dpi {
+                return fail_directive(inout error, line, in "duplicate key `dpi`");
+            }
+            if value.number < DPI_MIN || value.number > DPI_MAX {
+                return fail_directive(inout error, line, in "dpi must be 1, 2, 3 or 4");
+            }
+            doc.has_dpi = true;
+            doc.dpi = value.number;
+        } else if (same_text(in key, in "title") || same_text(in key, in "theme"))
+            && !value.is_text
+        {
+            directive_error(inout error, line);
+            error.push(BACKTICK);
+            error.extend(in key);
+            error.extend(in "` takes a quoted string".as_bytes());
+            return false;
+        } else if same_text(in key, in "dpi") {
+            return fail_directive(inout error, line, in "`dpi` takes an integer");
+        } else {
+            directive_error(inout error, line);
+            error.extend(in "unknown key `".as_bytes());
+            error.extend(in key);
+            error.push(BACKTICK);
+            return false;
+        }
+        if p < end && byte_u8(in b, p) == COMMA {
+            p = wrapping_add(p, 1);
+        } else if p >= end || byte_u8(in b, p) != CLOSE_PAREN {
+            return fail_directive(inout error, line, in "expected `,` or `)`");
+        }
+    }
+    true
+}
+
+// The lines kept so far.
+struct Lines {
+    text: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    source: ChunkSeq[u64]
+}
+
+fn lines_push(inout lines: Lines, in b: Slice[u8], start: u64, end: u64, number: u64) {
+    lines.starts.push(lines.text.len());
+    lines.text.extend(in b[start..end]);
+    lines.ends.push(lines.text.len());
+    lines.source.push(number);
+}
+
+fn lines_pop(inout lines: Lines) {
+    let start = at_u64(in lines.starts, wrapping_sub(lines.starts.len(), 1));
+    while lines.text.len() > start {
+        lines.text.pop();
+    }
+    lines.starts.pop();
+    lines.ends.pop();
+    lines.source.pop();
+}
+
+fn at_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Appends `kind`'s callout; `text_start..text_end` is the trimmed text of
+// the comment, and a query's text is only the author's fallback.
+fn callout_add(
+    inout doc: ShotDocument,
+    in b: Slice[u8],
+    kind_char: u8,
+    text_start: u64,
+    text_end: u64,
+    source_line: u64,
+    display_line: u64,
+    column: u64,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let from = trim_start(in b, text_start, text_end);
+    let to = trim_end(in b, from, text_end);
+    if count_chars(in b, from, to) > MAX_CALLOUT_CHARS {
+        limit_error(inout error, in LIMIT_CALLOUT_TEXT);
+        return false;
+    }
+    let has_text = to > from;
+    if kind_char == QUESTION {
+        doc.callout_kinds.push(CALLOUT_QUERY);
+    } else if !has_text {
+        return fail_callout(inout error, source_line, in "a //^! note needs text");
+    } else {
+        doc.callout_kinds.push(CALLOUT_NOTE);
+    }
+    doc.callout_source_lines.push(source_line);
+    doc.callout_display_lines.push(display_line);
+    doc.callout_columns.push(column);
+    doc.callout_text_at.push(doc.callout_text.len());
+    if has_text {
+        doc.callout_has_text.push(1);
+        doc.callout_text.extend(in b[from..to]);
+    } else {
+        doc.callout_has_text.push(0);
+    }
+    doc.callout_text_end.push(doc.callout_text.len());
+    true
+}
+
+// A `//^?` or `//^!` marker at `at + 2 + spaces` of a line that is only that
+// comment: the caret byte, or `NO_OFFSET` when the line is not a callout.
+fn callout_line_caret(in b: Slice[u8], start: u64, end: u64, at: u64) -> u64 {
+    if trim_start(in b, start, at) < at {
+        return NO_OFFSET;
+    }
+    let mut caret = wrapping_add(at, COMMENT_MARKER_BYTES);
+    while caret < end && byte_u8(in b, caret) == SPACE {
+        caret = wrapping_add(caret, 1);
+    }
+    let first = byte_at(in b, caret);
+    let second = byte_at(in b, wrapping_add(caret, 1));
+    if wrapping_add(caret, CALLOUT_MARKER_BYTES) <= end
+        && first == widen_u64(CARET)
+        && (second == widen_u64(QUESTION) || second == widen_u64(BANG))
+    {
+        return caret;
+    }
+    NO_OFFSET
+}
+
+// Splits a shot source into its header configuration, its callouts and the
+// text to display.
+// Reads one line that is not an `@shot` header: a caret line under the code
+// above it, a code line with a trailing note, or plain code. `skipped` says
+// it was a blank line before any code. False, with the reason in `error`.
+fn read_body_line(
+    in line: Slice[u8],
+    line_len: u64,
+    comment: u64,
+    number: u64,
+    inout doc: ShotDocument,
+    inout lines: Lines,
+    inout skipped: bool,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let mut caret: u64 = NO_OFFSET;
+    if comment != NO_OFFSET {
+        caret = callout_line_caret(in line, 0, line_len, comment);
+    }
+    let mut trailing: u64 = NO_OFFSET;
+    if caret == NO_OFFSET && comment != NO_OFFSET {
+        let first = byte_at(in line, wrapping_add(comment, COMMENT_CARET_AT));
+        let second = byte_at(in line, wrapping_add(comment, COMMENT_KIND_AT));
+        if wrapping_add(comment, TRAILING_MARKER_BYTES) <= line_len
+            && first == widen_u64(CARET)
+            && (second == widen_u64(QUESTION) || second == widen_u64(BANG))
+        {
+            trailing = comment;
+        }
+    }
+    if caret != NO_OFFSET {
+        let count = lines.starts.len();
+        if count == 0 {
+            return fail_callout(inout error, number, in "caret line has no code line above it");
+        }
+        let target = wrapping_sub(count, 1);
+        let above_start = at_u64(in lines.starts, target);
+        let above_end = at_u64(in lines.ends, target);
+        let above = lines.text.as_slice();
+        if trim_start(in above, above_start, above_end) >= above_end {
+            return fail_callout(inout error, number, in "caret line points at a blank line");
+        }
+        let column_chars = count_chars(in line, 0, caret);
+        let offset = nth_char_offset(in above, above_start, above_end, column_chars);
+        if offset == NO_OFFSET {
+            return fail_callout(
+                inout error,
+                number,
+                in "caret is beyond the end of the line above"
+            );
+        }
+        let kind = byte_at(in line, wrapping_add(caret, 1));
+        if !callout_add(
+            inout doc,
+            in line,
+            wrapping_u8(kind),
+            wrapping_add(caret, CALLOUT_MARKER_BYTES),
+            line_len,
+            number,
+            target,
+            offset,
+            inout error
+        ) {
+            return false;
+        }
+    } else if trailing != NO_OFFSET {
+        let kind = byte_at(in line, wrapping_add(trailing, COMMENT_KIND_AT));
+        if kind == widen_u64(QUESTION) {
+            return fail_callout(
+                inout error,
+                number,
+                in "a //^? query goes on its own line under the token it points at"
+            );
+        }
+        let code_end = trim_end(in line, 0, trailing);
+        if !callout_add(
+            inout doc,
+            in line,
+            wrapping_u8(kind),
+            wrapping_add(trailing, TRAILING_MARKER_BYTES),
+            line_len,
+            number,
+            lines.starts.len(),
+            NO_OFFSET,
+            inout error
+        ) {
+            return false;
+        }
+        lines_push(inout lines, in line, 0, code_end, number);
+    } else {
+        let kept = trim_end(in line, 0, line_len);
+        if lines.starts.len() == 0 && kept == 0 {
+            skipped = true;
+            return true;
+        }
+        lines_push(inout lines, in line, 0, kept, number);
+    }
+    true
+}
+
+pub fn parse_shot_source(
+    in b: Slice[u8],
+    inout doc: ShotDocument,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    if b.len() > MAX_SOURCE_BYTES {
+        limit_error(inout error, in LIMIT_SOURCE_BYTES);
+        return false;
+    }
+    let mut have_config = false;
+    let mut lines = Lines {
+        text: ChunkSeq::new[u8](),
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        source: ChunkSeq::new[u64]()
+    };
+    let mut body_end = b.len();
+    if body_end > 0 && byte_u8(in b, wrapping_sub(body_end, 1)) == LINE_FEED {
+        body_end = wrapping_sub(body_end, 1);
+    }
+    let mut lex = LexState { in_string: false, block_depth: 0 };
+    let mut number: u64 = 0;
+    let mut cursor: u64 = 0;
+    let mut done = false;
+    while done == false {
+        // The raw line `cursor..raw_end`.
+        let mut raw_end = cursor;
+        while raw_end < body_end && byte_u8(in b, raw_end) != LINE_FEED {
+            raw_end = wrapping_add(raw_end, 1);
+        }
+        let next = wrapping_add(raw_end, 1);
+        if raw_end >= body_end {
+            done = true;
+        }
+        number = wrapping_add(number, 1);
+        let line_from = cursor;
+        cursor = next;
+        let mut stop = raw_end;
+        if stop > line_from && byte_u8(in b, wrapping_sub(stop, 1)) == CARRIAGE_RETURN {
+            stop = wrapping_sub(stop, 1);
+        }
+        // Control characters other than tab.
+        let mut scan = line_from;
+        while scan < stop {
+            let mut length: u64 = 1;
+            let c = decode_char(in b, scan, inout length);
+            if is_control(c) && c != TAB {
+                directive_error(inout error, number);
+                error.extend(in "control character U+".as_bytes());
+                let mut shift: u64 = 0;
+                let mut digits: u64 = CONTROL_MIN_HEX_DIGITS;
+                // The hex digits of the code point, at least four.
+                let mut width: u64 = 1;
+                while wrapping_shr_u64(c, wrapping_u32(wrapping_mul(width, widen_u64(NIBBLE_BITS))))
+                    != 0
+                {
+                    width = wrapping_add(width, 1);
+                }
+                if width > digits {
+                    digits = width;
+                }
+                while digits > 0 {
+                    digits = wrapping_sub(digits, 1);
+                    shift = wrapping_mul(digits, widen_u64(NIBBLE_BITS));
+                    let nibble = wrapping_shr_u64(c, wrapping_u32(shift)) & NIBBLE_MASK;
+                    error.push(byte_u8(in HEX_DIGITS.as_bytes(), nibble));
+                }
+                return false;
+            }
+            scan = wrapping_add(scan, length);
+        }
+        // Tabs to 4-column stops.
+        let mut expanded = ChunkSeq::new[u8]();
+        let mut column: u64 = 0;
+        let mut at = line_from;
+        while at < stop {
+            let mut length: u64 = 1;
+            let c = decode_char(in b, at, inout length);
+            if c == TAB {
+                let pad = wrapping_sub(TAB_STOP, column % TAB_STOP);
+                let mut k: u64 = 0;
+                while k < pad {
+                    expanded.push(SPACE);
+                    k = wrapping_add(k, 1);
+                }
+                column = wrapping_add(column, pad);
+            } else {
+                let mut k: u64 = 0;
+                while k < length {
+                    expanded.push(wrapping_u8(byte_at(in b, wrapping_add(at, k))));
+                    k = wrapping_add(k, 1);
+                }
+                column = wrapping_add(column, 1);
+            }
+            at = wrapping_add(at, length);
+        }
+        let line = expanded.as_slice();
+        let line_len = line.len();
+        if count_chars(in line, 0, line_len) > MAX_LINE_CHARS {
+            limit_error(inout error, in LIMIT_LINE_LENGTH);
+            return false;
+        }
+        let at_code = in_code(in lex);
+        let comment = scan_line(inout lex, in line, 0, line_len);
+        let trimmed = trim_start(in line, 0, line_len);
+        let mut handled = false;
+        if at_code && starts_with_at(in line, trimmed, line_len, in SHOT_MARKER) {
+            if have_config {
+                return fail_directive(inout error, number, in "duplicate @shot directive");
+            }
+            if lines.starts.len() > 0 {
+                return fail_directive(
+                    inout error,
+                    number,
+                    in "@shot must be the first non-blank line"
+                );
+            }
+            have_config = true;
+            if !parse_header(in line, trimmed, line_len, number, inout doc, inout error) {
+                return false;
+            }
+            handled = true;
+        }
+        if !handled {
+            let mut skipped = false;
+            if !read_body_line(
+                in line,
+                line_len,
+                comment,
+                number,
+                inout doc,
+                inout lines,
+                inout skipped,
+                inout error
+            ) {
+                return false;
+            }
+            if skipped {
+                if done {
+                    break;
+                }
+                continue;
+            }
+        }
+        if lines.starts.len() > MAX_LINES {
+            limit_error(inout error, in LIMIT_LINE_COUNT);
+            return false;
+        }
+        if doc.callout_kinds.len() > MAX_CALLOUTS {
+            limit_error(inout error, in LIMIT_CALLOUT_COUNT);
+            return false;
+        }
+    }
+    while lines.starts.len() > 0
+        && at_u64(in lines.starts, wrapping_sub(lines.starts.len(), 1))
+            == at_u64(in lines.ends, wrapping_sub(lines.ends.len(), 1))
+    {
+        lines_pop(inout lines);
+    }
+    if lines.starts.len() == 0 {
+        return fail_directive(inout error, 1, in "no code to render");
+    }
+    // The displayed text: the lines joined by line feeds.
+    let mut i: u64 = 0;
+    while i < lines.starts.len() {
+        if i > 0 {
+            doc.display.push(LINE_FEED);
+        }
+        doc.line_starts.push(doc.display.len());
+        let from = at_u64(in lines.starts, i);
+        let to = at_u64(in lines.ends, i);
+        doc.display.extend(in lines.text[from..to]);
+        doc.source_lines.push(at_u64(in lines.source, i));
+        i = wrapping_add(i, 1);
+    }
+    true
+}

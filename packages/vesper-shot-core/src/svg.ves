@@ -1,0 +1,273 @@
+// Deterministic vector SVG export of a scene (crates/vesper-highlight/src/
+// shot/svg.rs): text stays text (`<text>` per glyph run), positioned by the
+// font's shaped advances. The bytes depend only on the scene, the font
+// family name and the options.
+use self::callouts::{NO_CLASS, at_u64};
+use self::card_font::font_base64;
+use self::directives::THEME_DAWN;
+use self::font::Font;
+use self::numfmt::push_coordinate;
+use @vesper/chroma-kit::palette::{PALETTE_NAME_DAWN, PALETTE_NAME_DUSK};
+use self::scene::{
+    PRIM_CIRCLE, PRIM_RECT, PRIM_SLOTS, PRIM_TEXT, PRIM_TRIANGLE, PRIM_WAVY, SLOT_CORNER,
+    SLOT_FONT_SIZE, SLOT_HEIGHT, SLOT_RADIUS, SLOT_TEXT_LENGTH, SLOT_WAVE_Y, SLOT_WIDTH, SLOT_X,
+    SLOT_Y, Scene
+};
+
+fn palette_name(theme: u64) -> Str {
+    if theme == THEME_DAWN {
+        PALETTE_NAME_DAWN
+    } else {
+        PALETTE_NAME_DUSK
+    }
+}
+
+const SPACE: u8 = 32;
+const QUOTE: u8 = 34;
+const APOSTROPHE: u8 = 39;
+const AMPERSAND: u8 = 38;
+const LESS_THAN: u8 = 60;
+const GREATER_THAN: u8 = 62;
+const ZERO_CHAR: u64 = 48;
+const ZERO_DIGIT: u8 = 48;
+const DECIMAL_BASE: u64 = 10;
+const TRIANGLE_POINTS: u64 = 3;
+const POINT_SLOTS: u64 = 2;
+const HALF: f32 = 2.0;
+const NIBBLE_WIDTH: u64 = 4;
+const OPAQUE: u64 = 255;
+const RGB_MASK: u64 = 16777215;
+const HEX_DIGITS: Str = "0123456789ABCDEF";
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u64 = 15;
+const RGB_DIGITS: u64 = 6;
+const WAVE_HALF: f32 = 2.0;
+const WAVE_AMPLITUDE: f32 = 1.5;
+const WAVE_SLACK: f32 = 0.01;
+const WAVE_STROKE_WIDTH: Str = "1.2";
+const ALPHA_DENOMINATOR: f32 = 255.0;
+
+fn nums_at(in s: Scene, prim: u64, slot: u64) -> f32 {
+    match s.nums.try_get(wrapping_add(wrapping_mul(prim, PRIM_SLOTS), slot)) {
+        Option::Some(v) => v,
+        Option::None => 0.0,
+    }
+}
+
+fn decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        decimal(inout r#out, value / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, ZERO_CHAR)));
+}
+
+fn text_out(inout r#out: ChunkSeq[u8], in t: Str) {
+    r#out.extend(in t.as_bytes());
+}
+
+// ` {attr}="#RRGGBB"` and, unless opaque, ` {attr}-opacity="..."`.
+fn color(inout r#out: ChunkSeq[u8], in attr: Str, rgb: u64, alpha: u64) {
+    r#out.push(SPACE);
+    text_out(inout r#out, in attr);
+    text_out(inout r#out, in "=\"#");
+    let hex = HEX_DIGITS.as_bytes();
+    let mut shift: u64 = RGB_DIGITS;
+    let value = rgb & RGB_MASK;
+    while shift > 0 {
+        shift = wrapping_sub(shift, 1);
+        let nibble = wrapping_shr_u64(value, wrapping_u32(wrapping_mul(shift, NIBBLE_WIDTH)))
+            & NIBBLE_MASK;
+        r#out.push(match hex.try_get(nibble) {
+            Option::Some(c) => c,
+            Option::None => ZERO_DIGIT,
+        });
+    }
+    r#out.push(QUOTE);
+    if alpha != OPAQUE {
+        r#out.push(SPACE);
+        text_out(inout r#out, in attr);
+        text_out(inout r#out, in "-opacity=\"");
+        push_coordinate(inout r#out, nearest_f32(alpha) / ALPHA_DENOMINATOR);
+        r#out.push(QUOTE);
+    }
+}
+
+fn attr(inout r#out: ChunkSeq[u8], in name: Str, v: f32) {
+    r#out.push(SPACE);
+    text_out(inout r#out, in name);
+    text_out(inout r#out, in "=\"");
+    push_coordinate(inout r#out, v);
+    r#out.push(QUOTE);
+}
+
+// XML-escapes `text` (UTF-8 passes through).
+fn escape(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    let mut i: u64 = 0;
+    while i < text.len() {
+        let c = match text.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        };
+        if c == AMPERSAND {
+            text_out(inout r#out, in "&amp;");
+        } else if c == LESS_THAN {
+            text_out(inout r#out, in "&lt;");
+        } else if c == GREATER_THAN {
+            text_out(inout r#out, in "&gt;");
+        } else if c == QUOTE {
+            text_out(inout r#out, in "&quot;");
+        } else if c == APOSTROPHE {
+            text_out(inout r#out, in "&apos;");
+        } else {
+            r#out.push(c);
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Writes the scene as an SVG document.
+pub fn render_svg(in scene: Scene, in font: Font, embed_font: bool) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    text_out(inout r#out, in "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"");
+    decimal(inout r#out, scene.width_px);
+    text_out(inout r#out, in "\" height=\"");
+    decimal(inout r#out, scene.height_px);
+    text_out(inout r#out, in "\" viewBox=\"0 0 ");
+    decimal(inout r#out, scene.width_px);
+    r#out.push(SPACE);
+    decimal(inout r#out, scene.height_px);
+    text_out(inout r#out, in "\" role=\"img\" aria-label=\"");
+    escape(inout r#out, in scene.title.as_slice());
+    text_out(inout r#out, in "\" font-family=\"'");
+    escape(inout r#out, in font.family.as_slice());
+    text_out(
+        inout r#out,
+        in "', ui-monospace, monospace\" xml:space=\"preserve\" data-vesper-theme=\""
+    );
+    escape(inout r#out, in palette_name(scene.theme).as_bytes());
+    text_out(inout r#out, in "\">\n");
+    if scene.title.len() > 0 {
+        text_out(inout r#out, in "<title>");
+        escape(inout r#out, in scene.title.as_slice());
+        text_out(inout r#out, in "</title>\n");
+    }
+    text_out(
+        inout r#out,
+        in "<style>text{white-space:pre;font-kerning:none;font-variant-ligatures:common-ligatures contextual}"
+    );
+    if embed_font {
+        text_out(inout r#out, in "@font-face{font-family:'");
+        escape(inout r#out, in font.family.as_slice());
+        text_out(inout r#out, in "';src:url(data:font/ttf;base64,");
+        text_out(inout r#out, in font_base64());
+        text_out(inout r#out, in ") format('truetype')}");
+    }
+    text_out(inout r#out, in "</style>\n");
+    let mut i: u64 = 0;
+    while i < scene.kinds.len() {
+        let kind = at_u64(in scene.kinds, i);
+        let rgb = at_u64(in scene.rgbs, i);
+        let alpha = at_u64(in scene.alphas, i);
+        if kind == PRIM_RECT {
+            text_out(inout r#out, in "<rect");
+            attr(inout r#out, in "x", nums_at(in scene, i, SLOT_X));
+            attr(inout r#out, in "y", nums_at(in scene, i, SLOT_Y));
+            attr(inout r#out, in "width", nums_at(in scene, i, SLOT_WIDTH));
+            attr(inout r#out, in "height", nums_at(in scene, i, SLOT_HEIGHT));
+            let radius = nums_at(in scene, i, SLOT_CORNER);
+            if radius > 0.0 {
+                attr(inout r#out, in "rx", radius);
+            }
+            color(inout r#out, in "fill", rgb, alpha);
+            text_out(inout r#out, in "/>\n");
+        } else if kind == PRIM_CIRCLE {
+            text_out(inout r#out, in "<circle");
+            attr(inout r#out, in "cx", nums_at(in scene, i, SLOT_X));
+            attr(inout r#out, in "cy", nums_at(in scene, i, SLOT_Y));
+            attr(inout r#out, in "r", nums_at(in scene, i, SLOT_RADIUS));
+            color(inout r#out, in "fill", rgb, alpha);
+            text_out(inout r#out, in "/>\n");
+        } else if kind == PRIM_TRIANGLE {
+            text_out(inout r#out, in "<path d=\"M");
+            let mut p: u64 = 0;
+            while p < TRIANGLE_POINTS {
+                if p > 0 {
+                    text_out(inout r#out, in " L");
+                }
+                push_coordinate(inout r#out, nums_at(in scene, i, wrapping_mul(p, POINT_SLOTS)));
+                r#out.push(SPACE);
+                push_coordinate(
+                    inout r#out,
+                    nums_at(in scene, i, wrapping_add(wrapping_mul(p, POINT_SLOTS), 1))
+                );
+                p = wrapping_add(p, 1);
+            }
+            text_out(inout r#out, in "Z\"");
+            color(inout r#out, in "fill", rgb, alpha);
+            text_out(inout r#out, in "/>\n");
+        } else if kind == PRIM_WAVY {
+            let x0 = nums_at(in scene, i, SLOT_X);
+            let x1 = nums_at(in scene, i, SLOT_Y);
+            let y = nums_at(in scene, i, SLOT_WAVE_Y);
+            text_out(inout r#out, in "<path class=\"vc-lin-live\" d=\"M");
+            push_coordinate(inout r#out, x0);
+            r#out.push(SPACE);
+            push_coordinate(inout r#out, y);
+            let mut x = x0;
+            let mut up = true;
+            while x + WAVE_HALF <= x1 + WAVE_SLACK {
+                let mut dy = WAVE_AMPLITUDE;
+                if up {
+                    dy = 0.0 - WAVE_AMPLITUDE;
+                }
+                text_out(inout r#out, in " Q");
+                push_coordinate(inout r#out, x + WAVE_HALF / HALF);
+                r#out.push(SPACE);
+                push_coordinate(inout r#out, y + dy);
+                r#out.push(SPACE);
+                push_coordinate(inout r#out, x + WAVE_HALF);
+                r#out.push(SPACE);
+                push_coordinate(inout r#out, y);
+                x = x + WAVE_HALF;
+                up = !up;
+            }
+            text_out(inout r#out, in "\" fill=\"none\" stroke-width=\"");
+            text_out(inout r#out, in WAVE_STROKE_WIDTH);
+            r#out.push(QUOTE);
+            color(inout r#out, in "stroke", rgb, alpha);
+            text_out(inout r#out, in "/>\n");
+        } else if kind == PRIM_TEXT {
+            text_out(inout r#out, in "<text");
+            attr(inout r#out, in "x", nums_at(in scene, i, SLOT_X));
+            attr(inout r#out, in "y", nums_at(in scene, i, SLOT_Y));
+            attr(inout r#out, in "font-size", nums_at(in scene, i, SLOT_FONT_SIZE));
+            let width = nums_at(in scene, i, SLOT_TEXT_LENGTH);
+            if width > 0.0 {
+                attr(inout r#out, in "textLength", width);
+                text_out(inout r#out, in " lengthAdjust=\"spacingAndGlyphs\"");
+            }
+            color(inout r#out, in "fill", rgb, OPAQUE);
+            let class = at_u64(in scene.classes, i);
+            if class != NO_CLASS {
+                text_out(inout r#out, in " data-class=\"");
+                decimal(inout r#out, class);
+                r#out.push(QUOTE);
+            }
+            let ligature = match scene.ligatures.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => false,
+            };
+            if ligature {
+                text_out(inout r#out, in " data-ligature=\"1\"");
+            }
+            r#out.push(GREATER_THAN);
+            let from = at_u64(in scene.text_at, i);
+            let to = at_u64(in scene.text_end, i);
+            escape(inout r#out, in scene.texts[from..to]);
+            text_out(inout r#out, in "</text>\n");
+        }
+        i = wrapping_add(i, 1);
+    }
+    text_out(inout r#out, in "</svg>\n");
+    r#out
+}

@@ -6,7 +6,8 @@
 use self::mini::{NOT_FOUND, field, is_string, read_string};
 use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
 use @vesper-std/fs::{
-    IoError, error_text, kind_file, metadata_path, process_id, read_path, remove_staged, write_path
+    IoError, error_text, kind_file, metadata_path, process_id, read_path, remove_staged, write_path,
+    write_stdout
 };
 use @vesper-std/process::{ExitStatus, arg, arg_bytes, command_path, release, spawn, success, wait};
 use @vesper/tool-kit::{byte_at, push_decimal, same};
@@ -35,6 +36,8 @@ const SEMICOLON: u8 = 59;
 const HYPHEN: u8 = 45;
 const DOT: u8 = 46;
 const SPACE: u8 = 32;
+// Separates the extra options of `facts_about`.
+pub const OPTION_SEPARATOR: u8 = 0;
 const CLOSE_PAREN: u8 = 41;
 
 fn is_separator(byte: u8, windows: bool) -> bool {
@@ -186,7 +189,7 @@ fn temp_dir() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
 }
 
 // `vesper-tool-facts-<pid>-<n>.<extension>` in the temporary directory.
-fn temp_path(in extension: Str, n: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn temp_path(in extension: Str, n: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     name.extend(in "vesper-tool-facts-".as_bytes());
     push_decimal(inout name, widen_u64(process_id()));
@@ -256,6 +259,7 @@ fn run_facts(
     in kind: Str,
     in source: Slice[u8],
     in out_path: Slice[u8],
+    in extra: Slice[u8],
     inout failure: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut c = command_path(in program);
@@ -265,6 +269,18 @@ fn run_facts(
     arg_bytes(inout c, in source);
     arg(inout c, in OPTION_OUT);
     arg_bytes(inout c, in out_path);
+    // The extra options, separated by NUL bytes.
+    let mut from: u64 = 0;
+    let mut at: u64 = 0;
+    while at <= extra.len() {
+        if at == extra.len() || byte_at(in extra, at) == OPTION_SEPARATOR {
+            if at > from {
+                arg_bytes(inout c, in extra[from..at]);
+            }
+            from = wrapping_add(at, 1);
+        }
+        at = wrapping_add(at, 1);
+    }
     match spawn(sink c) {
         Result::Err(e) => {
             failure.extend(in program);
@@ -323,6 +339,7 @@ pub fn facts_about(
     in kind: Str,
     in text: Slice[u8],
     n: u64,
+    in extra: Slice[u8],
     inout failure: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let program = locate();
@@ -349,6 +366,7 @@ pub fn facts_about(
         in kind,
         in source.as_slice(),
         in answer_path.as_slice(),
+        in extra,
         inout failure
     );
     remove_staged(in source.as_slice());
@@ -384,4 +402,29 @@ pub fn facts_about(
         return Option::None;
     }
     Option::Some(bytes)
+}
+
+// Writes `bytes` to standard output.
+pub fn write_to_stdout(in bytes: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in bytes);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// The size of the file `path`.
+pub fn size_of(in path: Slice[u8], inout size: u64) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = metadata_path(in path);
+        size = meta.size;
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
 }

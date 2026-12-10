@@ -1,0 +1,144 @@
+// The content-addressed key of a rendered card (crates/vesper-highlight/src/
+// shot/cache.rs): BLAKE3 over the displayed source and its token partition,
+// the theme id and everything else that is drawn.
+use self::facts::HighlightedCard;
+use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_bytes};
+use @vesper/shot-core::callouts::{NO_CLASS, Pins, at_u64};
+use @vesper/shot-core::directives::ShotDocument;
+use @vesper/shot-core::font::Font;
+
+// Version of the key derivation; bumped whenever renderer output changes.
+const SOURCE_CONTEXT: Str = "vesper-shot source partition v1";
+const KEY_CONTEXT: Str = "vesper-shot-cache/1";
+const FORMAT_SVG_TAG: u8 = 115;
+const FORMAT_PNG_TAG: u8 = 112;
+const NO_CLASS_WORD: u64 = 65535;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const U64_BYTES: u64 = 8;
+const U16_BYTES: u64 = 2;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_MASK: u8 = 15;
+const HIGH_NIBBLE_SHIFT: u8 = 4;
+
+fn push_le(inout r#out: ChunkSeq[u8], value: u64, width: u64) {
+    let mut v = value;
+    let mut i: u64 = 0;
+    while i < width {
+        r#out.push(wrapping_u8(v & BYTE_MASK));
+        v = wrapping_shr_u64(v, BYTE_BITS);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn push_flag(inout r#out: ChunkSeq[u8], flag: bool) {
+    if flag {
+        r#out.push(1);
+    } else {
+        r#out.push(0);
+    }
+}
+
+// Length-prefixed bytes.
+fn push_field(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    push_le(inout r#out, bytes.len(), U64_BYTES);
+    r#out.extend(in bytes);
+}
+
+// Digest of the displayed source and its lossless highlight partition.
+fn source_digest(in doc: ShotDocument, in card: HighlightedCard) -> Digest {
+    let mut material: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_field(inout material, in doc.display.as_slice());
+    push_le(inout material, card.spans.starts.len(), U64_BYTES);
+    let mut i: u64 = 0;
+    while i < card.spans.starts.len() {
+        push_le(inout material, at_u64(in card.spans.starts, i), U64_BYTES);
+        push_le(inout material, at_u64(in card.spans.ends, i), U64_BYTES);
+        push_le(inout material, at_u64(in card.spans.classes, i), U16_BYTES);
+        let live = match card.live.try_get(i) {
+            Option::Some(l) => l,
+            Option::None => false,
+        };
+        push_flag(inout material, live);
+        i = wrapping_add(i, 1);
+    }
+    blake3_derive_key(in SOURCE_CONTEXT, in material.as_slice())
+}
+
+// The key of the card that `doc`, `card` and `pins` draw.
+pub fn cache_key(
+    in doc: ShotDocument,
+    in card: HighlightedCard,
+    in pins: Pins,
+    in theme_id: Str,
+    in title: Slice[u8],
+    png: bool,
+    dpi: u64,
+    embed_font: bool,
+    in font: Font
+) -> Digest {
+    let mut material: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(source_digest(in doc, in card), inout material);
+    push_field(inout material, in theme_id.as_bytes());
+    push_field(inout material, in title);
+    push_le(inout material, pins.lines.len(), U64_BYTES);
+    let mut p: u64 = 0;
+    while p < pins.lines.len() {
+        push_le(inout material, at_u64(in pins.lines, p), U64_BYTES);
+        push_le(inout material, at_u64(in pins.anchor_starts, p), U64_BYTES);
+        push_le(inout material, at_u64(in pins.anchor_ends, p), U64_BYTES);
+        let query = match pins.queries.try_get(p) {
+            Option::Some(v) => v,
+            Option::None => false,
+        };
+        let below = match pins.below.try_get(p) {
+            Option::Some(v) => v,
+            Option::None => false,
+        };
+        push_flag(inout material, query);
+        push_flag(inout material, below);
+        let mut class = at_u64(in pins.classes, p);
+        if class == NO_CLASS {
+            class = NO_CLASS_WORD;
+        }
+        push_le(inout material, class, U16_BYTES);
+        let from = at_u64(in pins.text_at, p);
+        let to = at_u64(in pins.text_end, p);
+        push_field(inout material, in pins.text[from..to]);
+        p = wrapping_add(p, 1);
+    }
+    if png {
+        material.push(FORMAT_PNG_TAG);
+        material.push(wrapping_u8(dpi));
+    } else {
+        material.push(FORMAT_SVG_TAG);
+        push_flag(inout material, embed_font);
+    }
+    digest_bytes(blake3(in font.bytes.as_slice()), inout material);
+    blake3_derive_key(in KEY_CONTEXT, in material.as_slice())
+}
+
+// The key as 64 lowercase hex digits.
+pub fn key_hex(in key: Digest, inout r#out: ChunkSeq[u8]) {
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(key, inout raw);
+    let digits = HEX_DIGITS.as_bytes();
+    let mut i: u64 = 0;
+    while i < raw.len() {
+        let b = match raw.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let hi = widen_u64(b >> HIGH_NIBBLE_SHIFT);
+        r#out.push(match digits.try_get(hi) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        });
+        let lo = widen_u64(b & NIBBLE_MASK);
+        r#out.push(match digits.try_get(lo) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        });
+        i = wrapping_add(i, 1);
+    }
+}

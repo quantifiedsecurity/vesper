@@ -1,0 +1,141 @@
+// Standard base64 (RFC 4648, padded), the encoding of the embedded font in
+// the SVG `@font-face` and of the font file this package carries as text.
+const ALPHABET: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const PAD: u8 = 61;
+const SEXTET_BITS: u32 = 6;
+const SEXTET_MASK: u64 = 63;
+const BYTE_BITS: u32 = 8;
+const TWO_BYTES_BITS: u32 = 16;
+const THREE_SEXTETS_BITS: u32 = 18;
+const TWO_SEXTETS_BITS: u32 = 12;
+const THIRD: u64 = 2;
+const FOURTH: u64 = 3;
+const GROUP_BYTES: u64 = 3;
+const GROUP_CHARS: u64 = 4;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const PLUS: u8 = 43;
+const SLASH: u8 = 47;
+const LETTERS: u64 = 26;
+const FIRST_DIGIT_VALUE: u64 = 52;
+const PLUS_VALUE: u64 = 62;
+const SLASH_VALUE: u64 = 63;
+const INVALID: u64 = 255;
+
+fn sextet(v: u64) -> u8 {
+    let table = ALPHABET.as_bytes();
+    match table.try_get(v & SEXTET_MASK) {
+        Option::Some(c) => c,
+        Option::None => PAD,
+    }
+}
+
+pub fn encode(in data: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let n = data.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let rest = wrapping_sub(n, i);
+        let b0 = widen_u64(byte(in data, i));
+        let mut b1: u64 = 0;
+        let mut b2: u64 = 0;
+        if rest > 1 {
+            b1 = widen_u64(byte(in data, wrapping_add(i, 1)));
+        }
+        if rest > THIRD {
+            b2 = widen_u64(byte(in data, wrapping_add(i, THIRD)));
+        }
+        let word = wrapping_shl_u64(b0, TWO_BYTES_BITS) | wrapping_shl_u64(b1, BYTE_BITS) | b2;
+        r#out.push(sextet(wrapping_shr_u64(word, THREE_SEXTETS_BITS)));
+        r#out.push(sextet(wrapping_shr_u64(word, TWO_SEXTETS_BITS)));
+        if rest > 1 {
+            r#out.push(sextet(wrapping_shr_u64(word, SEXTET_BITS)));
+        } else {
+            r#out.push(PAD);
+        }
+        if rest > THIRD {
+            r#out.push(sextet(word));
+        } else {
+            r#out.push(PAD);
+        }
+        i = wrapping_add(i, GROUP_BYTES);
+    }
+}
+
+fn byte(in data: Slice[u8], at: u64) -> u8 {
+    match data.try_get(at) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+fn value_of(c: u8) -> u64 {
+    if c >= UPPER_A && c <= UPPER_Z {
+        return widen_u64(wrapping_sub(c, UPPER_A));
+    }
+    if c >= LOWER_A && c <= LOWER_Z {
+        return wrapping_add(LETTERS, widen_u64(wrapping_sub(c, LOWER_A)));
+    }
+    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+        return wrapping_add(FIRST_DIGIT_VALUE, widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+    }
+    if c == PLUS {
+        return PLUS_VALUE;
+    }
+    if c == SLASH {
+        return SLASH_VALUE;
+    }
+    INVALID
+}
+
+// Decodes padded base64 text without line breaks; false on any other byte.
+pub fn decode(in text: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
+    let n = text.len();
+    if n % GROUP_CHARS != 0 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < n {
+        let c0 = byte(in text, i);
+        let c1 = byte(in text, wrapping_add(i, 1));
+        let c2 = byte(in text, wrapping_add(i, THIRD));
+        let c3 = byte(in text, wrapping_add(i, FOURTH));
+        let v0 = value_of(c0);
+        let v1 = value_of(c1);
+        if v0 == INVALID || v1 == INVALID {
+            return false;
+        }
+        let two_pad = c2 == PAD;
+        let one_pad = c3 == PAD;
+        let mut v2: u64 = 0;
+        let mut v3: u64 = 0;
+        if !two_pad {
+            v2 = value_of(c2);
+            if v2 == INVALID {
+                return false;
+            }
+        }
+        if !one_pad {
+            v3 = value_of(c3);
+            if v3 == INVALID {
+                return false;
+            }
+        }
+        let word = wrapping_shl_u64(v0, THREE_SEXTETS_BITS)
+            | wrapping_shl_u64(v1, TWO_SEXTETS_BITS)
+            | wrapping_shl_u64(v2, SEXTET_BITS)
+            | v3;
+        r#out.push(wrapping_u8(wrapping_shr_u64(word, TWO_BYTES_BITS)));
+        if !two_pad {
+            r#out.push(wrapping_u8(wrapping_shr_u64(word, BYTE_BITS)));
+        }
+        if !one_pad {
+            r#out.push(wrapping_u8(word));
+        }
+        i = wrapping_add(i, GROUP_CHARS);
+    }
+    true
+}

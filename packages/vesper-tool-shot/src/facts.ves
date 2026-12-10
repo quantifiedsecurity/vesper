@@ -1,0 +1,371 @@
+// What the card needs from the compiler (`ask`, `highlight_and_pins` and
+// the doctest wrapper of crates/vesper-tools/src/shot.rs).
+use @vesper-std/fs::remove_staged;
+use @vesper/chroma-kit::compiler::{
+    OPTION_SEPARATOR, facts_about, path_error, temp_path, write_text
+};
+use @vesper/chroma-kit::mini::{NOT_FOUND, field, first, is_string, is_true, next, read_string};
+use @vesper/chroma-kit::model::{Highlight, TIER_LOSSLESS, no_fallback, tier0_highlight};
+use @vesper/chroma-kit::tier1::{MAX_BYTES, Outcome, highlight_with, outcome_at, over_budget_reason};
+use @vesper/shot-core::callouts::{
+    Knowledge, Pins, Spans, at_u64, knowledge_empty, pins_empty, resolve_callouts
+};
+use @vesper/shot-core::directives::ShotDocument;
+use @vesper/shot-core::text::{byte_u8, trim_start};
+use @vesper/tool-kit::push_decimal;
+
+const SHOT_FACTS: Str = "shot";
+const FIELD_CHROMA: Str = "chroma";
+const FIELD_ANSWERS: Str = "answers";
+const FIELD_DOCTEST: Str = "doctest";
+const FIELD_DOCTEST_ERROR: Str = "doctest_error";
+const FIELD_PASSED: Str = "passed";
+const FIELD_REASONS: Str = "reasons";
+const OPTION_DOCTEST: Str = "--doctest";
+const OPTION_SPAN: Str = "--span";
+const DOCTEST_EXTENSION: Str = "ves";
+const VERIFY_PREFIX: Str = "--verify: ";
+const HIGHLIGHT_PREFIX: Str = "highlight: ";
+const FENCE_REFUSAL: Str = "--verify: a code fence inside the example";
+const NO_DOCTEST: Str = "shot facts: no doctest verdict";
+const NO_CHROMA: Str = "shot facts: no chroma facts";
+const NO_ANSWERS: Str = "shot facts: no callout answers";
+const FAILED_EXAMPLE: Str = "--verify: the example failed; not rendering it";
+const REASON_INDENT: Str = "\n  ";
+const WRAP_OPEN: Str = "//! ```vesper\n";
+const WRAP_CLOSE: Str = "//! ```\n";
+const WRAP_PREFIX: Str = "//!";
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const BACKTICK: u8 = 96;
+const TILDE: u8 = 126;
+const DOT: u8 = 46;
+const FENCE_LEN: u64 = 3;
+const HIGHLIGHTED_ERROR_TOKENS: Str = "highlight: the classifier took too many tokens";
+
+// What the spans of the highlighted card say: where each token ends, its
+// class, and whether it carries Tier 1 facts.
+pub struct HighlightedCard {
+    pub spans: Spans,
+    pub live: ChunkSeq[bool]
+}
+
+pub fn highlighted_empty() -> HighlightedCard {
+    HighlightedCard {
+        spans: Spans {
+            starts: ChunkSeq::new[u64](),
+            ends: ChunkSeq::new[u64](),
+            classes: ChunkSeq::new[u64]()
+        },
+        live: ChunkSeq::new[bool]()
+    }
+}
+
+fn byte(in b: Slice[u8], at: u64) -> u8 {
+    byte_u8(in b, at)
+}
+
+// Whether `b[from..to]` starts with three of `mark`.
+fn starts_with_fence(in b: Slice[u8], from: u64, to: u64, mark: u8) -> bool {
+    if wrapping_sub(to, from) < FENCE_LEN {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < FENCE_LEN {
+        if byte(in b, wrapping_add(from, i)) != mark {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// The displayed example as one declaration fence of a generated doc
+// comment. False, with the reason in `failure`, when it holds a fence.
+fn wrap_example(
+    in display: Slice[u8],
+    inout wrapped: ChunkSeq[u8],
+    inout failure: ChunkSeq[u8]
+) -> bool {
+    wrapped.extend(in WRAP_OPEN.as_bytes());
+    let mut at: u64 = 0;
+    while at < display.len() {
+        let mut end = at;
+        while end < display.len() && byte(in display, end) != LINE_FEED {
+            end = wrapping_add(end, 1);
+        }
+        let next_line = wrapping_add(end, 1);
+        // `str::lines`: a `\r` before the line feed is not part of the line.
+        if end > at && byte(in display, wrapping_sub(end, 1)) == CARRIAGE_RETURN {
+            end = wrapping_sub(end, 1);
+        }
+        let body = trim_start(in display, at, end);
+        if starts_with_fence(in display, body, end, BACKTICK)
+            || starts_with_fence(in display, body, end, TILDE)
+        {
+            failure.extend(in FENCE_REFUSAL.as_bytes());
+            return false;
+        }
+        wrapped.extend(in WRAP_PREFIX.as_bytes());
+        if end > at {
+            wrapped.push(SPACE);
+            wrapped.extend(in display[at..end]);
+        }
+        wrapped.push(LINE_FEED);
+        at = next_line;
+    }
+    wrapped.extend(in WRAP_CLOSE.as_bytes());
+    true
+}
+
+// `verdict`: the example must pass. False, with the reason in `failure`.
+fn verdict(in answer: Slice[u8], inout failure: ChunkSeq[u8]) -> bool {
+    let error = field(in answer, 0, in FIELD_DOCTEST_ERROR);
+    if error != NOT_FOUND {
+        failure.extend(in VERIFY_PREFIX.as_bytes());
+        if is_string(in answer, error) {
+            read_string(in answer, error, inout failure);
+        }
+        return false;
+    }
+    let report = field(in answer, 0, in FIELD_DOCTEST);
+    if report == NOT_FOUND {
+        failure.extend(in NO_DOCTEST.as_bytes());
+        return false;
+    }
+    let passed = field(in answer, report, in FIELD_PASSED);
+    if passed != NOT_FOUND && is_true(in answer, passed) {
+        return true;
+    }
+    failure.extend(in FAILED_EXAMPLE.as_bytes());
+    let reasons = field(in answer, report, in FIELD_REASONS);
+    if reasons != NOT_FOUND {
+        let mut item = first(in answer, reasons);
+        while item != NOT_FOUND {
+            if is_string(in answer, item) {
+                failure.extend(in REASON_INDENT.as_bytes());
+                read_string(in answer, item, inout failure);
+            }
+            item = next(in answer, item);
+        }
+    }
+    false
+}
+
+// One call to the compiler for everything the card needs from the checker:
+// the `--verify` verdict, Tier 1 facts and an answer for each asked span.
+fn ask(
+    in doc: ShotDocument,
+    verify: bool,
+    in starts: ChunkSeq[u64],
+    in ends: ChunkSeq[u64],
+    inout failure: ChunkSeq[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut extra: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut wrapped_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if verify {
+        let mut wrapped: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !wrap_example(in doc.display.as_slice(), inout wrapped, inout failure) {
+            return Option::None;
+        }
+        wrapped_path = temp_path(in DOCTEST_EXTENSION, 1);
+        match write_text(in wrapped_path.as_slice(), in wrapped.as_slice()) {
+            Option::Some(e) => {
+                let message = path_error(in wrapped_path.as_slice(), e);
+                failure.extend(in message.as_slice());
+                return Option::None;
+            },
+            Option::None => (),
+        }
+        extra.extend(in OPTION_DOCTEST.as_bytes());
+        extra.push(OPTION_SEPARATOR);
+        extra.extend(in wrapped_path.as_slice());
+    }
+    let mut i: u64 = 0;
+    while i < starts.len() {
+        if extra.len() != 0 {
+            extra.push(OPTION_SEPARATOR);
+        }
+        extra.extend(in OPTION_SPAN.as_bytes());
+        extra.push(OPTION_SEPARATOR);
+        push_decimal(inout extra, at_u64(in starts, i));
+        extra.push(DOT);
+        extra.push(DOT);
+        push_decimal(inout extra, at_u64(in ends, i));
+        i = wrapping_add(i, 1);
+    }
+    let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let answer = facts_about(
+        in SHOT_FACTS,
+        in doc.display.as_slice(),
+        0,
+        in extra.as_slice(),
+        inout reason
+    );
+    if wrapped_path.len() != 0 {
+        remove_staged(in wrapped_path.as_slice());
+    }
+    match answer {
+        Option::None => {
+            if verify {
+                failure.extend(in VERIFY_PREFIX.as_bytes());
+            }
+            failure.extend(in reason.as_slice());
+            Option::None
+        },
+        Option::Some(a) => {
+            if verify && !verdict(in a.as_slice(), inout failure) {
+                return Option::None;
+            }
+            Option::Some(a)
+        },
+    }
+}
+
+fn copy_spans(in h: Highlight, inout spans: Spans) {
+    spans.starts.extend(in h.starts.as_slice());
+    spans.ends.extend(in h.ends.as_slice());
+    spans.classes.extend(in h.classes.as_slice());
+}
+
+// Records the compiler's `answers` for the asked spans (a reply that is not
+// a string is no answer; extra queries without a reply are not recorded).
+fn read_answers(
+    in answer: Slice[u8],
+    in asked_starts: ChunkSeq[u64],
+    in asked_ends: ChunkSeq[u64],
+    inout k: Knowledge
+) -> bool {
+    let list = field(in answer, 0, in FIELD_ANSWERS);
+    if list == NOT_FOUND {
+        return false;
+    }
+    let mut item = first(in answer, list);
+    let mut i: u64 = 0;
+    while item != NOT_FOUND && i < asked_starts.len() {
+        k.asked_starts.push(at_u64(in asked_starts, i));
+        k.asked_ends.push(at_u64(in asked_ends, i));
+        if is_string(in answer, item) {
+            k.reply_has.push(1);
+            k.reply_at.push(k.reply_text.len());
+            read_string(in answer, item, inout k.reply_text);
+            k.reply_end.push(k.reply_text.len());
+        } else {
+            k.reply_has.push(0);
+            k.reply_at.push(k.reply_text.len());
+            k.reply_end.push(k.reply_text.len());
+        }
+        item = next(in answer, item);
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+fn copy_hovers(in h: Highlight, inout k: Knowledge) {
+    k.hover_starts.extend(in h.hover_start.as_slice());
+    k.hover_ends.extend(in h.hover_end.as_slice());
+    k.hover_title_at.extend(in h.title_start.as_slice());
+    k.hover_title_end.extend(in h.title_end.as_slice());
+    k.hover_text.extend(in h.texts.as_slice());
+}
+
+// Tier 0/Tier 1 highlighting of the displayed text and the callout pins.
+// False, with the message in `failure`.
+pub fn highlight_and_pins(
+    in doc: ShotDocument,
+    verify: bool,
+    inout card: HighlightedCard,
+    inout pins: Pins,
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let display = match String::from_utf8(in doc.display.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => {
+            failure.extend(in HIGHLIGHTED_ERROR_TOKENS.as_bytes());
+            return false;
+        },
+    };
+    // `--verify` reports first, as it ran before highlighting.
+    let mut asked_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut asked_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first_error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut collected = false;
+    let tier0 = tier0_highlight(in display.as_str(), TIER_LOSSLESS, sink no_fallback());
+    match tier0 {
+        Option::None => first_error.extend(in HIGHLIGHTED_ERROR_TOKENS.as_bytes()),
+        Option::Some(t) => {
+            let mut spans = Spans {
+                starts: ChunkSeq::new[u64](),
+                ends: ChunkSeq::new[u64](),
+                classes: ChunkSeq::new[u64]()
+            };
+            copy_spans(in t, inout spans);
+            let mut scratch = pins_empty();
+            collected = resolve_callouts(
+                in doc,
+                in spans,
+                in knowledge_empty(),
+                true,
+                inout asked_starts,
+                inout asked_ends,
+                inout scratch,
+                inout first_error
+            );
+        },
+    }
+    if !collected {
+        if verify {
+            let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            match ask(in doc, true, in none, in none, inout failure) {
+                Option::None => return false,
+                Option::Some(_) => (),
+            }
+        }
+        failure.extend(in first_error.as_slice());
+        return false;
+    }
+    let answer = match ask(in doc, verify, in asked_starts, in asked_ends, inout failure) {
+        Option::Some(a) => a,
+        Option::None => return false,
+    };
+    let bytes = answer.as_slice();
+    let mut outcome = Outcome::Unavailable(over_budget_reason());
+    if doc.display.len() <= MAX_BYTES {
+        let chroma = field(in bytes, 0, in FIELD_CHROMA);
+        if chroma == NOT_FOUND {
+            failure.extend(in NO_CHROMA.as_bytes());
+            return false;
+        }
+        outcome = outcome_at(in bytes, chroma);
+    }
+    let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let highlighted = match highlight_with(in display.as_str(), sink outcome, inout reason) {
+        Option::Some(h) => h,
+        Option::None => {
+            failure.extend(in HIGHLIGHT_PREFIX.as_bytes());
+            failure.extend(in reason.as_slice());
+            return false;
+        },
+    };
+    let mut k = knowledge_empty();
+    if !read_answers(in bytes, in asked_starts, in asked_ends, inout k) {
+        failure.extend(in NO_ANSWERS.as_bytes());
+        return false;
+    }
+    copy_hovers(in highlighted, inout k);
+    copy_spans(in highlighted, inout card.spans);
+    card.live.extend(in highlighted.live.as_slice());
+    let mut ignored_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ignored_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    resolve_callouts(
+        in doc,
+        in card.spans,
+        in k,
+        false,
+        inout ignored_starts,
+        inout ignored_ends,
+        inout pins,
+        inout failure
+    )
+}

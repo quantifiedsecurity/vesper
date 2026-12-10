@@ -1,0 +1,309 @@
+// Callouts resolved against the highlighted spans (`resolve_callouts` of
+// crates/vesper-highlight/src/shot/scene.rs).
+use self::directives::{CALLOUT_QUERY, ShotDocument};
+use self::limits::LIMIT_CALLOUT_TEXT;
+use self::text::{NO_OFFSET, byte_at, count_chars, trim_start};
+use @vesper/chroma-kit::model::CLASS_WHITESPACE;
+
+// A pin's token class when its callout has no caret.
+pub const NO_CLASS: u64 = 18446744073709551615;
+// Ceiling on a resolved `//^?` text (the checker's printed type and mode).
+const MAX_RESOLVED_CHARS: u64 = 640;
+const LINE_FEED: u8 = 10;
+const DECIMAL_BASE: u64 = 10;
+const ZERO_CHAR: u64 = 48;
+const QUESTION_MARK: u8 = 63;
+
+// The spans of the displayed text: where each ends, and its class.
+pub struct Spans {
+    pub starts: ChunkSeq[u64],
+    pub ends: ChunkSeq[u64],
+    pub classes: ChunkSeq[u64]
+}
+
+// What the compiler said about each `//^?` query span it was asked about,
+// and the hover table of Tier 1 (the text of hover `i` is
+// `hover_text[hover_title_at[i]..hover_title_end[i]]`).
+pub struct Knowledge {
+    pub asked_starts: ChunkSeq[u64],
+    pub asked_ends: ChunkSeq[u64],
+    // 1 when the compiler had an answer, with the text in `reply_text`.
+    pub reply_has: ChunkSeq[u64],
+    pub reply_at: ChunkSeq[u64],
+    pub reply_end: ChunkSeq[u64],
+    pub reply_text: ChunkSeq[u8],
+    pub hover_starts: ChunkSeq[u64],
+    pub hover_ends: ChunkSeq[u64],
+    pub hover_title_at: ChunkSeq[u64],
+    pub hover_title_end: ChunkSeq[u64],
+    pub hover_text: ChunkSeq[u8]
+}
+
+pub fn knowledge_empty() -> Knowledge {
+    Knowledge {
+        asked_starts: ChunkSeq::new[u64](),
+        asked_ends: ChunkSeq::new[u64](),
+        reply_has: ChunkSeq::new[u64](),
+        reply_at: ChunkSeq::new[u64](),
+        reply_end: ChunkSeq::new[u64](),
+        reply_text: ChunkSeq::new[u8](),
+        hover_starts: ChunkSeq::new[u64](),
+        hover_ends: ChunkSeq::new[u64](),
+        hover_title_at: ChunkSeq::new[u64](),
+        hover_title_end: ChunkSeq::new[u64](),
+        hover_text: ChunkSeq::new[u8]()
+    }
+}
+
+// The resolved callouts, one entry each.
+pub struct Pins {
+    pub lines: ChunkSeq[u64],
+    pub anchor_starts: ChunkSeq[u64],
+    pub anchor_ends: ChunkSeq[u64],
+    pub queries: ChunkSeq[bool],
+    pub below: ChunkSeq[bool],
+    pub classes: ChunkSeq[u64],
+    pub text_at: ChunkSeq[u64],
+    pub text_end: ChunkSeq[u64],
+    pub text: ChunkSeq[u8]
+}
+
+pub fn pins_empty() -> Pins {
+    Pins {
+        lines: ChunkSeq::new[u64](),
+        anchor_starts: ChunkSeq::new[u64](),
+        anchor_ends: ChunkSeq::new[u64](),
+        queries: ChunkSeq::new[bool](),
+        below: ChunkSeq::new[bool](),
+        classes: ChunkSeq::new[u64](),
+        text_at: ChunkSeq::new[u64](),
+        text_end: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn at_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The index of the span holding `byte`: `partition_point(end <= byte)`,
+// clamped to the last span.
+pub fn span_index(in spans: Spans, byte: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = spans.ends.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_shr_u64(wrapping_sub(hi, lo), 1));
+        if at_u64(in spans.ends, mid) <= byte {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    if spans.ends.len() == 0 {
+        return 0;
+    }
+    let last = wrapping_sub(spans.ends.len(), 1);
+    if lo > last {
+        return last;
+    }
+    lo
+}
+
+fn decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        decimal(inout r#out, value / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, ZERO_CHAR)));
+}
+
+// Pushes `text` unless the pin text is over the ceiling.
+fn pin_add(
+    inout pins: Pins,
+    line: u64,
+    start: u64,
+    end: u64,
+    query: bool,
+    below: bool,
+    class: u64,
+    in text: Slice[u8]
+) {
+    pins.lines.push(line);
+    pins.anchor_starts.push(start);
+    pins.anchor_ends.push(end);
+    pins.queries.push(query);
+    pins.below.push(below);
+    pins.classes.push(class);
+    pins.text_at.push(pins.text.len());
+    pins.text.extend(in text);
+    pins.text_end.push(pins.text.len());
+}
+
+// The text known for the token at `start..end`: Tier 1's hover table first,
+// then the compiler's answer. `has` says whether there is one.
+fn known_text(
+    in k: Knowledge,
+    start: u64,
+    end: u64,
+    inout has: bool,
+    inout from: u64,
+    inout to: u64,
+    inout in_hover: bool
+) {
+    let mut h: u64 = 0;
+    while h < k.hover_starts.len() {
+        if at_u64(in k.hover_starts, h) == start && at_u64(in k.hover_ends, h) == end {
+            has = true;
+            in_hover = true;
+            from = at_u64(in k.hover_title_at, h);
+            to = at_u64(in k.hover_title_end, h);
+            return;
+        }
+        h = wrapping_add(h, 1);
+    }
+    // The answer for the last asked span equal to this one.
+    let mut a = k.asked_starts.len();
+    while a > 0 {
+        a = wrapping_sub(a, 1);
+        if at_u64(in k.asked_starts, a) == start && at_u64(in k.asked_ends, a) == end {
+            if a < k.reply_has.len() && at_u64(in k.reply_has, a) == 1 {
+                has = true;
+                in_hover = false;
+                from = at_u64(in k.reply_at, a);
+                to = at_u64(in k.reply_end, a);
+            }
+            return;
+        }
+    }
+}
+
+// Resolves the document's callouts against the highlighted `spans`. With
+// `collect`, every query is answered with `?` and the spans asked are
+// appended to `asked_*` (the first pass of `callout_spans`); otherwise the
+// answer comes from `k`. On failure `error` holds the text of `ShotError`.
+pub fn resolve_callouts(
+    in doc: ShotDocument,
+    in spans: Spans,
+    in k: Knowledge,
+    collect: bool,
+    inout asked_starts: ChunkSeq[u64],
+    inout asked_ends: ChunkSeq[u64],
+    inout pins: Pins,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let display = doc.display.as_slice();
+    let mut c: u64 = 0;
+    while c < doc.callout_kinds.len() {
+        let display_line = at_u64(in doc.callout_display_lines, c);
+        let source_line = at_u64(in doc.callout_source_lines, c);
+        let line_start = at_u64(in doc.line_starts, display_line);
+        let line_end = if wrapping_add(display_line, 1) < doc.line_starts.len() {
+            wrapping_sub(at_u64(in doc.line_starts, wrapping_add(display_line, 1)), 1)
+        } else {
+            display.len()
+        };
+        let column = at_u64(in doc.callout_columns, c);
+        let mut anchor_start = line_end;
+        let mut anchor_end = line_end;
+        let mut class: u64 = NO_CLASS;
+        if column != NO_OFFSET {
+            let at = wrapping_add(line_start, column);
+            let si = span_index(in spans, at);
+            let sp_class = at_u64(in spans.classes, si);
+            if sp_class == CLASS_WHITESPACE {
+                error.extend(in "callout at line ".as_bytes());
+                decimal(inout error, source_line);
+                error.extend(in ": caret points at whitespace".as_bytes());
+                return false;
+            }
+            anchor_start = at_u64(in spans.starts, si);
+            if line_start > anchor_start {
+                anchor_start = line_start;
+            }
+            anchor_end = at_u64(in spans.ends, si);
+            if line_end < anchor_end {
+                anchor_end = line_end;
+            }
+            class = sp_class;
+        }
+        let below = column != NO_OFFSET;
+        if at_u64(in doc.callout_kinds, c) == CALLOUT_QUERY {
+            let mut has = false;
+            let mut from: u64 = 0;
+            let mut to: u64 = 0;
+            let mut in_hover = false;
+            if collect {
+                asked_starts.push(anchor_start);
+                asked_ends.push(anchor_end);
+                has = true;
+                in_hover = false;
+            } else {
+                known_text(
+                    in k,
+                    anchor_start,
+                    anchor_end,
+                    inout has,
+                    inout from,
+                    inout to,
+                    inout in_hover
+                );
+            }
+            let mut text = ChunkSeq::new[u8]();
+            if collect {
+                text.push(QUESTION_MARK);
+            } else if has && in_hover {
+                text.extend(in k.hover_text[from..to]);
+            } else if has {
+                text.extend(in k.reply_text[from..to]);
+            } else if at_u64(in doc.callout_has_text, c) == 1 {
+                let a = at_u64(in doc.callout_text_at, c);
+                let b = at_u64(in doc.callout_text_end, c);
+                text.extend(in doc.callout_text[a..b]);
+            } else {
+                error.extend(in "callout at line ".as_bytes());
+                decimal(inout error, source_line);
+                error.extend(in ": cannot infer the type of `".as_bytes());
+                error.extend(in display[anchor_start..anchor_end]);
+                error.extend(in "` and the query has no fallback text".as_bytes());
+                return false;
+            }
+            if count_chars(in text.as_slice(), 0, text.len()) > MAX_RESOLVED_CHARS {
+                error.extend(in "shot limit exceeded: ".as_bytes());
+                error.extend(in LIMIT_CALLOUT_TEXT.as_bytes());
+                return false;
+            }
+            pin_add(
+                inout pins,
+                display_line,
+                anchor_start,
+                anchor_end,
+                true,
+                below,
+                class,
+                in text.as_slice()
+            );
+        } else {
+            let a = at_u64(in doc.callout_text_at, c);
+            let b = at_u64(in doc.callout_text_end, c);
+            if count_chars(in doc.callout_text.as_slice(), a, b) > MAX_RESOLVED_CHARS {
+                error.extend(in "shot limit exceeded: ".as_bytes());
+                error.extend(in LIMIT_CALLOUT_TEXT.as_bytes());
+                return false;
+            }
+            pin_add(
+                inout pins,
+                display_line,
+                anchor_start,
+                anchor_end,
+                false,
+                below,
+                class,
+                in doc.callout_text[a..b]
+            );
+        }
+        c = wrapping_add(c, 1);
+    }
+    true
+}

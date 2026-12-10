@@ -1,0 +1,333 @@
+// The pipeline of `vesper shot` (`run` of crates/vesper-tools/src/shot.rs):
+// read and split the source, highlight it, resolve its callouts against the
+// checker's facts, lay out the card and write it.
+use self::args::Args;
+use self::cache::{cache_key, key_hex};
+use self::facts::{highlight_and_pins, highlighted_empty};
+use @vesper-std/fs::{IoError, error_text};
+use @vesper-std/process::monotonic_nanos;
+use @vesper/chroma-kit::compiler::{path_error, read_whole, size_of, write_text, write_to_stdout};
+use @vesper/shot-core::callouts::{Pins, pins_empty};
+use @vesper/shot-core::card_font::open_card_font;
+use @vesper/shot-core::text::NO_OFFSET;
+use @vesper/shot-core::directives::{
+    CALLOUT_QUERY, THEME_DAWN, THEME_DUSK, ShotDocument, document_empty, parse_shot_source
+};
+use @vesper/shot-core::font::{Font, font_empty};
+use @vesper/shot-core::gaps::{first_gap, gap_table};
+use @vesper/shot-core::limits::MAX_SOURCE_BYTES;
+use @vesper/shot-core::scene::{Scene, build_code_card_scene, scene_empty};
+use @vesper/shot-core::svg::render_svg;
+use @vesper/tool-kit::{json_bool, json_string, push_decimal};
+
+const DEFAULT_DPI: u64 = 4;
+const NANOS_PER_MICRO: u64 = 1000;
+const SLASH: u8 = 47;
+const CLOSE_BRACE: u8 = 125;
+const CLOSE_PAREN: u8 = 41;
+const LINE_FEED: u8 = 10;
+const MIN_CODE_POINT_DIGITS: u64 = 4;
+const HEX_BASE: u64 = 16;
+const DECIMAL_BASE: u64 = 10;
+const ZERO_CHAR: u64 = 48;
+const UPPER_A_OFFSET: u64 = 55;
+const DOT: u8 = 46;
+const FORMAT_SVG: u64 = 1;
+const FORMAT_PNG: u64 = 2;
+const CACHE_OFF: Str = "off";
+const THEME_ID_DUSK: Str = "vesper-dusk";
+const THEME_ID_DAWN: Str = "vesper-dawn";
+
+fn byte(in b: Slice[u8], at: u64) -> u8 {
+    match b.try_get(at) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+// The last component of `path` (`Path::file_name`): trailing separators
+// do not count. Returns the byte range.
+fn file_name_range(in path: Slice[u8], inout from: u64, inout to: u64) {
+    let mut end = path.len();
+    while end > 0 && byte(in path, wrapping_sub(end, 1)) == SLASH {
+        end = wrapping_sub(end, 1);
+    }
+    let mut start = end;
+    while start > 0 && byte(in path, wrapping_sub(start, 1)) != SLASH {
+        start = wrapping_sub(start, 1);
+    }
+    from = start;
+    to = end;
+}
+
+// `Path::extension`'s bytes of the file name, or an empty range.
+fn extension_range(in path: Slice[u8], inout from: u64, inout to: u64) {
+    let mut name_from: u64 = 0;
+    let mut name_to: u64 = 0;
+    file_name_range(in path, inout name_from, inout name_to);
+    from = 0;
+    to = 0;
+    // `..` and `.` have no extension; a name with only a leading dot has none.
+    let mut at = name_to;
+    while at > name_from {
+        at = wrapping_sub(at, 1);
+        if byte(in path, at) == DOT {
+            if at == name_from {
+                return;
+            }
+            from = wrapping_add(at, 1);
+            to = name_to;
+            return;
+        }
+    }
+}
+
+fn same_range(in path: Slice[u8], from: u64, to: u64, in text: Str) -> bool {
+    let want = text.as_bytes();
+    if wrapping_sub(to, from) != want.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < want.len() {
+        if byte(in path, wrapping_add(from, i)) != byte(in want, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// `U+` is followed by at least four uppercase hex digits.
+fn push_code_point(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut rest = value;
+    while rest > 0 || digits.len() < MIN_CODE_POINT_DIGITS {
+        let d = rest % HEX_BASE;
+        digits.push(wrapping_u8(wrapping_add(
+            d,
+            if d < DECIMAL_BASE {
+                ZERO_CHAR
+            } else {
+                UPPER_A_OFFSET
+            }
+        )));
+        rest = rest / HEX_BASE;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        r#out.push(match digits.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        });
+    }
+}
+
+fn theme_id(theme: u64) -> Str {
+    if theme == THEME_DAWN {
+        THEME_ID_DAWN
+    } else {
+        THEME_ID_DUSK
+    }
+}
+
+// Runs the tool: false, with the error's text in `failure`.
+pub fn render_card(
+    in args: Args,
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let output = args.output.as_slice();
+    let mut ext_from: u64 = 0;
+    let mut ext_to: u64 = 0;
+    extension_range(in output, inout ext_from, inout ext_to);
+    let mut format: u64 = 0;
+    if same_range(in output, ext_from, ext_to, in "svg") {
+        format = FORMAT_SVG;
+    } else if same_range(in output, ext_from, ext_to, in "png") {
+        format = FORMAT_PNG;
+    } else {
+        failure.extend(in "the output must end in .svg or .png".as_bytes());
+        return false;
+    }
+    let input = args.input.as_slice();
+    let mut size: u64 = 0;
+    match size_of(in input, inout size) {
+        Option::Some(e) => {
+            let message = path_error(in input, e);
+            failure.extend(in message.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    if size > MAX_SOURCE_BYTES {
+        failure.extend(in "shot source exceeds 64 KiB".as_bytes());
+        return false;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_whole(in input, inout bytes) {
+        Option::Some(e) => {
+            let message = path_error(in input, e);
+            failure.extend(in message.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    let valid = String::from_utf8(in bytes.as_slice());
+    match valid {
+        Option::Some(_) => (),
+        Option::None => {
+            failure.extend(in input);
+            failure.extend(in ": stream did not contain valid UTF-8".as_bytes());
+            return false;
+        },
+    }
+    let mut doc = document_empty();
+    if !parse_shot_source(in bytes.as_slice(), inout doc, inout failure) {
+        return false;
+    }
+    let mut pins = pins_empty();
+    let mut highlighted = highlighted_empty();
+    if !highlight_and_pins(in doc, args.verify, inout highlighted, inout pins, inout failure) {
+        return false;
+    }
+    let mut theme = THEME_DUSK;
+    if args.has_theme {
+        theme = args.theme;
+    } else if doc.has_theme {
+        theme = doc.theme;
+    }
+    let mut dpi = DEFAULT_DPI;
+    if args.has_dpi {
+        dpi = args.dpi;
+    } else if doc.has_dpi {
+        dpi = doc.dpi;
+    }
+    let mut title = ChunkSeq::new[u8]();
+    if args.has_title {
+        title.extend(in args.title.as_slice());
+    } else if doc.has_title {
+        title.extend(in doc.title.as_slice());
+    } else {
+        let mut name_from: u64 = 0;
+        let mut name_to: u64 = 0;
+        file_name_range(in input, inout name_from, inout name_to);
+        title.extend(in input[name_from..name_to]);
+    }
+    let mut font = font_empty();
+    let reason = open_card_font(inout font);
+    if reason.len() != 0 {
+        failure.extend(in "shot font: ".as_bytes());
+        failure.extend(in reason.as_bytes());
+        return false;
+    }
+    let gaps = gap_table();
+    let mut unshaped = first_gap(in gaps, in title.as_slice());
+    if unshaped == NO_OFFSET {
+        unshaped = first_gap(in gaps, in doc.display.as_slice());
+    }
+    if unshaped == NO_OFFSET {
+        unshaped = first_gap(in gaps, in pins.text.as_slice());
+    }
+    if unshaped != NO_OFFSET {
+        failure.extend(in "vesper-shot cannot shape U+".as_bytes());
+        push_code_point(inout failure, unshaped);
+        failure.extend(in " yet; take it out of the card".as_bytes());
+        return false;
+    }
+    let key = cache_key(
+        in doc,
+        in highlighted,
+        in pins,
+        theme_id(theme),
+        in title.as_slice(),
+        format == FORMAT_PNG,
+        dpi,
+        args.embed_font,
+        in font
+    );
+    // No store yet: every render is a cache-off render.
+    let started = match monotonic_nanos() {
+        Option::Some(t) => t,
+        Option::None => 0,
+    };
+    if format == FORMAT_PNG {
+        failure.extend(
+            in "PNG output is not available in this vesper-shot yet; write an .svg".as_bytes()
+        );
+        return false;
+    }
+    let mut scene = scene_empty();
+    if !build_code_card_scene(
+        in title.as_slice(),
+        in doc.display.as_slice(),
+        in doc.line_starts,
+        in highlighted.spans,
+        in highlighted.live,
+        in pins,
+        theme,
+        dpi,
+        in font,
+        inout scene,
+        inout failure
+    ) {
+        return false;
+    }
+    let svg = render_svg(in scene, in font, args.embed_font);
+    let elapsed = match monotonic_nanos() {
+        Option::Some(t) => wrapping_sub(t, started),
+        Option::None => 0,
+    };
+    match write_text(in output, in svg.as_slice()) {
+        Option::Some(e) => {
+            let message = path_error(in output, e);
+            failure.extend(in message.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if args.json {
+        line.extend(in "{\"bytes\":".as_bytes());
+        push_decimal(inout line, svg.len());
+        line.extend(in ",\"cache\":\"".as_bytes());
+        line.extend(in CACHE_OFF.as_bytes());
+        line.extend(in "\",\"callouts\":".as_bytes());
+        push_decimal(inout line, pins.lines.len());
+        line.extend(in ",\"dpi\":null,\"format\":\"svg\",\"height\":".as_bytes());
+        push_decimal(inout line, scene.height_px);
+        line.extend(in ",\"key\":\"".as_bytes());
+        key_hex(in key, inout line);
+        line.extend(in "\",\"output\":".as_bytes());
+        json_string(inout line, in output);
+        line.extend(in ",\"render_us\":".as_bytes());
+        push_decimal(inout line, elapsed / NANOS_PER_MICRO);
+        line.extend(in ",\"theme\":\"".as_bytes());
+        line.extend(in theme_id(theme).as_bytes());
+        line.extend(in "\",\"verified\":".as_bytes());
+        json_bool(inout line, args.verify);
+        line.extend(in ",\"width\":".as_bytes());
+        push_decimal(inout line, scene.width_px);
+        line.push(CLOSE_BRACE);
+    } else {
+        line.extend(in "wrote ".as_bytes());
+        line.extend(in output);
+        line.extend(in " (".as_bytes());
+        push_decimal(inout line, svg.len());
+        line.extend(in " bytes, cache ".as_bytes());
+        line.extend(in CACHE_OFF.as_bytes());
+        if args.verify {
+            line.extend(in ", verified".as_bytes());
+        }
+        line.push(CLOSE_PAREN);
+    }
+    line.push(LINE_FEED);
+    match write_to_stdout(in line.as_slice()) {
+        Option::Some(e) => {
+            let message = error_text(e);
+            failure.extend(in message.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    true
+}

@@ -1,0 +1,170 @@
+// UTF-8 text helpers for the parts of `str` the shot reader uses: decoding,
+// counting characters and trimming Unicode white space (`char::is_whitespace`).
+pub const NO_OFFSET: u64 = 18446744073709551615;
+
+const ONE_BYTE_LIMIT: u64 = 128;
+const TWO_BYTE_LEAD_LIMIT: u64 = 224;
+const THREE_BYTE_LEAD_LIMIT: u64 = 240;
+const CONTINUATION_MASK: u64 = 63;
+const CONTINUATION_TAG_MASK: u64 = 192;
+const CONTINUATION_TAG: u64 = 128;
+const TWO_BYTE_PAYLOAD: u64 = 31;
+const THREE_BYTE_PAYLOAD: u64 = 15;
+const FOUR_BYTE_PAYLOAD: u64 = 7;
+const SIX_BITS: u32 = 6;
+const TWELVE_BITS: u32 = 12;
+const EIGHTEEN_BITS: u32 = 18;
+// `char::is_whitespace`: the Unicode White_Space property.
+const TAB: u64 = 9;
+const CARRIAGE_RETURN: u64 = 13;
+const SPACE: u64 = 32;
+const NEXT_LINE: u64 = 133;
+const NO_BREAK_SPACE: u64 = 160;
+const OGHAM_SPACE: u64 = 5760;
+const EN_QUAD: u64 = 8192;
+const HAIR_SPACE: u64 = 8202;
+const LINE_SEPARATOR: u64 = 8232;
+const PARAGRAPH_SEPARATOR: u64 = 8233;
+const TWO_BYTES: u64 = 2;
+const THREE_BYTES: u64 = 3;
+const FOUR_BYTES: u64 = 4;
+const DELETE: u64 = 127;
+const LAST_C1_CONTROL: u64 = 160;
+const NARROW_NO_BREAK_SPACE: u64 = 8239;
+const MEDIUM_MATHEMATICAL_SPACE: u64 = 8287;
+const IDEOGRAPHIC_SPACE: u64 = 12288;
+
+pub fn byte_at(in b: Slice[u8], at: u64) -> u64 {
+    match b.try_get(at) {
+        Option::Some(c) => widen_u64(c),
+        Option::None => 0,
+    }
+}
+
+pub fn byte_u8(in b: Slice[u8], at: u64) -> u8 {
+    match b.try_get(at) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+// The character starting at byte `at` and its length in `length`.
+pub fn decode_char(in b: Slice[u8], at: u64, inout length: u64) -> u64 {
+    let c0 = byte_at(in b, at);
+    if c0 < ONE_BYTE_LIMIT {
+        length = 1;
+        return c0;
+    }
+    let c1 = byte_at(in b, wrapping_add(at, 1)) & CONTINUATION_MASK;
+    if c0 < TWO_BYTE_LEAD_LIMIT {
+        length = TWO_BYTES;
+        return wrapping_add(wrapping_shl_u64(c0 & TWO_BYTE_PAYLOAD, SIX_BITS), c1);
+    }
+    let c2 = byte_at(in b, wrapping_add(at, TWO_BYTES)) & CONTINUATION_MASK;
+    if c0 < THREE_BYTE_LEAD_LIMIT {
+        length = THREE_BYTES;
+        return wrapping_add(
+            wrapping_add(
+                wrapping_shl_u64(c0 & THREE_BYTE_PAYLOAD, TWELVE_BITS),
+                wrapping_shl_u64(c1, SIX_BITS)
+            ),
+            c2
+        );
+    }
+    let c3 = byte_at(in b, wrapping_add(at, THREE_BYTES)) & CONTINUATION_MASK;
+    length = FOUR_BYTES;
+    wrapping_add(
+        wrapping_add(
+            wrapping_shl_u64(c0 & FOUR_BYTE_PAYLOAD, EIGHTEEN_BITS),
+            wrapping_shl_u64(c1, TWELVE_BITS)
+        ),
+        wrapping_add(wrapping_shl_u64(c2, SIX_BITS), c3)
+    )
+}
+
+// The start of the character that ends at byte `end` (> 0).
+pub fn char_start_before(in b: Slice[u8], end: u64) -> u64 {
+    let mut at = wrapping_sub(end, 1);
+    while at > 0 && (byte_at(in b, at) & CONTINUATION_TAG_MASK) == CONTINUATION_TAG {
+        at = wrapping_sub(at, 1);
+    }
+    at
+}
+
+pub fn is_white_space(c: u64) -> bool {
+    (c >= TAB && c <= CARRIAGE_RETURN)
+        || c == SPACE
+        || c == NEXT_LINE
+        || c == NO_BREAK_SPACE
+        || c == OGHAM_SPACE
+        || (c >= EN_QUAD && c <= HAIR_SPACE)
+        || c == LINE_SEPARATOR
+        || c == PARAGRAPH_SEPARATOR
+        || c == NARROW_NO_BREAK_SPACE
+        || c == MEDIUM_MATHEMATICAL_SPACE
+        || c == IDEOGRAPHIC_SPACE
+}
+
+// The start of `b[start..end].trim_start()`.
+pub fn trim_start(in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut at = start;
+    while at < end {
+        let mut length: u64 = 1;
+        let c = decode_char(in b, at, inout length);
+        if !is_white_space(c) {
+            return at;
+        }
+        at = wrapping_add(at, length);
+    }
+    end
+}
+
+// The end of `b[start..end].trim_end()`.
+pub fn trim_end(in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut at = end;
+    while at > start {
+        let from = char_start_before(in b, at);
+        let mut length: u64 = 1;
+        let c = decode_char(in b, from, inout length);
+        if !is_white_space(c) {
+            return at;
+        }
+        at = from;
+    }
+    start
+}
+
+// The characters in `b[start..end]`.
+pub fn count_chars(in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut at = start;
+    let mut count: u64 = 0;
+    while at < end {
+        let mut length: u64 = 1;
+        let c = decode_char(in b, at, inout length);
+        at = wrapping_add(at, length);
+        count = wrapping_add(count, 1);
+    }
+    count
+}
+
+// The byte offset (from `start`) of the `n`th character (0-based) of
+// `b[start..end]`, or `NO_OFFSET`.
+pub fn nth_char_offset(in b: Slice[u8], start: u64, end: u64, n: u64) -> u64 {
+    let mut at = start;
+    let mut index: u64 = 0;
+    while at < end {
+        if index == n {
+            return wrapping_sub(at, start);
+        }
+        let mut length: u64 = 1;
+        let c = decode_char(in b, at, inout length);
+        at = wrapping_add(at, length);
+        index = wrapping_add(index, 1);
+    }
+    NO_OFFSET
+}
+
+// `char::is_control`: Unicode general category Cc.
+pub fn is_control(c: u64) -> bool {
+    c < SPACE || (c >= DELETE && c < LAST_C1_CONTROL)
+}

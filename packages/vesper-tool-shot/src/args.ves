@@ -1,0 +1,210 @@
+// The command line of `vesper shot` (`parse_args` of crates/vesper-tools/src/
+// shot.rs), with the same errors.
+use @vesper/shot-core::directives::theme_named;
+use @vesper/shot-core::text::NO_OFFSET;
+use @vesper/tool-kit::{Arguments, argument, argument_count, same};
+
+pub const HELP: Str = "Usage:\n  vesper shot <file> -o <out.svg|out.png> [--theme dusk|dawn] [--dpi 1-4]\n              [--title <text>] [--verify] [--embed-font]\n              [--store <dir> | --no-cache] [--json]\n\nRenders a code card. The file may start with an @shot(title = '..', theme = '..',\ndpi = N) directive and may carry Twoslash-style callouts: a `//  ^?` line under\na token shows its inferred type and mode or an unambiguous checker diagnostic,\nand `//^!` attaches a note. Both are read by the renderer from the text; they\nare not compiled.\n\n--verify checks and runs the example in the doctest sandbox first and refuses\nto render one that fails. Outputs are cached in the content-addressed store\n(default ~/.vesper/store) under BLAKE3(source partition, theme, config).\nCommand-line flags override the @shot directive.";
+
+const DPI_MIN: u64 = 1;
+const DPI_MAX: u64 = 4;
+const DECIMAL_BASE: u64 = 10;
+const U32_MAX: u64 = 4294967295;
+const PLUS: u8 = 43;
+const HYPHEN: u8 = 45;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+pub struct Args {
+    pub input: ChunkSeq[u8],
+    pub output: ChunkSeq[u8],
+    pub has_theme: bool,
+    pub theme: u64,
+    pub has_dpi: bool,
+    pub dpi: u64,
+    pub has_title: bool,
+    pub title: ChunkSeq[u8],
+    pub verify: bool,
+    pub embed_font: bool,
+    pub has_store: bool,
+    pub store: ChunkSeq[u8],
+    pub no_cache: bool,
+    pub json: bool,
+    pub has_input: bool,
+    pub has_output: bool
+}
+
+pub fn args_new() -> Args {
+    Args {
+        input: ChunkSeq::new[u8](),
+        output: ChunkSeq::new[u8](),
+        has_theme: false,
+        theme: 0,
+        has_dpi: false,
+        dpi: 0,
+        has_title: false,
+        title: ChunkSeq::new[u8](),
+        verify: false,
+        embed_font: false,
+        has_store: false,
+        store: ChunkSeq::new[u8](),
+        no_cache: false,
+        json: false,
+        has_input: false,
+        has_output: false
+    }
+}
+
+fn is(in a: Slice[u8], in text: Str) -> bool {
+    same(in a, in text.as_bytes())
+}
+
+// What `str::parse::<u32>` reads, or `NO_OFFSET`.
+fn parse_u32(in text: Slice[u8]) -> u64 {
+    let n = text.len();
+    let mut at: u64 = 0;
+    if n > 0 && byte(in text, 0) == PLUS {
+        at = 1;
+    }
+    if at >= n {
+        return NO_OFFSET;
+    }
+    let mut value: u64 = 0;
+    while at < n {
+        let c = byte(in text, at);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return NO_OFFSET;
+        }
+        value = wrapping_add(
+            wrapping_mul(value, DECIMAL_BASE),
+            widen_u64(wrapping_sub(c, DIGIT_ZERO))
+        );
+        if value > U32_MAX {
+            return NO_OFFSET;
+        }
+        at = wrapping_add(at, 1);
+    }
+    value
+}
+
+fn byte(in b: Slice[u8], at: u64) -> u8 {
+    match b.try_get(at) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+fn requires(inout failure: ChunkSeq[u8], in name: Str) -> bool {
+    failure.extend(in name.as_bytes());
+    failure.extend(in " requires a value".as_bytes());
+    false
+}
+
+// Reads the arguments; false, with the message in `failure`, on an error
+// (or on `-h`, which the Rust tool also reports as an error carrying HELP).
+pub fn parse_args(in argv: Arguments, inout args: Args, inout failure: ChunkSeq[u8]) -> bool {
+    let count = argument_count(in argv);
+    let mut i: u64 = 0;
+    while i < count {
+        let a = argument(in argv, i);
+        let text = a.as_slice();
+        i = wrapping_add(i, 1);
+        if is(in text, in "-h") || is(in text, in "--help") {
+            failure.extend(in HELP.as_bytes());
+            return false;
+        } else if is(in text, in "-o") || is(in text, in "--output") {
+            if i >= count {
+                return requires(inout failure, in "-o");
+            }
+            let value = argument(in argv, i);
+            i = wrapping_add(i, 1);
+            if args.has_output {
+                failure.extend(in "-o may only be given once".as_bytes());
+                return false;
+            }
+            args.has_output = true;
+            args.output.extend(in value.as_slice());
+        } else if is(in text, in "--theme") {
+            if i >= count {
+                return requires(inout failure, in "--theme");
+            }
+            let value = argument(in argv, i);
+            i = wrapping_add(i, 1);
+            let theme = theme_named(in value.as_slice());
+            if theme == NO_OFFSET {
+                failure.extend(in "unknown theme `".as_bytes());
+                failure.extend(in value.as_slice());
+                failure.extend(in "` (dusk or dawn)".as_bytes());
+                return false;
+            }
+            args.has_theme = true;
+            args.theme = theme;
+        } else if is(in text, in "--dpi") {
+            if i >= count {
+                return requires(inout failure, in "--dpi");
+            }
+            let value = argument(in argv, i);
+            i = wrapping_add(i, 1);
+            let dpi = parse_u32(in value.as_slice());
+            if dpi == NO_OFFSET || dpi < DPI_MIN || dpi > DPI_MAX {
+                failure.extend(in "--dpi must be 1, 2, 3 or 4".as_bytes());
+                return false;
+            }
+            args.has_dpi = true;
+            args.dpi = dpi;
+        } else if is(in text, in "--title") {
+            if i >= count {
+                return requires(inout failure, in "--title");
+            }
+            let value = argument(in argv, i);
+            i = wrapping_add(i, 1);
+            args.has_title = true;
+            args.title = ChunkSeq::new[u8]();
+            args.title.extend(in value.as_slice());
+        } else if is(in text, in "--store") {
+            if i >= count {
+                return requires(inout failure, in "--store");
+            }
+            let value = argument(in argv, i);
+            i = wrapping_add(i, 1);
+            args.has_store = true;
+            args.store = ChunkSeq::new[u8]();
+            args.store.extend(in value.as_slice());
+        } else if is(in text, in "--verify") {
+            args.verify = true;
+        } else if is(in text, in "--embed-font") {
+            args.embed_font = true;
+        } else if is(in text, in "--no-cache") {
+            args.no_cache = true;
+        } else if is(in text, in "--json") {
+            args.json = true;
+        } else if text.len() > 0 && byte(in text, 0) == HYPHEN {
+            failure.extend(in "unknown flag `".as_bytes());
+            failure.extend(in text);
+            failure.extend(in "`\n\n".as_bytes());
+            failure.extend(in HELP.as_bytes());
+            return false;
+        } else {
+            if args.has_input {
+                failure.extend(in "shot takes exactly one input file".as_bytes());
+                return false;
+            }
+            args.has_input = true;
+            args.input.extend(in text);
+        }
+    }
+    if args.no_cache && args.has_store {
+        failure.extend(in "--store and --no-cache are exclusive".as_bytes());
+        return false;
+    }
+    if !args.has_input {
+        failure.extend(in "shot requires an input file\n\n".as_bytes());
+        failure.extend(in HELP.as_bytes());
+        return false;
+    }
+    if !args.has_output {
+        failure.extend(in "shot requires -o <out.svg|out.png>".as_bytes());
+        return false;
+    }
+    true
+}

@@ -8,17 +8,13 @@
 //
 // The Rust tool classifies a source that the lexer's token ceiling refuses
 // with a flat stream. This one reports it as an error instead.
-use self::compiler::{facts_about, path_error, read_whole, write_text};
-use self::facts::{Facts, decorate, first_bad_range, read_facts, too_many_hovers};
-use self::mini::{NOT_FOUND, field, is_null, is_string, number, read_string};
-use self::model::{
-    FALLBACK_BUDGET, FALLBACK_CHECK, FALLBACK_NONE, FALLBACK_NOT_REQUESTED, FALLBACK_SYNTAX,
-    Fallback, Highlight, TIER_LOSSLESS, no_fallback, tier0_highlight
+use @vesper/chroma-kit::compiler::{path_error, read_whole, size_of, write_text, write_to_stdout};
+use @vesper/chroma-kit::model::{FALLBACK_NONE, FALLBACK_NOT_REQUESTED, Highlight, no_fallback};
+use @vesper/chroma-kit::tier1::{MAX_BYTES, Outcome, describe, facts_of, highlight_with};
+use @vesper/chroma-kit::palette::{
+    PALETTE_NAME_DAWN, PALETTE_NAME_DUSK, THEME_DAWN, THEME_DUSK, THEME_NAME_DAWN, THEME_NAME_DUSK
 };
-use self::render::{
-    PALETTE_NAME_DAWN, PALETTE_NAME_DUSK, THEME_NAME_DAWN, THEME_NAME_DUSK, render_ansi,
-    render_html, render_json, stylesheet
-};
+use self::render::{render_ansi, render_html, render_json, stylesheet};
 use @vesper-std/fs::{IoError, error_text, metadata_path, write_stderr, write_stdout};
 use @vesper/tool-kit::{
     Arguments, EXIT_FAILED, EXIT_OK, argument, argument_count, arguments, push_decimal,
@@ -27,23 +23,12 @@ use @vesper/tool-kit::{
 
 const HELP: Str = "Usage: vesper highlight [--html|--ansi|--json] [--theme dusk|dawn] [--tier 0|1] [--no-line-numbers] [-o PATH] FILE\n       vesper highlight --css [-o PATH]\n\nChroma semantic highlighting (design §43). Tier 0 classifies the lossless CST of any snippet,\ncomplete or not. Tier 1 (the default) also marks live linear bindings, mutated versus read-only\nFieldTree leaves and linear versus abortable effects when the snippet checks; otherwise it falls\nback to Tier 0 and reports why (in --json, and on stderr).\n\n  --html   Semantic HTML styled by vesper-chroma.css custom properties (copy-exact text)\n  --ansi   24-bit terminal colours (default)\n  --json   The 16-byte ChromaTokenSpanWire records (schema vesper.chroma.spans/1)\n  --css    The vesper-chroma.css sheet with both themes\n";
 
-// The highlighter's default byte budget (`DEFAULT_MAX_SOURCE_BYTES`).
-const MAX_BYTES: u64 = 1048576;
-// The `vesper tool-facts` kind with Chroma's Tier 1 facts.
-const CHROMA_FACTS: Str = "chroma";
-// The budget fallback of a source past `MAX_BYTES`.
-const BUDGET_CODE: Str = "E0003";
-const BUDGET_MESSAGE: Str = "source exceeds the highlighter budget";
-
 // The output formats (`Format`).
 const FORMAT_NONE: u64 = 0;
 const FORMAT_HTML: u64 = 1;
 const FORMAT_ANSI: u64 = 2;
 const FORMAT_JSON: u64 = 3;
 const FORMAT_CSS: u64 = 4;
-// The themes.
-const THEME_DUSK: u64 = 0;
-const THEME_DAWN: u64 = 1;
 // What `--tier` takes.
 const TIER_SYNTAX_ONLY: u64 = 0;
 const TIER_WITH_FACTS: u64 = 1;
@@ -166,31 +151,6 @@ fn parse(
     true
 }
 
-// Writes `bytes` to standard output.
-fn write_to_stdout(in bytes: Slice[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        write_stdout(in bytes);
-        let none: Option[IoError] = Option::None;
-        none
-    } with {
-        return v => v,
-        raise(e, _) => Option::Some(e),
-    }
-}
-
-// The size of the file `path`.
-fn size_of(in path: Slice[u8], inout size: u64) -> Option[IoError] eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        let meta = metadata_path(in path);
-        size = meta.size;
-        let none: Option[IoError] = Option::None;
-        none
-    } with {
-        return v => v,
-        raise(e, _) => Option::Some(e),
-    }
-}
-
 // Writes `bytes` to the file `output` (`has_output`) or to standard output;
 // the failure's text in `failure`, false when it failed.
 fn write_out(
@@ -228,90 +188,6 @@ fn eprint(in text: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
-// The `Fallback` of a `{"fallback":{...}}` answer (`WireFallback`).
-fn read_fallback(in b: Slice[u8], at: u64) -> Fallback {
-    let mut f = no_fallback();
-    let kind = field(in b, at, in "kind");
-    let mut kind_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if kind != NOT_FOUND && is_string(in b, kind) {
-        read_string(in b, kind, inout kind_name);
-    }
-    let code = field(in b, at, in "code");
-    let message = field(in b, at, in "message");
-    if code != NOT_FOUND && is_string(in b, code) {
-        read_string(in b, code, inout f.code);
-    }
-    if message != NOT_FOUND && is_string(in b, message) {
-        read_string(in b, message, inout f.message);
-    }
-    let span = field(in b, at, in "span");
-    if span != NOT_FOUND && !is_null(in b, span) {
-        let start = field(in b, span, in "start");
-        let end = field(in b, span, in "end");
-        if start != NOT_FOUND && end != NOT_FOUND {
-            f.start = number(in b, start);
-            f.end = number(in b, end);
-        }
-    }
-    if is_arg(in kind_name.as_slice(), in "syntax") {
-        f.kind = FALLBACK_SYNTAX;
-    } else if is_arg(in kind_name.as_slice(), in "check") {
-        f.kind = FALLBACK_CHECK;
-    } else {
-        f.kind = FALLBACK_BUDGET;
-        f.start = 0;
-        f.end = 0;
-    }
-    f
-}
-
-fn budget(in message: Str) -> Fallback {
-    let mut f = no_fallback();
-    f.kind = FALLBACK_BUDGET;
-    f.message.extend(in message.as_bytes());
-    f
-}
-
-// What the compiler's facts amount to: the facts (Tier 1), or why not.
-enum Outcome {
-    Semantic(Facts),
-    Unavailable(Fallback),
-}
-
-// `facts`: asks the shipped compiler for the Tier 1 facts of `source`.
-fn facts_of(in source: Slice[u8]) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    if source.len() > MAX_BYTES {
-        let mut f = no_fallback();
-        f.kind = FALLBACK_SYNTAX;
-        f.code.extend(in BUDGET_CODE.as_bytes());
-        f.message.extend(in BUDGET_MESSAGE.as_bytes());
-        return Outcome::Unavailable(f);
-    }
-    let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let answer = match facts_about(in CHROMA_FACTS, in source, 0, inout failure) {
-        Option::Some(a) => a,
-        Option::None => {
-            let mut f = no_fallback();
-            f.kind = FALLBACK_BUDGET;
-            f.message = failure;
-            return Outcome::Unavailable(f);
-        },
-    };
-    let b = answer.as_slice();
-    let reason = field(in b, 0, in "fallback");
-    if reason != NOT_FOUND {
-        return Outcome::Unavailable(read_fallback(in b, reason));
-    }
-    let wire = field(in b, 0, in "facts");
-    if wire == NOT_FOUND {
-        return Outcome::Unavailable(budget(in "chroma facts: no facts"));
-    }
-    match read_facts(in b, wire) {
-        Option::Some(f) => Outcome::Semantic(f),
-        Option::None => Outcome::Unavailable(budget(in "chroma facts: malformed facts")),
-    }
-}
-
 // `highlight_source`: Tier 1 when requested and the snippet checks, else
 // Tier 0 with a reason. None, with the message in `failure`, on an error.
 fn highlight_source(
@@ -319,72 +195,12 @@ fn highlight_source(
     tier: u64,
     inout failure: ChunkSeq[u8]
 ) -> Option[Highlight] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    let text = source.as_bytes();
-    let mut reason = no_fallback();
-    let mut semantic: Option[Facts] = Option::None;
     if tier == TIER_SYNTAX_ONLY {
+        let mut reason = no_fallback();
         reason.kind = FALLBACK_NOT_REQUESTED;
-    } else {
-        match facts_of(in text) {
-            Outcome::Semantic(f) => semantic = Option::Some(f),
-            Outcome::Unavailable(r) => reason = r,
-        }
+        return highlight_with(in source, Outcome::Unavailable(reason), inout failure);
     }
-    let highlighted = tier0_highlight(in source, TIER_LOSSLESS, sink reason);
-    let mut h = match highlighted {
-        Option::Some(h) => h,
-        Option::None => {
-            failure.extend(
-                in "highlight input has more tokens than the Vesper classifier takes".as_bytes()
-            );
-            return Option::None;
-        },
-    };
-    match semantic {
-        Option::None => (),
-        Option::Some(f) => {
-            let mut bad_start: u64 = 0;
-            let mut bad_end: u64 = 0;
-            if first_bad_range(in text, in f, inout bad_start, inout bad_end) {
-                failure.extend(in "semantic fact range ".as_bytes());
-                push_decimal(inout failure, bad_start);
-                failure.extend(in "..".as_bytes());
-                push_decimal(inout failure, bad_end);
-                failure.extend(in " is not in the source".as_bytes());
-                return Option::None;
-            }
-            if too_many_hovers(in f) {
-                failure.extend(in "hover table has ".as_bytes());
-                push_decimal(inout failure, f.hover_start.len());
-                failure.extend(in " entries".as_bytes());
-                return Option::None;
-            }
-            decorate(inout h, in text, in f);
-        },
-    }
-    Option::Some(h)
-}
-
-// `describe`: why Tier 1 is unavailable, for standard error.
-fn describe(in f: Fallback) -> ChunkSeq[u8] {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if f.kind == FALLBACK_SYNTAX {
-        text.extend(in "syntax error ".as_bytes());
-        text.extend(in f.code.as_slice());
-        text.extend(in ": ".as_bytes());
-        text.extend(in f.message.as_slice());
-    } else if f.kind == FALLBACK_CHECK {
-        text.extend(in "check error ".as_bytes());
-        text.extend(in f.code.as_slice());
-        text.extend(in ": ".as_bytes());
-        text.extend(in f.message.as_slice());
-    } else if f.kind == FALLBACK_BUDGET {
-        text.extend(in "analysis budget exceeded: ".as_bytes());
-        text.extend(in f.message.as_slice());
-    } else {
-        text.extend(in "not requested".as_bytes());
-    }
-    text
+    highlight_with(in source, facts_of(in source.as_bytes()), inout failure)
 }
 
 // `run`: the message of the error it ends with, or None.

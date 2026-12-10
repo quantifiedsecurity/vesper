@@ -1,0 +1,88 @@
+// Coordinates as `svg.rs` prints them: `format!("{v:.2}")` of an `f32` with
+// the trailing zeros and a bare `.` trimmed, and anything under 0.005 in
+// magnitude written as `0`. The decimal rounds the exact binary value half to
+// even, as Rust does, so it is computed from the bits and not from a float
+// product.
+const SIGN_BIT: u32 = 2147483648;
+const FRACTION_MASK: u32 = 8388607;
+const IMPLICIT_ONE: u64 = 8388608;
+const EXPONENT_MASK: u32 = 255;
+const FRACTION_BITS: u32 = 23;
+// A finite `f32` is `mantissa * 2^(exponent_field - EXPONENT_ORIGIN)`: the
+// bias 127 plus the 23 fraction bits.
+const EXPONENT_ORIGIN: u64 = 150;
+// A subnormal has the exponent field 0 and the scale of field 1.
+const SUBNORMAL_FIELD: u64 = 1;
+// A coordinate under this magnitude is written as zero.
+const NEAR_ZERO: f32 = 0.005;
+const CENTS_PER_UNIT: u64 = 100;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+const MINUS: u8 = 45;
+const POINT: u8 = 46;
+// The mantissa has 24 bits, times 100 is under 2^31, so a right shift of 40
+// or more rounds to nothing.
+const SHIFT_LIMIT: u64 = 40;
+
+// `v` times 100 rounded half to even, as an integer, for a finite `v` >= 0.
+fn hundredths(v: f32) -> u64 {
+    let bits = to_bits_f32(v);
+    let field: u64 = widen_u64(wrapping_shr_u32(bits, FRACTION_BITS) & EXPONENT_MASK);
+    let fraction: u64 = widen_u64(bits & FRACTION_MASK);
+    let mut mantissa: u64 = fraction;
+    let mut scale: u64 = field;
+    if field == 0 {
+        scale = SUBNORMAL_FIELD;
+    } else {
+        mantissa = wrapping_add(fraction, IMPLICIT_ONE);
+    }
+    let scaled = wrapping_mul(mantissa, CENTS_PER_UNIT);
+    if scale >= EXPONENT_ORIGIN {
+        return wrapping_shl_u64(scaled, wrapping_u32(wrapping_sub(scale, EXPONENT_ORIGIN)));
+    }
+    let shift = wrapping_sub(EXPONENT_ORIGIN, scale);
+    if shift > SHIFT_LIMIT {
+        return 0;
+    }
+    let shift32 = wrapping_u32(shift);
+    let whole = wrapping_shr_u64(scaled, shift32);
+    let one: u64 = 1;
+    let remainder = wrapping_sub(scaled, wrapping_shl_u64(whole, shift32));
+    let half = wrapping_shl_u64(one, wrapping_u32(wrapping_sub(shift, 1)));
+    if remainder > half || (remainder == half && (whole & 1) == 1) {
+        return wrapping_add(whole, 1);
+    }
+    whole
+}
+
+fn push_digits(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_digits(inout r#out, value / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+// Appends `v` the way `svg.rs`'s `num` does.
+pub fn push_coordinate(inout r#out: ChunkSeq[u8], v: f32) {
+    let mut value = v;
+    if abs(value) < NEAR_ZERO {
+        value = 0.0;
+    }
+    let negative = (to_bits_f32(value) & SIGN_BIT) != 0;
+    let cents = hundredths(abs(value));
+    let whole = cents / CENTS_PER_UNIT;
+    let fraction = cents % CENTS_PER_UNIT;
+    if negative {
+        r#out.push(MINUS);
+    }
+    push_digits(inout r#out, whole);
+    if fraction == 0 {
+        return;
+    }
+    r#out.push(POINT);
+    r#out.push(wrapping_u8(wrapping_add(fraction / DECIMAL_BASE, DIGIT_ZERO)));
+    let ones = fraction % DECIMAL_BASE;
+    if ones != 0 {
+        r#out.push(wrapping_u8(wrapping_add(ones, DIGIT_ZERO)));
+    }
+}

@@ -1,0 +1,797 @@
+// The resolution-independent code-card scene (crates/vesper-highlight/src/
+// shot/scene.rs): a display list in CSS pixels at 1x that the SVG writer
+// paints in order. Every number is an `f32` computed in the order the Rust
+// code computes it, so the printed coordinates agree to the digit.
+use self::callouts::{NO_CLASS, Pins, Spans, at_u64, span_index};
+use self::directives::{THEME_DAWN, THEME_DUSK, ShotDocument};
+use self::font::{Font, Shaped, is_substituted, shape, shaped_new};
+use self::limits::{
+    LIMIT_CARD_SIZE, LIMIT_LINE_COUNT, LIMIT_LINE_LENGTH, LIMIT_CALLOUT_COUNT, LIMIT_TITLE_LENGTH,
+    MAX_CALLOUTS, MAX_CARD_EDGE_PX, MAX_LINES, MAX_LINE_CHARS, MAX_TITLE_CHARS
+};
+use self::text::count_chars;
+use @vesper/chroma-kit::model::{
+    CLASS_DOC_PROOF_ANCHOR, CLASS_EFFECT_ABORTABLE, CLASS_EFFECT_LINEAR, CLASS_FIELD_LEAF_MUT,
+    CLASS_LINEAR_BINDING, CLASS_MODAL_SPECIFIER, CLASS_PASS_MODE_INOUT, CLASS_PASS_MODE_SINK,
+    CLASS_WHITESPACE, CLASS_WIRE_ENDIAN_SCALAR
+};
+use @vesper/chroma-kit::palette::{
+    DAWN_BG_CANVAS, DAWN_BG_CARD, DAWN_COMMENT_SLATE, DAWN_EFFECT_IRIS, DAWN_FG_DEFAULT,
+    DAWN_INOUT_CYAN, DAWN_KEYWORD_ROSE, DAWN_LINEAR_AMBER, DAWN_WIRE_EMERALD, DUSK_BG_CANVAS,
+    DUSK_BG_CARD, DUSK_COMMENT_SLATE, DUSK_EFFECT_IRIS, DUSK_FG_DEFAULT, DUSK_INOUT_CYAN,
+    DUSK_KEYWORD_ROSE, DUSK_LINEAR_AMBER, DUSK_WIRE_EMERALD, swatch_hex
+};
+
+// The kinds of paint operation.
+pub const PRIM_RECT: u64 = 0;
+pub const PRIM_CIRCLE: u64 = 1;
+pub const PRIM_TRIANGLE: u64 = 2;
+pub const PRIM_TEXT: u64 = 3;
+pub const PRIM_WAVY: u64 = 4;
+// `f32` slots a primitive owns in `nums`.
+pub const PRIM_SLOTS: u64 = 6;
+// What each number of a primitive is: the position first, then by kind.
+pub const SLOT_X: u64 = 0;
+pub const SLOT_Y: u64 = 1;
+pub const SLOT_WIDTH: u64 = 2;
+pub const SLOT_HEIGHT: u64 = 3;
+pub const SLOT_CORNER: u64 = 4;
+pub const SLOT_RADIUS: u64 = 2;
+pub const SLOT_WAVE_Y: u64 = 2;
+pub const SLOT_FONT_SIZE: u64 = 2;
+pub const SLOT_TEXT_LENGTH: u64 = 3;
+
+// Layout, in CSS pixels at 1x.
+const MARGIN: f32 = 32.0;
+const PAD_X: f32 = 28.0;
+const PAD_Y: f32 = 18.0;
+const HEADER: f32 = 40.0;
+const FOOTER: f32 = 34.0;
+const MIN_CARD_W: f32 = 480.0;
+const RADIUS: f32 = 12.0;
+const TITLE_PX: f32 = 13.0;
+const PIN_PX: f32 = 12.0;
+const PIN_ROW: f32 = 30.0;
+const PIN_H: f32 = 20.0;
+const LEGEND_PX: f32 = 11.0;
+const SHADOW_LAYERS: u64 = 8;
+const FONT_PX: f32 = 14.0;
+const LINE_HEIGHT_PX: f32 = 22.0;
+const TITLE_SIDE: f32 = 80.0;
+const WAVY_OFFSET: f32 = 3.5;
+const NOTE_GAP: f32 = 20.0;
+const NOTE_LABEL_INSET: f32 = 20.0;
+const NOTE_LABEL_EXTRA: f32 = 30.0;
+const NOTE_STEP: f32 = 8.0;
+const NOTE_DOT_X: f32 = 11.0;
+const NOTE_DOT_R: f32 = 3.5;
+const CARET_INSET: f32 = 8.0;
+const CARET_TOP: f32 = 7.0;
+const CARET_LABEL_INSET: f32 = 10.0;
+const CARET_LABEL_EXTRA: f32 = 20.0;
+const CARET_POINTER: f32 = 5.0;
+const CARET_RADIUS: f32 = 5.0;
+const CARET_INNER_RADIUS: f32 = 4.0;
+const PILL_H: f32 = 18.0;
+const PILL_LABEL_INSET: f32 = 16.0;
+const PILL_LABEL_EXTRA: f32 = 22.0;
+const PILL_STEP: f32 = 8.0;
+const PILL_DOT_X: f32 = 9.0;
+const PILL_DOT_R: f32 = 3.0;
+const PILL_ALPHA: u64 = 36;
+const LEGEND_WIDTH_EXTRA: f32 = 30.0;
+const LEGEND_SHIFT: f32 = 8.0;
+const LEGEND_RAISE: f32 = 4.0;
+const SHADOW_STEP: f32 = 2.0;
+const HALVES: f32 = 2.0;
+const WINDOW_DOTS: u64 = 3;
+const AMBER_DOT: u64 = 1;
+const EMERALD_DOT: u64 = 2;
+const BOTH_SIDES: f32 = 2.0;
+const PIN_BORDER: f32 = 2.0;
+const SHADOW_DROP: f32 = 10.0;
+const SHADOW_ALPHA_DARK: u64 = 12;
+const SHADOW_ALPHA_LIGHT: u64 = 5;
+const DARK_LUMINANCE_LIMIT: u64 = 500;
+const DOT_X: f32 = 20.0;
+const DOT_STEP: f32 = 18.0;
+const DOT_R: f32 = 6.0;
+const DIVIDER_ALPHA: u64 = 20;
+const OPAQUE: u64 = 255;
+const MIN_DPI: u64 = 1;
+const MAX_DPI: u64 = 4;
+const DPI_LIMIT_TEXT: Str = "dpi scale must be 1-4";
+// The wavy underline.
+const WAVE_HALF: f32 = 2.0;
+const WAVE_AMPLITUDE: f32 = 1.5;
+const WAVE_SLACK: f32 = 0.01;
+// The relative luminance weights of `luminance_x1000`.
+const LUMA_RED: u64 = 213;
+const LUMA_GREEN: u64 = 715;
+const LUMA_BLUE: u64 = 72;
+const CHANNEL_MAX: u64 = 255;
+const BYTE_BITS: u32 = 8;
+const TWO_BYTES: u32 = 16;
+const BYTE_MASK: u64 = 255;
+const NOTE_PREFIX: Str = "note: ";
+const LEGEND_ID_LINEAR: u64 = 0;
+const LEGEND_ID_INOUT: u64 = 1;
+const LEGEND_ID_EFFECT: u64 = 2;
+const LEGEND_ID_WIRE: u64 = 3;
+const LEGEND_LINEAR: Str = "linear";
+const LEGEND_INOUT: Str = "inout";
+const LEGEND_EFFECT: Str = "eff";
+const LEGEND_WIRE: Str = "wire/proof";
+const WHITE_BLACK: u64 = 0;
+
+// The card's colours.
+struct Palette {
+    canvas: u64,
+    card: u64,
+    fg: u64,
+    amber: u64,
+    cyan: u64,
+    iris: u64,
+    emerald: u64,
+    rose: u64,
+    slate: u64,
+    theme: u64
+}
+
+fn palette_for(theme: u64) -> Palette {
+    if theme == THEME_DAWN {
+        Palette {
+            canvas: DAWN_BG_CANVAS,
+            card: DAWN_BG_CARD,
+            fg: DAWN_FG_DEFAULT,
+            amber: DAWN_LINEAR_AMBER,
+            cyan: DAWN_INOUT_CYAN,
+            iris: DAWN_EFFECT_IRIS,
+            emerald: DAWN_WIRE_EMERALD,
+            rose: DAWN_KEYWORD_ROSE,
+            slate: DAWN_COMMENT_SLATE,
+            theme: theme
+        }
+    } else {
+        Palette {
+            canvas: DUSK_BG_CANVAS,
+            card: DUSK_BG_CARD,
+            fg: DUSK_FG_DEFAULT,
+            amber: DUSK_LINEAR_AMBER,
+            cyan: DUSK_INOUT_CYAN,
+            iris: DUSK_EFFECT_IRIS,
+            emerald: DUSK_WIRE_EMERALD,
+            rose: DUSK_KEYWORD_ROSE,
+            slate: DUSK_COMMENT_SLATE,
+            theme: theme
+        }
+    }
+}
+
+// The display list: per primitive its kind, six numbers, colour (`rgb`,
+// `alpha` of 255), token class (`NO_CLASS` for none), ligature flag and, for
+// text, the text in `texts[text_at..text_end]`.
+pub struct Scene {
+    pub title: ChunkSeq[u8],
+    pub theme: u64,
+    pub width_px: u64,
+    pub height_px: u64,
+    pub kinds: ChunkSeq[u64],
+    pub nums: ChunkSeq[f32],
+    pub rgbs: ChunkSeq[u64],
+    pub alphas: ChunkSeq[u64],
+    pub classes: ChunkSeq[u64],
+    pub ligatures: ChunkSeq[bool],
+    pub text_at: ChunkSeq[u64],
+    pub text_end: ChunkSeq[u64],
+    pub texts: ChunkSeq[u8]
+}
+
+pub fn scene_empty() -> Scene {
+    Scene {
+        title: ChunkSeq::new[u8](),
+        theme: THEME_DUSK,
+        width_px: 0,
+        height_px: 0,
+        kinds: ChunkSeq::new[u64](),
+        nums: ChunkSeq::new[f32](),
+        rgbs: ChunkSeq::new[u64](),
+        alphas: ChunkSeq::new[u64](),
+        classes: ChunkSeq::new[u64](),
+        ligatures: ChunkSeq::new[bool](),
+        text_at: ChunkSeq::new[u64](),
+        text_end: ChunkSeq::new[u64](),
+        texts: ChunkSeq::new[u8]()
+    }
+}
+
+// One primitive under construction.
+fn prim(
+    inout s: Scene,
+    kind: u64,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+    rgb: u64,
+    alpha: u64
+) {
+    s.kinds.push(kind);
+    s.nums.push(a);
+    s.nums.push(b);
+    s.nums.push(c);
+    s.nums.push(d);
+    s.nums.push(e);
+    s.nums.push(f);
+    s.rgbs.push(rgb);
+    s.alphas.push(alpha);
+    s.classes.push(NO_CLASS);
+    s.ligatures.push(false);
+    s.text_at.push(s.texts.len());
+    s.text_end.push(s.texts.len());
+}
+
+fn rect(inout s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u64, alpha: u64) {
+    prim(inout s, PRIM_RECT, x, y, w, h, radius, 0.0, rgb, alpha);
+}
+
+fn circle(inout s: Scene, cx: f32, cy: f32, r: f32, rgb: u64) {
+    prim(inout s, PRIM_CIRCLE, cx, cy, r, 0.0, 0.0, 0.0, rgb, OPAQUE);
+}
+
+fn run_width(units: u64, k: f32) -> f32 {
+    nearest_f32(units) * k
+}
+
+// Shapes `text` as its own run (`Layout::run`) and appends it.
+fn text_run(
+    inout s: Scene,
+    in font: Font,
+    in text: Slice[u8],
+    x: f32,
+    y: f32,
+    font_px: f32,
+    rgb: u64,
+    inout width: f32
+) {
+    let k = font_px / nearest_f32(font.units_per_em);
+    let mut shaped = shaped_new();
+    shape(in font, in text, inout shaped);
+    let mut units: u64 = 0;
+    let mut ligature = false;
+    let mut i: u64 = 0;
+    while i < shaped.glyphs.len() {
+        units = wrapping_add(units, at_u64(in shaped.advances, i));
+        if is_substituted(in font, in shaped, i) {
+            ligature = true;
+        }
+        i = wrapping_add(i, 1);
+    }
+    width = run_width(units, k);
+    prim(inout s, PRIM_TEXT, x, y, font_px, width, 0.0, 0.0, rgb, OPAQUE);
+    let last = wrapping_sub(s.kinds.len(), 1);
+    s.ligatures.try_set(last, ligature);
+    s.text_at.try_set(last, s.texts.len());
+    s.texts.extend(in text);
+    s.text_end.try_set(last, s.texts.len());
+}
+
+// Width of `text` as a run, without appending it.
+fn measure(in font: Font, in text: Slice[u8], font_px: f32) -> f32 {
+    let k = font_px / nearest_f32(font.units_per_em);
+    let mut shaped = shaped_new();
+    shape(in font, in text, inout shaped);
+    let mut units: u64 = 0;
+    let mut i: u64 = 0;
+    while i < shaped.glyphs.len() {
+        units = wrapping_add(units, at_u64(in shaped.advances, i));
+        i = wrapping_add(i, 1);
+    }
+    run_width(units, k)
+}
+
+fn baseline_offset(in font: Font, font_px: f32, box_h: f32) -> f32 {
+    let scale = nearest_f32(font.units_per_em);
+    let asc = nearest_f32(font.ascender) * font_px / scale;
+    let desc = (0.0 - nearest_f32(font.descender)) * font_px / scale;
+    (box_h - (asc + desc)) / HALVES + asc
+}
+
+fn luminance_x1000(rgb: u64) -> u64 {
+    let r = wrapping_shr_u64(rgb, TWO_BYTES) & BYTE_MASK;
+    let g = wrapping_shr_u64(rgb, BYTE_BITS) & BYTE_MASK;
+    let b = rgb & BYTE_MASK;
+    wrapping_add(
+        wrapping_add(wrapping_mul(r, LUMA_RED), wrapping_mul(g, LUMA_GREEN)),
+        wrapping_mul(b, LUMA_BLUE)
+    )
+        / CHANNEL_MAX
+}
+
+fn has_class(in spans: Spans, a: u64, b: u64, c: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < spans.classes.len() {
+        let class = at_u64(in spans.classes, i);
+        if class == a || class == b || class == c {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+
+fn token_color(in p: Palette, class: u64) -> u64 {
+    swatch_hex(p.theme, class)
+}
+
+// Builds the card for the displayed source `display` with its `spans`
+// (and which of them carry a live linear obligation) and resolved `pins`.
+// False, with `error`, when a limit is exceeded.
+pub fn build_code_card_scene(
+    in title: Slice[u8],
+    in display: Slice[u8],
+    in starts: ChunkSeq[u64],
+    in spans: Spans,
+    in live: ChunkSeq[bool],
+    in pins: Pins,
+    theme: u64,
+    dpi_scale: u64,
+    in font: Font,
+    inout scene: Scene,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    if dpi_scale < MIN_DPI || dpi_scale > MAX_DPI {
+        error.extend(in "shot limit exceeded: ".as_bytes());
+        error.extend(in DPI_LIMIT_TEXT.as_bytes());
+        return false;
+    }
+    let p = palette_for(theme);
+    if count_chars(in title, 0, title.len()) > MAX_TITLE_CHARS {
+        error.extend(in "shot limit exceeded: ".as_bytes());
+        error.extend(in LIMIT_TITLE_LENGTH.as_bytes());
+        return false;
+    }
+    if starts.len() > MAX_LINES {
+        error.extend(in "shot limit exceeded: ".as_bytes());
+        error.extend(in LIMIT_LINE_COUNT.as_bytes());
+        return false;
+    }
+    if pins.lines.len() > MAX_CALLOUTS {
+        error.extend(in "shot limit exceeded: ".as_bytes());
+        error.extend(in LIMIT_CALLOUT_COUNT.as_bytes());
+        return false;
+    }
+    let scale_units = nearest_f32(font.units_per_em);
+    let fg = p.fg;
+    let card_x = MARGIN;
+    let card_y = MARGIN;
+    let code_x = card_x + PAD_X;
+    let header = HEADER;
+    let line_h = LINE_HEIGHT_PX;
+    let code_base = baseline_offset(in font, FONT_PX, line_h);
+    let pin_base = baseline_offset(in font, PIN_PX, PIN_H);
+
+    let mut code = scene_empty();
+    let mut pin_prims = scene_empty();
+    let mut content_w: f32 = 0.0;
+    let mut row_top = card_y + header + PAD_Y;
+    let mut line: u64 = 0;
+    while line < starts.len() {
+        let line_start = at_u64(in starts, line);
+        let line_end = if wrapping_add(line, 1) < starts.len() {
+            wrapping_sub(at_u64(in starts, wrapping_add(line, 1)), 1)
+        } else {
+            display.len()
+        };
+        let text = display[line_start..line_end];
+        if count_chars(in text, 0, text.len()) > MAX_LINE_CHARS {
+            error.extend(in "shot limit exceeded: ".as_bytes());
+            error.extend(in LIMIT_LINE_LENGTH.as_bytes());
+            return false;
+        }
+        let baseline = row_top + code_base;
+        let mut shaped = shaped_new();
+        shape(in font, in text, inout shaped);
+        let k = FONT_PX / scale_units;
+        // Pen x (px) at each glyph and at the end of the line.
+        let mut pen = ChunkSeq::new[f32]();
+        let mut units: u64 = 0;
+        let mut g: u64 = 0;
+        while g < shaped.glyphs.len() {
+            pen.push(nearest_f32(units) * k);
+            units = wrapping_add(units, at_u64(in shaped.advances, g));
+            g = wrapping_add(g, 1);
+        }
+        let line_w = nearest_f32(units) * k;
+        pen.push(line_w);
+        // Groups of glyphs by the span their cluster falls in.
+        let glyphs = shaped.glyphs.len();
+        let mut i: u64 = 0;
+        while i < glyphs {
+            let abs = wrapping_add(line_start, at_u64(in shaped.clusters, i));
+            let si = span_index(in spans, abs);
+            let sp_end = at_u64(in spans.ends, si);
+            let sp_class = at_u64(in spans.classes, si);
+            let mut j = wrapping_add(i, 1);
+            while j < glyphs && wrapping_add(line_start, at_u64(in shaped.clusters, j)) < sp_end {
+                j = wrapping_add(j, 1);
+            }
+            let run_end = if j < glyphs {
+                wrapping_add(line_start, at_u64(in shaped.clusters, j))
+            } else {
+                line_end
+            };
+            if sp_class != CLASS_WHITESPACE {
+                let x = code_x + pen_at(in pen, i);
+                let width = pen_at(in pen, j) - pen_at(in pen, i);
+                let mut ligature = false;
+                let mut n = i;
+                while n < j {
+                    if is_substituted(in font, in shaped, n) {
+                        ligature = true;
+                    }
+                    n = wrapping_add(n, 1);
+                }
+                let is_live = match live.try_get(si) {
+                    Option::Some(v) => v,
+                    Option::None => false,
+                };
+                if is_live {
+                    prim(
+                        inout code,
+                        PRIM_WAVY,
+                        x,
+                        x + width,
+                        baseline + WAVY_OFFSET,
+                        0.0,
+                        0.0,
+                        0.0,
+                        p.amber,
+                        OPAQUE
+                    );
+                }
+                prim(
+                    inout code,
+                    PRIM_TEXT,
+                    x,
+                    baseline,
+                    FONT_PX,
+                    width,
+                    0.0,
+                    0.0,
+                    token_color(in p, sp_class),
+                    OPAQUE
+                );
+                let last = wrapping_sub(code.kinds.len(), 1);
+                code.classes.try_set(last, sp_class);
+                code.ligatures.try_set(last, ligature);
+                code.text_at.try_set(last, code.texts.len());
+                code.texts.extend(in display[abs..run_end]);
+                code.text_end.try_set(last, code.texts.len());
+            }
+            i = j;
+        }
+        content_w = max(content_w, line_w);
+        // Trailing notes sit after the code of their line.
+        let mut note_x = code_x + line_w + NOTE_GAP;
+        let mut q: u64 = 0;
+        while q < pins.lines.len() {
+            if at_u64(in pins.lines, q) == line && !below_at(in pins, q) {
+                let box_top = row_top + (line_h - PIN_H) / HALVES;
+                let ptext = pins.text[at_u64(in pins.text_at, q)..at_u64(in pins.text_end, q)];
+                let w = measure(in font, in ptext, PIN_PX) + NOTE_LABEL_EXTRA;
+                rect(inout pin_prims, note_x, box_top, w, PIN_H, PIN_H / HALVES, p.canvas, OPAQUE);
+                circle(
+                    inout pin_prims,
+                    note_x + NOTE_DOT_X,
+                    box_top + PIN_H / HALVES,
+                    NOTE_DOT_R,
+                    p.iris
+                );
+                let mut ignored: f32 = 0.0;
+                text_run(
+                    inout pin_prims,
+                    in font,
+                    in ptext,
+                    note_x + NOTE_LABEL_INSET,
+                    box_top + pin_base,
+                    PIN_PX,
+                    fg,
+                    inout ignored
+                );
+                note_x = note_x + (w + NOTE_STEP);
+                content_w = max(content_w, note_x - NOTE_STEP - code_x);
+            }
+            q = wrapping_add(q, 1);
+        }
+        row_top = row_top + line_h;
+        // Caret pins open a row under their line.
+        let mut r: u64 = 0;
+        while r < pins.lines.len() {
+            if at_u64(in pins.lines, r) == line && below_at(in pins, r) {
+                let anchor_start = at_u64(in pins.anchor_starts, r);
+                let anchor_end = at_u64(in pins.anchor_ends, r);
+                let token_x = code_x
+                    + pen_at(
+                        in pen,
+                        glyph_index(in shaped, wrapping_sub(anchor_start, line_start))
+                    );
+                let token_end = code_x
+                    + pen_at(in pen, glyph_index(in shaped, wrapping_sub(anchor_end, line_start)));
+                let class = at_u64(in pins.classes, r);
+                let mut accent = p.slate;
+                if class != NO_CLASS {
+                    accent = token_color(in p, class);
+                }
+                let box_x = max(token_x - CARET_INSET, code_x - CARET_INSET);
+                let box_top = row_top + CARET_TOP;
+                let mut label = ChunkSeq::new[u8]();
+                if !query_at(in pins, r) {
+                    label.extend(in NOTE_PREFIX.as_bytes());
+                }
+                label.extend(in pins.text[at_u64(in pins.text_at, r)..at_u64(in pins.text_end, r)]);
+                let w = measure(in font, in label.as_slice(), PIN_PX) + CARET_LABEL_EXTRA;
+                let mid = (token_x + token_end) / HALVES;
+                prim(
+                    inout pin_prims,
+                    PRIM_TRIANGLE,
+                    mid - CARET_POINTER,
+                    box_top,
+                    mid + CARET_POINTER,
+                    box_top,
+                    mid,
+                    box_top - CARET_POINTER,
+                    accent,
+                    OPAQUE
+                );
+                rect(inout pin_prims, box_x, box_top, w, PIN_H, CARET_RADIUS, accent, OPAQUE);
+                rect(
+                    inout pin_prims,
+                    box_x + 1.0,
+                    box_top + 1.0,
+                    w - PIN_BORDER,
+                    PIN_H - PIN_BORDER,
+                    CARET_INNER_RADIUS,
+                    p.canvas,
+                    OPAQUE
+                );
+                let mut ignored: f32 = 0.0;
+                text_run(
+                    inout pin_prims,
+                    in font,
+                    in label.as_slice(),
+                    box_x + CARET_LABEL_INSET,
+                    box_top + pin_base,
+                    PIN_PX,
+                    fg,
+                    inout ignored
+                );
+                content_w = max(content_w, box_x + w - code_x);
+                row_top = row_top + PIN_ROW;
+            }
+            r = wrapping_add(r, 1);
+        }
+        line = wrapping_add(line, 1);
+    }
+    let code_bottom = row_top;
+
+    // The mode legend of the footer.
+    let mut legend_labels = ChunkSeq::new[u64]();
+    let mut legend_colors = ChunkSeq::new[u64]();
+    if has_class(in spans, CLASS_MODAL_SPECIFIER, CLASS_PASS_MODE_SINK, CLASS_LINEAR_BINDING) {
+        legend_labels.push(LEGEND_ID_LINEAR);
+        legend_colors.push(p.amber);
+    }
+    if has_class(in spans, CLASS_PASS_MODE_INOUT, CLASS_FIELD_LEAF_MUT, CLASS_FIELD_LEAF_MUT) {
+        legend_labels.push(LEGEND_ID_INOUT);
+        legend_colors.push(p.cyan);
+    }
+    if has_class(in spans, CLASS_EFFECT_LINEAR, CLASS_EFFECT_ABORTABLE, CLASS_EFFECT_ABORTABLE) {
+        legend_labels.push(LEGEND_ID_EFFECT);
+        legend_colors.push(p.iris);
+    }
+    if has_class(
+        in spans,
+        CLASS_WIRE_ENDIAN_SCALAR,
+        CLASS_DOC_PROOF_ANCHOR,
+        CLASS_DOC_PROOF_ANCHOR
+    ) {
+        legend_labels.push(LEGEND_ID_WIRE);
+        legend_colors.push(p.emerald);
+    }
+    let mut legend_widths = ChunkSeq::new[f32]();
+    let mut legend_w: f32 = 0.0;
+    let mut l: u64 = 0;
+    while l < legend_labels.len() {
+        let label = legend_label(in legend_labels, l);
+        let width = measure(in font, in label.as_bytes(), LEGEND_PX);
+        legend_widths.push(width);
+        legend_w = legend_w + (width + LEGEND_WIDTH_EXTRA);
+        l = wrapping_add(l, 1);
+    }
+    let has_title = title.len() > 0;
+    let mut title_w: f32 = 0.0;
+    if has_title {
+        title_w = measure(in font, in title, TITLE_PX) + BOTH_SIDES * TITLE_SIDE;
+    }
+    let card_w = ceil(max(
+        max(max(content_w + BOTH_SIDES * PAD_X, MIN_CARD_W), title_w),
+        legend_w + BOTH_SIDES * PAD_X
+    ));
+    let mut footer: f32 = 0.0;
+    if legend_labels.len() > 0 {
+        footer = FOOTER;
+    }
+    let card_h = ceil(code_bottom - card_y + PAD_Y + footer);
+    let width = card_w + BOTH_SIDES * MARGIN;
+    let height = card_h + BOTH_SIDES * MARGIN;
+    if width > MAX_CARD_EDGE_PX || height > MAX_CARD_EDGE_PX {
+        error.extend(in "shot limit exceeded: ".as_bytes());
+        error.extend(in LIMIT_CARD_SIZE.as_bytes());
+        return false;
+    }
+
+    scene.title.extend(in title);
+    scene.theme = p.theme;
+    rect(inout scene, 0.0, 0.0, width, height, 0.0, p.canvas, OPAQUE);
+    // Ambient elevation: concentric translucent layers, offset downwards.
+    let dark = luminance_x1000(p.card) < DARK_LUMINANCE_LIMIT;
+    let mut shadow_alpha = SHADOW_ALPHA_LIGHT;
+    if dark {
+        shadow_alpha = SHADOW_ALPHA_DARK;
+    }
+    let mut layer = SHADOW_LAYERS;
+    while layer >= 1 {
+        let grow = nearest_f32(layer) * SHADOW_STEP;
+        rect(
+            inout scene,
+            card_x - grow,
+            card_y - grow + SHADOW_DROP,
+            card_w + BOTH_SIDES * grow,
+            card_h + BOTH_SIDES * grow,
+            RADIUS + grow,
+            WHITE_BLACK,
+            shadow_alpha
+        );
+        layer = wrapping_sub(layer, 1);
+    }
+    rect(inout scene, card_x, card_y, card_w, card_h, RADIUS, p.card, OPAQUE);
+    let mut n: u64 = 0;
+    while n < WINDOW_DOTS {
+        let mut dot = p.rose;
+        if n == AMBER_DOT {
+            dot = p.amber;
+        } else if n == EMERALD_DOT {
+            dot = p.emerald;
+        }
+        circle(
+            inout scene,
+            card_x + DOT_X + nearest_f32(n) * DOT_STEP,
+            card_y + HEADER / HALVES,
+            DOT_R,
+            dot
+        );
+        n = wrapping_add(n, 1);
+    }
+    if has_title {
+        let tw = measure(in font, in title, TITLE_PX);
+        let tx = card_x + (card_w - tw) / HALVES;
+        let ty = card_y + baseline_offset(in font, TITLE_PX, HEADER);
+        let mut ignored: f32 = 0.0;
+        text_run(inout scene, in font, in title, tx, ty, TITLE_PX, p.slate, inout ignored);
+    }
+    rect(inout scene, card_x, card_y + HEADER - 1.0, card_w, 1.0, 0.0, fg, DIVIDER_ALPHA);
+    append(inout scene, in code);
+    append(inout scene, in pin_prims);
+    if legend_labels.len() > 0 {
+        let top = card_y + card_h - FOOTER + (FOOTER - PILL_H) / HALVES - LEGEND_RAISE;
+        let mut x = card_x + card_w - PAD_X - legend_w + LEGEND_SHIFT;
+        let base = baseline_offset(in font, LEGEND_PX, PILL_H);
+        let mut m: u64 = 0;
+        while m < legend_labels.len() {
+            let label = legend_label(in legend_labels, m);
+            let color = at_u64(in legend_colors, m);
+            let w = at_f32(in legend_widths, m) + PILL_LABEL_EXTRA;
+            rect(inout scene, x, top, w, PILL_H, PILL_H / HALVES, color, PILL_ALPHA);
+            circle(inout scene, x + PILL_DOT_X, top + PILL_H / HALVES, PILL_DOT_R, color);
+            let mut ignored: f32 = 0.0;
+            text_run(
+                inout scene,
+                in font,
+                in label.as_bytes(),
+                x + PILL_LABEL_INSET,
+                top + base,
+                LEGEND_PX,
+                color,
+                inout ignored
+            );
+            x = x + (w + PILL_STEP);
+            m = wrapping_add(m, 1);
+        }
+    }
+    scene.width_px = saturating_u64(width);
+    scene.height_px = saturating_u64(height);
+    true
+}
+
+fn legend_label(in labels: ChunkSeq[u64], i: u64) -> Str {
+    let id = at_u64(in labels, i);
+    if id == LEGEND_ID_LINEAR {
+        LEGEND_LINEAR
+    } else if id == LEGEND_ID_INOUT {
+        LEGEND_INOUT
+    } else if id == LEGEND_ID_EFFECT {
+        LEGEND_EFFECT
+    } else {
+        LEGEND_WIRE
+    }
+}
+
+fn at_f32(in s: ChunkSeq[f32], i: u64) -> f32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0.0,
+    }
+}
+
+fn pen_at(in pen: ChunkSeq[f32], i: u64) -> f32 {
+    at_f32(in pen, i)
+}
+
+fn below_at(in pins: Pins, i: u64) -> bool {
+    match pins.below.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+}
+
+fn query_at(in pins: Pins, i: u64) -> bool {
+    match pins.queries.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+}
+
+// The index of the first glyph whose cluster is at or after `rel`
+// (`partition_point(cluster < rel)`).
+fn glyph_index(in shaped: Shaped, rel: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = shaped.clusters.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_shr_u64(wrapping_sub(hi, lo), 1));
+        if at_u64(in shaped.clusters, mid) < rel {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// Appends every primitive of `src` to `s`.
+fn append(inout s: Scene, in src: Scene) {
+    let mut i: u64 = 0;
+    while i < src.kinds.len() {
+        s.kinds.push(at_u64(in src.kinds, i));
+        let mut k: u64 = 0;
+        while k < PRIM_SLOTS {
+            s.nums.push(at_f32(in src.nums, wrapping_add(wrapping_mul(i, PRIM_SLOTS), k)));
+            k = wrapping_add(k, 1);
+        }
+        s.rgbs.push(at_u64(in src.rgbs, i));
+        s.alphas.push(at_u64(in src.alphas, i));
+        s.classes.push(at_u64(in src.classes, i));
+        s.ligatures.push(match src.ligatures.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => false,
+        });
+        let from = at_u64(in src.text_at, i);
+        let to = at_u64(in src.text_end, i);
+        s.text_at.push(s.texts.len());
+        s.texts.extend(in src.texts[from..to]);
+        s.text_end.push(s.texts.len());
+        i = wrapping_add(i, 1);
+    }
+}
