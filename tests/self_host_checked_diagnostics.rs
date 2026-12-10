@@ -4641,6 +4641,26 @@ const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
         false,
     ),
     (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { r.dst.push(2); } } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { let _ = r.total(); } } }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; r.dst.push(1); match k { Kind::Plain => {}, Kind::Fancy => {} } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; match r.kind { Kind::Plain => {}, Kind::Fancy => {} } }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; let g = |x: u64| r.count; }",
+        false,
+    ),
+    (
         "fn run(inout r: Rig) { r.dst.push(wrapping_u8(r.bump())); }",
         false,
     ),

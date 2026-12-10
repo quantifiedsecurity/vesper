@@ -1940,6 +1940,85 @@ fn is_param_site(in ck: Ck, name: u32, site: u64) -> bool {
     false
 }
 
+// The first field of the field path `e` of a binding (`kind` in `r.kind.x`), or
+// NONE32 for anything else.
+fn first_field(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    for _ in 0..ck.exs.len() {
+        if widen_u64(at) >= ck.exs.len() {
+            return NONE32;
+        }
+        let x = ck.ex(at);
+        if x.kind != E_FIELD {
+            return NONE32;
+        }
+        if ck.ex(x.x).kind == E_NAME {
+            return x.y;
+        }
+        at = x.x;
+    }
+    NONE32
+}
+
+// `names_binding` of a moved field place `moved_id`: moving one field leaves
+// the others usable (a partial move), so a mention of another first field of
+// the binding does not count.
+fn names_binding_overlapping(
+    in ck: Ck,
+    root: u32,
+    site: u64,
+    start: u64,
+    end: u64,
+    moved: Ex,
+    moved_id: u32
+) -> bool {
+    let held = first_field(in ck, moved_id);
+    if held == NONE32 {
+        return names_binding(in ck, root, site, start, end, moved);
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
+            continue;
+        }
+        let other = ex_site(in ck, wrapping_u32(i));
+        if site != NONE64 && other != NONE64 && other != site {
+            continue;
+        }
+        if moved.end <= start && exclusive(in ck, moved, ex) {
+            continue;
+        }
+        let seen = first_field(in ck, mention_place(in ck, wrapping_u32(i)));
+        if seen == NONE32 || seen == held {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a closure inside `start..end` captures the binding named `root`. A
+// closure captures the whole binding, whichever field it names, so it is a use
+// of every field moved before it.
+fn captured_later(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let c = ck.ex(wrapping_u32(i));
+        if c.kind == E_CLOSURE && c.start >= start && c.end <= end && captures(in ck, c, root) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the closure `c` captures the binding named `root`.
+fn captures(in ck: Ck, c: Ex, root: u32) -> bool {
+    for k in 0..widen_u64(c.n) {
+        if u32_at(in ck.closure_free, wrapping_add(widen_u64(c.b), k)) == root {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether moving the place `e` (rooted at `root`) may be an error: a move
 // through a borrowed parameter (unless `matched`, a match scrutinee), a
 // later access of the binding in its function, an earlier one in a call
@@ -1981,7 +2060,7 @@ fn move_conflicts(
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let site = root_site(in ck, e);
-    if !terminal && names_binding(in ck, root, site, moved.end, end, moved) {
+    if !terminal && names_binding_overlapping(in ck, root, site, moved.end, end, moved, e) {
         return true;
     }
     let (scope, _) = function_at(in spans, moved.start);
@@ -2789,6 +2868,13 @@ pub fn maybe_ownership_error(
         let root = place_root(in ck, e);
         // A linear value's moves are the proof's above.
         let linear = value_mode == TyMode::Linear;
+        // `affine_findings` reads a closure's field access as a use of that
+        // field only: decline a partial move that a later closure captures.
+        if !linear && ex.kind == E_FIELD
+            && captured_later(in ck, root, ex.end, function_end(in spans, ex.start))
+        {
+            return OWNERSHIP_MOVE;
+        }
         if !linear && move_conflicts(
             inout ck,
             in user,
