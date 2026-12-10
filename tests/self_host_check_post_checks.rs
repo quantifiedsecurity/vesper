@@ -1046,3 +1046,67 @@ fn string_receiver_views_match_rust() {
         assert_eq!(complete(source), Ok(hybrid_fields(&rows)), "{name}");
     }
 }
+
+/// Untyped value enums (`enum E: _ { A = 1 }`): duplicate members (E0100), a
+/// type and an enum of one name (E1542), a non-literal member (E1541) and its
+/// uses (E0201/E0206) answer Rust's rows; valid enums certify (#6998).
+const UNTYPED_ENUM_SOURCES: &[(&str, bool)] = &[
+    (
+        "enum E: _ { A = 1, B, C = 6 } fn main() -> u64 { E::B }",
+        true,
+    ),
+    ("enum E: _ { A = 1 } fn main() -> u64 { E::A }", true),
+    (
+        "enum E: _ { A = 1, A = 2 } fn main() -> u64 { E::A }",
+        false,
+    ),
+    (
+        "struct E { x: u64 } enum E: _ { A = 1 } fn main() -> u64 { 0 }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { 3 } enum E: _ { A = f() } fn main() -> u64 { 0 }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { 3 } enum E: _ { A = f() } fn main() -> u64 { E::A }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { 3 } enum E: _ { A = f(), B = 2 } fn main() -> u64 { E::B + E::A }",
+        false,
+    ),
+    (
+        "enum E: _ { A = 1, B = 2 } fn main() -> u64 { E::A + E::B + 1 }",
+        true,
+    ),
+    ("enum E: _ { A = 1 } fn main() -> u64 { E::Z }", false),
+];
+
+const MIN_UNTYPED_ENUM_MATCHED: usize = 6;
+
+#[test]
+fn untyped_enum_rows_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, (source, valid)) in UNTYPED_ENUM_SOURCES.iter().enumerate() {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            tally.left_out += 1;
+            continue;
+        };
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => tally.matched += 1,
+            Ok(Ok(_)) => tally.differ.push(format!("{i}: rust {:?}", r)),
+            Ok(Err(reason)) if *valid => tally.differ.push(format!("{i}: declined {reason}")),
+            Ok(Err(reason)) => *tally.declined.entry(reason).or_default() += 1,
+            Err(_) => tally.differ.push(format!("{i}: the Vesper chain failed")),
+        }
+    }
+    tally.report("untyped enum sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_UNTYPED_ENUM_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}

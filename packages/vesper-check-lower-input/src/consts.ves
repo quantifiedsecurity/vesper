@@ -7,7 +7,8 @@
 
 use @vesper/ast::{Ast, ExprNode, expr_at, list_at, list_len, none, pat_at};
 use @vesper/check-collect::{
-    Collected, Entry, entry_at, key_text, name_text, shift_of, sorted_keys, word32
+    Collected, Entry, entry_at, key_text, name_text, shift_of, sorted_keys, untyped_member_findings,
+    word32
 };
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::world::{constructor};
@@ -23,6 +24,8 @@ const CONST_PREFIX_LEN: u64 = 6;
 const PATH_SEPARATOR_LEN: u64 = 2;
 const NOT_CONSTANT: Str = "E1541";
 const CONST_NAME: Str = "E1542";
+const DUPLICATE_CODE: Str = "E0100";
+const NOT_LITERAL_HELP: Str = "give the enum a type (`enum E: u64 { .. }`) to use other constant expressions";
 const NOT_CONSTANT_HELP: Str = "a constant is built from literals, operators, tuple, array and struct literals, and other constants";
 
 // Expression kinds (@vesper/ast's numbering).
@@ -651,6 +654,59 @@ pub fn const_diagnostics(inout ctx: Ctx, in w: Collected, inout post: Post) {
                 in rel.as_slice()
             );
             return;
+        }
+    }
+}
+
+// The rows `arrays::untyped_members` adds after the module's own: per untyped
+// value enum member in item order, a duplicate (E0100), a group named like a
+// type or effect (E1542) and a non-literal initializer (E1541).
+pub fn member_rows(in a: Ast, inout post: Post) {
+    let findings = untyped_member_findings(in a);
+    for i in 0..findings.len() {
+        let found = match findings.try_get(i) {
+            Option::Some(found) => found,
+            Option::None => continue,
+        };
+        let name = name_text(in a, found.name);
+        let bytes = bytes_of(in name.as_str());
+        if found.duplicate {
+            let m = message("duplicate function '", in bytes.as_slice(), "'");
+            post.add_plain(in DUPLICATE_CODE, in m.as_slice(), found.start, found.end, in "");
+        }
+        let source_from = const_name_from(in bytes.as_slice());
+        let source = sub(in bytes, source_from, bytes.len());
+        if found.clash {
+            let sep = find(in source.as_slice(), PATH_SEPARATOR, false);
+            let group = sub(
+                in source,
+                0,
+                if sep <= source.len() {
+                    sep
+                } else {
+                    source.len()
+                }
+            );
+            let m = message(
+                "value enum `",
+                in group.as_slice(),
+                "` has the name of a type or effect"
+            );
+            post.add_plain(in CONST_NAME, in m.as_slice(), found.start, found.end, in "");
+        }
+        if found.not_literal {
+            let m = message(
+                "member `",
+                in source.as_slice(),
+                "` of an untyped value enum is not an integer built from literals and earlier members"
+            );
+            post.add_plain(
+                in NOT_CONSTANT,
+                in m.as_slice(),
+                found.start,
+                found.end,
+                in NOT_LITERAL_HELP
+            );
         }
     }
 }

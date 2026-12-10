@@ -103,7 +103,7 @@ use self::chroma::{collect_chroma};
 use self::atomics::{
     atomics_as_written, atomics_cell, atomics_mutant_count, atomics_section, ir_section, preludes
 };
-use self::consts::{const_diagnostics};
+use self::consts::{const_diagnostics, member_rows};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks, sorted_syms};
@@ -1715,8 +1715,96 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
 // (`checked_fields`, which declines such a source): `Fields`, or the reason.
 // A source the front end finds clean answers `REASON_CLEAN`: its post-checks
 // are `checked_all`'s.
+// `fields` with the rows `arrays::untyped_members` adds after every other
+// row (the untyped value enum members' duplicates, name clashes and
+// non-literal initializers; their declarations are not in the checked module).
+fn with_member_rows(in a: Ast, sink fields: CheckedFields) -> CheckedFields {
+    let mut post = post_new();
+    member_rows(in a, inout post);
+    let (more, extra) = post.fields();
+    if more == 0 {
+        return fields;
+    }
+    match fields {
+        CheckedFields::Declined(reason) => CheckedFields::Declined(reason),
+        CheckedFields::Fields(count, bytes) => {
+            let total = wrapping_add(count, more);
+            let mut joined = ChunkSeq::new[u8]();
+            put_count(inout joined, total);
+            let kept = bytes.as_slice();
+            let added = extra.as_slice();
+            let skip = WORD_BYTES;
+            let kept_end = kept.len();
+            let added_end = added.len();
+            let kept_tail = kept[skip..kept_end];
+            let added_tail = added[skip..added_end];
+            joined.extend(in kept_tail);
+            joined.extend(in added_tail);
+            CheckedFields::Fields(total, joined)
+        },
+    }
+}
+
+// Whether `source` may declare an untyped value enum (`enum E: _ { .. }`): a
+// `:` then `_` standing alone.
+fn may_have_untyped_enum(in source: Str) -> bool {
+    let b = source.as_bytes();
+    for i in 0..b.len() {
+        if b.try_get(i) != Option::Some(COLON_BYTE) {
+            continue;
+        }
+        let mut j = wrapping_add(i, 1);
+        loop {
+            match b.try_get(j) {
+                Option::Some(c) => {
+                    if c == SPACE_BYTE || c == TAB_BYTE || c == NEWLINE_BYTE {
+                        j = wrapping_add(j, 1);
+                        continue;
+                    }
+                    if c == UNDERSCORE_BYTE {
+                        match b.try_get(wrapping_add(j, 1)) {
+                            Option::Some(n) => {
+                                if !is_identifier_byte(n) {
+                                    return true;
+                                }
+                            },
+                            Option::None => return true,
+                        }
+                    }
+                    break;
+                },
+                Option::None => break,
+            }
+        }
+    }
+    false
+}
+
+fn is_identifier_byte(b: u8) -> bool {
+    b == UNDERSCORE_BYTE
+        || (b >= LOWER_A_BYTE && b <= LOWER_Z_BYTE)
+        || (b >= UPPER_A_BYTE && b <= UPPER_Z_BYTE)
+        || (b >= ZERO_BYTE && b <= NINE_BYTE)
+}
+
+const COLON_BYTE: u8 = 58;
+const SPACE_BYTE: u8 = 32;
+const TAB_BYTE: u8 = 9;
+const NEWLINE_BYTE: u8 = 10;
+const UNDERSCORE_BYTE: u8 = 95;
+const LOWER_A_BYTE: u8 = 97;
+const LOWER_Z_BYTE: u8 = 122;
+const UPPER_A_BYTE: u8 = 65;
+const UPPER_Z_BYTE: u8 = 90;
+const ZERO_BYTE: u8 = 48;
+const NINE_BYTE: u8 = 57;
+
 pub fn checked_complete(in source: Str) -> CheckedFields {
-    completed(in source, checked_fields_deferred(in source))
+    let fields = completed(in source, checked_fields_deferred(in source));
+    if may_have_untyped_enum(in source) {
+        return with_member_rows(in lower_source(in source).ast, sink fields);
+    }
+    fields
 }
 
 // `deferred`, `source`'s `checked_fields_deferred`, with its world checks.
@@ -1733,13 +1821,14 @@ pub fn completed(in source: Str, sink deferred: DeferredFields) -> CheckedFields
 
 // `checked_complete` over the module `a` the caller lowered.
 pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
-    match checked_fields_of_deferred(in source, in a) {
+    let fields = match checked_fields_of_deferred(in source, in a) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(_) => post_declined(REASON_CLEAN),
-    }
+    };
+    with_member_rows(in a, sink fields)
 }
 
 // `check::check(source).diagnostics`: the front end's rows, with the world
@@ -1748,26 +1837,31 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
 // the generator-lowered module of a `gen fn`). Declines with the reason when
 // a rule is not ported.
 pub fn checked_all(in source: Str) -> CheckedFields {
-    match checked_fields_deferred(in source) {
+    let fields = match checked_fields_deferred(in source) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
+    };
+    if may_have_untyped_enum(in source) {
+        return with_member_rows(in lower_source(in source).ast, sink fields);
     }
+    fields
 }
 
 // `checked_all` over the module `a` the caller lowered (a package graph's
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
-    match checked_fields_of_deferred(in source, in a) {
+    let fields = match checked_fields_of_deferred(in source, in a) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
-    }
+    };
+    with_member_rows(in a, sink fields)
 }
 
 // The post-checks over the module a clean front end typed. A row of a module

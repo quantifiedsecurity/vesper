@@ -1233,27 +1233,25 @@ pub fn collected_of(in module: Ast) -> Collected {
 
 fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     let mut module = module;
-    if checked {
-        match literal_member_names(in module) {
-            Option::Some(names) => {
-                if names.len() != 0 {
-                    let mut kept = ChunkSeq::new[u32]();
-                    for i in 0..module.m_items.len() {
-                        let id = word32(in module.m_items, i);
-                        let it = item_node(in module, id);
-                        if it.kind != I_FN
-                            || !names
-                                .try_get(widen_u64(fn_node(in module, it.node).name))
-                                .unwrap_or(false)
-                        {
-                            kept.push(id);
-                        }
+    match literal_member_names(in module) {
+        Option::Some(names) => {
+            if names.len() != 0 {
+                let mut kept = ChunkSeq::new[u32]();
+                for i in 0..module.m_items.len() {
+                    let id = word32(in module.m_items, i);
+                    let it = item_node(in module, id);
+                    if it.kind != I_FN
+                        || !names
+                            .try_get(widen_u64(fn_node(in module, it.node).name))
+                            .unwrap_or(false)
+                    {
+                        kept.push(id);
                     }
-                    module.m_items = kept;
                 }
-            },
-            Option::None => {},
-        }
+                module.m_items = kept;
+            }
+        },
+        Option::None => {},
     }
     let uses = uses_of(in module);
     let with_region = needs_region(in module);
@@ -2951,7 +2949,7 @@ fn text_at(in text: Slice[u8], at: u64, in part: Str) -> bool {
 
 // Group name of a module constant adapter. A loaded package prefixes its
 // function and its group with the same mangled module path.
-fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
+pub fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
     for at in 0..text.len() {
         if !text_at(in text, at, in CONST_PREFIX)
             || (at != 0
@@ -2978,12 +2976,14 @@ fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
 }
 
 // The parser and package loader inline integer members of `enum E: _` at
-// use sites. Before removing their synthetic declarations, check the same
-// duplicate-function and group-name conflicts as Rust's untyped_members.
-// Decline unresolved uses and nonliteral initializers.
+// use sites. Their synthetic declarations are removed before collecting, as
+// Rust's `untyped_members` does; a member that is a duplicate, named like a
+// type or effect, or not a literal still goes, its rows coming from
+// `untyped_member_findings`. Decline unresolved uses and members whose
+// declaration is not an untyped function of the group.
 fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
     let mut members = ChunkSeq::new[bool]();
-    let mut groups = ChunkSeq::new[bool]();
+    let mut literals = ChunkSeq::new[bool]();
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
         if it.kind != I_FN {
@@ -2998,30 +2998,22 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
         if !member_group(in name.as_bytes(), inout group) {
             continue;
         }
-        let body = expr_at(in a, f.body);
-        let tail = expr_at(in a, body.b);
-        if f.result == none()
-            || group.len() == 0
-            || body.kind != EX_BLOCK
-            || list_len(in a, body.a) != 0
-            || tail.kind != EX_LITERAL
-            || lit_at(in a, tail.a).kind != LIT_INT
-        {
+        if f.result == none() || group.len() == 0 {
             return Option::None;
         }
         if members.len() == 0 {
             members.resize(a.names.len(), false);
-            groups.resize(a.names.len(), false);
-        }
-        if members.try_get(widen_u64(f.name)).unwrap_or(false) {
-            return Option::None;
+            literals.resize(a.names.len(), false);
         }
         let _ = members.try_set(widen_u64(f.name), true);
-        match a.names.lookup_view(in group.as_slice()) {
-            Option::Some(sym) => {
-                let _ = groups.try_set(sym.index(), true);
-            },
-            Option::None => {},
+        let body = expr_at(in a, f.body);
+        let tail = expr_at(in a, body.b);
+        if body.kind == EX_BLOCK
+            && list_len(in a, body.a) == 0
+            && tail.kind == EX_LITERAL
+            && lit_at(in a, tail.a).kind == LIT_INT
+        {
+            let _ = literals.try_set(widen_u64(f.name), true);
         }
     }
     if members.len() == 0 {
@@ -3036,24 +3028,87 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
             {
                 return Option::None;
             }
-        } else if it.kind == I_ADT || it.kind == I_EFFECT {
-            let name = if it.kind == I_ADT {
-                adt_node(in a, it.node).name
-            } else {
-                effect_decl_node(in a, it.node).name
-            };
-            if groups.try_get(widen_u64(name)).unwrap_or(false) {
-                return Option::None;
-            }
         }
     }
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
-        if e.kind == EX_NAME && members.try_get(widen_u64(e.a)).unwrap_or(false) {
+        // A use of a non-literal member stays a call of a removed function
+        // (E0201, as Rust); a literal's must have been inlined.
+        if e.kind == EX_NAME && literals.try_get(widen_u64(e.a)).unwrap_or(false) {
             return Option::None;
         }
     }
     Option::Some(members)
+}
+
+// What `arrays::untyped_members` reports of one untyped member, in item
+// order: a name already declared by an earlier member (E0100), a group named
+// like a type or effect of the module (E1542), an initializer that is not an
+// integer literal (E1541).
+pub copy struct MemberFinding {
+    name: u32,
+    start: u64,
+    end: u64,
+    duplicate: bool,
+    clash: bool,
+    not_literal: bool
+}
+
+pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
+    let mut found = ChunkSeq::new[MemberFinding]();
+    let members = match literal_member_names(in a) {
+        Option::Some(members) => members,
+        Option::None => return found,
+    };
+    if members.len() == 0 {
+        return found;
+    }
+    let mut kinds = ChunkSeq::new[bool]();
+    kinds.resize(a.names.len(), false);
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == I_ADT {
+            let _ = kinds.try_set(widen_u64(adt_node(in a, it.node).name), true);
+        } else if it.kind == I_EFFECT {
+            let _ = kinds.try_set(widen_u64(effect_decl_node(in a, it.node).name), true);
+        }
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(a.names.len(), false);
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_FN {
+            continue;
+        }
+        let f = fn_node(in a, it.node);
+        if !members.try_get(widen_u64(f.name)).unwrap_or(false) {
+            continue;
+        }
+        let name = name_text(in a, f.name);
+        let mut group = ChunkSeq::new[u8]();
+        let _ = member_group(in name.as_bytes(), inout group);
+        let clash = match a.names.lookup_view(in group.as_slice()) {
+            Option::Some(sym) => kinds.try_get(sym.index()).unwrap_or(false),
+            Option::None => false,
+        };
+        let body = expr_at(in a, f.body);
+        let tail = expr_at(in a, body.b);
+        let not_literal = body.kind != EX_BLOCK
+            || list_len(in a, body.a) != 0
+            || tail.kind != EX_LITERAL
+            || lit_at(in a, tail.a).kind != LIT_INT;
+        let duplicate = seen.try_get(widen_u64(f.name)).unwrap_or(false);
+        let _ = seen.try_set(widen_u64(f.name), true);
+        found.push(MemberFinding {
+            name: f.name,
+            start: widen_u64(f.start),
+            end: widen_u64(f.end),
+            duplicate: duplicate,
+            clash: clash,
+            not_literal: not_literal
+        });
+    }
+    found
 }
 
 // ---------------------------------------------------------------- the stream
