@@ -784,14 +784,21 @@ fn link_executable(
     Ok(path.to_path_buf())
 }
 
+/// The Rust static libraries a `.vsys` links by name besides the standard
+/// I/O host (their archives embed no system libraries).
+const RUST_STATIC_SYS_LIBRARIES: [&str; 2] = ["vesper_crypto_sys", "vesper_cranelift_sys"];
+
 /// The libraries a Rust static library (such as the standard I/O host)
 /// needs on Windows, beside the C runtime the linker always adds.
-const WINDOWS_RUST_SYSTEM_LIBRARIES: [&str; 5] = [
+const WINDOWS_RUST_SYSTEM_LIBRARIES: [&str; 8] = [
     "advapi32.lib",
     "bcrypt.lib",
     "ntdll.lib",
     "userenv.lib",
     "ws2_32.lib",
+    "dbghelp.lib",
+    "synchronization.lib",
+    "legacy_stdio_definitions.lib",
 ];
 
 /// Link a Windows executable from `object` and the `.lib` of every link name
@@ -814,7 +821,7 @@ fn link_windows(
         if matches!(name.as_str(), "c" | "m") {
             continue;
         }
-        rust |= name == STD_HOST;
+        rust |= name == STD_HOST || RUST_STATIC_SYS_LIBRARIES.contains(&name.as_str());
         let file = format!("{name}.lib");
         inputs.push(
             c.link_search
