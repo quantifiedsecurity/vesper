@@ -63,10 +63,14 @@ use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_ori
 // The sugar of a graph whose modules do not all parse (#2529).
 use @vesper/check-names-packages::{
     Assembly, assembly_begin_tests_bytes, assembly_failed_modules, assembly_parse_errors,
-    assembly_replace_parse_diagnostics, resolve_sugar_imports_bytes
+    assembly_replace_parse_diagnostics, assembly_sugar_horizon, resolve_sugar_imports_bytes
 };
 use @vesper/sugar::{sugar_expand_scoped_words};
-use @vesper/sugar::driver::{inspect_module_sugars};
+use @vesper/sugar::driver::{
+    PackageSugarCandidate, PackageSugarDefinition, PackageSugarBinding, PackageSugarTier,
+    inspect_module_sugars, plan_bootstrap_sugars
+};
+use self::lint_sugar::{LintSugarGraph, empty_lint_sugar_graph, standard_sugar_package};
 use @vesper/loom-calculus::loader::{
     LoadedManifest, DEP_WORDS, DEP_NAME_START, DEP_NAME_END, DEP_REQ_START, DEP_REQ_END,
     DEP_OPTIONAL, DEP_HAS_PATH, DEP_PATH_START, DEP_PATH_END, ERROR_WORDS, ERROR_SUBJECT_START,
@@ -78,6 +82,10 @@ use @vesper/loom-calculus::semver_text::{SCmp, parse_req};
 use @vesper/loom-calculus::lock_json::{req_display};
 
 // `Loader::package`'s bounds.
+fn max_lint_package_text_bytes() -> u64 {
+    131072
+}
+
 fn max_files() -> u64 {
     4096
 }
@@ -157,6 +165,11 @@ struct Ld {
     // and the text to read in its place (the path is empty without one).
     overlay_path: ChunkSeq[u8],
     overlay_text: ChunkSeq[u8],
+    // The linted file's canonical path and its uniquely identified root
+    // module. The checked source must still be the caller's opened bytes.
+    lint_path: ChunkSeq[u8],
+    lint_module: u64,
+    lint_manifest: ChunkSeq[u8],
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -1091,6 +1104,9 @@ fn package(
     in dir: Slice[u8],
     in shown: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    if l.lint_path.len() != 0 && l.t.len() > max_lint_package_text_bytes() {
+        return NO_PACKAGE;
+    }
     let canon = canonical(inout l, in dir);
     if l.failed {
         return 0;
@@ -1236,6 +1252,20 @@ fn package(
         d
     };
     let src = join(in dir, in source_dir.as_slice(), l.windows);
+    let tests_dir = join(in dir, in "tests".as_bytes(), l.windows);
+    let linux_dir = join(in dir, in "src-linux".as_bytes(), l.windows);
+    let macos_dir = join(in dir, in "src-macos".as_bytes(), l.windows);
+    let windows_dir = join(in dir, in "src-windows".as_bytes(), l.windows);
+    if index == ROOT_PACKAGE
+        && l.lint_path.len() != 0
+        && !is_dir_path(in wasip2.as_slice())
+        && !is_dir_path(in tests_dir.as_slice())
+        && !is_dir_path(in linux_dir.as_slice())
+        && !is_dir_path(in macos_dir.as_slice())
+        && !is_dir_path(in windows_dir.as_slice())
+    {
+        l.lint_manifest.extend(in manifest_text.as_slice());
+    }
     let mut paths: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut path_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut rels: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1346,7 +1376,28 @@ fn package(
             roots = wrapping_add(roots, 1);
         }
         let path_seq = copy(in paths.as_slice(), ps, pe);
+        if index == ROOT_PACKAGE && l.lint_path.len() != 0 {
+            let current = canonical(inout l, in path_seq.as_slice());
+            if l.failed {
+                return 0;
+            }
+            if eq(in current.as_slice(), in l.lint_path.as_slice()) {
+                l.lint_module = if l.lint_module == NO_ROW {
+                    l.mods.len() / MODULE
+                } else {
+                    AMBIGUOUS_LINT_MODULE
+                };
+            }
+        }
         let read = read_text(inout l, in path_seq.as_slice());
+        // Inactive test declarations are not in the checked AST. Refuse
+        // absence claims on any possible test block (including comments).
+        if index == ROOT_PACKAGE
+            && l.lint_manifest.len() != 0
+            && contains(in read.as_slice(), in "test".as_bytes())
+        {
+            l.lint_manifest.truncate(0);
+        }
         if l.failed {
             return 0;
         }
@@ -2145,6 +2196,7 @@ const SCOPE_NAME_END: u64 = 2;
 const SCOPE_IMPORT: u64 = 3;
 
 const NO_ROW: u64 = 18446744073709551615;
+const AMBIGUOUS_LINT_MODULE: u64 = 18446744073709551614;
 // `expand_words`' first word for an expansion, and the `import` of a
 // region whose rule the module declares itself.
 const EXPANDED: u64 = 1;
@@ -2943,14 +2995,7 @@ fn sugar_origins(in l: Ld, in g: Sg) -> Option[SugarOrigins] {
     Option::Some(r#out)
 }
 
-// The sugar of a graph whose modules in `failed` do not parse, expanded
-// (see above): the assembler's input, the regions and the modules whose
-// sugar was expanded (none when no failed module has sugar), or
-// `Option::None` for the Rust loader.
-fn expand_graph_sugar(
-    inout l: Ld,
-    in failed: ChunkSeq[u32]
-) -> Option[(ChunkSeq[u8], SugarOrigins, ChunkSeq[u64])] {
+fn sugar_graph(module_count: u64) -> Sg {
     let mut g = Sg {
         sm: ChunkSeq::new[u64](),
         row_of: ChunkSeq::new[u64](),
@@ -2961,9 +3006,21 @@ fn expand_graph_sugar(
         places: ChunkSeq::new[u64](),
         fits: true
     };
-    for _m in 0..l.mods.len() / MODULE {
+    for _m in 0..module_count {
         g.row_of.push(NO_ROW);
     }
+    g
+}
+
+// The sugar of a graph whose modules in `failed` do not parse, expanded
+// (see above): the assembler's input, the regions and the modules whose
+// sugar was expanded (none when no failed module has sugar), or
+// `Option::None` for the Rust loader.
+fn expand_graph_sugar(
+    inout l: Ld,
+    in failed: ChunkSeq[u32],
+    inout g: Sg
+) -> Option[(ChunkSeq[u8], SugarOrigins, ChunkSeq[u64])] {
     if !discover_sugar(inout l, inout g, in failed) {
         return Option::None;
     }
@@ -2998,6 +3055,175 @@ fn has_module(in modules: ChunkSeq[u64], m: u64) -> bool {
         }
     }
     false
+}
+
+// This is the exact source of the selected module before sugar expansion.
+// Never match lint spans against loader rewrites such as `include_str`.
+fn lint_source_matches(in l: Ld, in g: Sg, in expected: Slice[u8]) -> bool {
+    let m = l.lint_module;
+    if m >= l.mods.len() / MODULE {
+        return false;
+    }
+    let r = w(in g.row_of.as_slice(), m);
+    if r != NO_ROW {
+        return same_text(
+            in l,
+            sm_field(in g, r, SM_TEXT),
+            sm_field(in g, r, SM_TEXT_END),
+            in expected
+        );
+    }
+    let f = file_of(in l, m);
+    same_text(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END), in expected)
+}
+
+fn lint_import_path(in l: Ld, module: u64, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let row = wrapping_mul(module, MODULE);
+    let pkg = w(in l.mods.as_slice(), row);
+    let mut path = ChunkSeq::new[u8]();
+    if pkg == ROOT_PACKAGE {
+        path.extend(in "self".as_bytes());
+    } else {
+        for k in 0..l.deps.len() / DEP {
+            let dep = wrapping_mul(k, DEP);
+            if w(in l.deps.as_slice(), dep) == ROOT_PACKAGE
+                && w(in l.deps.as_slice(), wrapping_add(dep, DEP_INDEX)) == pkg
+            {
+                let s = w(in l.deps.as_slice(), wrapping_add(dep, DEP_NAME));
+                let e = w(in l.deps.as_slice(), wrapping_add(dep, DEP_NAME_END));
+                path.extend(in l.t[s..e]);
+                break;
+            }
+        }
+        if path.len() == 0 {
+            return path;
+        }
+    }
+    let first = w(in l.mods.as_slice(), wrapping_add(row, MOD_FIRST_SEG));
+    let count = w(in l.mods.as_slice(), wrapping_add(row, MOD_SEGS));
+    for k in first..wrapping_add(first, count) {
+        let seg = wrapping_mul(k, RANGE);
+        let s = w(in l.segs.as_slice(), seg);
+        let e = w(in l.segs.as_slice(), inc(seg));
+        path.extend(in "::".as_bytes());
+        path.extend(in l.t[s..e]);
+    }
+    path.extend(in "::".as_bytes());
+    path.extend(in name);
+    path
+}
+
+fn lint_declaration(in l: Ld, in g: Sg, d: u64) -> ChunkSeq[u8] {
+    tx(in l, decl_field(in g, d, DECL_TEXT), decl_field(in g, d, DECL_TEXT_END))
+}
+
+fn lint_graph(
+    in l: Ld,
+    in g: Sg,
+    inout assembly: Assembly,
+    in expected: Slice[u8]
+) -> Option[LintSugarGraph] {
+    if !lint_source_matches(in l, in g, in expected) {
+        return Option::None;
+    }
+    let caller = l.lint_module;
+    let mut result = empty_lint_sugar_graph();
+    if l.pkgs.len() / PKG == 1 && l.vsys.len() == 0 && l.objs.len() == 0 {
+        result.manifest.extend(in l.lint_manifest.as_slice());
+    }
+    if g.decls.len() == 0 {
+        return Option::Some(result);
+    }
+    let horizon = assembly_sugar_horizon(inout assembly, wrapping_u32(caller));
+    let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
+    let mut bindings = ChunkSeq::new[PackageSugarBinding]();
+    for i in 0..horizon.imports.len() {
+        match horizon.imports.try_get(i) {
+            Option::Some(edge) => {
+                let author = widen_u64(edge.definition_module);
+                let d = declared(in l, in g, author, in edge.definition_name.as_bytes());
+                if d == NO_ROW {
+                    return Option::None;
+                }
+                // A local declaration displaces an imported spelling.
+                let alias = edge.local_name.as_bytes();
+                if declared(in l, in g, caller, in alias) != NO_ROW {
+                    continue;
+                }
+                let pkg = w(in l.mods.as_slice(), wrapping_mul(author, MODULE));
+                let name = package_name(in l, pkg);
+                let definition = definitions.len();
+                definitions.push(PackageSugarDefinition {
+                    module_index: author,
+                    name: copy(
+                        in edge.definition_name.as_bytes(),
+                        0,
+                        edge.definition_name.as_bytes().len()
+                    ),
+                    declaration: lint_declaration(in l, in g, d),
+                });
+                bindings.push(PackageSugarBinding {
+                    module_index: caller,
+                    alias: copy(in alias, 0, alias.len()),
+                    definition: definition,
+                });
+                result.candidates.push(PackageSugarCandidate {
+                    name: copy(in alias, 0, alias.len()),
+                    declaration: lint_declaration(in l, in g, d),
+                    import_path: ChunkSeq::new[u8](),
+                    tier: PackageSugarTier::Lex,
+                    standard: standard_sugar_package(in name.as_slice()),
+                });
+            },
+            Option::None => return Option::None,
+        }
+    }
+    result
+        .imports = match plan_bootstrap_sugars(
+            caller,
+            l.mods.len() / MODULE,
+            in definitions,
+            in bindings
+        )
+    {
+        Option::Some(plan) => plan,
+        Option::None => return Option::None,
+    };
+    for i in 0..horizon.exports.len() {
+        match horizon.exports.try_get(i) {
+            Option::Some(exported) => {
+                let module = widen_u64(exported.module);
+                let name = exported.name.as_bytes();
+                let path = lint_import_path(in l, module, in name);
+                if path.len() == 0 {
+                    continue;
+                }
+                let author = widen_u64(exported.definition_module);
+                let d = declared(in l, in g, author, in exported.definition_name.as_bytes());
+                if d == NO_ROW {
+                    return Option::None;
+                }
+                let pkg = w(in l.mods.as_slice(), wrapping_mul(module, MODULE));
+                let package = package_name(in l, pkg);
+                let standard = standard_sugar_package(in package.as_slice());
+                result.candidates.push(PackageSugarCandidate {
+                    name: copy(in name, 0, name.len()),
+                    declaration: lint_declaration(in l, in g, d),
+                    import_path: path,
+                    tier: if pkg == ROOT_PACKAGE {
+                        PackageSugarTier::CurrentPkg
+                    } else if standard {
+                        PackageSugarTier::StdPrelude
+                    } else {
+                        PackageSugarTier::DirectDep
+                    },
+                    standard: standard,
+                });
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(result)
 }
 
 // ---------------------------------------------------------- entry
@@ -3125,7 +3351,10 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         originals: ChunkSeq::new[u64](),
         error: ChunkSeq::new[u8](),
         overlay_path: ChunkSeq::new[u8](),
-        overlay_text: ChunkSeq::new[u8]()
+        overlay_text: ChunkSeq::new[u8](),
+        lint_path: ChunkSeq::new[u8](),
+        lint_module: NO_ROW,
+        lint_manifest: ChunkSeq::new[u8]()
     }
 }
 
@@ -3267,6 +3496,63 @@ pub fn read_graph_with(
     in overlay_path: Slice[u8],
     in overlay_text: Slice[u8]
 ) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut lint: Option[LintSugarGraph] = Option::None;
+    read_graph_internal(
+        inout s,
+        in input,
+        has_target,
+        in target,
+        windows,
+        include_tests,
+        in overlay_path,
+        in overlay_text,
+        in none.as_slice(),
+        in none.as_slice(),
+        inout lint
+    )
+}
+
+// Read and identify one linted module in that same package snapshot. The
+// caller must check the assembled graph before consuming its lint view.
+pub fn read_lint_graph(
+    inout s: HostSession,
+    in root: Slice[u8],
+    windows: bool,
+    in file: Slice[u8],
+    in source: Slice[u8],
+    inout lint: Option[LintSugarGraph]
+) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    read_graph_internal(
+        inout s,
+        in root,
+        false,
+        in none.as_slice(),
+        windows,
+        false,
+        in none.as_slice(),
+        in none.as_slice(),
+        in file,
+        in source,
+        inout lint
+    )
+}
+
+fn read_graph_internal(
+    inout s: HostSession,
+    in input: Slice[u8],
+    has_target: bool,
+    in target: Slice[u8],
+    windows: bool,
+    include_tests: bool,
+    in overlay_path: Slice[u8],
+    in overlay_text: Slice[u8],
+    in lint_path: Slice[u8],
+    in lint_source: Slice[u8],
+    inout lint: Option[LintSugarGraph]
+) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    lint = Option::None;
     let os_bytes = match source_os(has_target, in target) {
         Option::Some(v) => v,
         Option::None => return GraphRead::GraphHandedBack,
@@ -3275,6 +3561,7 @@ pub fn read_graph_with(
     let mut l = new_ld(wasi, include_tests, sink os_bytes, windows);
     l.overlay_path = copy(in overlay_path, 0, overlay_path.len());
     l.overlay_text = copy(in overlay_text, 0, overlay_text.len());
+    l.lint_path = copy(in lint_path, 0, lint_path.len());
     // The root's shown path is the input as `Path::components` reads it.
     let shown = if l.windows {
         win_to_zero(in input)
@@ -3284,6 +3571,9 @@ pub fn read_graph_with(
     let _ = package(inout s, inout l, in input, in shown.as_slice());
     if l.failed {
         return GraphRead::GraphLoadFailed(l.error);
+    }
+    if lint_path.len() != 0 && l.t.len() > max_lint_package_text_bytes() {
+        return GraphRead::GraphHandedBack;
     }
     let tests_package = if l.tests {
         ROOT_PACKAGE
@@ -3305,9 +3595,10 @@ pub fn read_graph_with(
     let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), tests_package);
     let mut input = graph;
     let mut origins = no_sugar_origins();
+    let mut sugars = sugar_graph(l.mods.len() / MODULE);
     if assembly_parse_errors(in assembly) != 0 {
         let failed = assembly_failed_modules(in assembly);
-        match expand_graph_sugar(inout l, in failed) {
+        match expand_graph_sugar(inout l, in failed, inout sugars) {
             Option::Some((expanded, regions, sugared)) => {
                 if sugared.len() != 0 {
                     assembly = assembly_begin_tests_bytes(in expanded.as_slice(), tests_package);
@@ -3331,6 +3622,9 @@ pub fn read_graph_with(
         }
     }
     keep_legacy_macro_errors(in l, inout assembly, in input.as_slice(), in tests_package);
+    if lint_path.len() != 0 && assembly_parse_errors(in assembly) == 0 {
+        lint = lint_graph(in l, in sugars, inout assembly, in lint_source);
+    }
     // The graph's own bytes go to the host with the assembly (`dh_assembled`).
     let arg = graph_arg(in l, in input.as_slice());
     GraphRead::GraphReadDone(input, assembly, origins, arg)

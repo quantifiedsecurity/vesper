@@ -1,0 +1,132 @@
+// L0401 for a closed, checked package with only literal and block expressions.
+// This very small subset admits no calls, effect operations, dynamic dispatch,
+// foreign operations, or generated computation. Do not infer a transitive
+// effect closure merely from missing names in a general checked AST.
+use @vesper/ast::{Ast, ExprNode, expr_at, EX_BLOCK, EX_LITERAL};
+use @vesper-std/toml::{Doc, parse};
+
+pub const UNUSED_AUTHORITY: u64 = 401;
+
+pub struct AuthorityAudit {
+    pub complete: bool,
+    pub unused: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn unavailable() -> AuthorityAudit {
+    AuthorityAudit { complete: false, unused: ChunkSeq::new[ChunkSeq[u8]]() }
+}
+
+// Refuse any manifest with edges, target selection, generated/test sources
+// or foreign inputs. Do not infer that an absent effect in one build is
+// absent from a configured package's whole dependency closure.
+fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
+    let fields = match doc.table_fields(id) {
+        Option::Some(fields) => fields,
+        Option::None => return false,
+    };
+    for i in 0..fields.len() {
+        match fields.try_get(i) {
+            Option::Some(field) => {
+                let name = field.name.as_slice();
+                if top {
+                    if !name.eq(in "package".as_bytes()) && !name.eq(in "lints".as_bytes()) {
+                        return false;
+                    }
+                } else if !name.eq(in "name".as_bytes())
+                    && !name.eq(in "version".as_bytes())
+                    && !name.eq(in "edition".as_bytes())
+                    && !name.eq(in "license".as_bytes())
+                    && !name.eq(in "capability_ceiling".as_bytes())
+                {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+fn host_capability(in name: Slice[u8]) -> bool {
+    name.eq(in "Fs".as_bytes()) || name.eq(in "Net".as_bytes()) || name.eq(in "Env".as_bytes())
+}
+
+pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudit {
+    if manifest.len() == 0 {
+        return unavailable();
+    }
+    // Exhaustively admit only a self-contained constant-expression package.
+    // AST arenas include nested expressions: encountering any unmodelled
+    // node must decline the audit, not assume it has no host effects.
+    for i in 0..checked.exprs.len() {
+        let e: ExprNode = expr_at(in checked, wrapping_u32(i));
+        if e.kind != EX_LITERAL && e.kind != EX_BLOCK {
+            return unavailable();
+        }
+    }
+    let doc = parse(in manifest);
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => return unavailable(),
+    };
+    let pkg = match doc.field(root, in "package") {
+        Option::Some(pkg) => pkg,
+        Option::None => return unavailable(),
+    };
+    if !simple_table(in doc, root, true) || !simple_table(in doc, pkg, false) {
+        return unavailable();
+    }
+    let mut unused = ChunkSeq::new[ChunkSeq[u8]]();
+    let values = match doc.field(pkg, in "capability_ceiling") {
+        Option::Some(row) => match doc.array_values(row) {
+            Option::Some(values) => values,
+            Option::None => return unavailable(),
+        },
+        Option::None => return AuthorityAudit { complete: true, unused },
+    };
+    for i in 0..values.len() {
+        let id = match values.try_get(i) {
+            Option::Some(id) => id,
+            Option::None => return unavailable(),
+        };
+        let value = match doc.string_bytes(id) {
+            Option::Some(value) => value,
+            Option::None => return unavailable(),
+        };
+        if host_capability(in value.as_slice())
+            && checked.names.lookup_view(in value.as_slice()) == Option::None
+        {
+            unused.push(sink value);
+        }
+    }
+    AuthorityAudit { complete: true, unused }
+}
+
+test {
+    use @vesper/ast::{ast_new};
+
+    fn test_audit_keeps_referenced_capabilities() -> bool {
+        let mut ast = ast_new();
+        let _ = ast.names.intern(in "Fs");
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs', 'Net']\n";
+        let audit = audit_authority(in manifest.as_bytes(), in ast);
+        audit.complete && audit.unused.len() == 1 && match audit.unused.try_get(0) {
+            Option::Some(name) => name.as_slice().eq(in "Net".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_audit_refuses_unmodelled_calls() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(in "fn f() { foo(); }");
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n";
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
+        !audit.complete && audit.unused.len() == 0
+    }
+
+    fn test_audit_refuses_target_specific_manifests() -> bool {
+        let ast = ast_new();
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n[targets.demo]\nentry = 'demo.ves'\n";
+        let audit = audit_authority(in manifest.as_bytes(), in ast);
+        !audit.complete && audit.unused.len() == 0
+    }
+}

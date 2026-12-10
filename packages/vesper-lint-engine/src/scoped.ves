@@ -1,0 +1,218 @@
+// Scoped policy is read from its CST nodes, never from arbitrary `@` tokens
+// in a string, comment, import path, or an opaque sugar template.
+use @vesper/front::{Tokens};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex_sugar_with_limits, max_source_bytes, max_tokens, token_end};
+use @vesper/front::parse::{LINT_ALLOW, LINT_WARN, LINT_DENY, hard_depth, parse_surface_tokens};
+use @vesper/front::tree::{NodeKind, build_tree, tree_new};
+use @vesper/front::kinds::{
+    k_at, k_block_comment, k_comma, k_comment, k_eq, k_l_paren, k_lower, k_r_paren, k_string,
+    k_whitespace
+};
+use @vesper/lint::policy::{lint_available, lint_count, lint_name, lint_severity};
+
+const ALLOW: u64 = 1;
+const WARN: u64 = 2;
+const DENY: u64 = 3;
+const REASON: Str = "reason";
+const BARE_ATTRIBUTE_TOKENS: u64 = 5;
+const REASON_ATTRIBUTE_TOKENS: u64 = 9;
+const MAX_DIAGNOSTICS: u64 = 16;
+const MAX_WIDTH: u64 = 18446744073709551615;
+
+pub copy struct Scope {
+    start: u64,
+    end: u64,
+    lint: u64,
+    level: u64,
+}
+
+pub struct Scopes {
+    entries: ChunkSeq[Scope],
+    error: String,
+}
+
+fn significant(k: u8) -> bool {
+    k != k_whitespace() && k != k_comment() && k != k_block_comment()
+}
+
+fn kind(in t: Tokens, i: u64) -> u8 {
+    t.kind.try_get(i).unwrap_or(0)
+}
+
+fn start(in t: Tokens, i: u64) -> u64 {
+    widen_u64(t.start.try_get(i).unwrap_or(0))
+}
+
+fn matches(in bytes: Slice[u8], in t: Tokens, i: u64, in name: Str) -> bool {
+    let begin = start(in t, i);
+    let wanted = name.as_bytes();
+    if wrapping_sub(token_end(in t, i), begin) != wanted.len() {
+        return false;
+    }
+    for offset in 0..wanted.len() {
+        if bytes.try_get(wrapping_add(begin, offset)) != wanted.try_get(offset) {
+            return false;
+        }
+    }
+    true
+}
+
+fn lint_id_of(in bytes: Slice[u8], in t: Tokens, i: u64) -> u64 {
+    for id in 0..lint_count() {
+        if matches(in bytes, in t, i, in lint_name(id)) {
+            return id;
+        }
+    }
+    lint_count()
+}
+
+fn rationale(in bytes: Slice[u8], in t: Tokens, i: u64) -> bool {
+    if kind(in t, i) != k_string() {
+        return false;
+    }
+    let lo = wrapping_add(start(in t, i), 1);
+    let hi = wrapping_sub(token_end(in t, i), 1);
+    for at in lo..hi {
+        let b = bytes.try_get(at).unwrap_or(0);
+        if b > 32 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
+    let mut entries = ChunkSeq::new[Scope]();
+    let mut d = diags_new();
+    let t = lex_sugar_with_limits(
+        in bytes,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        MAX_DIAGNOSTICS
+    );
+    if t.rejected || t.limited {
+        return Scopes {
+            entries,
+            error: "lint could not read scoped policy within the frontend limits"
+        };
+    }
+    let p = parse_surface_tokens(in bytes, sink t, sink d, MAX_DIAGNOSTICS, hard_depth(), false);
+    if p.halted {
+        return Scopes {
+            entries,
+            error: "lint could not read scoped policy within the frontend limits"
+        };
+    }
+    let mut tree = tree_new();
+    build_tree(inout tree, in p);
+    for node in 0..tree.node_kind.len() {
+        if tree.node_kind.try_get(node).unwrap_or(0) != NodeKind::LintAttribute {
+            continue;
+        }
+        let begin = widen_u64(tree.node_start.try_get(node).unwrap_or(0));
+        let end = widen_u64(tree.node_end.try_get(node).unwrap_or(0));
+        let mut lo = 0;
+        let mut hi = p.t.kind.len();
+        while lo < hi {
+            let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+            if start(in p.t, mid) < begin {
+                lo = wrapping_add(mid, 1);
+            } else {
+                hi = mid;
+            }
+        }
+        let mut parts = ChunkSeq::with_capacity[u64](REASON_ATTRIBUTE_TOKENS);
+        let mut at = lo;
+        while at < p.t.kind.len() && start(in p.t, at) < end {
+            if significant(kind(in p.t, at)) {
+                parts.push(at);
+                if parts.len() > REASON_ATTRIBUTE_TOKENS {
+                    break;
+                }
+            }
+            at = wrapping_add(at, 1);
+        }
+        let n = parts.len();
+        let rule_token = parts.try_get(3).unwrap_or(0);
+        if (n != BARE_ATTRIBUTE_TOKENS && n != REASON_ATTRIBUTE_TOKENS)
+            || kind(in p.t, parts.try_get(0).unwrap_or(0)) != k_at()
+            || kind(in p.t, parts.try_get(2).unwrap_or(0)) != k_l_paren()
+            || kind(in p.t, rule_token) != k_lower()
+            || kind(in p.t, parts.try_get(wrapping_sub(n, 1)).unwrap_or(0)) != k_r_paren()
+        {
+            return Scopes {
+                entries,
+                error: "invalid lint attribute: expected a lint name and optional reason"
+            };
+        }
+        let lint = lint_id_of(in bytes, in p.t, rule_token);
+        if lint == lint_count() {
+            return Scopes { entries, error: "unknown lint name in scoped lint attribute" };
+        }
+        let head = parts.try_get(1).unwrap_or(0);
+        let level = if matches(in bytes, in p.t, head, in LINT_ALLOW) {
+            ALLOW
+        } else if matches(in bytes, in p.t, head, in LINT_WARN) {
+            WARN
+        } else if matches(in bytes, in p.t, head, in LINT_DENY) {
+            DENY
+        } else {
+            return Scopes { entries, error: "invalid lint severity attribute" };
+        };
+        if level == DENY && !lint_available(lint) {
+            return Scopes {
+                entries,
+                error: "scoped @deny requests a lint that is not implemented"
+            };
+        }
+        if n == REASON_ATTRIBUTE_TOKENS
+            && (kind(in p.t, parts.try_get(4).unwrap_or(0)) != k_comma()
+                || !matches(in bytes, in p.t, parts.try_get(5).unwrap_or(0), in REASON)
+                || kind(in p.t, parts.try_get(6).unwrap_or(0)) != k_eq()
+                || !rationale(in bytes, in p.t, parts.try_get(7).unwrap_or(0)))
+        {
+            return Scopes { entries, error: "invalid lint reason: expected a nonempty string" };
+        }
+        if level == ALLOW && lint_severity(in policy, lint) == DENY && n == BARE_ATTRIBUTE_TOKENS {
+            return Scopes { entries, error: "@allow for a denied lint requires reason = \"...\"" };
+        }
+        let parent = widen_u64(tree.node_parent.try_get(node).unwrap_or(0));
+        let parent_kind = tree.node_kind.try_get(parent).unwrap_or(0);
+        if parent_kind != NodeKind::Item && parent_kind != NodeKind::LintBlock {
+            return Scopes { entries, error: "lint attribute requires an item or block scope" };
+        }
+        entries.push(Scope {
+            start: widen_u64(tree.node_start.try_get(parent).unwrap_or(0)),
+            end: widen_u64(tree.node_end.try_get(parent).unwrap_or(0)),
+            lint,
+            level
+        });
+    }
+    Scopes { entries, error: String::new() }
+}
+
+pub fn effective_level(
+    in scopes: Scopes,
+    in policy: Slice[u64],
+    lint: u64,
+    start: u64,
+    end: u64
+) -> u64 {
+    let mut level = lint_severity(in policy, lint);
+    let mut width = MAX_WIDTH;
+    for i in 0..scopes.entries.len() {
+        match scopes.entries.try_get(i) {
+            Option::Some(scope) => {
+                let size = wrapping_sub(scope.end, scope.start);
+                if scope.lint == lint && scope.start <= start && end <= scope.end && size <= width {
+                    width = size;
+                    level = scope.level;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    level
+}

@@ -1,0 +1,59 @@
+"""Check the Stage 2 package lint against an actual resolved sugar import."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/process.axl", "capture", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_list", "decode_object")
+
+_FIXTURE = "tests/fixtures/packages/lint_sugar"
+_SOURCE = _FIXTURE + "/caller/src/lib.ves"
+_TIMEOUT = 60
+_OUTPUT_LIMIT = 64 * 1024
+
+
+def _run(ctx, root, work, wasmtime, cli, command):
+    return bounded_run(
+        ctx, root, work, wasmtime,
+        ["run", "--dir", root + "::.", "--argv0", "vesper", cli] + command,
+        timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT,
+        label = "Stage 2 package lint",
+    )
+
+
+def _lint_package(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    values = ctx.args.tool_args
+    if len(values) != 1:
+        fail("Pass the built Stage 2 vesper-cli.wasm path after --")
+    cli = root_path(ctx.std.env.current_dir(), values[0])
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    work = scratch_dir(ctx, "vesper-package-lint-")
+    original = ctx.std.fs.read_to_string(root + "/" + _SOURCE)
+    checked = _run(ctx, root, work, wasmtime, cli, ["check", _FIXTURE + "/caller", "--json"])
+    if checked.code != 0 or decode_list(utf8(checked.stdout)) != []:
+        fail("Package did not check: " + utf8(checked.stderr))
+    result = _run(ctx, root, work, wasmtime, cli, ["lint", _SOURCE, "--json"])
+    if result.code != 0:
+        fail("Package lint failed: " + utf8(result.stderr))
+    report = decode_object(utf8(result.stdout))
+    findings = [item for item in report["diagnostics"] if item["code"] == "L0502"]
+    if len(findings) != 1 or "check_it" not in findings[0]["message"] or findings[0]["fixable"]:
+        fail("Expected exactly one read-only recommendation for the resolved sugar alias")
+    span = findings[0]["span"]
+    if not original[span["start"]:span["end"]].startswith("if (flag)"):
+        fail("Expected a span in the authored caller source")
+    refused = _run(ctx, root, work, wasmtime, cli, ["lint", _SOURCE, "--fix", "--json"])
+    if refused.code == 0 or decode_object(utf8(refused.stdout))["status"] != "invalid":
+        fail("Package fix must refuse while semantic-equivalence proof is unavailable")
+    if ctx.std.fs.read_to_string(root + "/" + _SOURCE) != original:
+        fail("Package lint changed the source")
+    ctx.std.io.stdout.write("Stage 2 package lint: resolved alias, authored span and no-write refusal passed\n")
+    return 0
+
+
+lint_package_sugar = task(
+    kind = "lint-package-sugar",
+    group = ["ci"],
+    summary = "Check compile-graph sugar diagnostics with a built Stage 2 CLI",
+    implementation = _lint_package,
+    args = {"tool_args": args.trailing_var_args(description = "Path to the built Stage 2 vesper-cli.wasm.")},
+)

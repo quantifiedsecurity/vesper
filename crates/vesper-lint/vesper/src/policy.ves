@@ -126,6 +126,54 @@ const P_UNKNOWN_SECTION: u64 = 37;
 // private datetime marker, which `toml::Value` decodes with toml_datetime's
 // own parser. The Rust code parses such a document.
 const P_UNSUPPORTED: u64 = 38;
+const P_GROUPS_SHAPE: u64 = 39;
+const P_GROUP_COUNT: u64 = 40;
+const P_UNKNOWN_GROUP: u64 = 41;
+
+pub fn policy_error_message(code: u64) -> Str {
+    match code {
+        P_INVALID_LIMITS => "invalid policy limits",
+        P_WORK_OVERFLOW => "policy work overflow",
+        P_WORK_LIMIT => "policy work limit",
+        P_BYTE_OVERFLOW => "policy byte overflow",
+        P_DECODED_LIMIT => "policy decoded byte limit",
+        P_VALUE_DEPTH => "policy value depth/node limit",
+        P_TREE_OVERFLOW => "policy tree overflow",
+        P_NODE_LIMIT => "policy node limit",
+        P_KEY_BYTES => "TOML key byte limit",
+        P_INPUT_BYTES => "policy input byte limit",
+        P_TOKEN_LIMIT => "policy token limit",
+        P_ESTIMATE_OVERFLOW => "policy node estimate overflow",
+        P_LEXICAL_ESTIMATE => "policy lexical tree estimate limit",
+        P_STRING_ESCAPE => "invalid string escape",
+        P_QUOTE_RUN => "invalid multiline quote run",
+        P_UNTERMINATED => "unterminated TOML string",
+        P_PREPARSE_DEPTH => "policy preparse tree depth limit",
+        P_AOT_HEADER => "malformed array-of-table header",
+        P_HEADER => "malformed TOML table header",
+        P_HEADER_UNTERMINATED => "unterminated TOML table header",
+        P_KEY => "malformed TOML key",
+        P_MISMATCHED => "mismatched TOML container",
+        P_COMMA => "comma outside TOML container",
+        P_UNCLOSED => "unclosed TOML container",
+        P_TOML => "invalid TOML syntax or duplicate key",
+        P_LINTS_SHAPE => "lints must be a table",
+        P_VESPER_SHAPE => "lints.vesper must be a table",
+        P_RULE_COUNT => "policy rule count limit",
+        P_SEVERITY_STRING => "lint severity must be a string",
+        P_SEVERITY => "severity must be exactly allow, warn, or deny",
+        P_POLICY_KEY => "policy key byte limit",
+        P_UNKNOWN_RULE => "unknown Vesper lint name",
+        P_UNAVAILABLE_DENY => "requested deny lint is not implemented",
+        P_PLUGINS_SHAPE => "lints.plugins must be a table",
+        P_PLUGINS => "lint plugin packs are unsupported; no pack was loaded",
+        P_UNKNOWN_SECTION => "unknown table under lints",
+        P_GROUPS_SHAPE => "lints.vesper.groups must be a table",
+        P_GROUP_COUNT => "policy group count limit",
+        P_UNKNOWN_GROUP => "unknown Vesper lint group",
+        _ => "invalid lint policy"
+    }
+}
 
 // `PolicyLimits::default()`, the hard ceilings.
 const HARD_BYTES: u64 = 65536;
@@ -1936,34 +1984,325 @@ fn validate_tree(in t: Toml, inout b: Budget) eff [Fail[LintFail]] {
     }
 }
 
-// The policy's lints, in `LintName` order; 7 for an unknown name.
-const LINT_FIELD_SHORTHAND: u64 = 7;
-const LINT_COUNT: u64 = 8;
-const LINT_POLICY_WORDS: u64 = 13;
-const FIRST_UNAVAILABLE_LINT: u64 = 2;
+// Catalog order keeps the first eight rules in the legacy Rust ABI order.
+// Uncoded legacy names have no group or default.
+enum Lint: _ {
+    OverbroadInoutProjection = 0,
+    UnusedEffectCapability = 1,
+    DemoteAllocToRegion = 2,
+    OverlyRestrictiveMode = 3,
+    MissedFipOpportunity = 4,
+    EarlyCancelCheckpoint = 5,
+    UnredactedPiiBoundary = 6,
+    FieldShorthand = 7,
+    RedundantViewCopy = 8,
+    CheckedArithInLoanHazard = 9,
+    AlgebraicCanonicalization = 10,
+    UnusedPackageCapability = 11,
+    UseStdSugar = 12,
+    UseCompileGraphSugar = 13,
+    UseComprehensionOrTag = 14,
+    TautologicalOrIdenticalOp = 15,
+    ImpreciseFloatEquality = 16,
+    InvertedOrEmptyBounds = 17,
+    LoopProgressDefect = 18,
+    SuspiciousOperatorPrecedence = 19,
+    DeadHandlerOrIgnoredValue = 20,
+    UnreservedLoopPush = 21,
+    NeedlessIntermediateCollect = 22,
+    OverownedViewParameter = 23,
+    LargeCopyPassedByValue = 24,
+    SuboptimalContainerOrMath = 25,
+    CollapsibleAndRedundantFlow = 26,
+    ManualOptionResultCombinator = 27,
+    VacuousGhostOrTestContract = 28,
+    ManualWireEndianShift = 29,
+    RestrictedArithmeticOrAlloc = 30,
+    Count = 31
+}
 
-fn lint_name(in t: Toml, e: TEnt) -> u64 {
-    let s = widen_u64(e.kstart);
-    let l = widen_u64(e.klen);
-    if text_is(in t, s, l, in "overbroad_inout_projection") {
-        0
-    } else if text_is(in t, s, l, in "unused_effect_capability") {
-        1
-    } else if text_is(in t, s, l, in "demote_alloc_to_region") {
-        2
-    } else if text_is(in t, s, l, in "overly_restrictive_mode") {
-        3
-    } else if text_is(in t, s, l, in "missed_fip_opportunity") {
-        4
-    } else if text_is(in t, s, l, in "early_cancel_checkpoint") {
-        5
-    } else if text_is(in t, s, l, in "unredacted_pii_boundary") {
-        6
-    } else if text_is(in t, s, l, in "field_shorthand") {
-        LINT_FIELD_SHORTHAND
-    } else {
-        LINT_COUNT
+const LEGACY_LINT_COUNT: u64 = 8;
+const GROUPS_KEY: Str = "groups";
+const KEY_BYTES_LIMIT: u64 = 128;
+
+enum Group: _ {
+    Correctness = 0,
+    Suspicious = 1,
+    Substructural = 2,
+    Perf = 3,
+    Sugar = 4,
+    Idiom = 5,
+    Pedantic = 6,
+    Restriction = 7,
+    Count = 8
+}
+
+enum Severity: _ {
+    None = 0,
+    Allow = 1,
+    Warn = 2,
+    Deny = 3
+}
+
+enum Usage: _ {
+    DecodedBytes = 0,
+    Tokens = 1,
+    Nodes = 2,
+    Work = 3,
+    Words = 4
+}
+
+pub fn lint_count() -> u64 {
+    Lint::Count
+}
+
+pub fn lint_name(id: u64) -> Str {
+    match id {
+        Lint::OverbroadInoutProjection => "overbroad_inout_projection",
+        Lint::UnusedEffectCapability => "unused_effect_capability",
+        Lint::DemoteAllocToRegion => "demote_alloc_to_region",
+        Lint::OverlyRestrictiveMode => "overly_restrictive_mode",
+        Lint::MissedFipOpportunity => "missed_fip_opportunity",
+        Lint::EarlyCancelCheckpoint => "early_cancel_checkpoint",
+        Lint::UnredactedPiiBoundary => "unredacted_pii_boundary",
+        Lint::FieldShorthand => "field_shorthand",
+        Lint::RedundantViewCopy => "redundant_view_copy",
+        Lint::CheckedArithInLoanHazard => "checked_arith_in_loan_hazard",
+        Lint::AlgebraicCanonicalization => "algebraic_canonicalization",
+        Lint::UnusedPackageCapability => "unused_package_capability",
+        Lint::UseStdSugar => "use_std_sugar",
+        Lint::UseCompileGraphSugar => "use_compile_graph_sugar",
+        Lint::UseComprehensionOrTag => "use_comprehension_or_tag",
+        Lint::TautologicalOrIdenticalOp => "tautological_or_identical_op",
+        Lint::ImpreciseFloatEquality => "imprecise_float_equality",
+        Lint::InvertedOrEmptyBounds => "inverted_or_empty_bounds",
+        Lint::LoopProgressDefect => "loop_progress_defect",
+        Lint::SuspiciousOperatorPrecedence => "suspicious_operator_precedence",
+        Lint::DeadHandlerOrIgnoredValue => "dead_handler_or_ignored_value",
+        Lint::UnreservedLoopPush => "unreserved_loop_push",
+        Lint::NeedlessIntermediateCollect => "needless_intermediate_collect",
+        Lint::OverownedViewParameter => "overowned_view_parameter",
+        Lint::LargeCopyPassedByValue => "large_copy_passed_by_value",
+        Lint::SuboptimalContainerOrMath => "suboptimal_container_or_math",
+        Lint::CollapsibleAndRedundantFlow => "collapsible_and_redundant_flow",
+        Lint::ManualOptionResultCombinator => "manual_option_result_combinator",
+        Lint::VacuousGhostOrTestContract => "vacuous_ghost_or_test_contract",
+        Lint::ManualWireEndianShift => "manual_wire_endian_shift",
+        Lint::RestrictedArithmeticOrAlloc => "restricted_arithmetic_or_alloc",
+        _ => ""
     }
+}
+
+pub fn lint_code(id: u64) -> Str {
+    match id {
+        Lint::OverbroadInoutProjection => "L0101",
+        Lint::UnusedEffectCapability => "L0102",
+        Lint::DemoteAllocToRegion => "L0204",
+        Lint::OverlyRestrictiveMode => "L0103",
+        Lint::MissedFipOpportunity => "L0205",
+        Lint::FieldShorthand => "L0104",
+        Lint::RedundantViewCopy => "L0105",
+        Lint::CheckedArithInLoanHazard => "L0301",
+        Lint::AlgebraicCanonicalization => "L0302",
+        Lint::UnusedPackageCapability => "L0401",
+        Lint::UseStdSugar => "L0501",
+        Lint::UseCompileGraphSugar => "L0502",
+        Lint::UseComprehensionOrTag => "L0503",
+        Lint::TautologicalOrIdenticalOp => "L0601",
+        Lint::ImpreciseFloatEquality => "L0602",
+        Lint::InvertedOrEmptyBounds => "L0603",
+        Lint::LoopProgressDefect => "L0604",
+        Lint::SuspiciousOperatorPrecedence => "L0605",
+        Lint::DeadHandlerOrIgnoredValue => "L0606",
+        Lint::UnreservedLoopPush => "L0611",
+        Lint::NeedlessIntermediateCollect => "L0612",
+        Lint::OverownedViewParameter => "L0613",
+        Lint::LargeCopyPassedByValue => "L0614",
+        Lint::SuboptimalContainerOrMath => "L0615",
+        Lint::CollapsibleAndRedundantFlow => "L0621",
+        Lint::ManualOptionResultCombinator => "L0622",
+        Lint::VacuousGhostOrTestContract => "L0631",
+        Lint::ManualWireEndianShift => "L0632",
+        Lint::RestrictedArithmeticOrAlloc => "L0633",
+        _ => ""
+    }
+}
+
+// Numeric diagnostic code without the `L` or leading zero (101 for L0101).
+// Zero denotes an uncoded legacy name or an invalid id.
+pub fn lint_code_number(id: u64) -> u64 {
+    decimal_code(in lint_code(id))
+}
+
+const DECIMAL_BASE: u64 = 10;
+
+fn decimal_code(in code: Str) -> u64 {
+    let bytes = code.as_bytes();
+    let mut number: u64 = 0;
+    for i in 1..bytes.len() {
+        let digit = wrapping_sub(at(in bytes, i), Ascii::Zero);
+        number = wrapping_add(wrapping_mul(number, DECIMAL_BASE), digit);
+    }
+    number
+}
+
+pub fn lint_id_from_code(number: u64) -> u64 {
+    if number != 0 {
+        for lint in 0..Lint::Count {
+            if lint_code_number(lint) == number {
+                return lint;
+            }
+        }
+    }
+    Lint::Count
+}
+
+fn group_name(id: u64) -> Str {
+    match id {
+        Group::Correctness => "correctness",
+        Group::Suspicious => "suspicious",
+        Group::Substructural => "substructural",
+        Group::Perf => "perf",
+        Group::Sugar => "sugar",
+        Group::Idiom => "idiom",
+        Group::Pedantic => "pedantic",
+        Group::Restriction => "restriction",
+        _ => ""
+    }
+}
+
+fn lint_group(id: u64) -> u64 {
+    if id == Lint::TautologicalOrIdenticalOp
+        || id == Lint::InvertedOrEmptyBounds
+        || id == Lint::LoopProgressDefect
+    {
+        Group::Correctness
+    } else if id == Lint::CheckedArithInLoanHazard
+        || id == Lint::ImpreciseFloatEquality
+        || id == Lint::SuspiciousOperatorPrecedence
+        || id == Lint::DeadHandlerOrIgnoredValue
+        || id == Lint::VacuousGhostOrTestContract
+    {
+        // L0602 belongs here per the diagnostic catalog's Group column.
+        Group::Suspicious
+    } else if id == Lint::OverbroadInoutProjection
+        || id == Lint::UnusedEffectCapability
+        || id == Lint::OverlyRestrictiveMode
+        || id == Lint::RedundantViewCopy
+        || id == Lint::UnusedPackageCapability
+    {
+        Group::Substructural
+    } else if id == Lint::DemoteAllocToRegion
+        || id == Lint::UnreservedLoopPush
+        || id == Lint::NeedlessIntermediateCollect
+        || id == Lint::OverownedViewParameter
+        || id == Lint::LargeCopyPassedByValue
+        || id == Lint::SuboptimalContainerOrMath
+    {
+        Group::Perf
+    } else if id == Lint::UseStdSugar
+        || id == Lint::UseCompileGraphSugar
+        || id == Lint::UseComprehensionOrTag
+    {
+        Group::Sugar
+    } else if id == Lint::FieldShorthand
+        || id == Lint::AlgebraicCanonicalization
+        || id == Lint::CollapsibleAndRedundantFlow
+        || id == Lint::ManualOptionResultCombinator
+        || id == Lint::ManualWireEndianShift
+    {
+        Group::Idiom
+    } else if id == Lint::MissedFipOpportunity {
+        Group::Pedantic
+    } else if id == Lint::RestrictedArithmeticOrAlloc {
+        Group::Restriction
+    } else {
+        Group::Count
+    }
+}
+
+fn legacy_available(id: u64) -> bool {
+    id == Lint::OverbroadInoutProjection
+        || id == Lint::UnusedEffectCapability
+        || id == Lint::FieldShorthand
+}
+
+// Whether the Stage 2 runner evaluates this lint. A default or configured
+// severity is independent of this, including when the severity is deny.
+pub fn lint_available(id: u64) -> bool {
+    legacy_available(id)
+        || id == Lint::OverlyRestrictiveMode
+        || id == Lint::RedundantViewCopy
+        || id == Lint::MissedFipOpportunity
+        || id == Lint::UnreservedLoopPush
+        || id == Lint::NeedlessIntermediateCollect
+        || id == Lint::OverownedViewParameter
+        || id == Lint::LargeCopyPassedByValue
+        || id == Lint::AlgebraicCanonicalization
+        || id == Lint::UnusedPackageCapability
+        || id == Lint::UseCompileGraphSugar
+        || id == Lint::UseComprehensionOrTag
+        || id == Lint::TautologicalOrIdenticalOp
+        || id == Lint::ImpreciseFloatEquality
+        || id == Lint::InvertedOrEmptyBounds
+        || id == Lint::SuspiciousOperatorPrecedence
+        || id == Lint::SuboptimalContainerOrMath
+        || id == Lint::CollapsibleAndRedundantFlow
+        || id == Lint::RestrictedArithmeticOrAlloc
+        || id == Lint::LoopProgressDefect
+        || id == Lint::DeadHandlerOrIgnoredValue
+        || id == Lint::ManualOptionResultCombinator
+        || id == Lint::VacuousGhostOrTestContract
+        || id == Lint::ManualWireEndianShift
+}
+
+pub fn lint_default(id: u64) -> u64 {
+    let group = lint_group(id);
+    if group == Group::Correctness {
+        Severity::Deny
+    } else if group == Group::Pedantic || group == Group::Restriction {
+        Severity::Allow
+    } else if group < Group::Count {
+        Severity::Warn
+    } else {
+        Severity::None
+    }
+}
+
+pub fn lint_id(in name: Str) -> u64 {
+    for id in 0..Lint::Count {
+        if same_str(in name, in lint_name(id)) {
+            return id;
+        }
+    }
+    Lint::Count
+}
+
+fn same_str(in a: Str, in b: Str) -> bool {
+    let x = a.as_bytes();
+    let y = b.as_bytes();
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if at(in x, i) != at(in y, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn manifest_lint(in t: Toml, e: TEnt, count: u64) -> u64 {
+    for id in 0..count {
+        if entry_is(in t, e, in lint_name(id)) {
+            return id;
+        }
+    }
+    count
+}
+
+fn entry_is(in t: Toml, e: TEnt, in name: Str) -> bool {
+    text_is(in t, widen_u64(e.kstart), widen_u64(e.klen), in name)
 }
 
 fn text_is(in t: Toml, start: u64, len: u64, in w: Str) -> bool {
@@ -1995,13 +2334,137 @@ fn get_key(in t: Toml, c: u32, in w: Str) -> u32 {
     NONE
 }
 
-const SEV_ALLOW: u64 = 1;
-const SEV_WARN: u64 = 2;
-const SEV_DENY: u64 = 3;
+fn mask_has(mask: u64, lint: u64) -> bool {
+    (mask & wrapping_shl_u64(1, wrapping_u32(lint))) != 0
+}
 
-// `Policy::from_validated_value`: writes the severity (0 for none) of each
-// lint to `levels[0..7]` and the configured mask to `levels[7]`.
-fn extract(in t: Toml, inout b: Budget, inout levels: ChunkSeq[u64]) eff [Fail[LintFail]] {
+fn mark(inout levels: ChunkSeq[u64], offset: u64, lint: u64) {
+    let mask = word(in levels.as_slice(), offset) | wrapping_shl_u64(1, wrapping_u32(lint));
+    levels.try_set(offset, mask);
+}
+
+fn read_severity(in t: Toml, e: TEnt) -> u64 eff [Fail[LintFail]] {
+    let v = node(in t, e.child);
+    if v.kind != N_STRING {
+        fail(P_SEVERITY_STRING);
+    }
+    let start = widen_u64(v.first);
+    let len = widen_u64(v.count);
+    for severity in Severity::Allow..inc(Severity::Deny) {
+        if text_is(in t, start, len, in severity_name(severity)) {
+            return severity;
+        }
+    }
+    fail(P_SEVERITY);
+    Severity::None
+}
+
+fn extract_groups(
+    in t: Toml,
+    entry: TEnt,
+    inout b: Budget,
+    inout groups: ChunkSeq[u64]
+) eff [Fail[LintFail]] {
+    let table = node(in t, entry.child);
+    if !is_table(table.kind) {
+        fail(P_GROUPS_SHAPE);
+    }
+    if widen_u64(table.count) > Group::Count {
+        fail(P_GROUP_COUNT);
+    }
+    let mut entries = ChunkSeq::new[u32]();
+    sorted_entries(in t, entry.child, inout entries);
+    for i in 0..entries.len() {
+        charge(inout b, 1);
+        let e = ent(in t, u32_at(in entries, i));
+        let severity = read_severity(in t, e);
+        let mut group: u64 = 0;
+        while group < Group::Count && !entry_is(in t, e, in group_name(group)) {
+            group = inc(group);
+        }
+        if group == Group::Count {
+            fail(P_UNKNOWN_GROUP);
+        }
+        groups.try_set(group, severity);
+    }
+}
+
+fn extract_rules(
+    in t: Toml,
+    table: u32,
+    hierarchical: bool,
+    count: u64,
+    inout b: Budget,
+    inout levels: ChunkSeq[u64]
+) eff [Fail[LintFail]] {
+    let value = node(in t, table);
+    if !is_table(value.kind) {
+        fail(P_VESPER_SHAPE);
+    }
+    let group_entry = if hierarchical {
+        get_key(in t, table, in GROUPS_KEY)
+    } else {
+        NONE
+    };
+    let extra = if group_entry == NONE { 0 } else { 1 };
+    if widen_u64(value.count) > wrapping_add(count, extra) {
+        fail(P_RULE_COUNT);
+    }
+    let mut rules = ChunkSeq::new[u32]();
+    sorted_entries(in t, table, inout rules);
+    let mut groups = ChunkSeq::new[u64]();
+    if hierarchical {
+        groups.resize(Group::Count, Severity::None);
+    }
+    for i in 0..rules.len() {
+        charge(inout b, 1);
+        let entry = u32_at(in rules, i);
+        let e = ent(in t, entry);
+        if entry == group_entry {
+            extract_groups(in t, e, inout b, inout groups);
+        } else {
+            let severity = read_severity(in t, e);
+            if widen_u64(e.klen) > KEY_BYTES_LIMIT {
+                fail(P_POLICY_KEY);
+            }
+            let lint = manifest_lint(in t, e, count);
+            if lint == count {
+                fail(P_UNKNOWN_RULE);
+            }
+            let available = if hierarchical {
+                lint_available(lint)
+            } else {
+                legacy_available(lint)
+            };
+            if !available && severity == Severity::Deny {
+                fail(P_UNAVAILABLE_DENY);
+            }
+            levels.try_set(lint, severity);
+            mark(inout levels, count, lint);
+        }
+    }
+    if hierarchical {
+        let explicit = word(in levels.as_slice(), count);
+        levels.try_set(inc(count), explicit);
+        for lint in 0..count {
+            if !mask_has(explicit, lint) {
+                let severity = word(in groups.as_slice(), lint_group(lint));
+                if severity != Severity::None {
+                    levels.try_set(lint, severity);
+                    mark(inout levels, count, lint);
+                }
+            }
+        }
+    }
+}
+
+fn extract(
+    in t: Toml,
+    hierarchical: bool,
+    count: u64,
+    inout b: Budget,
+    inout levels: ChunkSeq[u64]
+) eff [Fail[LintFail]] {
     let lints = get_key(in t, 0, in "lints");
     if lints == NONE {
         return;
@@ -2016,54 +2479,8 @@ fn extract(in t: Toml, inout b: Budget, inout levels: ChunkSeq[u64]) eff [Fail[L
         charge(inout b, 1);
         let se = ent(in t, u32_at(in sections, i));
         let value = node(in t, se.child);
-        if text_is(in t, widen_u64(se.kstart), widen_u64(se.klen), in "vesper") {
-            if !is_table(value.kind) {
-                fail(P_VESPER_SHAPE);
-            }
-            if widen_u64(value.count) > LINT_COUNT {
-                fail(P_RULE_COUNT);
-            }
-            let mut rules = ChunkSeq::new[u32]();
-            sorted_entries(in t, se.child, inout rules);
-            for r in 0..rules.len() {
-                charge(inout b, 1);
-                let re = ent(in t, u32_at(in rules, r));
-                let v = node(in t, re.child);
-                if v.kind != N_STRING {
-                    fail(P_SEVERITY_STRING);
-                }
-                let vs = widen_u64(v.first);
-                let vl = widen_u64(v.count);
-                let sev = if text_is(in t, vs, vl, in "allow") {
-                    SEV_ALLOW
-                } else if text_is(in t, vs, vl, in "warn") {
-                    SEV_WARN
-                } else if text_is(in t, vs, vl, in "deny") {
-                    SEV_DENY
-                } else {
-                    fail(P_SEVERITY);
-                    0
-                };
-                // `Policy::insert` (keys of one table are distinct, so no
-                // rule is configured twice).
-                if widen_u64(re.klen) > 128 {
-                    fail(P_POLICY_KEY);
-                }
-                let lint = lint_name(in t, re);
-                if lint == LINT_COUNT {
-                    fail(P_UNKNOWN_RULE);
-                }
-                if lint >= FIRST_UNAVAILABLE_LINT
-                    && lint != LINT_FIELD_SHORTHAND
-                    && sev == SEV_DENY
-                {
-                    fail(P_UNAVAILABLE_DENY);
-                }
-                levels.try_set(lint, sev);
-                let mask = word(in levels.as_slice(), LINT_COUNT)
-                    | wrapping_shl_u64(1, wrapping_u32(lint));
-                levels.try_set(LINT_COUNT, mask);
-            }
+        if entry_is(in t, se, in "vesper") {
+            extract_rules(in t, se.child, hierarchical, count, inout b, inout levels);
         } else if text_is(in t, widen_u64(se.kstart), widen_u64(se.klen), in "plugins") {
             if !is_table(value.kind) {
                 fail(P_PLUGINS_SHAPE);
@@ -2077,9 +2494,7 @@ fn extract(in t: Toml, inout b: Budget, inout levels: ChunkSeq[u64]) eff [Fail[L
     }
 }
 
-// `Policy::parse`. The result: the severities of the lints in
-// `LintName` order (0 none, 1 allow, 2 warn, 3 deny), the configured mask,
-// then the usage: decoded bytes, tokens, nodes and work.
+// Keep `policy_parse`'s original Rust result layout and rule set.
 pub fn parse_policy(
     in source: Str,
     bytes: u64,
@@ -2089,6 +2504,81 @@ pub fn parse_policy(
     work: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let lim = Limits { bytes: bytes, depth: depth, tokens: tokens, nodes: nodes, work: work };
+    parse_with_limits(in source, in lim, false)
+}
+
+/// Resolved manifest severity for each catalog rule, then the configured and
+/// explicit-rule masks, then the input usage (excluding the source length).
+pub fn parse_hierarchical_policy(
+    in source: Str,
+    bytes: u64,
+    depth: u64,
+    tokens: u64,
+    nodes: u64,
+    work: u64
+) -> ChunkSeq[u64] eff [Fail[LintFail]] {
+    let lim = Limits { bytes: bytes, depth: depth, tokens: tokens, nodes: nodes, work: work };
+    parse_with_limits(in source, in lim, true)
+}
+
+pub fn read_hierarchical_policy(in source: Str) -> ChunkSeq[u64] eff [Fail[LintFail]] {
+    parse_hierarchical_policy(in source, HARD_BYTES, HARD_DEPTH, HARD_TOKENS, HARD_NODES, HARD_WORK)
+}
+
+pub fn lint_severity(in levels: Slice[u64], lint: u64) -> u64 {
+    if lint < Lint::Count {
+        word(in levels, lint)
+    } else {
+        Severity::None
+    }
+}
+
+/// True for explicit rules and for rules covered by a configured group.
+pub fn lint_configured(in levels: Slice[u64], lint: u64) -> bool {
+    lint < Lint::Count && mask_has(word(in levels, Lint::Count), lint)
+}
+
+pub fn lint_explicit(in levels: Slice[u64], lint: u64) -> bool {
+    lint < Lint::Count && mask_has(word(in levels, inc(Lint::Count)), lint)
+}
+
+pub fn policy_usage_offset() -> u64 {
+    inc(inc(Lint::Count))
+}
+
+pub fn severity_allow() -> u64 {
+    Severity::Allow
+}
+pub fn severity_warn() -> u64 {
+    Severity::Warn
+}
+pub fn severity_deny() -> u64 {
+    Severity::Deny
+}
+
+// The LintFail record's layout is also used by the frozen native boundary.
+pub fn policy_failure_code(error: LintFail) -> u64 {
+    error.code
+}
+
+pub fn policy_failure_message(error: LintFail) -> Str {
+    policy_error_message(policy_failure_code(error))
+}
+
+pub fn severity_name(severity: u64) -> Str {
+    match severity {
+        Severity::Allow => "allow",
+        Severity::Warn => "warn",
+        Severity::Deny => "deny",
+        _ => ""
+    }
+}
+
+fn parse_with_limits(
+    in source: Str,
+    in lim: Limits,
+    hierarchical: bool
+) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     validate_limits(in lim);
     let mut b = Budget { lim: lim, work: 0, nodes: 0, value_bytes: 0 };
     let s = source.as_bytes();
@@ -2102,16 +2592,30 @@ pub fn parse_policy(
         pos: 0
     };
     parse_toml(in s, inout t);
-    if marker_first(in t) {
+    if !hierarchical && marker_first(in t) {
         fail(P_UNSUPPORTED);
     }
     validate_tree(in t, inout b);
-    let mut levels = ChunkSeq::with_capacity[u64](LINT_POLICY_WORDS);
-    levels.resize(wrapping_add(LINT_COUNT, 1), 0);
-    levels.try_set(0, SEV_WARN);
-    levels.try_set(1, SEV_WARN);
-    levels.try_set(LINT_FIELD_SHORTHAND, SEV_WARN);
-    extract(in t, inout b, inout levels);
+    let count = if hierarchical {
+        Lint::Count
+    } else {
+        LEGACY_LINT_COUNT
+    };
+    let usage = if hierarchical {
+        policy_usage_offset()
+    } else {
+        inc(count)
+    };
+    let mut levels = ChunkSeq::with_capacity[u64](wrapping_add(usage, Usage::Words));
+    levels.resize(usage, Severity::None);
+    for lint in 0..count {
+        if hierarchical {
+            levels.try_set(lint, lint_default(lint));
+        } else if legacy_available(lint) {
+            levels.try_set(lint, Severity::Warn);
+        }
+    }
+    extract(in t, hierarchical, count, inout b, inout levels);
     levels.push(b.value_bytes);
     levels.push(ntokens);
     levels.push(b.nodes);

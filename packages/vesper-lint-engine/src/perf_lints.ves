@@ -1,0 +1,734 @@
+// Checked, diagnostic-only subsets of the §19.7 performance rules.
+use @vesper/ast::{
+    Ast, AdtNode, ArgNode, ExprNode, FnNode, StmtNode, expr_at, list_at, list_len, lit_at, none,
+    pat_at, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, LIT_INT
+};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/front::{Tokens};
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, PoolKind, Tag};
+use @vesper-std/arena::{idx_from_raw};
+use self::idioms::{IdiomFinding, push_children};
+
+pub const UNRESERVED_PUSH: u64 = 611;
+pub const INTERMEDIATE_COLLECT: u64 = 612;
+pub const OVEROWNED_VIEW: u64 = 613;
+pub const LARGE_COPY: u64 = 614;
+const SEQUENCE_VIEW: u8 = 1;
+const STMT_LET: u8 = 1;
+const STMT_EXPR: u8 = 2;
+const PAT_BIND: u8 = 2;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const CONSTRUCTOR_AND_LOOP: u64 = 2;
+const READ_PATH: u64 = 1;
+const READ_PASS: u64 = 2;
+const READ_PROJECTIONS: u64 = 3;
+const BIND_KIND: u64 = 1;
+const BIND_SLOT: u64 = 4;
+const SEQ_ARG_COUNT: u64 = 1;
+const RECEIVER_PASS: u64 = 2;
+const RECEIVER_VALUE: u64 = 3;
+const RECEIVER_ROOT: u64 = 4;
+const RECEIVER_PATH: u64 = 5;
+const NO_INST: u64 = 18446744073709551615;
+const NATIVE_WORD_BYTES: u64 = 8;
+const LARGE_COPY_BYTES: u64 = 16;
+const MAX_TYPE_DEPTH: u64 = 16;
+const MAX_TYPE_VISITS: u64 = 256;
+const DOT_BYTE: u8 = 46;
+const BUILTIN_NEW: Str = "New";
+const BUILTIN_PUSH: Str = "Push";
+const BUILTIN_LEN: Str = "Len";
+
+pub fn perf_rule(code: u64) -> bool {
+    code == UNRESERVED_PUSH
+        || code == INTERMEDIATE_COLLECT
+        || code == OVEROWNED_VIEW
+        || code == LARGE_COPY
+}
+
+pub fn perf_message(item: IdiomFinding) -> Str {
+    if item.code == UNRESERVED_PUSH {
+        "sequence grows in a bounded loop; consider reserving with with_capacity"
+    } else if item.code == INTERMEDIATE_COLLECT {
+        "temporary sequence is used only for its length; consider counting without collecting"
+    } else if item.code == OVEROWNED_VIEW {
+        if item.variant == SEQUENCE_VIEW {
+            "parameter only uses shared slice operations; consider accepting Slice instead of ChunkSeq"
+        } else {
+            "parameter only uses shared text operations; consider accepting Str instead of String"
+        }
+    } else {
+        "copy aggregate larger than two native words is passed to a sink parameter; consider lending it instead"
+    }
+}
+
+fn finding(code: u64, fi: u64, start: u64, end: u64, variant: u8) -> IdiomFinding {
+    IdiomFinding { code: code, function_index: fi, start: start, end: end, variant: variant }
+}
+
+fn operand(in world: LintWorld, row: InstRow, offset: u64) -> u64 {
+    world.l.program.op(wrapping_add(row.a, offset))
+}
+
+fn builtin(in world: LintWorld, row: InstRow, in label: Str) -> bool {
+    if row.op != Op::Seq {
+        return false;
+    }
+    let p = world.l.program.pool_row(operand(in world, row, 0));
+    (p.kind == PoolKind::MakeSeq || p.kind == PoolKind::Seq)
+        && world.l.ctx.names.spells(p.label, in label.as_bytes())
+}
+
+fn same_span(row: InstRow, e: ExprNode) -> bool {
+    e.start < e.end && row.s0 == widen_u64(e.start) && row.s1 == widen_u64(e.end)
+}
+
+fn whole_read(in world: LintWorld, row: InstRow, root: u64, pass: u8) -> bool {
+    row.op == Op::Read
+        && operand(in world, row, 0) == root
+        && operand(in world, row, READ_PASS) == widen_u64(pass)
+        && operand(in world, row, READ_PROJECTIONS) == 0
+        && world.l.program.path(operand(in world, row, READ_PATH)).n == 0
+}
+
+fn whole_receiver(in world: LintWorld, row: InstRow, root: u64, pass: u8) -> bool {
+    row.op == Op::Seq
+        && operand(in world, row, SEQ_ARG_COUNT) != 0
+        && operand(in world, row, RECEIVER_PASS) == widen_u64(pass)
+        && operand(in world, row, RECEIVER_ROOT) == wrapping_add(root, 1)
+        && world.l.program.path(operand(in world, row, RECEIVER_PATH)).n == 0
+}
+
+struct BodyFacts {
+    insts: ChunkSeq[InstRow],
+    defs: ChunkSeq[u64],
+    // Number of IR uses of each SSA value, including terminators.
+    uses: ChunkSeq[u64],
+    lifted: bool
+}
+
+fn count_use(inout uses: ChunkSeq[u64], value: u64) {
+    if value < uses.len() {
+        let n = uses.try_get(value).unwrap_or(0);
+        let _ = uses.try_set(value, wrapping_add(n, 1));
+    }
+}
+
+fn body_facts(in world: LintWorld, row: FnRow) -> BodyFacts {
+    let mut f = BodyFacts {
+        insts: ChunkSeq::new[InstRow](),
+        defs: ChunkSeq::new[u64](),
+        uses: ChunkSeq::new[u64](),
+        lifted: false
+    };
+    for b in 0..row.bc {
+        let block = world.l.program.block(wrapping_add(row.b0, b));
+        for j in 0..block.ic {
+            let inst = world.l.program.inst(wrapping_add(block.i0, j));
+            let dest = widen_u64(inst.dest);
+            if dest >= f.defs.len() {
+                f.defs.resize(wrapping_add(dest, 1), NO_INST);
+            }
+            let _ = f.defs.try_set(dest, f.insts.len());
+            f.insts.push(inst);
+            f.lifted = f.lifted || inst.op == Op::Handle || inst.op == Op::Closure;
+        }
+    }
+    f.uses.resize(f.defs.len(), 0);
+    for b in 0..row.bc {
+        let block = world.l.program.block(wrapping_add(row.b0, b));
+        for at in block.ta..wrapping_add(block.ta, block.tn) {
+            if world.l.program.tag(at) == Tag::Value {
+                count_use(inout f.uses, world.l.program.op(at));
+            }
+        }
+    }
+    for i in 0..f.insts.len() {
+        if let Option::Some(inst) = f.insts.try_get(i) {
+            for at in inst.a..wrapping_add(inst.a, inst.n) {
+                if world.l.program.tag(at) == Tag::Value {
+                    count_use(inout f.uses, world.l.program.op(at));
+                }
+            }
+        }
+    }
+    f
+}
+
+fn checked_receiver(
+    in world: LintWorld,
+    in body: BodyFacts,
+    row: InstRow,
+    root: u64,
+    pass: u8,
+    ty: u32
+) -> bool {
+    if !whole_receiver(in world, row, root, pass) {
+        return false;
+    }
+    let value = operand(in world, row, RECEIVER_VALUE);
+    let at = body.defs.try_get(value).unwrap_or(NO_INST);
+    if let Option::Some(read) = body.insts.try_get(at) {
+        read.ty == ty
+            && whole_read(in world, read, root, pass)
+            && body.uses.try_get(value).unwrap_or(0) == 1
+    } else {
+        false
+    }
+}
+
+fn statement(in ast: Ast, block: ExprNode, i: u64) -> StmtNode {
+    ast.stmts.get_or(
+        idx_from_raw[StmtNode](list_at(in ast, block.a, i)),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn only_expression(in ast: Ast, block: ExprNode) -> ExprNode {
+    if block.kind == EX_BLOCK {
+        let n = list_len(in ast, block.a);
+        if n == 0 {
+            return expr_at(in ast, block.b);
+        }
+        if n == 1 && block.b == none() {
+            let stmt = statement(in ast, block, 0);
+            if stmt.kind == STMT_EXPR {
+                return expr_at(in ast, stmt.value);
+            }
+        }
+    }
+    expr_at(in ast, none())
+}
+
+fn range_is_bounded(in ast: Ast, iter: ExprNode) -> bool {
+    if iter.kind != EX_RANGE {
+        return false;
+    }
+    let low = expr_at(in ast, iter.a);
+    let high = expr_at(in ast, iter.b);
+    if low.kind != EX_LITERAL || high.kind != EX_LITERAL {
+        return false;
+    }
+    let l = lit_at(in ast, low.a);
+    let h = lit_at(in ast, high.a);
+    l.kind == LIT_INT
+        && h.kind == LIT_INT
+        && !l.neg
+        && !h.neg
+        && l.hi == 0
+        && h.hi == 0
+        && h.bits >= l.bits
+        && (h.bits > l.bits || iter.c != 0)
+        && !(iter.c != 0 && wrapping_sub(h.bits, l.bits) == NO_INST)
+}
+
+fn is_chunk(in world: LintWorld, ty: u32) -> bool {
+    let t = world.l.ctx.types.node(ty);
+    t.kind == TyKind::Named && t.name == world.l.ctx.world.k.chunk_seq && t.n == 1
+}
+
+// Lexical identity comes from Bind's fresh Place IR slot and its SSA input,
+// never from the name written on the receiver.
+fn constructor(in world: LintWorld, in body: BodyFacts, init: ExprNode) -> Option[(u64, u32)] {
+    let mut new_at = NO_INST;
+    for i in 0..body.insts.len() {
+        if let Option::Some(inst) = body.insts.try_get(i) {
+            if same_span(inst, init)
+                && builtin(in world, inst, in BUILTIN_NEW)
+                && operand(in world, inst, SEQ_ARG_COUNT) == 0
+                && is_chunk(in world, inst.ty)
+            {
+                if new_at != NO_INST {
+                    return Option::None;
+                }
+                new_at = i;
+            }
+        }
+    }
+    let new_value = body.insts.try_get(new_at)?;
+    for i in 0..body.insts.len() {
+        if let Option::Some(inst) = body.insts.try_get(i) {
+            if inst.op == Op::Bind
+                && same_span(inst, init)
+                && operand(in world, inst, BIND_KIND) == Pat::Bind
+                && operand(in world, inst, 0) == widen_u64(new_value.dest)
+                && body.uses.try_get(widen_u64(new_value.dest)).unwrap_or(0) == 1
+            {
+                return Option::Some((operand(in world, inst, BIND_SLOT), new_value.ty));
+            }
+        }
+    }
+    Option::None
+}
+
+fn writes_root(in world: LintWorld, inst: InstRow, root: u64) -> bool {
+    if inst.op != Op::Write {
+        return false;
+    }
+    let target = wrapping_u32(operand(in world, inst, 0));
+    let root_sym = wrapping_u32(root);
+    if target == root_sym {
+        return true;
+    }
+    let root_len = world.l.ctx.names.size(root_sym);
+    if world.l.ctx.names.size(target) <= root_len {
+        return false;
+    }
+    if world.l.ctx.names.byte(target, root_len) != DOT_BYTE {
+        return false;
+    }
+    for i in 0..root_len {
+        if world.l.ctx.names.byte(target, i) != world.l.ctx.names.byte(root_sym, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_write_to(in world: LintWorld, in body: BodyFacts, root: u64) -> bool {
+    for i in 0..body.insts.len() {
+        if let Option::Some(inst) = body.insts.try_get(i) {
+            if writes_root(in world, inst, root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_wire_declaration(in ast: Ast) -> bool {
+    for i in 0..ast.adts.len() {
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            if adt.wire {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scalar_copy_bytes(in world: LintWorld, ty: u32) -> u64 {
+    let t = world.l.ctx.types.node(ty);
+    let k = world.l.ctx.world.k;
+    if t.kind != TyKind::Named || t.n != 0 || !k.is_scalar(t.name) || t.name == k.never {
+        0
+    } else if k.is_wide(t.name) {
+        LARGE_COPY_BYTES
+    } else {
+        NATIVE_WORD_BYTES
+    }
+}
+
+// A finite, monomorphic copy product in the native word layout. Do not
+// infer sizes for enums, special representations, generic ADTs, or views.
+fn copy_product_bytes(in world: LintWorld, ty: u32, depth: u64, inout fuel: u64) -> u64 {
+    if depth >= MAX_TYPE_DEPTH || fuel == 0 {
+        return 0;
+    }
+    fuel = wrapping_sub(fuel, 1);
+    let t = world.l.ctx.types.node(ty);
+    let mut bytes: u64 = 0;
+    if t.kind == TyKind::Tuple {
+        for i in 0..widen_u64(t.n) {
+            let part = copy_product_bytes(
+                in world,
+                world.l.ctx.types.arg(ty, i),
+                wrapping_add(depth, 1),
+                inout fuel
+            );
+            if part == 0 {
+                return 0;
+            }
+            bytes = wrapping_add(bytes, part);
+        }
+    } else {
+        let scalar = scalar_copy_bytes(in world, ty);
+        if scalar != 0 {
+            return scalar;
+        }
+        if t.kind != TyKind::Named || t.n != 0 {
+            return 0;
+        }
+        let index = world.l.ctx.world.lookup(t.name);
+        if index == none() {
+            return 0;
+        }
+        let adt = world.l.ctx.world.adt(index);
+        if adt.mode != TyMode::Copy || adt.is_enum || adt.tile != 0 || adt.gn != 0 || adt.vn != 1 {
+            return 0;
+        }
+        let variant = world.l.ctx.world.variant(widen_u64(adt.va));
+        for i in 0..widen_u64(variant.fc) {
+            let field = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), i));
+            if field.modality != 0 && field.modality != wrapping_add(TyMode::Copy, 1) {
+                return 0;
+            }
+            let part = copy_product_bytes(in world, field.ty, wrapping_add(depth, 1), inout fuel);
+            if part == 0 {
+                return 0;
+            }
+            bytes = wrapping_add(bytes, part);
+        }
+    }
+    if bytes == 0 { NATIVE_WORD_BYTES } else { bytes }
+}
+
+fn view_operation(in world: LintWorld, row: InstRow, chunk: bool) -> bool {
+    if chunk {
+        builtin(in world, row, in BUILTIN_LEN)
+            || builtin(in world, row, in "Get")
+            || builtin(in world, row, in "TryGet")
+            || builtin(in world, row, in "Last")
+            || builtin(in world, row, in "SubSlice")
+    } else {
+        builtin(in world, row, in "Str(Len)")
+            || builtin(in world, row, in "Str(ByteAt)")
+            || builtin(in world, row, in "Str(TryByteAt)")
+            || builtin(in world, row, in "Str(AsBytes)")
+            || builtin(in world, row, in "Str(AsStr)")
+    }
+}
+
+fn view_only(in world: LintWorld, in body: BodyFacts, root: u64, ty: u32, chunk: bool) -> bool {
+    if body.lifted {
+        return false;
+    }
+    let mut reads: u64 = 0;
+    let mut approved: u64 = 0;
+    for i in 0..body.insts.len() {
+        if let Option::Some(inst) = body.insts.try_get(i) {
+            if writes_root(in world, inst, root) {
+                return false;
+            }
+            if inst.op == Op::Read && operand(in world, inst, 0) == root {
+                if !whole_read(in world, inst, root, TyPass::In) {
+                    return false;
+                }
+                reads = wrapping_add(reads, 1);
+            } else if view_operation(in world, inst, chunk)
+                && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
+            {
+                approved = wrapping_add(approved, 1);
+            }
+        }
+    }
+    reads > 0 && reads == approved
+}
+
+fn private_free(in ast: Ast, f: FnNode, in world: LintWorld, sym: u32) -> bool {
+    let source_name = lint_name_bytes(in ast, f.name);
+    if world.l.ctx.names.lookup(in source_name.as_slice()) != sym {
+        return false;
+    }
+    for i in 0..ast.m_public.len() {
+        if ast.m_public.try_get(i).unwrap_or(none()) == f.name {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_block(
+    in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    block: ExprNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if block.kind != EX_BLOCK {
+        return;
+    }
+    let count = list_len(in ast, block.a);
+    if count < CONSTRUCTOR_AND_LOOP {
+        return;
+    }
+    let mut k: u64 = 0;
+    while wrapping_add(k, 1) < count {
+        let initial = statement(in ast, block, k);
+        let loop_stmt = statement(in ast, block, wrapping_add(k, 1));
+        k = wrapping_add(k, 1);
+        let init = expr_at(in ast, initial.value);
+        let rep = expr_at(in ast, loop_stmt.value);
+        if initial.kind != STMT_LET
+            || !initial.mutable
+            || pat_at(in ast, initial.pat).kind != PAT_BIND
+            || init.kind != EX_CALL
+            || loop_stmt.kind != STMT_EXPR
+            || rep.kind != EX_FOR
+        {
+            continue;
+        }
+        let iter = expr_at(in ast, rep.b);
+        let direct = only_expression(in ast, expr_at(in ast, rep.c));
+        let push = if direct.kind == EX_IF && direct.c == none() {
+            only_expression(in ast, expr_at(in ast, direct.b))
+        } else {
+            direct
+        };
+        if push.kind != EX_CALL {
+            continue;
+        }
+        let (root, ty) = match constructor(in world, in body, init) {
+            Option::Some(pair) => pair,
+            Option::None => continue,
+        };
+        if has_write_to(in world, in body, root) {
+            continue;
+        }
+        let tail = if wrapping_add(k, 1) == count && block.b != none() {
+            expr_at(in ast, block.b)
+        } else {
+            expr_at(in ast, none())
+        };
+        let mut pushes: u64 = 0;
+        let mut lengths: u64 = 0;
+        let mut reads: u64 = 0;
+        for i in 0..body.insts.len() {
+            if let Option::Some(inst) = body.insts.try_get(i) {
+                if inst.op == Op::Read && operand(in world, inst, 0) == root {
+                    reads = wrapping_add(reads, 1);
+                }
+                if same_span(inst, push)
+                    && builtin(in world, inst, in BUILTIN_PUSH)
+                    && checked_receiver(in world, in body, inst, root, TyPass::Inout, ty)
+                {
+                    pushes = wrapping_add(pushes, 1);
+                } else if tail.kind == EX_CALL
+                    && same_span(inst, tail)
+                    && builtin(in world, inst, in BUILTIN_LEN)
+                    && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
+                {
+                    lengths = wrapping_add(lengths, 1);
+                }
+            }
+        }
+        if pushes != 1 {
+            continue;
+        }
+        // For a collect-to-length, all actual accesses to the builder must be
+        // the single push and length. Copy scalars have no element-drop costs.
+        // A literal range and a literal projection avoid recommending that
+        // the user elide arbitrary computation or side effects in the projection.
+        let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, push.c, 0)));
+        let copy_element = scalar_copy_bytes(in world, world.l.ctx.types.arg(ty, 0)) != 0;
+        if !body.lifted
+            && lengths == 1
+            && reads == wrapping_add(pushes, lengths)
+            && range_is_bounded(in ast, iter)
+            && copy_element
+        {
+            if let Option::Some(value) = arg {
+                if list_len(in ast, push.c) == 1 && expr_at(in ast, value.expr).kind == EX_LITERAL {
+                    found.push(finding(
+                        INTERMEDIATE_COLLECT,
+                        fi,
+                        widen_u64(init.start),
+                        widen_u64(tail.end),
+                        0
+                    ));
+                    continue;
+                }
+            }
+        }
+        // Only the unconditional, direct push shape gives exactly one push per
+        // iteration. This is advice, not an edit that changes allocation timing.
+        if direct.kind == EX_CALL && range_is_bounded(in ast, iter) {
+            found.push(finding(UNRESERVED_PUSH, fi, widen_u64(init.start), widen_u64(init.end), 0));
+        }
+    }
+}
+
+fn scan_blocks(
+    in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    root_expr: u32,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let mut visited = ChunkSeq::new[bool]();
+    visited.resize(ast.exprs.len(), false);
+    let mut stack = ChunkSeq::new[u32]();
+    stack.push(root_expr);
+    loop {
+        let id = match stack.pop() {
+            Option::Some(id) => id,
+            Option::None => break,
+        };
+        if id == none() {
+            continue;
+        }
+        let at = widen_u64(id);
+        if visited.try_get(at).unwrap_or(true) {
+            continue;
+        }
+        let _ = visited.try_set(at, true);
+        let e = expr_at(in ast, id);
+        if e.kind == EX_BLOCK {
+            scan_block(in ast, in world, in body, e, fi, inout found);
+        }
+        push_children(in ast, e, inout stack);
+    }
+}
+
+pub fn perf_findings(
+    in ast: Ast,
+    in world: LintWorld,
+    in _tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts
+) -> ChunkSeq[IdiomFinding] {
+    let mut found = ChunkSeq::new[IdiomFinding]();
+    if facts.declined != 0 {
+        return found;
+    }
+    let has_wire = has_wire_declaration(in ast);
+    for fi in 0..sorted.len() {
+        let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+        if f.body == none() || f.start >= f.end || widen_u64(f.end) > bytes.len() {
+            continue;
+        }
+        let start = facts.name_starts.try_get(fi).unwrap_or(0);
+        let end = wrapping_add(start, facts.name_lens.try_get(fi).unwrap_or(0));
+        if end <= start || end > facts.blob.len() {
+            continue;
+        }
+        let sym = world.l.ctx.names.lookup(in facts.blob[start..end]);
+        let ai = world.l.ast.fn_index(sym);
+        if ai == NO_INST {
+            continue;
+        }
+        let sig = world.l.ast.function(ai);
+        if sig.generic_count != 0 {
+            continue;
+        }
+        for i in 0..world.l.program.fn_count() {
+            let row = world.l.program.function(i);
+            if row.name != sym {
+                continue;
+            }
+            let body = body_facts(in world, row);
+            scan_blocks(in ast, in world, in body, f.body, fi, inout found);
+            let private = private_free(in ast, f, in world, sym);
+            for j in 0..sig.param_count {
+                let p = world.l.ast.param(wrapping_add(sig.param_start, j));
+                if p.s0 < widen_u64(f.start)
+                    || p.s0 >= p.s1
+                    || p.s1 > widen_u64(f.end)
+                    || p.proj_count != 0
+                {
+                    continue;
+                }
+                if p.pass == TyPass::Sink && !has_wire {
+                    let mut fuel = MAX_TYPE_VISITS;
+                    let size = copy_product_bytes(in world, p.ty, 0, inout fuel);
+                    if size > LARGE_COPY_BYTES {
+                        found.push(finding(LARGE_COPY, fi, p.s0, p.s1, 0));
+                    }
+                } else if private && p.pass == TyPass::In {
+                    let chunk = is_chunk(in world, p.ty);
+                    let t = world.l.ctx.types.node(p.ty);
+                    let string = t.kind == TyKind::Named
+                        && t.n == 0
+                        && t.name == world.l.ctx.world.k.string;
+                    if (chunk || string)
+                        && view_only(in world, in body, widen_u64(p.name), p.ty, chunk)
+                    {
+                        found.push(finding(
+                            OVEROWNED_VIEW,
+                            fi,
+                            p.s0,
+                            p.s1,
+                            if chunk { SEQUENCE_VIEW } else { 0 }
+                        ));
+                    }
+                }
+            }
+            break;
+        }
+    }
+    found
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use @vesper/check-lower-input::{lint_facts, lint_sorted_functions, lint_world_of};
+    use @vesper/front::diag::{diags_new};
+    use @vesper/front::lex::{lex_raw};
+
+    fn finds_only(in source: Str, code: u64, expected: u64) -> bool {
+        let lowered = lower_source(in source);
+        let mut status = 0;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout status) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let facts = lint_facts(in lowered.ast, inout world);
+        if facts.declined != 0 {
+            return false;
+        }
+        let sorted = lint_sorted_functions(in lowered.ast);
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let findings = perf_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts
+        );
+        if findings.len() != expected {
+            return false;
+        }
+        for i in 0..findings.len() {
+            if let Option::Some(item) = findings.try_get(i) {
+                if item.code != code
+                    || !perf_rule(item.code)
+                    || item.function_index >= sorted.len()
+                    || item.start >= item.end
+                    || item.end > source.as_bytes().len()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_perf_loop_push() -> bool {
+        finds_only(
+            in "fn build(ok: bool) -> ChunkSeq[i64] { if ok { let _tag = 1; let mut xs = ChunkSeq::new[i64](); for i in 2..=5 { xs.push(i); } xs } else { ChunkSeq::new[i64]() } }\nfn reserved() -> ChunkSeq[i64] { let mut xs = ChunkSeq::with_capacity[i64](8); for i in 0..8 { xs.push(i); } xs }\nfn variable(n: i64) -> ChunkSeq[i64] { let mut xs = ChunkSeq::new[i64](); for i in 0..n { xs.push(i); } xs }\nfn shadow() -> ChunkSeq[i64] { let mut xs = ChunkSeq::new[i64](); for mut xs in 0..3 { let _ = xs; } xs }",
+            UNRESERVED_PUSH,
+            1
+        )
+    }
+
+    fn test_perf_collect_length() -> bool {
+        finds_only(
+            in "fn size() -> u64 { let mut xs = ChunkSeq::new[i64](); for i in 0..8 { if i != 2 { xs.push(1); } } xs.len() }\nfn owned() -> ChunkSeq[i64] { let mut xs = ChunkSeq::new[i64](); for i in 0..8 { if i != 2 { xs.push(1); } } xs }\nfn reuses() -> u64 { let mut xs = ChunkSeq::new[i64](); for i in 0..8 { if i != 2 { xs.push(1); } } let _ = xs.len(); xs.len() }",
+            INTERMEDIATE_COLLECT,
+            1
+        )
+    }
+
+    fn test_perf_views() -> bool {
+        finds_only(
+            in "fn text(in s: String) -> Option[u8] { s.try_byte_at(0) }\nfn seq_sum(in xs: ChunkSeq[u8]) -> u64 { let mut acc: u64 = 0; for b in xs { acc = wrapping_add(acc, widen_u64(b)); } acc }\npub fn exported(in s: String) -> u64 { s.len() }\nfn unused(in s: String) {}\nfn calls_owner(in s: String) -> Option[u8] { text(in s) }\nfn mutates(inout xs: ChunkSeq[u8]) { xs.push(1); }\ncopy struct Custom { value: u64 }\nimpl Custom { fn len(in self) -> u64 { self.value } }\nfn custom(in x: Custom) -> u64 { x.len() }",
+            OVEROWNED_VIEW,
+            2
+        )
+    }
+
+    fn test_perf_owned_copy_size() -> bool {
+        finds_only(
+            in "copy struct Big { x: u64, y: u64, z: u64 }\ncopy struct Pair { x: u64, y: u64 }\naffine struct NotCopy { x: u64, y: u64, z: u64 }\nfn owned(sink x: Big) -> u64 { x.x }\nfn tup(sink x: (u64, u64, u64)) -> u64 { x.0 }\nfn lent(in x: Big) -> u64 { x.x }\nfn defaulted(x: Big) -> u64 { x.x }\nfn small(sink x: Pair) -> u64 { x.x }\nfn wide(sink x: u128) -> u128 { x }\nfn affine_arg(sink x: NotCopy) -> u64 { x.x }",
+            LARGE_COPY,
+            2
+        )
+    }
+}

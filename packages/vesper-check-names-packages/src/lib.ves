@@ -713,9 +713,77 @@ pub fn resolve_sugar_imports_bytes(in input: Slice[u8]) -> ChunkSeq[ResolvedSuga
     decode_bytes(inout loader, in input);
     collect_all_bytes(inout loader, in input);
     reexports(inout loader);
+    sugar_imports(inout loader)
+}
+
+// An importable export and the authored declaration it denotes. Module IDs
+// are indices in the loader's input, not names guessed from filenames.
+pub struct SugarExport {
+    pub module: u32,
+    pub name: String,
+    pub definition_module: u32,
+    pub definition_name: String,
+}
+
+pub struct SugarHorizon {
+    pub imports: ChunkSeq[ResolvedSugarImport],
+    pub exports: ChunkSeq[SugarExport],
+}
+
+fn sugar_export(in loader: St, exposed: u64, definition: u64) -> SugarExport {
+    let mut name = String::new();
+    push_sym(in loader, lo(exposed), inout name);
+    let mut definition_name = String::new();
+    push_sym(in loader, lo(definition), inout definition_name);
+    SugarExport {
+        module: hi(exposed),
+        name: name,
+        definition_module: hi(definition),
+        definition_name: definition_name,
+    }
+}
+
+// The same scope as normal sugar expansion, plus public declarations and
+// resolved re-exports. The loader applies the caller's dependency horizon
+// to the *exporting* module, so a direct package can expose a transitive
+// declaration without making that transitive package importable by name.
+pub fn assembly_sugar_horizon(inout assembly: Assembly, caller: u32) -> SugarHorizon {
+    let imports = sugar_imports_for(inout assembly.loader, caller);
+    let mut exports = ChunkSeq::new[SugarExport]();
+    for i in 0..assembly.loader.sugar_mod.len() {
+        let module = at32(in assembly.loader.sugar_mod, i);
+        if module != caller && at8(in assembly.loader.sugar_public, i) != 0 {
+            let key = pair(module, at32(in assembly.loader.sugar_name, i));
+            exports.push(sink sugar_export(in assembly.loader, key, key));
+        }
+    }
+    for i in 0..assembly.loader.reexport_key.len() {
+        match assembly.loader.reexport_key.entry_at(i) {
+            Option::Some((exposed, definition)) => {
+                if hi(exposed) != caller
+                    && !assembly.loader.item_kind.contains_key(exposed)
+                    && assembly.loader.reexport_kind.get(exposed) == Option::Some(kind_sugar())
+                {
+                    exports.push(sink sugar_export(in assembly.loader, exposed, definition));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    SugarHorizon { imports: imports, exports: exports }
+}
+
+fn sugar_imports(inout loader: St) -> ChunkSeq[ResolvedSugarImport] {
+    sugar_imports_for(inout loader, none())
+}
+
+fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImport] {
     let mut resolved = ChunkSeq::new[ResolvedSugarImport]();
     let mut shown = String::new();
     for module in 0..loader.mod_pkg.len() {
+        if caller != none() && n32(module) != caller {
+            continue;
+        }
         let use_first = w(at32(in loader.mod_use_first, module));
         let use_count = w(at32(in loader.mod_use_len, module));
         for use_index in 0..use_count {

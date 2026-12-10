@@ -1,30 +1,45 @@
-// `vesper lint` of one source file in the Rust-free vesper (#6616): the
-// source is checked and lowered in Vesper (@vesper/check-lower-input's
-// lint facts), @vesper/lint analyzes the facts, and the report is printed
-// as src/lint_commands.rs prints it, in text or as JSON.
-//
-// What the engine covers: a file with no `Loom.toml` above it, the default
-// policy, no `--fix`, and a module `lint_surface_ok` admits. Its findings
-// are the analysis's (L0101, L0102 with the effect row's tokens) and the
-// field shorthand lint's (L0104). Every other case is `declined`: the caller
-// refuses it as an engine the Rust compiler still owns.
-use @vesper/ast::lower::{lower_source};
+// `vesper lint` of one source file in the Rust-free vesper (#6616, #6905):
+// source is preflighted, optionally sugar-expanded, checked and lowered in
+// Vesper, analyzed by @vesper/lint, @vesper/sugar::reverse, and self::idioms,
+// governed by hierarchical Loom.toml + scoped attribute policy, and
+// transactionally fixed via @vesper/lint::apply_edits + full recheck.
+use @vesper/ast::lower::{lower_source, lower_surface_source_limits};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
-use @vesper/ast::{none};
+use @vesper/ast::{Ast, none};
 use @vesper/check-lower-input::{
     LintFacts, lint_body_start, lint_effect_count, lint_effect_json, lint_facts, lint_fn_node,
-    lint_opaque_text, lint_param_name, lint_shorthand_candidates, lint_sorted_functions,
-    lint_world_of, post_checks_from_source
+    lint_name_bytes, lint_opaque_text, lint_param_name, lint_shorthand_candidates,
+    lint_sorted_functions, lint_world_of, post_checks_from_source
 };
+use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
     k_block_comment, k_colon, k_comma, k_comment, k_eff, k_eof, k_l_brace, k_l_bracket, k_l_paren,
     k_r_brace, k_r_bracket, k_r_paren, k_whitespace
 };
-use @vesper/front::lex::{lex_raw};
-use @vesper/lint::{LintFail, analyze};
+use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
+use @vesper/lint::{LintFail, analyze, apply_edits};
+use @vesper/lint::policy::{
+    lint_available, lint_code, lint_code_number, lint_configured, lint_count, lint_explicit,
+    lint_name, lint_severity, policy_error_message, policy_failure_code, policy_usage_offset,
+    read_hierarchical_policy, severity_name
+};
+use @vesper/sugar::driver::{Imports, PackageSugarCandidate, expand_module, imports_none};
+use @vesper/sugar::reverse::{
+    DEFAULT_REVERSE_WORK, ReverseSugarMatch, reverse_matches, reverse_matches_with_imports
+};
+use self::idioms::{
+    BOOLEAN_IF, IdiomFinding, idiom_boolean_replacement, idiom_findings, idiom_message,
+    syntax_idiom_findings
+};
+use self::authority::{UNUSED_AUTHORITY, audit_authority};
+use self::comprehension::{COMPREHENSION, comprehension_findings, comprehension_message};
+use self::flow_lints::{flow_findings, flow_message, flow_rule};
+use self::perf_lints::{perf_findings, perf_message, perf_rule};
+use self::substructural_lints::{substructural_findings, substructural_message, substructural_rule};
 use self::preflight::{preflight_admits};
+use self::scoped::{effective_level, read_scopes};
 pub use self::errors::{Refusal, invalid_report, lint_refusal};
 
 // `Limits::default()` of crates/vesper-lint/src/lib.rs.
@@ -39,14 +54,77 @@ const MAX_SOURCE_BYTES: u64 = 262144;
 // first code that names an `Opaque` action.
 const OPAQUE_BASE: u64 = 16;
 
+// `expand_module` mapping stride: (expanded start/end, original start/end, copied).
+const MAP_WORDS: u64 = 5;
+const MAP_EXP_START: u64 = 0;
+const MAP_EXP_END: u64 = 1;
+const MAP_ORIG_START: u64 = 2;
+const MAP_ORIG_END: u64 = 3;
+const MAP_COPIED: u64 = 4;
+
+// Report rule tags.
+const CODE_OVERBROAD: u64 = 0;
+const CODE_UNUSED_EFFECT: u64 = 1;
+const CODE_SHORTHAND: u64 = 2;
+const CODE_CATALOG_BASE: u64 = 3;
+
+const LEVEL_ALLOW: u64 = 1;
+const LEVEL_DENY: u64 = 3;
+
+const CODE_NUMBER_OVERBROAD: u64 = 101;
+const CODE_NUMBER_UNUSED_EFFECT: u64 = 102;
+const CODE_NUMBER_SHORTHAND: u64 = 104;
+const CODE_NUMBER_STD_SUGAR: u64 = 501;
+const CODE_NUMBER_SUGAR: u64 = 502;
+
+// The analysis's rule number of an unused effect (port.rs).
+const RULE_UNUSED_EFFECT: u64 = 1;
+// Where a finding's `detail` members start in the pretty JSON.
+const DETAIL_KEY_INDENT: u64 = 8;
+const WORD_BYTES: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const NONE: u64 = 18446744073709551615;
+const CANDIDATE_WORDS: u64 = 6;
+const EDIT_APPLY_FAILURE_STALE: u64 = 16;
+const EDIT_APPLY_FAILURE_CANDIDATE: u64 = 18;
+const FN_SPAN_WORDS: u64 = 2;
+const FN_NAME_WORDS: u64 = 2;
+const EDIT_WORDS: u64 = 6;
+
 // What one run answers: the standard output text, or a decline.
 pub struct LintRun {
-    declined: bool,
-    stdout: ChunkSeq[u8],
+    pub declined: bool,
+    pub stdout: ChunkSeq[u8],
+    pub denied: bool,
+    pub candidate: ChunkSeq[u8],
+    pub error: String,
 }
 
 fn declined_run() -> LintRun {
-    LintRun { declined: true, stdout: ChunkSeq::new[u8]() }
+    LintRun {
+        declined: true,
+        stdout: ChunkSeq::new[u8](),
+        denied: false,
+        candidate: ChunkSeq::new[u8](),
+        error: String::new()
+    }
+}
+
+fn failed_run(in message: Str) -> LintRun {
+    LintRun {
+        declined: false,
+        stdout: ChunkSeq::new[u8](),
+        denied: false,
+        candidate: ChunkSeq::new[u8](),
+        error: str_to_string(in message)
+    }
+}
+
+fn str_to_string(in s: Str) -> String {
+    match String::from_utf8(in s.as_bytes()) {
+        Option::Some(t) => t,
+        Option::None => String::new(),
+    }
 }
 
 // Whether the checker finds no diagnostic in `text` (bpf.ves).
@@ -69,9 +147,6 @@ fn word(in w: ChunkSeq[u64], i: u64) -> u64 {
     w.try_get(i).unwrap_or(0)
 }
 
-// A field shorthand finding: the span, the function and the field.
-// (The names are ranges of a separate byte blob, so the finding is copy.)
-// The bytes `from..to` of `src` appended to `dst`.
 fn extend_range(inout dst: ChunkSeq[u8], in src: Slice[u8], from: u64, to: u64) {
     dst.extend(in src[from..to]);
 }
@@ -89,19 +164,15 @@ fn no_shorthand() -> Shorthand {
     Shorthand { start: 0, end: 0, function_at: 0, function_len: 0, field_at: 0, field_len: 0 }
 }
 
-// `field_shorthand_span` of src/tooling/lint.rs: the span of `field: field`
-// when the three tokens `field`, `:`, `field` are the only non-whitespace
-// tokens there, or `NONE`.
 fn shorthand_span(
     in source: Slice[u8],
-    in t: @vesper/front::Tokens,
+    in t: Tokens,
     in names: Slice[u8],
     field_at: u64,
     field_len: u64,
     value_start: u64,
     value_end: u64
 ) -> u64 {
-    // The first token starting at or after the value.
     let n = t.kind.len();
     let mut i: u64 = 0;
     for k in 0..n {
@@ -125,7 +196,6 @@ fn shorthand_span(
     ) {
         return NONE;
     }
-    // The two previous non-whitespace tokens.
     let mut colon = NONE;
     let mut key = NONE;
     let mut back = i;
@@ -162,9 +232,7 @@ fn shorthand_span(
     key_start
 }
 
-const NONE: u64 = 18446744073709551615;
-
-fn token_end(in t: @vesper/front::Tokens, i: u64) -> u64 {
+fn token_end(in t: Tokens, i: u64) -> u64 {
     @vesper/front::lex::token_end(in t, i)
 }
 
@@ -188,12 +256,10 @@ fn put_number(inout o: ChunkSeq[u8], n: u64) {
     push_decimal(inout o, n);
 }
 
-// A string as `serde_json` writes it.
 fn put_json_string(inout o: ChunkSeq[u8], in text: Slice[u8]) {
     put_json_range(inout o, in text, 0, text.len());
 }
 
-// The bytes `from..to` of `text` as a JSON string.
 fn put_json_range(inout o: ChunkSeq[u8], in text: Slice[u8], from: u64, to: u64) {
     o.push(34);
     for i in from..to {
@@ -231,7 +297,6 @@ fn hex_digit(nibble: u8) -> u8 {
     }
 }
 
-// The text a skip reason names, into `o`.
 fn skip_reason_text(reason: u64) -> Str {
     if reason == 0 {
         "unresolved direct callee"
@@ -262,431 +327,101 @@ fn put_reason(inout o: ChunkSeq[u8], reason: u64, in facts: LintFacts) {
 }
 
 // The default policy's rules (`Policy::default().rules()`), as JSON.
-const POLICY_JSON: Str = "  \"policy\": {\n    \"provenance\": {\n      \"kind\": \"default\"\n    },\n    \"rules\": [\n      {\n        \"lint\": \"overbroad_inout_projection\",\n        \"severity\": \"warn\",\n        \"configured\": false,\n        \"available\": true\n      },\n      {\n        \"lint\": \"unused_effect_capability\",\n        \"severity\": \"warn\",\n        \"configured\": false,\n        \"available\": true\n      },\n      {\n        \"lint\": \"field_shorthand\",\n        \"severity\": \"warn\",\n        \"configured\": false,\n        \"available\": true\n      }\n    ],\n    \"unavailable\": [],\n    \"plugin_packs_supported\": false,\n    \"usage\": {\n      \"input_bytes\": null,\n      \"decoded_bytes\": 0,\n      \"tokens\": 0,\n      \"nodes\": 0,\n      \"work\": 0\n    }\n  },\n";
 
-// Lints the UTF-8 source `bytes` of a file, printing as `json` says. A
-// decline leaves the source to the Rust compiler.
-pub fn lint_source(in bytes: Slice[u8], json: bool) -> LintRun {
-    if bytes.len() > MAX_SOURCE_BYTES {
-        return declined_run();
-    }
-    let text = match String::from_utf8(in bytes) {
-        Option::Some(t) => t,
-        Option::None => return declined_run(),
-    };
-    if !preflight_admits(in bytes) {
-        return declined_run();
-    }
-    let lowered = lower_source(in text.as_str());
-    if lowered.p.d.code.len() != 0 || !has_no_diagnostics(in text.as_str()) {
-        return declined_run();
-    }
-    let mut code: u64 = 1;
-    let mut world = match lint_world_of(in text.as_str(), in lowered.ast, inout code) {
-        Option::Some(w) => w,
-        Option::None => return declined_run(),
-    };
-    let facts = lint_facts(in lowered.ast, inout world);
-    if facts.declined != 0 {
-        return declined_run();
-    }
-    let blob_text = match String::from_utf8(in facts.blob.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return declined_run(),
-    };
-    let mut failed = false;
-    let result = handle Fail[LintFail] in {
-        analyze(
-            in facts.words.as_slice(),
-            in blob_text.as_str(),
-            MAX_FUNCTIONS,
-            MAX_ACTIONS,
-            MAX_WORK,
-            MAX_CALL_DEPTH
-        )
-    } with {
-        return v => v,
-        raise(_e, _) => ChunkSeq::new[u64](),
-    };
-    if result.len() < 2 {
-        return declined_run();
-    }
-    let work = word(in result, 0);
-    let findings = word(in result, 1);
-    let mut tokens_diags = diags_new();
-    let tokens = lex_raw(in bytes, inout tokens_diags);
-    let sorted = lint_sorted_functions(in lowered.ast);
-    // The findings, in the order the report lists them; their texts are
-    // ranges of `strings`.
-    let mut items: ChunkSeq[Found] = ChunkSeq::new[Found]();
-    let mut strings: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut at: u64 = 2;
-    for _k in 0..findings {
-        let rule = word(in result, at);
-        let fi = word(in result, wrapping_add(at, 1));
-        let mut start = word(in result, wrapping_add(at, 2));
-        let mut end = word(in result, wrapping_add(at, 3));
-        at = wrapping_add(at, 4);
-        let node = lint_fn_node(in lowered.ast, sorted.try_get(fi).unwrap_or(none()));
-        let name_start = facts.name_starts.try_get(fi).unwrap_or(0);
-        let name_len = facts.name_lens.try_get(fi).unwrap_or(0);
-        let fn_at = strings.len();
-        extend_range(
-            inout strings,
-            in facts.blob.as_slice(),
-            name_start,
-            wrapping_add(name_start, name_len)
-        );
-        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut fixable = false;
-        let mut code: u64 = CODE_OVERBROAD;
-        if rule == RULE_UNUSED_EFFECT {
-            code = CODE_UNUSED_EFFECT;
-            let index = word(in result, at);
-            at = wrapping_add(at, 1);
-            let count = lint_effect_count(in lowered.ast, node);
-            let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            if count == NONE
-                || !effect_entries(
-                    in tokens,
-                    widen_u64(node.start),
-                    lint_body_start(in lowered.ast, node),
-                    count,
-                    inout spans
-                )
-            {
-                return declined_run();
-            }
-            start = word(in spans, wrapping_mul(index, 2));
-            end = word(in spans, wrapping_add(wrapping_mul(index, 2), 1));
-            let effect = lint_effect_json(in lowered.ast, node, index, DETAIL_KEY_INDENT);
-            if effect.len() == 0 {
-                return declined_run();
-            }
-            put(
-                inout detail,
-                in "{\n        \"kind\": \"unused_effect_capability\",\n        \"effect\": "
-            );
-            detail.extend(in effect.as_slice());
-            put(inout detail, in ",\n        \"effect_index\": ");
-            push_decimal(inout detail, index);
-            put(inout detail, in "\n      }");
-            fixable = true;
-        } else {
-            code = CODE_OVERBROAD;
-            let parameter = word(in result, at);
-            let base = facts.action_base.try_get(fi).unwrap_or(0);
-            at = wrapping_add(at, 1);
-            let name = lint_param_name(in lowered.ast, node, parameter);
-            put(
-                inout detail,
-                in "{\n        \"kind\": \"overbroad_inout_projection\",\n        \"parameter\": "
-            );
-            put_json_string(inout detail, in name.as_slice());
-            put(inout detail, in ",\n        \"mutable_paths\": ");
-            let mutable = word(in result, at);
-            if !put_paths(inout detail, in facts, in result, at, base) {
-                return declined_run();
-            }
-            at = wrapping_add(wrapping_add(at, 1), mutable);
-            put(inout detail, in ",\n        \"read_paths\": ");
-            let reads = word(in result, at);
-            if !put_paths(inout detail, in facts, in result, at, base) {
-                return declined_run();
-            }
-            at = wrapping_add(wrapping_add(at, 1), reads);
-            put(inout detail, in "\n      }");
-        }
-        let message_len = word(in result, at);
-        let message_at = strings.len();
-        for i in 0..message_len {
-            let packed = word(in result, wrapping_add(wrapping_add(at, 1), i / WORD_BYTES));
-            strings.push(byte_of(packed, i % WORD_BYTES));
-        }
-        at = wrapping_add(
-            wrapping_add(at, 1),
-            wrapping_add(message_len, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES
-        );
-        let detail_at = strings.len();
-        strings.extend(in detail.as_slice());
-        items.push(Found {
-            code: code,
-            start: start,
-            end: end,
-            function_at: fn_at,
-            function_len: name_len,
-            message_at: message_at,
-            message_len: message_len,
-            detail_at: detail_at,
-            detail_len: detail.len(),
-            fixable: fixable
-        });
-    }
-    let skipped_at = at;
-    let skipped = word(in result, skipped_at);
-    // The field shorthand findings, by span.
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let candidates = lint_shorthand_candidates(inout world, inout names);
-    if candidates.len() != 0 && word(in candidates, 0) == NONE {
-        return declined_run();
-    }
-    let mut found: ChunkSeq[Shorthand] = ChunkSeq::new[Shorthand]();
-    // The function and field names of the shorthand findings.
-    let mut shorthand_strings: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let rows = candidates.len() / CANDIDATE_WORDS;
-    for r in 0..rows {
-        let base = wrapping_mul(r, CANDIDATE_WORDS);
-        let fstart = word(in candidates, wrapping_add(base, 2));
-        let flen = word(in candidates, wrapping_add(base, 3));
-        let span_start = shorthand_span(
-            in bytes,
-            in tokens,
-            in names.as_slice(),
-            fstart,
-            flen,
-            word(in candidates, wrapping_add(base, 4)),
-            word(in candidates, wrapping_add(base, 5))
-        );
-        if span_start == NONE {
-            continue;
-        }
-        let span_end = word(in candidates, wrapping_add(base, 5));
-        let nstart = word(in candidates, base);
-        let nlen = word(in candidates, wrapping_add(base, 1));
-        let mut exists = false;
-        for k in 0..found.len() {
-            let other = found.try_get(k).unwrap_or(no_shorthand());
-            if other.start == span_start && other.end == span_end {
-                exists = true;
-            }
-        }
-        if exists {
-            continue;
-        }
-        let function_at = shorthand_strings.len();
-        extend_range(
-            inout shorthand_strings,
-            in names.as_slice(),
-            nstart,
-            wrapping_add(nstart, nlen)
-        );
-        let field_at = shorthand_strings.len();
-        extend_range(
-            inout shorthand_strings,
-            in names.as_slice(),
-            fstart,
-            wrapping_add(fstart, flen)
-        );
-        found.push(Shorthand {
-            start: span_start,
-            end: span_end,
-            function_at: function_at,
-            function_len: nlen,
-            field_at: field_at,
-            field_len: flen
-        });
-    }
-    // Shorthand findings are ordered by span, after the analysis's.
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..found.len() {
-        order.push(i);
-    }
-    for x in 1..order.len() {
-        let mut y = x;
-        loop {
-            if y == 0 {
-                break;
-            }
-            let here = found.try_get(order.try_get(y).unwrap_or(0)).unwrap_or(no_shorthand());
-            let before = found
-                .try_get(order.try_get(wrapping_sub(y, 1)).unwrap_or(0))
-                .unwrap_or(no_shorthand());
-            if here.start < before.start || (here.start == before.start && here.end < before.end) {
-                let hv = order.try_get(y).unwrap_or(0);
-                let _ = order.try_set(y, order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
-                let _ = order.try_set(wrapping_sub(y, 1), hv);
-                y = wrapping_sub(y, 1);
-            } else {
-                break;
-            }
-        }
-    }
-    for x in 0..order.len() {
-        let s = found.try_get(order.try_get(x).unwrap_or(0)).unwrap_or(no_shorthand());
-        let function_at = strings.len();
-        extend_range(
-            inout strings,
-            in shorthand_strings.as_slice(),
-            s.function_at,
-            wrapping_add(s.function_at, s.function_len)
-        );
-        let message_at = strings.len();
-        put(inout strings, in "use field shorthand '");
-        extend_range(
-            inout strings,
-            in shorthand_strings.as_slice(),
-            s.field_at,
-            wrapping_add(s.field_at, s.field_len)
-        );
-        strings.push(39);
-        let message_len = wrapping_sub(strings.len(), message_at);
-        let detail_at = strings.len();
-        put(inout strings, in "{\n        \"kind\": \"field_shorthand\",\n        \"field\": ");
-        put_json_range(
-            inout strings,
-            in shorthand_strings.as_slice(),
-            s.field_at,
-            wrapping_add(s.field_at, s.field_len)
-        );
-        put(inout strings, in "\n      }");
-        items.push(Found {
-            code: CODE_SHORTHAND,
-            start: s.start,
-            end: s.end,
-            function_at: function_at,
-            function_len: s.function_len,
-            message_at: message_at,
-            message_len: message_len,
-            detail_at: detail_at,
-            detail_len: wrapping_sub(strings.len(), detail_at),
-            fixable: true
-        });
-    }
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let count = items.len();
-    if json {
-        put(
-            inout o,
-            in "{\n  \"schema_version\": 1,\n  \"status\": \"checked\",\n  \"diagnostics\": "
-        );
-        if count == 0 {
-            put(inout o, in "[],\n");
-        } else {
-            put(inout o, in "[\n");
-            for x in 0..count {
-                let s = items.try_get(x).unwrap_or(no_found());
-                put(inout o, in "    {\n      \"code\": ");
-                put_json_string(inout o, in code_text(s.code).as_bytes());
-                put(inout o, in ",\n      \"function\": ");
-                put_json_range(
-                    inout o,
-                    in strings.as_slice(),
-                    s.function_at,
-                    wrapping_add(s.function_at, s.function_len)
-                );
-                put(inout o, in ",\n      \"span\": {\n        \"start\": ");
-                put_number(inout o, s.start);
-                put(inout o, in ",\n        \"end\": ");
-                put_number(inout o, s.end);
-                put(inout o, in "\n      },\n      \"message\": ");
-                put_json_range(
-                    inout o,
-                    in strings.as_slice(),
-                    s.message_at,
-                    wrapping_add(s.message_at, s.message_len)
-                );
-                put(inout o, in ",\n      \"detail\": ");
-                extend_range(
-                    inout o,
-                    in strings.as_slice(),
-                    s.detail_at,
-                    wrapping_add(s.detail_at, s.detail_len)
-                );
-                if s.fixable {
-                    put(inout o, in ",\n      \"fixable\": true");
-                } else {
-                    put(inout o, in ",\n      \"fixable\": false");
-                }
-                put(inout o, in ",\n      \"severity\": \"warn\"\n    }");
-                if wrapping_add(x, 1) < count {
-                    o.push(44);
-                }
-                o.push(10);
-            }
-            put(inout o, in "  ],\n");
-        }
-        put(inout o, in "  \"skipped\": ");
-        if skipped == 0 {
-            put(inout o, in "[],\n");
-        } else {
-            put(inout o, in "[\n");
-            for x in 0..skipped {
-                let at = wrapping_add(wrapping_add(skipped_at, 1), wrapping_mul(x, 2));
-                put(inout o, in "    {\n      \"function\": ");
-                let fi = word(in result, at);
-                put_json_range(
-                    inout o,
-                    in facts.blob.as_slice(),
-                    facts.name_starts.try_get(fi).unwrap_or(0),
-                    wrapping_add(
-                        facts.name_starts.try_get(fi).unwrap_or(0),
-                        facts.name_lens.try_get(fi).unwrap_or(0)
-                    )
-                );
-                put(inout o, in ",\n      \"reason\": ");
-                let mut reason: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                put_reason(inout reason, word(in result, wrapping_add(at, 1)), in facts);
-                put_json_string(inout o, in reason.as_slice());
-                put(inout o, in "\n    }");
-                if wrapping_add(x, 1) < skipped {
-                    o.push(44);
-                }
-                o.push(10);
-            }
-            put(inout o, in "  ],\n");
-        }
-        put(
-            inout o,
-            in "  \"changed\": false,\n  \"applied_edits\": 0,\n  \"semver\": null,\n  \"work\": "
-        );
-        put_number(inout o, work);
-        put(inout o, in ",\n");
-        put(inout o, in POLICY_JSON);
-        put(
-            inout o,
-            in "  \"outcome\": {\n    \"remaining_denied\": 0,\n    \"remaining_warnings\": "
-        );
-        put_number(inout o, count);
-        put(
-            inout o,
-            in ",\n    \"suppressed\": 0,\n    \"excluded_generated_bodies\": 0,\n    \"unavailable_denied_rules\": []\n  }\n}\n"
-        );
-    } else {
-        for x in 0..count {
-            let s = items.try_get(x).unwrap_or(no_found());
-            put(inout o, in "Warn ");
-            put(inout o, in code_text(s.code));
-            o.push(32);
-            extend_range(
-                inout o,
-                in strings.as_slice(),
-                s.function_at,
-                wrapping_add(s.function_at, s.function_len)
-            );
-            o.push(58);
-            put_number(inout o, s.start);
-            put(inout o, in "..");
-            put_number(inout o, s.end);
-            put(inout o, in ": ");
-            extend_range(
-                inout o,
-                in strings.as_slice(),
-                s.message_at,
-                wrapping_add(s.message_at, s.message_len)
-            );
-            o.push(10);
-        }
-        put(inout o, in "lint: ");
-        put_number(inout o, count);
-        put(inout o, in " diagnostic(s), ");
-        put_number(inout o, skipped);
-        put(inout o, in " conservative skip(s), changed=false, remaining deny=0\n");
-    }
-    LintRun { declined: false, stdout: o }
+// Whether this particular invocation completed the requested rule. Even
+// when a narrow detector exists, report incomplete coverage for its broader
+// manuscript rule until the full analysis is implemented.
+fn invocation_available(in pass: PassResult, rule: u64) -> bool {
+    lint_available(rule)
+        && !pass.syntax_only
+        && pass.skips.len() == 0
+        && !has_rule(in pass.unavailable_denied, rule)
+        && !incomplete_rule(rule)
 }
 
-// A finding of the report: its rule, span, function, message and detail
-// (the last three are ranges of one byte blob).
+fn put_policy(
+    inout o: ChunkSeq[u8],
+    in levels: Slice[u64],
+    source_len: u64,
+    in pass: PassResult,
+    default_policy: bool
+) {
+    put(inout o, in "  \"policy\": {\n    \"provenance\": {\"kind\": ");
+    put_json_string(
+        inout o,
+        in (
+            if default_policy {
+                "default"
+            } else {
+                "configured"
+            }
+        ).as_bytes()
+    );
+    put(inout o, in "},\n    \"rules\": [");
+    for id in 0..lint_count() {
+        if id != 0 {
+            o.push(44);
+        }
+        put(inout o, in "\n      {\"lint\": ");
+        put_json_string(inout o, in lint_name(id).as_bytes());
+        put(inout o, in ", \"severity\": ");
+        put_json_string(inout o, in severity_name(lint_severity(in levels, id)).as_bytes());
+        put(inout o, in ", \"configured\": ");
+        put(
+            inout o,
+            in (
+                if lint_configured(in levels, id) {
+                    "true"
+                } else {
+                    "false"
+                }
+            )
+        );
+        put(inout o, in ", \"available\": ");
+        put(
+            inout o,
+            in (
+                if invocation_available(in pass, id) {
+                    "true"
+                } else {
+                    "false"
+                }
+            )
+        );
+        put(inout o, in "}");
+    }
+    put(inout o, in "\n    ],\n    \"unavailable\": [");
+    let mut first = true;
+    for id in 0..lint_count() {
+        if lint_configured(in levels, id) && !invocation_available(in pass, id) {
+            if !first {
+                o.push(44);
+            }
+            first = false;
+            put(inout o, in "{\"lint\": ");
+            put_json_string(inout o, in lint_name(id).as_bytes());
+            put(inout o, in ", \"severity\": ");
+            put_json_string(inout o, in severity_name(lint_severity(in levels, id)).as_bytes());
+            put(inout o, in ", \"configured\": true, \"available\": false}");
+        }
+    }
+    let usage = policy_usage_offset();
+    put(
+        inout o,
+        in "],\n    \"plugin_packs_supported\": false,\n    \"usage\": {\"input_bytes\": "
+    );
+    put_number(inout o, source_len);
+    put(inout o, in ", \"decoded_bytes\": ");
+    put_number(inout o, levels.try_get(usage).unwrap_or(0));
+    put(inout o, in ", \"tokens\": ");
+    put_number(inout o, levels.try_get(wrapping_add(usage, 1)).unwrap_or(0));
+    put(inout o, in ", \"nodes\": ");
+    put_number(inout o, levels.try_get(wrapping_add(usage, 2)).unwrap_or(0));
+    put(inout o, in ", \"work\": ");
+    put_number(inout o, levels.try_get(wrapping_add(usage, 3)).unwrap_or(0));
+    put(inout o, in "}\n  },\n");
+}
+
 copy struct Found {
     code: u64,
     start: u64,
@@ -698,7 +433,20 @@ copy struct Found {
     detail_at: u64,
     detail_len: u64,
     fixable: bool,
+    denied: bool,
+    edit_kind: u64,
+    fn_index: u64,
+    effect_index: u64,
+    edit_start: u64,
+    edit_end: u64,
+    rep_at: u64,
+    rep_len: u64,
+    has_edit: bool,
 }
+
+const EDIT_NONE: u64 = 0;
+const EDIT_EFFECT: u64 = 1;
+const EDIT_REPLACE: u64 = 2;
 
 fn no_found() -> Found {
     Found {
@@ -711,55 +459,64 @@ fn no_found() -> Found {
         message_len: 0,
         detail_at: 0,
         detail_len: 0,
-        fixable: false
+        fixable: false,
+        denied: false,
+        edit_kind: EDIT_NONE,
+        fn_index: 0,
+        effect_index: 0,
+        edit_start: 0,
+        edit_end: 0,
+        rep_at: 0,
+        rep_len: 0,
+        has_edit: false
     }
 }
 
-const CODE_OVERBROAD: u64 = 0;
-const CODE_UNUSED_EFFECT: u64 = 1;
-const CODE_SHORTHAND: u64 = 2;
-// The analysis's rule number of an unused effect (port.rs).
-const RULE_UNUSED_EFFECT: u64 = 1;
-// Where a finding's `detail` members start in the pretty JSON.
-const DETAIL_KEY_INDENT: u64 = 8;
-const WORD_BYTES: u64 = 8;
-const BYTE_MASK: u64 = 255;
-
-// Byte `k` (from the low end) of a word.
-fn byte_of(packed: u64, k: u64) -> u8 {
-    let shifted = if k == 0 {
-        packed
-    } else if k == 1 {
-        packed >> 8
-    } else if k == 2 {
-        packed >> 16
-    } else if k == 3 {
-        packed >> 24
-    } else if k == 4 {
-        packed >> 32
-    } else if k == 5 {
-        packed >> 40
-    } else if k == 6 {
-        packed >> 48
-    } else {
-        packed >> 56
-    };
-    wrapping_u8(shifted & BYTE_MASK)
+copy struct PlannedEdit {
+    finding: u64,
+    start: u64,
+    end: u64,
+    rep_at: u64,
+    rep_len: u64,
 }
 
-fn code_text(code: u64) -> Str {
-    if code == CODE_OVERBROAD {
-        "L0101"
-    } else if code == CODE_UNUSED_EFFECT {
-        "L0102"
-    } else {
-        "L0104"
-    }
+fn no_planned_edit() -> PlannedEdit {
+    PlannedEdit { finding: 0, start: 0, end: 0, rep_at: 0, rep_len: 0 }
 }
 
-// The paths of an overbroad-projection finding as a JSON array of arrays of
-// segment names (the key at `DETAIL_KEY_INDENT`): `result[at]` actions, each an
-// `Access` action whose path `facts` kept. False if one is not.
+copy struct SkipEntry {
+    function_at: u64,
+    function_len: u64,
+    reason_at: u64,
+    reason_len: u64,
+}
+
+fn no_skip() -> SkipEntry {
+    SkipEntry { function_at: 0, function_len: 0, reason_at: 0, reason_len: 0 }
+}
+
+struct PassResult {
+    declined: bool,
+    error: String,
+    items: ChunkSeq[Found],
+    strings: ChunkSeq[u8],
+    skips: ChunkSeq[SkipEntry],
+    skip_strings: ChunkSeq[u8],
+    reps: ChunkSeq[u8],
+    fn_spans: ChunkSeq[u64],
+    fn_body_starts: ChunkSeq[u64],
+    fn_names: ChunkSeq[u64],
+    fn_name_bytes: ChunkSeq[u8],
+    fn_effect_counts: ChunkSeq[u64],
+    exp_tokens: Tokens,
+    work: u64,
+    denied: u64,
+    suppressed: u64,
+    unavailable_denied: ChunkSeq[u64],
+    expanded: bool,
+    syntax_only: bool,
+}
+
 fn put_paths(
     inout o: ChunkSeq[u8],
     in facts: LintFacts,
@@ -811,18 +568,14 @@ fn put_paths(
     true
 }
 
-// The effect row of a function as `effect_row` of src/tooling/lint.rs maps
-// it to tokens: the span of each entry (start and end, in order) of the
-// `eff [..]` in the header `from..to`. False when the row does not map to
-// `expected` entries.
 fn effect_entries(
-    in t: @vesper/front::Tokens,
+    in t: Tokens,
     from: u64,
     to: u64,
     expected: u64,
     inout spans: ChunkSeq[u64]
 ) -> bool {
-    let mut header: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut header = ChunkSeq::new[u64]();
     for i in 0..t.kind.len() {
         let k = t.kind.try_get(i).unwrap_or(0);
         if k == k_whitespace() || k == k_comment() || k == k_block_comment() || k == k_eof() {
@@ -853,8 +606,7 @@ fn effect_entries(
     if position == NONE {
         return false;
     }
-    // The tokens of the row, up to its closing bracket.
-    let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut row = ChunkSeq::new[u64]();
     let mut closed = false;
     depth = 1;
     let mut j = wrapping_add(position, 2);
@@ -876,7 +628,6 @@ fn effect_entries(
     if !closed {
         return false;
     }
-    // Split at the commas outside brackets and parentheses.
     let mut entries: u64 = 0;
     let mut open = false;
     let mut first: u64 = 0;
@@ -890,7 +641,6 @@ fn effect_entries(
         } else if (k == k_r_bracket() || k == k_r_paren()) && depth > 0 {
             depth = wrapping_sub(depth, 1);
         } else if k == k_comma() && depth == 0 {
-            // An empty entry is not a mapping.
             if !open {
                 return false;
             }
@@ -914,5 +664,2024 @@ fn effect_entries(
     entries == expected
 }
 
-// Words of a shorthand candidate row.
-const CANDIDATE_WORDS: u64 = 6;
+fn empty_pass(declined: bool, sink error: String) -> PassResult {
+    let mut empty_diags = diags_new();
+    PassResult {
+        declined: declined,
+        error: error,
+        items: ChunkSeq::new[Found](),
+        strings: ChunkSeq::new[u8](),
+        skips: ChunkSeq::new[SkipEntry](),
+        skip_strings: ChunkSeq::new[u8](),
+        reps: ChunkSeq::new[u8](),
+        fn_spans: ChunkSeq::new[u64](),
+        fn_body_starts: ChunkSeq::new[u64](),
+        fn_names: ChunkSeq::new[u64](),
+        fn_name_bytes: ChunkSeq::new[u8](),
+        fn_effect_counts: ChunkSeq::new[u64](),
+        exp_tokens: lex_raw(in "".as_bytes(), inout empty_diags),
+        work: 0,
+        denied: 0,
+        suppressed: 0,
+        unavailable_denied: ChunkSeq::new[u64](),
+        expanded: false,
+        syntax_only: false
+    }
+}
+
+// The new catalog rules currently recognize conservative subsets. A runner
+// existing is not proof that every case in the rule has been examined.
+// Enforcement of an explicitly configured deny must therefore fail closed.
+fn incomplete_rule(rule: u64) -> bool {
+    let code = lint_code_number(rule);
+    code != CODE_NUMBER_OVERBROAD
+        && code != CODE_NUMBER_UNUSED_EFFECT
+        && code != CODE_NUMBER_SHORTHAND
+}
+
+fn has_rule(in rules: ChunkSeq[u64], rule: u64) -> bool {
+    for i in 0..rules.len() {
+        if rules.try_get(i) == Option::Some(rule) {
+            return true;
+        }
+    }
+    false
+}
+
+const SYNTAX_ONLY_REASON: Str = "lint: syntax-only analysis; typed rules were skipped";
+
+// A larger or package-dependent file can still be inspected without guessing
+// types. The bounded surface parser accepts imports and keeps sugar opaque.
+// Never take edits or claim a deny passed from this partial analysis.
+fn syntax_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(t) => t,
+        Option::None => return empty_pass(true, String::new()),
+    };
+    let lowered = lower_surface_source_limits(
+        in text.as_str(),
+        max_source_bytes(),
+        max_tokens(),
+        false
+    );
+    if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
+        return empty_pass(true, String::new());
+    }
+    let scopes = read_scopes(in bytes, in levels);
+    if scopes.error.as_bytes().len() != 0 {
+        return empty_pass(false, sink scopes.error);
+    }
+    let mut pass = empty_pass(false, String::new());
+    pass.syntax_only = true;
+    pass.skip_strings.extend(in SYNTAX_ONLY_REASON.as_bytes());
+    pass.skips.push(SkipEntry {
+        function_at: 0,
+        function_len: 0,
+        reason_at: 0,
+        reason_len: pass.skip_strings.len()
+    });
+    for rule in 0..lint_count() {
+        if lint_configured(in levels, rule) && lint_severity(in levels, rule) == LEVEL_DENY {
+            pass.unavailable_denied.push(rule);
+        }
+    }
+    for i in 0..scopes.entries.len() {
+        match scopes.entries.try_get(i) {
+            Option::Some(scope) => {
+                if scope.level == LEVEL_DENY && !has_rule(in pass.unavailable_denied, scope.lint) {
+                    pass.unavailable_denied.push(scope.lint);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let items = syntax_idiom_findings(in lowered.ast, in lowered.p.t, bytes.len());
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(item) => {
+                let rule = rule_for_number(item.code);
+                let level = effective_level(in scopes, in levels, rule, item.start, item.end);
+                if level <= LEVEL_ALLOW {
+                    pass.suppressed = wrapping_add(pass.suppressed, 1);
+                    continue;
+                }
+                let mut finding = no_found();
+                finding.code = wrapping_add(CODE_CATALOG_BASE, rule);
+                finding.start = item.start;
+                finding.end = item.end;
+                finding.denied = level == LEVEL_DENY;
+                if finding.denied {
+                    pass.denied = wrapping_add(pass.denied, 1);
+                }
+                let f = lint_fn_node(in lowered.ast, wrapping_u32(item.function_index));
+                let name = lint_name_bytes(in lowered.ast, f.name);
+                finding.function_at = pass.strings.len();
+                finding.function_len = name.len();
+                pass.strings.extend(in name.as_slice());
+                finding.message_at = pass.strings.len();
+                let message = idiom_message(item);
+                put(inout pass.strings, in message);
+                finding.message_len = message.as_bytes().len();
+                finding.detail_at = pass.strings.len();
+                put(inout pass.strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
+                put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
+                put(inout pass.strings, in "\n      }");
+                finding.detail_len = wrapping_sub(pass.strings.len(), finding.detail_at);
+                pass.items.push(finding);
+            },
+            Option::None => {},
+        }
+    }
+    pass
+}
+
+// The caller has checked the assembled package. The forward roundtrip here
+// uses the bindings from that same graph, not global keyword spellings.
+pub fn lint_prepare_package(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    in manifest: Slice[u8],
+    in checked: Ast
+) -> LintRun {
+    let ok: u64 = 0;
+    let (levels, error) = handle Fail[LintFail] in {
+        (read_hierarchical_policy(in config), ok)
+    } with {
+        raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
+    };
+    if levels.len() < lint_count() {
+        return failed_run(in policy_error_message(error));
+    }
+    let mut pass = analyze_pass(in bytes, in levels.as_slice());
+    if pass.declined {
+        pass = syntax_pass(in bytes, in levels.as_slice());
+    }
+    if pass.declined || pass.error.as_bytes().len() != 0 {
+        return lint_prepare(in bytes, json, in config, false);
+    }
+    // This path cannot replay changes against the assembled package. Keep
+    // standalone findings, but do not offer their edits as package fixes.
+    for i in 0..pass.items.len() {
+        match pass.items.try_get(i) {
+            Option::Some(item) => {
+                let mut advisory = item;
+                advisory.fixable = false;
+                advisory.has_edit = false;
+                let _ = pass.items.try_set(i, advisory);
+            },
+            Option::None => {},
+        }
+    }
+    let scopes = read_scopes(in bytes, in levels.as_slice());
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in bytes);
+    let matches = reverse_matches_with_imports(in source, in imports, DEFAULT_REVERSE_WORK);
+    for i in 0..matches.len() {
+        match matches.try_get(i) {
+            Option::Some(m) => {
+                let mut standard = false;
+                for j in 0..candidates.len() {
+                    match candidates.try_get(j) {
+                        Option::Some(c) => {
+                            if c.import_path.len() == 0
+                                && c.name.as_slice().eq(in m.name.as_slice())
+                            {
+                                standard = c.standard;
+                                break;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+                let rule = rule_for_number(
+                    if standard {
+                        CODE_NUMBER_STD_SUGAR
+                    } else {
+                        CODE_NUMBER_SUGAR
+                    }
+                );
+                let level = effective_level(in scopes, in levels.as_slice(), rule, m.start, m.end);
+                if level <= LEVEL_ALLOW {
+                    continue;
+                }
+                let code = wrapping_add(CODE_CATALOG_BASE, rule);
+                let mut already_reported = false;
+                for k in 0..pass.items.len() {
+                    match pass.items.try_get(k) {
+                        Option::Some(item) => {
+                            if item.code == code && item.start == m.start && item.end == m.end {
+                                already_reported = true;
+                                break;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+                if already_reported {
+                    continue;
+                }
+                let mut f = no_found();
+                f.code = code;
+                f.start = m.start;
+                f.end = m.end;
+                f.denied = level == LEVEL_DENY;
+                if f.denied {
+                    pass.denied = wrapping_add(pass.denied, 1);
+                }
+                f.message_at = pass.strings.len();
+                put(inout pass.strings, in "fold verbose syntax into sugar '");
+                pass.strings.extend(in m.name.as_slice());
+                put(inout pass.strings, in "'");
+                f.message_len = wrapping_sub(pass.strings.len(), f.message_at);
+                f.detail_at = pass.strings.len();
+                put(inout pass.strings, in "{\"kind\":\"catalog\",\"lint\":");
+                put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
+                put(inout pass.strings, in "}");
+                f.detail_len = wrapping_sub(pass.strings.len(), f.detail_at);
+                pass.items.push(f);
+            },
+            Option::None => {},
+        }
+    }
+    let authority = audit_authority(in manifest, in checked);
+    let authority_rule = rule_for_number(UNUSED_AUTHORITY);
+    if authority.complete {
+        let mut needs_check = ChunkSeq::new[u64]();
+        for i in 0..pass.unavailable_denied.len() {
+            let id = pass.unavailable_denied.try_get(i).unwrap_or(NONE);
+            if id != authority_rule {
+                needs_check.push(id);
+            }
+        }
+        pass.unavailable_denied = needs_check;
+        let level = lint_severity(in levels.as_slice(), authority_rule);
+        for i in 0..authority.unused.len() {
+            match authority.unused.try_get(i) {
+                Option::Some(name) => {
+                    if level <= LEVEL_ALLOW {
+                        pass.suppressed = wrapping_add(pass.suppressed, 1);
+                        continue;
+                    }
+                    let mut f = no_found();
+                    f.code = wrapping_add(CODE_CATALOG_BASE, authority_rule);
+                    f.denied = level == LEVEL_DENY;
+                    if f.denied {
+                        pass.denied = wrapping_add(pass.denied, 1);
+                    }
+                    f.message_at = pass.strings.len();
+                    put(inout pass.strings, in "unused capability in Loom.toml: ");
+                    pass.strings.extend(in name.as_slice());
+                    f.message_len = wrapping_sub(pass.strings.len(), f.message_at);
+                    f.detail_at = pass.strings.len();
+                    put(inout pass.strings, in "{\"kind\":\"catalog\",\"lint\":");
+                    put_json_string(inout pass.strings, in lint_name(authority_rule).as_bytes());
+                    put(inout pass.strings, in ",\"file\":\"Loom.toml\",\"capability\":");
+                    put_json_string(inout pass.strings, in name.as_slice());
+                    put(inout pass.strings, in "}");
+                    f.detail_len = wrapping_sub(pass.strings.len(), f.detail_at);
+                    pass.items.push(f);
+                },
+                Option::None => {},
+            }
+        }
+    }
+    let stdout = render_report(
+        in pass,
+        in pass,
+        in levels.as_slice(),
+        in config,
+        bytes.len(),
+        json,
+        false,
+        0
+    );
+    LintRun {
+        declined: false,
+        stdout,
+        denied: pass.denied != 0 || pass.unavailable_denied.len() != 0,
+        candidate: ChunkSeq::new[u8](),
+        error: String::new()
+    }
+}
+
+fn catalog_message(item: IdiomFinding) -> Str {
+    if substructural_rule(item.code) {
+        substructural_message(item)
+    } else if flow_rule(item.code) {
+        flow_message(item)
+    } else if perf_rule(item.code) {
+        perf_message(item)
+    } else if item.code == COMPREHENSION {
+        comprehension_message(item)
+    } else {
+        idiom_message(item)
+    }
+}
+
+fn rule_for_number(code: u64) -> u64 {
+    for id in 0..lint_count() {
+        if lint_code_number(id) == code {
+            return id;
+        }
+    }
+    lint_count()
+}
+
+fn rule_of_item(in item: Found) -> u64 {
+    if item.code >= CODE_CATALOG_BASE {
+        wrapping_sub(item.code, CODE_CATALOG_BASE)
+    } else if item.code == CODE_OVERBROAD {
+        rule_for_number(CODE_NUMBER_OVERBROAD)
+    } else if item.code == CODE_UNUSED_EFFECT {
+        rule_for_number(CODE_NUMBER_UNUSED_EFFECT)
+    } else {
+        rule_for_number(CODE_NUMBER_SHORTHAND)
+    }
+}
+
+fn byte_of(packed: u64, k: u64) -> u8 {
+    let shifted = if k == 0 {
+        packed
+    } else if k == 1 {
+        packed >> 8
+    } else if k == 2 {
+        packed >> 16
+    } else if k == 3 {
+        packed >> 24
+    } else if k == 4 {
+        packed >> 32
+    } else if k == 5 {
+        packed >> 40
+    } else if k == 6 {
+        packed >> 48
+    } else {
+        packed >> 56
+    };
+    wrapping_u8(shifted & BYTE_MASK)
+}
+
+fn code_text(code: u64) -> Str {
+    if code == CODE_OVERBROAD {
+        "L0101"
+    } else if code == CODE_UNUSED_EFFECT {
+        "L0102"
+    } else if code == CODE_SHORTHAND {
+        "L0104"
+    } else {
+        lint_code(wrapping_sub(code, CODE_CATALOG_BASE))
+    }
+}
+
+fn map_span(in mappings: Slice[u64], start: u64, end: u64) -> Option[(u64, u64)] {
+    if mappings.len() == 0 {
+        return Option::Some((start, end));
+    }
+    let rows = mappings.len() / MAP_WORDS;
+    for r in 0..rows {
+        let base = wrapping_mul(r, MAP_WORDS);
+        let es = mappings.try_get(wrapping_add(base, MAP_EXP_START)).unwrap_or(0);
+        let ee = mappings.try_get(wrapping_add(base, MAP_EXP_END)).unwrap_or(0);
+        let copied = mappings.try_get(wrapping_add(base, MAP_COPIED)).unwrap_or(0);
+        if copied != 0 && es <= start && end <= ee {
+            let os = mappings.try_get(wrapping_add(base, MAP_ORIG_START)).unwrap_or(0);
+            let oe = mappings.try_get(wrapping_add(base, MAP_ORIG_END)).unwrap_or(0);
+            let lo = wrapping_add(os, wrapping_sub(start, es));
+            let hi = wrapping_add(os, wrapping_sub(end, es));
+            if hi <= oe {
+                return Option::Some((lo, hi));
+            }
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> u64 {
+    let count = fn_spans.len() / FN_SPAN_WORDS;
+    let mut best = NONE;
+    let mut best_len = NONE;
+    for fi in 0..count {
+        let fs = fn_spans.try_get(wrapping_mul(fi, FN_SPAN_WORDS)).unwrap_or(0);
+        let fe = fn_spans.try_get(wrapping_add(wrapping_mul(fi, FN_SPAN_WORDS), 1)).unwrap_or(0);
+        if fs <= start && end <= fe {
+            let len = wrapping_sub(fe, fs);
+            if len < best_len {
+                best_len = len;
+                best = fi;
+            }
+        }
+    }
+    best
+}
+
+fn analyze_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return empty_pass(true, String::new());
+    }
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(t) => t,
+        Option::None => return empty_pass(true, String::new()),
+    };
+    if !preflight_admits(in bytes) {
+        return empty_pass(true, String::new());
+    }
+    let scopes = read_scopes(in bytes, in levels);
+    if scopes.error.as_bytes().len() != 0 {
+        return empty_pass(false, sink scopes.error);
+    }
+
+    let mut raw_seq = ChunkSeq::with_capacity[u8](bytes.len());
+    raw_seq.extend(in bytes);
+    let mut expanded = false;
+    let mut mappings = ChunkSeq::new[u64]();
+    let mut exp_bytes_seq = ChunkSeq::new[u8]();
+
+    let raw_lowered = lower_source(in text.as_str());
+    let mut lowered = raw_lowered;
+    let mut exp_text = text;
+
+    if lowered.p.d.code.len() != 0 || !has_no_diagnostics(in exp_text.as_str()) {
+        match expand_module(in raw_seq, in imports_none()) {
+            Result::Err(_) => return empty_pass(true, String::new()),
+            Result::Ok(out_mod) => {
+                if !preflight_admits(in out_mod.source.as_slice()) {
+                    return empty_pass(true, String::new());
+                }
+                let next_text = match String::from_utf8(in out_mod.source.as_slice()) {
+                    Option::Some(t) => t,
+                    Option::None => return empty_pass(true, String::new()),
+                };
+                let next_lowered = lower_source(in next_text.as_str());
+                if next_lowered.p.d.code.len() != 0 || !has_no_diagnostics(in next_text.as_str()) {
+                    return empty_pass(true, String::new());
+                }
+                expanded = true;
+                mappings = out_mod.mappings;
+                exp_bytes_seq = out_mod.source;
+                exp_text = next_text;
+                lowered = next_lowered;
+            },
+        }
+    }
+    if !expanded {
+        exp_bytes_seq = ChunkSeq::with_capacity[u8](bytes.len());
+        exp_bytes_seq.extend(in bytes);
+    }
+
+    let mut code: u64 = 1;
+    let mut world = match lint_world_of(in exp_text.as_str(), in lowered.ast, inout code) {
+        Option::Some(w) => w,
+        Option::None => return empty_pass(true, String::new()),
+    };
+    let facts = lint_facts(in lowered.ast, inout world);
+    if facts.declined != 0 {
+        return empty_pass(true, String::new());
+    }
+    let blob_text = match String::from_utf8(in facts.blob.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return empty_pass(true, String::new()),
+    };
+    let result = handle Fail[LintFail] in {
+        analyze(
+            in facts.words.as_slice(),
+            in blob_text.as_str(),
+            MAX_FUNCTIONS,
+            MAX_ACTIONS,
+            MAX_WORK,
+            MAX_CALL_DEPTH
+        )
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u64](),
+    };
+    if result.len() < 2 {
+        return empty_pass(true, String::new());
+    }
+    let work = word(in result, 0);
+    let findings = word(in result, 1);
+    let mut tokens_diags = diags_new();
+    let tokens = lex_raw(in exp_bytes_seq.as_slice(), inout tokens_diags);
+    let sorted = lint_sorted_functions(in lowered.ast);
+
+    let mut fn_spans = ChunkSeq::new[u64]();
+    let mut fn_body_starts = ChunkSeq::new[u64]();
+    let mut fn_names = ChunkSeq::new[u64]();
+    let mut fn_name_bytes = ChunkSeq::new[u8]();
+    let mut fn_effect_counts = ChunkSeq::new[u64]();
+    for fi in 0..sorted.len() {
+        let node = lint_fn_node(in lowered.ast, sorted.try_get(fi).unwrap_or(none()));
+        match map_span(in mappings.as_slice(), widen_u64(node.start), widen_u64(node.end)) {
+            Option::Some((os, oe)) => {
+                fn_spans.push(os);
+                fn_spans.push(oe);
+            },
+            Option::None => {
+                fn_spans.push(0);
+                fn_spans.push(0);
+            },
+        }
+        let ns = facts.name_starts.try_get(fi).unwrap_or(0);
+        let nl = facts.name_lens.try_get(fi).unwrap_or(0);
+        fn_names.push(fn_name_bytes.len());
+        fn_names.push(nl);
+        extend_range(inout fn_name_bytes, in facts.blob.as_slice(), ns, wrapping_add(ns, nl));
+        fn_body_starts.push(lint_body_start(in lowered.ast, node));
+        fn_effect_counts.push(lint_effect_count(in lowered.ast, node));
+    }
+
+    let mut items = ChunkSeq::new[Found]();
+    let mut strings = ChunkSeq::new[u8]();
+    let mut reps = ChunkSeq::new[u8]();
+    let mut at: u64 = 2;
+
+    for _k in 0..findings {
+        let rule = word(in result, at);
+        let fi = word(in result, wrapping_add(at, 1));
+        let mut start = word(in result, wrapping_add(at, 2));
+        let mut end = word(in result, wrapping_add(at, 3));
+        at = wrapping_add(at, 4);
+        let node = lint_fn_node(in lowered.ast, sorted.try_get(fi).unwrap_or(none()));
+        let name_start = facts.name_starts.try_get(fi).unwrap_or(0);
+        let name_len = facts.name_lens.try_get(fi).unwrap_or(0);
+        let mut detail = ChunkSeq::new[u8]();
+        let mut fixable = false;
+        let mut edit_kind = EDIT_NONE;
+        let mut effect_index: u64 = 0;
+        let mut code_id: u64 = CODE_OVERBROAD;
+        if rule == RULE_UNUSED_EFFECT {
+            code_id = CODE_UNUSED_EFFECT;
+            effect_index = word(in result, at);
+            at = wrapping_add(at, 1);
+            let count = lint_effect_count(in lowered.ast, node);
+            let mut spans = ChunkSeq::new[u64]();
+            if count == NONE
+                || !effect_entries(
+                    in tokens,
+                    widen_u64(node.start),
+                    lint_body_start(in lowered.ast, node),
+                    count,
+                    inout spans
+                )
+            {
+                return empty_pass(true, String::new());
+            }
+            start = word(in spans, wrapping_mul(effect_index, 2));
+            end = word(in spans, wrapping_add(wrapping_mul(effect_index, 2), 1));
+            let effect = lint_effect_json(in lowered.ast, node, effect_index, DETAIL_KEY_INDENT);
+            if effect.len() == 0 {
+                return empty_pass(true, String::new());
+            }
+            put(
+                inout detail,
+                in "{\n        \"kind\": \"unused_effect_capability\",\n        \"effect\": "
+            );
+            detail.extend(in effect.as_slice());
+            put(inout detail, in ",\n        \"effect_index\": ");
+            push_decimal(inout detail, effect_index);
+            put(inout detail, in "\n      }");
+            fixable = !expanded;
+            if fixable {
+                edit_kind = EDIT_EFFECT;
+            }
+        } else {
+            code_id = CODE_OVERBROAD;
+            let parameter = word(in result, at);
+            let base = facts.action_base.try_get(fi).unwrap_or(0);
+            at = wrapping_add(at, 1);
+            let name = lint_param_name(in lowered.ast, node, parameter);
+            put(
+                inout detail,
+                in "{\n        \"kind\": \"overbroad_inout_projection\",\n        \"parameter\": "
+            );
+            put_json_string(inout detail, in name.as_slice());
+            put(inout detail, in ",\n        \"mutable_paths\": ");
+            let mutable = word(in result, at);
+            if !put_paths(inout detail, in facts, in result, at, base) {
+                return empty_pass(true, String::new());
+            }
+            at = wrapping_add(wrapping_add(at, 1), mutable);
+            put(inout detail, in ",\n        \"read_paths\": ");
+            let reads = word(in result, at);
+            if !put_paths(inout detail, in facts, in result, at, base) {
+                return empty_pass(true, String::new());
+            }
+            at = wrapping_add(wrapping_add(at, 1), reads);
+            put(inout detail, in "\n      }");
+        }
+        let message_len = word(in result, at);
+        let mut msg_buf = ChunkSeq::new[u8]();
+        for i in 0..message_len {
+            let packed = word(in result, wrapping_add(wrapping_add(at, 1), i / WORD_BYTES));
+            msg_buf.push(byte_of(packed, i % WORD_BYTES));
+        }
+        at = wrapping_add(
+            wrapping_add(at, 1),
+            wrapping_add(message_len, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES
+        );
+        match map_span(in mappings.as_slice(), start, end) {
+            Option::None => {},
+            Option::Some((orig_start, orig_end)) => {
+                let fn_at = strings.len();
+                extend_range(
+                    inout strings,
+                    in facts.blob.as_slice(),
+                    name_start,
+                    wrapping_add(name_start, name_len)
+                );
+                let message_at = strings.len();
+                strings.extend(in msg_buf.as_slice());
+                let detail_at = strings.len();
+                strings.extend(in detail.as_slice());
+                items.push(Found {
+                    code: code_id,
+                    start: orig_start,
+                    end: orig_end,
+                    function_at: fn_at,
+                    function_len: name_len,
+                    message_at: message_at,
+                    message_len: message_len,
+                    detail_at: detail_at,
+                    detail_len: detail.len(),
+                    fixable: fixable,
+                    denied: false,
+                    edit_kind: edit_kind,
+                    fn_index: fi,
+                    effect_index: effect_index,
+                    edit_start: orig_start,
+                    edit_end: orig_end,
+                    rep_at: 0,
+                    rep_len: 0,
+                    has_edit: edit_kind == EDIT_EFFECT
+                });
+            },
+        }
+    }
+
+    let skipped_at = at;
+    let skipped = word(in result, skipped_at);
+    let mut skips = ChunkSeq::new[SkipEntry]();
+    let mut skip_strings = ChunkSeq::new[u8]();
+    for x in 0..skipped {
+        let sat = wrapping_add(wrapping_add(skipped_at, 1), wrapping_mul(x, 2));
+        let fi = word(in result, sat);
+        let fs = facts.name_starts.try_get(fi).unwrap_or(0);
+        let fl = facts.name_lens.try_get(fi).unwrap_or(0);
+        let fn_at = skip_strings.len();
+        extend_range(inout skip_strings, in facts.blob.as_slice(), fs, wrapping_add(fs, fl));
+        let reason_at = skip_strings.len();
+        put_reason(inout skip_strings, word(in result, wrapping_add(sat, 1)), in facts);
+        skips.push(SkipEntry {
+            function_at: fn_at,
+            function_len: fl,
+            reason_at: reason_at,
+            reason_len: wrapping_sub(skip_strings.len(), reason_at)
+        });
+    }
+
+    // Field shorthand findings (L0104).
+    let mut names = ChunkSeq::new[u8]();
+    let candidates = lint_shorthand_candidates(inout world, inout names);
+    if candidates.len() != 0 && word(in candidates, 0) == NONE {
+        return empty_pass(true, String::new());
+    }
+    let mut found = ChunkSeq::new[Shorthand]();
+    let mut shorthand_strings = ChunkSeq::new[u8]();
+    let rows = candidates.len() / CANDIDATE_WORDS;
+    for r in 0..rows {
+        let base = wrapping_mul(r, CANDIDATE_WORDS);
+        let fstart = word(in candidates, wrapping_add(base, 2));
+        let flen = word(in candidates, wrapping_add(base, 3));
+        let span_start = shorthand_span(
+            in exp_bytes_seq.as_slice(),
+            in tokens,
+            in names.as_slice(),
+            fstart,
+            flen,
+            word(in candidates, wrapping_add(base, 4)),
+            word(in candidates, wrapping_add(base, 5))
+        );
+        if span_start == NONE {
+            continue;
+        }
+        let span_end = word(in candidates, wrapping_add(base, 5));
+        let (orig_start, orig_end) = match map_span(in mappings.as_slice(), span_start, span_end) {
+            Option::Some(pair) => pair,
+            Option::None => continue,
+        };
+        let nstart = word(in candidates, base);
+        let nlen = word(in candidates, wrapping_add(base, 1));
+        let mut exists = false;
+        for k in 0..found.len() {
+            let other = found.try_get(k).unwrap_or(no_shorthand());
+            if other.start == orig_start && other.end == orig_end {
+                exists = true;
+            }
+        }
+        if exists {
+            continue;
+        }
+        let function_at = shorthand_strings.len();
+        extend_range(
+            inout shorthand_strings,
+            in names.as_slice(),
+            nstart,
+            wrapping_add(nstart, nlen)
+        );
+        let field_at = shorthand_strings.len();
+        extend_range(
+            inout shorthand_strings,
+            in names.as_slice(),
+            fstart,
+            wrapping_add(fstart, flen)
+        );
+        found.push(Shorthand {
+            start: orig_start,
+            end: orig_end,
+            function_at: function_at,
+            function_len: nlen,
+            field_at: field_at,
+            field_len: flen
+        });
+    }
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..found.len() {
+        order.push(i);
+    }
+    for x in 1..order.len() {
+        let mut y = x;
+        loop {
+            if y == 0 {
+                break;
+            }
+            let here = found.try_get(order.try_get(y).unwrap_or(0)).unwrap_or(no_shorthand());
+            let before = found
+                .try_get(order.try_get(wrapping_sub(y, 1)).unwrap_or(0))
+                .unwrap_or(no_shorthand());
+            if here.start < before.start || (here.start == before.start && here.end < before.end) {
+                let hv = order.try_get(y).unwrap_or(0);
+                let _ = order.try_set(y, order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
+                let _ = order.try_set(wrapping_sub(y, 1), hv);
+                y = wrapping_sub(y, 1);
+            } else {
+                break;
+            }
+        }
+    }
+    for x in 0..order.len() {
+        let s = found.try_get(order.try_get(x).unwrap_or(0)).unwrap_or(no_shorthand());
+        let function_at = strings.len();
+        extend_range(
+            inout strings,
+            in shorthand_strings.as_slice(),
+            s.function_at,
+            wrapping_add(s.function_at, s.function_len)
+        );
+        let message_at = strings.len();
+        put(inout strings, in "use field shorthand '");
+        extend_range(
+            inout strings,
+            in shorthand_strings.as_slice(),
+            s.field_at,
+            wrapping_add(s.field_at, s.field_len)
+        );
+        strings.push(39);
+        let message_len = wrapping_sub(strings.len(), message_at);
+        let detail_at = strings.len();
+        put(inout strings, in "{\n        \"kind\": \"field_shorthand\",\n        \"field\": ");
+        put_json_range(
+            inout strings,
+            in shorthand_strings.as_slice(),
+            s.field_at,
+            wrapping_add(s.field_at, s.field_len)
+        );
+        put(inout strings, in "\n      }");
+        let rep_at = reps.len();
+        extend_range(
+            inout reps,
+            in shorthand_strings.as_slice(),
+            s.field_at,
+            wrapping_add(s.field_at, s.field_len)
+        );
+        items.push(Found {
+            code: CODE_SHORTHAND,
+            start: s.start,
+            end: s.end,
+            function_at: function_at,
+            function_len: s.function_len,
+            message_at: message_at,
+            message_len: message_len,
+            detail_at: detail_at,
+            detail_len: wrapping_sub(strings.len(), detail_at),
+            fixable: true,
+            denied: false,
+            edit_kind: EDIT_REPLACE,
+            fn_index: 0,
+            effect_index: 0,
+            edit_start: s.start,
+            edit_end: s.end,
+            rep_at: rep_at,
+            rep_len: s.field_len,
+            has_edit: true
+        });
+    }
+
+    // Checked §19.7 Clippy-parity findings (L06xx).
+    let mut idioms = idiom_findings(
+        in lowered.ast,
+        in world,
+        in tokens,
+        in exp_bytes_seq.as_slice(),
+        in sorted,
+        in facts
+    );
+    let flow = flow_findings(
+        in lowered.ast,
+        in world,
+        in tokens,
+        in exp_bytes_seq.as_slice(),
+        in sorted,
+        in facts
+    );
+    idioms.extend(in flow.as_slice());
+    let substructural = substructural_findings(
+        in lowered.ast,
+        in world,
+        in tokens,
+        in exp_bytes_seq.as_slice(),
+        in sorted,
+        in facts
+    );
+    idioms.extend(in substructural.as_slice());
+    let perf = perf_findings(
+        in lowered.ast,
+        in world,
+        in tokens,
+        in exp_bytes_seq.as_slice(),
+        in sorted,
+        in facts
+    );
+    idioms.extend(in perf.as_slice());
+    let comprehensions = comprehension_findings(in lowered.ast, in world, in sorted);
+    idioms.extend(in comprehensions.as_slice());
+    for i in 0..idioms.len() {
+        match idioms.try_get(i) {
+            Option::None => {},
+            Option::Some(item) => {
+                let (orig_start, orig_end) = match map_span(
+                    in mappings.as_slice(),
+                    item.start,
+                    item.end
+                ) {
+                    Option::Some(pair) => pair,
+                    Option::None => continue,
+                };
+                let rule = rule_for_number(item.code);
+                let name_start = word(in facts.name_starts, item.function_index);
+                let name_len = word(in facts.name_lens, item.function_index);
+                let function_at = strings.len();
+                extend_range(
+                    inout strings,
+                    in facts.blob.as_slice(),
+                    name_start,
+                    wrapping_add(name_start, name_len)
+                );
+                let message_at = strings.len();
+                let message = catalog_message(item);
+                put(inout strings, in message);
+                let detail_at = strings.len();
+                put(inout strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
+                put_json_string(inout strings, in lint_name(rule).as_bytes());
+                put(inout strings, in "\n      }");
+                let mut fixable = false;
+                let mut edit_kind = EDIT_NONE;
+                let mut rep_at: u64 = 0;
+                let mut rep_len: u64 = 0;
+                let mut has_edit = false;
+                if item.code == BOOLEAN_IF {
+                    match idiom_boolean_replacement(
+                        in lowered.ast,
+                        in tokens,
+                        in exp_bytes_seq.as_slice(),
+                        item
+                    ) {
+                        Option::Some(rep) => {
+                            fixable = true;
+                            edit_kind = EDIT_REPLACE;
+                            rep_at = reps.len();
+                            rep_len = rep.len();
+                            reps.extend(in rep.as_slice());
+                            has_edit = true;
+                        },
+                        Option::None => {},
+                    }
+                }
+                items.push(Found {
+                    code: wrapping_add(CODE_CATALOG_BASE, rule),
+                    start: orig_start,
+                    end: orig_end,
+                    function_at: function_at,
+                    function_len: name_len,
+                    message_at: message_at,
+                    message_len: message.as_bytes().len(),
+                    detail_at: detail_at,
+                    detail_len: wrapping_sub(strings.len(), detail_at),
+                    fixable: fixable,
+                    denied: false,
+                    edit_kind: edit_kind,
+                    fn_index: item.function_index,
+                    effect_index: 0,
+                    edit_start: orig_start,
+                    edit_end: orig_end,
+                    rep_at: rep_at,
+                    rep_len: rep_len,
+                    has_edit: has_edit
+                });
+            },
+        }
+    }
+
+    // Automatic compile-graph / lexical sugar folding (L0502).
+    let sugar_rule = rule_for_number(CODE_NUMBER_SUGAR);
+    let sugar_matches = reverse_matches(in raw_seq, DEFAULT_REVERSE_WORK);
+    for i in 0..sugar_matches.len() {
+        match sugar_matches.try_get(i) {
+            Option::None => {},
+            Option::Some(m) => {
+                if m.start >= m.end || m.end > bytes.len() {
+                    continue;
+                }
+                let saved = wrapping_sub(m.original_cost, m.replacement_cost);
+                let mut best_saved = saved;
+                let mut ties: u64 = 0;
+                for j in 0..sugar_matches.len() {
+                    match sugar_matches.try_get(j) {
+                        Option::None => {},
+                        Option::Some(other) => {
+                            if other.start == m.start && other.end == m.end {
+                                let osaved = wrapping_sub(
+                                    other.original_cost,
+                                    other.replacement_cost
+                                );
+                                if osaved > best_saved {
+                                    best_saved = osaved;
+                                    ties = 1;
+                                } else if osaved == best_saved {
+                                    ties = wrapping_add(ties, 1);
+                                }
+                            }
+                        },
+                    }
+                }
+                if saved < best_saved {
+                    continue;
+                }
+                let unambiguous = ties == 1;
+                let fi = find_enclosing_fn(in fn_spans.as_slice(), m.start, m.end);
+                let function_at = strings.len();
+                let function_len = if fi == NONE {
+                    0
+                } else {
+                    let ns = fn_names.try_get(wrapping_mul(fi, FN_NAME_WORDS)).unwrap_or(0);
+                    let nl = fn_names
+                        .try_get(wrapping_add(wrapping_mul(fi, FN_NAME_WORDS), 1))
+                        .unwrap_or(0);
+                    extend_range(
+                        inout strings,
+                        in fn_name_bytes.as_slice(),
+                        ns,
+                        wrapping_add(ns, nl)
+                    );
+                    nl
+                };
+                let message_at = strings.len();
+                put(inout strings, in "fold verbose syntax into sugar '");
+                strings.extend(in m.name.as_slice());
+                strings.push(39);
+                let message_len = wrapping_sub(strings.len(), message_at);
+                let detail_at = strings.len();
+                put(inout strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
+                put_json_string(inout strings, in lint_name(sugar_rule).as_bytes());
+                put(inout strings, in ",\n        \"sugar\": ");
+                put_json_string(inout strings, in m.name.as_slice());
+                put(inout strings, in "\n      }");
+                let rep_at = reps.len();
+                let rep_len = m.replacement.len();
+                reps.extend(in m.replacement.as_slice());
+                items.push(Found {
+                    code: wrapping_add(CODE_CATALOG_BASE, sugar_rule),
+                    start: m.start,
+                    end: m.end,
+                    function_at: function_at,
+                    function_len: function_len,
+                    message_at: message_at,
+                    message_len: message_len,
+                    detail_at: detail_at,
+                    detail_len: wrapping_sub(strings.len(), detail_at),
+                    fixable: unambiguous,
+                    denied: false,
+                    edit_kind: if unambiguous { EDIT_REPLACE } else { EDIT_NONE },
+                    fn_index: fi,
+                    effect_index: 0,
+                    edit_start: m.start,
+                    edit_end: m.end,
+                    rep_at: rep_at,
+                    rep_len: rep_len,
+                    has_edit: unambiguous
+                });
+            },
+        }
+    }
+
+    // Apply hierarchical + scoped policy.
+    let mut visible = ChunkSeq::new[Found]();
+    let mut denied: u64 = 0;
+    let mut suppressed: u64 = 0;
+    for i in 0..items.len() {
+        let mut item = items.try_get(i).unwrap_or(no_found());
+        let rule = rule_of_item(in item);
+        let level = effective_level(in scopes, in levels, rule, item.start, item.end);
+        if level <= LEVEL_ALLOW {
+            if lint_configured(in levels, rule) || level != lint_severity(in levels, rule) {
+                suppressed = wrapping_add(suppressed, 1);
+            }
+        } else {
+            item.denied = level == LEVEL_DENY;
+            if item.denied {
+                denied = wrapping_add(denied, 1);
+            }
+            visible.push(item);
+        }
+    }
+
+    let mut unavailable_denied = ChunkSeq::new[u64]();
+    for rule in 0..lint_count() {
+        let is_denied = lint_severity(in levels, rule) == LEVEL_DENY;
+        let unavailable_configured = lint_configured(in levels, rule) && !lint_available(rule);
+        let skipped_explicit_deny = skipped != 0 && lint_explicit(in levels, rule);
+        let incomplete_configured = lint_configured(in levels, rule) && incomplete_rule(rule);
+        if is_denied && (unavailable_configured || skipped_explicit_deny || incomplete_configured) {
+            unavailable_denied.push(rule);
+        }
+    }
+    for i in 0..scopes.entries.len() {
+        match scopes.entries.try_get(i) {
+            Option::Some(scope) => {
+                if scope.level == LEVEL_DENY
+                    && incomplete_rule(scope.lint)
+                    && !has_rule(in unavailable_denied, scope.lint)
+                {
+                    unavailable_denied.push(scope.lint);
+                }
+            },
+            Option::None => {},
+        }
+    }
+
+    PassResult {
+        declined: false,
+        error: String::new(),
+        items: visible,
+        strings: strings,
+        skips: skips,
+        skip_strings: skip_strings,
+        reps: reps,
+        fn_spans: fn_spans,
+        fn_body_starts: fn_body_starts,
+        fn_names: fn_names,
+        fn_name_bytes: fn_name_bytes,
+        fn_effect_counts: fn_effect_counts,
+        exp_tokens: tokens,
+        work: work,
+        denied: denied,
+        suppressed: suppressed,
+        unavailable_denied: unavailable_denied,
+        expanded: expanded,
+        syntax_only: false
+    }
+}
+
+fn collect_effect_row_edits(
+    in tokens: Tokens,
+    from: u64,
+    to: u64,
+    in unused_mask: Slice[bool],
+    finding: u64,
+    inout planned: ChunkSeq[PlannedEdit]
+) -> bool {
+    let mut header = ChunkSeq::new[u64]();
+    for i in 0..tokens.kind.len() {
+        let k = tokens.kind.try_get(i).unwrap_or(0);
+        if k == k_whitespace() || k == k_comment() || k == k_block_comment() || k == k_eof() {
+            continue;
+        }
+        if widen_u64(tokens.start.try_get(i).unwrap_or(0)) >= from
+            && token_end(in tokens, i) <= to
+        {
+            header.push(i);
+        }
+    }
+    let mut depth: u64 = 0;
+    let mut position = NONE;
+    for j in 0..header.len() {
+        let k = tokens.kind.try_get(header.try_get(j).unwrap_or(0)).unwrap_or(0);
+        let next = tokens
+            .kind
+            .try_get(header.try_get(wrapping_add(j, 1)).unwrap_or(0))
+            .unwrap_or(0);
+        if k == k_eff()
+            && depth == 0
+            && wrapping_add(j, 1) < header.len()
+            && next == k_l_bracket()
+        {
+            position = j;
+        }
+        if k == k_l_paren() || k == k_l_bracket() || k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if (k == k_r_paren() || k == k_r_bracket() || k == k_r_brace()) && depth > 0 {
+            depth = wrapping_sub(depth, 1);
+        }
+    }
+    if position == NONE {
+        return false;
+    }
+    let mut row = ChunkSeq::new[u64]();
+    let mut closed = false;
+    depth = 1;
+    let mut j = wrapping_add(position, 2);
+    while j < header.len() {
+        let tok = header.try_get(j).unwrap_or(0);
+        let k = tokens.kind.try_get(tok).unwrap_or(0);
+        if k == k_l_bracket() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_bracket() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                closed = true;
+                break;
+            }
+        }
+        row.push(tok);
+        j = wrapping_add(j, 1);
+    }
+    if !closed {
+        return false;
+    }
+
+    let mut entry_starts = ChunkSeq::new[u64]();
+    let mut entry_ends = ChunkSeq::new[u64]();
+    let mut comma_tokens = ChunkSeq::new[u64]();
+    let mut start_tok: u64 = 0;
+    let mut open = false;
+    depth = 0;
+    for r in 0..row.len() {
+        let tok = row.try_get(r).unwrap_or(0);
+        let k = tokens.kind.try_get(tok).unwrap_or(0);
+        if k == k_l_bracket() || k == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if (k == k_r_bracket() || k == k_r_paren()) && depth > 0 {
+            depth = wrapping_sub(depth, 1);
+        } else if k == k_comma() && depth == 0 {
+            if !open {
+                return false;
+            }
+            entry_starts.push(start_tok);
+            entry_ends.push(r);
+            comma_tokens.push(tok);
+            open = false;
+            continue;
+        }
+        if !open {
+            start_tok = r;
+            open = true;
+        }
+    }
+    if open {
+        entry_starts.push(start_tok);
+        entry_ends.push(row.len());
+    }
+    if entry_starts.len() != unused_mask.len() {
+        return false;
+    }
+    let mut all_unused = true;
+    for idx in 0..unused_mask.len() {
+        if !unused_mask.try_get(idx).unwrap_or(false) {
+            all_unused = false;
+            break;
+        }
+    }
+    if all_unused {
+        // Elide the clause, not the trivia between its tokens; comments in
+        // the old row stay attached to the surrounding function header.
+        for idx in position..wrapping_add(j, 1) {
+            let tok = header.try_get(idx).unwrap_or(0);
+            planned.push(PlannedEdit {
+                finding: finding,
+                start: widen_u64(tokens.start.try_get(tok).unwrap_or(0)),
+                end: token_end(in tokens, tok),
+                rep_at: 0,
+                rep_len: 0
+            });
+        }
+        return true;
+    }
+
+    for idx in 0..entry_starts.len() {
+        if unused_mask.try_get(idx).unwrap_or(false) {
+            let from_r = entry_starts.try_get(idx).unwrap_or(0);
+            let to_r = entry_ends.try_get(idx).unwrap_or(0);
+            for r in from_r..to_r {
+                let tok = row.try_get(r).unwrap_or(0);
+                let ts = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
+                let te = token_end(in tokens, tok);
+                if ts < te {
+                    planned.push(PlannedEdit {
+                        finding: finding,
+                        start: ts,
+                        end: te,
+                        rep_at: 0,
+                        rep_len: 0
+                    });
+                }
+            }
+        }
+    }
+    for idx in 0..comma_tokens.len() {
+        let mut any_after_kept = false;
+        for later in wrapping_add(idx, 1)..entry_starts.len() {
+            if !unused_mask.try_get(later).unwrap_or(false) {
+                any_after_kept = true;
+            }
+        }
+        if unused_mask.try_get(idx).unwrap_or(false) || !any_after_kept {
+            let tok = comma_tokens.try_get(idx).unwrap_or(0);
+            let ts = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
+            let te = token_end(in tokens, tok);
+            if ts < te {
+                planned.push(PlannedEdit {
+                    finding: finding,
+                    start: ts,
+                    end: te,
+                    rep_at: 0,
+                    rep_len: 0
+                });
+            }
+        }
+    }
+    true
+}
+
+fn overlaps_any(in scheduled: Slice[PlannedEdit], start: u64, end: u64) -> bool {
+    for i in 0..scheduled.len() {
+        let e = scheduled.try_get(i).unwrap_or(no_planned_edit());
+        if start < e.end && e.start < end {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_finding(
+    in left: Found,
+    in left_strings: Slice[u8],
+    in right: Found,
+    in right_strings: Slice[u8]
+) -> bool {
+    if left.code != right.code || left.function_len != right.function_len {
+        return false;
+    }
+    for i in 0..left.function_len {
+        let lb = left_strings.try_get(wrapping_add(left.function_at, i)).unwrap_or(0);
+        let rb = right_strings.try_get(wrapping_add(right.function_at, i)).unwrap_or(0);
+        if lb != rb {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_fix_delta(
+    in before: PassResult,
+    in after: PassResult,
+    in scheduled_finding: Slice[bool]
+) -> bool {
+    if after.skips.len() > before.skips.len() {
+        return false;
+    }
+    for i in 0..before.items.len() {
+        let item = before.items.try_get(i).unwrap_or(no_found());
+        if !item.fixable {
+            continue;
+        }
+        let mut expected: u64 = 0;
+        let mut actual: u64 = 0;
+        for j in 0..before.items.len() {
+            let other = before.items.try_get(j).unwrap_or(no_found());
+            if same_finding(
+                in other,
+                in before.strings.as_slice(),
+                in item,
+                in before.strings.as_slice()
+            )
+                && !scheduled_finding.try_get(j).unwrap_or(false)
+            {
+                expected = wrapping_add(expected, 1);
+            }
+        }
+        for j in 0..after.items.len() {
+            let other = after.items.try_get(j).unwrap_or(no_found());
+            if same_finding(
+                in other,
+                in after.strings.as_slice(),
+                in item,
+                in before.strings.as_slice()
+            ) {
+                actual = wrapping_add(actual, 1);
+            }
+        }
+        if expected != actual {
+            return false;
+        }
+    }
+    for i in 0..after.items.len() {
+        let item = after.items.try_get(i).unwrap_or(no_found());
+        let mut existed = false;
+        for j in 0..before.items.len() {
+            let old = before.items.try_get(j).unwrap_or(no_found());
+            if same_finding(
+                in old,
+                in before.strings.as_slice(),
+                in item,
+                in after.strings.as_slice()
+            ) {
+                existed = true;
+            }
+        }
+        if !existed {
+            return false;
+        }
+    }
+    true
+}
+
+fn bytes_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn render_report(
+    in before: PassResult,
+    in outcome_from: PassResult,
+    in levels: Slice[u64],
+    in config: Str,
+    source_len: u64,
+    json: bool,
+    changed: bool,
+    applied_edits: u64
+) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let count = before.items.len();
+    let skipped = before.skips.len();
+    let denied = outcome_from.denied;
+    let remaining_warnings = wrapping_sub(outcome_from.items.len(), denied);
+    let has_unavailable_deny = outcome_from.unavailable_denied.len() != 0;
+    if json {
+        put(inout o, in "{\n  \"schema_version\": 1,\n  \"status\": ");
+        put_json_string(
+            inout o,
+            in (
+                if denied != 0 || has_unavailable_deny {
+                    "denied"
+                } else if before.syntax_only {
+                    "partial"
+                } else {
+                    "checked"
+                }
+            ).as_bytes()
+        );
+        put(inout o, in ",\n  \"diagnostics\": ");
+        if count == 0 {
+            put(inout o, in "[],\n");
+        } else {
+            put(inout o, in "[\n");
+            for x in 0..count {
+                let s = before.items.try_get(x).unwrap_or(no_found());
+                put(inout o, in "    {\n      \"code\": ");
+                put_json_string(inout o, in code_text(s.code).as_bytes());
+                put(inout o, in ",\n      \"function\": ");
+                put_json_range(
+                    inout o,
+                    in before.strings.as_slice(),
+                    s.function_at,
+                    wrapping_add(s.function_at, s.function_len)
+                );
+                put(inout o, in ",\n      \"span\": {\n        \"start\": ");
+                put_number(inout o, s.start);
+                put(inout o, in ",\n        \"end\": ");
+                put_number(inout o, s.end);
+                put(inout o, in "\n      },\n      \"message\": ");
+                put_json_range(
+                    inout o,
+                    in before.strings.as_slice(),
+                    s.message_at,
+                    wrapping_add(s.message_at, s.message_len)
+                );
+                put(inout o, in ",\n      \"detail\": ");
+                extend_range(
+                    inout o,
+                    in before.strings.as_slice(),
+                    s.detail_at,
+                    wrapping_add(s.detail_at, s.detail_len)
+                );
+                put(
+                    inout o,
+                    in (
+                        if s.fixable {
+                            ",\n      \"fixable\": true"
+                        } else {
+                            ",\n      \"fixable\": false"
+                        }
+                    )
+                );
+                put(inout o, in ",\n      \"severity\": ");
+                put_json_string(inout o, in (if s.denied { "deny" } else { "warn" }).as_bytes());
+                put(inout o, in "\n    }");
+                if wrapping_add(x, 1) < count {
+                    o.push(44);
+                }
+                o.push(10);
+            }
+            put(inout o, in "  ],\n");
+        }
+        put(inout o, in "  \"skipped\": ");
+        if skipped == 0 {
+            put(inout o, in "[],\n");
+        } else {
+            put(inout o, in "[\n");
+            for x in 0..skipped {
+                let sk = before.skips.try_get(x).unwrap_or(no_skip());
+                put(inout o, in "    {\n      \"function\": ");
+                put_json_range(
+                    inout o,
+                    in before.skip_strings.as_slice(),
+                    sk.function_at,
+                    wrapping_add(sk.function_at, sk.function_len)
+                );
+                put(inout o, in ",\n      \"reason\": ");
+                put_json_range(
+                    inout o,
+                    in before.skip_strings.as_slice(),
+                    sk.reason_at,
+                    wrapping_add(sk.reason_at, sk.reason_len)
+                );
+                put(inout o, in "\n    }");
+                if wrapping_add(x, 1) < skipped {
+                    o.push(44);
+                }
+                o.push(10);
+            }
+            put(inout o, in "  ],\n");
+        }
+        put(
+            inout o,
+            in (
+                if changed {
+                    "  \"changed\": true,\n  \"applied_edits\": "
+                } else {
+                    "  \"changed\": false,\n  \"applied_edits\": "
+                }
+            )
+        );
+        put_number(inout o, applied_edits);
+        put(inout o, in ",\n  \"semver\": null,\n  \"work\": ");
+        put_number(inout o, before.work);
+        put(inout o, in ",\n");
+        put_policy(inout o, in levels, source_len, in outcome_from, config.as_bytes().len() == 0);
+        put(inout o, in "  \"outcome\": {\n    \"remaining_denied\": ");
+        put_number(inout o, denied);
+        put(inout o, in ",\n    \"remaining_warnings\": ");
+        put_number(inout o, remaining_warnings);
+        put(inout o, in ",\n    \"suppressed\": ");
+        put_number(inout o, outcome_from.suppressed);
+        put(
+            inout o,
+            in ",\n    \"excluded_generated_bodies\": 0,\n    \"unavailable_denied_rules\": ["
+        );
+        for i in 0..outcome_from.unavailable_denied.len() {
+            if i != 0 {
+                o.push(44);
+            }
+            let rule = outcome_from.unavailable_denied.try_get(i).unwrap_or(0);
+            put_json_string(inout o, in lint_name(rule).as_bytes());
+        }
+        put(inout o, in "]\n  }\n}\n");
+    } else {
+        for x in 0..count {
+            let s = before.items.try_get(x).unwrap_or(no_found());
+            put(inout o, in (if s.denied { "Deny " } else { "Warn " }));
+            put(inout o, in code_text(s.code));
+            o.push(32);
+            extend_range(
+                inout o,
+                in before.strings.as_slice(),
+                s.function_at,
+                wrapping_add(s.function_at, s.function_len)
+            );
+            o.push(58);
+            put_number(inout o, s.start);
+            put(inout o, in "..");
+            put_number(inout o, s.end);
+            put(inout o, in ": ");
+            extend_range(
+                inout o,
+                in before.strings.as_slice(),
+                s.message_at,
+                wrapping_add(s.message_at, s.message_len)
+            );
+            o.push(10);
+        }
+        if before.syntax_only {
+            put(inout o, in SYNTAX_ONLY_REASON);
+            o.push(10);
+        }
+        put(inout o, in "lint: ");
+        put_number(inout o, count);
+        put(inout o, in " diagnostic(s), ");
+        put_number(inout o, skipped);
+        put(
+            inout o,
+            in (
+                if changed {
+                    " conservative skip(s), changed=true, remaining deny="
+                } else {
+                    " conservative skip(s), changed=false, remaining deny="
+                }
+            )
+        );
+        put_number(inout o, denied);
+        o.push(10);
+    }
+    o
+}
+
+// Lints the UTF-8 source `bytes` of a file, printing as `json` says. A
+// decline leaves the source to the Rust compiler.
+pub fn lint_source(in bytes: Slice[u8], json: bool) -> LintRun {
+    lint_prepare(in bytes, json, in "", false)
+}
+
+pub fn lint_prepare(in bytes: Slice[u8], json: bool, in config: Str, fix: bool) -> LintRun {
+    let no_policy_error: u64 = 0;
+    let (levels, policy_error) = handle Fail[LintFail] in {
+        (read_hierarchical_policy(in config), no_policy_error)
+    } with {
+        raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
+    };
+    if levels.len() < lint_count() {
+        return failed_run(in policy_error_message(policy_error));
+    }
+    let mut before = analyze_pass(in bytes, in levels.as_slice());
+    if before.declined {
+        if fix {
+            return failed_run(in "autofix requires checked lint analysis; no changes were made");
+        }
+        before = syntax_pass(in bytes, in levels.as_slice());
+        if before.declined {
+            return failed_run(in "lint could not parse the source within the frontend limits");
+        }
+    }
+    if before.error.as_bytes().len() != 0 {
+        return LintRun {
+            declined: false,
+            stdout: ChunkSeq::new[u8](),
+            denied: false,
+            candidate: ChunkSeq::new[u8](),
+            error: before.error
+        };
+    }
+    if !fix {
+        let out_bytes = render_report(
+            in before,
+            in before,
+            in levels.as_slice(),
+            in config,
+            bytes.len(),
+            json,
+            false,
+            0
+        );
+        return LintRun {
+            declined: false,
+            stdout: out_bytes,
+            denied: before.denied != 0 || before.unavailable_denied.len() != 0,
+            candidate: ChunkSeq::new[u8](),
+            error: String::new()
+        };
+    }
+
+    // Build non-overlapping fix batch (effect row edits + innermost-first body edits).
+    let mut has_effect_edits = false;
+    let mut scheduled = ChunkSeq::new[PlannedEdit]();
+    let mut scheduled_finding = ChunkSeq::with_capacity[bool](before.items.len());
+    for _ in 0..before.items.len() {
+        scheduled_finding.push(false);
+    }
+
+    // Group L0102 effect edits per function so commas and entries are removed cleanly.
+    let fn_count = before.fn_spans.len() / FN_SPAN_WORDS;
+    for fi in 0..fn_count {
+        let ecount = before.fn_effect_counts.try_get(fi).unwrap_or(0);
+        if ecount == 0 || ecount == NONE {
+            continue;
+        }
+        let mut mask = ChunkSeq::with_capacity[bool](ecount);
+        for _ in 0..ecount {
+            mask.push(false);
+        }
+        let mut any = false;
+        let mut first_finding: u64 = 0;
+        for idx in 0..before.items.len() {
+            let item = before.items.try_get(idx).unwrap_or(no_found());
+            if item.edit_kind == EDIT_EFFECT && item.fn_index == fi && item.effect_index < ecount {
+                if !any {
+                    first_finding = idx;
+                }
+                any = true;
+                let _ = mask.try_set(item.effect_index, true);
+                let _ = scheduled_finding.try_set(idx, true);
+            }
+        }
+        if any {
+            has_effect_edits = true;
+            let fs = before.fn_spans.try_get(wrapping_mul(fi, FN_SPAN_WORDS)).unwrap_or(0);
+            let bs = before.fn_body_starts.try_get(fi).unwrap_or(0);
+            if !collect_effect_row_edits(
+                in before.exp_tokens,
+                fs,
+                bs,
+                in mask.as_slice(),
+                first_finding,
+                inout scheduled
+            ) {
+                return failed_run(in "autofix could not map effect row tokens");
+            }
+        }
+    }
+    if has_effect_edits && before.skips.len() != 0 {
+        return failed_run(in "autofix refused: conservative unsupported evidence");
+    }
+
+    // Sort body edits shortest-span first so nested idioms/sugars resolve cleanly.
+    let mut body_order = ChunkSeq::new[u64]();
+    for idx in 0..before.items.len() {
+        let item = before.items.try_get(idx).unwrap_or(no_found());
+        if item.edit_kind == EDIT_REPLACE && item.has_edit && item.edit_start < item.edit_end {
+            body_order.push(idx);
+        }
+    }
+    for x in 1..body_order.len() {
+        let mut y = x;
+        loop {
+            if y == 0 {
+                break;
+            }
+            let a = before.items.try_get(body_order.try_get(y).unwrap_or(0)).unwrap_or(no_found());
+            let b = before
+                .items
+                .try_get(body_order.try_get(wrapping_sub(y, 1)).unwrap_or(0))
+                .unwrap_or(no_found());
+            let alen = wrapping_sub(a.edit_end, a.edit_start);
+            let blen = wrapping_sub(b.edit_end, b.edit_start);
+            if alen < blen || (alen == blen && a.edit_start < b.edit_start) {
+                let hv = body_order.try_get(y).unwrap_or(0);
+                let _ = body_order.try_set(y, body_order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
+                let _ = body_order.try_set(wrapping_sub(y, 1), hv);
+                y = wrapping_sub(y, 1);
+            } else {
+                break;
+            }
+        }
+    }
+    for x in 0..body_order.len() {
+        let idx = body_order.try_get(x).unwrap_or(0);
+        let item = before.items.try_get(idx).unwrap_or(no_found());
+        if !overlaps_any(in scheduled.as_slice(), item.edit_start, item.edit_end) {
+            scheduled.push(PlannedEdit {
+                finding: idx,
+                start: item.edit_start,
+                end: item.edit_end,
+                rep_at: item.rep_at,
+                rep_len: item.rep_len
+            });
+            let _ = scheduled_finding.try_set(idx, true);
+        }
+    }
+
+    if scheduled.len() == 0 {
+        let out_bytes = render_report(
+            in before,
+            in before,
+            in levels.as_slice(),
+            in config,
+            bytes.len(),
+            json,
+            false,
+            0
+        );
+        return LintRun {
+            declined: false,
+            stdout: out_bytes,
+            denied: before.denied != 0 || before.unavailable_denied.len() != 0,
+            candidate: ChunkSeq::new[u8](),
+            error: String::new()
+        };
+    }
+
+    // Encode scheduled edits and apply via @vesper/lint::apply_edits.
+    let mut edit_words = ChunkSeq::with_capacity[u64](wrapping_add(
+        1,
+        wrapping_mul(scheduled.len(), EDIT_WORDS)
+    ));
+    let mut edit_text_bytes = ChunkSeq::new[u8]();
+    edit_words.push(scheduled.len());
+    for i in 0..scheduled.len() {
+        let e = scheduled.try_get(i).unwrap_or(no_planned_edit());
+        let exp_start = edit_text_bytes.len();
+        let exp_len = wrapping_sub(e.end, e.start);
+        extend_range(inout edit_text_bytes, in bytes, e.start, e.end);
+        let rep_start = edit_text_bytes.len();
+        extend_range(
+            inout edit_text_bytes,
+            in before.reps.as_slice(),
+            e.rep_at,
+            wrapping_add(e.rep_at, e.rep_len)
+        );
+        edit_words.push(e.start);
+        edit_words.push(e.end);
+        edit_words.push(exp_start);
+        edit_words.push(exp_len);
+        edit_words.push(rep_start);
+        edit_words.push(e.rep_len);
+    }
+    let raw_text = match String::from_utf8(in bytes) {
+        Option::Some(t) => t,
+        Option::None => return declined_run(),
+    };
+    let edit_texts = match String::from_utf8(in edit_text_bytes.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return failed_run(in "autofix replacement is not valid UTF-8"),
+    };
+    let no_apply_err: u64 = 0;
+    let (candidate, apply_err) = handle Fail[LintFail] in {
+        (
+            apply_edits(
+                in raw_text.as_str(),
+                in edit_words.as_slice(),
+                in edit_texts.as_str(),
+                MAX_SOURCE_BYTES
+            ),
+            no_apply_err
+        )
+    } with {
+        raise(e, _) => (ChunkSeq::new[u8](), policy_failure_code(e)),
+    };
+    if apply_err != 0 {
+        if apply_err == EDIT_APPLY_FAILURE_CANDIDATE {
+            return failed_run(in "autofix candidate exceeds 256 KiB limit");
+        } else if apply_err == EDIT_APPLY_FAILURE_STALE {
+            return failed_run(in "autofix rejected overlapping or stale source edit");
+        }
+        return failed_run(in "autofix edit validation failed");
+    }
+
+    let after = analyze_pass(in candidate.as_slice(), in levels.as_slice());
+    if after.declined || after.error.as_bytes().len() != 0 {
+        return failed_run(in "autofix candidate failed recheck");
+    }
+    if !validate_fix_delta(in before, in after, in scheduled_finding.as_slice()) {
+        return failed_run(in "autofix did not cleanly resolve planned findings");
+    }
+    let changed = !bytes_equal(in candidate.as_slice(), in bytes);
+    let applied = if changed { scheduled.len() } else { 0 };
+    let out_bytes = render_report(
+        in before,
+        in after,
+        in levels.as_slice(),
+        in config,
+        bytes.len(),
+        json,
+        changed,
+        applied
+    );
+    LintRun {
+        declined: false,
+        stdout: out_bytes,
+        denied: after.denied != 0 || after.unavailable_denied.len() != 0,
+        candidate: if changed {
+            candidate
+        } else {
+            ChunkSeq::new[u8]()
+        },
+        error: String::new()
+    }
+}
+
+test {
+    fn contains_slice(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() == 0 {
+            return true;
+        }
+        if haystack.len() < needle.len() {
+            return false;
+        }
+        let limit = wrapping_add(wrapping_sub(haystack.len(), needle.len()), 1);
+        for i in 0..limit {
+            let mut matched = true;
+            for j in 0..needle.len() {
+                if haystack.try_get(wrapping_add(i, j)).unwrap_or(0)
+                    != needle.try_get(j).unwrap_or(1)
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn contains(in haystack: Slice[u8], in needle: Str) -> bool {
+        contains_slice(in haystack, in needle.as_bytes())
+    }
+
+    fn test_large_package_file_gets_partial_diagnostics_and_no_fixes() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        for _ in 0..9000 {
+            source.extend(in "// keep\n".as_bytes());
+        }
+        source.extend(
+            in "use self::helpers::helper;\n@allow(collapsible_and_redundant_flow)\nfn quiet(x: bool) -> bool { if x { true } else { false } }\nfn report(x: bool) -> bool { if helper(x) { true } else { false } }"
+                .as_bytes()
+        );
+        let report = lint_prepare(in source.as_slice(), true, in "", false);
+        let fix = lint_prepare(in source.as_slice(), true, in "", true);
+        let enforce = lint_prepare(
+            in source.as_slice(),
+            true,
+            in "[lints.vesper]\nunused_effect_capability = 'deny'",
+            false
+        );
+        !report.declined
+            && !report.denied
+            && contains(in report.stdout.as_slice(), in "\"status\": \"partial\"")
+            && contains(in report.stdout.as_slice(), in "\"function\": \"report\"")
+            && !contains(in report.stdout.as_slice(), in "\"function\": \"quiet\"")
+            && contains(in report.stdout.as_slice(), in "\"fixable\": false")
+            && fix.error.as_bytes().len() != 0
+            && fix.candidate.len() == 0
+            && enforce.denied
+            && contains(
+                in enforce.stdout.as_slice(),
+                in "\"unavailable_denied_rules\": [\"unused_effect_capability\"]"
+            )
+    }
+
+    fn test_policy_groups_overrides_and_unavailable_deny() -> bool {
+        let source = "fn f(x: i64) -> bool { x == x }";
+        let allowed = lint_prepare(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper.groups]\ncorrectness = \"allow\"",
+            false
+        );
+        let overridden = lint_prepare(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper.groups]\ncorrectness = \"warn\"\n[lints.vesper]\ntautological_or_identical_op = \"deny\"",
+            false
+        );
+        let unavail_group = lint_prepare(
+            in "fn ok(x: i64) -> i64 { x }".as_bytes(),
+            true,
+            in "[lints.vesper.groups]\nperf = \"deny\"",
+            false
+        );
+        !allowed.declined
+            && !allowed.denied
+            && contains(in allowed.stdout.as_slice(), in "\"suppressed\": 1")
+            && contains(in allowed.stdout.as_slice(), in "\"diagnostics\": []")
+            && !overridden.declined
+            && overridden.denied
+            && contains(in overridden.stdout.as_slice(), in "\"code\": \"L0601\"")
+            && contains(in overridden.stdout.as_slice(), in "\"severity\": \"deny\"")
+            && !unavail_group.declined
+            && unavail_group.denied
+            && contains(in unavail_group.stdout.as_slice(), in "\"demote_alloc_to_region\"")
+            && contains(in unavail_group.stdout.as_slice(), in "\"status\": \"denied\"")
+    }
+
+    fn test_incomplete_rule_denies_fail_closed_without_findings() -> bool {
+        let source = "fn clean(x: i64) -> i64 { x }";
+        let configured = lint_prepare(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\ntautological_or_identical_op = 'deny'",
+            false
+        );
+        let scoped = lint_prepare(
+            in "@deny(tautological_or_identical_op)\nfn clean(x: i64) -> i64 { x }".as_bytes(),
+            true,
+            in "",
+            false
+        );
+        configured.denied
+            && contains(
+                in configured.stdout.as_slice(),
+                in "\"unavailable_denied_rules\": [\"tautological_or_identical_op\"]"
+            )
+            && scoped.denied
+            && contains(
+                in scoped.stdout.as_slice(),
+                in "\"unavailable_denied_rules\": [\"tautological_or_identical_op\"]"
+            )
+    }
+
+    fn test_scoped_lint_attributes_and_rationale() -> bool {
+        let bare = "@allow(tautological_or_identical_op)\nfn f(x: i64) -> bool { x == x }";
+        let bare_run = lint_prepare(in bare.as_bytes(), true, in "", false);
+        let justified = "@allow(tautological_or_identical_op, reason = \"reflexive check\")\nfn f(x: i64) -> bool { x == x }";
+        let justified_run = lint_prepare(in justified.as_bytes(), true, in "", false);
+        let block_scoped = "fn f(a: f64, b: f64) -> bool {\n    let inside = @allow(imprecise_float_equality, reason = \"bit test\") { a == b };\n    inside && a == b\n}";
+        let block_run = lint_prepare(in block_scoped.as_bytes(), true, in "", false);
+        !bare_run.declined
+            && bare_run.error.as_bytes().len() != 0
+            && !justified_run.declined
+            && !justified_run.denied
+            && justified_run.error.as_bytes().len() == 0
+            && contains(in justified_run.stdout.as_slice(), in "\"suppressed\": 1")
+            && !block_run.declined
+            && block_run.error.as_bytes().len() == 0
+            && contains(in block_run.stdout.as_slice(), in "\"code\": \"L0602\"")
+            && contains(in block_run.stdout.as_slice(), in "\"suppressed\": 1")
+    }
+
+    fn test_l0503_checked_range_accumulator() -> bool {
+        let source = "fn total() -> i64 eff [Fail[ArithOverflow]] { let mut acc: i64 = 0; for item in 0..4 { acc += item; } acc }";
+        let wrapped = "fn total() -> i64 { let mut acc: i64 = 0; for item in 0..4 { acc = wrapping_add(acc, item); } acc }";
+        let found = lint_source(in source.as_bytes(), true);
+        let ignored = lint_source(in wrapped.as_bytes(), true);
+        contains(in found.stdout.as_slice(), in "\"code\": \"L0503\"")
+            && !contains(in ignored.stdout.as_slice(), in "\"code\": \"L0503\"")
+    }
+
+    fn test_sugar_fold_l0502_and_transactional_fix() -> bool {
+        let source = "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(ok: bool) { if (ok) { ping(); } }";
+        let report = lint_prepare(in source.as_bytes(), true, in "", false);
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        if report.declined
+            || fixed.declined
+            || fixed.error.as_bytes().len() != 0
+            || fixed.candidate.len() == 0
+        {
+            return false;
+        }
+        let recheck = lint_prepare(in fixed.candidate.as_slice(), true, in "", false);
+        let tied = "sugar a: stmt { rule (a $c:expr $b:block) => { if $c $b } }\nsugar b: stmt { rule (b $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(ok: bool) { if (ok) { ping(); } }";
+        let tied_fix = lint_prepare(in tied.as_bytes(), true, in "", true);
+        contains(in report.stdout.as_slice(), in "\"code\": \"L0502\"")
+            && contains(in report.stdout.as_slice(), in "\"fixable\": true")
+            && contains(in fixed.stdout.as_slice(), in "\"changed\": true")
+            && contains(in fixed.candidate.as_slice(), in "unless ok { ping(); }")
+            && !recheck.declined
+            && !contains(in recheck.stdout.as_slice(), in "\"code\": \"L0502\"")
+            && !tied_fix.declined
+            && tied_fix.candidate.len() == 0
+            && contains(in tied_fix.stdout.as_slice(), in "\"fixable\": false")
+    }
+
+    fn test_transactional_fix_l0102_l0104_l0621_and_comments() -> bool {
+        let source = "effect Audit { fn event(); }\ncopy struct Pair { a: u64 }\nfn f(c: bool, a: u64) -> Pair eff [/* keep */ Audit] {\n    let _b = if c { true } else { false };\n    Pair { a: a }\n}";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        if fixed.declined || fixed.error.as_bytes().len() != 0 || fixed.candidate.len() == 0 {
+            return false;
+        }
+        let recheck = lint_prepare(in fixed.candidate.as_slice(), true, in "", false);
+        contains(in fixed.stdout.as_slice(), in "\"changed\": true")
+            && contains(in fixed.candidate.as_slice(), in "/* keep */")
+            && contains(in fixed.candidate.as_slice(), in "(c)")
+            && contains(in fixed.candidate.as_slice(), in "Pair { a }")
+            && !recheck.declined
+            && contains(in recheck.stdout.as_slice(), in "\"diagnostics\": []")
+    }
+}

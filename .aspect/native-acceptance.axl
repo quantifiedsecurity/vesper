@@ -175,6 +175,160 @@ test_fmt = task(
     implementation = _test_fmt,
 )
 
+_CLI_WASM = "//:cli_wasm"
+_LINT_WORKERS = 4
+_LINT_POLL_MS = 5
+_LINT_STATUSES = ["checked", "partial"]
+
+def _lint_exclusions(ctx: TaskContext, root: str):
+    lines = ctx.std.fs.read_to_string(root + "/scripts/lint-exclude.txt").splitlines()
+    exact = {}
+    prefixes = []
+    for raw in lines:
+        entry = raw.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if entry.endswith("/"):
+            prefixes.append(entry)
+        else:
+            exact[entry] = True
+    return exact, prefixes
+
+def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> int:
+    tracked = sorted([path for path in capture(ctx, "git", ["ls-files", "-z", "--", "*.ves"], root).split("\x00") if path])
+    known = {path: True for path in tracked}
+    exact_skip, prefix_skip = _lint_exclusions(ctx, root)
+    stale = [path for path in sorted(exact_skip) if path not in known]
+    for prefix in prefix_skip:
+        if not any([path.startswith(prefix) for path in tracked]):
+            stale.append(prefix)
+    if stale:
+        ctx.std.process.exit(1, "lint-exclude.txt lists paths that match no tracked .ves files: " + ", ".join(stale))
+    files = [path for path in tracked if path not in exact_skip and not any([path.startswith(prefix) for prefix in prefix_skip])]
+    if not files:
+        ctx.std.process.exit(1, "no .ves files to lint")
+    scratch = scratch_dir(ctx, "vesper-lint-")
+    target = cli_wasm
+    if not target.endswith(".cwasm"):
+        target = scratch + "/vesper-cli.cwasm"
+        check(ctx, wasmtime, ["compile", cli_wasm, "-o", target], root)
+    active = []
+    next_idx = 0
+    seq = 0
+    checked_count = 0
+    partial_count = 0
+    bad = []
+    for _tick in range(len(files) * 12000 + 1000):
+        for _slot in range(_LINT_WORKERS):
+            if len(active) >= _LINT_WORKERS or next_idx >= len(files):
+                break
+            path = files[next_idx]
+            next_idx += 1
+            stdout = "%s/%d.out" % (scratch, seq)
+            stderr = "%s/%d.err" % (scratch, seq)
+            seq += 1
+            argv = ["run", "--allow-precompiled", "--dir", root + "::.", "--argv0", "vesper", target, "lint", path, "--json"]
+            child = command(ctx, wasmtime, argv, root).stdout(ctx.std.fs.create(stdout)).stderr(ctx.std.fs.create(stderr)).spawn()
+            active.append((path, child, stdout, stderr))
+        if not active:
+            break
+        still_running = []
+        for idx, entry in enumerate(active):
+            path, child, stdout, stderr = entry
+            wait_ms = _LINT_POLL_MS if idx == 0 else 0
+            status = child.try_wait(timeout_ms = wait_ms)
+            if status == None:
+                still_running.append(entry)
+                continue
+            out_text = ctx.std.fs.read_to_string(stdout)
+            err_text = ctx.std.fs.read_to_string(stderr)
+            report = json.try_decode(out_text)
+            if not status.success or report == None:
+                bad.append((path, "exit %d: %s" % (exit_code(status), err_text.strip() or out_text.strip())))
+                continue
+            lint_status = report.get("status")
+            diagnostics = report.get("diagnostics") or []
+            remaining_denied = (report.get("outcome") or {}).get("remaining_denied", 0)
+            if lint_status not in _LINT_STATUSES or diagnostics or remaining_denied != 0:
+                first_msg = diagnostics[0]["code"] + ": " + diagnostics[0]["message"] if diagnostics else str(lint_status)
+                bad.append((path, "%s (%d diagnostic(s), %d denied)" % (first_msg, len(diagnostics), remaining_denied)))
+                continue
+            if lint_status == "checked":
+                checked_count += 1
+            else:
+                partial_count += 1
+        active = still_running
+    if active:
+        for _path, child, _stdout, _stderr in active:
+            child.kill()
+            child.wait()
+        ctx.std.process.exit(1, "vesper lint timed out with %d active file(s)" % len(active))
+    for path, detail in bad:
+        ctx.std.io.stdout.write("%s: %s\n" % (path, detail))
+    if bad:
+        ctx.std.io.stderr.write(
+            "%d of %d .ves files failed vesper lint. Fix the findings or add a reviewed entry to scripts/lint-exclude.txt.\n" %
+            (len(bad), len(files)),
+        )
+        return 1
+    excluded_count = len(tracked) - len(files)
+    ctx.std.io.stdout.write(
+        "vesper lint: %d files clean (%d checked, %d partial), %d excluded\n" %
+        (len(files), checked_count, partial_count, excluded_count),
+    )
+    return 0
+
+def _check_lint(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    values = ctx.args.tool_args
+    cli_wasm = None
+    wasmtime = None
+    i = 0
+    for _ in range(len(values)):
+        if i >= len(values):
+            break
+        arg = values[i]
+        if arg == "--cli" and i + 1 < len(values):
+            cli_wasm = root_path(ctx.std.env.current_dir(), values[i + 1])
+            i += 2
+        elif arg.startswith("--cli="):
+            cli_wasm = root_path(ctx.std.env.current_dir(), arg.removeprefix("--cli="))
+            i += 1
+        elif arg == "--wasmtime" and i + 1 < len(values):
+            wasmtime = root_path(ctx.std.env.current_dir(), values[i + 1])
+            i += 2
+        elif arg.startswith("--wasmtime="):
+            wasmtime = root_path(ctx.std.env.current_dir(), arg.removeprefix("--wasmtime="))
+            i += 1
+        else:
+            ctx.std.process.exit(2, "Expected --cli <vesper-cli.wasm> [--wasmtime <wasmtime>]")
+    if not cli_wasm:
+        ctx.std.process.exit(2, "Expected --cli <vesper-cli.wasm> [--wasmtime <wasmtime>]")
+    if not wasmtime:
+        wasmtime = ctx.std.env.var("WASMTIME_BIN") or capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    return _lint_check(ctx, root, cli_wasm, wasmtime)
+
+check_lint = task(
+    kind = "check-lint",
+    group = ["acceptance"],
+    summary = "Lint tracked Vesper sources with the given Stage 2 CLI",
+    implementation = _check_lint,
+    args = {"tool_args": args.trailing_var_args(description = "Pass -- --cli <vesper-cli.wasm> [--wasmtime <wasmtime>].")},
+)
+
+def _test_lint(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    cli_wasm = ctx.std.env.var("VESPER_LINT_CLI") or executable(ctx, root, _CLI_WASM)
+    wasmtime = ctx.std.env.var("WASMTIME_BIN") or capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    return _lint_check(ctx, root, cli_wasm, wasmtime)
+
+test_lint = task(
+    kind = "test-lint",
+    group = ["acceptance"],
+    summary = "Lint tracked Vesper sources with the Stage 2 CLI",
+    implementation = _test_lint,
+)
+
 def _ci_host(ctx: TaskContext) -> int:
     root = ctx.std.env.var("PLATFORM_WORKSPACE") or ctx.std.env.aspect_root_dir()
     compiler = ctx.std.env.var("VESPER_NATIVE_BINARY")

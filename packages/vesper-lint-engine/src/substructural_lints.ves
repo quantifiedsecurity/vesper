@@ -1,0 +1,925 @@
+// Advisory §19.6 lints. Match checked, unoptimized Place IR; source tokens
+// distinguish an explicit `sink` from Vesper's default by-value pass mode.
+// No L0204 without a checked Alloc allocation site; current heap intrinsics
+// do not request that effect. No L0301 without a witnessed refactor: an
+// intact, stationary inout loan can legally cross abortable arithmetic.
+use @vesper/ast::{Ast, FnNode, list_len, none};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::world::{Adt, Variant};
+use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node};
+use @vesper/front::{Tokens};
+use @vesper/front::kinds::{k_sink};
+use @vesper/lint::{LintFail, analyze_modes};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
+use self::idioms::{IdiomFinding};
+
+const MODE: u64 = 103;
+const VIEW_COPY: u64 = 105;
+const FIP_FIELD_LAYOUT: u64 = 205;
+const CANONICAL: u64 = 302;
+
+const MODE_INOUT: u8 = 0;
+const MODE_SINK: u8 = 1;
+const CANONICAL_MASK: u8 = 0;
+const CANONICAL_NESTED_MASK: u8 = 1;
+const CANONICAL_SHIFT: u8 = 2;
+
+const MAX_FUNCTIONS: u64 = 256;
+const MAX_ACTIONS: u64 = 16384;
+const MAX_WORK: u64 = 1000000;
+const MAX_CALL_DEPTH: u64 = 64;
+
+// `analyze_modes` result: work, count, then (function, start, end,
+// parameter, message length, packed message) per finding.
+const MODE_COUNT: u64 = 1;
+const MODE_ROWS: u64 = 2;
+const MODE_START: u64 = 1;
+const MODE_END: u64 = 2;
+const MODE_MESSAGE_LEN: u64 = 4;
+const MODE_HEADER_WORDS: u64 = 5;
+const BYTES_PER_WORD: u64 = 8;
+
+// Place IR parameter header: name, pass, path count, paths, type and span.
+const PARAM_PASS: u64 = 1;
+const PARAM_PATH_COUNT: u64 = 2;
+const PARAM_TYPE_BASE: u64 = 3;
+const PARAM_FIXED_WORDS: u64 = 6;
+const PARAM_START_AFTER_TYPE: u64 = 1;
+const PARAM_END_AFTER_TYPE: u64 = 2;
+const READ_PATH: u64 = 1;
+const READ_PASS: u64 = 2;
+const READ_PROJECTION_COUNT: u64 = 3;
+const ARG_COUNT: u64 = 1;
+const ARG_START: u64 = 2;
+const ARG_WORDS: u64 = 4;
+const ARG_VALUE: u64 = 1;
+const ARG_ROOT: u64 = 2;
+const ARG_PATH: u64 = 3;
+const BIND_VALUE: u64 = 0;
+const BIND_KIND: u64 = 1;
+const SIMPLE_BIND_WORDS: u64 = 5;
+const BIND_SLOT: u64 = 4;
+const COPY_LEN_INSTS: u64 = 8;
+const COPY_BIND: u64 = 1;
+const COPY_DST_READ: u64 = 2;
+const COPY_SRC_READ: u64 = 3;
+const COPY_SRC_SLICE: u64 = 4;
+const COPY_EXTEND: u64 = 5;
+const COPY_INSPECT_READ: u64 = 6;
+const COPY_LEN: u64 = 7;
+const SEQ_NEW: Str = "New";
+const SEQ_AS_SLICE: Str = "AsSlice";
+const SEQ_EXTEND: Str = "Extend";
+const SEQ_LEN: Str = "Len";
+const FIP_BOX_NEW: Str = "BoxNew";
+const BOX_PATTERN: Str = "Box";
+const QUALIFIED_BOX_PATTERN: Str = "Box::Box";
+const BOX_FIELD: Str = "0";
+const PATH_SEP: Str = "::";
+// Place IR wire offsets for a constructor, relative to Pat::Constructor.
+const PAT_CTOR_NAME: u64 = 3;
+const PAT_CTOR_COUNT: u64 = 5;
+const PAT_FIELDS: u64 = 6;
+const BOX_BIND_VARIANT: u64 = 8;
+const PAT_FIELD_SLOT: u64 = 4;
+const PAT_FIELD_BIND_WORDS: u64 = 5;
+const DATA_COUNT: u64 = 1;
+const DATA_FIELDS: u64 = 2;
+const DATA_FIELD_WORDS: u64 = 2;
+const DATA_FIELD_VALUE: u64 = 1;
+const MATCH_ARMS: u64 = 2;
+const JUMP_COUNT: u64 = 1;
+const JUMP_VALUE: u64 = 2;
+const LEFT: u64 = 1;
+const RIGHT: u64 = 2;
+const LITERAL_LOW: u64 = 1;
+const LITERAL_HIGH: u64 = 2;
+const NO_ROW: u64 = 18446744073709551615;
+const BITS_8: u32 = 8;
+const BITS_16: u32 = 16;
+const BITS_32: u32 = 32;
+const BITS_64: u32 = 64;
+const BIT_AND: Str = "&";
+const BIT_OR: Str = "|";
+const BIT_XOR: Str = "^";
+const SHIFT_LEFT: Str = "<<";
+const SHIFT_RIGHT: Str = ">>";
+const WRAP_SHIFT_LEFT: Str = "<<%";
+const WRAP_SHIFT_RIGHT: Str = ">>%";
+
+pub fn substructural_rule(code: u64) -> bool {
+    code == MODE || code == VIEW_COPY || code == FIP_FIELD_LAYOUT || code == CANONICAL
+}
+
+pub fn substructural_message(item: IdiomFinding) -> Str {
+    if item.code == MODE {
+        if item.variant == MODE_SINK {
+            "this copy parameter is never consumed; consider `in` and updating its callers"
+        } else {
+            "this inout parameter is never written; consider `in` and updating its callers"
+        }
+    } else if item.code == VIEW_COPY {
+        "this byte buffer is copied only for inspection; consider binding a shared `as_slice()` view of the source"
+    } else if item.code == FIP_FIELD_LAYOUT {
+        "this reconstruction shifts retained fields in a size-compatible reuse slot; consider preserving their layout"
+    } else if item.variant == CANONICAL_SHIFT {
+        "shifting this integer by zero leaves it unchanged"
+    } else if item.variant == CANONICAL_NESTED_MASK {
+        "one of these nested integer masks is redundant"
+    } else {
+        "this integer mask leaves its operand unchanged"
+    }
+}
+
+fn finding(
+    inout found: ChunkSeq[IdiomFinding],
+    code: u64,
+    fi: u64,
+    start: u64,
+    end: u64,
+    variant: u8
+) {
+    found.push(IdiomFinding {
+        code: code,
+        function_index: fi,
+        start: start,
+        end: end,
+        variant: variant
+    });
+}
+
+fn inout_modes(
+    in facts: LintFacts,
+    functions: u64,
+    source_len: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let blob = match String::from_utf8(in facts.blob.as_slice()) {
+        Option::Some(blob) => blob,
+        Option::None => return,
+    };
+    let result = handle Fail[LintFail] in {
+        analyze_modes(
+            in facts.words.as_slice(),
+            in blob.as_str(),
+            MAX_FUNCTIONS,
+            MAX_ACTIONS,
+            MAX_WORK,
+            MAX_CALL_DEPTH
+        )
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u64](),
+    };
+    let mut at = MODE_ROWS;
+    for _i in 0..result.try_get(MODE_COUNT).unwrap_or(0) {
+        if wrapping_add(at, MODE_HEADER_WORDS) > result.len() {
+            break;
+        }
+        let fi = result.try_get(at).unwrap_or(NO_ROW);
+        let start = result.try_get(wrapping_add(at, MODE_START)).unwrap_or(0);
+        let end = result.try_get(wrapping_add(at, MODE_END)).unwrap_or(0);
+        if fi < functions && start < end && end <= source_len {
+            finding(inout found, MODE, fi, start, end, MODE_INOUT);
+        }
+        let n = result.try_get(wrapping_add(at, MODE_MESSAGE_LEN)).unwrap_or(0);
+        let packed = wrapping_add(n, wrapping_sub(BYTES_PER_WORD, 1)) / BYTES_PER_WORD;
+        at = wrapping_add(wrapping_add(at, MODE_HEADER_WORDS), packed);
+    }
+}
+
+fn operand(in world: LintWorld, inst: InstRow, offset: u64) -> u64 {
+    world.l.program.op(wrapping_add(inst.a, offset))
+}
+
+fn name_is(in world: LintWorld, sym: u64, in text: Str) -> bool {
+    world.l.ctx.names.spells(wrapping_u32(sym), in text.as_bytes())
+}
+
+fn row_for(in world: LintWorld, in facts: LintFacts, fi: u64) -> Option[FnRow] {
+    let start = facts.name_starts.try_get(fi).unwrap_or(NO_ROW);
+    let len = facts.name_lens.try_get(fi).unwrap_or(0);
+    let end = wrapping_add(start, len);
+    if start >= end || end > facts.blob.len() {
+        return Option::None;
+    }
+    let name = world.l.ctx.names.lookup(in facts.blob[start..end]);
+    if name == none() {
+        return Option::None;
+    }
+    for i in 0..world.l.program.fn_count() {
+        let row = world.l.program.function(i);
+        if row.name == name {
+            return Option::Some(row);
+        }
+    }
+    Option::None
+}
+
+fn explicit_sink(in tokens: Tokens, start: u64) -> bool {
+    let mut lo: u64 = 0;
+    let mut hi = tokens.start.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let pos = widen_u64(tokens.start.try_get(mid).unwrap_or(none()));
+        if pos < start {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    widen_u64(tokens.start.try_get(lo).unwrap_or(none())) == start
+        && tokens.kind.try_get(lo).unwrap_or(0) == k_sink()
+}
+
+// Scope: plain scalar copy parameters, and only fully visible direct
+// straight-line uses. Even a copy passed by value, returned or bound through
+// a read marked Sink is outside this proof. No assumptions about drop glue or
+// hidden uses in nested scopes, indirect calls, or opaque operations.
+fn sink_modes(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    f: FnNode,
+    row: FnRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if row.bc != 1 {
+        return;
+    }
+    let block = world.l.program.block(row.b0);
+    if block.term != Term::Return {
+        return;
+    }
+    let n = world.l.program.op(row.ha);
+    if n != list_len(in ast, f.params) {
+        return;
+    }
+    let mut owned = ChunkSeq::new[u64]();
+    for j in 0..block.ic {
+        let inst = world.l.program.inst(wrapping_add(block.i0, j));
+        if inst.op == Op::Read {
+            if operand(in world, inst, READ_PASS) != TyPass::In {
+                owned.push(operand(in world, inst, 0));
+            }
+        } else if inst.op != Op::Unit
+            && inst.op != Op::Const
+            && inst.op != Op::Bind
+            && inst.op != Op::Unary
+            && inst.op != Op::Binary
+            && inst.op != Op::Call
+        {
+            return;
+        }
+    }
+    let mut at = wrapping_add(row.ha, 1);
+    for _i in 0..n {
+        let name = world.l.program.op(at);
+        let pass = world.l.program.op(wrapping_add(at, PARAM_PASS));
+        let paths = world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT));
+        let ty_at = wrapping_add(wrapping_add(at, PARAM_TYPE_BASE), paths);
+        let ty = world.l.ctx.types.node(wrapping_u32(world.l.program.op(ty_at)));
+        let start = world.l.program.op(wrapping_add(ty_at, PARAM_START_AFTER_TYPE));
+        let end = world.l.program.op(wrapping_add(ty_at, PARAM_END_AFTER_TYPE));
+        at = wrapping_add(wrapping_add(at, PARAM_FIXED_WORDS), paths);
+        if pass != TyPass::Sink
+            || paths != 0
+            || ty.kind != TyKind::Named
+            || ty.n != 0
+            || !world.l.ctx.world.k.is_scalar(ty.name)
+            || start >= end
+            || end > widen_u64(f.end)
+            || !explicit_sink(in tokens, start)
+        {
+            continue;
+        }
+        let mut only_shared = true;
+        for j in 0..owned.len() {
+            if owned.try_get(j).unwrap_or(NO_ROW) == name {
+                only_shared = false;
+                break;
+            }
+        }
+        if only_shared {
+            finding(inout found, MODE, fi, start, end, MODE_SINK);
+        }
+    }
+}
+
+fn arg_offset(i: u64) -> u64 {
+    wrapping_add(ARG_START, wrapping_mul(i, ARG_WORDS))
+}
+
+fn builtin(
+    in world: LintWorld,
+    inst: InstRow,
+    op: u8,
+    kind: u64,
+    in label: Str,
+    args: u64
+) -> bool {
+    if inst.op != op
+        || inst.fallible != 0
+        || inst.n != arg_offset(args)
+        || operand(in world, inst, ARG_COUNT) != args
+    {
+        return false;
+    }
+    let pool = world.l.program.pool_row(operand(in world, inst, 0));
+    pool.kind == kind && name_is(in world, widen_u64(pool.label), in label)
+}
+
+fn seq(in world: LintWorld, inst: InstRow, in label: Str, args: u64) -> bool {
+    builtin(in world, inst, Op::Seq, PoolKind::MakeSeq, in label, args)
+}
+
+fn rooted_read(in world: LintWorld, inst: InstRow, root: u64, pass: u8) -> bool {
+    inst.op == Op::Read
+        && operand(in world, inst, 0) == root
+        && world.l.program.path(operand(in world, inst, READ_PATH)).n == 0
+        && operand(in world, inst, READ_PASS) == widen_u64(pass)
+        && operand(in world, inst, READ_PROJECTION_COUNT) == 0
+}
+
+fn uses_arg(
+    in world: LintWorld,
+    inst: InstRow,
+    i: u64,
+    value: InstRow,
+    pass: u8,
+    root: u64
+) -> bool {
+    let at = arg_offset(i);
+    operand(in world, inst, at) == widen_u64(pass)
+        && operand(in world, inst, wrapping_add(at, ARG_VALUE)) == widen_u64(value.dest)
+        && operand(in world, inst, wrapping_add(at, ARG_ROOT)) == root
+        && world.l.program.path(operand(in world, inst, wrapping_add(at, ARG_PATH))).n == 0
+}
+
+fn instruction_at(in world: LintWorld, block: BlockRow, i: u64) -> InstRow {
+    world.l.program.inst(wrapping_add(block.i0, i))
+}
+
+fn parameter_has_type(in world: LintWorld, row: FnRow, read: InstRow, pass: u8) -> bool {
+    let mut at = wrapping_add(row.ha, 1);
+    for _i in 0..world.l.program.op(row.ha) {
+        let paths = world.l.program.op(wrapping_add(at, PARAM_PATH_COUNT));
+        if paths == 0
+            && world.l.program.op(at) == operand(in world, read, 0)
+            && world.l.program.op(wrapping_add(at, PARAM_PASS)) == widen_u64(pass)
+            && world.l.program.op(wrapping_add(at, PARAM_TYPE_BASE)) == widen_u64(read.ty)
+        {
+            return true;
+        }
+        at = wrapping_add(wrapping_add(at, PARAM_FIXED_WORDS), paths);
+    }
+    false
+}
+
+fn byte_container(in world: LintWorld, ty: u32, container: u32) -> bool {
+    let t = world.l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.name != container || t.n != 1 {
+        return false;
+    }
+    let elem = world.l.ctx.types.node(world.l.ctx.types.arg(ty, 0));
+    elem.kind == TyKind::Named && elem.n == 0 && elem.name == world.l.ctx.world.k.u8_
+}
+
+// Match the entire straight-line body, not just a copy followed by a read:
+// fresh bytes are extended once from a whole shared sequence parameter, then
+// only their length is returned. No alias can outlive the body, and no
+// write, escape or opaque call can intervene. An immutable source parameter
+// makes binding its shared view legal for the whole block.
+fn redundant_view_copy(
+    in world: LintWorld,
+    f: FnNode,
+    row: FnRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if row.bc != 1 {
+        return;
+    }
+    let block = world.l.program.block(row.b0);
+    if block.term != Term::Return || block.ic != COPY_LEN_INSTS {
+        return;
+    }
+    let fresh = instruction_at(in world, block, 0);
+    let bind = instruction_at(in world, block, COPY_BIND);
+    if !seq(in world, fresh, in SEQ_NEW, 0)
+        || !byte_container(in world, fresh.ty, world.l.ctx.world.k.chunk_seq)
+        || bind.op != Op::Bind
+        || bind.n != SIMPLE_BIND_WORDS
+        || operand(in world, bind, BIND_KIND) != Pat::Bind
+        || operand(in world, bind, BIND_VALUE) != widen_u64(fresh.dest)
+    {
+        return;
+    }
+    let tmp = operand(in world, bind, BIND_SLOT);
+    let tmp_place = wrapping_add(tmp, 1);
+    let dst = instruction_at(in world, block, COPY_DST_READ);
+    let src = instruction_at(in world, block, COPY_SRC_READ);
+    let src_root = operand(in world, src, 0);
+    let view = instruction_at(in world, block, COPY_SRC_SLICE);
+    let extend = instruction_at(in world, block, COPY_EXTEND);
+    if !rooted_read(in world, dst, tmp, TyPass::Inout)
+        || dst.ty != fresh.ty
+        || !rooted_read(in world, src, src_root, TyPass::In)
+        || src_root == tmp
+        || src.ty != fresh.ty
+        || !parameter_has_type(in world, row, src, TyPass::In)
+        || !seq(in world, view, in SEQ_AS_SLICE, 1)
+        || !byte_container(in world, view.ty, world.l.ctx.world.k.slice)
+        || !uses_arg(in world, view, 0, src, TyPass::In, wrapping_add(src_root, 1))
+        || !seq(in world, extend, in SEQ_EXTEND, 2)
+        || !uses_arg(in world, extend, 0, dst, TyPass::Inout, tmp_place)
+        || !uses_arg(in world, extend, 1, view, TyPass::In, 0)
+    {
+        return;
+    }
+    let inspect = instruction_at(in world, block, COPY_INSPECT_READ);
+    let length = instruction_at(in world, block, COPY_LEN);
+    if !rooted_read(in world, inspect, tmp, TyPass::In)
+        || inspect.ty != fresh.ty
+        || !uses_arg(in world, length, 0, inspect, TyPass::In, tmp_place)
+    {
+        return;
+    }
+    let returned = world.l.program.op(block.ta);
+    if !seq(in world, length, in SEQ_LEN, 1) || returned != widen_u64(length.dest) {
+        return;
+    }
+    if extend.s0 < extend.s1 && extend.s0 >= widen_u64(f.start) && extend.s1 <= widen_u64(f.end) {
+        finding(inout found, VIEW_COPY, fi, extend.s0, extend.s1, 0);
+    }
+}
+
+fn variant_index(in world: LintWorld, adt: Adt, qualified: u64) -> Option[u64] {
+    // Only a fully qualified constructor of this exact checked nominal enum.
+    // Do not resolve a bare variant with a coincidentally matching name.
+    let mut text = ChunkSeq::new[u8]();
+    world.l.ctx.names.write(adt.name, inout text);
+    text.extend(in PATH_SEP.as_bytes());
+    let prefix = text.len();
+    for i in 0..widen_u64(adt.vn) {
+        let index = wrapping_add(widen_u64(adt.va), i);
+        let variant = world.l.ctx.world.variant(index);
+        if !variant.named {
+            continue;
+        }
+        world.l.ctx.names.write(variant.name, inout text);
+        if world.l.ctx.names.spells(wrapping_u32(qualified), in text.as_slice()) {
+            return Option::Some(index);
+        }
+        text.truncate(prefix);
+    }
+    Option::None
+}
+
+fn u64_field_index(in world: LintWorld, variant: Variant, name: u64) -> Option[u64] {
+    for i in 0..widen_u64(variant.fc) {
+        let field = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), i));
+        if widen_u64(field.name) == name {
+            let ty = world.l.ctx.types.node(field.ty);
+            if ty.kind == TyKind::Named && ty.n == 0 && ty.name == world.l.ctx.world.k.u64_ {
+                return Option::Some(i);
+            }
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+// Only a straight arm which destructures Box(E::Variant { binds... }) and
+// returns Box::new(E::Other { those same bindings... }). Requiring u64
+// fields and equal arity proves equal size and that declaration index is
+// proportional to byte offset (same enum tag and fixed-width fields).
+// The optimizer can already reuse by total size; this advisory does not
+// claim that a field offset change blocks BoxReuse.
+fn fip_arm(
+    in world: LintWorld,
+    block: BlockRow,
+    matched: InstRow,
+    enum_ty: u32,
+    adt: Adt
+) -> Option[InstRow] {
+    let p = block.ta;
+    if block.ic < 2
+        || block.term != Term::Jump
+        || world.l.program.op(wrapping_add(p, JUMP_COUNT)) != 1
+    {
+        return Option::None;
+    }
+    let bind = instruction_at(in world, block, 0);
+    let box_match = BIND_KIND;
+    let variant = BOX_BIND_VARIANT;
+    let outer_name = operand(in world, bind, wrapping_add(box_match, PAT_CTOR_NAME));
+    if bind.op != Op::Bind
+        || bind.n <= wrapping_add(variant, PAT_CTOR_COUNT)
+        || operand(in world, bind, BIND_VALUE) != widen_u64(matched.dest)
+        || operand(in world, bind, box_match) != Pat::Constructor
+        || (!name_is(in world, outer_name, in BOX_PATTERN)
+            && !name_is(in world, outer_name, in QUALIFIED_BOX_PATTERN))
+        || operand(in world, bind, wrapping_add(box_match, PAT_CTOR_COUNT)) != 1
+        || !name_is(in world, operand(in world, bind, wrapping_sub(variant, 1)), in BOX_FIELD)
+        || operand(in world, bind, variant) != Pat::Constructor
+    {
+        return Option::None;
+    }
+    let from = variant_index(
+        in world,
+        adt,
+        operand(in world, bind, wrapping_add(variant, PAT_CTOR_NAME))
+    )?;
+    let src = world.l.ctx.world.variant(from);
+    let n = widen_u64(src.fc);
+    let fields = wrapping_add(variant, PAT_FIELDS);
+    // Index by source field declaration order; written pattern order is
+    // not an offset. Every field has a distinct plain binder.
+    if n == 0
+        || operand(in world, bind, wrapping_add(variant, PAT_CTOR_COUNT)) != n
+        || bind.n != wrapping_add(fields, wrapping_mul(n, PAT_FIELD_BIND_WORDS))
+        || block.ic != wrapping_add(n, 3)
+    {
+        return Option::None;
+    }
+    let mut slots = ChunkSeq::new[u64]();
+    slots.resize(n, NO_ROW);
+    for i in 0..n {
+        let at = wrapping_add(fields, wrapping_mul(i, PAT_FIELD_BIND_WORDS));
+        if operand(in world, bind, wrapping_add(at, 1)) != Pat::Bind {
+            return Option::None;
+        }
+        let index = u64_field_index(in world, src, operand(in world, bind, at))?;
+        if slots.try_get(index).unwrap_or(0) != NO_ROW {
+            return Option::None;
+        }
+        let _ = slots.try_set(index, operand(in world, bind, wrapping_add(at, PAT_FIELD_SLOT)));
+    }
+    let data = instruction_at(in world, block, wrapping_add(n, 1));
+    let rebuild = instruction_at(in world, block, wrapping_sub(block.ic, 1));
+    if data.op != Op::Data
+        || data.ty != enum_ty
+        || operand(in world, data, DATA_COUNT) != n
+        || data.n != wrapping_add(DATA_FIELDS, wrapping_mul(n, DATA_FIELD_WORDS))
+        || rebuild.ty != matched.ty
+        || !builtin(in world, rebuild, Op::Fip, PoolKind::MakeFip, in FIP_BOX_NEW, 1)
+        || !uses_arg(in world, rebuild, 0, data, TyPass::Sink, 0)
+        || world.l.program.op(wrapping_add(p, JUMP_VALUE)) != widen_u64(rebuild.dest)
+    {
+        return Option::None;
+    }
+    let to = variant_index(in world, adt, operand(in world, data, 0))?;
+    let dst = world.l.ctx.world.variant(to);
+    if from == to || dst.fc != src.fc {
+        return Option::None;
+    }
+    let mut shifted = false;
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(n, false);
+    for i in 0..n {
+        let at = wrapping_add(DATA_FIELDS, wrapping_mul(i, DATA_FIELD_WORDS));
+        let to_index = u64_field_index(in world, dst, operand(in world, data, at))?;
+        let read = instruction_at(in world, block, wrapping_add(i, 1));
+        let name = operand(in world, read, 0);
+        if operand(in world, data, wrapping_add(at, DATA_FIELD_VALUE)) != widen_u64(read.dest)
+            || !rooted_read(in world, read, name, TyPass::Sink)
+        {
+            return Option::None;
+        }
+        let mut from_index = NO_ROW;
+        for j in 0..n {
+            if slots.try_get(j).unwrap_or(NO_ROW) == name {
+                from_index = j;
+                break;
+            }
+        }
+        if from_index == NO_ROW || used.try_get(from_index).unwrap_or(true) {
+            return Option::None;
+        }
+        let _ = used.try_set(from_index, true);
+        shifted = shifted || from_index != to_index;
+    }
+    if shifted {
+        Option::Some(rebuild)
+    } else {
+        Option::None
+    }
+}
+
+fn fip_layout(
+    in world: LintWorld,
+    f: FnNode,
+    row: FnRow,
+    block: BlockRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if f.fip || block.term != Term::Match || block.ic == 0 || !world.l.ctx.world.box_active {
+        return;
+    }
+    let matched = instruction_at(in world, block, wrapping_sub(block.ic, 1));
+    let root = operand(in world, matched, 0);
+    if world.l.program.op(block.ta) != widen_u64(matched.dest)
+        || !rooted_read(in world, matched, root, TyPass::Sink)
+        || !parameter_has_type(in world, row, matched, TyPass::Sink)
+    {
+        return;
+    }
+    let boxed = world.l.ctx.types.node(matched.ty);
+    if boxed.kind != TyKind::Named || boxed.name != world.l.ctx.world.k.box_ || boxed.n != 1 {
+        return;
+    }
+    let enum_ty = world.l.ctx.types.arg(matched.ty, 0);
+    let enum_node = world.l.ctx.types.node(enum_ty);
+    let adt_index = world.l.ctx.world.lookup(enum_node.name);
+    if enum_node.kind != TyKind::Named || enum_node.n != 0 || adt_index == none() {
+        return;
+    }
+    let adt = world.l.ctx.world.adt(adt_index);
+    if !adt.is_enum || adt.gn != 0 || adt.tile != 0 || adt.mode == TyMode::Copy {
+        return;
+    }
+    // Terminator pattern words are interleaved with Tag::Block arm targets.
+    // Only inspect actual targets, never an unrelated block with a Bind.
+    for i in MATCH_ARMS..block.tn {
+        let at = wrapping_add(block.ta, i);
+        if world.l.program.tag(at) != Tag::Block {
+            continue;
+        }
+        let target = world.l.program.op(at);
+        if target >= row.bc {
+            continue;
+        }
+        let arm = world.l.program.block(wrapping_add(row.b0, target));
+        if let Option::Some(rebuild) = fip_arm(in world, arm, matched, enum_ty, adt) {
+            if rebuild.s0 < rebuild.s1
+                && rebuild.s0 >= widen_u64(f.start)
+                && rebuild.s1 <= widen_u64(f.end)
+            {
+                finding(inout found, FIP_FIELD_LAYOUT, fi, rebuild.s0, rebuild.s1, 0);
+            }
+        }
+    }
+}
+
+// Width is known independently of the target. Do not infer an integer type
+// from a token, or assume that usize/isize are machine words of any one size.
+fn fixed_width(in world: LintWorld, ty: u32) -> u32 {
+    let t = world.l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.n != 0 {
+        return 0;
+    }
+    let k = world.l.ctx.world.k;
+    if t.name == k.u8_ || t.name == k.i8_ {
+        BITS_8
+    } else if t.name == k.u16_ || t.name == k.i16_ {
+        BITS_16
+    } else if t.name == k.u32_ || t.name == k.i32_ {
+        BITS_32
+    } else if t.name == k.u64_ || t.name == k.i64_ {
+        BITS_64
+    } else {
+        0
+    }
+}
+
+fn definition(in world: LintWorld, in defs: ChunkSeq[u64], value: u64) -> Option[InstRow] {
+    let at = defs.try_get(value).unwrap_or(NO_ROW);
+    if at == NO_ROW {
+        Option::None
+    } else {
+        Option::Some(world.l.program.inst(at))
+    }
+}
+
+fn word_mask(width: u32) -> u64 {
+    wrapping_shr_u64(NO_ROW, wrapping_sub(BITS_64, width))
+}
+
+fn literal_mask(in world: LintWorld, inst: InstRow, width: u32) -> Option[u64] {
+    if inst.op != Op::Const || operand(in world, inst, 0) != Lit::Int {
+        return Option::None;
+    }
+    // Keep only literals that are either nonnegative or already sign-extended
+    // into the high word. The checked binary fixes the low bits' width.
+    let high = operand(in world, inst, LITERAL_HIGH);
+    if high != 0 && high != NO_ROW {
+        return Option::None;
+    }
+    Option::Some(operand(in world, inst, LITERAL_LOW) & word_mask(width))
+}
+
+// Single-step canonical representatives of bounded, typed bit/shift terms.
+// Only literal evaluations and operations proven non-fallible are removed;
+// the retained operand can have effects and is still evaluated exactly once.
+fn canonicalize(
+    in world: LintWorld,
+    in defs: ChunkSeq[u64],
+    inst: InstRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if inst.op != Op::Binary || inst.fallible != 0 {
+        return;
+    }
+    let width = fixed_width(in world, inst.ty);
+    if width == 0 {
+        return;
+    }
+    let sym = operand(in world, inst, 0);
+    let and = name_is(in world, sym, in BIT_AND);
+    let zero_identity = name_is(in world, sym, in BIT_OR) || name_is(in world, sym, in BIT_XOR);
+    let shift = name_is(in world, sym, in SHIFT_LEFT)
+        || name_is(in world, sym, in SHIFT_RIGHT)
+        || name_is(in world, sym, in WRAP_SHIFT_LEFT)
+        || name_is(in world, sym, in WRAP_SHIFT_RIGHT);
+    if !and && !zero_identity && !shift {
+        return;
+    }
+    let right = match definition(in world, in defs, operand(in world, inst, RIGHT)) {
+        Option::Some(i) => i,
+        Option::None => return,
+    };
+    if shift {
+        if right.op == Op::Const
+            && operand(in world, right, 0) == Lit::Int
+            && operand(in world, right, LITERAL_LOW) == 0
+            && operand(in world, right, LITERAL_HIGH) == 0
+        {
+            finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_SHIFT);
+        }
+        return;
+    }
+    let left = match definition(in world, in defs, operand(in world, inst, LEFT)) {
+        Option::Some(i) => i,
+        Option::None => return,
+    };
+    let identity = if and { word_mask(width) } else { 0 };
+    let lm = literal_mask(in world, left, width);
+    let rm = literal_mask(in world, right, width);
+    if lm == Option::Some(identity) || rm == Option::Some(identity) {
+        finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_MASK);
+        return;
+    }
+    if !and
+        || left.op != Op::Binary
+        || left.fallible != 0
+        || left.ty != inst.ty
+        || operand(in world, left, 0) != sym
+    {
+        return;
+    }
+    if let Option::Some(outer) = rm {
+        if let Option::Some(inner) = definition(in world, in defs, operand(in world, left, RIGHT)) {
+            if let Option::Some(mask) = literal_mask(in world, inner, width) {
+                let intersection = outer & mask;
+                if intersection == outer || intersection == mask {
+                    finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_NESTED_MASK);
+                }
+            }
+        }
+    }
+}
+
+pub fn substructural_findings(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts
+) -> ChunkSeq[IdiomFinding] {
+    let mut found = ChunkSeq::new[IdiomFinding]();
+    if facts.declined != 0 || sorted.len() != facts.name_starts.len() {
+        return found;
+    }
+    inout_modes(in facts, sorted.len(), bytes.len(), inout found);
+    for fi in 0..sorted.len() {
+        let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+        if f.body == none() {
+            continue;
+        }
+        let row = match row_for(in world, in facts, fi) {
+            Option::Some(row) => row,
+            Option::None => continue,
+        };
+        sink_modes(in ast, in world, in tokens, f, row, fi, inout found);
+        redundant_view_copy(in world, f, row, fi, inout found);
+        // Only earlier same-block SSA definitions: no control-flow proof is
+        // needed to locate the operands of a reported operation.
+        let mut defs = ChunkSeq::new[u64]();
+        for b in 0..row.bc {
+            let block = world.l.program.block(wrapping_add(row.b0, b));
+            fip_layout(in world, f, row, block, fi, inout found);
+            for j in 0..block.ic {
+                let idx = wrapping_add(block.i0, j);
+                let inst = world.l.program.inst(idx);
+                if inst.s0 < inst.s1
+                    && inst.s0 >= widen_u64(f.start)
+                    && inst.s1 <= widen_u64(f.end)
+                {
+                    canonicalize(in world, in defs, inst, fi, inout found);
+                }
+                let value = widen_u64(inst.dest);
+                if value >= defs.len() {
+                    defs.resize(wrapping_add(value, 1), NO_ROW);
+                }
+                let _ = defs.try_set(value, idx);
+            }
+            for j in 0..block.ic {
+                let value = world.l.program.inst(wrapping_add(block.i0, j)).dest;
+                let _ = defs.try_set(widen_u64(value), NO_ROW);
+            }
+        }
+    }
+    found
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use @vesper/check-lower-input::{lint_facts, lint_sorted_functions, lint_world_of};
+    use @vesper/front::diag::{diags_new};
+    use @vesper/front::lex::{lex_raw};
+
+    fn run(in source: Str) -> Option[ChunkSeq[IdiomFinding]] {
+        let lower = lower_source(in source);
+        let mut code: u64 = 0;
+        let mut world = lint_world_of(in source, in lower.ast, inout code)?;
+        let facts = lint_facts(in lower.ast, inout world);
+        if facts.declined != 0 {
+            return Option::None;
+        }
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let sorted = lint_sorted_functions(in lower.ast);
+        Option::Some(substructural_findings(
+            in lower.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts
+        ))
+    }
+
+    fn has(in found: ChunkSeq[IdiomFinding], code: u64, fi: u64, variant: u8) -> bool {
+        for i in 0..found.len() {
+            if let Option::Some(item) = found.try_get(i) {
+                if item.code == code
+                    && item.function_index == fi
+                    && item.variant == variant
+                    && item.start < item.end
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn test_mode_diagnoses_inout_reads_and_explicit_shared_sink() -> bool {
+        let source = "fn z_write(inout x: u64) { x = 2; }\nfn b_shared(sink x: u64) -> u64 { inspect(in x) }\nfn inspect(in x: u64) -> u64 { x }\nfn a_read(inout x: u64) -> u64 { x }\nfn c_owned(sink x: u64) -> u64 { x }\nfn d_implicit(x: u64) -> u64 { inspect(in x) }";
+        match run(in source) {
+            Option::Some(found) =>
+                found.len() == 2
+                    && has(in found, MODE, 0, MODE_INOUT)
+                    && has(in found, MODE, 1, MODE_SINK),
+            Option::None => false,
+        }
+    }
+
+    fn test_view_copy_requires_nonoverlapping_readonly_inspection() -> bool {
+        let copy = "fn inspect(in src: ChunkSeq[u8]) -> u64 { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); buf.len() }";
+        let snapshot = "fn inspect(inout src: ChunkSeq[u8], needle: u8) -> Option[u64] { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); src.push(needle); buf.as_slice().find_byte(needle) }";
+        let returned = "fn copy(in src: ChunkSeq[u8]) -> ChunkSeq[u8] { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); buf }";
+        match (run(in copy), run(in snapshot), run(in returned)) {
+            (Option::Some(a), Option::Some(c), Option::Some(d)) =>
+                has(in a, VIEW_COPY, 0, 0)
+                    && !has(in c, VIEW_COPY, 0, 0)
+                    && !has(in d, VIEW_COPY, 0, 0),
+            _ => false,
+        }
+    }
+
+    fn test_fip_reports_only_proven_layout_shift() -> bool {
+        let source = "affine enum Record { Cold { key: u64, stamp: u64 }, Hot { stamp: u64, key: u64 } }\nfn heat(sink record: Box[Record]) -> Box[Record] { match record { Box(Record::Cold { key, stamp }) => Box::new(Record::Hot { stamp, key }), Box(Record::Hot { stamp, key }) => Box::new(Record::Hot { stamp, key }) } }";
+        match run(in source) {
+            Option::Some(found) => found.len() == 1 && has(in found, FIP_FIELD_LAYOUT, 0, 0),
+            Option::None => false,
+        }
+    }
+
+    fn test_canonicalizes_typed_masks_and_zero_shifts_only() -> bool {
+        let source = "fn nontrivial(x: u8) -> u8 { (x & 7) & 10 }\nfn identity(x: u8) -> u8 { x & 255 }\nfn nested(x: u8) -> u8 { (x & 7) & 15 }\nfn shift(x: u64) -> u64 { x <<% 0 }\nfn real_shift(x: u64) -> u64 { x <<% 1 }";
+        match run(in source) {
+            Option::Some(found) =>
+                found.len() == 3
+                    && has(in found, CANONICAL, 0, CANONICAL_MASK)
+                    && has(in found, CANONICAL, 1, CANONICAL_NESTED_MASK)
+                    && has(in found, CANONICAL, 4, CANONICAL_SHIFT),
+            Option::None => false,
+        }
+    }
+}

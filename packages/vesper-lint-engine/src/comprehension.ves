@@ -1,0 +1,182 @@
+// A checked local accumulator with exactly the footprint of the range
+// rule of @vesper-std/core::iter::sum/count. Recommendations only: the
+// spelling of an import and the expanded candidate still require a package
+// transaction. Deliberately exclude wrapping arithmetic and arbitrary calls.
+use @vesper/ast::{
+    Ast, ExprNode, StmtNode, expr_at, list_at, list_len, lit_at, none, pat_at, EX_BLOCK, EX_IF,
+    EX_LITERAL, EX_NAME, LIT_INT
+};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper-std/arena::{idx_from_raw};
+use self::idioms::{IdiomFinding, push_children};
+
+pub const COMPREHENSION: u64 = 503;
+const VARIANT_SUM: u8 = 0;
+const VARIANT_COUNT: u8 = 1;
+const LET_STATEMENT: u8 = 1;
+const EXPRESSION_STATEMENT: u8 = 2;
+const BIND_PATTERN: u8 = 2;
+const FOR_EXPR: u8 = 18;
+const RANGE_EXPR: u8 = 19;
+const ASSIGN_EXPR: u8 = 12;
+const ACCUMULATOR_STATEMENTS: u64 = 2;
+
+fn statement(in a: Ast, block: ExprNode, index: u64) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](list_at(in a, block.a, index)),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn literal_is(in a: Ast, e: ExprNode, value: u64) -> bool {
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let literal = lit_at(in a, e.a);
+    literal.kind == LIT_INT && !literal.neg && literal.bits == value
+}
+
+fn integer_bound(in a: Ast, id: u32) -> bool {
+    let e = expr_at(in a, id);
+    e.kind == EX_LITERAL && lit_at(in a, e.a).kind == LIT_INT
+}
+
+fn only_expression(in a: Ast, e: ExprNode) -> ExprNode {
+    if e.kind == EX_BLOCK {
+        let n = list_len(in a, e.a);
+        if n == 0 {
+            return expr_at(in a, e.b);
+        }
+        if n == 1 && e.b == none() {
+            let s = statement(in a, e, 0);
+            if s.kind == EXPRESSION_STATEMENT {
+                return expr_at(in a, s.value);
+            }
+        }
+    }
+    expr_at(in a, none())
+}
+
+fn add_rhs(in a: Ast, e: ExprNode, acc: u32) -> ExprNode {
+    let place = expr_at(in a, e.b);
+    if e.kind == ASSIGN_EXPR && place.kind == EX_NAME && place.a == acc {
+        let op = lint_name_bytes(in a, e.a);
+        if op.as_slice().eq(in "+=".as_bytes()) {
+            return expr_at(in a, e.c);
+        }
+    }
+    expr_at(in a, none())
+}
+
+fn accumulator(in a: Ast, in world: LintWorld, block: ExprNode, fi: u64) -> Option[IdiomFinding] {
+    if block.kind != EX_BLOCK || list_len(in a, block.a) != ACCUMULATOR_STATEMENTS {
+        return Option::None;
+    }
+    let initial = statement(in a, block, 0);
+    let loop_stmt = statement(in a, block, 1);
+    let acc = pat_at(in a, initial.pat);
+    let tail = expr_at(in a, block.b);
+    if initial.kind != LET_STATEMENT
+        || !initial.mutable
+        || acc.kind != BIND_PATTERN
+        || tail.kind != EX_NAME
+        || tail.a != acc.a
+        || !literal_is(in a, expr_at(in a, initial.value), 0)
+        || loop_stmt.kind != EXPRESSION_STATEMENT
+    {
+        return Option::None;
+    }
+    let ty = world.l.ctx.world.expr_type(widen_u64(tail.start), widen_u64(tail.end));
+    if ty == none() {
+        return Option::None;
+    }
+    let t = world.l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.n != 0 || !world.l.ctx.world.k.is_integer(t.name) {
+        return Option::None;
+    }
+    let loop_expr = expr_at(in a, loop_stmt.value);
+    let bounds = expr_at(in a, loop_expr.b);
+    let element = pat_at(in a, loop_expr.a);
+    if loop_expr.kind != FOR_EXPR
+        || element.kind != BIND_PATTERN
+        || element.a == acc.a
+        || bounds.kind != RANGE_EXPR
+        || !integer_bound(in a, bounds.a)
+        || !integer_bound(in a, bounds.b)
+    {
+        return Option::None;
+    }
+    let body = only_expression(in a, expr_at(in a, loop_expr.c));
+    let rhs = add_rhs(in a, body, acc.a);
+    let variant = if bounds.c == 0
+        && (rhs.kind == EX_NAME && rhs.a == element.a
+            || rhs.kind == EX_LITERAL && lit_at(in a, rhs.a).kind == LIT_INT)
+    {
+        VARIANT_SUM
+    } else if body.kind == EX_IF && body.c == none() && t.name == world.l.ctx.world.k.u64_ {
+        let cond = expr_at(in a, body.a);
+        let rhs = add_rhs(in a, only_expression(in a, expr_at(in a, body.b)), acc.a);
+        if !literal_is(in a, rhs, 1)
+            || cond.kind != EX_LITERAL
+            || lit_at(in a, cond.a).kind != @vesper/ast::LIT_BOOL
+        {
+            return Option::None;
+        }
+        VARIANT_COUNT
+    } else {
+        return Option::None;
+    };
+    Option::Some(IdiomFinding {
+        code: COMPREHENSION,
+        function_index: fi,
+        start: widen_u64(block.start),
+        end: widen_u64(block.end),
+        variant
+    })
+}
+
+pub fn comprehension_findings(
+    in a: Ast,
+    in world: LintWorld,
+    in sorted: ChunkSeq[u32]
+) -> ChunkSeq[IdiomFinding] {
+    let mut findings = ChunkSeq::new[IdiomFinding]();
+    let mut visited = ChunkSeq::new[bool]();
+    visited.resize(a.exprs.len(), false);
+    let mut stack = ChunkSeq::new[u32]();
+    for fi in 0..sorted.len() {
+        let f = lint_fn_node(in a, sorted.try_get(fi).unwrap_or(none()));
+        if f.body == none() {
+            continue;
+        }
+        stack.push(f.body);
+        loop {
+            let id = match stack.pop() {
+                Option::Some(id) => id,
+                Option::None => break,
+            };
+            if visited.try_get(widen_u64(id)).unwrap_or(true) {
+                continue;
+            }
+            let _ = visited.try_set(widen_u64(id), true);
+            let block = expr_at(in a, id);
+            if block.start < block.end {
+                match accumulator(in a, in world, block, fi) {
+                    Option::Some(item) => findings.push(item),
+                    Option::None => {},
+                }
+            }
+            push_children(in a, block, inout stack);
+        }
+    }
+    findings
+}
+
+pub fn comprehension_message(item: IdiomFinding) -> Str {
+    if item.variant == VARIANT_COUNT {
+        "use count{...} for this checked range accumulator"
+    } else {
+        "use sum{...} for this checked range accumulator"
+    }
+}

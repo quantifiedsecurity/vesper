@@ -54,9 +54,10 @@ use @vesper/front::lex::{
 use @vesper/front::diag::{diags_new, diag_push_limit, oversize_diag};
 use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
 use @vesper/front::parse::{
-    BracketType, bracket_member_at, bracket_type_at, dyn_trait_start, value_type_arg, hard_depth,
-    head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens, parse_tokens,
-    sugar_operator_at, integer_word, integer_wide, operand_end
+    BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, bracket_member_at, bracket_type_at,
+    dyn_trait_start, value_type_arg, hard_depth, head_word, parse_surface_tokens,
+    parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
+    integer_wide, operand_end
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::kinds::{
@@ -1294,6 +1295,26 @@ fn attr_paren_args(inout l: L) {
     }
 }
 
+fn at_lint_attr(in l: L, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in l, offset) == k_at()
+        && (at_text(in l, name, in LINT_ALLOW)
+            || at_text(in l, name, in LINT_WARN)
+            || at_text(in l, name, in LINT_DENY))
+}
+
+fn lint_attr(inout l: L) -> bool {
+    if !at_lint_attr(in l, 0) {
+        return false;
+    }
+    bump(inout l);
+    bump(inout l);
+    if at(in l, k_l_paren()) {
+        attr_paren_args(inout l);
+    }
+    true
+}
+
 // `Parser::test_attr`.
 fn consume_test_attr(inout l: L) -> bool {
     if at(in l, k_at())
@@ -1322,7 +1343,7 @@ fn derive_attr(inout l: L, inout requests: ChunkSeq[u32], seen: u8) -> u8 {
             break;
         }
         let bit = derive_bit(tword(in l, idx(in l, 0)));
-        if bit != 0 && traits & bit == 0 {
+        if bit != 0 && (traits & bit) == 0 {
             let start = cur_start(in l);
             let name = upper(inout l);
             let end = l.last;
@@ -1375,6 +1396,7 @@ fn pub_item_follows(in l: L) -> bool {
         || nth(in l, 1) == k_fn()
         || is_type_decl_kind(nth(in l, 1))
         || (is_mode_kind(nth(in l, 1)) && is_type_decl_kind(nth(in l, 2)))
+        || at_lint_attr(in l, 1)
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
@@ -1543,6 +1565,9 @@ fn declaration(inout l: L) -> u32 {
     loop {
         if fip_attr(inout l) {
             fip = true;
+            continue;
+        }
+        if lint_attr(inout l) {
             continue;
         }
         if consume_test_attr(inout l) {
@@ -4118,6 +4143,7 @@ fn is_block_like(k: u8) -> bool {
 }
 
 pub fn block(inout l: L) -> u32 {
+    while lint_attr(inout l) {}
     let outer = vals_mark(in l);
     let start = cur_start(in l);
     expect(inout l, k_l_brace());
@@ -5637,7 +5663,7 @@ fn primary(inout l: L) -> u32 {
     if k == k_l_bracket() {
         return array_literal(inout l, start);
     }
-    if k == k_l_brace() {
+    if at_lint_attr(in l, 0) || k == k_l_brace() {
         return block(inout l);
     }
     // `a && if b { x } else { y }`, `a || match v { .. }`: an operand.
@@ -6810,10 +6836,14 @@ fn run(inout l: L) {
     for j in 0..nsig {
         let i = w(u32_at(in l.p.sig, j));
         let k = tk(in l, i);
-        if !l.tests && depth == 0 && k == k_lower() && tword(in l, i) == w_test() && inc(j) < nsig {
-            if tk(in l, w(u32_at(in l.p.sig, inc(j)))) == k_l_brace() {
-                skipping_test = true;
-            }
+        if !l.tests
+            && depth == 0
+            && k == k_lower()
+            && tword(in l, i) == w_test()
+            && inc(j) < nsig
+            && tk(in l, w(u32_at(in l.p.sig, inc(j)))) == k_l_brace()
+        {
+            skipping_test = true;
         }
         if k == k_l_brace() {
             depth = inc(depth);

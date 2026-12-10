@@ -1,0 +1,1350 @@
+// Automatic reverse matching for a deliberately small, syntax-provable subset.
+// Work from the unexpanded surface CST: generated nodes are never candidates.
+
+use @vesper/ast::dump::{dump_ast};
+use @vesper/ast::lower::{lower_source};
+use @vesper/front::kinds::{
+    k_and, k_bang, k_block_comment, k_colon, k_comma, k_comment, k_dollar, k_else, k_false, k_if,
+    k_int, k_l_brace, k_l_paren, k_lower, k_or, k_r_brace, k_r_paren, k_semi, k_true
+};
+use @vesper/front::tree::{NodeKind};
+use self::driver::{
+    Cst, Imports, call_node, children_of, definition_header, expand_bounded, imports_none, leaf_k,
+    leaf_is, n_end, n_start, node_at, parse_bootstrap, range_of, reverse_hole, reverse_region,
+    reverse_region_bounds, reverse_region_count, sig_start, visible_import, visible_import_count
+};
+use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
+use self::template::{add, b8, inc, sub, w64};
+
+pub const DEFAULT_REVERSE_WORK: u64 = 4194304;
+const MAX_MATCHES: u64 = 32;
+const MAX_RULES: u64 = 128;
+const MAX_RULE_BYTES: u64 = 4096;
+const MAX_FOLD_BYTES: u64 = 16384;
+const MIN_PROBE_WORK: u64 = 4096;
+const MAX_PROBE_WORK: u64 = 524288;
+const PROBE_PASSES: u64 = 32;
+const NO_NODE: u64 = 18446744073709551615;
+const EXPR_HOLE: u8 = 1;
+const BLOCK_HOLE: u8 = 2;
+
+const BYTE_NEWLINE: u8 = 10;
+const BYTE_SPACE: u8 = 32;
+const BYTE_QUOTE: u8 = 34;
+const BYTE_OPEN_PAREN: u8 = 40;
+const BYTE_CLOSE_PAREN: u8 = 41;
+const BYTE_DOT: u8 = 46;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_AT: u8 = 64;
+
+pub struct ReverseSugarMatch {
+    pub start: u64,
+    pub end: u64,
+    pub name: ChunkSeq[u8],
+    pub replacement: ChunkSeq[u8],
+    pub original_cost: u64,
+    pub replacement_cost: u64,
+}
+
+copy struct Hole {
+    // Token positions of this hole's name in the two rule fragments.
+    pattern: u64,
+    template: u64,
+    sort: u8,
+}
+
+struct Rule {
+    name: ChunkSeq[u8],
+    pattern: ChunkSeq[u8],
+    pt: Toks,
+    template: ChunkSeq[u8],
+    tt: Toks,
+    holes: ChunkSeq[Hole],
+    expression: bool,
+    rule_start: u64,
+    rule_end: u64,
+    import_id: u64,
+    // A stmt template ending in ';' includes the original terminator in the edit.
+    semi: bool,
+}
+
+struct Matched {
+    values: ChunkSeq[u64],
+    outer_stripped: bool,
+    hole_stripped: ChunkSeq[bool],
+}
+
+fn spend(inout work: u64, amount: u64) -> bool {
+    if amount > work {
+        work = 0;
+        return false;
+    }
+    work = sub(work, amount);
+    true
+}
+
+fn fragment(in source: ChunkSeq[u8], in cst: Cst, node: u64) -> ChunkSeq[u8] {
+    range_of(in source, inc(sig_start(in cst, node)), sub(n_end(in cst, node), 1))
+}
+
+fn hole_at(in holes: ChunkSeq[Hole], i: u64) -> Hole {
+    match holes.try_get(i) {
+        Option::Some(hole) => hole,
+        Option::None => Hole { pattern: 0, template: 0, sort: 0 },
+    }
+}
+
+fn find_hole(in rule: Rule, pos: u64, in_pattern: bool) -> u64 {
+    for i in 0..rule.holes.len() {
+        let hole = hole_at(in rule.holes, i);
+        if pos
+            == (
+                if in_pattern {
+                    hole.pattern
+                } else {
+                    hole.template
+                }
+            )
+        {
+            return i;
+        }
+    }
+    NO_NODE
+}
+
+// Do not infer effect or name-resolution facts from spelling. The literal
+// template vocabulary contains only fixed, effect-free control/boolean forms
+// and constants. Everything else must come from the caller's single-use hole.
+fn core_literal(kind: u8) -> bool {
+    kind == k_if()
+        || kind == k_else()
+        || kind == k_true()
+        || kind == k_false()
+        || kind == k_l_brace()
+        || kind == k_r_brace()
+        || kind == k_l_paren()
+        || kind == k_r_paren()
+        || kind == k_semi()
+        || kind == k_int()
+        || kind == k_bang()
+        || kind == k_and()
+        || kind == k_or()
+}
+
+fn compile_rule(
+    in source: ChunkSeq[u8],
+    in cst: Cst,
+    decl: u64,
+    import_id: u64,
+    in alias: ChunkSeq[u8],
+    inout work: u64
+) -> Option[Rule] {
+    let width = sub(n_end(in cst, decl), n_start(in cst, decl));
+    if width > MAX_RULE_BYTES || !spend(inout work, wrapping_mul(width, width)) {
+        return Option::None;
+    }
+    // A lone `in` token preceding an expr is a pass-mode modifier, not a
+    // structural delimiter. Only accept modifiers once exact PCG agreement
+    // can be checked; the first subset has no explicit pass modes at all.
+    let header = match definition_header(in source, in cst, decl) {
+        Result::Ok(header) => header,
+        Result::Err(_) => return Option::None,
+    };
+    if header.op != NO_NODE || header.effect_start != NO_NODE {
+        return Option::None;
+    }
+    let expression = leaf_is(in cst, in source, header.sort_leaf, in "expr");
+    if !expression && !leaf_is(in cst, in source, header.sort_leaf, in "stmt") {
+        return Option::None;
+    }
+    let rules = children_of(in cst, decl, NodeKind::SugarRule);
+    if rules.len() != 1 {
+        return Option::None;
+    }
+    let p = children_of(in cst, w64(in rules, 0), NodeKind::SugarPattern);
+    let t = children_of(in cst, w64(in rules, 0), NodeKind::SugarTemplate);
+    if p.len() != 1 || t.len() != 1 {
+        return Option::None;
+    }
+    let pattern = fragment(in source, in cst, w64(in p, 0));
+    let template = fragment(in source, in cst, w64(in t, 0));
+    let pt = match reverse_tokens(in pattern) {
+        Option::Some(tokens) => tokens,
+        Option::None => return Option::None,
+    };
+    let tt = match reverse_tokens(in template) {
+        Option::Some(tokens) => tokens,
+        Option::None => return Option::None,
+    };
+    if kind(in pt, 0) != k_lower() || len(in tt) == 0 {
+        return Option::None;
+    }
+    let mut holes = ChunkSeq::new[Hole]();
+    let mut at: u64 = 1;
+    while at < len(in pt) {
+        if kind(in pt, at) != k_dollar() {
+            if text_is(in pattern, in pt, at, in "in".as_bytes())
+                || text_is(in pattern, in pt, at, in "inout".as_bytes())
+                || text_is(in pattern, in pt, at, in "out".as_bytes())
+                || text_is(in pattern, in pt, at, in "sink".as_bytes())
+            {
+                return Option::None;
+            }
+            at = inc(at);
+            continue;
+        }
+        let name = inc(at);
+        if kind(in pt, name) != k_lower() || kind(in pt, inc(name)) != k_colon() {
+            return Option::None;
+        }
+        let sort_at = add(name, 2);
+        let sort = if text_is(in pattern, in pt, sort_at, in "expr".as_bytes()) {
+            EXPR_HOLE
+        } else if text_is(in pattern, in pt, sort_at, in "block".as_bytes()) {
+            BLOCK_HOLE
+        } else {
+            return Option::None;
+        };
+        for i in 0..holes.len() {
+            if same_text(in pattern, in pt, name, in pattern, in pt, hole_at(in holes, i).pattern) {
+                return Option::None;
+            }
+        }
+        let mut use_at = NO_NODE;
+        for i in 1..len(in tt) {
+            if kind(in tt, sub(i, 1)) == k_dollar()
+                && same_text(in pattern, in pt, name, in template, in tt, i)
+            {
+                // A repeated expression can be memoized or moved by forward
+                // expansion. A repeated block can duplicate effects and drops.
+                if use_at != NO_NODE {
+                    return Option::None;
+                }
+                use_at = i;
+            }
+        }
+        if use_at == NO_NODE {
+            return Option::None;
+        }
+        holes.push(Hole { pattern: name, template: use_at, sort: sort });
+        at = inc(sort_at);
+    }
+    let last = sub(len(in tt), 1);
+    let semi = kind(in tt, last) == k_semi();
+    if expression && semi {
+        return Option::None;
+    }
+    let head = if alias.len() != 0 {
+        let alias_tokens = match reverse_tokens(in alias) {
+            Option::Some(tokens) => tokens,
+            Option::None => return Option::None,
+        };
+        if len(in alias_tokens) != 1 || kind(in alias_tokens, 0) != k_lower() {
+            return Option::None;
+        }
+        range_of(in alias, tok_s(in alias_tokens, 0), tok_e(in alias_tokens, 0))
+    } else {
+        range_of(in pattern, tok_s(in pt, 0), tok_e(in pt, 0))
+    };
+    let rule = Rule {
+        name: head,
+        pattern: pattern,
+        pt: pt,
+        template: template,
+        tt: tt,
+        holes: holes,
+        expression: expression,
+        rule_start: n_start(in cst, w64(in rules, 0)),
+        rule_end: n_end(in cst, w64(in rules, 0)),
+        import_id: import_id,
+        semi: semi,
+    };
+    at = 0;
+    while at < len(in rule.tt) {
+        if kind(in rule.tt, at) == k_dollar() {
+            let index = find_hole(in rule, inc(at), false);
+            if index == NO_NODE {
+                return Option::None;
+            }
+            at = add(at, 2);
+        } else {
+            if !core_literal(kind(in rule.tt, at)) {
+                return Option::None;
+            }
+            at = inc(at);
+        }
+    }
+    Option::Some(rule)
+}
+
+fn lower_bound(in tokens: Toks, byte: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = len(in tokens);
+    while lo < hi {
+        let mid = add(lo, sub(hi, lo) >> 1);
+        if tok_s(in tokens, mid) < byte {
+            lo = inc(mid);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn has_top_comma(in tokens: Toks, open: u64, close_end: u64) -> bool {
+    let mut i = inc(open);
+    let stop = sub(close_end, 1);
+    while i < stop {
+        if kind(in tokens, i) == k_comma() {
+            return true;
+        }
+        i = tree_end(in tokens, i);
+    }
+    false
+}
+
+fn is_scalar_token(k: u8) -> bool {
+    k == k_true() || k == k_false() || k == k_int()
+}
+
+// Match the literal skeleton. A block hole takes one braced tree; an expression
+// hole takes balanced tokens up to the next template boundary and may unwrap a
+// single non-tuple grouping pair `(x)` when proven safe by roundtrip + AST check.
+fn captures(
+    in rule: Rule,
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    first: u64,
+    end: u64
+) -> Option[Matched] {
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..wrapping_mul(rule.holes.len(), 2) {
+        values.push(0);
+    }
+    let mut hole_stripped = ChunkSeq::new[bool]();
+    let mut token = first;
+    let mut stop = end;
+    let mut outer_stripped = false;
+    if rule.expression
+        && kind(in tokens, token) == k_l_paren()
+        && tree_end(in tokens, token) == end
+        && sub(end, token) > 2
+        && !has_top_comma(in tokens, token, end)
+    {
+        token = inc(token);
+        stop = sub(stop, 1);
+        outer_stripped = true;
+    }
+    let mut at: u64 = 0;
+    while at < len(in rule.tt) {
+        if token >= stop {
+            return Option::None;
+        }
+        if kind(in rule.tt, at) == k_dollar() {
+            let slot = find_hole(in rule, inc(at), false);
+            let hole = hole_at(in rule.holes, slot);
+            let (limit, start_byte, end_byte, stripped) = if hole.sort == BLOCK_HOLE {
+                if kind(in tokens, token) != k_l_brace() {
+                    return Option::None;
+                }
+                let tree_hi = tree_end(in tokens, token);
+                if tree_hi <= token || tree_hi > stop {
+                    return Option::None;
+                }
+                (tree_hi, tok_s(in tokens, token), tok_e(in tokens, sub(tree_hi, 1)), true)
+            } else {
+                let next_at = add(at, 2);
+                let limit = if next_at == len(in rule.tt) {
+                    stop
+                } else if kind(in rule.tt, next_at) == k_dollar() {
+                    let next_slot = find_hole(in rule, inc(next_at), false);
+                    if hole_at(in rule.holes, next_slot).sort != BLOCK_HOLE {
+                        return Option::None;
+                    }
+                    let mut scan = token;
+                    while scan < stop && kind(in tokens, scan) != k_l_brace() {
+                        scan = tree_end(in tokens, scan);
+                    }
+                    scan
+                } else {
+                    let next_kind = kind(in rule.tt, next_at);
+                    let mut scan = token;
+                    while scan < stop
+                        && !(kind(in tokens, scan) == next_kind
+                            && same_text(
+                                in rule.template,
+                                in rule.tt,
+                                next_at,
+                                in source,
+                                in tokens,
+                                scan
+                            ))
+                    {
+                        scan = tree_end(in tokens, scan);
+                    }
+                    scan
+                };
+                if limit <= token || limit > stop {
+                    return Option::None;
+                }
+                let wrapped = kind(in tokens, token) == k_l_paren()
+                    && tree_end(in tokens, token) == limit
+                    && sub(limit, token) > 2
+                    && !has_top_comma(in tokens, token, limit);
+                let (inner_lo, inner_hi) = if wrapped {
+                    (inc(token), sub(limit, 1))
+                } else {
+                    (token, limit)
+                };
+                let scalar = sub(inner_hi, inner_lo) == 1
+                    && is_scalar_token(kind(in tokens, inner_lo));
+                let if_cond = (at > 0 && kind(in rule.tt, sub(at, 1)) == k_if())
+                    || (at > 1
+                        && kind(in rule.tt, sub(at, 2)) == k_if()
+                        && kind(in rule.tt, sub(at, 1)) == k_bang());
+                // A checked core `if` condition is bool (Copy). Otherwise
+                // only proven scalar literals warrant the sugar's In floor.
+                if !scalar && !if_cond {
+                    return Option::None;
+                }
+                (limit, tok_s(in tokens, inner_lo), tok_e(in tokens, sub(inner_hi, 1)), wrapped)
+            };
+            values.try_set(slot << 1, start_byte);
+            values.try_set(inc(slot << 1), end_byte);
+            hole_stripped.push(stripped);
+            token = limit;
+            at = add(at, 2);
+        } else {
+            if kind(in rule.tt, at) != kind(in tokens, token)
+                || !same_text(in rule.template, in rule.tt, at, in source, in tokens, token)
+            {
+                return Option::None;
+            }
+            token = inc(token);
+            at = inc(at);
+        }
+    }
+    if token != stop {
+        return Option::None;
+    }
+    Option::Some(Matched {
+        values: values,
+        outer_stripped: outer_stripped,
+        hole_stripped: hole_stripped,
+    })
+}
+
+fn invocation(in rule: Rule, in source: ChunkSeq[u8], in values: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.extend(in rule.name.as_slice());
+    let mut at: u64 = 1;
+    let mut last = tok_e(in rule.pt, 0);
+    while at < len(in rule.pt) {
+        if kind(in rule.pt, at) != k_dollar() {
+            at = inc(at);
+            continue;
+        }
+        let slot = find_hole(in rule, inc(at), true);
+        let lo = w64(in values, slot << 1);
+        let hi = w64(in values, inc(slot << 1));
+        let start = tok_s(in rule.pt, at);
+        replacement.extend(in rule.pattern[last..start]);
+        replacement.extend(in source[lo..hi]);
+        last = tok_e(in rule.pt, add(at, 3));
+        at = add(at, 4);
+    }
+    replacement.extend(in rule.pattern[last..rule.pattern.len()]);
+    let tokens = match reverse_tokens(in replacement) {
+        Option::Some(tokens) => tokens,
+        Option::None => return ChunkSeq::new[u8](),
+    };
+    if len(in tokens) == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    // The declaration's outer rule-group whitespace is not part of the call.
+    range_of(in replacement, tok_s(in tokens, 0), tok_e(in tokens, sub(len(in tokens), 1)))
+}
+
+fn probe_budget(bytes: u64) -> u64 {
+    let need = wrapping_mul(bytes, PROBE_PASSES);
+    if need < MIN_PROBE_WORK {
+        MIN_PROBE_WORK
+    } else if need < MAX_PROBE_WORK {
+        need
+    } else {
+        MAX_PROBE_WORK
+    }
+}
+
+fn tokens_match_exact(
+    in before: ChunkSeq[u8],
+    in before_tokens: Toks,
+    in after: ChunkSeq[u8],
+    in after_tokens: Toks
+) -> bool {
+    if len(in before_tokens) != len(in after_tokens) {
+        return false;
+    }
+    for i in 0..len(in after_tokens) {
+        if kind(in before_tokens, i) != kind(in after_tokens, i)
+            || !same_text(in before, in before_tokens, i, in after, in after_tokens, i)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_byte(in bytes: ChunkSeq[u64], target: u64) -> bool {
+    for i in 0..bytes.len() {
+        if w64(in bytes, i) == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn tokens_match_with_wrappers(
+    in before: ChunkSeq[u8],
+    in before_tokens: Toks,
+    in after: ChunkSeq[u8],
+    in after_tokens: Toks,
+    exp_s: u64,
+    exp_e: u64,
+    in skip_bytes: ChunkSeq[u64]
+) -> bool {
+    if len(in after_tokens) != add(len(in before_tokens), skip_bytes.len()) {
+        return false;
+    }
+    let mut bi: u64 = 0;
+    let mut skipped: u64 = 0;
+    for ai in 0..len(in after_tokens) {
+        let s = tok_s(in after_tokens, ai);
+        let k = kind(in after_tokens, ai);
+        if (k == k_l_paren() || k == k_r_paren())
+            && s >= exp_s
+            && s < exp_e
+            && has_byte(in skip_bytes, s)
+        {
+            skipped = inc(skipped);
+            continue;
+        }
+        if bi >= len(in before_tokens)
+            || kind(in before_tokens, bi) != k
+            || !same_text(in before, in before_tokens, bi, in after, in after_tokens, ai)
+        {
+            return false;
+        }
+        bi = inc(bi);
+    }
+    bi == len(in before_tokens) && skipped == skip_bytes.len()
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= BYTE_ZERO && byte <= BYTE_NINE
+}
+
+// Strip ` @start..end` span annotations outside quoted names/strings so
+// canonical AST dumps compare equal regardless of inserted wrapper spans.
+fn normalized_ast_dump(in source: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
+    let text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(decoded) => decoded,
+        Option::None => return Option::None,
+    };
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 {
+        return Option::None;
+    }
+    let mut raw = ChunkSeq::new[u8]();
+    dump_ast(in lowered.ast, inout raw);
+    let mut normalized = ChunkSeq::new[u8]();
+    let mut in_quotes = false;
+    let mut i: u64 = 0;
+    while i < raw.len() {
+        let byte = b8(in raw, i);
+        if byte == BYTE_QUOTE {
+            in_quotes = !in_quotes;
+            normalized.push(byte);
+            i = inc(i);
+            continue;
+        }
+        if !in_quotes && byte == BYTE_SPACE && inc(i) < raw.len() && b8(in raw, inc(i)) == BYTE_AT {
+            let mut j = add(i, 2);
+            let s1 = j;
+            while j < raw.len() && is_digit(b8(in raw, j)) {
+                j = inc(j);
+            }
+            if j > s1
+                && add(j, 1) < raw.len()
+                && b8(in raw, j) == BYTE_DOT
+                && b8(in raw, inc(j)) == BYTE_DOT
+            {
+                j = add(j, 2);
+                let s2 = j;
+                while j < raw.len() && is_digit(b8(in raw, j)) {
+                    j = inc(j);
+                }
+                if j > s2
+                    && (j == raw.len()
+                        || b8(in raw, j) == BYTE_NEWLINE
+                        || b8(in raw, j) == BYTE_SPACE)
+                {
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        normalized.push(byte);
+        i = inc(i);
+    }
+    Option::Some(normalized)
+}
+
+fn seq_eq(in left: ChunkSeq[u8], in right: ChunkSeq[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if b8(in left, i) != b8(in right, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn full_roundtrip(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in before: ChunkSeq[u8],
+    in before_tokens: Toks,
+    inout before_ast: ChunkSeq[u8],
+    inout before_ast_ready: bool,
+    in replacement: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    in rule: Rule,
+    in matched: Matched,
+    inout work: u64
+) -> bool {
+    let budget = probe_budget(source.len());
+    if !spend(inout work, add(budget, before.len())) {
+        return false;
+    }
+    let mut updated = ChunkSeq::new[u8]();
+    updated.extend(in source[0..start]);
+    updated.extend(in replacement.as_slice());
+    updated.extend(in source[end..source.len()]);
+    let after = expand_bounded(in updated, in imports, false, budget);
+    if after.diag.failed || !after.changed || !spend(inout work, after.state.src.len()) {
+        return false;
+    }
+    let (expected_rule_start, expected_rule_end, expected_origin) = if rule.import_id != NO_NODE {
+        (rule.rule_start, rule.rule_end, rule.import_id)
+    } else if rule.rule_start >= end {
+        (
+            sub(add(rule.rule_start, replacement.len()), sub(end, start)),
+            sub(add(rule.rule_end, replacement.len()), sub(end, start)),
+            NO_NODE
+        )
+    } else {
+        (rule.rule_start, rule.rule_end, NO_NODE)
+    };
+    let mut reg_idx = NO_NODE;
+    for i in 0..reverse_region_count(in after.state) {
+        let (call_start, call_end, rule_start, rule_end, origin) = reverse_region(
+            in after.state,
+            i
+        );
+        if call_start == start
+            && call_end == add(start, replacement.len())
+            && rule_start == expected_rule_start
+            && rule_end == expected_rule_end
+            && origin == expected_origin
+        {
+            reg_idx = i;
+        }
+    }
+    if reg_idx == NO_NODE {
+        return false;
+    }
+    let tokens = match reverse_tokens(in after.state.src) {
+        Option::Some(tokens) => tokens,
+        Option::None => return false,
+    };
+    if tokens_match_exact(in before, in before_tokens, in after.state.src, in tokens) {
+        return true;
+    }
+    let mut any_wrapper = rule.expression && !matched.outer_stripped;
+    for h in 0..matched.hole_stripped.len() {
+        if !matched.hole_stripped.try_get(h).unwrap_or(true) {
+            any_wrapper = true;
+        }
+    }
+    if !any_wrapper {
+        return false;
+    }
+    let (exp_s, exp_e, hole_first, hole_count) = reverse_region_bounds(in after.state, reg_idx);
+    if hole_count != matched.hole_stripped.len() {
+        return false;
+    }
+    let mut skip_bytes = ChunkSeq::new[u64]();
+    if rule.expression && !matched.outer_stripped {
+        if exp_e < add(exp_s, 2)
+            || b8(in after.state.src, exp_s) != BYTE_OPEN_PAREN
+            || b8(in after.state.src, sub(exp_e, 1)) != BYTE_CLOSE_PAREN
+        {
+            return false;
+        }
+        skip_bytes.push(exp_s);
+        skip_bytes.push(sub(exp_e, 1));
+    }
+    for h in 0..hole_count {
+        if !matched.hole_stripped.try_get(h).unwrap_or(true) {
+            let (hs, he) = reverse_hole(in after.state, add(hole_first, h));
+            if he < add(hs, 2)
+                || b8(in after.state.src, hs) != BYTE_OPEN_PAREN
+                || b8(in after.state.src, sub(he, 1)) != BYTE_CLOSE_PAREN
+            {
+                return false;
+            }
+            skip_bytes.push(hs);
+            skip_bytes.push(sub(he, 1));
+        }
+    }
+    if !tokens_match_with_wrappers(
+        in before,
+        in before_tokens,
+        in after.state.src,
+        in tokens,
+        exp_s,
+        exp_e,
+        in skip_bytes
+    ) {
+        return false;
+    }
+    if !spend(inout work, add(before.len(), after.state.src.len())) {
+        return false;
+    }
+    if !before_ast_ready {
+        match normalized_ast_dump(in before) {
+            Option::Some(norm) => {
+                before_ast = norm;
+                before_ast_ready = true;
+            },
+            Option::None => return false,
+        }
+    }
+    let after_ast = match normalized_ast_dump(in after.state.src) {
+        Option::Some(norm) => norm,
+        Option::None => return false,
+    };
+    seq_eq(in before_ast, in after_ast)
+}
+
+fn tentative_surface_roundtrip(
+    in source: ChunkSeq[u8],
+    in replacement: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    expression: bool,
+    inout work: u64
+) -> bool {
+    if !spend(inout work, source.len()) {
+        return false;
+    }
+    let mut updated = ChunkSeq::new[u8]();
+    updated.extend(in source[0..start]);
+    updated.extend(in replacement.as_slice());
+    updated.extend(in source[end..source.len()]);
+    let cst = match parse_bootstrap(in updated, false) {
+        Option::Some(cst) => cst,
+        Option::None => return false,
+    };
+    let expected_kind = if expression {
+        NodeKind::SugarExpr
+    } else {
+        NodeKind::SugarStmt
+    };
+    let expected_end = add(start, replacement.len());
+    for node_index in 0..cst.nodes.len() {
+        let node = node_at(in cst, node_index);
+        if node.kind == expected_kind
+            && sig_start(in cst, node_index) == start
+            && n_end(in cst, node_index) == expected_end
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Significant-token equality alone does not observe comment deletion. Leave
+// annotated sites and templates alone rather than trying to relocate comments.
+fn has_comment(in cst: Cst, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let k = leaf_k(in cst, i);
+        if k == k_comment() || k == k_block_comment() {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_local_rules(
+    in source: ChunkSeq[u8],
+    in cst: Cst,
+    inout rules: ChunkSeq[Rule],
+    inout nodes: ChunkSeq[u64],
+    inout work: u64
+) {
+    let empty = ChunkSeq::new[u8]();
+    let mut node_index: u64 = 0;
+    while node_index < cst.nodes.len() && spend(inout work, 1) {
+        let node = node_at(in cst, node_index);
+        if node.kind == NodeKind::SugarDecl {
+            if rules.len() < MAX_RULES
+                && !has_comment(in cst, widen_u64(node.lo), widen_u64(node.hi))
+            {
+                match compile_rule(in source, in cst, node_index, NO_NODE, in empty, inout work) {
+                    Option::Some(rule) => rules.push(sink rule),
+                    Option::None => {},
+                }
+            }
+            node_index = widen_u64(node.after);
+        } else if call_node(node.kind)
+            || node.kind == NodeKind::SurfaceMacroCall
+            || node.kind == NodeKind::SurfaceMacroDecl
+        {
+            node_index = widen_u64(node.after);
+        } else {
+            if node.kind == NodeKind::Expr {
+                nodes.push(node_index);
+            }
+            node_index = inc(node_index);
+        }
+    }
+}
+
+fn collect_expr_nodes(in cst: Cst, inout nodes: ChunkSeq[u64], inout work: u64) {
+    let mut node_index: u64 = 0;
+    while node_index < cst.nodes.len() && spend(inout work, 1) {
+        let node = node_at(in cst, node_index);
+        if node.kind == NodeKind::SugarDecl
+            || call_node(node.kind)
+            || node.kind == NodeKind::SurfaceMacroCall
+            || node.kind == NodeKind::SurfaceMacroDecl
+        {
+            node_index = widen_u64(node.after);
+        } else {
+            if node.kind == NodeKind::Expr {
+                nodes.push(node_index);
+            }
+            node_index = inc(node_index);
+        }
+    }
+}
+
+fn scan_with_imports(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    include_imports: bool,
+    work: u64
+) -> ChunkSeq[ReverseSugarMatch] {
+    let mut result = ChunkSeq::new[ReverseSugarMatch]();
+    let mut left = if work < DEFAULT_REVERSE_WORK {
+        work
+    } else {
+        DEFAULT_REVERSE_WORK
+    };
+    if !spend(inout left, source.len())
+        || (!include_imports && !self::driver::may_declare_sugar(in source))
+    {
+        return result;
+    }
+    let cst = match parse_bootstrap(in source, false) {
+        Option::Some(cst) => cst,
+        Option::None => return result,
+    };
+    let mut rules = ChunkSeq::new[Rule]();
+    let mut nodes = ChunkSeq::new[u64]();
+    collect_local_rules(in source, in cst, inout rules, inout nodes, inout left);
+    if include_imports {
+        for i in 0..visible_import_count(in imports) {
+            if rules.len() >= MAX_RULES || !spend(inout left, 1) {
+                break;
+            }
+            let (alias, decl, id) = visible_import(in imports, i);
+            if id == NO_NODE || !spend(inout left, decl.len()) {
+                continue;
+            }
+            let decl_cst = match parse_bootstrap(in decl, true) {
+                Option::Some(decl_cst) => decl_cst,
+                Option::None => continue,
+            };
+            for node_index in 0..decl_cst.nodes.len() {
+                let node = node_at(in decl_cst, node_index);
+                if node.kind == NodeKind::SugarDecl {
+                    if !has_comment(in decl_cst, widen_u64(node.lo), widen_u64(node.hi)) {
+                        match compile_rule(
+                            in decl,
+                            in decl_cst,
+                            node_index,
+                            id,
+                            in alias,
+                            inout left
+                        ) {
+                            Option::Some(rule) => rules.push(sink rule),
+                            Option::None => {},
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let budget = probe_budget(source.len());
+    if rules.len() == 0 || !spend(inout left, add(budget, source.len())) {
+        return result;
+    }
+    let tokens = match reverse_tokens(in source) {
+        Option::Some(tokens) => tokens,
+        Option::None => return result,
+    };
+    let before = expand_bounded(in source, in imports, false, budget);
+    if before.diag.failed || !spend(inout left, before.state.src.len()) {
+        return result;
+    }
+    let before_tokens = match reverse_tokens(in before.state.src) {
+        Option::Some(tokens) => tokens,
+        Option::None => return result,
+    };
+    let mut before_ast = ChunkSeq::new[u8]();
+    let mut before_ast_ready = false;
+    // Preorder reversed puts children before parents. Ranking among candidates
+    // for the same span belongs to the lint adapter.
+    for n in 0..nodes.len() {
+        let node_index = w64(in nodes, sub(sub(nodes.len(), 1), n));
+        let node = node_at(in cst, node_index);
+        let start = sig_start(in cst, node_index);
+        let expr_end = n_end(in cst, node_index);
+        let width = sub(expr_end, start);
+        if width == 0
+            || width > MAX_FOLD_BYTES
+            || !spend(inout left, width)
+            || has_comment(in cst, widen_u64(node.lo), widen_u64(node.hi))
+        {
+            continue;
+        }
+        let first = lower_bound(in tokens, start);
+        let stop = lower_bound(in tokens, expr_end);
+        if first >= stop
+            || tok_s(in tokens, first) != start
+            || tok_e(in tokens, sub(stop, 1)) != expr_end
+        {
+            continue;
+        }
+        for r in 0..rules.len() {
+            if !spend(inout left, add(width, 1)) || result.len() >= MAX_MATCHES {
+                return result;
+            }
+            match rules.try_get(r) {
+                Option::Some(in_rule) => {
+                    let end_token = if in_rule.semi {
+                        if kind(in tokens, stop) != k_semi() || tok_s(in tokens, stop) != expr_end {
+                            continue;
+                        }
+                        inc(stop)
+                    } else {
+                        stop
+                    };
+                    let matched = match captures(
+                        in in_rule,
+                        in source,
+                        in tokens,
+                        first,
+                        end_token
+                    ) {
+                        Option::Some(matched) => matched,
+                        Option::None => continue,
+                    };
+                    let replacement = invocation(in in_rule, in source, in matched.values);
+                    let repl_tokens = match reverse_tokens(in replacement) {
+                        Option::Some(tokens) => tokens,
+                        Option::None => continue,
+                    };
+                    let original_cost = sub(end_token, first);
+                    let replacement_cost = len(in repl_tokens);
+                    if replacement_cost == 0
+                        || replacement_cost >= original_cost
+                        || replacement.len() > MAX_FOLD_BYTES
+                    {
+                        continue;
+                    }
+                    let end = tok_e(in tokens, sub(end_token, 1));
+                    if full_roundtrip(
+                        in source,
+                        in imports,
+                        in before.state.src,
+                        in before_tokens,
+                        inout before_ast,
+                        inout before_ast_ready,
+                        in replacement,
+                        start,
+                        end,
+                        in in_rule,
+                        in matched,
+                        inout left
+                    ) {
+                        let mut name = ChunkSeq::new[u8]();
+                        name.extend(in in_rule.name.as_slice());
+                        result.push(ReverseSugarMatch {
+                            start: start,
+                            end: end,
+                            name: name,
+                            replacement: replacement,
+                            original_cost: original_cost,
+                            replacement_cost: replacement_cost,
+                        });
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+    result
+}
+
+/// Find strictly shorter lexical sugar calls in checked, unexpanded module
+/// bytes (ordinary non-test mode). Postorder over root-origin CST expressions.
+/// Declines effectful/generated names, template binders, tail captures,
+/// repetition, ambiguous or non-exact matches, and comments on edited spans.
+pub fn reverse_matches(in source: ChunkSeq[u8], work: u64) -> ChunkSeq[ReverseSugarMatch] {
+    scan_with_imports(in source, in imports_none(), false, work)
+}
+
+/// Same exact roundtrip verification as `reverse_matches`, including imported
+/// sugar declarations (and renamed aliases) visible in `imports`.
+pub fn reverse_matches_with_imports(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    work: u64
+) -> ChunkSeq[ReverseSugarMatch] {
+    scan_with_imports(in source, in imports, true, work)
+}
+
+/// Tentative structural reverse matches for an explicit candidate sugar
+/// declaration (e.g. from a package dependency) rendered under `visible_name`
+/// (or the rule head when empty). Checks surface-CST reparse and strict token
+/// reduction without requiring package import resolution; the caller must
+/// verify full-package roundtrip and semantics before emitting fixes.
+pub fn reverse_matches_for_decl(
+    in source: ChunkSeq[u8],
+    in declaration: ChunkSeq[u8],
+    in visible_name: ChunkSeq[u8],
+    work: u64
+) -> ChunkSeq[ReverseSugarMatch] {
+    let mut result = ChunkSeq::new[ReverseSugarMatch]();
+    let mut left = if work < DEFAULT_REVERSE_WORK {
+        work
+    } else {
+        DEFAULT_REVERSE_WORK
+    };
+    if !spend(inout left, add(source.len(), declaration.len())) {
+        return result;
+    }
+    let decl_cst = match parse_bootstrap(in declaration, true) {
+        Option::Some(decl_cst) => decl_cst,
+        Option::None => return result,
+    };
+    let mut rule: Option[Rule] = Option::None;
+    for node_index in 0..decl_cst.nodes.len() {
+        let node = node_at(in decl_cst, node_index);
+        if node.kind == NodeKind::SugarDecl {
+            if !has_comment(in decl_cst, widen_u64(node.lo), widen_u64(node.hi)) {
+                rule = compile_rule(
+                    in declaration,
+                    in decl_cst,
+                    node_index,
+                    NO_NODE,
+                    in visible_name,
+                    inout left
+                );
+            }
+            break;
+        }
+    }
+    let in_rule = match rule {
+        Option::Some(r) => r,
+        Option::None => return result,
+    };
+    let cst = match parse_bootstrap(in source, false) {
+        Option::Some(cst) => cst,
+        Option::None => return result,
+    };
+    let mut nodes = ChunkSeq::new[u64]();
+    collect_expr_nodes(in cst, inout nodes, inout left);
+    let tokens = match reverse_tokens(in source) {
+        Option::Some(tokens) => tokens,
+        Option::None => return result,
+    };
+    for n in 0..nodes.len() {
+        let node_index = w64(in nodes, sub(sub(nodes.len(), 1), n));
+        let node = node_at(in cst, node_index);
+        let start = sig_start(in cst, node_index);
+        let expr_end = n_end(in cst, node_index);
+        let width = sub(expr_end, start);
+        if width == 0
+            || width > MAX_FOLD_BYTES
+            || !spend(inout left, width)
+            || has_comment(in cst, widen_u64(node.lo), widen_u64(node.hi))
+        {
+            continue;
+        }
+        let first = lower_bound(in tokens, start);
+        let stop = lower_bound(in tokens, expr_end);
+        if first >= stop
+            || tok_s(in tokens, first) != start
+            || tok_e(in tokens, sub(stop, 1)) != expr_end
+        {
+            continue;
+        }
+        if !spend(inout left, add(width, 1)) || result.len() >= MAX_MATCHES {
+            return result;
+        }
+        let end_token = if in_rule.semi {
+            if kind(in tokens, stop) != k_semi() || tok_s(in tokens, stop) != expr_end {
+                continue;
+            }
+            inc(stop)
+        } else {
+            stop
+        };
+        let matched = match captures(in in_rule, in source, in tokens, first, end_token) {
+            Option::Some(matched) => matched,
+            Option::None => continue,
+        };
+        let replacement = invocation(in in_rule, in source, in matched.values);
+        let repl_tokens = match reverse_tokens(in replacement) {
+            Option::Some(tokens) => tokens,
+            Option::None => continue,
+        };
+        let original_cost = sub(end_token, first);
+        let replacement_cost = len(in repl_tokens);
+        if replacement_cost == 0
+            || replacement_cost >= original_cost
+            || replacement.len() > MAX_FOLD_BYTES
+        {
+            continue;
+        }
+        let end = tok_e(in tokens, sub(end_token, 1));
+        if tentative_surface_roundtrip(
+            in source,
+            in replacement,
+            start,
+            end,
+            in_rule.expression,
+            inout left
+        ) {
+            let mut name = ChunkSeq::new[u8]();
+            name.extend(in in_rule.name.as_slice());
+            result.push(ReverseSugarMatch {
+                start: start,
+                end: end,
+                name: name,
+                replacement: replacement,
+                original_cost: original_cost,
+                replacement_cost: replacement_cost,
+            });
+        }
+    }
+    result
+}
+
+test {
+    fn source(in text: Str) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in text.as_bytes());
+        bytes
+    }
+
+    fn text_eq(in bytes: ChunkSeq[u8], in text: Str) -> bool {
+        let expected = text.as_bytes();
+        if bytes.len() != expected.len() {
+            return false;
+        }
+        for i in 0..bytes.len() {
+            if bytes.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn no_match(in text: Str) -> bool {
+        let input = source(in text);
+        let matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
+        matches.len() == 0
+    }
+
+    fn test_if_fold_uses_generic_single_rule() -> bool {
+        let input = source(
+            in "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } } fn f(ok: bool) { if (ok) { action(); } }"
+        );
+        let matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
+        if matches.len() != 1 {
+            return false;
+        }
+        match matches.try_get(0) {
+            Option::Some(found) =>
+                text_eq(in found.name, in "unless")
+                    && text_eq(in found.replacement, in "unless ok { action(); }")
+                    && found.replacement_cost < found.original_cost
+                    && text_eq(
+                        in range_of(in input, found.start, found.end),
+                        in "if (ok) { action(); }"
+                    ),
+            Option::None => false,
+        }
+    }
+
+    fn test_idiomatic_unparenthesized_if_and_boolean_expr_fold() -> bool {
+        // Equal-token `if cond { ... }` -> `when cond { ... }` is declined by strict cost.
+        let equal_cost_ok = no_match(
+            in "sugar when: stmt { rule (when $c:expr $b:block) => { if $c $b } } fn f(a: bool, b: bool) { if a && b { action(); } }"
+        );
+        // Unparenthesized multi-token expression folding strictly shorter (`if !...`).
+        let stmt_in = source(
+            in "sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } } fn f(a: bool, b: bool) { if !(a && b) { action(); } }"
+        );
+        let stmt_matches = reverse_matches(in stmt_in, DEFAULT_REVERSE_WORK);
+        let stmt_ok = stmt_matches.len() == 1 && match stmt_matches.try_get(0) {
+            Option::Some(found) =>
+                text_eq(in found.replacement, in "unless a && b { action(); }")
+                    && found.replacement_cost < found.original_cost,
+            Option::None => false,
+        };
+        let late_decl = source(
+            in "fn f(ok: bool) { if !ok { action(); } } sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } }"
+        );
+        let late_matches = reverse_matches(in late_decl, DEFAULT_REVERSE_WORK);
+        let late_ok = late_matches.len() == 1 && match late_matches.try_get(0) {
+            Option::Some(found) =>
+                text_eq(in found.replacement, in "unless ok { action(); }")
+                    && found.replacement_cost < found.original_cost,
+            Option::None => false,
+        };
+        let multi_tok_in = source(
+            in "sugar unless_eq: stmt { rule (unless_eq $c:expr $b:block) => { if !$c $b } } fn f(ok: bool) { if !ok { action(); } }"
+        );
+        let multi_matches = reverse_matches(in multi_tok_in, DEFAULT_REVERSE_WORK);
+        let unparen_multi = source(
+            in "sugar check: stmt { rule (check $c:expr $b:block) => { if !$c $b } } fn f(a: bool, b: bool) { if !(a || b) { action(); } }"
+        );
+        let unparen_matches = reverse_matches(in unparen_multi, DEFAULT_REVERSE_WORK);
+        equal_cost_ok
+            && stmt_ok
+            && late_ok
+            && multi_matches.len() == 1
+            && unparen_matches.len() == 1
+    }
+
+    fn test_expression_fold_and_actual_expansion() -> bool {
+        let input = source(
+            in "sugar pick_not: expr { rule (pick_not $c:expr $a:block else $b:block) => { if !$c $a else $b } } fn f(ok: bool) -> i64 { if !ok { 1 } else { 2 } }"
+        );
+        let matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
+        if matches.len() != 1 {
+            return false;
+        }
+        match matches.try_get(0) {
+            Option::Some(found) =>
+                text_eq(in found.replacement, in "pick_not ok { 1 } else { 2 }")
+                    && found.replacement_cost < found.original_cost,
+            Option::None => false,
+        }
+    }
+
+    fn test_declines_precedence_changing_negation_and_struct_literal() -> bool {
+        no_match(
+            in "sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } } fn f(a: bool, b: bool) { if !a && b { action(); } }"
+        )
+            && no_match(
+                in "struct S { flag: bool } sugar when: stmt { rule (when $c:expr $b:block) => { if $c $b } } fn f() { if (S { flag: true }.flag) { action(); } }"
+            )
+    }
+
+    fn test_decline_effects_places_repetition_and_unused() -> bool {
+        no_match(
+            in "sugar s: stmt emits eff [Fail] { rule (s $c:expr $b:block) => { if $c $b } } fn f(c: bool) { if (c) {} }"
+        )
+            && no_match(
+                in "sugar s: stmt { rule (s in $c:place $b:block) => { if $c $b } } fn f(c: bool) { if (c) {} }"
+            )
+            && no_match(
+                in "sugar s: stmt { rule (s $c:expr $b:block) => { if $c { if $c $b } } } fn f(c: bool) { if (c) { if (c) {} } }"
+            )
+            && no_match(
+                in "sugar s: stmt { rule (s $c:expr $b:block) => { if true $b } } fn f(c: bool) { if true {} }"
+            )
+            && no_match(
+                in "sugar s: stmt { rule (s $c:expr $b:block) => { if $c $b } rule (s $b:block) => { $b } } fn f(c: bool) { if (c) {} }"
+            )
+    }
+
+    fn test_decline_comments_names_and_budget() -> bool {
+        let with_comment = source(
+            in "sugar s: stmt { rule (s $c:expr $b:block) => { if $c $b } } fn f(c: bool) { if (c) { /* keep */ work(); } }"
+        );
+        let helper = source(
+            in "sugar s: stmt { rule (s $c:expr $b:block) => { if $c { check(); $b } } } fn f(c: bool) { if (c) { check(); {} } }"
+        );
+        let a = reverse_matches(in with_comment, DEFAULT_REVERSE_WORK);
+        let b = reverse_matches(in helper, DEFAULT_REVERSE_WORK);
+        let c = reverse_matches(in with_comment, 1);
+        a.len() == 0 && b.len() == 0 && c.len() == 0
+    }
+
+    fn test_explicit_decl_and_imported_alias() -> bool {
+        let decl = source(
+            in "pub sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } }"
+        );
+        let alias = source(in "my_unless");
+        let src = source(in "fn f(ok: bool) { if !ok { action(); } }");
+        let tentative = reverse_matches_for_decl(in src, in decl, in alias, DEFAULT_REVERSE_WORK);
+        let tentative_ok = tentative.len() == 1 && match tentative.try_get(0) {
+            Option::Some(found) =>
+                text_eq(in found.name, in "my_unless")
+                    && text_eq(in found.replacement, in "my_unless ok { action(); }"),
+            Option::None => false,
+        };
+        let mut defs = ChunkSeq::new[self::driver::PackageSugarDefinition]();
+        defs.push(
+            self::driver::PackageSugarDefinition {
+                module_index: 0,
+                name: source(in "unless"),
+                declaration: decl,
+            }
+        );
+        let mut bindings = ChunkSeq::new[self::driver::PackageSugarBinding]();
+        bindings.push(
+            self::driver::PackageSugarBinding {
+                module_index: 1,
+                alias: alias,
+                definition: 0,
+            }
+        );
+        let imports = match self::driver::plan_bootstrap_sugars(1, 2, in defs, in bindings) {
+            Option::Some(plan) => plan,
+            Option::None => return false,
+        };
+        let imported = reverse_matches_with_imports(in src, in imports, DEFAULT_REVERSE_WORK);
+        let imported_ok = imported.len() == 1 && match imported.try_get(0) {
+            Option::Some(found) =>
+                text_eq(in found.name, in "my_unless")
+                    && text_eq(in found.replacement, in "my_unless ok { action(); }"),
+            Option::None => false,
+        };
+        tentative_ok && imported_ok
+    }
+}

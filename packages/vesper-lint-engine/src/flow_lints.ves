@@ -1,0 +1,1602 @@
+// Conservative §19.7 control-flow, handler, combinator, test and wire idioms.
+// Diagnostics only: none of these patterns authorizes an automatic source edit
+// without package import and resolution proof.
+use @vesper/ast::{
+    AdtNode, ArgNode, Ast, ClauseNode, EffectNode, ExprNode, FnNode, StmtNode, EX_BINARY, EX_BLOCK,
+    EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT,
+    LIT_WIDE_INT, PAT_CONSTRUCTOR, TYPE_NAMED, expr_at, list_at, list_len, lit_at, none, pat_at,
+    type_at
+};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/front::{Tokens};
+use @vesper/front::kinds::{
+    k_at, k_character, k_comma, k_eof, k_false, k_fn, k_handle, k_int, k_l_brace, k_l_paren,
+    k_lower, k_match, k_minus, k_r_paren, k_semi, k_string, k_true
+};
+use @vesper/front::lex::{token_end, trivia_kind};
+use @vesper/place-ir::{Op};
+use @vesper-std/arena::{idx_from_raw};
+use self::idioms::{IdiomFinding, push_children};
+
+pub const LOOP_PROGRESS: u64 = 604;
+pub const IGNORED_VALUE: u64 = 606;
+pub const MANUAL_COMBINATOR: u64 = 622;
+pub const VACUOUS_TEST: u64 = 631;
+pub const MANUAL_ENDIAN: u64 = 632;
+
+const STMT_LET: u8 = 1;
+const STMT_EXPR: u8 = 2;
+const PAT_WILD: u8 = 1;
+const PAT_BIND: u8 = 2;
+const EX_STRUCT: u8 = 4;
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_ASSIGN: u8 = 12;
+const EX_MATCH: u8 = 14;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const EX_LOOP: u8 = 17;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const EX_BREAK: u8 = 20;
+const EX_RETURN: u8 = 21;
+const EX_CONTINUE: u8 = 22;
+
+const PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+const TWO_ARMS: u64 = 2;
+const TWO_BYTES: u64 = 2;
+const FOUR_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
+const MAX_SHAPE_DEPTH: u64 = 32;
+const MIN_HANDLER_CLAUSES: u64 = 2;
+
+const VARIANT_NEVER_LOOP: u8 = 0;
+const VARIANT_STALE_WHILE: u8 = 1;
+const VARIANT_IGNORED_VALUE: u8 = 0;
+const VARIANT_DEAD_HANDLER: u8 = 1;
+const VARIANT_UNWRAP_OR: u8 = 0;
+const VARIANT_OK_OR: u8 = 1;
+const VARIANT_MAP: u8 = 2;
+const VARIANT_DUPLICATE_CASE: u8 = 0;
+const VARIANT_EMPTY_TEST: u8 = 1;
+const VARIANT_BIG_ENDIAN: u8 = 0;
+const VARIANT_LITTLE_ENDIAN: u8 = 1;
+
+const CASE_ATTRIBUTE: Str = "case";
+const TEST_ATTRIBUTE: Str = "test";
+const HANDLER_HEAD_MARKER: Str = "$handler_head";
+const WHILE_WORD: Str = "while";
+const LOOP_WORD: Str = "loop";
+const FOR_WORD: Str = "for";
+const PUB_WORD: Str = "pub";
+const OPTION_NAME: Str = "Option";
+const RESULT_NAME: Str = "Result";
+const OPTION_SOME: Str = "Option::Some";
+const OPTION_NONE: Str = "Option::None";
+const RESULT_OK: Str = "Result::Ok";
+const RESULT_ERR: Str = "Result::Err";
+const WIDEN_U16: Str = "widen_u16";
+const WIDEN_U32: Str = "widen_u32";
+const WIDEN_U64: Str = "widen_u64";
+
+pub fn flow_rule(code: u64) -> bool {
+    code == LOOP_PROGRESS
+        || code == IGNORED_VALUE
+        || code == MANUAL_COMBINATOR
+        || code == VACUOUS_TEST
+        || code == MANUAL_ENDIAN
+}
+
+pub fn flow_message(item: IdiomFinding) -> Str {
+    if item.code == LOOP_PROGRESS {
+        if item.variant == VARIANT_NEVER_LOOP {
+            "the loop body always exits on its first iteration"
+        } else {
+            "the while body cannot change any value read by its condition"
+        }
+    } else if item.code == IGNORED_VALUE {
+        if item.variant == VARIANT_DEAD_HANDLER {
+            "this handle expression intercepts an effect that cannot be raised by its body"
+        } else {
+            "this expression statement discards a pure value"
+        }
+    } else if item.code == MANUAL_COMBINATOR {
+        if item.variant == VARIANT_OK_OR {
+            "this match converts Option to Result with a constant error; consider ok_or"
+        } else if item.variant == VARIANT_MAP {
+            "this match transforms the payload with a pure expression; consider map"
+        } else {
+            "this match extracts a value or returns a constant fallback; consider unwrap_or"
+        }
+    } else if item.code == VACUOUS_TEST {
+        if item.variant == VARIANT_EMPTY_TEST {
+            "this @test body performs no assertions and cannot fail"
+        } else {
+            "this @case repeats the literal inputs of an earlier case"
+        }
+    } else if item.variant == VARIANT_LITTLE_ENDIAN {
+        "manual little-endian byte assembly; consider an endian-typed wire field"
+    } else {
+        "manual big-endian byte assembly; consider an endian-typed wire field"
+    }
+}
+
+fn emit(
+    inout found: ChunkSeq[IdiomFinding],
+    code: u64,
+    fi: u64,
+    start: u64,
+    end: u64,
+    variant: u8
+) {
+    found.push(IdiomFinding {
+        code: code,
+        function_index: fi,
+        start: start,
+        end: end,
+        variant: variant
+    });
+}
+
+fn emit_expr(inout found: ChunkSeq[IdiomFinding], code: u64, fi: u64, e: ExprNode, variant: u8) {
+    emit(inout found, code, fi, widen_u64(e.start), widen_u64(e.end), variant);
+}
+
+fn ast_spells(in ast: Ast, sym: u32, in text: Str) -> bool {
+    let spelling = lint_name_bytes(in ast, sym);
+    spelling.as_slice().eq(in text.as_bytes())
+}
+
+fn expression_type(in world: LintWorld, e: ExprNode) -> u32 {
+    world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end))
+}
+
+fn scalar(in world: LintWorld, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let node = world.l.ctx.types.node(ty);
+    let k = world.l.ctx.world.k;
+    node.kind == TyKind::Lit
+        || (node.kind == TyKind::Named
+            && node.n == 0
+            && k.is_scalar(node.name)
+            && node.name != k.unit
+            && node.name != k.never)
+}
+
+fn stmt(in ast: Ast, list: u32, i: u64) -> StmtNode {
+    ast.stmts.get_or(
+        idx_from_raw[StmtNode](list_at(in ast, list, i)),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn arg(in ast: Ast, list: u32, i: u64) -> ArgNode {
+    ast.args.get_or(
+        idx_from_raw[ArgNode](list_at(in ast, list, i)),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+    )
+}
+
+fn clause(in ast: Ast, list: u32, i: u64) -> ClauseNode {
+    ast.clauses.get_or(
+        idx_from_raw[ClauseNode](list_at(in ast, list, i)),
+        ClauseNode { name: none(), pats: 0, body: none() }
+    )
+}
+
+fn effect(in ast: Ast, id: u32) -> EffectNode {
+    ast.effect_nodes
+        .get_or(idx_from_raw[EffectNode](id), EffectNode { label: none(), name: none(), args: 0 })
+}
+
+fn literal_word(in ast: Ast, id: u32) -> Option[u64] {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_LITERAL {
+        let lit = lit_at(in ast, e.a);
+        if (lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT) && !lit.neg && lit.hi == 0 {
+            return Option::Some(lit.bits);
+        }
+    }
+    Option::None
+}
+
+fn token_kind(in tokens: Tokens, i: u64) -> u8 {
+    tokens.kind.try_get(i).unwrap_or(k_eof())
+}
+
+fn token_start(in tokens: Tokens, i: u64) -> u64 {
+    widen_u64(tokens.start.try_get(i).unwrap_or(none()))
+}
+
+fn token_at(in tokens: Tokens, start: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = tokens.kind.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        if token_start(in tokens, mid) < start {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn significant(in tokens: Tokens, from: u64) -> u64 {
+    let mut i = from;
+    while trivia_kind(token_kind(in tokens, i)) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn next(in tokens: Tokens, i: u64) -> u64 {
+    significant(in tokens, wrapping_add(i, 1))
+}
+
+fn token_spells(in tokens: Tokens, in bytes: Slice[u8], i: u64, in word: Str) -> bool {
+    let start = token_start(in tokens, i);
+    let end = token_end(in tokens, i);
+    start <= end
+        && end <= bytes.len()
+        && end < widen_u64(none())
+        && bytes[start..end].eq(in word.as_bytes())
+}
+
+fn starts_with(in tokens: Tokens, in bytes: Slice[u8], e: ExprNode, in word: Str) -> bool {
+    let i = token_at(in tokens, widen_u64(e.start));
+    token_start(in tokens, i) == widen_u64(e.start)
+        && token_kind(in tokens, i) == k_lower()
+        && token_spells(in tokens, in bytes, i, in word)
+}
+
+fn place_root(in ast: Ast, id: u32, depth: u64) -> u32 {
+    if depth == MAX_SHAPE_DEPTH || id == none() {
+        return none();
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_NAME {
+        return e.a;
+    }
+    if e.kind == EX_FIELD {
+        return place_root(in ast, e.a, wrapping_add(depth, 1));
+    }
+    none()
+}
+
+fn same_place(in ast: Ast, left_id: u32, right_id: u32, depth: u64) -> bool {
+    if depth == MAX_SHAPE_DEPTH || left_id == none() || right_id == none() {
+        return false;
+    }
+    let a = expr_at(in ast, left_id);
+    let b = expr_at(in ast, right_id);
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == EX_NAME {
+        return a.a == b.a;
+    }
+    a.kind == EX_FIELD && a.b == b.b && same_place(in ast, a.a, b.a, wrapping_add(depth, 1))
+}
+
+// Total scalar allowlist: no calls, non-copy reads, loans, user dispatch, or
+// checked failure. Records every place root read so stale-while checks stay
+// sound under Vesper's non-aliasing modal ownership.
+fn scalar_tree(
+    in ast: Ast,
+    in world: LintWorld,
+    id: u32,
+    depth: u64,
+    inout reads: ChunkSeq[u32]
+) -> bool {
+    if depth == MAX_SHAPE_DEPTH || id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    let ty = expression_type(in world, e);
+    if !scalar(in world, ty) {
+        return false;
+    }
+    let type_node = world.l.ctx.types.node(ty);
+    let k = world.l.ctx.world.k;
+    // Float operations may require DetFloat/ConstDenorm effects, which the
+    // op-failure tables do not encode. Do not treat them as pure.
+    if type_node.kind == TyKind::Named && (type_node.name == k.f32_ || type_node.name == k.f64_) {
+        return false;
+    }
+    if e.kind == EX_LITERAL {
+        return true;
+    }
+    if e.kind == EX_NAME {
+        reads.push(e.a);
+        return true;
+    }
+    if e.kind == EX_FIELD {
+        let root = place_root(in ast, id, 0);
+        if root != none() {
+            reads.push(root);
+            return true;
+        }
+        return false;
+    }
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    if world.l.ctx.world.is_partial(start, end) || world.l.ctx.world.may_overflow(start, end) {
+        return false;
+    }
+    let deeper = wrapping_add(depth, 1);
+    if e.kind == EX_BINARY {
+        return scalar_tree(in ast, in world, e.b, deeper, inout reads)
+            && scalar_tree(in ast, in world, e.c, deeper, inout reads);
+    }
+    e.kind == EX_UNARY
+        && (ast_spells(in ast, e.a, in "!") || ast_spells(in ast, e.a, in "~"))
+        && scalar_tree(in ast, in world, e.b, deeper, inout reads)
+}
+
+fn pure_scalar(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let mut reads = ChunkSeq::new[u32]();
+    scalar_tree(in ast, in world, id, 0, inout reads)
+}
+
+fn pure_value(in ast: Ast, in world: LintWorld, id: u32, depth: u64) -> bool {
+    if depth == MAX_SHAPE_DEPTH || id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_TUPLE {
+        let n = list_len(in ast, e.a);
+        if n == 0 {
+            return false;
+        }
+        let deeper = wrapping_add(depth, 1);
+        for i in 0..n {
+            if !pure_value(in ast, in world, list_at(in ast, e.a, i), deeper) {
+                return false;
+            }
+        }
+        return true;
+    }
+    pure_scalar(in ast, in world, id)
+}
+
+fn pure_block(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let block = expr_at(in ast, id);
+    if block.kind != EX_BLOCK {
+        return pure_scalar(in ast, in world, id);
+    }
+    for i in 0..list_len(in ast, block.a) {
+        let s = stmt(in ast, block.a, i);
+        if s.kind == STMT_LET {
+            let p = pat_at(in ast, s.pat);
+            if (p.kind != PAT_BIND && p.kind != PAT_WILD)
+                || !pure_scalar(in ast, in world, s.value)
+            {
+                return false;
+            }
+        } else if s.kind == STMT_EXPR {
+            if !pure_scalar(in ast, in world, s.value) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    block.b == none() || pure_scalar(in ast, in world, block.b)
+}
+
+// ------------------------------------------------------------------ L0604
+
+// Conservative check for whether `id` can execute a `continue` targeting the
+// enclosing loop. Stops at nested loops and closures; returns `true` on any
+// unrecognized kind or depth overflow.
+fn contains_continue(in ast: Ast, id: u32, depth: u64) -> bool {
+    if id == none() {
+        return false;
+    }
+    if depth == MAX_SHAPE_DEPTH {
+        return true;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_CONTINUE {
+        return true;
+    }
+    if e.kind == EX_LITERAL
+        || e.kind == EX_NAME
+        || e.kind == EX_LOOP
+        || e.kind == EX_FOR
+        || e.kind == EX_CLOSURE
+    {
+        return false;
+    }
+    let deeper = wrapping_add(depth, 1);
+    if e.kind == EX_BLOCK {
+        for i in 0..list_len(in ast, e.a) {
+            if contains_continue(in ast, stmt(in ast, e.a, i).value, deeper) {
+                return true;
+            }
+        }
+        return contains_continue(in ast, e.b, deeper);
+    }
+    if e.kind == EX_TUPLE {
+        for i in 0..list_len(in ast, e.a) {
+            if contains_continue(in ast, list_at(in ast, e.a, i), deeper) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_STRUCT {
+        for i in 0..list_len(in ast, e.b) / PAIR_WORDS {
+            let val = list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE));
+            if contains_continue(in ast, val, deeper) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_CALL {
+        if contains_continue(in ast, e.a, deeper) {
+            return true;
+        }
+        for i in 0..list_len(in ast, e.c) {
+            if contains_continue(in ast, arg(in ast, e.c, i).expr, deeper) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_FIELD || e.kind == EX_TRY || e.kind == EX_BREAK || e.kind == EX_RETURN {
+        return contains_continue(in ast, e.a, deeper);
+    }
+    if e.kind == EX_UNARY {
+        return contains_continue(in ast, e.b, deeper);
+    }
+    if e.kind == EX_BINARY || e.kind == EX_ASSIGN {
+        return contains_continue(in ast, e.b, deeper) || contains_continue(in ast, e.c, deeper);
+    }
+    if e.kind == EX_INDEX || e.kind == EX_RANGE {
+        return contains_continue(in ast, e.a, deeper) || contains_continue(in ast, e.b, deeper);
+    }
+    if e.kind == EX_IF {
+        return contains_continue(in ast, e.a, deeper)
+            || contains_continue(in ast, e.b, deeper)
+            || contains_continue(in ast, e.c, deeper);
+    }
+    if e.kind == EX_MATCH {
+        if contains_continue(in ast, e.a, deeper) {
+            return true;
+        }
+        for i in 0..list_len(in ast, e.b) / PAIR_WORDS {
+            let arm = list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE));
+            if contains_continue(in ast, arm, deeper) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_HANDLE {
+        if (e.b != none() && contains_continue(in ast, e.c, deeper))
+            || contains_continue(in ast, e.d, deeper)
+        {
+            return true;
+        }
+        for i in 0..list_len(in ast, e.e) {
+            if contains_continue(in ast, clause(in ast, e.e, i).body, deeper) {
+                return true;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+// Direct unconditional exit of the current loop on iteration 1: never walks
+// past a subexpression that could `continue`, and never enters nested loops.
+fn exits_iteration(
+    in ast: Ast,
+    in world: LintWorld,
+    id: u32,
+    depth: u64,
+    allow_break: bool
+) -> bool {
+    if depth == MAX_SHAPE_DEPTH || id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    let deeper = wrapping_add(depth, 1);
+    if e.kind == EX_RETURN || (allow_break && e.kind == EX_BREAK) {
+        // A return value must not break or continue the surrounding loop.
+        // Value-less breaks are safe only for `loop`/`while`: for-loops
+        // may perform stream cleanup after a break.
+        return e.a == none() || (e.kind == EX_RETURN && pure_scalar(in ast, in world, e.a));
+    }
+    if e.kind == EX_BLOCK {
+        for i in 0..list_len(in ast, e.a) {
+            let s = stmt(in ast, e.a, i);
+            if exits_iteration(in ast, in world, s.value, deeper, allow_break) {
+                return true;
+            }
+            if contains_continue(in ast, s.value, deeper) {
+                return false;
+            }
+        }
+        return exits_iteration(in ast, in world, e.b, deeper, allow_break);
+    }
+    if e.kind == EX_IF {
+        return !contains_continue(in ast, e.a, deeper)
+            && exits_iteration(in ast, in world, e.b, deeper, allow_break)
+            && exits_iteration(in ast, in world, e.c, deeper, allow_break);
+    }
+    if e.kind == EX_MATCH {
+        let arms = list_len(in ast, e.b) / PAIR_WORDS;
+        if arms == 0 || contains_continue(in ast, e.a, deeper) {
+            return false;
+        }
+        for i in 0..arms {
+            let body = list_at(in ast, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE));
+            if !exits_iteration(in ast, in world, body, deeper, allow_break) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn reads_contains(in reads: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..reads.len() {
+        if reads.try_get(i) == Option::Some(sym) {
+            return true;
+        }
+    }
+    false
+}
+
+// Body can execute only total scalar computations and non-overflowing
+// assignments to place roots disjoint from the while condition's reads, with
+// no calls, effects, break, or return.
+fn stale_expr(
+    in ast: Ast,
+    in world: LintWorld,
+    id: u32,
+    in reads: ChunkSeq[u32],
+    depth: u64
+) -> bool {
+    if depth == MAX_SHAPE_DEPTH || id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    let deeper = wrapping_add(depth, 1);
+    if e.kind == EX_ASSIGN {
+        let start = widen_u64(e.start);
+        let end = widen_u64(e.end);
+        if world.l.ctx.world.is_partial(start, end) || world.l.ctx.world.may_overflow(start, end) {
+            return false;
+        }
+        let root = place_root(in ast, e.b, 0);
+        return root != none()
+            && ast_spells(in ast, e.a, in "=")
+            && !reads_contains(in reads, root)
+            && scalar(in world, expression_type(in world, expr_at(in ast, e.b)))
+            && pure_scalar(in ast, in world, e.c);
+    }
+    if e.kind == EX_BLOCK {
+        return stale_block(in ast, in world, id, in reads, deeper);
+    }
+    if e.kind == EX_IF {
+        return pure_scalar(in ast, in world, e.a)
+            && stale_expr(in ast, in world, e.b, in reads, deeper)
+            && (e.c == none() || stale_expr(in ast, in world, e.c, in reads, deeper));
+    }
+    pure_scalar(in ast, in world, id)
+}
+
+fn stale_block(
+    in ast: Ast,
+    in world: LintWorld,
+    id: u32,
+    in reads: ChunkSeq[u32],
+    depth: u64
+) -> bool {
+    if depth == MAX_SHAPE_DEPTH || id == none() {
+        return false;
+    }
+    let block = expr_at(in ast, id);
+    if block.kind != EX_BLOCK {
+        return false;
+    }
+    let deeper = wrapping_add(depth, 1);
+    for i in 0..list_len(in ast, block.a) {
+        let s = stmt(in ast, block.a, i);
+        if s.kind == STMT_LET {
+            let p = pat_at(in ast, s.pat);
+            if (p.kind != PAT_BIND && p.kind != PAT_WILD)
+                || !pure_scalar(in ast, in world, s.value)
+            {
+                return false;
+            }
+        } else if s.kind == STMT_EXPR {
+            if !stale_expr(in ast, in world, s.value, in reads, deeper) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    block.b == none() || stale_expr(in ast, in world, block.b, in reads, deeper)
+}
+
+fn scan_loop(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let mut body = none();
+    let mut condition = none();
+    if e.kind == EX_LOOP && starts_with(in tokens, in bytes, e, in WHILE_WORD) {
+        let guard = expr_at(in ast, e.a);
+        // The lowerer synthesizes `loop { if condition { ... } else { break } }`
+        // with the synthetic break anchored at the `while` keyword.
+        let exit = expr_at(in ast, guard.c);
+        if guard.kind == EX_IF && exit.kind == EX_BREAK && exit.start == e.start {
+            condition = guard.a;
+            body = guard.b;
+        }
+    } else if e.kind == EX_LOOP && starts_with(in tokens, in bytes, e, in LOOP_WORD) {
+        body = e.a;
+    } else if e.kind == EX_FOR && starts_with(in tokens, in bytes, e, in FOR_WORD) {
+        body = e.c;
+    }
+    if exits_iteration(in ast, in world, body, 0, e.kind != EX_FOR)
+        && (condition == none() || !contains_continue(in ast, condition, 0))
+    {
+        emit_expr(inout found, LOOP_PROGRESS, fi, e, VARIANT_NEVER_LOOP);
+    } else if condition != none() {
+        let mut reads = ChunkSeq::new[u32]();
+        if scalar_tree(in ast, in world, condition, 0, inout reads)
+            && reads.len() != 0
+            && stale_block(in ast, in world, body, in reads, 0)
+        {
+            emit_expr(inout found, LOOP_PROGRESS, fi, e, VARIANT_STALE_WHILE);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ L0606
+
+fn unwrap_trivial_block(in ast: Ast, id: u32) -> u32 {
+    let mut cur = id;
+    for _ in 0..MAX_SHAPE_DEPTH {
+        let e = expr_at(in ast, cur);
+        if e.kind == EX_BLOCK && list_len(in ast, e.a) == 0 && e.b != none() {
+            cur = e.b;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn is_source_single_handle(in ast: Ast, in tokens: Tokens, e: ExprNode) -> bool {
+    if e.kind != EX_HANDLE
+        || token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) != k_handle()
+        || list_len(in ast, e.e) < MIN_HANDLER_CLAUSES
+    {
+        return false;
+    }
+    let first_clause = clause(in ast, e.e, 0);
+    let body = expr_at(in ast, e.d);
+    if ast_spells(in ast, first_clause.name, in HANDLER_HEAD_MARKER) || body.kind != EX_BLOCK {
+        return false;
+    }
+    let inner = expr_at(in ast, body.b);
+    !(list_len(in ast, body.a) == 0
+        && inner.kind == EX_HANDLE
+        && token_kind(in tokens, token_at(in tokens, widen_u64(inner.start))) != k_handle())
+}
+
+fn same_simple_type(in ast: Ast, left_id: u32, right_id: u32) -> bool {
+    let a = type_at(in ast, left_id);
+    let b = type_at(in ast, right_id);
+    a.kind == TYPE_NAMED
+        && b.kind == TYPE_NAMED
+        && a.a == b.a
+        && list_len(in ast, a.b) == 0
+        && list_len(in ast, b.b) == 0
+}
+
+fn same_effect(in ast: Ast, left_id: u32, right_id: u32) -> bool {
+    let a = effect(in ast, left_id);
+    let b = effect(in ast, right_id);
+    if a.label != b.label || a.name != b.name {
+        return false;
+    }
+    let n = list_len(in ast, a.args);
+    if n != list_len(in ast, b.args) {
+        return false;
+    }
+    for i in 0..n {
+        if !same_simple_type(in ast, list_at(in ast, a.args, i), list_at(in ast, b.args, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn clause_is_effect_free(
+    in ast: Ast,
+    in world: LintWorld,
+    c: ClauseNode,
+    allow_resume: bool
+) -> bool {
+    let body_id = unwrap_trivial_block(in ast, c.body);
+    if pure_scalar(in ast, in world, body_id) {
+        return true;
+    }
+    if !allow_resume {
+        return false;
+    }
+    let pat_count = list_len(in ast, c.pats);
+    if pat_count == 0 {
+        return false;
+    }
+    let resume_pat = pat_at(in ast, list_at(in ast, c.pats, wrapping_sub(pat_count, 1)));
+    let call = expr_at(in ast, body_id);
+    let callee = expr_at(in ast, call.a);
+    if resume_pat.kind != PAT_BIND
+        || call.kind != EX_CALL
+        || callee.kind != EX_NAME
+        || callee.a != resume_pat.a
+    {
+        return false;
+    }
+    for i in 0..list_len(in ast, call.c) {
+        if !pure_scalar(in ast, in world, arg(in ast, call.c, i).expr) {
+            return false;
+        }
+    }
+    true
+}
+
+fn dead_handler(in ast: Ast, in world: LintWorld, in tokens: Tokens, e: ExprNode) -> bool {
+    if !is_source_single_handle(in ast, in tokens, e) {
+        return false;
+    }
+    if pure_block(in ast, in world, e.d) {
+        return true;
+    }
+    let inner_id = unwrap_trivial_block(in ast, e.d);
+    let inner = expr_at(in ast, inner_id);
+    if !is_source_single_handle(in ast, in tokens, inner) || !same_effect(in ast, e.a, inner.a) {
+        return false;
+    }
+    if inner.b != none() && !pure_scalar(in ast, in world, inner.c) {
+        return false;
+    }
+    for i in 0..list_len(in ast, inner.e) {
+        if !clause_is_effect_free(in ast, in world, clause(in ast, inner.e, i), i != 0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn followed_by_semicolon(in tokens: Tokens, end: u64) -> bool {
+    let mut i = significant(in tokens, token_at(in tokens, end));
+    while token_kind(in tokens, i) == k_r_paren() {
+        i = next(in tokens, i);
+    }
+    token_kind(in tokens, i) == k_semi()
+}
+
+// ------------------------------------------------------------------ L0622
+
+fn single_payload_pattern(in ast: Ast, id: u32, in name: Str) -> u32 {
+    let p = pat_at(in ast, id);
+    if p.kind == PAT_CONSTRUCTOR
+        && p.c == 0
+        && list_len(in ast, p.b) == PAIR_WORDS
+        && ast_spells(in ast, p.a, in name)
+    {
+        list_at(in ast, p.b, PAIR_VALUE)
+    } else {
+        none()
+    }
+}
+
+fn match_arm(in ast: Ast, list: u32, i: u64) -> (u32, u32) {
+    let at = wrapping_mul(i, PAIR_WORDS);
+    (
+        list_at(in ast, list, at),
+        unwrap_trivial_block(in ast, list_at(in ast, list, wrapping_add(at, PAIR_VALUE)))
+    )
+}
+
+fn single_arg_constructor_call(in ast: Ast, id: u32, in ctor: Str) -> u32 {
+    let e = expr_at(in ast, id);
+    let callee = expr_at(in ast, e.a);
+    if e.kind == EX_CALL
+        && list_len(in ast, e.c) == 1
+        && callee.kind == EX_NAME
+        && ast_spells(in ast, callee.a, in ctor)
+    {
+        arg(in ast, e.c, 0).expr
+    } else {
+        none()
+    }
+}
+
+fn is_option_none_pat(in ast: Ast, pat: u32) -> bool {
+    let p = pat_at(in ast, pat);
+    p.kind == PAT_CONSTRUCTOR
+        && p.c == 0
+        && list_len(in ast, p.b) == 0
+        && ast_spells(in ast, p.a, in OPTION_NONE)
+}
+
+fn user_declares_type(in ast: Ast, in text: Str) -> bool {
+    for i in 0..ast.adts.len() {
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            if ast_spells(in ast, adt.name, in text) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_builtin_option(in ast: Ast, in world: LintWorld, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let t = world.l.ctx.types.node(ty);
+    t.kind == TyKind::Named
+        && t.n == 1
+        && world.l.ctx.names.spells(t.name, in OPTION_NAME.as_bytes())
+        && !user_declares_type(in ast, in OPTION_NAME)
+        && scalar(in world, world.l.ctx.types.arg(ty, 0))
+}
+
+fn is_builtin_result(in ast: Ast, in world: LintWorld, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let t = world.l.ctx.types.node(ty);
+    t.kind == TyKind::Named
+        && t.n == 2
+        && world.l.ctx.names.spells(t.name, in RESULT_NAME.as_bytes())
+        && !user_declares_type(in ast, in RESULT_NAME)
+        && scalar(in world, world.l.ctx.types.arg(ty, 0))
+        && scalar(in world, world.l.ctx.types.arg(ty, 1))
+}
+
+// Builtin Option/Result with scalar copy payloads and pure, non-diverging
+// arms whose evaluation count and effect row agree with unwrap_or / ok_or / map.
+fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8] {
+    if list_len(in ast, e.b) != wrapping_mul(TWO_ARMS, PAIR_WORDS) {
+        return Option::None;
+    }
+    let scrutinee_ty = expression_type(in world, expr_at(in ast, e.a));
+    let is_option = is_builtin_option(in ast, in world, scrutinee_ty);
+    let is_result = is_builtin_result(in ast, in world, scrutinee_ty);
+    if !is_option && !is_result {
+        return Option::None;
+    }
+    let result_ty = expression_type(in world, e);
+    let success_name = if is_option { OPTION_SOME } else { RESULT_OK };
+    for i in 0..TWO_ARMS {
+        let (pattern, body_id) = match_arm(in ast, e.b, i);
+        let p = pat_at(in ast, single_payload_pattern(in ast, pattern, in success_name));
+        if p.kind != PAT_BIND {
+            continue;
+        }
+        let body = expr_at(in ast, body_id);
+        let (other_pat, other_id) = match_arm(in ast, e.b, wrapping_sub(1, i));
+        let other = expr_at(in ast, other_id);
+
+        if is_option {
+            if !is_option_none_pat(in ast, other_pat) {
+                continue;
+            }
+            if body.kind == EX_NAME
+                && body.a == p.a
+                && other.kind == EX_LITERAL
+                && scalar(in world, expression_type(in world, other))
+            {
+                return Option::Some(VARIANT_UNWRAP_OR);
+            }
+            let ok_arg = single_arg_constructor_call(in ast, body_id, in RESULT_OK);
+            let err_arg = single_arg_constructor_call(in ast, other_id, in RESULT_ERR);
+            if ok_arg != none()
+                && err_arg != none()
+                && is_builtin_result(in ast, in world, result_ty)
+                && expr_at(in ast, ok_arg).kind == EX_NAME
+                && expr_at(in ast, ok_arg).a == p.a
+                && expr_at(in ast, err_arg).kind == EX_LITERAL
+                && scalar(in world, expression_type(in world, expr_at(in ast, err_arg)))
+            {
+                return Option::Some(VARIANT_OK_OR);
+            }
+            let some_arg = single_arg_constructor_call(in ast, body_id, in OPTION_SOME);
+            if some_arg != none()
+                && is_builtin_option(in ast, in world, result_ty)
+                && other.kind == EX_NAME
+                && ast_spells(in ast, other.a, in OPTION_NONE)
+                && pure_scalar(in ast, in world, some_arg)
+                && !(expr_at(in ast, some_arg).kind == EX_NAME
+                    && expr_at(in ast, some_arg).a == p.a)
+            {
+                return Option::Some(VARIANT_MAP);
+            }
+        } else {
+            let err_pat = pat_at(in ast, single_payload_pattern(in ast, other_pat, in RESULT_ERR));
+            if err_pat.kind != PAT_WILD && err_pat.kind != PAT_BIND {
+                continue;
+            }
+            if body.kind == EX_NAME
+                && body.a == p.a
+                && other.kind == EX_LITERAL
+                && scalar(in world, expression_type(in world, other))
+            {
+                return Option::Some(VARIANT_UNWRAP_OR);
+            }
+            let ok_arg = single_arg_constructor_call(in ast, body_id, in RESULT_OK);
+            let err_arg = single_arg_constructor_call(in ast, other_id, in RESULT_ERR);
+            if ok_arg != none()
+                && err_arg != none()
+                && err_pat.kind == PAT_BIND
+                && is_builtin_result(in ast, in world, result_ty)
+                && expr_at(in ast, err_arg).kind == EX_NAME
+                && expr_at(in ast, err_arg).a == err_pat.a
+                && pure_scalar(in ast, in world, ok_arg)
+                && !(expr_at(in ast, ok_arg).kind == EX_NAME && expr_at(in ast, ok_arg).a == p.a)
+            {
+                return Option::Some(VARIANT_MAP);
+            }
+        }
+    }
+    Option::None
+}
+
+// ------------------------------------------------------------------ L0632
+
+// Spans of checked primitive integer widening operations in Place IR, not
+// calls to equally named user helpers.
+fn widen_spans(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u32] {
+    let mut spans = ChunkSeq::new[u32]();
+    for i in 0..world.l.program.fn_count() {
+        let f = world.l.program.function(i);
+        if f.name != name {
+            continue;
+        }
+        for j in 0..f.bc {
+            let b = world.l.program.block(wrapping_add(f.b0, j));
+            for k in 0..b.ic {
+                let inst = world.l.program.inst(wrapping_add(b.i0, k));
+                if inst.op == Op::Unary
+                    && inst.s0 < inst.s1
+                    && inst.s0 >= widen_u64(body.start)
+                    && inst.s1 <= widen_u64(body.end)
+                {
+                    let op = wrapping_u32(world.l.program.op(inst.a));
+                    if world.l.ctx.names.spells(op, in WIDEN_U16.as_bytes())
+                        || world.l.ctx.names.spells(op, in WIDEN_U32.as_bytes())
+                        || world.l.ctx.names.spells(op, in WIDEN_U64.as_bytes())
+                    {
+                        spans.push(wrapping_u32(inst.s0));
+                        spans.push(wrapping_u32(inst.s1));
+                    }
+                }
+            }
+        }
+        break;
+    }
+    spans
+}
+
+fn is_proven_widen(in spans: ChunkSeq[u32], e: ExprNode) -> bool {
+    for i in 0..spans.len() / PAIR_WORDS {
+        let at = wrapping_mul(i, PAIR_WORDS);
+        if spans.try_get(at) == Option::Some(e.start)
+            && spans.try_get(wrapping_add(at, PAIR_VALUE)) == Option::Some(e.end)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_byte_sequence_type(in world: LintWorld, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let t = world.l.ctx.types.node(ty);
+    let k = world.l.ctx.world.k;
+    if t.kind != TyKind::Named || (t.name != k.slice && t.name != k.chunk_seq) || t.n != 1 {
+        return false;
+    }
+    let element = world.l.ctx.types.node(world.l.ctx.types.arg(ty, 0));
+    element.kind == TyKind::Named && element.name == k.u8_ && element.n == 0
+}
+
+copy struct ByteLane {
+    source: u32,
+    index: u64,
+    shift: u64
+}
+
+fn widened_byte_lane(
+    in ast: Ast,
+    in world: LintWorld,
+    in spans: ChunkSeq[u32],
+    id: u32,
+    shift: u64
+) -> Option[ByteLane] {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_CALL || list_len(in ast, e.c) != 1 || !is_proven_widen(in spans, e) {
+        return Option::None;
+    }
+    let index = expr_at(in ast, arg(in ast, e.c, 0).expr);
+    if index.kind != EX_INDEX || place_root(in ast, index.a, 0) == none() {
+        return Option::None;
+    }
+    if !is_byte_sequence_type(in world, expression_type(in world, expr_at(in ast, index.a))) {
+        return Option::None;
+    }
+    let at = literal_word(in ast, index.b)?;
+    Option::Some(ByteLane { source: index.a, index: at, shift: shift })
+}
+
+fn collect_endian_lanes(
+    in ast: Ast,
+    in world: LintWorld,
+    in spans: ChunkSeq[u32],
+    id: u32,
+    depth: u64,
+    inout lanes: ChunkSeq[ByteLane]
+) -> bool {
+    if depth == MAX_SHAPE_DEPTH || lanes.len() > FOUR_BYTES {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BINARY && ast_spells(in ast, e.a, in "|") {
+        let deeper = wrapping_add(depth, 1);
+        return collect_endian_lanes(in ast, in world, in spans, e.b, deeper, inout lanes)
+            && collect_endian_lanes(in ast, in world, in spans, e.c, deeper, inout lanes);
+    }
+    if e.kind == EX_BINARY
+        && (ast_spells(in ast, e.a, in "<<") || ast_spells(in ast, e.a, in "<<%"))
+    {
+        let shift = match literal_word(in ast, e.c) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if shift == 0 || shift % BYTE_BITS != 0 {
+            return false;
+        }
+        return match widened_byte_lane(in ast, in world, in spans, e.b, shift) {
+            Option::Some(lane) => {
+                lanes.push(lane);
+                true
+            },
+            Option::None => false,
+        };
+    }
+    match widened_byte_lane(in ast, in world, in spans, id, 0) {
+        Option::Some(lane) => {
+            lanes.push(lane);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn endian_assembly(
+    in ast: Ast,
+    in world: LintWorld,
+    in spans: ChunkSeq[u32],
+    id: u32
+) -> Option[u8] {
+    let mut lanes = ChunkSeq::new[ByteLane]();
+    if !collect_endian_lanes(in ast, in world, in spans, id, 0, inout lanes) {
+        return Option::None;
+    }
+    let count = lanes.len();
+    if count != TWO_BYTES && count != FOUR_BYTES {
+        return Option::None;
+    }
+    let first = match lanes.try_get(0) {
+        Option::Some(l) => l,
+        Option::None => return Option::None,
+    };
+    let mut min_index = first.index;
+    for i in 1..count {
+        if let Option::Some(lane) = lanes.try_get(i) {
+            if !same_place(in ast, first.source, lane.source, 0) {
+                return Option::None;
+            }
+            if lane.index < min_index {
+                min_index = lane.index;
+            }
+        }
+    }
+    let mut big_seen: u64 = 0;
+    let mut little_seen: u64 = 0;
+    let last_offset = wrapping_sub(count, 1);
+    for i in 0..count {
+        let lane = match lanes.try_get(i) {
+            Option::Some(l) => l,
+            Option::None => return Option::None,
+        };
+        if lane.index < min_index {
+            return Option::None;
+        }
+        let offset = wrapping_sub(lane.index, min_index);
+        if offset >= count {
+            return Option::None;
+        }
+        let bit = wrapping_shl_u64(1, wrapping_u32(offset));
+        if lane.shift == wrapping_mul(wrapping_sub(last_offset, offset), BYTE_BITS) {
+            big_seen = big_seen | bit;
+        }
+        if lane.shift == wrapping_mul(offset, BYTE_BITS) {
+            little_seen = little_seen | bit;
+        }
+    }
+    let all_mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(count)), 1);
+    if big_seen == all_mask {
+        Option::Some(VARIANT_BIG_ENDIAN)
+    } else if little_seen == all_mask {
+        Option::Some(VARIANT_LITTLE_ENDIAN)
+    } else {
+        Option::None
+    }
+}
+
+fn mark_or_subtrees(in ast: Ast, id: u32, inout skip: ChunkSeq[bool]) {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BINARY && ast_spells(in ast, e.a, in "|") {
+        let _ = skip.try_set(widen_u64(e.b), true);
+        let _ = skip.try_set(widen_u64(e.c), true);
+        mark_or_subtrees(in ast, e.b, inout skip);
+        mark_or_subtrees(in ast, e.c, inout skip);
+    }
+}
+
+// ------------------------------------------------------------------ L0631
+
+copy struct CaseRow {
+    first: u64,
+    count: u64
+}
+
+fn after_group(in tokens: Tokens, open: u64, limit: u64) -> u64 {
+    let mut depth: u64 = 1;
+    for i in wrapping_add(open, 1)..limit {
+        let k = token_kind(in tokens, i);
+        if k == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return next(in tokens, i);
+            }
+        }
+    }
+    limit
+}
+
+fn literal_arg_end(in tokens: Tokens, i: u64, limit: u64) -> Option[u64] {
+    if i >= limit {
+        return Option::None;
+    }
+    let k = token_kind(in tokens, i);
+    if k == k_minus() {
+        let mag = next(in tokens, i);
+        if mag < limit && token_kind(in tokens, mag) == k_int() {
+            return Option::Some(next(in tokens, mag));
+        }
+        return Option::None;
+    }
+    if k == k_int() || k == k_true() || k == k_false() || k == k_string() || k == k_character() {
+        Option::Some(next(in tokens, i))
+    } else {
+        Option::None
+    }
+}
+
+// Lossless subset of named @case rows: standalone literal arguments only.
+fn case_row(in tokens: Tokens, open: u64, limit: u64) -> Option[CaseRow] {
+    let label = next(in tokens, open);
+    let call = next(in tokens, label);
+    if token_kind(in tokens, label) != k_lower() || token_kind(in tokens, call) != k_l_paren() {
+        return Option::None;
+    }
+    let first = next(in tokens, call);
+    let mut i = first;
+    let mut count: u64 = 0;
+    while i < limit && token_kind(in tokens, i) != k_r_paren() {
+        let after = literal_arg_end(in tokens, i, limit)?;
+        count = wrapping_add(count, 1);
+        if token_kind(in tokens, after) == k_comma() {
+            i = next(in tokens, after);
+        } else if token_kind(in tokens, after) == k_r_paren() {
+            i = after;
+        } else {
+            return Option::None;
+        }
+    }
+    if i < limit && token_kind(in tokens, next(in tokens, i)) == k_r_paren() {
+        Option::Some(CaseRow { first: first, count: count })
+    } else {
+        Option::None
+    }
+}
+
+fn equal_token(in tokens: Tokens, in bytes: Slice[u8], left: u64, right: u64) -> bool {
+    bytes[token_start(in tokens, left)..token_end(in tokens, left)]
+        .eq(in bytes[token_start(in tokens, right)..token_end(in tokens, right)])
+}
+
+fn same_inputs(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    left: CaseRow,
+    right: CaseRow,
+    limit: u64
+) -> bool {
+    if left.count != right.count {
+        return false;
+    }
+    let mut a = left.first;
+    let mut b = right.first;
+    for _ in 0..left.count {
+        let a_neg = token_kind(in tokens, a) == k_minus();
+        let b_neg = token_kind(in tokens, b) == k_minus();
+        if a_neg != b_neg {
+            return false;
+        }
+        let a_val = if a_neg { next(in tokens, a) } else { a };
+        let b_val = if b_neg { next(in tokens, b) } else { b };
+        if token_kind(in tokens, a_val) != token_kind(in tokens, b_val)
+            || !equal_token(in tokens, in bytes, a_val, b_val)
+        {
+            return false;
+        }
+        let a_after = next(in tokens, a_val);
+        let b_after = next(in tokens, b_val);
+        a = if token_kind(in tokens, a_after) == k_comma() {
+            next(in tokens, a_after)
+        } else {
+            a_after
+        };
+        b = if token_kind(in tokens, b_after) == k_comma() {
+            next(in tokens, b_after)
+        } else {
+            b_after
+        };
+        if a > limit || b > limit {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_vacuous_test_body(in ast: Ast, in world: LintWorld, body_id: u32) -> bool {
+    let block = expr_at(in ast, body_id);
+    if block.kind != EX_BLOCK || !pure_block(in ast, in world, body_id) {
+        return false;
+    }
+    if block.b == none() {
+        return true;
+    }
+    let tail = expr_at(in ast, unwrap_trivial_block(in ast, block.b));
+    if tail.kind == EX_LITERAL {
+        let lit = lit_at(in ast, tail.a);
+        return lit.kind == LIT_BOOL && lit.bits != 0;
+    }
+    false
+}
+
+fn scan_test_attributes(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let limit = token_at(in tokens, widen_u64(expr_at(in ast, f.body).start));
+    let mut i = significant(in tokens, token_at(in tokens, widen_u64(f.start)));
+    let mut rows = ChunkSeq::new[CaseRow]();
+    let mut bare_test = false;
+    while i < limit && token_kind(in tokens, i) != k_fn() {
+        if token_kind(in tokens, i) == k_lower()
+            && token_spells(in tokens, in bytes, i, in PUB_WORD)
+        {
+            i = next(in tokens, i);
+            continue;
+        }
+        if token_kind(in tokens, i) != k_at() {
+            break;
+        }
+        let name = next(in tokens, i);
+        let open = next(in tokens, name);
+        let is_test = token_spells(in tokens, in bytes, name, in TEST_ATTRIBUTE);
+        if token_kind(in tokens, open) != k_l_paren() {
+            if is_test {
+                bare_test = true;
+            }
+            i = open;
+            continue;
+        }
+        let after = after_group(in tokens, open, limit);
+        if is_test && token_kind(in tokens, next(in tokens, open)) == k_r_paren() {
+            bare_test = true;
+        } else if token_spells(in tokens, in bytes, name, in CASE_ATTRIBUTE) && after <= limit {
+            if let Option::Some(row) = case_row(in tokens, open, after) {
+                if row.count == list_len(in ast, f.params) {
+                    for j in 0..rows.len() {
+                        if let Option::Some(earlier) = rows.try_get(j) {
+                            if same_inputs(in tokens, in bytes, earlier, row, limit) {
+                                let mut close = wrapping_sub(after, 1);
+                                while trivia_kind(token_kind(in tokens, close)) {
+                                    close = wrapping_sub(close, 1);
+                                }
+                                emit(
+                                    inout found,
+                                    VACUOUS_TEST,
+                                    fi,
+                                    token_start(in tokens, i),
+                                    token_end(in tokens, close),
+                                    VARIANT_DUPLICATE_CASE
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+        }
+        i = after;
+    }
+    if bare_test
+        && list_len(in ast, f.params) == 0
+        && token_kind(in tokens, token_at(in tokens, widen_u64(expr_at(in ast, f.body).start)))
+            == k_l_brace()
+        && is_vacuous_test_body(in ast, in world, f.body)
+    {
+        emit_expr(inout found, VACUOUS_TEST, fi, expr_at(in ast, f.body), VARIANT_EMPTY_TEST);
+    }
+}
+
+pub fn flow_findings(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts
+) -> ChunkSeq[IdiomFinding] {
+    let mut found = ChunkSeq::new[IdiomFinding]();
+    let mut visited = ChunkSeq::new[bool]();
+    visited.resize(ast.exprs.len(), false);
+    let mut skip_endian = ChunkSeq::new[bool]();
+    skip_endian.resize(ast.exprs.len(), false);
+    let mut stack = ChunkSeq::new[u32]();
+    for fi in 0..sorted.len() {
+        let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+        if f.body == none() {
+            continue;
+        }
+        let start = facts.name_starts.try_get(fi).unwrap_or(0);
+        let end = wrapping_add(start, facts.name_lens.try_get(fi).unwrap_or(0));
+        let sym = world.l.ctx.names.lookup(in facts.blob[start..end]);
+        let body = expr_at(in ast, f.body);
+        let spans = widen_spans(in world, sym, body);
+        scan_test_attributes(in ast, in world, in tokens, in bytes, f, fi, inout found);
+        stack.push(f.body);
+        loop {
+            let id = match stack.pop() {
+                Option::Some(id) => id,
+                Option::None => break,
+            };
+            let at = widen_u64(id);
+            if visited.try_get(at).unwrap_or(true) {
+                continue;
+            }
+            let _ = visited.try_set(at, true);
+            let e = expr_at(in ast, id);
+            if e.kind == EX_BINARY && ast_spells(in ast, e.a, in "|") {
+                // Do not report an OR prefix as a complete word, including
+                // when the enclosing expression is unrecognized or oversized.
+                let _ = skip_endian.try_set(widen_u64(e.b), true);
+                let _ = skip_endian.try_set(widen_u64(e.c), true);
+            }
+            push_children(in ast, e, inout stack);
+            if e.start >= e.end || widen_u64(e.end) > bytes.len() {
+                continue;
+            }
+            if e.kind == EX_LOOP || e.kind == EX_FOR {
+                scan_loop(in ast, in world, in tokens, in bytes, e, fi, inout found);
+            } else if e.kind == EX_HANDLE {
+                if dead_handler(in ast, in world, in tokens, e) {
+                    emit_expr(inout found, IGNORED_VALUE, fi, e, VARIANT_DEAD_HANDLER);
+                }
+            } else if e.kind == EX_BLOCK {
+                for i in 0..list_len(in ast, e.a) {
+                    let s = stmt(in ast, e.a, i);
+                    if s.kind != STMT_EXPR {
+                        continue;
+                    }
+                    let value = expr_at(in ast, s.value);
+                    if value.start < value.end
+                        && widen_u64(value.end) <= bytes.len()
+                        && followed_by_semicolon(in tokens, widen_u64(value.end))
+                        && pure_value(in ast, in world, s.value, 0)
+                    {
+                        emit_expr(inout found, IGNORED_VALUE, fi, value, VARIANT_IGNORED_VALUE);
+                    }
+                }
+            } else if e.kind == EX_MATCH
+                && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_match()
+            {
+                if let Option::Some(variant) = manual_combinator(in ast, in world, e) {
+                    emit_expr(inout found, MANUAL_COMBINATOR, fi, e, variant);
+                }
+            } else if e.kind == EX_BINARY
+                && spans.len() != 0
+                && !skip_endian.try_get(at).unwrap_or(false)
+                && ast_spells(in ast, e.a, in "|")
+            {
+                if let Option::Some(variant) = endian_assembly(in ast, in world, in spans, id) {
+                    mark_or_subtrees(in ast, id, inout skip_endian);
+                    emit_expr(inout found, MANUAL_ENDIAN, fi, e, variant);
+                }
+            }
+        }
+    }
+    found
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use @vesper/check-lower-input::{lint_facts, lint_sorted_functions, lint_world_of};
+    use @vesper/front::diag::{diags_new};
+    use @vesper/front::lex::{lex_raw};
+
+    // A declined fixture must fail both positive and negative expectations.
+    fn failed_fixture() -> ChunkSeq[IdiomFinding] {
+        let mut findings = ChunkSeq::new[IdiomFinding]();
+        emit(inout findings, LOOP_PROGRESS, 0, 0, 0, 0);
+        emit(inout findings, IGNORED_VALUE, 0, 0, 0, 0);
+        emit(inout findings, MANUAL_COMBINATOR, 0, 0, 0, 0);
+        emit(inout findings, VACUOUS_TEST, 0, 0, 0, 0);
+        emit(inout findings, MANUAL_ENDIAN, 0, 0, 0, 0);
+        findings
+    }
+
+    fn run_flow(in source: Str) -> ChunkSeq[IdiomFinding] {
+        let lowered = lower_source(in source);
+        let mut code: u64 = 1;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout code) {
+            Option::Some(w) => w,
+            Option::None => return failed_fixture(),
+        };
+        let facts = lint_facts(in lowered.ast, inout world);
+        if facts.declined != 0 {
+            return failed_fixture();
+        }
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let sorted = lint_sorted_functions(in lowered.ast);
+        flow_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts
+        )
+    }
+
+    fn count_code(in findings: ChunkSeq[IdiomFinding], code: u64) -> u64 {
+        let mut n: u64 = 0;
+        for i in 0..findings.len() {
+            if let Option::Some(item) = findings.try_get(i) {
+                if item.code == code {
+                    n = wrapping_add(n, 1);
+                }
+            }
+        }
+        n
+    }
+
+    fn has_variant(in findings: ChunkSeq[IdiomFinding], code: u64, variant: u8) -> bool {
+        for i in 0..findings.len() {
+            if let Option::Some(item) = findings.try_get(i) {
+                if item.code == code && item.variant == variant {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn test_l0604_never_loop_and_stale_while() -> bool {
+        let bad = run_flow(
+            in "fn one_shot(x: i64) -> i64 { loop { let y = x; return y; } }\nfn for_return() -> i64 { for i in 0..4 { if i == 2 { return 1; } else { return 2; } } 0 }\nfn stale(flag: bool) -> u64 { let mut count: u64 = 0; while flag { count = count +% 1; } count }\nfn stale_tail(x: u64) -> u64 { let mut y: u64 = 0; while x > 0 { y = y +% 1 } y }"
+        );
+        let good = run_flow(
+            in "fn cond_cont(n: u64) -> u64 { let mut i: u64 = 0; while i < n { i = i +% 1; if i == 2 { continue; } break; } i }\nfn updates_cond(n: u64) -> u64 { let mut m = n; while m > 0 { m = m -% 1; } m }\nfn cond_break(flag: bool) -> u64 { while flag { if flag { break; } } 0 }\nfn calls_helper(flag: bool) -> u64 { while flag { let _ = step(flag); } 0 }\nfn step(x: bool) -> bool { !x }"
+        );
+        count_code(in bad, LOOP_PROGRESS) == 4
+            && has_variant(in bad, LOOP_PROGRESS, VARIANT_NEVER_LOOP)
+            && has_variant(in bad, LOOP_PROGRESS, VARIANT_STALE_WHILE)
+            && count_code(in good, LOOP_PROGRESS) == 0
+    }
+
+    fn test_l0606_ignored_pure_value_and_dead_handler() -> bool {
+        let bad = run_flow(
+            in "effect Ping { fn ping() -> i64; }\nfn drop_pure(x: u64) -> u64 { x +% 1; (x, x); x }\nfn pure_handle(x: i64) -> i64 { handle Ping in { x } with { return v => v, ping(resume) => resume(1) } }\nfn shadowed_handle() -> i64 { handle Ping in { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(1) } } with { return v => v, ping(resume) => resume(2) } }"
+        );
+        let good = run_flow(
+            in "effect Ping { fn ping() -> i64; }\nfn helper(x: u64) -> u64 { x }\nfn keep_call(x: u64) -> u64 { helper(x); x }\nfn keep_overflow(x: i64) -> i64 eff [Fail[ArithOverflow]] { x + 1; x }\nfn live_handle() -> i64 { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(1) } }\nfn re_raise_handle() -> i64 { handle Ping in { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(Ping::ping()) } } with { return v => v, ping(resume) => resume(2) } }"
+        );
+        count_code(in bad, IGNORED_VALUE) == 4
+            && has_variant(in bad, IGNORED_VALUE, VARIANT_IGNORED_VALUE)
+            && has_variant(in bad, IGNORED_VALUE, VARIANT_DEAD_HANDLER)
+            && count_code(in good, IGNORED_VALUE) == 0
+    }
+
+    fn test_l0622_manual_option_result_combinators() -> bool {
+        let bad = run_flow(
+            in "fn opt_unwrap(o: Option[u64]) -> u64 { match o { Option::Some(x) => x, Option::None => 0 } }\nfn res_unwrap(r: Result[u64, u64]) -> u64 { match r { Result::Ok(x) => x, Result::Err(_) => 7 } }\nfn opt_ok_or(o: Option[u64]) -> Result[u64, u64] { match o { Option::Some(x) => Result::Ok(x), Option::None => Result::Err(9) } }\nfn opt_map(o: Option[u64]) -> Option[u64] { match o { Option::Some(x) => Option::Some(x +% 1), Option::None => Option::None } }\nfn res_map(r: Result[u64, u64]) -> Result[u64, u64] { match r { Result::Ok(x) => Result::Ok(x +% 2), Result::Err(e) => Result::Err(e) } }"
+        );
+        let good = run_flow(
+            in "copy enum MyOpt { Some(u64), None }\nfn fallback_call() -> u64 { 1 }\nfn custom_opt(o: MyOpt) -> u64 { match o { MyOpt::Some(x) => x, MyOpt::None => 0 } }\nfn lazy_fallback(o: Option[u64]) -> u64 { match o { Option::Some(x) => x, Option::None => fallback_call() } }\nfn diverging_arm(o: Option[u64]) -> u64 { match o { Option::Some(x) => x, Option::None => return 0 } }\nfn err_used(r: Result[u64, u64]) -> u64 { match r { Result::Ok(x) => x, Result::Err(e) => e } }"
+        );
+        count_code(in bad, MANUAL_COMBINATOR) == 5
+            && has_variant(in bad, MANUAL_COMBINATOR, VARIANT_UNWRAP_OR)
+            && has_variant(in bad, MANUAL_COMBINATOR, VARIANT_OK_OR)
+            && has_variant(in bad, MANUAL_COMBINATOR, VARIANT_MAP)
+            && count_code(in good, MANUAL_COMBINATOR) == 0
+    }
+
+    fn test_l0631_duplicate_cases_and_vacuous_test() -> bool {
+        let bad = run_flow(
+            in "@case(first(1, true))\n@case(second(1, true))\nfn check_pair(a: i64, b: bool) -> bool { a == 1 && b }\n@case(neg_a(-1))\n@case(neg_b(-1))\nfn check_neg(a: i64) -> bool { a < 0 }\n@test\nfn empty_check() -> bool { true }\n@test()\nfn empty_unit() {}"
+        );
+        let good = run_flow(
+            in "@case(first(1, true))\n@case(second(1, false))\nfn distinct_cases(a: i64, b: bool) -> bool { a == 1 || b }\n@test(expect_error = E0302)\nfn expect_err_stub() -> bool { true }\nfn helper_true() -> bool { true }\n@test\nfn calls_helper_test() -> bool { helper_true() }"
+        );
+        count_code(in bad, VACUOUS_TEST) == 4
+            && has_variant(in bad, VACUOUS_TEST, VARIANT_DUPLICATE_CASE)
+            && has_variant(in bad, VACUOUS_TEST, VARIANT_EMPTY_TEST)
+            && count_code(in good, VACUOUS_TEST) == 0
+    }
+
+    fn test_l0632_manual_wire_endian_assembly() -> bool {
+        let bad = run_flow(
+            in "fn be16(in b: Slice[u8]) -> u16 eff [Fail[RuntimeError]] { (widen_u16(b[0]) <<% 8) | widen_u16(b[1]) }\nfn le16(in b: Slice[u8]) -> u16 eff [Fail[RuntimeError]] { widen_u16(b[0]) | (widen_u16(b[1]) <<% 8) }\nfn be32(in b: Slice[u8]) -> u32 eff [Fail[RuntimeError]] { (widen_u32(b[0]) <<% 24) | (widen_u32(b[1]) <<% 16) | (widen_u32(b[2]) <<% 8) | widen_u32(b[3]) }\nfn le32(in b: Slice[u8]) -> u32 eff [Fail[RuntimeError]] { widen_u32(b[0]) | (widen_u32(b[1]) <<% 8) | (widen_u32(b[2]) <<% 16) | (widen_u32(b[3]) <<% 24) }"
+        );
+        let good = run_flow(
+            in "fn widen_u16(x: u8) -> u16 { 0 }\nfn user_helper(in b: Slice[u8]) -> u16 eff [Fail[RuntimeError]] { (widen_u16(b[0]) <<% 8) | widen_u16(b[1]) }\nfn non_adjacent(in b: Slice[u8]) -> u16 eff [Fail[RuntimeError]] { (widen_u16(b[0]) <<% 8) | widen_u16(b[2]) }\nfn wrong_shift(in b: Slice[u8]) -> u16 eff [Fail[RuntimeError]] { (widen_u16(b[0]) <<% 4) | widen_u16(b[1]) }"
+        );
+        count_code(in bad, MANUAL_ENDIAN) == 4
+            && has_variant(in bad, MANUAL_ENDIAN, VARIANT_BIG_ENDIAN)
+            && has_variant(in bad, MANUAL_ENDIAN, VARIANT_LITTLE_ENDIAN)
+            && count_code(in good, MANUAL_ENDIAN) == 0
+    }
+}

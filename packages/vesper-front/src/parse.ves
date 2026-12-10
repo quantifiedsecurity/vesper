@@ -1075,6 +1075,35 @@ fn attr_paren_args(inout p: P) {
     }
 }
 
+pub const LINT_ALLOW: Str = "allow";
+pub const LINT_WARN: Str = "warn";
+pub const LINT_DENY: Str = "deny";
+
+fn at_lint_attr(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && (at_lower(in p, name, in "allow")
+            || at_lower(in p, name, in "warn")
+            || at_lower(in p, name, in "deny"))
+}
+
+fn lint_attr(inout p: P) -> bool {
+    if !at_lint_attr(in p, 0) {
+        return false;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::LintAttribute);
+    bump(inout p);
+    bump(inout p);
+    if at(in p, k_l_paren()) {
+        attr_paren_args(inout p);
+    } else {
+        err(inout p, in "lint attribute requires an argument list in parentheses");
+    }
+    finish_node(inout p);
+    true
+}
+
 // `Parser::test_attr`: a function test attribute.
 fn test_attr(inout p: P) -> bool {
     if at(in p, k_at()) && at_word(in p, 1, w_test()) {
@@ -1122,7 +1151,7 @@ fn derive_attr(inout p: P, seen: u8) -> u8 {
         let bit = derive_bit(tword(in p, idx(in p, 0)));
         if bit == 0 {
             err(inout p, in "expected Eq, Ord or Hash in @derive");
-        } else if traits & bit != 0 {
+        } else if (traits & bit) != 0 {
             err(inout p, in "duplicate trait in @derive");
         }
         traits = traits | bit;
@@ -1160,6 +1189,7 @@ fn pub_item_follows(in p: P) -> bool {
         || nth(in p, 1) == k_fn()
         || is_type_decl_kind(nth(in p, 1))
         || (is_mode_kind(nth(in p, 1)) && is_type_decl_kind(nth(in p, 2)))
+        || at_lint_attr(in p, 1)
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
@@ -1260,6 +1290,9 @@ fn declaration(inout p: P) -> bool {
     loop {
         if fip_attr(inout p) {
             fip = true;
+            continue;
+        }
+        if lint_attr(inout p) {
             continue;
         }
         if test_attr(inout p) {
@@ -2456,7 +2489,16 @@ fn block(inout p: P) -> Ex {
     if !enter(inout p) {
         return placeholder(in p);
     }
+    let annotated = at_lint_attr(in p, 0);
+    if annotated {
+        trivia(inout p);
+        start_node(inout p, NodeKind::LintBlock);
+        while lint_attr(inout p) {}
+    }
     let e = block_inner(inout p);
+    if annotated {
+        finish_node(inout p);
+    }
     p.depth = previous;
     record(inout p, e)
 }
@@ -3782,7 +3824,7 @@ fn primary_inner(inout p: P) -> Ex {
     if k == k_l_bracket() {
         return array_literal(inout p, start);
     }
-    if k == k_l_brace() {
+    if at_lint_attr(in p, 0) || k == k_l_brace() {
         return block(inout p);
     }
     // `a && if b { x } else { y }`, `a || match v { .. }`: an operand.
@@ -4761,7 +4803,7 @@ fn surface_declaration(inout p: P) -> bool {
 
 // The item phrase check of `Parser::item`.
 fn at_item_phrase(in p: P) -> bool {
-    if !at_sugar_phrase(in p) {
+    if !at_sugar_phrase(in p) || at_generator_item(in p, 0) {
         return false;
     }
     !(

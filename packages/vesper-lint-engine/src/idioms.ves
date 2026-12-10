@@ -1,0 +1,1364 @@
+// Conservative §19.7 checks over the source AST and unoptimized Place IR.
+use @vesper/ast::{
+    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, list_at,
+    list_len, lit_at, none, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME,
+    EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT
+};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/front::{Tokens};
+use @vesper/front::lex::{token_end};
+
+use @vesper/front::kinds::{
+    k_bang, k_block_comment, k_comment, k_dot_dot, k_dot_dot_eq, k_else, k_eq, k_false, k_if,
+    k_l_brace, k_l_paren, k_lower, k_minus, k_r_brace, k_r_paren, k_true, k_upper, k_whitespace
+};
+use @vesper/place-ir::{InstRow, Lit, Op};
+use @vesper-std/arena::{idx_from_raw};
+
+pub const IDENTICAL: u64 = 601;
+pub const FLOAT_EQUALITY: u64 = 602;
+pub const EMPTY_BOUNDS: u64 = 603;
+pub const PRECEDENCE: u64 = 605;
+pub const LENGTH_ZERO: u64 = 615;
+pub const BOOLEAN_IF: u64 = 621;
+pub const RESTRICTED: u64 = 633;
+const EX_STRUCT: u8 = 4;
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_ASSIGN: u8 = 12;
+const EX_MATCH: u8 = 14;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const EX_LOOP: u8 = 17;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const EX_BREAK: u8 = 20;
+const EX_RETURN: u8 = 21;
+const PAT_BIND: u8 = 2;
+const PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+const SPAN_PAIR_WORDS: u64 = 2;
+const ASSIGN_AFTER_TYPO: u64 = 2;
+const BINARY_LEFT: u64 = 1;
+const BINARY_RIGHT: u64 = 2;
+const UNARY_VALUE: u64 = 1;
+const READ_PATH: u64 = 1;
+const READ_PROJECTIONS: u64 = 3;
+const LITERAL_LOW: u64 = 1;
+const LITERAL_HIGH: u64 = 2;
+const NO_INDEX: u64 = 18446744073709551615;
+const DET_FLOAT: Str = "DetFloat";
+const ALLOC: Str = "Alloc";
+const WRAPPING_PREFIX: Str = "wrapping_";
+const VARIANT_NAN: u8 = 1;
+const VARIANT_WRAP: u8 = 1;
+const VARIANT_ALLOC: u8 = 2;
+const VARIANT_ASSIGN_TYPO: u8 = 1;
+const VARIANT_IDENTICAL_BRANCH: u8 = 1;
+const VARIANT_OFF_BY_ONE: u8 = 1;
+const VARIANT_COLLAPSIBLE_IF: u8 = 1;
+const VARIANT_REDUNDANT_ELSE: u8 = 2;
+const BOOL_IF_THEN_BRACE: u64 = 2;
+const BOOL_IF_THEN_END: u64 = 4;
+const BOOL_IF_ELSE_BRACE: u64 = 6;
+// `if condition { yes } else { no }` has nine significant tokens.
+const TOKEN_COUNT: u64 = 9;
+const YES_TOKEN: u64 = 3;
+const ELSE_TOKEN: u64 = 5;
+const NO_TOKEN: u64 = 7;
+
+pub copy struct IdiomFinding {
+    code: u64,
+    function_index: u64,
+    start: u64,
+    end: u64,
+    variant: u8
+}
+
+pub fn idiom_message(finding: IdiomFinding) -> Str {
+    if finding.code == IDENTICAL {
+        if finding.variant == VARIANT_IDENTICAL_BRANCH {
+            "branches produce identical values"
+        } else {
+            "both operands are identical scalar values"
+        }
+    } else if finding.code == FLOAT_EQUALITY {
+        if finding.variant == VARIANT_NAN {
+            "comparison against NaN is unordered; use a NaN test instead"
+        } else {
+            "exact floating-point equality; consider an explicit tolerance or total comparison"
+        }
+    } else if finding.code == EMPTY_BOUNDS {
+        if finding.variant == VARIANT_OFF_BY_ONE {
+            "inclusive range up to .len() is out of bounds when indexing at the upper bound"
+        } else {
+            "statically empty range"
+        }
+    } else if finding.code == PRECEDENCE {
+        if finding.variant == VARIANT_ASSIGN_TYPO {
+            "suspicious assignment formatting; separate '=' and unary operator or use compound assignment"
+        } else {
+            "parenthesize the operands to make operator precedence explicit"
+        }
+    } else if finding.code == LENGTH_ZERO {
+        "length comparison tests emptiness; prefer an emptiness predicate where available"
+    } else if finding.code == BOOLEAN_IF {
+        if finding.variant == VARIANT_COLLAPSIBLE_IF {
+            "nested conditional without else can be combined with '&&'"
+        } else if finding.variant == VARIANT_REDUNDANT_ELSE {
+            "else branch follows an unconditional return; consider a guard clause"
+        } else {
+            "this conditional can be written as its condition or its negation"
+        }
+    } else if finding.variant == VARIANT_WRAP {
+        "explicit wrapping arithmetic is restricted"
+    } else if finding.variant == VARIANT_ALLOC {
+        "an explicit Alloc effect is restricted"
+    } else {
+        "IEEE-754 floating-point operation is restricted"
+    }
+}
+
+fn add_finding(
+    inout r#out: ChunkSeq[IdiomFinding],
+    code: u64,
+    fi: u64,
+    start: u64,
+    end: u64,
+    variant: u8
+) {
+    r#out.push(IdiomFinding {
+        code: code,
+        function_index: fi,
+        start: start,
+        end: end,
+        variant: variant
+    });
+}
+
+fn instruction(in world: LintWorld, in definitions: ChunkSeq[u64], value: u64) -> Option[InstRow] {
+    let at = definitions.try_get(value).unwrap_or(NO_INDEX);
+    if at == NO_INDEX {
+        Option::None
+    } else {
+        Option::Some(world.l.program.inst(at))
+    }
+}
+
+fn operand(in world: LintWorld, inst: InstRow, offset: u64) -> u64 {
+    world.l.program.op(wrapping_add(inst.a, offset))
+}
+
+fn symbol_is(in world: LintWorld, symbol: u64, in text: Str) -> bool {
+    world.l.ctx.names.spells(wrapping_u32(symbol), in text.as_bytes())
+}
+
+fn float_type(in world: LintWorld, ty: u32) -> bool {
+    let t = world.l.ctx.types.node(ty);
+    let known = world.l.ctx.world.k;
+    t.kind == TyKind::Named && t.n == 0 && (t.name == known.f32_ || t.name == known.f64_)
+}
+
+fn exact_integer(in world: LintWorld, ty: u32) -> bool {
+    let t = world.l.ctx.types.node(ty);
+    t.kind == TyKind::Lit
+        || (t.kind == TyKind::Named && t.n == 0 && world.l.ctx.world.k.is_integer(t.name))
+}
+
+fn same_read_place(in world: LintWorld, left: InstRow, right: InstRow) -> bool {
+    if left.op != Op::Read
+        || right.op != Op::Read
+        || left.tin != right.tin
+        || operand(in world, left, 0) != operand(in world, right, 0)
+        || operand(in world, left, READ_PROJECTIONS) != 0
+        || operand(in world, right, READ_PROJECTIONS) != 0
+    {
+        return false;
+    }
+    let l = operand(in world, left, READ_PATH);
+    let r = operand(in world, right, READ_PATH);
+    let n = world.l.program.path(l).n;
+    if n != world.l.program.path(r).n {
+        return false;
+    }
+    for i in 0..n {
+        if world.l.program.path_name(l, i) != world.l.program.path_name(r, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_scalar(in world: LintWorld, left: InstRow, right: InstRow) -> bool {
+    if left.ty != right.ty || left.op != right.op || left.fallible != 0 || right.fallible != 0 {
+        return false;
+    }
+    let ty = world.l.ctx.types.node(left.ty);
+    if !exact_integer(in world, left.ty)
+        && !(ty.kind == TyKind::Named && ty.name == world.l.ctx.world.k.bool_)
+    {
+        return false;
+    }
+    if left.op == Op::Const {
+        return operand(in world, left, 0) == operand(in world, right, 0)
+            && operand(in world, left, LITERAL_LOW) == operand(in world, right, LITERAL_LOW)
+            && operand(in world, left, LITERAL_HIGH) == operand(in world, right, LITERAL_HIGH);
+    }
+    same_read_place(in world, left, right)
+}
+
+fn integer_constant(in world: LintWorld, inst: InstRow) -> bool {
+    if inst.op != Op::Const {
+        return false;
+    }
+    let kind = operand(in world, inst, 0);
+    kind == Lit::Int || kind == Lit::WideInt
+}
+
+fn constant_nan(in world: LintWorld, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
+    if inst.op == Op::Const && operand(in world, inst, 0) == Lit::Float {
+        return from_bits_f64(operand(in world, inst, LITERAL_LOW))
+            != from_bits_f64(operand(in world, inst, LITERAL_LOW));
+    }
+    if inst.op != Op::Unary {
+        return false;
+    }
+    let op = operand(in world, inst, 0);
+    let bits32 = symbol_is(in world, op, in "from_bits_f32");
+    if !bits32 && !symbol_is(in world, op, in "from_bits_f64") {
+        return false;
+    }
+    let value = instruction(in world, in defs, operand(in world, inst, UNARY_VALUE));
+    match value {
+        Option::Some(bits) => {
+            if !integer_constant(in world, bits) {
+                return false;
+            }
+            let raw = operand(in world, bits, LITERAL_LOW);
+            if bits32 {
+                let f = from_bits_f32(wrapping_u32(raw));
+                f != f
+            } else {
+                let f = from_bits_f64(raw);
+                f != f
+            }
+        },
+        Option::None => false,
+    }
+}
+
+fn standard_length(in world: LintWorld, inst: InstRow) -> bool {
+    if inst.op != Op::Seq {
+        return false;
+    }
+    let label = widen_u64(world.l.program.pool_row(operand(in world, inst, 0)).label);
+    symbol_is(in world, label, in "Len")
+        || symbol_is(in world, label, in "SliceLen")
+        || symbol_is(in world, label, in "Str(Len)")
+}
+
+fn zero(in world: LintWorld, inst: InstRow) -> bool {
+    integer_constant(in world, inst)
+        && operand(in world, inst, LITERAL_LOW) == 0
+        && operand(in world, inst, LITERAL_HIGH) == 0
+}
+
+fn symbol_starts_with(in world: LintWorld, symbol: u64, in prefix: Str) -> bool {
+    let sym = wrapping_u32(symbol);
+    let bytes = prefix.as_bytes();
+    if world.l.ctx.names.size(sym) < bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if world.l.ctx.names.byte(sym, i) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_unary(in world: LintWorld, inst: InstRow, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let op = operand(in world, inst, 0);
+    if symbol_starts_with(in world, op, in WRAPPING_PREFIX) {
+        add_finding(inout r#out, RESTRICTED, fi, inst.s0, inst.s1, VARIANT_WRAP);
+    } else if float_type(in world, inst.ty) {
+        add_finding(inout r#out, RESTRICTED, fi, inst.s0, inst.s1, 0);
+    }
+}
+
+fn scan_binary(
+    in world: LintWorld,
+    in defs: ChunkSeq[u64],
+    inst: InstRow,
+    fi: u64,
+    det_float: bool,
+    inout r#out: ChunkSeq[IdiomFinding]
+) {
+    let left = match instruction(in world, in defs, operand(in world, inst, BINARY_LEFT)) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let right = match instruction(in world, in defs, operand(in world, inst, BINARY_RIGHT)) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let op = operand(in world, inst, 0);
+    let equality = symbol_is(in world, op, in "==") || symbol_is(in world, op, in "!=");
+    let comparison = equality
+        || symbol_is(in world, op, in "<")
+        || symbol_is(in world, op, in "<=")
+        || symbol_is(in world, op, in ">")
+        || symbol_is(in world, op, in ">=");
+    if comparison && float_type(in world, left.ty) && float_type(in world, right.ty) {
+        if constant_nan(in world, in defs, left) || constant_nan(in world, in defs, right) {
+            add_finding(inout r#out, FLOAT_EQUALITY, fi, inst.s0, inst.s1, VARIANT_NAN);
+        } else if equality
+            && !det_float
+            && !(symbol_is(in world, op, in "!=") && same_read_place(in world, left, right))
+        {
+            // The portable self-inequality NaN test (`x != x`) is intentional.
+            add_finding(inout r#out, FLOAT_EQUALITY, fi, inst.s0, inst.s1, 0);
+        }
+    }
+    if same_scalar(in world, left, right)
+        && (comparison || symbol_is(in world, op, in "-") || symbol_is(in world, op, in "^"))
+    {
+        add_finding(inout r#out, IDENTICAL, fi, inst.s0, inst.s1, 0);
+    }
+    if equality
+        && ((zero(in world, left) && standard_length(in world, right))
+            || (zero(in world, right) && standard_length(in world, left)))
+    {
+        add_finding(inout r#out, LENGTH_ZERO, fi, inst.s0, inst.s1, 0);
+    }
+    if symbol_is(in world, op, in "wrapping_add")
+        || symbol_is(in world, op, in "wrapping_sub")
+        || symbol_is(in world, op, in "wrapping_mul")
+        || symbol_is(in world, op, in "<<%")
+        || symbol_is(in world, op, in ">>%")
+    {
+        add_finding(inout r#out, RESTRICTED, fi, inst.s0, inst.s1, VARIANT_WRAP);
+    } else if float_type(in world, left.ty) && float_type(in world, right.ty) {
+        add_finding(inout r#out, RESTRICTED, fi, inst.s0, inst.s1, 0);
+    }
+}
+
+fn tokens_start(in tokens: Tokens, at: u64) -> u64 {
+    widen_u64(tokens.start.try_get(at).unwrap_or(none()))
+}
+
+fn token_at(in tokens: Tokens, start: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = tokens.start.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        if tokens_start(in tokens, mid) < start {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn trivia(k: u8) -> bool {
+    k == k_whitespace() || k == k_comment() || k == k_block_comment()
+}
+
+fn token_kind(in tokens: Tokens, at: u64) -> u8 {
+    tokens.kind.try_get(at).unwrap_or(0)
+}
+
+// Grouping parentheses are omitted from the child AST span. Require the
+// operator itself to be the only significant token between both children.
+fn bare_boundary(in tokens: Tokens, left: ExprNode, right: ExprNode) -> bool {
+    let mut at = token_at(in tokens, widen_u64(left.end));
+    let mut count: u64 = 0;
+    while tokens_start(in tokens, at) < widen_u64(right.start) {
+        let k = token_kind(in tokens, at);
+        if k == k_l_paren() || k == k_r_paren() {
+            return false;
+        }
+        if !trivia(k) {
+            count = wrapping_add(count, 1);
+        }
+        at = wrapping_add(at, 1);
+    }
+    count == 1
+}
+
+fn unwrap_trivial_block(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return none();
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BLOCK && list_len(in ast, e.a) == 0 {
+        e.b
+    } else {
+        id
+    }
+}
+
+fn same_pure_literal(in ast: Ast, a_id: u32, b_id: u32) -> bool {
+    let a_id = unwrap_trivial_block(in ast, a_id);
+    let b_id = unwrap_trivial_block(in ast, b_id);
+    if a_id == none() || b_id == none() {
+        return false;
+    }
+    let a = expr_at(in ast, a_id);
+    let b = expr_at(in ast, b_id);
+    if a.kind != EX_LITERAL || b.kind != EX_LITERAL {
+        return false;
+    }
+    let la = lit_at(in ast, a.a);
+    let lb = lit_at(in ast, b.a);
+    if la.kind != lb.kind {
+        return false;
+    }
+    if la.kind == LIT_BOOL {
+        return (la.bits != 0) == (lb.bits != 0);
+    }
+    if la.kind == LIT_INT || la.kind == LIT_WIDE_INT {
+        return la.neg == lb.neg && la.bits == lb.bits && la.hi == lb.hi;
+    }
+    false
+}
+
+fn same_place_ast(in ast: Ast, a_id: u32, b_id: u32) -> bool {
+    if a_id == none() || b_id == none() {
+        return false;
+    }
+    let a = expr_at(in ast, a_id);
+    let b = expr_at(in ast, b_id);
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == EX_NAME {
+        let left = lint_name_bytes(in ast, a.a);
+        let right = lint_name_bytes(in ast, b.a);
+        return left.as_slice().eq(in right.as_slice());
+    }
+    if a.kind == EX_FIELD {
+        let left = lint_name_bytes(in ast, a.b);
+        let right = lint_name_bytes(in ast, b.b);
+        return left.as_slice().eq(in right.as_slice()) && same_place_ast(in ast, a.a, b.a);
+    }
+    false
+}
+
+fn scalar_place_ast(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_NAME && e.kind != EX_FIELD {
+        return false;
+    }
+    let ty = world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end));
+    if ty == none() {
+        return false;
+    }
+    let node = world.l.ctx.types.node(ty);
+    node.kind == TyKind::Lit
+        || (node.kind == TyKind::Named && node.n == 0 && world.l.ctx.world.k.is_scalar(node.name))
+}
+
+fn bool_tail(in ast: Ast, child: u32) -> Option[bool] {
+    let block = expr_at(in ast, child);
+    if block.kind != EX_BLOCK || list_len(in ast, block.a) != 0 {
+        return Option::None;
+    }
+    let tail = expr_at(in ast, block.b);
+    if tail.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, tail.a);
+    if lit.kind == LIT_BOOL {
+        Option::Some(lit.bits != 0)
+    } else {
+        Option::None
+    }
+}
+
+fn is_zero_literal(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in ast, e.a);
+    (lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT) && !lit.neg && lit.hi == 0 && lit.bits == 0
+}
+
+fn is_standard_len_span(in len_spans: ChunkSeq[u64], start: u64, end: u64) -> bool {
+    let n = len_spans.len() / SPAN_PAIR_WORDS;
+    for i in 0..n {
+        let base = wrapping_mul(i, SPAN_PAIR_WORDS);
+        if len_spans.try_get(base).unwrap_or(NO_INDEX) == start
+            && len_spans.try_get(wrapping_add(base, 1)).unwrap_or(NO_INDEX) == end
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn body_indexes_len_var(in ast: Ast, body_id: u32, var_sym: u32, recv_id: u32) -> bool {
+    let var_name = lint_name_bytes(in ast, var_sym);
+    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    stack.push(body_id);
+    loop {
+        let id = match stack.pop() {
+            Option::Some(id) => id,
+            Option::None => break,
+        };
+        if id == none() {
+            continue;
+        }
+        let e = expr_at(in ast, id);
+        if e.kind == EX_INDEX {
+            let idx = expr_at(in ast, e.b);
+            if idx.kind == EX_NAME {
+                let idx_name = lint_name_bytes(in ast, idx.a);
+                if idx_name.as_slice().eq(in var_name.as_slice())
+                    && same_place_ast(in ast, e.a, recv_id)
+                {
+                    return true;
+                }
+            }
+        } else if e.kind == EX_CALL && list_len(in ast, e.c) >= 1 {
+            let callee = expr_at(in ast, e.a);
+            if callee.kind == EX_FIELD
+                && same_place_ast(in ast, callee.a, recv_id)
+                && (ast_symbol_is(in ast, callee.b, in "get")
+                    || ast_symbol_is(in ast, callee.b, in "$checked_index")
+                    || ast_symbol_is(in ast, callee.b, in "set"))
+            {
+                let arg = ast.args.get_or(
+                    idx_from_raw[ArgNode](list_at(in ast, e.c, 0)),
+                    ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+                );
+                let idx = expr_at(in ast, arg.expr);
+                if idx.kind == EX_NAME {
+                    let idx_name = lint_name_bytes(in ast, idx.a);
+                    if idx_name.as_slice().eq(in var_name.as_slice()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        push_children(in ast, e, inout stack);
+    }
+    false
+}
+
+fn has_isa_supported(in ast: Ast, root: u32) -> bool {
+    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    stack.push(root);
+    loop {
+        let id = match stack.pop() {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if id == none() {
+            continue;
+        }
+        let node = expr_at(in ast, id);
+        if node.kind == EX_NAME {
+            let name = lint_name_bytes(in ast, node.a);
+            if name.as_slice().eq(in "Isa::supported".as_bytes()) {
+                return true;
+            }
+        }
+        push_children(in ast, node, inout stack);
+    }
+    false
+}
+
+fn scan_surface(
+    in ast: Ast,
+    same_scalar_place: bool,
+    in tokens: Tokens,
+    in len_spans: ChunkSeq[u64],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding]
+) {
+    if e.kind == EX_IF && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_if() {
+        match (bool_tail(in ast, e.b), bool_tail(in ast, e.c)) {
+            (Option::Some(left), Option::Some(right)) => {
+                if left != right {
+                    add_finding(
+                        inout r#out,
+                        BOOLEAN_IF,
+                        fi,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        0
+                    );
+                } else {
+                    add_finding(
+                        inout r#out,
+                        IDENTICAL,
+                        fi,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        VARIANT_IDENTICAL_BRANCH
+                    );
+                }
+            },
+            _ => {
+                if e.c == none() {
+                    let then_block = expr_at(in ast, e.b);
+                    if then_block.kind == EX_BLOCK
+                        && list_len(in ast, then_block.a) == 0
+                        && then_block.b != none()
+                    {
+                        let inner = expr_at(in ast, then_block.b);
+                        if inner.kind == EX_IF
+                            && inner.c == none()
+                            && token_kind(in tokens, token_at(in tokens, widen_u64(inner.start)))
+                                == k_if()
+                            && !has_isa_supported(in ast, inner.a)
+                        {
+                            add_finding(
+                                inout r#out,
+                                BOOLEAN_IF,
+                                fi,
+                                widen_u64(e.start),
+                                widen_u64(e.end),
+                                VARIANT_COLLAPSIBLE_IF
+                            );
+                        }
+                    }
+                } else {
+                    let t1 = unwrap_trivial_block(in ast, e.b);
+                    if expr_at(in ast, t1).kind == EX_RETURN
+                        && expr_at(in ast, e.c).kind == EX_BLOCK
+                    {
+                        add_finding(
+                            inout r#out,
+                            BOOLEAN_IF,
+                            fi,
+                            widen_u64(e.start),
+                            widen_u64(e.end),
+                            VARIANT_REDUNDANT_ELSE
+                        );
+                    }
+                    let t2 = unwrap_trivial_block(in ast, e.c);
+                    if same_pure_literal(in ast, t1, t2) || same_scalar_place {
+                        add_finding(
+                            inout r#out,
+                            IDENTICAL,
+                            fi,
+                            widen_u64(e.start),
+                            widen_u64(e.end),
+                            VARIANT_IDENTICAL_BRANCH
+                        );
+                    }
+                }
+            },
+        }
+    } else if e.kind == EX_MATCH {
+        let arms = list_len(in ast, e.b) / PAIR_WORDS;
+        if arms > 1 {
+            let first = list_at(in ast, e.b, PAIR_VALUE);
+            let mut all_same = true;
+            for i in 1..arms {
+                let arm = list_at(
+                    in ast,
+                    e.b,
+                    wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)
+                );
+                if !same_pure_literal(in ast, first, arm) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if all_same {
+                add_finding(
+                    inout r#out,
+                    IDENTICAL,
+                    fi,
+                    widen_u64(e.start),
+                    widen_u64(e.end),
+                    VARIANT_IDENTICAL_BRANCH
+                );
+            }
+        }
+    } else if e.kind == EX_FOR {
+        let pat = @vesper/ast::pat_at(in ast, e.a);
+        let iter = expr_at(in ast, e.b);
+        if pat.kind == PAT_BIND
+            && iter.kind == EX_RANGE
+            && iter.c != 0
+            && is_zero_literal(in ast, iter.a)
+        {
+            let hi = expr_at(in ast, iter.b);
+            if hi.kind == EX_CALL
+                && list_len(in ast, hi.c) == 0
+                && is_standard_len_span(in len_spans, widen_u64(hi.start), widen_u64(hi.end))
+            {
+                let callee = expr_at(in ast, hi.a);
+                if callee.kind == EX_FIELD && body_indexes_len_var(in ast, e.c, pat.a, callee.a) {
+                    add_finding(
+                        inout r#out,
+                        EMPTY_BOUNDS,
+                        fi,
+                        widen_u64(iter.start),
+                        widen_u64(iter.end),
+                        VARIANT_OFF_BY_ONE
+                    );
+                }
+            }
+        }
+    } else if e.kind == EX_RANGE {
+        let lo = expr_at(in ast, e.a);
+        let hi = expr_at(in ast, e.b);
+        if lo.kind != EX_LITERAL || hi.kind != EX_LITERAL {
+            return;
+        }
+        let a = lit_at(in ast, lo.a);
+        let b = lit_at(in ast, hi.a);
+        if (a.kind != LIT_INT && a.kind != LIT_WIDE_INT)
+            || (b.kind != LIT_INT && b.kind != LIT_WIDE_INT)
+        {
+            return;
+        }
+        let mut at = token_at(in tokens, widen_u64(lo.end));
+        while tokens_start(in tokens, at) < widen_u64(hi.start)
+            && trivia(token_kind(in tokens, at))
+        {
+            at = wrapping_add(at, 1);
+        }
+        let k = token_kind(in tokens, at);
+        if k != k_dot_dot() && k != k_dot_dot_eq() {
+            return;
+        }
+        let same = a.neg == b.neg && a.hi == b.hi && a.bits == b.bits;
+        let a_mag_gt = a.hi > b.hi || (a.hi == b.hi && a.bits > b.bits);
+        let b_mag_gt = b.hi > a.hi || (b.hi == a.hi && b.bits > a.bits);
+        if (same && k == k_dot_dot())
+            || (!a.neg && b.neg)
+            || (!a.neg && !b.neg && a_mag_gt)
+            || (a.neg && b.neg && b_mag_gt)
+        {
+            add_finding(inout r#out, EMPTY_BOUNDS, fi, widen_u64(e.start), widen_u64(e.end), 0);
+        }
+    } else if e.kind == EX_ASSIGN {
+        let lhs = expr_at(in ast, e.b);
+        let rhs = expr_at(in ast, e.c);
+        let mut at = token_at(in tokens, widen_u64(lhs.end));
+        while tokens_start(in tokens, at) < widen_u64(rhs.start)
+            && trivia(token_kind(in tokens, at))
+        {
+            at = wrapping_add(at, 1);
+        }
+        let next = wrapping_add(at, 1);
+        let after = wrapping_add(at, ASSIGN_AFTER_TYPO);
+        if at > 0
+            && after < tokens.start.len()
+            && token_kind(in tokens, at) == k_eq()
+            && trivia(token_kind(in tokens, wrapping_sub(at, 1)))
+            && token_end(in tokens, at) == tokens_start(in tokens, next)
+            && (token_kind(in tokens, next) == k_minus() || token_kind(in tokens, next) == k_bang())
+            && trivia(token_kind(in tokens, after))
+        {
+            add_finding(
+                inout r#out,
+                PRECEDENCE,
+                fi,
+                widen_u64(e.start),
+                widen_u64(e.end),
+                VARIANT_ASSIGN_TYPO
+            );
+        }
+    } else if e.kind == EX_BINARY {
+        let op = lint_name_bytes(in ast, e.a);
+        if op.as_slice().eq(in "&&".as_bytes()) || op.as_slice().eq(in "||".as_bytes()) {
+            if same_pure_literal(in ast, e.b, e.c) || same_scalar_place {
+                add_finding(inout r#out, IDENTICAL, fi, widen_u64(e.start), widen_u64(e.end), 0);
+            }
+            return;
+        }
+        let a = expr_at(in ast, e.b);
+        let b = expr_at(in ast, e.c);
+        if !bare_boundary(in tokens, a, b) {
+            return;
+        }
+        let shifts = op.as_slice().eq(in "<<".as_bytes())
+            || op.as_slice().eq(in ">>".as_bytes())
+            || op.as_slice().eq(in "<<%".as_bytes())
+            || op.as_slice().eq(in ">>%".as_bytes());
+        let cmp = op.as_slice().eq(in "==".as_bytes())
+            || op.as_slice().eq(in "!=".as_bytes())
+            || op.as_slice().eq(in "<".as_bytes())
+            || op.as_slice().eq(in "<=".as_bytes())
+            || op.as_slice().eq(in ">".as_bytes())
+            || op.as_slice().eq(in ">=".as_bytes());
+        if mixed_child(in ast, a, shifts, cmp) || mixed_child(in ast, b, shifts, cmp) {
+            add_finding(inout r#out, PRECEDENCE, fi, widen_u64(e.start), widen_u64(e.end), 0);
+        }
+    }
+}
+
+fn mixed_child(in ast: Ast, e: ExprNode, shifts: bool, cmp: bool) -> bool {
+    if e.kind != EX_BINARY || (!shifts && !cmp) {
+        return false;
+    }
+    let op = lint_name_bytes(in ast, e.a);
+    (shifts
+        && (op.as_slice().eq(in "+".as_bytes())
+            || op.as_slice().eq(in "-".as_bytes())
+            || op.as_slice().eq(in "+%".as_bytes())
+            || op.as_slice().eq(in "-%".as_bytes())))
+        || (cmp
+            && (op.as_slice().eq(in "&".as_bytes())
+                || op.as_slice().eq(in "|".as_bytes())
+                || op.as_slice().eq(in "^".as_bytes())))
+}
+
+fn has_effect(in ast: Ast, row: u32, in name: Str) -> bool {
+    let effects = ast.effects
+        .get_or(idx_from_raw[EffectsNode](row), EffectsNode { instances: none(), tail: none() });
+    for i in 0..list_len(in ast, effects.instances) {
+        let effect = ast.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in ast, effects.instances, i)),
+            EffectNode { label: none(), name: none(), args: none() }
+        );
+        if effect.name != none() && ast_symbol_is(in ast, effect.name, in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ast_symbol_is(in ast: Ast, sym: u32, in text: Str) -> bool {
+    let bytes = lint_name_bytes(in ast, sym);
+    bytes.as_slice().eq(in text.as_bytes())
+}
+
+fn push_pairs(in ast: Ast, list: u32, inout stack: ChunkSeq[u32]) {
+    for i in 0..list_len(in ast, list) / PAIR_WORDS {
+        stack.push(list_at(in ast, list, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)));
+    }
+}
+
+pub fn push_children(in ast: Ast, e: ExprNode, inout stack: ChunkSeq[u32]) {
+    if e.kind == EX_BLOCK {
+        stack.push(e.b);
+        for i in 0..list_len(in ast, e.a) {
+            let stmt = ast.stmts.get_or(
+                idx_from_raw[StmtNode](list_at(in ast, e.a, i)),
+                StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+            );
+            stack.push(stmt.value);
+        }
+    } else if e.kind == EX_TUPLE {
+        for i in 0..list_len(in ast, e.a) {
+            stack.push(list_at(in ast, e.a, i));
+        }
+    } else if e.kind == EX_STRUCT {
+        push_pairs(in ast, e.b, inout stack);
+    } else if e.kind == EX_CALL {
+        stack.push(e.a);
+        for i in 0..list_len(in ast, e.c) {
+            let arg = ast.args.get_or(
+                idx_from_raw[ArgNode](list_at(in ast, e.c, i)),
+                ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+            );
+            stack.push(arg.expr);
+        }
+    } else if e.kind == EX_IF {
+        stack.push(e.c);
+        stack.push(e.b);
+        stack.push(e.a);
+    } else if e.kind == EX_BINARY || e.kind == EX_ASSIGN || e.kind == EX_FOR {
+        stack.push(e.c);
+        stack.push(e.b);
+    } else if e.kind == EX_INDEX || e.kind == EX_RANGE {
+        stack.push(e.b);
+        stack.push(e.a);
+    } else if e.kind == EX_MATCH {
+        stack.push(e.a);
+        push_pairs(in ast, e.b, inout stack);
+    } else if e.kind == EX_TRY
+        || e.kind == EX_FIELD
+        || e.kind == EX_LOOP
+        || e.kind == EX_RETURN
+        || e.kind == EX_BREAK
+    {
+        stack.push(e.a);
+    } else if e.kind == EX_UNARY {
+        stack.push(e.b);
+    } else if e.kind == EX_CLOSURE {
+        stack.push(e.e);
+    } else if e.kind == EX_HANDLE {
+        if e.b != none() {
+            stack.push(e.c);
+        }
+        stack.push(e.d);
+        for i in 0..list_len(in ast, e.e) {
+            let clause = ast.clauses.get_or(
+                idx_from_raw[ClauseNode](list_at(in ast, e.e, i)),
+                ClauseNode { name: none(), pats: none(), body: none() }
+            );
+            stack.push(clause.body);
+        }
+    }
+}
+
+fn checked_same_place(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
+    if e.kind == EX_BINARY {
+        same_place_ast(in ast, e.b, e.c) && scalar_place_ast(in ast, in world, e.b)
+    } else if e.kind == EX_IF && e.c != none() {
+        let yes = unwrap_trivial_block(in ast, e.b);
+        let no = unwrap_trivial_block(in ast, e.c);
+        same_place_ast(in ast, yes, no) && scalar_place_ast(in ast, in world, yes)
+    } else {
+        false
+    }
+}
+
+// The diagnostic-only profile never assumes the type or identity of a place
+// or call. Visit each AST expression at most once: lowered splats and loop
+// sugar can share children rather than forming a tree.
+pub fn syntax_idiom_findings(
+    in ast: Ast,
+    in tokens: Tokens,
+    source_len: u64
+) -> ChunkSeq[IdiomFinding] {
+    let mut found = ChunkSeq::new[IdiomFinding]();
+    let mut visited = ChunkSeq::new[bool]();
+    visited.resize(ast.exprs.len(), false);
+    let len_spans = ChunkSeq::new[u64]();
+    let mut stack = ChunkSeq::new[u32]();
+    for fi in 0..ast.fns.len() {
+        let f = lint_fn_node(in ast, wrapping_u32(fi));
+        stack.push(f.body);
+        loop {
+            let id = match stack.pop() {
+                Option::Some(id) => id,
+                Option::None => break,
+            };
+            let at = widen_u64(id);
+            if visited.try_get(at).unwrap_or(true) {
+                continue;
+            }
+            let _ = visited.try_set(at, true);
+            let e = expr_at(in ast, id);
+            if e.start < e.end && widen_u64(e.end) <= source_len {
+                scan_surface(in ast, false, in tokens, in len_spans, e, fi, inout found);
+            }
+            push_children(in ast, e, inout stack);
+        }
+    }
+    found
+}
+
+pub fn idiom_findings(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts
+) -> ChunkSeq[IdiomFinding] {
+    let mut r#out: ChunkSeq[IdiomFinding] = ChunkSeq::new[IdiomFinding]();
+    for fi in 0..sorted.len() {
+        let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+        if f.body == none() {
+            continue;
+        }
+        let start = facts.name_starts.try_get(fi).unwrap_or(0);
+        let end = wrapping_add(start, facts.name_lens.try_get(fi).unwrap_or(0));
+        let sym = world.l.ctx.names.lookup(in facts.blob[start..end]);
+        let body = expr_at(in ast, f.body);
+        let det_float = has_effect(in ast, f.effects, in DET_FLOAT);
+        if has_effect(in ast, f.effects, in ALLOC) {
+            add_finding(
+                inout r#out,
+                RESTRICTED,
+                fi,
+                widen_u64(f.start),
+                widen_u64(f.end),
+                VARIANT_ALLOC
+            );
+        }
+        let mut len_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for iri in 0..world.l.program.fn_count() {
+            let row = world.l.program.function(iri);
+            if row.name != sym {
+                continue;
+            }
+            let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for b in 0..row.bc {
+                let block = world.l.program.block(wrapping_add(row.b0, b));
+                for j in 0..block.ic {
+                    let idx = wrapping_add(block.i0, j);
+                    let inst = world.l.program.inst(idx);
+                    let id = widen_u64(inst.dest);
+                    if id >= defs.len() {
+                        defs.resize(wrapping_add(id, 1), NO_INDEX);
+                    }
+                    let _ = defs.try_set(id, idx);
+                    if inst.s0 < inst.s1
+                        && inst.s0 >= widen_u64(body.start)
+                        && inst.s1 <= widen_u64(body.end)
+                        && standard_length(in world, inst)
+                    {
+                        len_spans.push(inst.s0);
+                        len_spans.push(inst.s1);
+                    }
+                }
+            }
+            for b in 0..row.bc {
+                let block = world.l.program.block(wrapping_add(row.b0, b));
+                for j in 0..block.ic {
+                    let inst = world.l.program.inst(wrapping_add(block.i0, j));
+                    if inst.s0 < inst.s1
+                        && inst.s0 >= widen_u64(body.start)
+                        && inst.s1 <= widen_u64(body.end)
+                    {
+                        if inst.op == Op::Binary {
+                            scan_binary(in world, in defs, inst, fi, det_float, inout r#out);
+                        } else if inst.op == Op::Unary {
+                            scan_unary(in world, inst, fi, inout r#out);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        stack.push(f.body);
+        loop {
+            let id = match stack.pop() {
+                Option::Some(id) => id,
+                Option::None => break,
+            };
+            if id == none() {
+                continue;
+            }
+            let e = expr_at(in ast, id);
+            if e.start < e.end && widen_u64(e.end) <= bytes.len() {
+                let same = checked_same_place(in ast, in world, e);
+                scan_surface(in ast, same, in tokens, in len_spans, e, fi, inout r#out);
+            }
+            push_children(in ast, e, inout stack);
+        }
+    }
+    r#out
+}
+
+// Only rewrite the exact single-token condition form, with no comments or
+// synthetic tokens. In this form no surrounding parse can change which
+// subexpressions the replacement evaluates or how often it evaluates them.
+pub fn idiom_boolean_replacement(
+    in _ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    finding: IdiomFinding
+) -> Option[ChunkSeq[u8]] {
+    if finding.code != BOOLEAN_IF || finding.variant != 0 || finding.end > bytes.len() {
+        return Option::None;
+    }
+    let mut significant: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at = token_at(in tokens, finding.start);
+    while tokens_start(in tokens, at) < finding.end {
+        let k = token_kind(in tokens, at);
+        if k == k_comment() || k == k_block_comment() {
+            return Option::None;
+        }
+        if k != k_whitespace() {
+            significant.push(at);
+        }
+        at = wrapping_add(at, 1);
+    }
+    if significant.len() != TOKEN_COUNT {
+        return Option::None;
+    }
+    let first = significant.try_get(0).unwrap_or(NO_INDEX);
+    let middle = significant.try_get(1).unwrap_or(NO_INDEX);
+    let yes = token_kind(in tokens, significant.try_get(YES_TOKEN).unwrap_or(NO_INDEX));
+    let no = token_kind(in tokens, significant.try_get(NO_TOKEN).unwrap_or(NO_INDEX));
+    let last = significant.try_get(wrapping_sub(TOKEN_COUNT, 1)).unwrap_or(NO_INDEX);
+    if tokens_start(in tokens, first) != finding.start
+        || token_end(in tokens, last) != finding.end
+        || token_kind(in tokens, first) != k_if()
+        || token_kind(in tokens, significant.try_get(BOOL_IF_THEN_BRACE).unwrap_or(NO_INDEX))
+            != k_l_brace()
+        || token_kind(in tokens, significant.try_get(BOOL_IF_THEN_END).unwrap_or(NO_INDEX))
+            != k_r_brace()
+        || token_kind(in tokens, significant.try_get(ELSE_TOKEN).unwrap_or(NO_INDEX)) != k_else()
+        || token_kind(in tokens, significant.try_get(BOOL_IF_ELSE_BRACE).unwrap_or(NO_INDEX))
+            != k_l_brace()
+        || token_kind(in tokens, last) != k_r_brace()
+    {
+        return Option::None;
+    }
+    let cond = token_kind(in tokens, middle);
+    if cond != k_lower() && cond != k_upper() && cond != k_true() && cond != k_false() {
+        return Option::None;
+    }
+    let mut replacement: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if yes == k_false() && no == k_true() {
+        replacement.extend(in "(!".as_bytes());
+    } else if yes == k_true() && no == k_false() {
+        replacement.extend(in "(".as_bytes());
+    } else {
+        return Option::None;
+    }
+    let start = tokens_start(in tokens, middle);
+    let end = token_end(in tokens, middle);
+    replacement.extend(in bytes[start..end]);
+    replacement.extend(in ")".as_bytes());
+    Option::Some(sink replacement)
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use @vesper/check-lower-input::{lint_facts, lint_sorted_functions, lint_world_of};
+    use @vesper/front::diag::{diags_new};
+    use @vesper/front::lex::{lex_raw};
+
+    fn run_idioms(in source: Str) -> ChunkSeq[IdiomFinding] {
+        let lowered = lower_source(in source);
+        let mut code: u64 = 1;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout code) {
+            Option::Some(w) => w,
+            Option::None => return ChunkSeq::new[IdiomFinding](),
+        };
+        let facts = lint_facts(in lowered.ast, inout world);
+        if facts.declined != 0 {
+            return ChunkSeq::new[IdiomFinding]();
+        }
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let sorted = lint_sorted_functions(in lowered.ast);
+        idiom_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts
+        )
+    }
+
+    fn count_code(in findings: ChunkSeq[IdiomFinding], code: u64) -> u64 {
+        let mut n: u64 = 0;
+        for i in 0..findings.len() {
+            match findings.try_get(i) {
+                Option::Some(item) => {
+                    if item.code == code {
+                        n = wrapping_add(n, 1);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        n
+    }
+
+    fn has_variant(in findings: ChunkSeq[IdiomFinding], code: u64, variant: u8) -> bool {
+        for i in 0..findings.len() {
+            match findings.try_get(i) {
+                Option::Some(item) => {
+                    if item.code == code && item.variant == variant {
+                        return true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        false
+    }
+
+    fn eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i) != b.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn boolean_fix_matches(in source: Str, in expected: Str) -> bool {
+        let lowered = lower_source(in source);
+        let mut code: u64 = 1;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let facts = lint_facts(in lowered.ast, inout world);
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let sorted = lint_sorted_functions(in lowered.ast);
+        let findings = idiom_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts
+        );
+        for i in 0..findings.len() {
+            match findings.try_get(i) {
+                Option::Some(item) => {
+                    if item.code == BOOLEAN_IF {
+                        return match idiom_boolean_replacement(
+                            in lowered.ast,
+                            in tokens,
+                            in source.as_bytes(),
+                            item
+                        ) {
+                            Option::Some(bytes) =>
+                                eq_bytes(in bytes.as_slice(), in expected.as_bytes()),
+                            Option::None => false,
+                        };
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        false
+    }
+
+    fn boolean_fix_none(in source: Str) -> bool {
+        let lowered = lower_source(in source);
+        let mut code: u64 = 1;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let facts = lint_facts(in lowered.ast, inout world);
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let sorted = lint_sorted_functions(in lowered.ast);
+        let findings = idiom_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts
+        );
+        for i in 0..findings.len() {
+            match findings.try_get(i) {
+                Option::Some(item) => {
+                    if item.code == BOOLEAN_IF {
+                        return match idiom_boolean_replacement(
+                            in lowered.ast,
+                            in tokens,
+                            in source.as_bytes(),
+                            item
+                        ) {
+                            Option::Some(_) => false,
+                            Option::None => true,
+                        };
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        false
+    }
+
+    fn test_l0601_identical_ops_and_branches() -> bool {
+        let bad = run_idioms(
+            in "copy enum Flag { A, B }\nfn cmp_eq(x: i64) -> bool { x == x }\nfn sub_self(x: i64) -> i64 { x - x }\nfn xor_self(x: u64) -> u64 { x ^ x }\nfn and_self(a: bool) -> bool { a && a }\nfn or_self(a: bool) -> bool { a || a }\nfn branch_same(c: bool) -> i64 { if c { 7 } else { 7 } }\nfn match_same(k: Flag) -> i64 { match k { Flag::A => 9, Flag::B => 9 } }"
+        );
+        let good = run_idioms(
+            in "copy enum Flag { A, B }\nfn side() -> bool { true }\nfn cmp_diff(x: i64, y: i64) -> bool { x == y }\nfn logic_call() -> bool { side() && side() }\nfn branch_diff(c: bool) -> i64 { if c { 7 } else { 8 } }\nfn match_diff(k: Flag) -> i64 { match k { Flag::A => 7, Flag::B => 8 } }"
+        );
+        count_code(in bad, IDENTICAL) == 7
+            && has_variant(in bad, IDENTICAL, VARIANT_IDENTICAL_BRANCH)
+            && count_code(in good, IDENTICAL) == 0
+    }
+
+    fn test_l0602_float_equality_and_nan() -> bool {
+        let bad = run_idioms(
+            in "fn feq(a: f32, b: f32) -> bool { a == b }\nfn fnan(x: f64) -> bool { x < from_bits_f64(0x7ff8000000000000) }"
+        );
+        let good = run_idioms(
+            in "copy struct BoxF { v: f32 }\nfn det(a: f64, b: f64) -> bool eff [DetFloat] { a == b }\nfn isnan_local(x: f64) -> bool { x != x }\nfn isnan_field(in s: BoxF) -> bool { s.v != s.v }"
+        );
+        count_code(in bad, FLOAT_EQUALITY) == 2
+            && has_variant(in bad, FLOAT_EQUALITY, VARIANT_NAN)
+            && count_code(in good, FLOAT_EQUALITY) == 0
+    }
+
+    fn test_l0603_empty_bounds_and_off_by_one() -> bool {
+        let bad = run_idioms(
+            in "fn rev() { for _i in 4..2 {} }\nfn eq_open() { for _i in 2..2 {} }\nfn rev_closed() { for _i in 4..=2 {} }\nfn neg_rev() { for _i in -2..-4 {} }\nfn idx_len(in s: Slice[u8]) -> u8 eff [Fail[RuntimeError]] { let mut last: u8 = 0; for i in 0..=s.len() { last = s[i]; } last }"
+        );
+        let good = run_idioms(
+            in "fn ok_open() { for _i in 2..4 {} }\nfn ok_closed() { for _i in 2..=2 {} }\nfn ok_neg() { for _i in -4..-2 {} }\nfn ok_idx(in s: Slice[u8]) -> u8 eff [Fail[RuntimeError]] { let mut last: u8 = 0; for i in 0..s.len() { last = s[i]; } last }"
+        );
+        count_code(in bad, EMPTY_BOUNDS) == 5
+            && has_variant(in bad, EMPTY_BOUNDS, VARIANT_OFF_BY_ONE)
+            && count_code(in good, EMPTY_BOUNDS) == 0
+    }
+
+    fn test_l0605_precedence_and_assignment_typo() -> bool {
+        let bad = run_idioms(
+            in "fn sh(a: u64, b: u64, c: u32) -> u64 eff [Fail[ArithOverflow]] { a + b << c }\nfn cmp(a: u64, b: u64, c: u64) -> bool { a & b == c }\nfn typo(a: i64) -> i64 eff [Fail[ArithOverflow]] { let mut x = a; x =- 1; x }"
+        );
+        let good = run_idioms(
+            in "fn sh(a: u64, b: u64, c: u32) -> u64 eff [Fail[ArithOverflow]] { (a + b) << c }\nfn cmp(a: u64, b: u64, c: u64) -> bool { (a & b) == c }\nfn ok_neg(a: i64) -> i64 eff [Fail[ArithOverflow]] { let mut x = a; x = -1; x }"
+        );
+        count_code(in bad, PRECEDENCE) == 3
+            && has_variant(in bad, PRECEDENCE, VARIANT_ASSIGN_TYPO)
+            && count_code(in good, PRECEDENCE) == 0
+    }
+
+    fn test_l0615_standard_len_zero() -> bool {
+        let bad = run_idioms(
+            in "fn slice_empty(in s: Slice[u8]) -> bool { s.len() == 0 }\nfn str_nonempty(in s: Str) -> bool { 0 != s.len() }"
+        );
+        let good = run_idioms(
+            in "copy struct Custom { n: u64 }\nimpl Custom { fn len(in self) -> u64 { self.n } }\nfn custom_zero(in c: Custom) -> bool { c.len() == 0 }\nfn one_elem(in s: Slice[u8]) -> bool { s.len() == 1 }"
+        );
+        count_code(in bad, LENGTH_ZERO) == 2 && count_code(in good, LENGTH_ZERO) == 0
+    }
+
+    fn test_l0621_boolean_if_and_fixes() -> bool {
+        let collapsible = run_idioms(
+            in "fn nested(a: bool, b: bool) -> i64 { if a { if b { return 1; } } 0 }"
+        );
+        let non_bool = run_idioms(
+            in "fn branch(c: bool, x: bool) -> bool { if c { true } else { x } }"
+        );
+        boolean_fix_matches(in "fn f(c: bool) -> bool { if c { true } else { false } }", in "(c)")
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> bool { if c { false } else { true } }",
+                in "(!c)"
+            )
+            && boolean_fix_none(
+                in "fn f(c: bool) -> bool { if c /* keep */ { true } else { false } }"
+            )
+            && boolean_fix_none(
+                in "fn f(a: bool, b: bool) -> bool { if a && b { true } else { false } }"
+            )
+            && has_variant(in collapsible, BOOLEAN_IF, VARIANT_COLLAPSIBLE_IF)
+            && boolean_fix_none(
+                in "fn nested(a: bool, b: bool) -> i64 { if a { if b { return 1; } } 0 }"
+            )
+            && count_code(in non_bool, BOOLEAN_IF) == 0
+    }
+
+    fn test_l0633_restricted_arithmetic_float_alloc() -> bool {
+        let restricted = run_idioms(
+            in "fn wrap_ops(a: u64, b: u64) -> u8 { let _ = wrapping_add(a, b); wrapping_u8(a +% b) }\nfn flt(x: f64) -> f64 { -x + 1.0 }\nfn alloc_fn() eff [Alloc] {}"
+        );
+        let clean = run_idioms(
+            in "fn pure_add(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a + b }"
+        );
+        count_code(in restricted, RESTRICTED) >= 5
+            && has_variant(in restricted, RESTRICTED, VARIANT_WRAP)
+            && has_variant(in restricted, RESTRICTED, VARIANT_ALLOC)
+            && has_variant(in restricted, RESTRICTED, 0)
+            && count_code(in clean, RESTRICTED) == 0
+    }
+}

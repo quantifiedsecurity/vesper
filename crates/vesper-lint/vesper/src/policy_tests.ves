@@ -1,0 +1,171 @@
+test {
+    use self::policy::{
+        lint_available, lint_code, lint_code_number, lint_configured, lint_count, lint_default,
+        lint_explicit, lint_id, lint_id_from_code, lint_name, lint_severity,
+        parse_hierarchical_policy, policy_error_message, policy_failure_code,
+        policy_failure_message, policy_usage_offset, read_hierarchical_policy, severity_allow,
+        severity_deny, severity_warn
+    };
+    use self::LintFail;
+
+    fn eq_str(in a: Str, in b: Str) -> bool {
+        let x = a.as_bytes();
+        let y = b.as_bytes();
+        if x.len() != y.len() {
+            return false;
+        }
+        for i in 0..x.len() {
+            if x.try_get(i) != y.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_catalog_names_and_codes_round_trip() -> bool {
+        for id in 0..lint_count() {
+            if lint_id(in lint_name(id)) != id {
+                return false;
+            }
+            let code = lint_code_number(id);
+            if code != 0 && lint_id_from_code(code) != id {
+                return false;
+            }
+        }
+        let float_eq = lint_id(in "imprecise_float_equality");
+        eq_str(in lint_code(float_eq), in "L0602")
+            && lint_available(float_eq)
+            && lint_available(lint_id(in "loop_progress_defect"))
+            && lint_id(in "no_such_rule") == lint_count()
+            && lint_id_from_code(0) == lint_count()
+    }
+
+    fn test_catalog_group_defaults() -> bool {
+        handle Fail[LintFail] in {
+            let p = read_hierarchical_policy(in "");
+            let correct = lint_id(in "loop_progress_defect");
+            let suspicious = lint_id(in "imprecise_float_equality");
+            let substructural = lint_id(in "redundant_view_copy");
+            let perf = lint_id(in "demote_alloc_to_region");
+            let sugar = lint_id(in "use_std_sugar");
+            let idiom = lint_id(in "manual_wire_endian_shift");
+            let pedantic = lint_id(in "missed_fip_opportunity");
+            let restriction = lint_id(in "restricted_arithmetic_or_alloc");
+            let legacy = lint_id(in "unredacted_pii_boundary");
+            lint_severity(in p.as_slice(), correct) == severity_deny()
+                && lint_severity(in p.as_slice(), suspicious) == severity_warn()
+                && lint_severity(in p.as_slice(), substructural) == severity_warn()
+                && lint_severity(in p.as_slice(), perf) == severity_warn()
+                && lint_severity(in p.as_slice(), sugar) == severity_warn()
+                && lint_severity(in p.as_slice(), idiom) == severity_warn()
+                && lint_severity(in p.as_slice(), pedantic) == severity_allow()
+                && lint_severity(in p.as_slice(), restriction) == severity_allow()
+                && lint_severity(in p.as_slice(), legacy) == 0
+                && !lint_configured(in p.as_slice(), correct)
+                && !lint_explicit(in p.as_slice(), correct)
+                && lint_default(correct) == severity_deny()
+                && lint_available(correct)
+        } with {
+            return ok => ok,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_group_and_rule_precedence_and_unavailable_members() -> bool {
+        let manifest = "[lints.vesper.groups]\nsubstructural='allow'\ncorrectness='warn'\nsuspicious='deny'\n[lints.vesper]\nunused_effect_capability='deny'\nearly_cancel_checkpoint='warn'\n";
+        handle Fail[LintFail] in {
+            let p = read_hierarchical_policy(in manifest);
+            let explicit = lint_id(in "unused_effect_capability");
+            let substructural = lint_id(in "overbroad_inout_projection");
+            let correct = lint_id(in "loop_progress_defect");
+            let suspicious = lint_id(in "imprecise_float_equality");
+            let unavailable = lint_id(in "checked_arith_in_loan_hazard");
+            let legacy = lint_id(in "early_cancel_checkpoint");
+            lint_severity(in p.as_slice(), explicit) == severity_deny()
+                && lint_severity(in p.as_slice(), substructural) == severity_allow()
+                && lint_severity(in p.as_slice(), correct) == severity_warn()
+                && lint_severity(in p.as_slice(), suspicious) == severity_deny()
+                && lint_severity(in p.as_slice(), unavailable) == severity_deny()
+                && lint_severity(in p.as_slice(), legacy) == severity_warn()
+                && lint_explicit(in p.as_slice(), explicit)
+                && !lint_explicit(in p.as_slice(), substructural)
+                && lint_configured(in p.as_slice(), unavailable)
+                && !lint_available(unavailable)
+                && p.len() > policy_usage_offset()
+        } with {
+            return ok => ok,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_decoded_inline_groups_and_rule_override() -> bool {
+        let manifest = "lints.vesper = { groups = { \"sug\\u0061r\" = 'deny' }, use_std_sugar = 'allow' }";
+        handle Fail[LintFail] in {
+            let p = read_hierarchical_policy(in manifest);
+            let unavailable = lint_id(in "use_std_sugar");
+            let available = lint_id(in "use_compile_graph_sugar");
+            lint_severity(in p.as_slice(), unavailable) == severity_allow()
+                && lint_explicit(in p.as_slice(), unavailable)
+                && lint_severity(in p.as_slice(), available) == severity_deny()
+                && lint_configured(in p.as_slice(), available)
+                && !lint_explicit(in p.as_slice(), available)
+                && lint_available(available)
+        } with {
+            return ok => ok,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn rejected_as(in manifest: Str, in message: Str) -> bool {
+        let code = handle Fail[LintFail] in {
+            read_hierarchical_policy(in manifest);
+            0
+        } with {
+            return code => code,
+            raise(error, _continuation) => policy_failure_code(error),
+        };
+        code != 0 && eq_str(in policy_error_message(code), in message)
+    }
+
+    fn test_group_validation_rejects_malformed_and_duplicate_entries() -> bool {
+        rejected_as(in "lints.vesper.groups = 'warn'", in "lints.vesper.groups must be a table")
+            && rejected_as(
+                in "[lints.vesper.groups]\nunknown = 'warn'",
+                in "unknown Vesper lint group"
+            )
+            && rejected_as(
+                in "[lints.vesper.groups]\ncorrectness = false",
+                in "lint severity must be a string"
+            )
+            && rejected_as(
+                in "[lints.vesper.groups]\ncorrectness = 'WARN'",
+                in "severity must be exactly allow, warn, or deny"
+            )
+            && rejected_as(
+                in "[lints.vesper.groups]\ncorrectness = 'warn'\n\"correctnes\\u0073\" = 'allow'",
+                in "invalid TOML syntax or duplicate key"
+            )
+            && rejected_as(
+                in "[lints.vesper.groups]\ncorrectness = 'allow'\n[lints.vesper]\nchecked_arith_in_loan_hazard = 'deny'",
+                in "requested deny lint is not implemented"
+            )
+    }
+
+    fn test_group_policy_respects_preflight_work_limit() -> bool {
+        handle Fail[LintFail] in {
+            parse_hierarchical_policy(
+                in "lints.vesper.groups.perf = 'allow'",
+                100,
+                12,
+                100,
+                100,
+                1
+            );
+            false
+        } with {
+            return ok => ok,
+            raise(error, _continuation) =>
+                eq_str(in policy_failure_message(error), in "policy work limit"),
+        }
+    }
+}

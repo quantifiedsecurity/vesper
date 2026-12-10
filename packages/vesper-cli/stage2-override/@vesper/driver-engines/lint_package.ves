@@ -1,0 +1,82 @@
+// Stage 2 lint of one file in a package. The loader checks module identity
+// and exact authored bytes; the host checks the same graph before linting.
+use @vesper/driver-front::assemble::{assembled_words_from};
+use @vesper/driver-front::host::{
+    dh_assembled, dh_heap_mark, dh_heap_reset, dh_lint_package_clean, dh_session_ast, dh_set_quiet,
+    host_session_new
+};
+use @vesper/driver-front::lint_sugar::{LintSugarGraph};
+use @vesper/driver-front::load::{GraphRead, read_lint_graph};
+use @vesper/lint-engine::{LintRun, lint_prepare_package};
+use @vesper-std/fs::{IoError, canonicalize_path};
+
+pub fn lint_checked_package(
+    in root: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    in config: Str
+) -> Option[LintRun] eff [Ffi[StdFs]] {
+    let canonical = handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    let file = match canonical {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let scratch = dh_heap_mark();
+    let mut session = host_session_new();
+    let mut lint: Option[LintSugarGraph] = Option::None;
+    match read_lint_graph(
+        inout session,
+        in root,
+        windows,
+        in file.as_slice(),
+        in source,
+        inout lint
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let info = match lint {
+                Option::Some(info) => info,
+                Option::None => {
+                    dh_heap_reset(scratch);
+                    return Option::None;
+                },
+            };
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0
+                || !dh_lint_package_clean(inout session)
+            {
+                dh_heap_reset(scratch);
+                return Option::None;
+            }
+            // The package accessor clones the graph's merged AST, not the
+            // standalone source supplied to the non-package accessor.
+            match dh_session_ast(in session, in "") {
+                Option::Some(ast) =>
+                    Option::Some(lint_prepare_package(
+                        in source,
+                        json,
+                        in config,
+                        in info.imports,
+                        in info.candidates,
+                        in info.manifest.as_slice(),
+                        in ast
+                    )),
+                Option::None => {
+                    dh_heap_reset(scratch);
+                    Option::None
+                },
+            }
+        },
+        _ => {
+            dh_heap_reset(scratch);
+            Option::None
+        },
+    }
+}

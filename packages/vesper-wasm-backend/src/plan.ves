@@ -39,6 +39,9 @@ use self::ir::{EffInst, ExprFactKind, Facts, FnInfo, Ir, Sig, empty_facts, ir_ne
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const NO_ADT: u32 = 4294967295;
+// Scratch for one reachable-instance planning pass in Stage 2. The CLI's
+// expanded lint graph exceeds the former 32 MiB before the pass can rewind.
+const PLANNING_SCRATCH_BYTES: u64 = 67108864;
 // err.ves kinds and constructs (constants cannot be imported yet).
 const K_UNSUPPORTED: u8 = 0;
 const K_ENTRY: u8 = 1;
@@ -1656,9 +1659,9 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         max_rows = add(ctx.types.rows.len(), 8192);
         max_effs = add(ctx.types.effs_len(), 16384);
         ctx.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
-        scratch.reserve(33554432);
+        scratch.reserve(PLANNING_SCRATCH_BYTES);
         scratch_end = stage2_heap_mark();
-        let scratch_base = wrapping_sub(scratch_end, 33554432);
+        let scratch_base = wrapping_sub(scratch_end, PLANNING_SCRATCH_BYTES);
         perm = stage2_heap_swap(scratch_base);
         scratch_mark = scratch_base;
     }
@@ -2707,10 +2710,8 @@ pub fn inst_operands(in ctx: Cx, op: u8, args_at: u64) -> ChunkSeq[u64] {
         for i in 0..n {
             r#out.push(ctx.ir.word(add(add(args_at, 3), wrapping_mul(4, i))));
         }
-    } else if op == Op::Handle {
-        if ctx.ir.word(args_at) != 0 {
-            r#out.push(ctx.ir.word(inc(args_at)));
-        }
+    } else if op == Op::Handle && ctx.ir.word(args_at) != 0 {
+        r#out.push(ctx.ir.word(inc(args_at)));
     }
     r#out
 }
@@ -2965,10 +2966,10 @@ fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
                 }
             }
         }
-        if blk.term == Term::Return {
-            if !resumed_value(in ctx, fn_index, block_index, ctx.ir.word(blk.ta), in tail, 0) {
-                returns_resumed = false;
-            }
+        if blk.term == Term::Return
+            && !resumed_value(in ctx, fn_index, block_index, ctx.ir.word(blk.ta), in tail, 0)
+        {
+            returns_resumed = false;
         }
     }
     if tail.len() == calls.len() && !used_elsewhere && returns_resumed {
