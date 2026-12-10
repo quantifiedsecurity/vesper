@@ -25,6 +25,8 @@ on:
       - 'crates/vesper-cli-tests/tests/support/**'
       - 'tests/fixtures/source_macros/**'
       - '.aspect/source-macros.axl'
+      - '.aspect/shipped-compiler.axl'
+      - '.github/actions/shipped-compiler/**'
       - '.aspect/source-macro-shapes.axl'
       - '.aspect/macro-preview.axl'
       - '.aspect/lib/source-macro-fixtures.axl'
@@ -32,7 +34,6 @@ on:
       - '.github/workflows/source-macros.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - '.aspect/default-cli.axl'
   pull_request:
     paths:
       - 'crates/vesper-syntax/**'
@@ -55,6 +56,8 @@ on:
       - 'crates/vesper-cli-tests/tests/support/**'
       - 'tests/fixtures/source_macros/**'
       - '.aspect/source-macros.axl'
+      - '.aspect/shipped-compiler.axl'
+      - '.github/actions/shipped-compiler/**'
       - '.aspect/source-macro-shapes.axl'
       - '.aspect/macro-preview.axl'
       - '.aspect/lib/source-macro-fixtures.axl'
@@ -62,7 +65,6 @@ on:
       - '.github/workflows/source-macros.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - '.aspect/default-cli.axl'
 
 permissions:
   contents: read
@@ -87,7 +89,8 @@ jobs:
       matrix:
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A cache miss builds the shipped compiler (about 48 minutes, #2743).
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -131,26 +134,30 @@ jobs:
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
-      - name: Assert default CLI graph does not require Wasmtime
-        run: aspect ci check-default-cli-dependencies
       - name: Test real pure host quotations and actual source parser
         run: cargo test --locked -p vesper-forge -p vesper-syntax --no-default-features --all-targets
-      # Selecting the root package alone preserves its pure-host dependency
-      # graph; workspace feature unification also enables Forge transports.
-      - name: Test compiler authority, resolved lowering and actual CLI/stdio
-        run: cargo test --locked -p vesper --lib --test forge_authority --test forge_lower --test forge_cli
-      # The CLI suites moved to crates/vesper-cli-tests
-      # (#2743). Bazel runs them on the shipped compiler; this lane keeps
-      # running them on the Rust binary the step above built.
-      - name: Test the moved CLI suites
+      # The CLI suites run on the shipped compiler, the Stage 2-built `vesper`
+      # (#2743): one build serves every workflow that runs it.
+      - uses: ./.github/actions/bazel
+        with:
+          cache-name: source-macros
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - name: Install the pinned runtime for the receipt checker
+        run: aspect ci install-wasmtime
+      - name: Provide the shipped compiler
+        uses: ./.github/actions/shipped-compiler
+        env:
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+          CARGO_BUILD_JOBS: 4
+      - name: Test the CLI suites
         run: cargo test --locked -p vesper-cli-tests --test lsp_cli --test recovery_cli --test forge_cli
         env:
-          VESPER: ${{ github.workspace }}/target/debug/vesper
-      - name: Check strict source compiler and pure host Clippy
-        run: cargo clippy --locked --all-targets --no-default-features -p vesper -p vesper-forge -p vesper-syntax -p vesper-core -p vesper-span -p vesper-diagnostics -- -D warnings
+          VESPER: ${{ github.workspace }}/target/shipped-compiler/vesper
+      - name: Check pure host Clippy
+        run: cargo clippy --locked --all-targets --no-default-features -p vesper-forge -p vesper-syntax -p vesper-core -p vesper-span -p vesper-diagnostics -- -D warnings
       # The source-macros acceptance task runs through Bazel in the BuildBuddy
       # and Platforms workflows. This workflow keeps the Cargo-only feature
-      # checks (--no-default-features, the default CLI dependency graph).
+      # checks (--no-default-features).
 
   structured-component-foundation:
     name: Separate structured WASI foundation (not source Tier2)

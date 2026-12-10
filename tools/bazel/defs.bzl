@@ -446,7 +446,7 @@ def vesper_crate(
     # name from `aliases`. It is keyed by label, so such an alias would make a
     # dev-dependency a dependency of the library: a port-backed
     # dev-dependency of the root package (vesper-nexus links the simpulse
-    # port) would then need `//:bin/vesper` to build `//:vesper`, a cycle.
+    # port) would then need the Rust compiler to build `//:vesper`, a cycle.
     shipped = dict(common, aliases = _without_dev_only(aliases, crate_data))
 
     def execution_tags(label):

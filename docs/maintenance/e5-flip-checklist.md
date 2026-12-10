@@ -29,7 +29,7 @@ Taken from `stage2-deletion/ship-blockers-2026-12-08.md`; re-measure before rely
 ## 2. Build rules and artifacts
 
 - [x] `BUILD.bazel`: flag default `_SHIPPED_HYBRID` to `_SHIPPED_STAGE2`; `vesper_shipped_stage2` keeps `tags = ["manual"]` (it only keeps wildcard builds from compiling it; `//:vesper_shipped` depends on it); update the comments above `_HYBRID`, `shipped_vesper` and `vesper_shipped_stage2`.
-- [ ] `BUILD.bazel` `vesperw_shipped_windows` (`:bin/vesperw`, the Rust windowed launcher): needs a Vesper-built counterpart, or is removed with the Windows `vesperw` convention, owner's call.
+- [x] `BUILD.bazel` `vesperw_shipped_windows`: removed (#7031); `//:vesper_shipped` on Windows no longer bundles `vesperw.exe`. A Vesper-built launcher is #7036.
 - [ ] `BUILD.bazel` `vesper_shipped.data` (`_TOOLS`, 20 Rust `vesper-<tool>` binaries from `crates/vesper-tools` plus `vesper-script-sandbox`): stay in the bundle until the tools are ported (#2925) and `tool-facts` exists in Vesper. They call `vesper tool-facts`, which the Rust-free CLI does not answer yet.
 - [x] `tools/bazel/stage2_shipped.bzl`: the module docstring said "This manual target" succeeds only after the linker works; updated. The action needs 15 GiB (`STAGE2_SHIPPED_MEMORY_MB`) and about 48 minutes, inside BuildBuddy's one-hour cap with about 11 minutes of headroom.
 - [ ] `tools/bazel/BUILD.bazel` line 48 comment ("//:vesper_shipped links every one of those objects") and the `stage2_default_objects` flag: after the flip `//:vesper_shipped` links no port objects, so the flag no longer shapes it. Decide whether the flag can go at E6.
@@ -47,7 +47,7 @@ Follow the BUILD change with no edit of their own, but check each only uses comm
 - [ ] `.github/workflows/linux-checks.yml`: the "Hybrid driver tests" check (tag `hybrid_tests`, a 4 vCPU / 16 GB runner, 6 hours) and the acceptance checks (`BAZEL_FLAGS` with `--//tools/bazel:stage2_default_objects=false`) build `//:vesper_shipped`; with Stage 2 they wait on a 48-minute build, so plan the prebuilt-artifact path or raise the cap, and update the comments at lines ~435 and ~653.
 - [ ] `.aspect/flip-gate.axl` and `scripts/ci/flip-gate/vesper-shipped.json` (config done, first real run left): the `rust` side is `bazel-bin/shipped/vesper`, which becomes Stage 2 after the flip. The `rust` side is already the hybrid built with `--//:shipped_vesper=hybrid` and copied to `target/flip-gate/hybrid` (the selector pull request), so the ABBA keeps a reference; record the number in the flip PR body and `.aspect/rust-census.axl` STATUS, keep one speed follow-up issue open.
 - [ ] `.aspect/shipped-differential.axl`: reference vs candidate paths are arguments; no change.
-- [ ] `.aspect/default-cli.axl`: checks the Cargo dependency graph of `vesper` and `vesper-hybrid` for `wasmtime`, `wasmtime-wasi`, `vesper-loom-sandbox`. After the flip the shipped CLI is not a Cargo crate; replace the check with the `@vesper/cli` capability ceiling (what `@vesper/cli` may link) or keep it for the reference until E6. `.aspect/native-cli-test.axl` tests it (`_TREE_PACKAGES`).
+- [x] `.aspect/default-cli.axl`: deleted with its test in `.aspect/native-cli-test.axl` and the two workflow steps (#7031): the shipped CLI is not a Cargo crate, so there is no graph to check; its capability ceiling is the `@vesper/cli` package.
 
 ## 4. Workflows
 

@@ -3,9 +3,9 @@ and the seed-copy rule from port wave P1 lane 2, #899).
 
 `vesper_package` declares a Loom package: its `Loom.toml`, its `src/**/*.ves`
 and the packages it names as path dependencies. `vesper_port_object` runs the
-in-tree `vesper` binary (`//:bin/vesper`, in the target configuration, so the
-build reuses the CLI every test already builds) as `vesper build --lib` on a
-package or on one `.ves` file, and produces one C-ABI object plus, in the
+Stage 2-built `vesper` (`//:vesper_shipped_compiler`, in the target
+configuration, so the build reuses the CLI every test already builds) as
+`vesper build --lib` on a package or on one `.ves` file, and produces one C-ABI object plus, in the
 `rust_binding` output group, the Rust binding the compiler generates for it.
 
 Two ways to link the object:
@@ -21,9 +21,10 @@ The object, interface and binding of each library in `STAGE2_OBJECTS`
 (crates/vesper-port-harness/stage2_objects.bzl: the ports whose Stage 2
 object is byte-identical with the Rust compiler's) come from the Stage 2
 port builder (`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI)
-on x86_64 Linux, through `vesper-port-build`, which runs `//:bin/vesper`
-instead if the builder declines (Rust retirement R1, #2834). A port with
-`edits` (a deliberately divergent object) stays with `//:bin/vesper`.
+on x86_64 Linux, through `vesper-port-build`, which runs
+`//:vesper_shipped_compiler` instead if the builder declines (Rust retirement
+R1, #2834). A port with `edits` (a deliberately divergent object) stays with
+`//:vesper_shipped_compiler`.
 Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
 every port tries the builder first the same way (#2666). The builder itself
 is built with the flag off.
@@ -297,7 +298,9 @@ vesper_port_object = rule(
         "src": attr.label(allow_single_file = [".ves"], doc = "One `.ves` file (instead of `package`)."),
         "target": attr.string(doc = "Target triple; use VESPER_TARGET."),
         "_vesper": attr.label(
-            default = "//:bin/vesper",
+            # The shipped compiler without its tools: the tools link port
+            # objects, so //:vesper_shipped would be a cycle.
+            default = "//:vesper_shipped_compiler",
             executable = True,
             cfg = "target",
         ),

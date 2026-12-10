@@ -8,7 +8,7 @@ and binding the Stage 2 port builder writes for x86_64-unknown-linux-gnu
 (since S5 of #6801 the test checks that the builds reproduce, not that they
 equal Rust's). tools/bazel/vesper_port.bzl
 builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
-`--config=stage2-ports`, still falling back to `//:bin/vesper` if the
+`--config=stage2-ports`, still falling back to `//:vesper_shipped_compiler` if the
 builder declines. crates/vesper-port-harness/tests/stage2_builder.rs fails if
 a listed library's Stage 2 object is declined or does not reproduce, so add a
 library here in the PR that makes its object build (and raise `MIN_OBJECTS`).

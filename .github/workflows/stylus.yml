@@ -24,12 +24,13 @@ on:
       - 'crates/vesper-cli-tests/tests/support/**'
       - 'tests/fixtures/stylus/**'
       - '.aspect/stylus.axl'
+      - '.aspect/shipped-compiler.axl'
+      - '.github/actions/shipped-compiler/**'
       - '.aspect/lib/lsp-fixture.axl'
       - '.aspect/bounded-stdio.axl'
       - '.github/workflows/stylus.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - '.aspect/default-cli.axl'
   pull_request:
     paths:
       - 'crates/vesper-fmt/**'
@@ -51,12 +52,13 @@ on:
       - 'crates/vesper-cli-tests/tests/support/**'
       - 'tests/fixtures/stylus/**'
       - '.aspect/stylus.axl'
+      - '.aspect/shipped-compiler.axl'
+      - '.github/actions/shipped-compiler/**'
       - '.aspect/lib/lsp-fixture.axl'
       - '.aspect/bounded-stdio.axl'
       - '.github/workflows/stylus.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - '.aspect/default-cli.axl'
 
 permissions:
   contents: read
@@ -83,7 +85,8 @@ jobs:
         # Platforms on Windows/macOS. Keep this extra Linux integration lane.
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A cache miss builds the shipped compiler (about 48 minutes, #2743).
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -127,20 +130,28 @@ jobs:
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
-      - name: Assert default CLI does not require the Wasmtime engine
-        run: aspect ci check-default-cli-dependencies
       - name: Test actual formatter with macro and complete-function recovery sources
         run: cargo test --locked -p vesper-fmt --all-targets
-      - name: Test actual CLI, current editor actions and original-buffer recovery
-        run: cargo test --locked -p vesper --lib --test stylus_cli --test fmt_cli --test editor --test forge_cli
-      # The CLI suites moved to crates/vesper-cli-tests
-      # (#2743). Bazel runs them on the shipped compiler; this lane keeps
-      # running them on the Rust binary the step above built.
-      - name: Test the moved CLI suites
+      # The CLI suites run on the shipped compiler, the Stage 2-built `vesper`
+      # (#2743): one build serves every workflow that runs it.
+      - uses: ./.github/actions/bazel
+        with:
+          cache-name: stylus
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - name: Install the pinned runtime for the receipt checker
+        run: aspect ci install-wasmtime
+      - name: Provide the shipped compiler
+        uses: ./.github/actions/shipped-compiler
+        env:
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+          CARGO_BUILD_JOBS: 4
+      - name: Test the CLI suites
         run: cargo test --locked -p vesper-cli-tests --test lsp_cli --test recovery_cli --test stylus_cli --test forge_cli
         env:
-          VESPER: ${{ github.workspace }}/target/debug/vesper
-      - name: Check strict formatter and source integration Clippy
-        run: cargo clippy --locked -p vesper -p vesper-fmt --all-targets -- -D warnings
+          VESPER: ${{ github.workspace }}/target/shipped-compiler/vesper
+      - name: Check strict formatter Clippy
+        run: cargo clippy --locked -p vesper-fmt --all-targets -- -D warnings
       - name: Execute actual formatting and stdio acceptance
         run: aspect acceptance test-stylus
+        env:
+          VESPER_STYLUS_BINARY: ${{ github.workspace }}/target/shipped-compiler/vesper
