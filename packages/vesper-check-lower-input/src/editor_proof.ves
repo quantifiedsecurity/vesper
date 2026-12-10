@@ -1,0 +1,198 @@
+// What the editor's proof lens reads of a module the Vesper checker accepts
+// (`vesper lsp`'s `textDocument/codeLens`, #6625): the input of
+// @vesper/lsp-features' `proof_models_bytes` (the checker's facts, the
+// function table, the text and the names) and the functions the lens may
+// attach to, for a module whose functions are all in its own text (no
+// prelude function the checker brought in).
+//
+// The function table is `World::functions` in name order: per function its
+// name (offset and length in the names blob), the span of its tree, the
+// text delta (0: the module's text is the only one) and whether it has a body.
+use @vesper/ast::{Ast, list_at, list_len, none, type_at};
+use @vesper/check-collect::{name_text};
+use @vesper/check-core-typing::exprs::{Ck, FnSig};
+use @vesper/check-data::input::{put_world};
+use @vesper/check-data::util::{u32_at};
+use @vesper/place-ir::{put_names, put_types};
+use self::editor_lens::{sorted_functions};
+use self::lint_surface::{
+    ITEM_ADT, ITEM_EFFECT, ITEM_FUNCTION, ITEM_IMPL, item_node, lint_fn_node, lint_impl_node,
+    lint_impl_type_name
+};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+// Words of one function row of the table.
+const NO_DELTA: u64 = 0;
+// One round of every model, its key hashed here.
+const MODEL_ROUNDS: u64 = 1;
+const HASH_IN_PORT: u64 = 1;
+// A tree's `Type::method` name joins the owner and the method.
+const PATH_SEPARATOR: Str = "::";
+
+// A function of the module's text: its name (a range of the blob of the
+// module's function names), span and whether it has a body.
+copy struct SourceFn {
+    name_at: u64,
+    name_len: u64,
+    start: u32,
+    end: u32,
+    body: bool
+}
+
+// The functions of the module's own tree and their names.
+struct SourceFns {
+    fns: ChunkSeq[SourceFn],
+    names: ChunkSeq[u8]
+}
+
+// The proof lens's view of a checked module.
+pub struct EditorProof {
+    // The `proof_models_bytes` input.
+    models: ChunkSeq[u8],
+    // The functions in name order: the name, span start and body flag.
+    names: ChunkSeq[u8],
+    name_at: ChunkSeq[u64],
+    name_len: ChunkSeq[u64],
+    start: ChunkSeq[u64],
+    body: ChunkSeq[u8]
+}
+
+fn put_word(inout o: ChunkSeq[u8], v: u64) {
+    for b in 0..WORD_BYTES {
+        o.push(wrapping_u8(
+            wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+        ));
+    }
+}
+
+fn put_words(inout o: ChunkSeq[u8], in words: ChunkSeq[u64]) {
+    for i in 0..words.len() {
+        put_word(inout o, words.try_get(i).unwrap_or(0));
+    }
+}
+
+fn add_fn(
+    inout own: SourceFns,
+    in a: Ast,
+    owner: u32,
+    name: u32,
+    start: u32,
+    end: u32,
+    body: bool
+) {
+    let at = own.names.len();
+    if owner != none() {
+        let owner_text = name_text(in a, owner);
+        own.names.extend(in owner_text.as_bytes());
+        own.names.extend(in PATH_SEPARATOR.as_bytes());
+    }
+    let text = name_text(in a, name);
+    own.names.extend(in text.as_bytes());
+    let len = wrapping_sub(own.names.len(), at);
+    own.fns.push(SourceFn { name_at: at, name_len: len, start: start, end: end, body: body });
+}
+
+// The functions of the module's own tree (top-level functions and inherent
+// impl methods), or none when it has an item the table cannot place.
+fn source_fns(in a: Ast) -> Option[SourceFns] {
+    let mut own = SourceFns { fns: ChunkSeq::new[SourceFn](), names: ChunkSeq::new[u8]() };
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind == ITEM_FUNCTION {
+            let f = lint_fn_node(in a, item.node);
+            add_fn(inout own, in a, none(), f.name, f.start, f.end, f.body != none());
+        } else if item.kind == ITEM_IMPL {
+            let block = lint_impl_node(in a, item.node);
+            let owner = lint_impl_type_name(in a, block);
+            for j in 0..list_len(in a, block.methods) {
+                let f = lint_fn_node(in a, list_at(in a, block.methods, j));
+                add_fn(inout own, in a, owner, f.name, f.start, f.end, f.body != none());
+            }
+        } else if item.kind != ITEM_ADT && item.kind != ITEM_EFFECT {
+            return Option::None;
+        }
+    }
+    Option::Some(own)
+}
+
+// Whether the bytes `blob[at..at+len]` are `name`.
+fn same_bytes(in blob: Slice[u8], at: u64, len: u64, in name: Slice[u8]) -> bool {
+    if len != name.len() {
+        return false;
+    }
+    for i in 0..len {
+        if blob.try_get(wrapping_add(at, i)) != name.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The index of the function named `name` in `own`, or its length.
+fn find_fn(in own: SourceFns, in name: Slice[u8]) -> u64 {
+    for i in 0..own.fns.len() {
+        let f = match own.fns.try_get(i) {
+            Option::Some(f) => f,
+            Option::None => return own.fns.len(),
+        };
+        if same_bytes(in own.names.as_slice(), f.name_at, f.name_len, in name) {
+            return i;
+        }
+    }
+    own.fns.len()
+}
+
+// The proof lens's view of the checked module `ck` of `source` (its tree
+// `a`), or none for a module with a function outside its own text.
+pub fn editor_proof_words(in source: Str, in a: Ast, in ck: Ck) -> Option[EditorProof] {
+    let own = source_fns(in a)?;
+    let sorted = sorted_functions(in ck);
+    if own.fns.len() != sorted.len() {
+        return Option::None;
+    }
+    let mut words = ChunkSeq::new[u64]();
+    put_names(inout words, in ck.ctx.names);
+    put_types(inout words, in ck.ctx.types);
+    put_world(in ck.ctx.world, inout words);
+    let mut view = EditorProof {
+        models: ChunkSeq::new[u8](),
+        names: ChunkSeq::new[u8](),
+        name_at: ChunkSeq::new[u64](),
+        name_len: ChunkSeq::new[u64](),
+        start: ChunkSeq::new[u64](),
+        body: ChunkSeq::new[u8]()
+    };
+    words.push(sorted.len());
+    for i in 0..sorted.len() {
+        let sig = match ck.fns.try_get(widen_u64(u32_at(in sorted, i))) {
+            Option::Some(s) => s,
+            Option::None => return Option::None,
+        };
+        let mut name = ChunkSeq::new[u8]();
+        ck.ctx.names.write(sig.name, inout name);
+        let found = find_fn(in own, in name.as_slice());
+        let f = own.fns.try_get(found)?;
+        let flag = if f.body { 1 } else { 0 };
+        words.push(view.names.len());
+        words.push(name.len());
+        words.push(widen_u64(f.start));
+        words.push(widen_u64(f.end));
+        words.push(NO_DELTA);
+        words.push(flag);
+        view.name_at.push(view.names.len());
+        view.name_len.push(name.len());
+        view.start.push(widen_u64(f.start));
+        view.body.push(wrapping_u8(flag));
+        view.names.extend(in name.as_slice());
+    }
+    words.push(source.len());
+    words.push(view.names.len());
+    words.push(MODEL_ROUNDS);
+    words.push(HASH_IN_PORT);
+    put_words(inout view.models, in words);
+    view.models.extend(in source.as_bytes());
+    view.models.extend(in view.names.as_slice());
+    Option::Some(view)
+}

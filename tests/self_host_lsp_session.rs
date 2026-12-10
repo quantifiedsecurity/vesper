@@ -906,6 +906,8 @@ fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::V
 #[derive(Default)]
 struct Sweep {
     results: usize,
+    /// Results that are neither `[]` nor `null`.
+    nonempty: usize,
     errors: usize,
     declined: usize,
     differ: Vec<String>,
@@ -943,7 +945,12 @@ impl Sweep {
         match (vesper_request(flags, docs, method, params.clone()), rust) {
             (Reply::Declined, _) => self.declined += 1,
             (ours, theirs) if ours == theirs => match ours {
-                Reply::Result(_) => self.results += 1,
+                Reply::Result(body) => {
+                    self.results += 1;
+                    if body != "[]" && body != "null" {
+                        self.nonempty += 1;
+                    }
+                }
                 _ => self.errors += 1,
             },
             (Reply::Error(ours), Reply::Error(theirs))
@@ -959,8 +966,9 @@ impl Sweep {
 
     fn report(&self, name: &str) {
         eprintln!(
-            "{name}: {} results, {} errors, {} declined, {} differ, {} with other diagnostics",
+            "{name}: {} results ({} not empty), {} errors, {} declined, {} differ, {} with other diagnostics",
             self.results,
+            self.nonempty,
             self.errors,
             self.declined,
             self.differ.len(),
@@ -1679,3 +1687,62 @@ fn hover_matches_rust() {
         hover.results
     );
 }
+
+/// `textDocument/codeLens` answered by the session: the parameter errors, a
+/// buffer the checker rejects and a checked module with no function give the
+/// Rust server's answer; a module with functions is declined.
+#[test]
+fn code_lenses_match_rust() {
+    use serde_json::json;
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut sweep = Sweep::default();
+    for (n, text) in lens_documents().iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let docs = [Open {
+            uri,
+            version: 1 + (n as i64 % 9),
+            text,
+        }];
+        sweep.compare(
+            json!({}),
+            0,
+            &docs,
+            "textDocument/codeLens",
+            json!({"textDocument":{"uri":uri}}),
+        );
+    }
+    let types_only = "struct Point { x: u64, y: u64 }\neffect Log { fn note(n: u64) -> u64; }\n";
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text: types_only,
+    }];
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":{"uri":"file:///other.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"},"extra":1}),
+    ] {
+        sweep.compare(json!({}), 0, &docs, "textDocument/codeLens", params);
+    }
+    sweep.report("code lenses");
+    assert!(
+        sweep.results >= MIN_LENS_ANSWERS && sweep.nonempty >= MIN_LENS_NONEMPTY,
+        "{} code lens results, {} with lenses",
+        sweep.results,
+        sweep.nonempty
+    );
+}
+
+/// The least number of identical code lens results the sweep must see.
+const MIN_LENS_ANSWERS: usize = 500;
+
+/// The least number of identical code lens results that hold a lens.
+const MIN_LENS_NONEMPTY: usize = 500;

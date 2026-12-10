@@ -1,0 +1,377 @@
+// `textDocument/codeLens` of the Rust-free session (#6625, slice 6): the
+// `code_lenses` of src/lsp/session/lens_requests.rs.
+//
+// Answered here: the parameter errors, a document that is not open, the empty
+// array of a buffer the checker rejects (proofs need checked source), the
+// empty array of a checked module that declares no function, and the lenses
+// of a checked module whose functions are all in its own text: the lens
+// functions are those the Lean extraction (@vesper/lean-extract over the
+// Vesper lowering input) defines, the semantic models come from
+// @vesper/lsp-features' `proof_models_bytes` over the checker's facts
+// (`editor_proof_of`), and @vesper/lsp-features' `proof_lenses_bytes` writes
+// the lenses over empty ledgers (a session that ran no proof audit; the first
+// `vesper.proofAudit` declines the session). Any other module is declined.
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{
+    EditorProof, declares_no_functions, editor_proof_of, lean_lower_input_bytes
+};
+use @vesper/lean-extract::{extract_text_bytes_from_lowering};
+use @vesper/lsp-features::{proof_lenses_bytes, proof_models_bytes};
+use @vesper/serde::{Doc};
+use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
+use self::lens::{put_index_limits, put_word};
+use self::publish::{Standing, analyze};
+
+// The answer when there is no lens.
+const NO_LENSES: Str = "[]";
+// `PROOF_LEDGER_ENTRIES` and `MODEL_PROOF_LEDGER_ENTRIES` of src/lsp/session.rs.
+const PROOF_LEDGER_ENTRIES: u64 = 1024;
+const MODEL_PROOF_LEDGER_ENTRIES: u64 = 4096;
+// `MAX_FUNCTIONS` of src/lsp/proof_lens.rs.
+const MAX_LENS_FUNCTIONS: u64 = 256;
+// The one round of the lenses' answer.
+const LENS_ROUNDS: u64 = 1;
+// The kind of the harness operation that asks for the code lenses.
+const OP_CODE_LENSES: u64 = 76;
+// The words of that operation after its kind: generation, requested, the
+// requested name's length, the two outcome counts, reused, compiled, elapsed.
+const OP_WORDS: u64 = 8;
+const DIGEST_BYTES: u64 = 32;
+const HEX_KEY_BYTES: u64 = 64;
+// ASCII `a` and `0`; `a` is the hex digit ten, so a hex letter minus
+// HEX_LETTER_BASE is its value.
+const LOWER_A: u8 = 97;
+const DIGIT_ZERO: u8 = 48;
+const HEX_LETTER_BASE: u8 = 87;
+// Hex digits per byte and the radix of a digit.
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const HEX_RADIX: u8 = 16;
+// The bytes of one harness word.
+const WORD_BYTES: u64 = 8;
+// The model records: separated by RECORD, a name then its model by UNIT;
+// a model is `O` and its renderings and key, or `E` and the reason.
+const RECORD: u8 = 30;
+const UNIT: u8 = 31;
+const MODEL_OK: u8 = 79;
+const NEWLINE: u8 = 10;
+const ROW_TAG_LENSES: u8 = 76;
+const TAB: u8 = 9;
+const ERROR_OPEN: Str = "{\"error\":";
+// The text a Lean definition of `name` starts with, around the name.
+const DEF_OPEN: Str = "def «";
+const DEF_CLOSE: Str = "» ";
+
+fn hex_value(b: u8) -> u8 {
+    if b >= LOWER_A {
+        wrapping_sub(b, HEX_LETTER_BASE)
+    } else {
+        wrapping_sub(b, DIGIT_ZERO)
+    }
+}
+
+// Whether `text` has the bytes `needle` at `at`.
+fn has_at(in text: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
+    for i in 0..needle.len() {
+        if text.try_get(wrapping_add(at, i)) != needle.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the Lean module `text` defines `name` (`defined` of
+// src/lsp/proof_lens.rs: `def «name» `).
+fn defines(in text: Slice[u8], in blob: Slice[u8], name_at: u64, name_len: u64) -> bool {
+    let open = DEF_OPEN.as_bytes();
+    let close = DEF_CLOSE.as_bytes();
+    let span = wrapping_add(wrapping_add(open.len(), name_len), close.len());
+    if text.len() < span {
+        return false;
+    }
+    let last = wrapping_sub(text.len(), span);
+    let mut at: u64 = 0;
+    loop {
+        if at > last {
+            return false;
+        }
+        if has_at(in text, at, in open) {
+            let name_start = wrapping_add(at, open.len());
+            let mut same = true;
+            for i in 0..name_len {
+                if text.try_get(wrapping_add(name_start, i))
+                    != blob.try_get(wrapping_add(name_at, i))
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if same && has_at(in text, wrapping_add(name_start, name_len), in close) {
+                return true;
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+}
+
+// The functions the proof lens covers, in source order: those with a body the
+// extraction defines, at most `MAX_LENS_FUNCTIONS`. The indexes into `proof`.
+fn lens_functions(in proof: EditorProof, in lean: Slice[u8]) -> ChunkSeq[u64] {
+    let mut picked = ChunkSeq::new[u64]();
+    for i in 0..proof.name_at.len() {
+        if proof.body.try_get(i) != Option::Some(1) {
+            continue;
+        }
+        let at = proof.name_at.try_get(i).unwrap_or(0);
+        let len = proof.name_len.try_get(i).unwrap_or(0);
+        if !defines(in lean, in proof.names.as_slice(), at, len) {
+            continue;
+        }
+        // Insert by span start, after equal starts (a stable sort).
+        let start = proof.start.try_get(i).unwrap_or(0);
+        let mut j = picked.len();
+        picked.push(i);
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = picked.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            if proof.start.try_get(before).unwrap_or(0) <= start {
+                break;
+            }
+            let ok = picked.try_set(j, before);
+            j = wrapping_sub(j, 1);
+        }
+        let ok = picked.try_set(j, i);
+    }
+    picked.truncate(MAX_LENS_FUNCTIONS);
+    picked
+}
+
+// The model records `proof_models_bytes` wrote, as the lens input reads them:
+// per model its name length, whether it is a model, the value length; the
+// blob of names and values (a key's 32 bytes, or a reason).
+struct Models {
+    rows: ChunkSeq[u8],
+    count: u64,
+    blob: ChunkSeq[u8]
+}
+
+fn read_models(in records: Slice[u8]) -> Models {
+    let mut m = Models { rows: ChunkSeq::new[u8](), count: 0, blob: ChunkSeq::new[u8]() };
+    let mut at: u64 = 0;
+    loop {
+        if at >= records.len() {
+            break;
+        }
+        // The record's bounds, and the name's end.
+        let mut end = at;
+        let mut unit = records.len();
+        loop {
+            if end >= records.len() || records.try_get(end) == Option::Some(RECORD) {
+                break;
+            }
+            if unit == records.len() && records.try_get(end) == Option::Some(UNIT) {
+                unit = end;
+            }
+            end = wrapping_add(end, 1);
+        }
+        if unit == records.len() {
+            break;
+        }
+        let name_len = wrapping_sub(unit, at);
+        let tag = records.try_get(wrapping_add(unit, 1)).unwrap_or(0);
+        m.blob.extend(in records[at..unit]);
+        m.count = wrapping_add(m.count, 1);
+        put_word(inout m.rows, name_len);
+        if tag == MODEL_OK {
+            // The key is the hex after the record's last unit separator.
+            let mut last = unit;
+            for i in unit..end {
+                if records.try_get(i) == Option::Some(UNIT) {
+                    last = i;
+                }
+            }
+            let key_at = wrapping_add(last, 1);
+            put_word(inout m.rows, 1);
+            put_word(inout m.rows, 0);
+            for k in 0..DIGEST_BYTES {
+                let hi = hex_value(
+                    records
+                        .try_get(wrapping_add(key_at, wrapping_mul(k, HEX_DIGITS_PER_BYTE)))
+                        .unwrap_or(DIGIT_ZERO)
+                );
+                let lo = hex_value(
+                    records
+                        .try_get(wrapping_add(
+                            key_at,
+                            wrapping_add(wrapping_mul(k, HEX_DIGITS_PER_BYTE), 1)
+                        ))
+                        .unwrap_or(DIGIT_ZERO)
+                );
+                m.blob.push(wrapping_add(wrapping_mul(hi, HEX_RADIX), lo));
+            }
+        } else {
+            let reason_at = wrapping_add(unit, 2);
+            let reason_len = wrapping_sub(end, reason_at);
+            put_word(inout m.rows, 0);
+            put_word(inout m.rows, reason_len);
+            m.blob.extend(in records[reason_at..end]);
+        }
+        at = wrapping_add(end, 1);
+    }
+    m
+}
+
+// The input of `proof_lenses_bytes`: the code lenses of the document `uri`
+// at `version` with text `text`, over empty ledgers.
+fn extend_range(inout blob: ChunkSeq[u8], in names: Slice[u8], at: u64, len: u64) {
+    blob.extend(in names[at..wrapping_add(at, len)]);
+}
+
+fn lenses_input(
+    in uri: Slice[u8],
+    version: i64,
+    in text: Slice[u8],
+    in proof: EditorProof,
+    in picked: ChunkSeq[u64],
+    in models: Models
+) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    put_index_limits(inout body);
+    put_word(inout body, uri.len());
+    put_word(inout body, text.len());
+    put_word(inout body, wrapping_u64(version));
+    put_word(inout body, PROOF_LEDGER_ENTRIES);
+    put_word(inout body, MODEL_PROOF_LEDGER_ENTRIES);
+    put_word(inout body, LENS_ROUNDS);
+    let mut blob = ChunkSeq::new[u8]();
+    blob.extend(in uri);
+    blob.extend(in text);
+    put_word(inout body, picked.len());
+    for i in 0..picked.len() {
+        let f = picked.try_get(i).unwrap_or(0);
+        let at = proof.name_at.try_get(f).unwrap_or(0);
+        let len = proof.name_len.try_get(f).unwrap_or(0);
+        put_word(inout body, len);
+        put_word(inout body, proof.start.try_get(f).unwrap_or(0));
+        extend_range(inout blob, in proof.names.as_slice(), at, len);
+    }
+    put_word(inout body, models.count);
+    body.extend(in models.rows.as_slice());
+    blob.extend(in models.blob.as_slice());
+    put_word(inout body, 1);
+    put_word(inout body, OP_CODE_LENSES);
+    for _ in 0..OP_WORDS {
+        put_word(inout body, 0);
+    }
+    // The operation's source and current digests: the document's.
+    let digest = blake3(in text);
+    let mut hash = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout hash);
+    blob.extend(in hash.as_slice());
+    blob.extend(in hash.as_slice());
+    // The words, led by their count (itself included), then the blob.
+    let mut input = ChunkSeq::new[u8]();
+    put_word(inout input, wrapping_add(body.len() / WORD_BYTES, 1));
+    input.extend(in body.as_slice());
+    input.extend(in blob.as_slice());
+    input
+}
+
+// The lens array of `lenses_input`'s answer, or false when the answer is an
+// error or not the row asked for.
+fn lens_array(in answer: Slice[u8], inout result: ChunkSeq[u8]) -> bool {
+    if answer.try_get(0) != Option::Some(ROW_TAG_LENSES) || answer.try_get(1) != Option::Some(TAB) {
+        return false;
+    }
+    let mut end: u64 = 2;
+    loop {
+        if end >= answer.len() || answer.try_get(end) == Option::Some(NEWLINE) {
+            break;
+        }
+        end = wrapping_add(end, 1);
+    }
+    if has_at(in answer, 2, in ERROR_OPEN.as_bytes()) {
+        return false;
+    }
+    result.truncate(0);
+    result.extend(in answer[2..end]);
+    true
+}
+
+// The lenses of the checked module `source`, or a decline.
+fn proof_lenses(
+    in uri: Slice[u8],
+    found: Found,
+    in text: Slice[u8],
+    in source: Str,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let lowered = lower_source(in source);
+    let mut code: u64 = 0;
+    let proof = match editor_proof_of(in source, lowered.ast, inout code) {
+        Option::Some(p) => p,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let lean_input = match lean_lower_input_bytes(in source) {
+        Option::Some(b) => b,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let (extracted, lean) = extract_text_bytes_from_lowering(in lean_input.as_slice());
+    if !extracted {
+        return Answer::AnsDeclined;
+    }
+    let picked = lens_functions(in proof, in lean.as_slice());
+    let records = proof_models_bytes(in proof.models.as_slice());
+    let models = read_models(in records.as_slice());
+    let input = lenses_input(in uri, found.version, in text, in proof, in picked, in models);
+    let answer = proof_lenses_bytes(in input.as_slice());
+    if !lens_array(in answer.as_slice(), inout result) {
+        return Answer::AnsDeclined;
+    }
+    Answer::AnsResult
+}
+
+// `textDocument/codeLens`.
+pub fn code_lens_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    let text_end = wrapping_add(found.text_at, found.text_len);
+    let source = match String::from_utf8(in docs[found.text_at..text_end]) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let standing = analyze(in source.as_str(), inout count, inout fields);
+    if standing == Standing::StChecked {
+        let lowered = lower_source(in source.as_str());
+        if !declares_no_functions(lowered.ast) {
+            return proof_lenses(
+                in uri.as_slice(),
+                found,
+                in docs[found.text_at..text_end],
+                in source.as_str(),
+                inout result
+            );
+        }
+    } else if standing != Standing::StRejected {
+        return Answer::AnsDeclined;
+    }
+    result.truncate(0);
+    result.extend(in NO_LENSES.as_bytes());
+    Answer::AnsResult
+}
