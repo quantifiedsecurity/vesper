@@ -1,0 +1,814 @@
+// `vesper top --chrono`: the fiber telemetry of a Chrono bundle
+// (`chrono_session_to_snapshot` of crates/vesper-tools/src/top.rs). The
+// scheduler records (effect 0xFFF3) are `serde_json::from_slice::<TraceEvent>`
+// of crates/vesper-simpulse; a payload that is not one of its events counts
+// as an effect of the record's own fiber.
+use @vesper/chrono::lineage::{chain, open_obligations};
+use @vesper/chrono::replay::ReplaySession;
+use @vesper/loom-calculus::seed_json::{SKind, SNode, SEED_NONE, SeedDoc, SeedLimits, seed_parse};
+use @vesper-std/core::saturating::saturating_add_u64;
+use @vesper-std/sort::stable::stable_sort;
+use self::analysis::stable_order;
+use self::snapshot::{
+    at, Fiber, Obligation, STATUS_COMPLETED, STATUS_PARKED, STATUS_RUNNABLE, STATUS_RUNNING,
+    Snapshot, snapshot_new
+};
+
+// The reserved effect ids of a record.
+const EFFECT_INOUT_WRITE: u16 = 65520;
+const EFFECT_OBLIGATION: u16 = 65521;
+const EFFECT_SNAPSHOT: u16 = 65522;
+const EFFECT_SCHEDULER: u16 = 65523;
+// The label of an effect id with no reserved name is `Effect#0x` and four
+// hex digits.
+const OTHER_EFFECT_PREFIX: Str = "Effect#0x";
+const DECIMAL_LETTER_OFFSET: u8 = 87;
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL_BASE: u8 = 10;
+// The ranking of the labels in text order: `Effect#...` sorts before
+// `InOutWrite`, `LinearObligation`, `Scheduler` and `Snapshot`.
+const RANK_OTHER: u64 = 0;
+const RANK_INOUT: u64 = 1;
+const RANK_OBLIGATION: u64 = 2;
+const RANK_SCHEDULER: u64 = 3;
+const RANK_SNAPSHOT: u64 = 4;
+// The rank sits above the effect id (a u16) in a sort key.
+const RANK_BASE: u64 = 1048576;
+const HEX_RADIX: u64 = 16;
+const HEX_THOUSANDS: u64 = 4096;
+const HEX_HUNDREDS: u64 = 256;
+const CHRONO_SOURCE_PREFIX: Str = "chrono:";
+const CHRONO_OBLIGATION_KIND: Str = "ChronoObligation";
+// `HopKind::ChannelHandoff` of a recorded hop.
+const HOP_CHANNEL_HANDOFF: u8 = 2;
+
+// The `TraceEvent` variants.
+const EV_NONE: u64 = 0;
+const EV_SPAWN: u64 = 1;
+const EV_DISPATCH: u64 = 2;
+const EV_YIELD: u64 = 3;
+const EV_SLEEP: u64 = 4;
+const EV_SUBMIT_IO: u64 = 5;
+const EV_CLOCK_ADVANCE: u64 = 6;
+const EV_TIMER_ELAPSED: u64 = 7;
+const EV_IO_COMPLETED: u64 = 8;
+const EV_CANCEL: u64 = 9;
+const EV_FINISH: u64 = 10;
+
+// The field types of a variant: an unsigned number, an
+// `Option<(u64, IoResult)>` and an `IoResult`.
+const F_NUMBER: u64 = 0;
+const F_SCHEDULED: u64 = 1;
+const F_RESULT: u64 = 2;
+// The slots a decoded event keeps (the other fields are only checked).
+const SLOT_TASK: u64 = 0;
+const SLOT_AT: u64 = 1;
+const SLOT_FROM: u64 = 2;
+const SLOT_TO: u64 = 3;
+const SLOT_COUNT: u64 = 4;
+const SLOT_NONE: u64 = 4;
+const MAX_FIELDS: u64 = 4;
+
+const ANSWER_DEPTH: u64 = 128;
+const ANSWER_NODES: u64 = 67108864;
+const ANSWER_STRING: u64 = 1073741824;
+
+// An event of the scheduler: what the analysis reads of it.
+copy struct Event {
+    kind: u64,
+    task: u64,
+    at_ns: u64,
+    from_ns: u64
+}
+
+fn nd(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+fn text_is(in doc: SeedDoc, n: SNode, in name: Str) -> bool {
+    let want = name.as_bytes();
+    if n.kind != SKind::Text || wrapping_sub(n.b, n.a) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        let x = match doc.st.try_get(wrapping_add(n.a, i)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let y = match want.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if x != y {
+            return false;
+        }
+    }
+    true
+}
+
+// The members of an object or the elements of an array: how many there are.
+fn child_count(in doc: SeedDoc, n: SNode) -> u64 {
+    let mut count: u64 = 0;
+    let mut c = n.first;
+    loop {
+        if c == SEED_NONE {
+            break;
+        }
+        count = wrapping_add(count, 1);
+        c = nd(in doc, c).next;
+    }
+    if n.kind == SKind::Object {
+        count / 2
+    } else {
+        count
+    }
+}
+
+fn is_unsigned(in doc: SeedDoc, i: u64) -> bool {
+    nd(in doc, i).kind == SKind::Unsigned
+}
+
+const I32_MAX: u64 = 2147483647;
+const I32_MIN_MAGNITUDE: u64 = 2147483648;
+
+// The `Error { code: i32 }` body: a number in range, as a map or a sequence.
+fn code_fields_ok(in doc: SeedDoc, i: u64) -> bool {
+    let n = nd(in doc, i);
+    if child_count(in doc, n) != 1 {
+        return false;
+    }
+    let mut value = SEED_NONE;
+    if n.kind == SKind::Array {
+        value = n.first;
+    } else if n.kind == SKind::Object {
+        if !text_is(in doc, nd(in doc, n.first), "code") {
+            return false;
+        }
+        value = nd(in doc, n.first).next;
+    } else {
+        return false;
+    }
+    let v = nd(in doc, value);
+    if v.kind == SKind::Unsigned {
+        return v.a <= I32_MAX;
+    }
+    if v.kind == SKind::Signed {
+        return wrapping_sub(0, v.a) <= I32_MIN_MAGNITUDE;
+    }
+    false
+}
+
+// The `Success { bytes: u64 }` body.
+fn bytes_fields_ok(in doc: SeedDoc, i: u64) -> bool {
+    let n = nd(in doc, i);
+    if child_count(in doc, n) != 1 {
+        return false;
+    }
+    if n.kind == SKind::Array {
+        return is_unsigned(in doc, n.first);
+    }
+    if n.kind != SKind::Object {
+        return false;
+    }
+    text_is(in doc, nd(in doc, n.first), "bytes") && is_unsigned(in doc, nd(in doc, n.first).next)
+}
+
+// `IoResult`: `"Cancelled"`, `{"Cancelled": null}`, `{"Success": {"bytes": n}}`
+// or `{"Error": {"code": i32}}` (each body also as a sequence).
+fn io_result_ok(in doc: SeedDoc, i: u64) -> bool {
+    let n = nd(in doc, i);
+    if n.kind == SKind::Text {
+        return text_is(in doc, n, "Cancelled");
+    }
+    if n.kind != SKind::Object || child_count(in doc, n) != 1 {
+        return false;
+    }
+    let key = nd(in doc, n.first);
+    let value = key.next;
+    if text_is(in doc, key, "Cancelled") {
+        return nd(in doc, value).kind == SKind::Null;
+    }
+    if text_is(in doc, key, "Success") {
+        return bytes_fields_ok(in doc, value);
+    }
+    if text_is(in doc, key, "Error") {
+        return code_fields_ok(in doc, value);
+    }
+    false
+}
+
+// Whether node `i` is a value of field type `ty`.
+fn field_ok(in doc: SeedDoc, i: u64, ty: u64) -> bool {
+    if ty == F_NUMBER {
+        return is_unsigned(in doc, i);
+    }
+    if ty == F_RESULT {
+        return io_result_ok(in doc, i);
+    }
+    // F_SCHEDULED: null or `[u64, IoResult]`.
+    let n = nd(in doc, i);
+    if n.kind == SKind::Null {
+        return true;
+    }
+    if n.kind != SKind::Array || child_count(in doc, n) != 2 {
+        return false;
+    }
+    let second = nd(in doc, n.first).next;
+    is_unsigned(in doc, n.first) && io_result_ok(in doc, second)
+}
+
+// The variants by name, and the fields of each: how many, and each one's
+// name and type, in declaration order.
+fn variant_of(in doc: SeedDoc, key: SNode) -> u64 {
+    if text_is(in doc, key, "Spawn") {
+        EV_SPAWN
+    } else if text_is(in doc, key, "Dispatch") {
+        EV_DISPATCH
+    } else if text_is(in doc, key, "Yield") {
+        EV_YIELD
+    } else if text_is(in doc, key, "Sleep") {
+        EV_SLEEP
+    } else if text_is(in doc, key, "SubmitIo") {
+        EV_SUBMIT_IO
+    } else if text_is(in doc, key, "ClockAdvance") {
+        EV_CLOCK_ADVANCE
+    } else if text_is(in doc, key, "TimerElapsed") {
+        EV_TIMER_ELAPSED
+    } else if text_is(in doc, key, "IoCompleted") {
+        EV_IO_COMPLETED
+    } else if text_is(in doc, key, "CancelRequested") {
+        EV_CANCEL
+    } else if text_is(in doc, key, "Finish") {
+        EV_FINISH
+    } else {
+        EV_NONE
+    }
+}
+
+fn field_count(variant: u64) -> u64 {
+    if variant == EV_DISPATCH
+        || variant == EV_SLEEP
+        || variant == EV_SUBMIT_IO
+        || variant == EV_TIMER_ELAPSED
+    {
+        3
+    } else if variant == EV_IO_COMPLETED {
+        4
+    } else {
+        2
+    }
+}
+
+fn field_name(variant: u64, k: u64) -> Str {
+    if variant == EV_CLOCK_ADVANCE {
+        return if k == 0 { "from_ns" } else { "to_ns" };
+    }
+    if k == 0 {
+        return "task";
+    }
+    if k == 1 {
+        if variant == EV_SPAWN
+            || variant == EV_DISPATCH
+            || variant == EV_YIELD
+            || variant == EV_CANCEL
+            || variant == EV_FINISH
+        {
+            return "at_ns";
+        }
+        return "completion";
+    }
+    if k == 2 {
+        if variant == EV_DISPATCH {
+            return "round";
+        }
+        if variant == EV_SLEEP {
+            return "deadline_ns";
+        }
+        if variant == EV_SUBMIT_IO {
+            return "scheduled";
+        }
+        return "at_ns";
+    }
+    "result"
+}
+
+fn field_type(variant: u64, k: u64) -> u64 {
+    if variant == EV_SUBMIT_IO && k == 2 {
+        return F_SCHEDULED;
+    }
+    if variant == EV_IO_COMPLETED && k == 3 {
+        return F_RESULT;
+    }
+    F_NUMBER
+}
+
+// Whether `i` is the body of `variant`: a map with exactly its field names
+// or a sequence of its length, every value of the right type.
+fn body_ok(in doc: SeedDoc, i: u64, variant: u64) -> bool {
+    let count = field_count(variant);
+    let n = nd(in doc, i);
+    if n.kind == SKind::Array {
+        if child_count(in doc, n) != count {
+            return false;
+        }
+        let mut c = n.first;
+        for k in 0..count {
+            if !field_ok(in doc, c, field_type(variant, k)) {
+                return false;
+            }
+            c = nd(in doc, c).next;
+        }
+        return true;
+    }
+    if n.kind != SKind::Object || child_count(in doc, n) != count {
+        return false;
+    }
+    let mut seen: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _k in 0..count {
+        seen.push(false);
+    }
+    let mut c = n.first;
+    loop {
+        if c == SEED_NONE {
+            break;
+        }
+        let key = nd(in doc, c);
+        let mut found = MAX_FIELDS;
+        for k in 0..count {
+            if text_is(in doc, key, field_name(variant, k)) {
+                found = k;
+            }
+        }
+        if found == MAX_FIELDS {
+            return false;
+        }
+        match seen.try_get(found) {
+            Option::Some(already) => {
+                if already {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        let _marked = seen.try_set(found, true);
+        if !field_ok(in doc, key.next, field_type(variant, found)) {
+            return false;
+        }
+        c = nd(in doc, key.next).next;
+    }
+    true
+}
+
+// The value of the unsigned field `name` (the `k`th of the sequence form) of
+// a validated body.
+fn number_of(in doc: SeedDoc, body: u64, name: Str, k: u64) -> u64 {
+    let n = nd(in doc, body);
+    let mut c = n.first;
+    if n.kind == SKind::Array {
+        for _j in 0..k {
+            c = nd(in doc, c).next;
+        }
+        return nd(in doc, c).a;
+    }
+    loop {
+        if c == SEED_NONE {
+            return 0;
+        }
+        let key = nd(in doc, c);
+        if text_is(in doc, key, name) {
+            return nd(in doc, key.next).a;
+        }
+        c = nd(in doc, key.next).next;
+    }
+}
+
+fn no_event() -> Event {
+    Event { kind: EV_NONE, task: 0, at_ns: 0, from_ns: 0 }
+}
+
+// `serde_json::from_slice::<TraceEvent>(payload)`: the event, or none.
+fn decode_event(in payload: Slice[u8]) -> Event {
+    let doc = seed_parse(
+        in payload,
+        SeedLimits { max_depth: ANSWER_DEPTH, max_nodes: ANSWER_NODES, max_string: ANSWER_STRING }
+    );
+    if !doc.ok {
+        return no_event();
+    }
+    let root = nd(in doc, 0);
+    if root.kind != SKind::Object || child_count(in doc, root) != 1 {
+        return no_event();
+    }
+    let key = nd(in doc, root.first);
+    let body = key.next;
+    let variant = variant_of(in doc, key);
+    if variant == EV_NONE || !body_ok(in doc, body, variant) {
+        return no_event();
+    }
+    let mut e = Event { kind: variant, task: 0, at_ns: 0, from_ns: 0 };
+    if variant == EV_CLOCK_ADVANCE {
+        e.from_ns = number_of(in doc, body, "from_ns", 0);
+        e.at_ns = number_of(in doc, body, "to_ns", 1);
+        return e;
+    }
+    e.task = number_of(in doc, body, "task", 0);
+    if variant == EV_SPAWN
+        || variant == EV_DISPATCH
+        || variant == EV_YIELD
+        || variant == EV_CANCEL
+        || variant == EV_FINISH
+    {
+        e.at_ns = number_of(in doc, body, "at_ns", 1);
+    } else if variant == EV_TIMER_ELAPSED || variant == EV_IO_COMPLETED {
+        e.at_ns = number_of(in doc, body, "at_ns", 2);
+    }
+    e
+}
+
+// ---------------------------------------------------------------- snapshot
+
+// What one fiber has accumulated: the scheduler state is `STATE_*` and the
+// time it began.
+const STATE_UNKNOWN: u64 = 0;
+const STATE_RUNNABLE: u64 = 1;
+const STATE_RUNNING: u64 = 2;
+const STATE_PARKED: u64 = 3;
+const STATE_FINISHED: u64 = 4;
+
+struct Fibers {
+    ids: ChunkSeq[u64],
+    run_ns: ChunkSeq[u64],
+    idle_ns: ChunkSeq[u64],
+    state: ChunkSeq[u64],
+    since: ChunkSeq[u64],
+    // The wake-to-poll samples, with the fiber (by position) each belongs to.
+    wake_owner: ChunkSeq[u64],
+    wake_value: ChunkSeq[u64],
+    // The effect labels seen, as (position, key) pairs of `effect_key`.
+    effect_owner: ChunkSeq[u64],
+    effect_key: ChunkSeq[u64]
+}
+
+fn fibers_new() -> Fibers {
+    Fibers {
+        ids: ChunkSeq::new[u64](),
+        run_ns: ChunkSeq::new[u64](),
+        idle_ns: ChunkSeq::new[u64](),
+        state: ChunkSeq::new[u64](),
+        since: ChunkSeq::new[u64](),
+        wake_owner: ChunkSeq::new[u64](),
+        wake_value: ChunkSeq::new[u64](),
+        effect_owner: ChunkSeq::new[u64](),
+        effect_key: ChunkSeq::new[u64]()
+    }
+}
+
+// The position of fiber `id`, added (as `or_default`) when new.
+fn entry_of(inout f: Fibers, id: u64) -> u64 {
+    for i in 0..f.ids.len() {
+        if at(in f.ids, i) == id {
+            return i;
+        }
+    }
+    f.ids.push(id);
+    f.run_ns.push(0);
+    f.idle_ns.push(0);
+    f.state.push(STATE_UNKNOWN);
+    f.since.push(0);
+    wrapping_sub(f.ids.len(), 1)
+}
+
+fn set_at(inout s: ChunkSeq[u64], i: u64, v: u64) {
+    let _done = s.try_set(i, v);
+}
+
+// The sort key of an effect id: its label's rank, then the id.
+fn effect_rank_key(effect_id: u16) -> u64 {
+    let id = widen_u64(effect_id);
+    if effect_id == EFFECT_INOUT_WRITE {
+        wrapping_add(wrapping_mul(RANK_INOUT, RANK_BASE), id)
+    } else if effect_id == EFFECT_OBLIGATION {
+        wrapping_add(wrapping_mul(RANK_OBLIGATION, RANK_BASE), id)
+    } else if effect_id == EFFECT_SCHEDULER {
+        wrapping_add(wrapping_mul(RANK_SCHEDULER, RANK_BASE), id)
+    } else if effect_id == EFFECT_SNAPSHOT {
+        wrapping_add(wrapping_mul(RANK_SNAPSHOT, RANK_BASE), id)
+    } else {
+        wrapping_add(wrapping_mul(RANK_OTHER, RANK_BASE), id)
+    }
+}
+
+fn add_effect(inout f: Fibers, owner: u64, effect_id: u16) {
+    let key = effect_rank_key(effect_id);
+    for i in 0..f.effect_owner.len() {
+        if at(in f.effect_owner, i) == owner && at(in f.effect_key, i) == key {
+            return;
+        }
+    }
+    f.effect_owner.push(owner);
+    f.effect_key.push(key);
+}
+
+fn hex_digit(nibble: u64) -> u8 {
+    let n = wrapping_u8(nibble);
+    if n < DECIMAL_BASE {
+        wrapping_add(n, DIGIT_ZERO)
+    } else {
+        wrapping_add(n, DECIMAL_LETTER_OFFSET)
+    }
+}
+
+// The label text of an effect key, into the pool.
+fn put_label(inout snap: Snapshot, key: u64) {
+    let rank = key / RANK_BASE;
+    let id = key % RANK_BASE;
+    if rank == RANK_INOUT {
+        snap.pool.extend(in "InOutWrite".as_bytes());
+    } else if rank == RANK_OBLIGATION {
+        snap.pool.extend(in "LinearObligation".as_bytes());
+    } else if rank == RANK_SCHEDULER {
+        snap.pool.extend(in "Scheduler".as_bytes());
+    } else if rank == RANK_SNAPSHOT {
+        snap.pool.extend(in "Snapshot".as_bytes());
+    } else {
+        snap.pool.extend(in OTHER_EFFECT_PREFIX.as_bytes());
+        snap.pool.push(hex_digit((id / HEX_THOUSANDS) % HEX_RADIX));
+        snap.pool.push(hex_digit((id / HEX_HUNDREDS) % HEX_RADIX));
+        snap.pool.push(hex_digit((id / HEX_RADIX) % HEX_RADIX));
+        snap.pool.push(hex_digit(id % HEX_RADIX));
+    }
+}
+
+// The time the event at record `idx` happens, for a `Sleep` or `SubmitIo`:
+// `next_timeline_ns` of the Rust conversion, the first later scheduler event
+// that names a time.
+fn next_timeline(in events: ChunkSeq[Event], idx: u64, inout found: bool) -> u64 {
+    let mut j = wrapping_add(idx, 1);
+    loop {
+        if j >= events.len() {
+            found = false;
+            return 0;
+        }
+        let e = match events.try_get(j) {
+            Option::Some(v) => v,
+            Option::None => no_event(),
+        };
+        if e.kind == EV_CLOCK_ADVANCE {
+            found = true;
+            return e.from_ns;
+        }
+        if e.kind != EV_NONE && e.kind != EV_SLEEP && e.kind != EV_SUBMIT_IO {
+            found = true;
+            return e.at_ns;
+        }
+        j = wrapping_add(j, 1);
+    }
+}
+
+fn sub_sat(a: u64, b: u64) -> u64 {
+    if a > b { wrapping_sub(a, b) } else { 0 }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// The snapshot of an opened bundle; `path` is the bundle's path.
+pub fn chrono_snapshot(in session: ReplaySession, in path: Slice[u8]) -> Snapshot {
+    let records = session.bundle.records.as_slice();
+    let mut events: ChunkSeq[Event] = ChunkSeq::new[Event]();
+    for i in 0..records.len() {
+        match records.try_get(i) {
+            Option::Some(rec) => {
+                if rec.effect_id == EFFECT_SCHEDULER {
+                    events.push(decode_event(in rec.payload.as_slice()));
+                } else {
+                    events.push(no_event());
+                }
+            },
+            Option::None => events.push(no_event()),
+        }
+    }
+    let mut f = fibers_new();
+    let mut have_now = false;
+    let mut now: u64 = 0;
+    for idx in 0..records.len() {
+        let (effect_id, fiber_id, time_ns) = match records.try_get(idx) {
+            Option::Some(r) => (r.effect_id, r.fiber_id, r.time_ns),
+            Option::None => continue,
+        };
+        let ev = match events.try_get(idx) {
+            Option::Some(v) => v,
+            Option::None => no_event(),
+        };
+        if ev.kind == EV_NONE {
+            let p = entry_of(inout f, fiber_id);
+            add_effect(inout f, p, effect_id);
+            continue;
+        }
+        if ev.kind == EV_CLOCK_ADVANCE {
+            have_now = true;
+            now = ev.at_ns;
+            continue;
+        }
+        let p = entry_of(inout f, ev.task);
+        add_effect(inout f, p, effect_id);
+        let state = at(in f.state, p);
+        let since = at(in f.since, p);
+        if ev.kind == EV_SPAWN {
+            have_now = true;
+            now = ev.at_ns;
+            set_at(inout f.state, p, STATE_RUNNABLE);
+            set_at(inout f.since, p, ev.at_ns);
+        } else if ev.kind == EV_DISPATCH {
+            have_now = true;
+            now = ev.at_ns;
+            if state == STATE_RUNNABLE {
+                let wait = sub_sat(ev.at_ns, since);
+                f.wake_owner.push(p);
+                f.wake_value.push(wait);
+                set_at(inout f.idle_ns, p, saturating_add_u64(at(in f.idle_ns, p), wait));
+            } else if state == STATE_PARKED {
+                set_at(
+                    inout f.idle_ns,
+                    p,
+                    saturating_add_u64(at(in f.idle_ns, p), sub_sat(ev.at_ns, since))
+                );
+            } else if state == STATE_RUNNING {
+                set_at(
+                    inout f.run_ns,
+                    p,
+                    saturating_add_u64(at(in f.run_ns, p), sub_sat(ev.at_ns, since))
+                );
+            }
+            set_at(inout f.state, p, STATE_RUNNING);
+            set_at(inout f.since, p, ev.at_ns);
+        } else if ev.kind == EV_YIELD {
+            have_now = true;
+            now = ev.at_ns;
+            if state == STATE_RUNNING {
+                set_at(
+                    inout f.run_ns,
+                    p,
+                    saturating_add_u64(at(in f.run_ns, p), sub_sat(ev.at_ns, since))
+                );
+            }
+            set_at(inout f.state, p, STATE_RUNNABLE);
+            set_at(inout f.since, p, ev.at_ns);
+        } else if ev.kind == EV_SLEEP || ev.kind == EV_SUBMIT_IO {
+            let mut have_next = false;
+            let next_bound = next_timeline(in events, idx, inout have_next);
+            let mut at_ns = time_ns;
+            if have_now && have_next && time_ns > next_bound {
+                at_ns = max_u64(now, next_bound);
+            } else if !have_now && have_next && time_ns > next_bound {
+                at_ns = next_bound;
+            }
+            have_now = true;
+            now = at_ns;
+            if state == STATE_RUNNING {
+                set_at(
+                    inout f.run_ns,
+                    p,
+                    saturating_add_u64(at(in f.run_ns, p), sub_sat(at_ns, since))
+                );
+            }
+            set_at(inout f.state, p, STATE_PARKED);
+            set_at(inout f.since, p, at_ns);
+        } else if ev.kind == EV_TIMER_ELAPSED || ev.kind == EV_IO_COMPLETED {
+            have_now = true;
+            now = ev.at_ns;
+            if state == STATE_PARKED {
+                set_at(
+                    inout f.idle_ns,
+                    p,
+                    saturating_add_u64(at(in f.idle_ns, p), sub_sat(ev.at_ns, since))
+                );
+            }
+            set_at(inout f.state, p, STATE_RUNNABLE);
+            set_at(inout f.since, p, ev.at_ns);
+        } else if ev.kind == EV_CANCEL {
+            have_now = true;
+            now = ev.at_ns;
+        } else if ev.kind == EV_FINISH {
+            have_now = true;
+            now = ev.at_ns;
+            if state == STATE_RUNNING {
+                set_at(
+                    inout f.run_ns,
+                    p,
+                    saturating_add_u64(at(in f.run_ns, p), sub_sat(ev.at_ns, since))
+                );
+            }
+            set_at(inout f.state, p, STATE_FINISHED);
+        }
+    }
+
+    // The open obligations by their owner fiber.
+    let open = open_obligations(in session.lineage);
+    let mut ob_ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ob_owner: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..open.len() {
+        let id = at(in open, k);
+        match chain(in session.lineage, id) {
+            Result::Ok(hops) => {
+                let mut owner: u64 = 0;
+                let n = hops.len();
+                if n != 0 {
+                    match hops.try_get(wrapping_sub(n, 1)) {
+                        Option::Some(hop) => {
+                            if hop.kind.tag == HOP_CHANNEL_HANDOFF {
+                                owner = hop.kind.aux;
+                            } else {
+                                owner = hop.fiber_id;
+                            }
+                        },
+                        Option::None => (),
+                    }
+                }
+                ob_ids.push(id);
+                ob_owner.push(owner);
+                let _p = entry_of(inout f, owner);
+            },
+            Result::Err(_) => (),
+        }
+    }
+
+    let mut snap = snapshot_new();
+    snap.source.extend(in CHRONO_SOURCE_PREFIX.as_bytes());
+    snap.source.extend(in path);
+    snap.observer_truncated = false;
+    let order = stable_order(in f.ids);
+    for k in 0..order.len() {
+        let p = at(in order, k);
+        let id = at(in f.ids, p);
+        let wake_start = snap.wakes.len();
+        for w in 0..f.wake_owner.len() {
+            if at(in f.wake_owner, w) == p {
+                snap.wakes.push(at(in f.wake_value, w));
+            }
+        }
+        let wake_end = snap.wakes.len();
+        let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for e in 0..f.effect_owner.len() {
+            if at(in f.effect_owner, e) == p {
+                keys.push(at(in f.effect_key, e));
+            }
+        }
+        stable_sort(inout keys.as_slice_mut());
+        let eff_start = snap.effs.len();
+        for e in 0..keys.len() {
+            let start = snap.pool.len();
+            put_label(inout snap, at(in keys, e));
+            snap.effs.push(start);
+            snap.effs.push(snap.pool.len());
+        }
+        let eff_end = snap.effs.len();
+        let ob_start = snap.obs.len();
+        for o in 0..ob_ids.len() {
+            if at(in ob_owner, o) == id {
+                let kind_start = snap.pool.len();
+                snap.pool.extend(in CHRONO_OBLIGATION_KIND.as_bytes());
+                snap.obs.push(Obligation {
+                    obligation_id: at(in ob_ids, o),
+                    kind_start: kind_start,
+                    kind_end: snap.pool.len(),
+                    parked: true,
+                    has_wait_fiber: false,
+                    wait_fiber: 0,
+                    has_wait_obligation: false,
+                    wait_obligation: 0
+                });
+            }
+        }
+        let ob_end = snap.obs.len();
+        let state = at(in f.state, p);
+        let mut status = STATUS_COMPLETED;
+        if ob_end != ob_start || state == STATE_PARKED {
+            status = STATUS_PARKED;
+        } else if state == STATE_RUNNING {
+            status = STATUS_RUNNING;
+        } else if state == STATE_RUNNABLE {
+            status = STATUS_RUNNABLE;
+        }
+        snap.fibers.push(Fiber {
+            fiber_id: id,
+            worker_core: 0,
+            status: status,
+            run_ns: at(in f.run_ns, p),
+            idle_ns: at(in f.idle_ns, p),
+            wake_start: wake_start,
+            wake_end: wake_end,
+            eff_start: eff_start,
+            eff_end: eff_end,
+            ob_start: ob_start,
+            ob_end: ob_end,
+            has_wait: false,
+            wait_fiber: 0
+        });
+    }
+    snap
+}

@@ -4837,10 +4837,11 @@ mod replay {
         RedactionPolicy,
     };
 
-    const KEY: [u8; 32] = [7; 32];
+    pub const KEY: [u8; 32] = [7; 32];
     const OTHER_KEY: [u8; 32] = [9; 32];
-    const KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
-    const OTHER_KEY_HEX: &str = "0909090909090909090909090909090909090909090909090909090909090909";
+    pub const KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+    pub const OTHER_KEY_HEX: &str =
+        "0909090909090909090909090909090909090909090909090909090909090909";
     const PLACE: u64 = 0xab;
     const MAC_BYTES: usize = 32;
     const MAGIC_BYTES: usize = 8;
@@ -4859,15 +4860,15 @@ mod replay {
         BundleKey::new(KEY)
     }
 
-    fn recorder() -> FlightRecorder {
+    pub fn recorder() -> FlightRecorder {
         FlightRecorder::new(RecorderConfig::small()).unwrap()
     }
 
-    fn export(rec: &FlightRecorder, policy: &RedactionPolicy, metadata: &[u8]) -> Vec<u8> {
+    pub fn export(rec: &FlightRecorder, policy: &RedactionPolicy, metadata: &[u8]) -> Vec<u8> {
         Bundle::export(rec, policy, metadata, &key()).unwrap()
     }
 
-    fn plain() -> Vec<u8> {
+    pub fn plain() -> Vec<u8> {
         let mut rec = recorder();
         rec.record_effect(0, 10, 1, 2, b"first").unwrap();
         rec.record_effect(1, 20, 3, 4, b"").unwrap();
@@ -4876,7 +4877,7 @@ mod replay {
         export(&rec, &RedactionPolicy::new(), b"meta")
     }
 
-    fn lineage(finish: Option<HopKind>) -> Vec<u8> {
+    pub fn lineage(finish: Option<HopKind>) -> Vec<u8> {
         let mut rec = recorder();
         let txn = rec.mint_obligation(0, 1, 10, None).unwrap();
         rec.record_inout_write(0, 2, PLACE, 5).unwrap();
@@ -4964,7 +4965,7 @@ mod replay {
     }
 
     /// The parsed bundle, changed, sealed again under the same key.
-    fn changed(bytes: &[u8], change: impl FnOnce(&mut Bundle)) -> Vec<u8> {
+    pub fn changed(bytes: &[u8], change: impl FnOnce(&mut Bundle)) -> Vec<u8> {
         let mut bundle = Bundle::open(bytes, &key(), &BundleLimits::default()).unwrap();
         change(&mut bundle);
         bundle.seal(&key()).unwrap()
@@ -4996,7 +4997,7 @@ mod replay {
     /// A name, the bundle it starts from and the change that breaks it.
     type Damage<'a> = (&'a str, &'a [u8], fn(&mut Bundle));
 
-    fn files() -> Vec<(String, Vec<u8>)> {
+    pub fn files() -> Vec<(String, Vec<u8>)> {
         let lineage_open = lineage(Some(HopKind::SinkMove));
         let lineage_leak = lineage(Some(HopKind::Leak));
         let lineage_done = lineage(Some(HopKind::UnpackDischarge));
@@ -5321,7 +5322,12 @@ mod replay {
         cases
     }
 
-    fn run_owned(exe: &Path, args: &[String], files: &[(String, Vec<u8>)], dir: &Path) -> Outcome {
+    pub fn run_owned(
+        exe: &Path,
+        args: &[String],
+        files: &[(String, Vec<u8>)],
+        dir: &Path,
+    ) -> Outcome {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir).unwrap();
         for (name, bytes) in files {
@@ -5388,6 +5394,614 @@ mod replay {
             );
         }
         goldens.finish("replay", &mut differences);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            differences.is_empty(),
+            "{} of {compared} differ:\n{}",
+            differences.len(),
+            differences.join("\n")
+        );
+        // The table must exercise both outcomes, or an empty comparison passes.
+        assert!(
+            succeeded >= MIN_OK_CASES && failed >= MIN_FAILED_CASES,
+            "{succeeded} ok, {failed} failed"
+        );
+    }
+}
+
+/// `vesper-top`: reads traces, Chrono bundles and modules. The traces are
+/// written here, the bundles come from `vesper_chrono` (those of the replay
+/// tests, and scheduler recordings), the modules are small sources. A run of a
+/// module measures its own time, so the digits of its output are masked.
+mod top {
+    use super::replay::{self, KEY_HEX};
+    use super::*;
+    use vesper_chrono::{
+        Bundle, HopKind, RedactionPolicy,
+        simpulse::{SimPulseTap, TraceEvent},
+    };
+
+    /// How many of the cases succeed and fail, at least.
+    const MIN_OK_CASES: usize = 60;
+    const MIN_FAILED_CASES: usize = 60;
+    /// The reserved effect id of a scheduler record.
+    const EFFECT_SCHEDULER: u16 = 0xFFF3;
+    /// What stands for a run of digits in a masked output.
+    const MASKED_DIGITS: u8 = b'#';
+
+    fn fiber(
+        id: u64,
+        status: &str,
+        (run, idle): (u64, u64),
+        wake: &str,
+        effects: &str,
+        obligations: &str,
+        wait: &str,
+    ) -> String {
+        format!(
+            r#"{{"fiber_id":{id},"worker_core":{core},"status":"{status}","run_ns":{run},"idle_ns":{idle},"wake_to_poll_ns":[{wake}],"effect_stack":[{effects}],"obligations":[{obligations}]{wait}}}"#,
+            core = id % 3
+        )
+    }
+
+    fn snapshot(source: &str, extra: &str, fibers: &[String]) -> Vec<u8> {
+        format!(
+            r#"{{"schema_version":1,"source":"{source}"{extra},"fibers":[{}]}}"#,
+            fibers.join(",")
+        )
+        .into_bytes()
+    }
+
+    fn traces() -> Vec<(String, Vec<u8>)> {
+        let cyc = [
+            fiber(
+                1,
+                "parked",
+                (1000, 9000),
+                "10,900,2000,50000,3000000",
+                r#""Net","Fs""#,
+                r#"{"obligation_id":7,"kind":"Socket","parked":true,"waiting_on_obligation":8}"#,
+                "",
+            ),
+            fiber(
+                2,
+                "parked",
+                (300, 100),
+                "5",
+                "",
+                r#"{"obligation_id":8,"kind":"Lock","parked":true,"waiting_on_fiber":1},{"obligation_id":9,"kind":"File"}"#,
+                r#","waiting_on_fiber":3"#,
+            ),
+            fiber(
+                3,
+                "running",
+                (0, 0),
+                "",
+                r#""Clock""#,
+                "",
+                r#","waiting_on_fiber":2"#,
+            ),
+            fiber(
+                4,
+                "completed",
+                (7, 0),
+                "999,1000,9999,10000,99999,100000,999999,1000000",
+                "",
+                "",
+                "",
+            ),
+        ];
+        let quiet = [
+            fiber(10, "runnable", (400, 600), "1,2,3", "", "", ""),
+            fiber(2, "completed", (5, 5), "", r#""A","B","C""#, "", ""),
+        ];
+        let mut out: Vec<(String, Vec<u8>)> = vec![
+            ("cycle.json".into(), snapshot("demo", "", &cyc)),
+            ("quiet.json".into(), snapshot("demo", "", &quiet)),
+            ("truncated.json".into(), snapshot("demo", r#","observer_truncated":true"#, &quiet)),
+            ("nosource.json".into(), snapshot("", "", &quiet)),
+            ("empty.json".into(), snapshot("none", "", &[])),
+            (
+                "unicode.json".into(),
+                snapshot(
+                    "caf\u{e9} \\\"q\\\" \\u0001",
+                    "",
+                    &[fiber(
+                        1,
+                        "parked",
+                        (1, 1),
+                        "",
+                        r#""éffect","tab\there""#,
+                        r#"{"obligation_id":1,"kind":"kéy\\n","parked":true}"#,
+                        "",
+                    )],
+                ),
+            ),
+            (
+                "selfwait.json".into(),
+                snapshot(
+                    "self",
+                    "",
+                    &[fiber(1, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":1"#)],
+                ),
+            ),
+            (
+                "two_cycles.json".into(),
+                snapshot(
+                    "two",
+                    "",
+                    &[
+                        fiber(1, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":2"#),
+                        fiber(2, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":1"#),
+                        fiber(3, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":4"#),
+                        fiber(4, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":5"#),
+                        fiber(5, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":3"#),
+                        fiber(6, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":3"#),
+                    ],
+                ),
+            ),
+            (
+                "dense.json".into(),
+                snapshot(
+                    "dense",
+                    "",
+                    &(1..=5)
+                        .map(|id| {
+                            let others: Vec<String> = (1..=5u64)
+                                .filter(|o| *o != id)
+                                .map(|o| {
+                                    format!(
+                                        r#"{{"obligation_id":{},"kind":"L","parked":true,"waiting_on_fiber":{o}}}"#,
+                                        id * 10 + o
+                                    )
+                                })
+                                .collect();
+                            fiber(id, "parked", (10, 10), "", "", &others.join(","), "")
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            (
+                "dup_ids.json".into(),
+                snapshot(
+                    "dup",
+                    "",
+                    &[
+                        fiber(2, "parked", (1, 1), "", "", r#"{"obligation_id":5,"kind":"A"}"#, ""),
+                        fiber(1, "parked", (2, 2), "", "", r#"{"obligation_id":5,"kind":"B","waiting_on_obligation":5}"#, ""),
+                        fiber(2, "completed", (3, 3), "", "", "", ""),
+                    ],
+                ),
+            ),
+            (
+                "maxnum.json".into(),
+                snapshot(
+                    "max",
+                    "",
+                    &[
+                        fiber(u64::MAX, "running", (u64::MAX, u64::MAX), "18446744073709551615,0", "", "", ""),
+                        fiber(1, "running", (u64::MAX, 1), "", "", "", ""),
+                    ],
+                ),
+            ),
+        ];
+        let text = |name: &str, body: &str| (name.to_string(), body.as_bytes().to_vec());
+        out.extend([
+            text("bad_syntax.json", "{"),
+            text("bad_empty.json", ""),
+            text("bad_array.json", "[]"),
+            text("bad_version.json", r#"{"schema_version":2,"fibers":[]}"#),
+            text("bad_version0.json", r#"{"schema_version":0,"fibers":[]}"#),
+            text("bad_version_big.json", r#"{"schema_version":4294967296,"fibers":[]}"#),
+            text("bad_missing.json", r#"{"schema_version":1}"#),
+            text("bad_missing_fiber.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1}]}"#),
+            text("bad_unknown.json", r#"{"schema_version":1,"fibers":[],"extra":1}"#),
+            text("bad_unknown_fiber.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"zzz":0}]}"#),
+            text("bad_status.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"sleeping","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_status_type.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":3,"run_ns":1,"idle_ns":1}]}"#),
+            text("bad_core.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"worker_core":65536,"status":"parked","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_negative.json", r#"{"schema_version":1,"fibers":[{"fiber_id":-1,"status":"parked","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_float.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1.5,"status":"parked","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_type.json", r#"{"schema_version":"1","fibers":[]}"#),
+            text("bad_dup.json", r#"{"schema_version":1,"schema_version":1,"fibers":[]}"#),
+            text("bad_trailing.json", r#"{"schema_version":1,"fibers":[]} x"#),
+            text("bad_wake.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"wake_to_poll_ns":[1,"a"]}]}"#),
+            text("bad_effect.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"effect_stack":[1]}]}"#),
+            text("bad_ob.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"obligations":[{"obligation_id":1}]}]}"#),
+            text("bad_ob_unknown.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"obligations":[{"obligation_id":1,"kind":"k","q":1}]}]}"#),
+            text("bad_null.json", r#"{"schema_version":1,"fibers":null}"#),
+            text("bad_option.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"waiting_on_fiber":"x"}]}"#),
+            text("null_option.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"waiting_on_fiber":null}]}"#),
+            text("spaced.json", " \n{ \"schema_version\" : 1 , \"source\" : \"s\" , \"fibers\" : [ ] }\n"),
+            ("bad_utf8.json".into(), b"{\"schema_version\":1,\"source\":\"\xff\",\"fibers\":[]}".to_vec()),
+        ]);
+        out
+    }
+
+    fn sources() -> Vec<(String, Vec<u8>)> {
+        let text = |name: &str, body: &str| (name.to_string(), body.as_bytes().to_vec());
+        vec![
+            text("ok.ves", "fn main() -> u64 {\n    7\n}\n"),
+            text(
+                "other.ves",
+                "fn go() -> u64 {\n    1\n}\nfn main() -> u64 {\n    2\n}\n",
+            ),
+            text("syntax.ves", "fn main( {\n"),
+            text("semantic.ves", "fn main() -> u64 {\n    missing\n}\n"),
+            text("args.ves", "fn main(x: u64) -> u64 {\n    x\n}\n"),
+            text(
+                "linear.ves",
+                "linear struct Ticket {}\nfn main() -> Ticket {\n    Ticket {}\n}\n",
+            ),
+            ("bad_utf8.ves".into(), b"fn main() {\xff}\n".to_vec()),
+            (
+                "incomplete_utf8.ves".into(),
+                b"fn main() { \xe2\x82".to_vec(),
+            ),
+        ]
+    }
+
+    fn event(json: &str) -> TraceEvent {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn scheduler_bundle() -> Vec<u8> {
+        let mut rec = replay::recorder();
+        let steps: &[(u64, &str)] = &[
+            (0, r#"{"Spawn":{"task":1,"at_ns":0}}"#),
+            (0, r#"{"Spawn":{"task":2,"at_ns":0}}"#),
+            (0, r#"{"Spawn":{"task":3,"at_ns":0}}"#),
+            (5, r#"{"Dispatch":{"task":1,"at_ns":5,"round":1}}"#),
+            (100, r#"{"Yield":{"task":1,"at_ns":100}}"#),
+            (2000, r#"{"Dispatch":{"task":1,"at_ns":2000,"round":2}}"#),
+            (
+                2500,
+                r#"{"Sleep":{"task":1,"completion":1,"deadline_ns":9000}}"#,
+            ),
+            (3000, r#"{"Dispatch":{"task":2,"at_ns":3000,"round":3}}"#),
+            (
+                3500,
+                r#"{"SubmitIo":{"task":2,"completion":2,"scheduled":null}}"#,
+            ),
+            (9000, r#"{"ClockAdvance":{"from_ns":3500,"to_ns":9000}}"#),
+            (
+                9000,
+                r#"{"TimerElapsed":{"task":1,"completion":1,"at_ns":9000}}"#,
+            ),
+            (
+                9000,
+                r#"{"IoCompleted":{"task":2,"completion":2,"at_ns":9000,"result":{"Success":{"bytes":3}}}}"#,
+            ),
+            (9100, r#"{"Dispatch":{"task":1,"at_ns":9100,"round":4}}"#),
+            (9200, r#"{"CancelRequested":{"task":3,"at_ns":9200}}"#),
+            (9300, r#"{"Dispatch":{"task":3,"at_ns":9300,"round":5}}"#),
+            (20000, r#"{"Finish":{"task":3,"at_ns":20000}}"#),
+            (
+                50000,
+                r#"{"Sleep":{"task":4,"completion":3,"deadline_ns":99}}"#,
+            ),
+            (50001, r#"{"ClockAdvance":{"from_ns":30000,"to_ns":40000}}"#),
+            (50002, r#"{"Spawn":{"task":4,"at_ns":40000}}"#),
+            (
+                12_000_000,
+                r#"{"Dispatch":{"task":4,"at_ns":12040000,"round":6}}"#,
+            ),
+            (
+                12_100_000,
+                r#"{"Dispatch":{"task":4,"at_ns":12100000,"round":7}}"#,
+            ),
+            (
+                12_200_000,
+                r#"{"SubmitIo":{"task":4,"completion":4,"scheduled":[5,{"Error":{"code":-3}}]}}"#,
+            ),
+            (
+                12_300_000,
+                r#"{"IoCompleted":{"task":4,"completion":4,"at_ns":12300000,"result":"Cancelled"}}"#,
+            ),
+            (12_400_000, r#"{"Finish":{"task":2,"at_ns":12400000}}"#),
+        ];
+        for (time_ns, json) in steps {
+            SimPulseTap::record_event(&mut rec, *time_ns, &event(json)).unwrap();
+        }
+        rec.record_effect(7, 13_000_000, 0x1234, 1, b"io").unwrap();
+        rec.record_effect(7, 13_000_001, 0x0001, 1, b"io").unwrap();
+        rec.record_inout_write(8, 13_000_002, 0xab, 9).unwrap();
+        let open = rec.mint_obligation(7, 13_000_003, 1, None).unwrap();
+        rec.record_obligation_hop(
+            7,
+            13_000_004,
+            open,
+            HopKind::ChannelHandoff { to_fiber: 3 },
+            2,
+        )
+        .unwrap();
+        let moved = rec.mint_obligation(9, 13_000_005, 3, None).unwrap();
+        rec.record_obligation_hop(9, 13_000_006, moved, HopKind::SinkMove, 4)
+            .unwrap();
+        let done = rec.mint_obligation(1, 13_000_007, 5, None).unwrap();
+        rec.record_obligation_hop(1, 13_000_008, done, HopKind::UnpackDischarge, 6)
+            .unwrap();
+        replay::export(&rec, &RedactionPolicy::new(), b"sched")
+    }
+
+    /// `base` with the payload of its first scheduler record replaced.
+    fn with_payload(base: &[u8], payload: &[u8]) -> Vec<u8> {
+        replay::changed(base, |b: &mut Bundle| {
+            let record = b
+                .records
+                .iter_mut()
+                .find(|r| r.effect_id == EFFECT_SCHEDULER)
+                .unwrap();
+            record.payload = payload.to_vec();
+        })
+    }
+
+    fn bundles() -> Vec<(String, Vec<u8>)> {
+        let base = scheduler_bundle();
+        let mut out: Vec<(String, Vec<u8>)> = vec![("sched.vchrono".into(), base.clone())];
+        for (name, payload) in [
+            ("garbage", &b"not json"[..]),
+            ("missing", br#"{"Spawn":{"task":1}}"#),
+            ("unknown", br#"{"Spawn":{"task":1,"at_ns":2,"x":3}}"#),
+            ("duplicate", br#"{"Spawn":{"task":1,"task":2,"at_ns":2}}"#),
+            ("seqform", br#"{"Spawn":[1,2]}"#),
+            ("seqshort", br#"{"Spawn":[1]}"#),
+            ("variant", br#"{"Wake":{"task":1,"at_ns":2}}"#),
+            ("two_keys", br#"{"Spawn":{"task":1,"at_ns":2},"Yield":{"task":1,"at_ns":2}}"#),
+            ("float", br#"{"Spawn":{"task":1,"at_ns":2.5}}"#),
+            ("negative", br#"{"Spawn":{"task":-1,"at_ns":2}}"#),
+            ("clock", br#"{"ClockAdvance":{"from_ns":1,"to_ns":2}}"#),
+            ("scheduled_bad", br#"{"SubmitIo":{"task":1,"completion":1,"scheduled":[5]}}"#),
+            ("result_bad", br#"{"IoCompleted":{"task":1,"completion":1,"at_ns":5,"result":{"Error":{"code":4294967296}}}}"#),
+            ("result_unit", br#"{"IoCompleted":{"task":1,"completion":1,"at_ns":5,"result":{"Cancelled":null}}}"#),
+            ("trailing", br#"{"Spawn":{"task":1,"at_ns":2}} x"#),
+            ("empty", b""),
+        ] {
+            out.push((format!("sched_{name}.vchrono"), with_payload(&base, payload)));
+        }
+        out
+    }
+
+    fn files() -> Vec<(String, Vec<u8>)> {
+        let mut files = replay::files();
+        files.extend(traces());
+        files.extend(sources());
+        files.extend(bundles());
+        files
+    }
+
+    fn cases() -> Vec<Vec<String>> {
+        let mut cases: Vec<Vec<String>> = Vec::new();
+        let mut add = |args: &[&str]| cases.push(args.iter().map(|s| (*s).to_owned()).collect());
+        for (name, _) in traces() {
+            add(&["--trace", &name]);
+            add(&["--trace", &name, "--json"]);
+            add(&["--no-banner", "--trace", &name]);
+        }
+        for name in [
+            "cycle.json",
+            "two_cycles.json",
+            "dense.json",
+            "selfwait.json",
+            "quiet.json",
+        ] {
+            add(&["--trace", name, "--fail-on-cycle", "--no-banner"]);
+            add(&["--json", "--fail-on-cycle", "--trace", name]);
+        }
+        for (name, _) in bundles() {
+            add(&["--chrono", &name, "--key", KEY_HEX, "--no-banner"]);
+            add(&["--chrono", &name, "--key", KEY_HEX, "--json"]);
+        }
+        for (name, _) in replay::files() {
+            if name.ends_with(".vchrono") {
+                add(&["--chrono", &name, "--key-file", "key.raw", "--no-banner"]);
+            }
+        }
+        add(&["--chrono", "plain.vchrono", "--key", KEY_HEX, "--json"]);
+        add(&[
+            "--chrono",
+            "open.vchrono",
+            "--key-file",
+            "key.hex",
+            "--fail-on-cycle",
+        ]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.upper"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.short"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.nbsp"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.latin1"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "other.raw"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "missing.key"]);
+        add(&["--chrono", "plain.vchrono"]);
+        add(&["--chrono", "missing.vchrono", "--key", KEY_HEX]);
+        add(&["--chrono", ".", "--key", KEY_HEX]);
+        add(&["--chrono", "plain.vchrono", "--key", "zz"]);
+        add(&[
+            "--chrono",
+            "plain.vchrono",
+            "--key",
+            &replay::OTHER_KEY_HEX.to_uppercase(),
+        ]);
+        add(&[
+            "--chrono",
+            "plain.vchrono",
+            "--key",
+            &format!(" {KEY_HEX}\t"),
+        ]);
+        add(&["--chrono", "plain.vchrono", "--key", replay::OTHER_KEY_HEX]);
+        add(&["--chrono", "plain.vchrono", "--key"]);
+        add(&["--chrono"]);
+        add(&["--chrono", "a", "--chrono", "b"]);
+        add(&["--trace", "a", "--trace", "b"]);
+        add(&["--trace"]);
+        add(&["--key-file"]);
+        add(&["--write-trace"]);
+        add(&["--entry"]);
+        add(&["--fuel"]);
+        add(&["--fuel", "x"]);
+        add(&["--fuel", "-1"]);
+        add(&["--fuel", "+5", "ok.ves"]);
+        add(&["--fuel", "18446744073709551616", "ok.ves"]);
+        add(&["--help"]);
+        add(&["-h", "--bogus"]);
+        add(&["--bogus", "--help"]);
+        add(&["--bogus"]);
+        add(&["-x"]);
+        add(&["-"]);
+        add(&[]);
+        add(&["a.ves", "b.ves"]);
+        add(&["--trace", "quiet.json", "ok.ves"]);
+        add(&[
+            "--trace",
+            "quiet.json",
+            "--chrono",
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+        ]);
+        add(&["--trace", "missing.json"]);
+        add(&["--trace", "."]);
+        add(&["--trace", "quiet.json", "--write-trace", "copy.json"]);
+        add(&[
+            "--trace",
+            "cycle.json",
+            "--write-trace",
+            "copy.json",
+            "--json",
+        ]);
+        add(&["--trace", "nosource.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "truncated.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "unicode.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "maxnum.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "null_option.json", "--write-trace", "copy.json"]);
+        add(&[
+            "--chrono",
+            "sched.vchrono",
+            "--key",
+            KEY_HEX,
+            "--write-trace",
+            "copy.json",
+        ]);
+        add(&[
+            "--trace",
+            "quiet.json",
+            "--write-trace",
+            "no_such_dir/copy.json",
+        ]);
+        for source in [
+            "ok.ves",
+            "other.ves",
+            "syntax.ves",
+            "semantic.ves",
+            "args.ves",
+            "linear.ves",
+            "bad_utf8.ves",
+            "incomplete_utf8.ves",
+            "missing.ves",
+            ".",
+        ] {
+            add(&[source, "--no-banner"]);
+            add(&[source, "--json"]);
+            add(&[source, "--entry", "go", "--json"]);
+            add(&[source, "--entry", "nope"]);
+            add(&[
+                source,
+                "--fuel",
+                "3",
+                "--json",
+                "--write-trace",
+                "copy.json",
+            ]);
+        }
+        cases
+    }
+
+    /// The digits of `bytes` masked, for output that carries a measured time.
+    fn masked(bytes: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for &b in bytes {
+            if b.is_ascii_digit() {
+                if out.last() != Some(&MASKED_DIGITS) {
+                    out.push(MASKED_DIGITS);
+                }
+            } else {
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    fn outcome(exe: &Path, args: &[String], files: &[(String, Vec<u8>)], dir: &Path) -> Outcome {
+        let mut run = replay::run_owned(exe, args, files, dir);
+        let module = args.iter().any(|a| a.ends_with(".ves"));
+        // The banner names the host the tool runs on.
+        let host = format!(
+            "target: {}-{} (",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
+        run.stdout = String::from_utf8_lossy(&run.stdout)
+            .replace(&host, "target: <host> (")
+            .into_bytes();
+        // A failed write names its staging file, which carries the process id.
+        if args.iter().any(|a| a == "no_such_dir/copy.json") {
+            run.stderr = masked(&run.stderr);
+        }
+        if module {
+            run.stdout = masked(&run.stdout);
+            run.stderr = masked(&run.stderr);
+        }
+        // The files a case writes are part of its answer.
+        run.outputs = vec![
+            fs::read(dir.join("copy.json"))
+                .ok()
+                .map(|b| if module { masked(&b) } else { b }),
+        ];
+        run
+    }
+
+    #[test]
+    fn vesper_top_matches_its_answers() {
+        let compiler = match vesper_tools::compiler::locate() {
+            Ok(path) => path,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("TEST_SRCDIR").is_none(),
+                    "no shipped compiler under Bazel: {e}"
+                );
+                eprintln!("skipped: no shipped compiler ({e})");
+                return;
+            }
+        };
+        let dir = scratch("top");
+        let exe = dir.join(format!("vesper-top{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new(&compiler)
+            .arg("build")
+            .arg(packages().join("vesper-tool-top"))
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "vesper build vesper-tool-top: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let files = files();
+        let mut differences = vec![];
+        let mut compared = 0;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        let mut goldens = golden::Goldens::load("top");
+        for (index, args) in cases().into_iter().enumerate() {
+            let vesper = outcome(&exe, &args, &files, &dir.join("vesper"));
+            compared += 1;
+            match vesper.status {
+                Some(0) => succeeded += 1,
+                _ => failed += 1,
+            }
+            goldens.expect("top", golden::row(index, &args, &vesper), &mut differences);
+        }
+        goldens.finish("top", &mut differences);
         let _ = fs::remove_dir_all(&dir);
         assert!(
             differences.is_empty(),

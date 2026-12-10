@@ -1,0 +1,581 @@
+// @vesper/tool-chrono: what the tools that open a Chrono bundle share
+// (crates/vesper-tools/src/{replay,top}.rs): the bundle key, the file reads
+// and the text Rust prints for a bundle that does not open. The `{:?}` texts
+// of the Rust error enums are rebuilt from the codes and detail words the
+// @vesper/chrono functions answer.
+use @vesper/chrono::replay::{ReplayBundle, ReplaySession, from_bundle_detail};
+use @vesper/chrono-bundle::bundle::{
+    LIMIT_IMAGE, LIMIT_METADATA, LIMIT_PAYLOAD, LIMIT_RECORDS, LIMIT_REDACTIONS, LIMIT_SNAPSHOTS,
+    MALFORMED_DIGEST_SIZE, MALFORMED_FIRST_SEQ, MALFORMED_HOP_KIND, MALFORMED_INOUT_PAYLOAD,
+    MALFORMED_INOUT_SIZE, MALFORMED_NOT_CONSECUTIVE, MALFORMED_OBLIGATION_PAYLOAD,
+    MALFORMED_OBLIGATION_SIZE, MALFORMED_RECORD_RANGE, MALFORMED_REDACTION_RANGE,
+    MALFORMED_REDACTION_RECORD, MALFORMED_REDACTION_SNAPSHOT, MALFORMED_REDACTION_TARGET,
+    MALFORMED_RESERVED_EFFECT, MALFORMED_SCHEDULER_DIGEST, MALFORMED_SNAPSHOT_AFTER,
+    MALFORMED_SNAPSHOT_MARKER, MALFORMED_SNAPSHOT_MARKER_SIZE, MALFORMED_SNAPSHOT_ORDER,
+    MALFORMED_SNAPSHOT_ZERO, MALFORMED_TIME_BACKWARDS, default_limits, open_bundle_detail
+};
+use @vesper-std/fs::{IoError, error_text, read_path};
+use @vesper/tool-kit::{byte_at, push_decimal};
+
+const REPLAY_ERROR: Str = "chrono replay: ";
+const LINEAGE_ERROR_OPEN: Str = "Lineage(";
+const BUNDLE_ERROR_OPEN: Str = "Bundle(";
+const TIMELINE_ERROR_OPEN: Str = "Timeline(";
+
+// The `BundleError` variants, by the code `open_bundle_detail` answers.
+const CODE_TOO_LARGE: u32 = 1;
+const CODE_TRUNCATED: u32 = 2;
+const CODE_BAD_MAGIC: u32 = 3;
+const CODE_UNSUPPORTED_VERSION: u32 = 4;
+const CODE_UNSUPPORTED_FLAGS: u32 = 5;
+const CODE_AUTHENTICATION: u32 = 6;
+const CODE_LIMIT_EXCEEDED: u32 = 7;
+const CODE_TRAILING_BYTES: u32 = 8;
+const CODE_MALFORMED: u32 = 9;
+// The `ReplayError` source of a failed `from_bundle_detail`.
+const INDEX_TIMELINE: u32 = 1;
+const INDEX_LINEAGE: u32 = 2;
+// The `LineageError` variants, by the code `record` and `chain` answer.
+const LINEAGE_UNKNOWN_OBLIGATION: u64 = 1;
+const LINEAGE_CREATION_EVICTED: u64 = 2;
+const LINEAGE_NON_MONOTONIC_ID: u64 = 3;
+const LINEAGE_DOUBLE_MINT: u64 = 4;
+const LINEAGE_AFTER_TERMINAL: u64 = 5;
+const LINEAGE_UNKNOWN_PARENT: u64 = 6;
+const LINEAGE_OUT_OF_ORDER: u64 = 7;
+// The `HopKind` tags of a recorded hop.
+const HOP_MINT: u8 = 0;
+const HOP_SINK_MOVE: u8 = 1;
+const HOP_CHANNEL_HANDOFF: u8 = 2;
+const HOP_UNPACK_DISCHARGE: u8 = 3;
+const HOP_PROJECTION: u8 = 4;
+// The reserved effect ids of a record.
+const EFFECT_INOUT_WRITE: u16 = 65520;
+const EFFECT_OBLIGATION: u16 = 65521;
+const EFFECT_SNAPSHOT: u16 = 65522;
+const EFFECT_SCHEDULER: u16 = 65523;
+// The target tag of a redaction of one record.
+const REDACTS_RECORD: u8 = 0;
+const KEY_BYTES: u64 = 32;
+const KEY_HEX_DIGITS: u64 = 64;
+const HEX_PAIR: u64 = 2;
+const DIGEST_BYTES: u64 = 32;
+const HEX_RADIX: u64 = 16;
+const DECIMAL_RADIX: u64 = 10;
+const SEQ_WIDTH: u64 = 6;
+const FIBER_WIDTH: u64 = 4;
+const EFFECT_HEX_DIGITS: u64 = 4;
+const NIBBLE_SHIFT: u64 = 4;
+const BYTE_MASK: u64 = 255;
+const BITS_PER_BYTE: u64 = 8;
+// The largest value that can still take another digit: `u64::MAX` over the radix.
+const U64_LAST_DIGIT_LIMIT: u64 = 1844674407370955161;
+const U64_LAST_HEX_DIGIT_LIMIT: u64 = 1152921504606846975;
+const U64_BYTES: u64 = 8;
+const U16_BYTES: u64 = 2;
+// The length of `0x`.
+const HEX_PREFIX_BYTES: u64 = 2;
+const CHAR_RANGE_END: u64 = 4;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
+const PAREN_CLOSE: u8 = 41;
+const BRACKET_OPEN: u8 = 91;
+const BRACKET_CLOSE: u8 = 93;
+const OPTION_START: u8 = 45;
+const PLUS: u8 = 43;
+const LETTER_X: u8 = 120;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const TEN: u8 = 10;
+const ASCII_TAB: u8 = 9;
+const ASCII_CARRIAGE_RETURN: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+// The UTF-8 bytes of the Unicode white space (`char::is_whitespace`) and the
+// ranges of well-formed sequences.
+const CONTINUATION_MIN: u8 = 128;
+const CONTINUATION_MAX: u8 = 191;
+const LEAD_LATIN_1: u8 = 194;
+const NEXT_LINE_LOW: u8 = 133;
+const NO_BREAK_SPACE_LOW: u8 = 160;
+const LEAD_OGHAM: u8 = 225;
+const OGHAM_MID: u8 = 154;
+const LEAD_PUNCTUATION: u8 = 226;
+const PUNCTUATION_LOW: u8 = 128;
+const EN_SPACE_LAST: u8 = 138;
+const LINE_SEPARATOR_LOW: u8 = 168;
+const PARAGRAPH_SEPARATOR_LOW: u8 = 169;
+const NARROW_NO_BREAK_LOW: u8 = 175;
+const MEDIUM_MATHEMATICAL_MID: u8 = 129;
+const MEDIUM_MATHEMATICAL_LOW: u8 = 159;
+const LEAD_CJK_SYMBOLS: u8 = 227;
+const TWO_BYTE_MIN: u8 = 194;
+const TWO_BYTE_MAX: u8 = 223;
+const THREE_BYTE_MIN: u8 = 224;
+const THREE_BYTE_MAX: u8 = 239;
+const OVERLONG_THREE_LOW: u8 = 160;
+const SURROGATE_LEAD: u8 = 237;
+const SURROGATE_HIGH: u8 = 159;
+const FOUR_BYTE_MIN: u8 = 240;
+const FOUR_BYTE_MAX: u8 = 244;
+const OVERLONG_FOUR_LOW: u8 = 144;
+const BEYOND_UNICODE_HIGH: u8 = 143;
+
+pub fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+pub fn white_space_at(in t: Slice[u8], i: u64) -> u64 {
+    let a = byte_at(in t, i);
+    let b = byte_at(in t, wrapping_add(i, 1));
+    let c = byte_at(in t, wrapping_add(i, 2));
+    if (a >= ASCII_TAB && a <= ASCII_CARRIAGE_RETURN) || a == ASCII_SPACE {
+        return 1;
+    }
+    // U+0085 and U+00A0.
+    if a == LEAD_LATIN_1 && (b == NEXT_LINE_LOW || b == NO_BREAK_SPACE_LOW) {
+        return 2;
+    }
+    // U+1680.
+    if a == LEAD_OGHAM && b == OGHAM_MID && c == CONTINUATION_MIN {
+        return 3;
+    }
+    // U+2000 to U+200A, U+2028, U+2029 and U+202F.
+    if a == LEAD_PUNCTUATION
+        && b == PUNCTUATION_LOW
+        && ((c >= CONTINUATION_MIN && c <= EN_SPACE_LAST)
+            || c == LINE_SEPARATOR_LOW
+            || c == PARAGRAPH_SEPARATOR_LOW
+            || c == NARROW_NO_BREAK_LOW)
+    {
+        return 3;
+    }
+    // U+205F.
+    if a == LEAD_PUNCTUATION && b == MEDIUM_MATHEMATICAL_MID && c == MEDIUM_MATHEMATICAL_LOW {
+        return 3;
+    }
+    // U+3000.
+    if a == LEAD_CJK_SYMBOLS && b == CONTINUATION_MIN && c == CONTINUATION_MIN {
+        return 3;
+    }
+    0
+}
+
+// Whether `t` is well-formed UTF-8 (so `String::from_utf8_lossy` keeps it).
+pub fn is_utf8(in t: Slice[u8]) -> bool {
+    let n = t.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let a = byte_at(in t, i);
+        let b = byte_at(in t, wrapping_add(i, 1));
+        let c = byte_at(in t, wrapping_add(i, 2));
+        let d = byte_at(in t, wrapping_add(i, 3));
+        if a < CONTINUATION_MIN {
+            i = wrapping_add(i, 1);
+        } else if a >= TWO_BYTE_MIN && a <= TWO_BYTE_MAX {
+            if wrapping_add(i, 1) >= n || !is_continuation(b) {
+                return false;
+            }
+            i = wrapping_add(i, 2);
+        } else if a >= THREE_BYTE_MIN && a <= THREE_BYTE_MAX {
+            if wrapping_add(i, 2) >= n || !is_continuation(c) {
+                return false;
+            }
+            // No overlong forms (E0 A0..) and no surrogates (ED ..9F).
+            let low = if a == THREE_BYTE_MIN {
+                OVERLONG_THREE_LOW
+            } else {
+                CONTINUATION_MIN
+            };
+            let high = if a == SURROGATE_LEAD {
+                SURROGATE_HIGH
+            } else {
+                CONTINUATION_MAX
+            };
+            if b < low || b > high {
+                return false;
+            }
+            i = wrapping_add(i, 3);
+        } else if a >= FOUR_BYTE_MIN && a <= FOUR_BYTE_MAX {
+            if wrapping_add(i, 3) >= n || !is_continuation(c) || !is_continuation(d) {
+                return false;
+            }
+            // No overlong forms (F0 90..) and nothing past U+10FFFF (F4 ..8F).
+            let low = if a == FOUR_BYTE_MIN {
+                OVERLONG_FOUR_LOW
+            } else {
+                CONTINUATION_MIN
+            };
+            let high = if a == FOUR_BYTE_MAX {
+                BEYOND_UNICODE_HIGH
+            } else {
+                CONTINUATION_MAX
+            };
+            if b < low || b > high {
+                return false;
+            }
+            i = wrapping_add(i, 4);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_continuation(b: u8) -> bool {
+    b >= CONTINUATION_MIN && b <= CONTINUATION_MAX
+}
+
+// The value of one hex digit, either case.
+fn hex_value(c: u8) -> Option[u8] {
+    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+        return Option::Some(wrapping_sub(c, DIGIT_ZERO));
+    }
+    if c >= LOWER_A && c <= LOWER_F {
+        return Option::Some(wrapping_add(wrapping_sub(c, LOWER_A), TEN));
+    }
+    if c >= UPPER_A && c <= UPPER_F {
+        return Option::Some(wrapping_add(wrapping_sub(c, UPPER_A), TEN));
+    }
+    Option::None
+}
+
+// `parse_key`: the text trimmed of white space is 64 hex digits; `key`
+// receives the 32 bytes. False is the "bundle key must be ..." error.
+pub fn parse_key(in text: Slice[u8], inout key: ChunkSeq[u8]) -> bool {
+    if !is_utf8(in text) {
+        return false;
+    }
+    let mut start: u64 = 0;
+    loop {
+        let len = white_space_at(in text, start);
+        if start >= text.len() || len == 0 {
+            break;
+        }
+        start = wrapping_add(start, len);
+    }
+    let mut end = text.len();
+    loop {
+        if end <= start {
+            break;
+        }
+        let mut step: u64 = 0;
+        for k in 1..CHAR_RANGE_END {
+            if step == 0 && end >= wrapping_add(start, k) {
+                let from = wrapping_sub(end, k);
+                if white_space_at(in text, from) == k {
+                    step = k;
+                }
+            }
+        }
+        if step == 0 {
+            break;
+        }
+        end = wrapping_sub(end, step);
+    }
+    if wrapping_sub(end, start) != KEY_HEX_DIGITS {
+        return false;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..KEY_BYTES {
+        let at = wrapping_add(start, wrapping_mul(i, HEX_PAIR));
+        match hex_value(byte_at(in text, at)) {
+            Option::Some(hi) => match hex_value(byte_at(in text, wrapping_add(at, 1))) {
+                Option::Some(lo) => {
+                    bytes.push(wrapping_u8(wrapping_add(
+                        wrapping_mul(widen_u64(hi), HEX_RADIX),
+                        widen_u64(lo)
+                    )));
+                },
+                Option::None => return false,
+            },
+            Option::None => return false,
+        }
+    }
+    key.extend(in bytes.as_slice());
+    true
+}
+
+pub fn read_file(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path(in path);
+        data.extend(in bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `<path>: <error>`, the text of an I/O error naming the file.
+pub fn io_message(in path: Slice[u8], error: IoError, inout r#out: ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    r#out.extend(in path);
+    r#out.push(COLON);
+    r#out.push(SPACE);
+    let detail = error_text(error);
+    r#out.extend(in detail.as_slice());
+}
+
+// `record_error_words` (the obligation id for the codes that name one).
+fn put_lineage_error(inout r#out: ChunkSeq[u8], code: u64, first: u64, second: u64) {
+    if code == LINEAGE_UNKNOWN_OBLIGATION {
+        put(inout r#out, in "UnknownObligation { obligation_id: ");
+        push_decimal(inout r#out, first);
+        put(inout r#out, in " }");
+    } else if code == LINEAGE_CREATION_EVICTED {
+        put(inout r#out, in "CreationEvicted { obligation_id: ");
+        push_decimal(inout r#out, first);
+        put(inout r#out, in " }");
+    } else if code == LINEAGE_NON_MONOTONIC_ID {
+        put(inout r#out, in "NonMonotonicId { expected: ");
+        push_decimal(inout r#out, first);
+        put(inout r#out, in ", got: ");
+        push_decimal(inout r#out, second);
+        put(inout r#out, in " }");
+    } else if code == LINEAGE_DOUBLE_MINT {
+        put(inout r#out, in "DoubleMint { obligation_id: ");
+        push_decimal(inout r#out, first);
+        put(inout r#out, in " }");
+    } else if code == LINEAGE_AFTER_TERMINAL {
+        put(inout r#out, in "AfterTerminal { obligation_id: ");
+        push_decimal(inout r#out, first);
+        put(inout r#out, in " }");
+    } else if code == LINEAGE_UNKNOWN_PARENT {
+        put(inout r#out, in "UnknownParent { parent: ");
+        push_decimal(inout r#out, first);
+        put(inout r#out, in " }");
+    } else if code == LINEAGE_OUT_OF_ORDER {
+        put(inout r#out, in "OutOfOrder { previous: ");
+        push_decimal(inout r#out, first);
+        put(inout r#out, in ", got: ");
+        push_decimal(inout r#out, second);
+        put(inout r#out, in " }");
+    } else {
+        put(inout r#out, in "IdExhausted");
+    }
+}
+
+const MALFORMED_TEXT_FIRST_SEQ: Str = "first_seq and evicted_records disagree";
+const MALFORMED_TEXT_RECORD_RANGE: Str = "record count and sequence range disagree";
+const MALFORMED_TEXT_NOT_CONSECUTIVE: Str = "records are not consecutive in lamport_seq";
+const MALFORMED_TEXT_TIME_BACKWARDS: Str = "record time went backwards";
+const MALFORMED_TEXT_DIGEST_SIZE: Str = "digest record payload is not 32 bytes";
+const MALFORMED_TEXT_INOUT_SIZE: Str = "inout write payload size";
+const MALFORMED_TEXT_INOUT_PAYLOAD: Str = "inout write payload";
+const MALFORMED_TEXT_OBLIGATION_SIZE: Str = "obligation payload size";
+const MALFORMED_TEXT_OBLIGATION_PAYLOAD: Str = "obligation payload";
+const MALFORMED_TEXT_HOP_KIND: Str = "obligation hop kind";
+const MALFORMED_TEXT_SNAPSHOT_MARKER_SIZE: Str = "snapshot marker payload size";
+const MALFORMED_TEXT_SCHEDULER_DIGEST: Str = "scheduler record cannot be a digest";
+const MALFORMED_TEXT_RESERVED_EFFECT: Str = "unknown reserved effect id";
+const MALFORMED_TEXT_SNAPSHOT_ZERO: Str = "snapshot epoch or start is zero";
+const MALFORMED_TEXT_SNAPSHOT_AFTER: Str = "snapshot starts after the recording";
+const MALFORMED_TEXT_SNAPSHOT_ORDER: Str = "snapshots out of order";
+const MALFORMED_TEXT_SNAPSHOT_MARKER: Str = "snapshot marker record mismatch";
+const MALFORMED_TEXT_REDACTION_RECORD: Str = "redaction names a missing record";
+const MALFORMED_TEXT_REDACTION_SNAPSHOT: Str = "redaction names a missing snapshot";
+const MALFORMED_TEXT_REDACTION_RANGE: Str = "redaction range outside its target";
+const MALFORMED_TEXT_REDACTION_TARGET: Str = "redaction target";
+const MALFORMED_TEXT_OBLIGATION_HOP: Str = "obligation hop kind";
+
+fn malformed_text(what: u64) -> Str {
+    if what == MALFORMED_FIRST_SEQ {
+        return MALFORMED_TEXT_FIRST_SEQ;
+    }
+    if what == MALFORMED_RECORD_RANGE {
+        return MALFORMED_TEXT_RECORD_RANGE;
+    }
+    if what == MALFORMED_NOT_CONSECUTIVE {
+        return MALFORMED_TEXT_NOT_CONSECUTIVE;
+    }
+    if what == MALFORMED_TIME_BACKWARDS {
+        return MALFORMED_TEXT_TIME_BACKWARDS;
+    }
+    if what == MALFORMED_DIGEST_SIZE {
+        return MALFORMED_TEXT_DIGEST_SIZE;
+    }
+    if what == MALFORMED_INOUT_SIZE {
+        return MALFORMED_TEXT_INOUT_SIZE;
+    }
+    if what == MALFORMED_INOUT_PAYLOAD {
+        return MALFORMED_TEXT_INOUT_PAYLOAD;
+    }
+    if what == MALFORMED_OBLIGATION_SIZE {
+        return MALFORMED_TEXT_OBLIGATION_SIZE;
+    }
+    if what == MALFORMED_OBLIGATION_PAYLOAD {
+        return MALFORMED_TEXT_OBLIGATION_PAYLOAD;
+    }
+    if what == MALFORMED_HOP_KIND {
+        return MALFORMED_TEXT_HOP_KIND;
+    }
+    if what == MALFORMED_SNAPSHOT_MARKER_SIZE {
+        return MALFORMED_TEXT_SNAPSHOT_MARKER_SIZE;
+    }
+    if what == MALFORMED_SCHEDULER_DIGEST {
+        return MALFORMED_TEXT_SCHEDULER_DIGEST;
+    }
+    if what == MALFORMED_RESERVED_EFFECT {
+        return MALFORMED_TEXT_RESERVED_EFFECT;
+    }
+    if what == MALFORMED_SNAPSHOT_ZERO {
+        return MALFORMED_TEXT_SNAPSHOT_ZERO;
+    }
+    if what == MALFORMED_SNAPSHOT_AFTER {
+        return MALFORMED_TEXT_SNAPSHOT_AFTER;
+    }
+    if what == MALFORMED_SNAPSHOT_ORDER {
+        return MALFORMED_TEXT_SNAPSHOT_ORDER;
+    }
+    if what == MALFORMED_SNAPSHOT_MARKER {
+        return MALFORMED_TEXT_SNAPSHOT_MARKER;
+    }
+    if what == MALFORMED_REDACTION_RECORD {
+        return MALFORMED_TEXT_REDACTION_RECORD;
+    }
+    if what == MALFORMED_REDACTION_SNAPSHOT {
+        return MALFORMED_TEXT_REDACTION_SNAPSHOT;
+    }
+    if what == MALFORMED_REDACTION_RANGE {
+        return MALFORMED_TEXT_REDACTION_RANGE;
+    }
+    MALFORMED_TEXT_REDACTION_TARGET
+}
+
+fn limit_text(what: u64) -> Str {
+    if what == LIMIT_METADATA {
+        return "metadata";
+    }
+    if what == LIMIT_RECORDS {
+        return "records";
+    }
+    if what == LIMIT_PAYLOAD {
+        return "payload";
+    }
+    if what == LIMIT_SNAPSHOTS {
+        return "snapshots";
+    }
+    if what == LIMIT_IMAGE {
+        return "image";
+    }
+    if what == LIMIT_REDACTIONS {
+        return "redactions";
+    }
+    "image"
+}
+
+// `chrono replay: Bundle(<BundleError>)` for a failed `open_bundle_detail`.
+fn put_bundle_error(inout r#out: ChunkSeq[u8], code: u32, detail: u64, len: u64, max: u64) {
+    put(inout r#out, in REPLAY_ERROR);
+    put(inout r#out, in BUNDLE_ERROR_OPEN);
+    if code == CODE_TOO_LARGE {
+        put(inout r#out, in "TooLarge { len: ");
+        push_decimal(inout r#out, len);
+        put(inout r#out, in ", max: ");
+        push_decimal(inout r#out, max);
+        put(inout r#out, in " }");
+    } else if code == CODE_TRUNCATED {
+        put(inout r#out, in "Truncated");
+    } else if code == CODE_BAD_MAGIC {
+        put(inout r#out, in "BadMagic");
+    } else if code == CODE_UNSUPPORTED_VERSION {
+        put(inout r#out, in "UnsupportedVersion(");
+        push_decimal(inout r#out, detail);
+        r#out.push(PAREN_CLOSE);
+    } else if code == CODE_UNSUPPORTED_FLAGS {
+        put(inout r#out, in "UnsupportedFlags(");
+        push_decimal(inout r#out, detail);
+        r#out.push(PAREN_CLOSE);
+    } else if code == CODE_AUTHENTICATION {
+        put(inout r#out, in "Authentication");
+    } else if code == CODE_LIMIT_EXCEEDED {
+        put(inout r#out, in "LimitExceeded(\"");
+        put(inout r#out, in limit_text(detail));
+        put(inout r#out, in "\")");
+    } else if code == CODE_TRAILING_BYTES {
+        put(inout r#out, in "TrailingBytes");
+    } else {
+        put(inout r#out, in "Malformed(\"");
+        put(inout r#out, in malformed_text(detail));
+        put(inout r#out, in "\")");
+    }
+    r#out.push(PAREN_CLOSE);
+}
+
+// `ReplaySession::open_bundle(bytes, key, &BundleLimits::default())`: the
+// session, or false with the text of the error (`chrono replay: ...`).
+pub fn open_chrono(
+    in bytes: Slice[u8],
+    in key: Slice[u8],
+    inout session: Option[ReplaySession],
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let limits = default_limits();
+    let mut detail: u64 = 0;
+    let opened = open_bundle_detail(in bytes, in key, limits, inout detail);
+    let bundle = match opened {
+        Result::Ok(b) => b,
+        Result::Err(code) => {
+            put_bundle_error(inout error, code, detail, bytes.len(), limits.max_bytes);
+            return false;
+        },
+    };
+    let replay_bundle = ReplayBundle {
+        first_seq: bundle.first_seq,
+        next_seq: bundle.next_seq,
+        evicted_records: bundle.evicted_records,
+        records: bundle.records,
+        snapshots: bundle.snapshots,
+        redactions: bundle.redactions,
+    };
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match from_bundle_detail(sink replay_bundle, inout words) {
+        Result::Ok(opened_session) => {
+            session = Option::Some(opened_session);
+            true
+        },
+        Result::Err(code) => {
+            put(inout error, in REPLAY_ERROR);
+            if code == INDEX_LINEAGE {
+                put(inout error, in LINEAGE_ERROR_OPEN);
+                let lineage_code = match words.try_get(0) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                let first = match words.try_get(1) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                let second = match words.try_get(2) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                put_lineage_error(inout error, lineage_code, first, second);
+                error.push(PAREN_CLOSE);
+            } else if code == INDEX_TIMELINE {
+                put(inout error, in TIMELINE_ERROR_OPEN);
+                put(inout error, in "SnapshotOutOfOrder");
+                error.push(PAREN_CLOSE);
+            } else {
+                put(inout error, in BUNDLE_ERROR_OPEN);
+                put(inout error, in "Malformed(\"");
+                put(inout error, in MALFORMED_TEXT_OBLIGATION_HOP);
+                put(inout error, in "\")");
+                error.push(PAREN_CLOSE);
+            }
+            false
+        },
+    }
+}

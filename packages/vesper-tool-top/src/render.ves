@@ -1,0 +1,419 @@
+// The output of `vesper top` (crates/vesper-tools/src/top.rs): the JSON
+// report (`serde_json::to_string_pretty(&json!(report))`, whose object keys
+// come out sorted) and the human report of `print_human`.
+use @vesper-std/env::os_name;
+use @vesper-std/fs::arch_name;
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, json_out, key, null,
+    string_bytes, unsigned
+};
+use self::analysis::{BUCKET_COUNT, Latency, Report, bucket_count, bucket_label};
+use self::snapshot::{Fiber, Snapshot, at, status_name};
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const HASH: u8 = 35;
+const BAR_WIDTH: u64 = 16;
+// A UTF-8 continuation byte is 0b10xxxxxx.
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION_BITS: u8 = 128;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+const LABEL_WIDTH: u64 = 10;
+const FIBER_ID_WIDTH: u64 = 4;
+const STATE_WIDTH: u64 = 9;
+const KIND_WIDTH: u64 = 16;
+
+// `vesper --version`'s number, as `CARGO_PKG_VERSION` of vesper-tools.
+const VERSION: Str = "0.1.0";
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn push_number(inout m: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout m, value / DECIMAL_BASE);
+    }
+    m.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+// The number of characters of UTF-8 `text`.
+fn char_count(in text: Slice[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..text.len() {
+        let b = match text.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if (b & CONTINUATION_MASK) != CONTINUATION_BITS {
+            n = wrapping_add(n, 1);
+        }
+    }
+    n
+}
+
+// `{:<width$}`: `text` then spaces up to `width` characters.
+fn pad_text(inout m: ChunkSeq[u8], in text: Slice[u8], width: u64) {
+    m.extend(in text);
+    let mut n = char_count(in text);
+    loop {
+        if n >= width {
+            break;
+        }
+        m.push(SPACE);
+        n = wrapping_add(n, 1);
+    }
+}
+
+fn pad_number(inout m: ChunkSeq[u8], value: u64, width: u64) {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_number(inout digits, value);
+    pad_text(inout m, in digits.as_slice(), width);
+}
+
+// `{:?}` of an `Option<u64>`.
+fn put_optional(inout m: ChunkSeq[u8], present: bool, value: u64) {
+    if present {
+        put(inout m, "Some(");
+        push_number(inout m, value);
+        put(inout m, ")");
+    } else {
+        put(inout m, "None");
+    }
+}
+
+// ------------------------------------------------------------------- JSON
+
+fn write_effects(inout w: JsonOut, in snap: Snapshot, f: Fiber) {
+    begin_array(inout w);
+    let mut e = f.eff_start;
+    loop {
+        if e >= f.eff_end {
+            break;
+        }
+        let a = at(in snap.effs, e);
+        let b = at(in snap.effs, wrapping_add(e, 1));
+        item(inout w);
+        string_bytes(inout w, in snap.pool[a..b]);
+        e = wrapping_add(e, 2);
+    }
+    end_array(inout w);
+}
+
+fn write_optional(inout w: JsonOut, present: bool, value: u64) {
+    if present {
+        unsigned(inout w, value);
+    } else {
+        null(inout w);
+    }
+}
+
+// The report as pretty JSON with sorted keys, without the final line feed.
+pub fn report_json(in snap: Snapshot, in r: Report) -> ChunkSeq[u8] {
+    let mut w = json_out(true);
+    begin_object(inout w);
+    key(inout w, "deadlock_cycles");
+    begin_array(inout w);
+    let mut from: u64 = 0;
+    for c in 0..r.cycle_ends.len() {
+        item(inout w);
+        begin_array(inout w);
+        let to = at(in r.cycle_ends, c);
+        for i in from..to {
+            item(inout w);
+            unsigned(inout w, at(in r.cycles, i));
+        }
+        end_array(inout w);
+        from = to;
+    }
+    end_array(inout w);
+    key(inout w, "fibers");
+    begin_array(inout w);
+    for k in 0..r.order.len() {
+        let f = match snap.fibers.try_get(at(in r.order, k)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        item(inout w);
+        begin_object(inout w);
+        key(inout w, "effect_stack");
+        write_effects(inout w, in snap, f);
+        key(inout w, "fiber_id");
+        unsigned(inout w, f.fiber_id);
+        key(inout w, "idle_ns");
+        unsigned(inout w, f.idle_ns);
+        key(inout w, "live_linear_obligations");
+        unsigned(inout w, wrapping_sub(f.ob_end, f.ob_start));
+        key(inout w, "p95_wake_to_poll_ns");
+        unsigned(inout w, at(in r.p95_wake, k));
+        key(inout w, "run_ns");
+        unsigned(inout w, f.run_ns);
+        key(inout w, "run_percent_tenths");
+        unsigned(inout w, at(in r.run_percent_tenths, k));
+        key(inout w, "status");
+        string_bytes(inout w, in status_name(f.status).as_bytes());
+        key(inout w, "worker_core");
+        unsigned(inout w, f.worker_core);
+        end_object(inout w);
+    }
+    end_array(inout w);
+    key(inout w, "live_obligations");
+    begin_array(inout w);
+    for k in 0..r.live.len() {
+        let ob = match snap.obs.try_get(at(in r.live, k)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        item(inout w);
+        begin_object(inout w);
+        key(inout w, "kind");
+        string_bytes(inout w, in snap.pool[ob.kind_start..ob.kind_end]);
+        key(inout w, "obligation_id");
+        unsigned(inout w, ob.obligation_id);
+        key(inout w, "owner_fiber_id");
+        unsigned(inout w, at(in r.live_owner, k));
+        key(inout w, "parked");
+        boolean(inout w, ob.parked);
+        key(inout w, "waiting_on_fiber");
+        write_optional(inout w, ob.has_wait_fiber, ob.wait_fiber);
+        key(inout w, "waiting_on_obligation");
+        write_optional(inout w, ob.has_wait_obligation, ob.wait_obligation);
+        end_object(inout w);
+    }
+    end_array(inout w);
+    if r.observer_truncated {
+        key(inout w, "observer_truncated");
+        boolean(inout w, true);
+    }
+    key(inout w, "parked_fibers");
+    unsigned(inout w, r.parked_fibers);
+    key(inout w, "schema_version");
+    unsigned(inout w, 1);
+    key(inout w, "source");
+    string_bytes(inout w, in r.source.as_slice());
+    key(inout w, "total_fibers");
+    unsigned(inout w, r.total_fibers);
+    key(inout w, "total_idle_ns");
+    unsigned(inout w, r.total_idle_ns);
+    key(inout w, "total_live_obligations");
+    unsigned(inout w, r.live.len());
+    key(inout w, "total_run_ns");
+    unsigned(inout w, r.total_run_ns);
+    key(inout w, "wait_edges");
+    begin_array(inout w);
+    for e in 0..r.edge_from.len() {
+        item(inout w);
+        begin_object(inout w);
+        key(inout w, "from_fiber");
+        unsigned(inout w, at(in r.edge_from, e));
+        key(inout w, "reason");
+        let a = at(in r.edge_reason_start, e);
+        let b = at(in r.edge_reason_end, e);
+        string_bytes(inout w, in r.reasons[a..b]);
+        key(inout w, "to_fiber");
+        unsigned(inout w, at(in r.edge_to, e));
+        end_object(inout w);
+    }
+    end_array(inout w);
+    key(inout w, "wake_to_poll");
+    begin_object(inout w);
+    key(inout w, "buckets");
+    begin_array(inout w);
+    for i in 0..BUCKET_COUNT {
+        item(inout w);
+        begin_array(inout w);
+        item(inout w);
+        string_bytes(inout w, in bucket_label(i).as_bytes());
+        item(inout w);
+        unsigned(inout w, bucket_count(r.wake, i));
+        end_array(inout w);
+    }
+    end_array(inout w);
+    key(inout w, "max_ns");
+    unsigned(inout w, r.wake.max_ns);
+    key(inout w, "min_ns");
+    unsigned(inout w, r.wake.min_ns);
+    key(inout w, "p50_ns");
+    unsigned(inout w, r.wake.p50_ns);
+    key(inout w, "p95_ns");
+    unsigned(inout w, r.wake.p95_ns);
+    key(inout w, "samples");
+    unsigned(inout w, r.wake.samples);
+    end_object(inout w);
+    end_object(inout w);
+    w.bytes
+}
+
+// ------------------------------------------------------------------ human
+
+fn put_banner(inout m: ChunkSeq[u8]) {
+    put(inout m, "  \\\\    //   vesper ");
+    put(inout m, VERSION);
+    put(inout m, " (stage3-ddc)\n   \\\\  //    target: ");
+    put(inout m, arch_name());
+    put(inout m, "-");
+    put(inout m, os_name());
+    put(
+        inout m,
+        " (cranelift + lean4)\n    \\\\||/    modes: copy <= affine <= linear | 0 sorryAx\n     \\/\n"
+    );
+}
+
+fn max_bucket(l: Latency) -> u64 {
+    let mut best: u64 = 0;
+    for i in 0..BUCKET_COUNT {
+        let c = bucket_count(l, i);
+        if c > best {
+            best = c;
+        }
+    }
+    best
+}
+
+// The human report, line feeds included.
+pub fn report_human(in snap: Snapshot, in r: Report, no_banner: bool) -> ChunkSeq[u8] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !no_banner {
+        put_banner(inout m);
+    }
+    put(inout m, "pulse top [");
+    m.extend(in r.source.as_slice());
+    put(inout m, "] \u{2014} ");
+    push_number(inout m, r.total_fibers);
+    put(inout m, " fiber(s) (");
+    push_number(inout m, r.parked_fibers);
+    put(inout m, " parked), ");
+    push_number(inout m, r.live.len());
+    put(inout m, " live linear obligation(s)\n");
+    if r.observer_truncated {
+        put(inout m, "note: linear obligation trace truncated at observer capacity\n");
+    }
+    put(inout m, "wake-to-poll latency (");
+    push_number(inout m, r.wake.samples);
+    put(inout m, " samples): min=");
+    push_number(inout m, r.wake.min_ns);
+    put(inout m, "ns p50=");
+    push_number(inout m, r.wake.p50_ns);
+    put(inout m, "ns p95=");
+    push_number(inout m, r.wake.p95_ns);
+    put(inout m, "ns max=");
+    push_number(inout m, r.wake.max_ns);
+    put(inout m, "ns\n");
+    let widest = max_bucket(r.wake);
+    for i in 0..BUCKET_COUNT {
+        let count = bucket_count(r.wake, i);
+        let mut width: u64 = 0;
+        if widest != 0 {
+            let scaled = wrapping_mul(count, BAR_WIDTH);
+            width = scaled / widest;
+            if scaled % widest != 0 {
+                width = wrapping_add(width, 1);
+            }
+        }
+        let mut bar: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for _j in 0..width {
+            bar.push(HASH);
+        }
+        put(inout m, "  ");
+        pad_text(inout m, in bucket_label(i).as_bytes(), LABEL_WIDTH);
+        put(inout m, " | ");
+        pad_text(inout m, in bar.as_slice(), BAR_WIDTH);
+        put(inout m, " ");
+        push_number(inout m, count);
+        m.push(LINE_FEED);
+    }
+    put(inout m, "\nFibers:\n");
+    for k in 0..r.order.len() {
+        let f = match snap.fibers.try_get(at(in r.order, k)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        put(inout m, "  fiber ");
+        pad_number(inout m, f.fiber_id, FIBER_ID_WIDTH);
+        put(inout m, " core=");
+        push_number(inout m, f.worker_core);
+        put(inout m, " state=");
+        pad_text(inout m, in status_name(f.status).as_bytes(), STATE_WIDTH);
+        put(inout m, " run=");
+        push_number(inout m, f.run_ns);
+        put(inout m, "ns idle=");
+        push_number(inout m, f.idle_ns);
+        put(inout m, "ns (");
+        let tenths = at(in r.run_percent_tenths, k);
+        push_number(inout m, tenths / DECIMAL_BASE);
+        put(inout m, ".");
+        push_number(inout m, tenths % DECIMAL_BASE);
+        put(inout m, "% active) p95_wake=");
+        push_number(inout m, at(in r.p95_wake, k));
+        put(inout m, "ns obs=");
+        push_number(inout m, wrapping_sub(f.ob_end, f.ob_start));
+        put(inout m, " eff=[");
+        if f.eff_start == f.eff_end {
+            put(inout m, "-");
+        } else {
+            let mut e = f.eff_start;
+            loop {
+                if e >= f.eff_end {
+                    break;
+                }
+                if e != f.eff_start {
+                    put(inout m, " -> ");
+                }
+                let a = at(in snap.effs, e);
+                let b = at(in snap.effs, wrapping_add(e, 1));
+                m.extend(in snap.pool[a..b]);
+                e = wrapping_add(e, 2);
+            }
+        }
+        put(inout m, "]\n");
+    }
+    if r.live.len() != 0 {
+        put(inout m, "\nLive Linear Obligations:\n");
+        for k in 0..r.live.len() {
+            let ob = match snap.obs.try_get(at(in r.live, k)) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            put(inout m, "  ob ");
+            pad_number(inout m, ob.obligation_id, FIBER_ID_WIDTH);
+            put(inout m, " kind=");
+            pad_text(inout m, in snap.pool[ob.kind_start..ob.kind_end], KIND_WIDTH);
+            put(inout m, " owner=fiber ");
+            pad_number(inout m, at(in r.live_owner, k), FIBER_ID_WIDTH);
+            put(inout m, " parked=");
+            if ob.parked {
+                put(inout m, "true");
+            } else {
+                put(inout m, "false");
+            }
+            put(inout m, " wait_fiber=");
+            put_optional(inout m, ob.has_wait_fiber, ob.wait_fiber);
+            put(inout m, " wait_ob=");
+            put_optional(inout m, ob.has_wait_obligation, ob.wait_obligation);
+            m.push(LINE_FEED);
+        }
+    }
+    if r.cycle_ends.len() == 0 {
+        put(inout m, "\nWait-For Cycles: none\n");
+    } else {
+        put(inout m, "\nWait-For Cycles (");
+        push_number(inout m, r.cycle_ends.len());
+        put(inout m, " detected):\n");
+        let mut from: u64 = 0;
+        for c in 0..r.cycle_ends.len() {
+            put(inout m, "  DEADLOCK CYCLE: ");
+            let to = at(in r.cycle_ends, c);
+            for i in from..to {
+                if i != from {
+                    put(inout m, " -> ");
+                }
+                put(inout m, "fiber ");
+                push_number(inout m, at(in r.cycles, i));
+            }
+            m.push(LINE_FEED);
+            from = to;
+        }
+    }
+    m
+}

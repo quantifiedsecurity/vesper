@@ -1,0 +1,506 @@
+// @vesper/tool-facts: the compiler services of the tools written in Vesper
+// (crates/vesper-tools/src/compiler.rs). A tool that needs the checker, the
+// interface export or a run asks the shipped `vesper`: `vesper tool-facts
+// <kind> --source <file> --out <answer> [options]` writes one JSON document,
+// which `facts` reads back into a tree. The standard streams stay with the
+// tool, so a program the compiler runs prints where it did.
+//
+// The compiler is the `vesper` that started the tool (`VESPER_COMPILER`),
+// else one beside the tool, else one on `PATH`.
+use @vesper/loom-calculus::seed_json::{SKind, SNode, SEED_NONE, SeedDoc, SeedLimits, seed_parse};
+use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
+use @vesper-std/fs::{
+    IoError, canonicalize_path, error_text, is_file_path, process_id, read_path, remove_file
+};
+use @vesper-std/process::{ExitStatus, arg_bytes, command_path, release, spawn, success, wait};
+use @vesper/tool-kit::{Arguments, argument, argument_count, byte_at, push_decimal, same};
+
+// The variable `vesper <tool>` sets to its own path.
+const COMPILER_VARIABLE: Str = "VESPER_COMPILER";
+// The hidden compiler command that answers the tools, and its options.
+const FACTS_COMMAND: Str = "tool-facts";
+const SOURCE_OPTION: Str = "--source";
+const OUT_OPTION: Str = "--out";
+// The schema of the answer (`SCHEMA` in src/tool_facts.rs of the root
+// package) and the field an answer carries when the service itself failed.
+const FACTS_SCHEMA: Str = "vesper.tool-facts/1";
+const SCHEMA_FIELD: Str = "schema";
+const ERROR_FIELD: Str = "error";
+const COMPILER_NAME: Str = "vesper";
+const WINDOWS_SUFFIX: Str = ".exe";
+const NOT_FOUND: Str = "this tool asks the vesper compiler, which was not found: set VESPER_COMPILER, or install vesper beside the tool or on PATH";
+const ANSWER_PREFIX: Str = "vesper-tool-facts-";
+const ANSWER_SUFFIX: Str = ".json";
+const DEFAULT_TEMP_DIRECTORY: Str = "/tmp";
+const TEMP_VARIABLE: Str = "TMPDIR";
+const WINDOWS_TEMP_VARIABLE: Str = "TEMP";
+const PATH_VARIABLE: Str = "PATH";
+const PARENT_DIRECTORY: Str = "..";
+const UP_TO_BIN: Str = "../../../bin";
+const EXIT_STATUS_TEXT: Str = "exit status: ";
+const SIGNAL_TEXT: Str = "signal: ";
+const FAILED_TEXT: Str = " failed (";
+const INVALID_ANSWER: Str = ": invalid answer: ";
+const OTHER_SCHEMA: Str = ": the compiler answered another schema; use a matching vesper";
+
+const SLASH: u8 = 47;
+const COLON: u8 = 58;
+const SEMICOLON: u8 = 59;
+const SPACE: u8 = 32;
+const CLOSE_PAREN: u8 = 41;
+const DASH: u8 = 45;
+
+// The bounds the answer is read under (serde_json's recursion limit and a
+// generous size).
+const ANSWER_DEPTH: u64 = 128;
+const ANSWER_NODES: u64 = 67108864;
+const ANSWER_STRING: u64 = 1073741824;
+
+pub fn limits() -> SeedLimits {
+    SeedLimits { max_depth: ANSWER_DEPTH, max_nodes: ANSWER_NODES, max_string: ANSWER_STRING }
+}
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+// ---------------------------------------------------------- the answer tree
+
+pub fn node(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+fn key_is(in doc: SeedDoc, key: SNode, in want: Str) -> bool {
+    let w = want.as_bytes();
+    if wrapping_sub(key.b, key.a) != w.len() {
+        return false;
+    }
+    for i in 0..w.len() {
+        if byte_at(in doc.st.as_slice(), wrapping_add(key.a, i)) != byte_at(in w, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The value node of member `name` of object node `obj`, or `SEED_NONE`.
+pub fn member(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
+    let n = node(in doc, obj);
+    if n.kind != SKind::Object {
+        return SEED_NONE;
+    }
+    let mut c = n.first;
+    loop {
+        if c == SEED_NONE {
+            return SEED_NONE;
+        }
+        let key = node(in doc, c);
+        if key_is(in doc, key, name) {
+            return key.next;
+        }
+        c = node(in doc, key.next).next;
+    }
+}
+
+// The unsigned number of node `i` (`Value::as_u64`): none for a negative or
+// a float.
+pub fn as_u64(in doc: SeedDoc, i: u64) -> Option[u64] {
+    if i == SEED_NONE {
+        return Option::None;
+    }
+    let n = node(in doc, i);
+    if n.kind == SKind::Unsigned {
+        return Option::Some(n.a);
+    }
+    Option::None
+}
+
+// The bool of node `i`.
+pub fn as_bool(in doc: SeedDoc, i: u64) -> Option[bool] {
+    if i == SEED_NONE {
+        return Option::None;
+    }
+    let n = node(in doc, i);
+    if n.kind == SKind::True {
+        return Option::Some(true);
+    }
+    if n.kind == SKind::False {
+        return Option::Some(false);
+    }
+    Option::None
+}
+
+// The decoded text of node `i`, a copy, if it is a string.
+pub fn as_text(in doc: SeedDoc, i: u64) -> Option[ChunkSeq[u8]] {
+    if i == SEED_NONE {
+        return Option::None;
+    }
+    let n = node(in doc, i);
+    if n.kind != SKind::Text {
+        return Option::None;
+    }
+    Option::Some(copy_of(in doc.st[n.a..n.b]))
+}
+
+// The first child of an array node, or `SEED_NONE`; the next sibling is
+// `node(i).next`.
+pub fn first_element(in doc: SeedDoc, i: u64) -> u64 {
+    if i == SEED_NONE {
+        return SEED_NONE;
+    }
+    let n = node(in doc, i);
+    if n.kind != SKind::Array {
+        return SEED_NONE;
+    }
+    n.first
+}
+
+// How many elements an array node has (0 for anything else).
+pub fn element_count(in doc: SeedDoc, i: u64) -> u64 {
+    if i == SEED_NONE {
+        return 0;
+    }
+    let n = node(in doc, i);
+    if n.kind != SKind::Array {
+        return 0;
+    }
+    n.a
+}
+
+pub fn is_array(in doc: SeedDoc, i: u64) -> bool {
+    if i == SEED_NONE {
+        return false;
+    }
+    node(in doc, i).kind == SKind::Array
+}
+
+// ---------------------------------------------------------- the compiler
+
+fn windows() -> bool {
+    os() == os_windows()
+}
+
+fn compiler_file_name() -> ChunkSeq[u8] {
+    let mut name = copy_of(in COMPILER_NAME.as_bytes());
+    if windows() {
+        put(inout name, in WINDOWS_SUFFIX);
+    }
+    name
+}
+
+fn join(in dir: Slice[u8], in leaf: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = copy_of(in dir);
+    if path.len() != 0 {
+        path.push(SLASH);
+    }
+    path.extend(in leaf);
+    path
+}
+
+// The directory part of `path` (without the slash), empty when it has none.
+fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut at = path.len();
+    loop {
+        if at == 0 {
+            return ChunkSeq::new[u8]();
+        }
+        if byte_at(in path, wrapping_sub(at, 1)) == SLASH {
+            let mut cut = wrapping_sub(at, 1);
+            if cut == 0 {
+                cut = 1;
+            }
+            return copy_of(in path[0..cut]);
+        }
+        at = wrapping_sub(at, 1);
+    }
+}
+
+fn exe_path() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn canonical(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+// The first of `dir/vesper`, `dir/../vesper` and `dir/../../../bin/vesper`
+// that is a file.
+fn beside(
+    in dir: Slice[u8],
+    in name: Slice[u8],
+    inout found: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let first = join(in dir, in name);
+    if is_file_path(in first.as_slice()) {
+        found = first;
+        return true;
+    }
+    let up = join(in dir, in PARENT_DIRECTORY.as_bytes());
+    let second = join(in up.as_slice(), in name);
+    if is_file_path(in second.as_slice()) {
+        found = second;
+        return true;
+    }
+    let bin = join(in dir, in UP_TO_BIN.as_bytes());
+    let third = join(in bin.as_slice(), in name);
+    if is_file_path(in third.as_slice()) {
+        found = third;
+        return true;
+    }
+    false
+}
+
+// Where the compiler is: `VESPER_COMPILER`, beside this tool, or on `PATH`.
+pub fn locate(inout found: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match var_bytes(COMPILER_VARIABLE) {
+        Option::Some(path) => {
+            if path.len() != 0 {
+                found = path;
+                return true;
+            }
+        },
+        Option::None => (),
+    }
+    let name = compiler_file_name();
+    match exe_path() {
+        Option::Some(exe) => {
+            let dir = parent_of(in exe.as_slice());
+            if beside(in dir.as_slice(), in name.as_slice(), inout found) {
+                return true;
+            }
+            match canonical(in exe.as_slice()) {
+                Option::Some(real) => {
+                    let real_dir = parent_of(in real.as_slice());
+                    if !same(in real_dir.as_slice(), in dir.as_slice())
+                        && beside(in real_dir.as_slice(), in name.as_slice(), inout found)
+                    {
+                        return true;
+                    }
+                },
+                Option::None => (),
+            }
+        },
+        Option::None => (),
+    }
+    match var_bytes(PATH_VARIABLE) {
+        Option::Some(path) => {
+            let separator = if windows() { SEMICOLON } else { COLON };
+            let mut start: u64 = 0;
+            let mut at: u64 = 0;
+            loop {
+                if at >= path.len() || byte_at(in path.as_slice(), at) == separator {
+                    let candidate = join(in path[start..at], in name.as_slice());
+                    if is_file_path(in candidate.as_slice()) {
+                        found = candidate;
+                        return true;
+                    }
+                    if at >= path.len() {
+                        break;
+                    }
+                    start = wrapping_add(at, 1);
+                }
+                at = wrapping_add(at, 1);
+            }
+        },
+        Option::None => (),
+    }
+    false
+}
+
+// `ExitStatus`'s Display.
+fn put_status(inout m: ChunkSeq[u8], s: ExitStatus) {
+    if s.exited {
+        put(inout m, in EXIT_STATUS_TEXT);
+        if s.code < 0 {
+            m.push(DASH);
+            push_decimal(inout m, wrapping_sub(0, wrapping_u64(s.code)));
+        } else {
+            push_decimal(inout m, wrapping_u64(s.code));
+        }
+    } else {
+        put(inout m, in SIGNAL_TEXT);
+        push_decimal(inout m, widen_u64(s.signal));
+    }
+}
+
+fn temp_directory() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let variable = if windows() {
+        WINDOWS_TEMP_VARIABLE
+    } else {
+        TEMP_VARIABLE
+    };
+    match var_bytes(variable) {
+        Option::Some(dir) => dir,
+        Option::None => copy_of(in DEFAULT_TEMP_DIRECTORY.as_bytes()),
+    }
+}
+
+fn answer_path(number: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let dir = temp_directory();
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout name, in ANSWER_PREFIX);
+    push_decimal(inout name, widen_u64(process_id()));
+    name.push(DASH);
+    push_decimal(inout name, number);
+    put(inout name, in ANSWER_SUFFIX);
+    join(in dir.as_slice(), in name.as_slice())
+}
+
+// `prefix: <io error>` in `message`.
+fn io_failure(in prefix: Slice[u8], e: IoError, inout message: ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    message.clear();
+    message.extend(in prefix);
+    message.push(COLON);
+    message.push(SPACE);
+    let detail = error_text(e);
+    message.extend(in detail.as_slice());
+}
+
+fn read_answer(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        data = read_path(in path);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn remove_answer(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        match String::from_utf8(in path) {
+            Option::Some(p) => remove_file(in p.as_str()),
+            Option::None => (),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Run the compiler's `tool-facts <kind>` on the source file `source` with
+// the extra `options` (each an argument of `options`), and read its answer.
+// An answer whose service failed, or any failure to ask, is `None` with the
+// message the Rust tool printed.
+pub fn facts(
+    in kind: Str,
+    in source: Slice[u8],
+    in options: Arguments,
+    number: u64,
+    inout message: ChunkSeq[u8]
+) -> Option[SeedDoc] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut compiler: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !locate(inout compiler) {
+        message.clear();
+        put(inout message, in NOT_FOUND);
+        return Option::None;
+    }
+    let answer = answer_path(number);
+    let mut c = command_path(in compiler.as_slice());
+    arg_bytes(inout c, in FACTS_COMMAND.as_bytes());
+    arg_bytes(inout c, in kind.as_bytes());
+    arg_bytes(inout c, in SOURCE_OPTION.as_bytes());
+    arg_bytes(inout c, in source);
+    arg_bytes(inout c, in OUT_OPTION.as_bytes());
+    arg_bytes(inout c, in answer.as_slice());
+    for i in 0..argument_count(in options) {
+        let a = argument(in options, i);
+        arg_bytes(inout c, in a.as_slice());
+    }
+    let mut child = match spawn(sink c) {
+        Result::Ok(ch) => ch,
+        Result::Err(e) => {
+            io_failure(in compiler.as_slice(), e, inout message);
+            return Option::None;
+        },
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    let status = match waited {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            io_failure(in compiler.as_slice(), e, inout message);
+            remove_answer(in answer.as_slice());
+            return Option::None;
+        },
+    };
+    if !success(status) {
+        message.clear();
+        message.extend(in compiler.as_slice());
+        message.push(SPACE);
+        put(inout message, in FACTS_COMMAND);
+        message.push(SPACE);
+        put(inout message, in kind);
+        put(inout message, in FAILED_TEXT);
+        put_status(inout message, status);
+        message.push(CLOSE_PAREN);
+        remove_answer(in answer.as_slice());
+        return Option::None;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_answer(in answer.as_slice(), inout bytes) {
+        Option::Some(e) => {
+            io_failure(in answer.as_slice(), e, inout message);
+            remove_answer(in answer.as_slice());
+            return Option::None;
+        },
+        Option::None => (),
+    }
+    remove_answer(in answer.as_slice());
+    let doc = seed_parse(in bytes.as_slice(), limits());
+    if !doc.ok {
+        message.clear();
+        put(inout message, in FACTS_COMMAND);
+        message.push(SPACE);
+        put(inout message, in kind);
+        put(inout message, in INVALID_ANSWER);
+        message.extend(in doc.msg.as_slice());
+        return Option::None;
+    }
+    let schema = member(in doc, 0, SCHEMA_FIELD);
+    let mut matches = false;
+    match as_text(in doc, schema) {
+        Option::Some(text) => {
+            matches = same(in text.as_slice(), in FACTS_SCHEMA.as_bytes());
+        },
+        Option::None => (),
+    }
+    if !matches {
+        message.clear();
+        put(inout message, in FACTS_COMMAND);
+        message.push(SPACE);
+        put(inout message, in kind);
+        put(inout message, in OTHER_SCHEMA);
+        return Option::None;
+    }
+    let error = member(in doc, 0, ERROR_FIELD);
+    if error != SEED_NONE {
+        message.clear();
+        match as_text(in doc, error) {
+            Option::Some(text) => message.extend(in text.as_slice()),
+            Option::None => (),
+        }
+        return Option::None;
+    }
+    Option::Some(doc)
+}

@@ -1,0 +1,761 @@
+// `vesper-top [--trace F | --chrono F --key K | SOURCE.ves] [options]`: the
+// Pulse fiber telemetry inspector of §14.6 (crates/vesper-tools/src/top.rs).
+// A trace is read by @vesper/serde-typed, a Chrono bundle by @vesper/chrono
+// and a module is run by the shipped compiler's `tool-facts top`
+// (@vesper/tool-facts). Every line and error text is what the Rust tool prints.
+use @vesper/chrono::replay::ReplaySession;
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind};
+use @vesper/tool-chrono::{io_message, is_utf8, open_chrono, parse_key, read_file};
+use @vesper/tool-facts::{
+    as_text, as_u64, element_count, facts, first_element, is_array, member, node
+};
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{IoError, error_text, read_path_limit};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, atomic_write,
+    byte_at, print, push_decimal, report_error, same, starts_with_byte
+};
+use self::analysis::{analyze, stable_order};
+use self::chrono::chrono_snapshot;
+use self::render::{report_human, report_json};
+use self::snapshot::{
+    Fiber, Obligation, STATUS_COMPLETED, Snapshot, at, read_snapshot, snapshot_new, write_snapshot
+};
+
+const HELP: Str = "Usage:\n  vesper top --trace <pulse-trace.json> [options]\n  vesper top --chrono <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n  vesper top <SOURCE.ves> [--entry <fn>] [--fuel <steps>] [options]\n\nInspect live/recorded Pulse fiber run/idle histograms, wake-to-poll latency,\nactive lexical effect stacks, live Mode::Linear obligations, and wait-for cycles.\n\nOptions:\n  --trace <path>       Read TelemetryPulse JSON trace (also VESPER_PULSE_TRACE_PATH)\n  --chrono <path>      Authenticate and summarize a Chrono .vchrono bundle\n  --key <hex>          32-byte bundle key as 64 hex digits (for --chrono)\n  --key-file <path>    File holding bundle key (32 raw bytes or 64 hex digits)\n  --entry <name>       Entry function when running a .ves module (default: main)\n  --fuel <steps>       Evaluation fuel limit for .ves module execution\n  --write-trace <path> Atomically write captured TelemetryPulse snapshot JSON\n  --fail-on-cycle      Exit non-zero when a wait-for deadlock cycle is detected\n  --no-banner          Omit the Appendix B.4 header banner in human output\n  --json               Emit structured machine-readable JSON telemetry\n  -h, --help           Show this help text\n";
+const MAX_TRACE_BYTES: u64 = 16777216;
+const MAX_SOURCE_BYTES: u64 = 4194304;
+const DEFAULT_ENTRY: Str = "main";
+const DEFAULT_FUEL: u64 = 10000000;
+const TRACE_ENV: Str = "VESPER_PULSE_TRACE_PATH";
+const TOP_FACTS: Str = "top";
+const ENTRY_OPTION: Str = "--entry";
+const FUEL_OPTION: Str = "--fuel";
+const SUPPORTED_SCHEMA: u64 = 1;
+const DEFAULT_OBLIGATION_KIND: Str = "LinearResource";
+const MODULE_SOURCE_PREFIX: Str = "vesper:";
+const MODULE_FIBER_ID: u64 = 1;
+const MODULE_WAKE_CAP_NS: u64 = 1000;
+const LOCAL_FACTS_NUMBER: u64 = 0;
+const PERCENT_SCALE: u64 = 10;
+
+const FLAG_HELP_LONG: Str = "--help";
+const FLAG_HELP_SHORT: Str = "-h";
+const FLAG_TRACE: Str = "--trace";
+const FLAG_CHRONO: Str = "--chrono";
+const FLAG_KEY: Str = "--key";
+const FLAG_KEY_FILE: Str = "--key-file";
+const FLAG_WRITE_TRACE: Str = "--write-trace";
+const FLAG_FAIL_ON_CYCLE: Str = "--fail-on-cycle";
+const FLAG_NO_BANNER: Str = "--no-banner";
+const FLAG_JSON: Str = "--json";
+const OPTION_START: u8 = 45;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const QUOTE: u8 = 39;
+const LINE_FEED: u8 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const PLUS: u8 = 43;
+const DECIMAL_RADIX: u64 = 10;
+const U64_LAST_DIGIT_LIMIT: u64 = 1844674407370955161;
+const MIN_TWO_BYTE: u8 = 194;
+const MAX_TWO_BYTE: u8 = 223;
+const THREE_BYTE_LOW: u8 = 224;
+const THREE_BYTE_HIGH: u8 = 239;
+const OVERLONG_THREE: u8 = 224;
+const SURROGATE_LEAD: u8 = 237;
+const FOUR_BYTE_LOW: u8 = 240;
+const FOUR_BYTE_HIGH: u8 = 244;
+const CONTINUATION_LOW: u8 = 128;
+const CONTINUATION_HIGH: u8 = 191;
+const SURROGATE_SECOND_HIGH: u8 = 159;
+const THREE_SECOND_LOW: u8 = 160;
+const FOUR_SECOND_LOW: u8 = 144;
+const FOUR_SECOND_HIGH_LAST: u8 = 143;
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+fn is_flag(in a: Slice[u8], flag: Str) -> bool {
+    same(in a, in flag.as_bytes())
+}
+
+// `str::parse::<u64>`: an optional `+` and decimal digits.
+fn parse_decimal(in text: Slice[u8], inout value: u64) -> bool {
+    let mut start: u64 = 0;
+    if text.len() != 0 && byte_at(in text, 0) == PLUS {
+        start = 1;
+    }
+    if start >= text.len() {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    for i in start..text.len() {
+        let c = byte_at(in text, i);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return false;
+        }
+        if acc > U64_LAST_DIGIT_LIMIT {
+            return false;
+        }
+        let scaled = wrapping_mul(acc, DECIMAL_RADIX);
+        let next = wrapping_add(scaled, widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        if next < scaled {
+            return false;
+        }
+        acc = next;
+    }
+    value = acc;
+    true
+}
+
+// The `Utf8Error` text of `String::from_utf8` for invalid `text`, or false
+// when it is valid.
+fn utf8_error(in text: Slice[u8], inout message: ChunkSeq[u8]) -> bool {
+    let n = text.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            return false;
+        }
+        let first = byte_at(in text, i);
+        if first < CONTINUATION_LOW {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut need: u64 = 0;
+        let mut low = CONTINUATION_LOW;
+        let mut high = CONTINUATION_HIGH;
+        if first >= MIN_TWO_BYTE && first <= MAX_TWO_BYTE {
+            need = 1;
+        } else if first >= THREE_BYTE_LOW && first <= THREE_BYTE_HIGH {
+            need = 2;
+            if first == OVERLONG_THREE {
+                low = THREE_SECOND_LOW;
+            }
+            if first == SURROGATE_LEAD {
+                high = SURROGATE_SECOND_HIGH;
+            }
+        } else if first >= FOUR_BYTE_LOW && first <= FOUR_BYTE_HIGH {
+            need = 3;
+            if first == FOUR_BYTE_LOW {
+                low = FOUR_SECOND_LOW;
+            }
+            if first == FOUR_BYTE_HIGH {
+                high = FOUR_SECOND_HIGH_LAST;
+            }
+        }
+        if need == 0 {
+            put(inout message, "invalid utf-8 sequence of 1 bytes from index ");
+            push_decimal(inout message, i);
+            return true;
+        }
+        for k in 1..wrapping_add(need, 1) {
+            let at_k = wrapping_add(i, k);
+            if at_k >= n {
+                put(inout message, "incomplete utf-8 byte sequence from index ");
+                push_decimal(inout message, i);
+                return true;
+            }
+            let b = byte_at(in text, at_k);
+            let lo = if k == 1 { low } else { CONTINUATION_LOW };
+            let hi = if k == 1 { high } else { CONTINUATION_HIGH };
+            if b < lo || b > hi {
+                put(inout message, "invalid utf-8 sequence of ");
+                push_decimal(inout message, k);
+                put(inout message, " bytes from index ");
+                push_decimal(inout message, i);
+                return true;
+            }
+        }
+        i = wrapping_add(i, wrapping_add(need, 1));
+    }
+}
+
+// `<path>: <error>`.
+fn path_error(in path: Slice[u8], in text: Slice[u8], inout error: ChunkSeq[u8]) {
+    error.extend(in path);
+    error.push(COLON);
+    error.push(SPACE);
+    error.extend(in text);
+}
+
+// The first `limit + 1` bytes of the file (`File::take`), or the error.
+fn read_limited(
+    in path: Slice[u8],
+    limit: u64,
+    inout data: ChunkSeq[u8]
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path, wrapping_add(limit, 1));
+        data.extend(in bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `read_bounded`: the file's bytes, or the error text.
+fn read_bounded(
+    in path: Slice[u8],
+    max: u64,
+    inout data: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_limited(in path, max, inout data) {
+        Option::Some(e) => {
+            io_message(in path, e, inout error);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn pool_push(inout snap: Snapshot, in text: Slice[u8]) -> (u64, u64) {
+    let start = snap.pool.len();
+    snap.pool.extend(in text);
+    (start, snap.pool.len())
+}
+
+// `run_module_snapshot`: run the module through the compiler's `tool-facts`.
+fn module_snapshot(
+    in path: Slice[u8],
+    in entry: Slice[u8],
+    fuel: u64,
+    inout snap: Snapshot,
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_bounded(in path, MAX_SOURCE_BYTES, inout source, inout error) {
+        return false;
+    }
+    if source.len() > MAX_SOURCE_BYTES {
+        let mut limit: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout limit, " byte limit");
+        error.extend(in path);
+        put(inout error, ": file exceeds ");
+        push_decimal(inout error, MAX_SOURCE_BYTES);
+        error.extend(in limit.as_slice());
+        return false;
+    }
+    let mut utf8_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if utf8_error(in source.as_slice(), inout utf8_text) {
+        path_error(in path, in utf8_text.as_slice(), inout error);
+        return false;
+    }
+    let mut options = Arguments { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
+    options.bytes.extend(in ENTRY_OPTION.as_bytes());
+    options.ends.push(options.bytes.len());
+    options.bytes.extend(in entry);
+    options.ends.push(options.bytes.len());
+    options.bytes.extend(in FUEL_OPTION.as_bytes());
+    options.ends.push(options.bytes.len());
+    push_decimal(inout options.bytes, fuel);
+    options.ends.push(options.bytes.len());
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let answer = facts(in TOP_FACTS, in path, in options, LOCAL_FACTS_NUMBER, inout message);
+    let doc = match answer {
+        Option::Some(d) => d,
+        Option::None => {
+            error.extend(in message.as_slice());
+            return false;
+        },
+    };
+    let syntax = member(in doc, 0, "syntax_errors");
+    match as_u64(in doc, syntax) {
+        Option::Some(count) => {
+            path_error(in path, in "".as_bytes(), inout error);
+            push_decimal(inout error, count);
+            put(inout error, " syntax error(s)");
+            return false;
+        },
+        Option::None => (),
+    }
+    let semantic = member(in doc, 0, "semantic_errors");
+    match as_u64(in doc, semantic) {
+        Option::Some(count) => {
+            path_error(in path, in "".as_bytes(), inout error);
+            push_decimal(inout error, count);
+            put(inout error, " semantic error(s)");
+            return false;
+        },
+        Option::None => (),
+    }
+    let elapsed_node = member(in doc, 0, "elapsed_ns");
+    if elapsed_node == SEED_NONE {
+        put(inout error, "top facts: missing 'elapsed_ns'");
+        return false;
+    }
+    let elapsed = match as_u64(in doc, elapsed_node) {
+        Option::Some(v) => v,
+        Option::None => {
+            put(inout error, "top facts: elapsed_ns is not a count");
+            return false;
+        },
+    };
+    let stack = member(in doc, 0, "effect_stack");
+    if stack == SEED_NONE {
+        put(inout error, "top facts: missing 'effect_stack'");
+        return false;
+    }
+    let truncated_node = member(in doc, 0, "observer_truncated");
+    if truncated_node == SEED_NONE {
+        put(inout error, "top facts: missing 'observer_truncated'");
+        return false;
+    }
+    let obligations = member(in doc, 0, "obligations");
+    if obligations == SEED_NONE {
+        put(inout error, "top facts: missing 'obligations'");
+        return false;
+    }
+    if !is_array(in doc, obligations) {
+        put(inout error, "top facts: obligations is not a list");
+        return false;
+    }
+    snap.source.extend(in MODULE_SOURCE_PREFIX.as_bytes());
+    snap.source.extend(in path);
+    snap.source.push(35);
+    snap.source.extend(in entry);
+    let mut truncated = false;
+    if node(in doc, truncated_node).kind == SKind::True {
+        truncated = true;
+    }
+    snap.observer_truncated = truncated;
+    let mut fiber = Fiber {
+        fiber_id: MODULE_FIBER_ID,
+        worker_core: 0,
+        status: STATUS_COMPLETED,
+        run_ns: if elapsed > 1 { elapsed } else { 1 },
+        idle_ns: 0,
+        wake_start: 0,
+        wake_end: 1,
+        eff_start: 0,
+        eff_end: 0,
+        ob_start: 0,
+        ob_end: 0,
+        has_wait: false,
+        wait_fiber: 0
+    };
+    snap.wakes.push(
+        if elapsed < MODULE_WAKE_CAP_NS {
+            elapsed
+        } else {
+            MODULE_WAKE_CAP_NS
+        }
+    );
+    // The effect stack, an array of strings.
+    let mut e = first_element(in doc, stack);
+    loop {
+        if e == SEED_NONE {
+            break;
+        }
+        match as_text(in doc, e) {
+            Option::Some(text) => {
+                let (a, b) = pool_push(inout snap, in text.as_slice());
+                snap.effs.push(a);
+                snap.effs.push(b);
+            },
+            Option::None => {
+                put(inout error, "invalid type: expected a string");
+                return false;
+            },
+        }
+        e = node(in doc, e).next;
+    }
+    fiber.eff_end = snap.effs.len();
+    // The obligations, ordered by id.
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut o = first_element(in doc, obligations);
+    loop {
+        if o == SEED_NONE {
+            break;
+        }
+        let serial = match as_u64(in doc, member(in doc, o, "serial")) {
+            Option::Some(v) => v,
+            Option::None => {
+                put(inout error, "top facts: an obligation has no serial");
+                return false;
+            },
+        };
+        let id = if serial == 18446744073709551615 {
+            serial
+        } else {
+            wrapping_add(serial, 1)
+        };
+        let kind_start = snap.pool.len();
+        match as_text(in doc, member(in doc, o, "kind")) {
+            Option::Some(text) => snap.pool.extend(in text.as_slice()),
+            Option::None => snap.pool.extend(in DEFAULT_OBLIGATION_KIND.as_bytes()),
+        }
+        ids.push(id);
+        kinds.push(kind_start);
+        kinds.push(snap.pool.len());
+        o = node(in doc, o).next;
+    }
+    let order = stable_order(in ids);
+    fiber.ob_start = 0;
+    for k in 0..order.len() {
+        let p = at(in order, k);
+        snap.obs.push(Obligation {
+            obligation_id: at(in ids, p),
+            kind_start: at(in kinds, wrapping_mul(p, 2)),
+            kind_end: at(in kinds, wrapping_add(wrapping_mul(p, 2), 1)),
+            parked: false,
+            has_wait_fiber: false,
+            wait_fiber: 0,
+            has_wait_obligation: false,
+            wait_obligation: 0
+        });
+    }
+    fiber.ob_end = snap.obs.len();
+    snap.fibers.push(fiber);
+    true
+}
+
+// What the arguments ask for.
+struct Options {
+    trace: ChunkSeq[u8],
+    has_trace: bool,
+    chrono: ChunkSeq[u8],
+    has_chrono: bool,
+    key: ChunkSeq[u8],
+    has_key: bool,
+    entry: ChunkSeq[u8],
+    fuel: u64,
+    write_trace: ChunkSeq[u8],
+    has_write_trace: bool,
+    fail_on_cycle: bool,
+    no_banner: bool,
+    json: bool,
+    module: ChunkSeq[u8],
+    has_module: bool
+}
+
+enum Parsed {
+    Help,
+    Failed,
+    Go,
+}
+
+fn requires(inout error: ChunkSeq[u8], in flag: Str, in what: Str) {
+    put(inout error, flag);
+    put(inout error, " requires ");
+    put(inout error, what);
+}
+
+fn parse_options(
+    in args: Arguments,
+    inout o: Options,
+    inout error: ChunkSeq[u8]
+) -> Parsed eff [Ffi[StdFs]] {
+    let count = argument_count(in args);
+    let mut i: u64 = 0;
+    while i < count {
+        let arg = argument(in args, i);
+        let a = arg.as_slice();
+        i = wrapping_add(i, 1);
+        if is_flag(in a, FLAG_HELP_SHORT) || is_flag(in a, FLAG_HELP_LONG) {
+            return Parsed::Help;
+        }
+        let takes_value = is_flag(in a, FLAG_TRACE)
+            || is_flag(in a, FLAG_CHRONO)
+            || is_flag(in a, FLAG_KEY)
+            || is_flag(in a, FLAG_KEY_FILE)
+            || is_flag(in a, ENTRY_OPTION)
+            || is_flag(in a, FUEL_OPTION)
+            || is_flag(in a, FLAG_WRITE_TRACE);
+        if takes_value {
+            let is_trace = is_flag(in a, FLAG_TRACE);
+            let is_chrono = is_flag(in a, FLAG_CHRONO);
+            if is_trace && o.has_trace {
+                put(inout error, "--trace may only be specified once");
+                return Parsed::Failed;
+            }
+            if is_chrono && o.has_chrono {
+                put(inout error, "--chrono may only be specified once");
+                return Parsed::Failed;
+            }
+            if i >= count {
+                if is_trace
+                    || is_chrono
+                    || is_flag(in a, FLAG_KEY_FILE)
+                    || is_flag(in a, FLAG_WRITE_TRACE)
+                {
+                    requires(inout error, in str_of(in a), "a path");
+                } else if is_flag(in a, FLAG_KEY) {
+                    requires(inout error, in str_of(in a), "64 hex digits");
+                } else if is_flag(in a, ENTRY_OPTION) {
+                    requires(inout error, in str_of(in a), "a function name");
+                } else {
+                    requires(inout error, in str_of(in a), "an integer");
+                }
+                return Parsed::Failed;
+            }
+            let value = argument(in args, i);
+            i = wrapping_add(i, 1);
+            if is_trace {
+                o.trace = value;
+                o.has_trace = true;
+            } else if is_chrono {
+                o.chrono = value;
+                o.has_chrono = true;
+            } else if is_flag(in a, FLAG_KEY) {
+                let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if !parse_key(in value.as_slice(), inout key) {
+                    put(inout error, "bundle key must be 64 hex digits (32 bytes)");
+                    return Parsed::Failed;
+                }
+                o.key = key;
+                o.has_key = true;
+            } else if is_flag(in a, FLAG_KEY_FILE) {
+                let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                match read_file(in value.as_slice(), inout data) {
+                    Option::Some(e) => {
+                        io_message(in value.as_slice(), e, inout error);
+                        return Parsed::Failed;
+                    },
+                    Option::None => (),
+                }
+                let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if data.len() == KEY_BYTES {
+                    key.extend(in data.as_slice());
+                } else if !parse_key(in data.as_slice(), inout key) {
+                    put(inout error, "bundle key must be 64 hex digits (32 bytes)");
+                    return Parsed::Failed;
+                }
+                o.key = key;
+                o.has_key = true;
+            } else if is_flag(in a, ENTRY_OPTION) {
+                o.entry = value;
+            } else if is_flag(in a, FUEL_OPTION) {
+                let mut fuel: u64 = 0;
+                if !parse_decimal(in value.as_slice(), inout fuel) {
+                    put(inout error, "invalid --fuel value");
+                    return Parsed::Failed;
+                }
+                o.fuel = fuel;
+            } else {
+                o.write_trace = value;
+                o.has_write_trace = true;
+            }
+        } else if is_flag(in a, FLAG_FAIL_ON_CYCLE) {
+            o.fail_on_cycle = true;
+        } else if is_flag(in a, FLAG_NO_BANNER) {
+            o.no_banner = true;
+        } else if is_flag(in a, FLAG_JSON) {
+            o.json = true;
+        } else if starts_with_byte(in a, OPTION_START) {
+            put(inout error, "unknown top option '");
+            error.extend(in a);
+            error.push(QUOTE);
+            return Parsed::Failed;
+        } else {
+            if o.has_module {
+                put(inout error, "top accepts at most one .ves source path");
+                return Parsed::Failed;
+            }
+            o.module = copy_of(in a);
+            o.has_module = true;
+        }
+    }
+    Parsed::Go
+}
+
+const KEY_BYTES: u64 = 32;
+const NO_INPUT: Str = "top requires exactly one input source: --trace, --chrono, or <SOURCE.ves>; see top --help";
+
+// The flag spelled by `a`, as a constant (for the messages).
+fn str_of(in a: Slice[u8]) -> Str {
+    if is_flag(in a, FLAG_TRACE) {
+        FLAG_TRACE
+    } else if is_flag(in a, FLAG_CHRONO) {
+        FLAG_CHRONO
+    } else if is_flag(in a, FLAG_KEY) {
+        FLAG_KEY
+    } else if is_flag(in a, FLAG_KEY_FILE) {
+        FLAG_KEY_FILE
+    } else if is_flag(in a, ENTRY_OPTION) {
+        ENTRY_OPTION
+    } else if is_flag(in a, FUEL_OPTION) {
+        FUEL_OPTION
+    } else {
+        FLAG_WRITE_TRACE
+    }
+}
+
+fn run(
+    in args: Arguments,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut o = Options {
+        trace: ChunkSeq::new[u8](),
+        has_trace: false,
+        chrono: ChunkSeq::new[u8](),
+        has_chrono: false,
+        key: ChunkSeq::new[u8](),
+        has_key: false,
+        entry: copy_of(in DEFAULT_ENTRY.as_bytes()),
+        fuel: DEFAULT_FUEL,
+        write_trace: ChunkSeq::new[u8](),
+        has_write_trace: false,
+        fail_on_cycle: false,
+        no_banner: false,
+        json: false,
+        module: ChunkSeq::new[u8](),
+        has_module: false
+    };
+    match parse_options(in args, inout o, inout error) {
+        Parsed::Help => {
+            put(inout r#out, HELP);
+            return true;
+        },
+        Parsed::Failed => return false,
+        Parsed::Go => (),
+    }
+    if !o.has_trace && !o.has_chrono && !o.has_module {
+        match var_bytes(TRACE_ENV) {
+            Option::Some(path) => {
+                if path.len() != 0 {
+                    o.trace = path;
+                    o.has_trace = true;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    let mut inputs: u64 = 0;
+    if o.has_trace {
+        inputs = wrapping_add(inputs, 1);
+    }
+    if o.has_chrono {
+        inputs = wrapping_add(inputs, 1);
+    }
+    if o.has_module {
+        inputs = wrapping_add(inputs, 1);
+    }
+    if inputs != 1 {
+        put(inout error, NO_INPUT);
+        return false;
+    }
+    let mut snap = snapshot_new();
+    if o.has_trace {
+        let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_bounded(in o.trace.as_slice(), MAX_TRACE_BYTES, inout data, inout error) {
+            return false;
+        }
+        if data.len() > MAX_TRACE_BYTES {
+            error.extend(in o.trace.as_slice());
+            put(inout error, ": file exceeds ");
+            push_decimal(inout error, MAX_TRACE_BYTES);
+            put(inout error, " byte limit");
+            return false;
+        }
+        let read = read_snapshot(in data.as_slice());
+        if !read.ok {
+            error.extend(in o.trace.as_slice());
+            put(inout error, ": invalid telemetry snapshot: ");
+            error.extend(in read.error.as_slice());
+            return false;
+        }
+        if read.schema_version != SUPPORTED_SCHEMA {
+            put(inout error, "unsupported telemetry schema_version ");
+            push_decimal(inout error, read.schema_version);
+            put(inout error, "; expected 1");
+            return false;
+        }
+        snap = read.snapshot;
+        if snap.source.len() == 0 {
+            snap.source.extend(in o.trace.as_slice());
+        }
+    } else if o.has_chrono {
+        if !o.has_key {
+            put(inout error, "--chrono requires --key <hex> or --key-file <path>");
+            return false;
+        }
+        let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_bounded(in o.chrono.as_slice(), MAX_TRACE_BYTES, inout data, inout error) {
+            return false;
+        }
+        if data.len() > MAX_TRACE_BYTES {
+            error.extend(in o.chrono.as_slice());
+            put(inout error, ": file exceeds ");
+            push_decimal(inout error, MAX_TRACE_BYTES);
+            put(inout error, " byte limit");
+            return false;
+        }
+        let mut session: Option[ReplaySession] = Option::None;
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !open_chrono(in data.as_slice(), in o.key.as_slice(), inout session, inout text) {
+            path_error(in o.chrono.as_slice(), in text.as_slice(), inout error);
+            return false;
+        }
+        match session {
+            Option::Some(s) => snap = chrono_snapshot(in s, in o.chrono.as_slice()),
+            Option::None => return false,
+        }
+    } else {
+        if !module_snapshot(
+            in o.module.as_slice(),
+            in o.entry.as_slice(),
+            o.fuel,
+            inout snap,
+            inout error
+        ) {
+            return false;
+        }
+    }
+    if o.has_write_trace {
+        let bytes = write_snapshot(in snap);
+        if !atomic_write(in o.write_trace.as_slice(), in bytes.as_slice(), inout error) {
+            return false;
+        }
+    }
+    let report = analyze(in snap);
+    if o.json {
+        let text = report_json(in snap, in report);
+        r#out.extend(in text.as_slice());
+        r#out.push(LINE_FEED);
+    } else {
+        let text = report_human(in snap, in report, o.no_banner);
+        r#out.extend(in text.as_slice());
+    }
+    if o.fail_on_cycle && report.cycle_ends.len() != 0 {
+        put(inout error, "wait-for deadlock detected (");
+        push_decimal(inout error, report.cycle_ends.len());
+        put(inout error, " cycle(s))");
+        return false;
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = arguments();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let ok = run(in args, inout r#out, inout error);
+    let mut status = EXIT_OK;
+    if r#out.len() != 0 {
+        if !print(in r#out.as_slice()) {
+            status = EXIT_PANIC;
+        }
+    }
+    if !ok {
+        report_error(in error.as_slice());
+        if status == EXIT_OK {
+            status = EXIT_FAILED;
+        }
+    }
+    status
+}

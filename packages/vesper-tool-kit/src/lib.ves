@@ -3,8 +3,10 @@
 // crates/vesper-tools/src/lib.rs: an error is `vesper: <message>` on
 // stderr and status 1. The serde_json text writers match what the Rust
 // tools print, so a Vesper tool and its Rust twin are byte-comparable.
-use @vesper-std/env::{arg_bytes, arg_count};
-use @vesper-std/fs::{write_stderr, write_stdout, IoError};
+use @vesper-std/env::{arg_bytes, arg_count, os, os_windows};
+use @vesper-std/fs::{
+    IoError, error_text, process_id, replace_compiler_output, write_stderr, write_stdout
+};
 
 // The status of a tool that ends in an error (`process::exit(1)`).
 pub const EXIT_FAILED: u64 = 1;
@@ -218,5 +220,81 @@ pub fn json_bool(inout r#out: ChunkSeq[u8], value: bool) {
         r#out.extend(in "true".as_bytes());
     } else {
         r#out.extend(in "false".as_bytes());
+    }
+}
+
+const STAGE_PREFIX: Str = ".vesper-tmp-";
+const STAGE_SUFFIX: Str = "-0";
+const CURRENT_DIRECTORY: Str = "./";
+const SLASH: u8 = 47;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+
+// The directory part of `path` with its slash, or `./`.
+fn stage_prefix(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut at = path.len();
+    loop {
+        if at == 0 {
+            let mut here: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            here.extend(in CURRENT_DIRECTORY.as_bytes());
+            return here;
+        }
+        if byte_at(in path, wrapping_sub(at, 1)) == SLASH {
+            let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            prefix.extend(in path[0..at]);
+            return prefix;
+        }
+        at = wrapping_sub(at, 1);
+    }
+}
+
+fn replace_failure(
+    in path: Slice[u8],
+    in data: Slice[u8],
+    in staging: Slice[u8],
+    inout staged: bool
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        replace_compiler_output(in path, in data, in staging, inout staged);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `atomic_write(path, bytes)` of crates/vesper-tools/src/atomic_file.rs: the
+// bytes go to a staging file beside `path` (`.vesper-tmp-<pid>-0`), which is
+// renamed over it. On failure `message` is `<file>: <error>` as the Rust
+// tool prints it, and false is returned.
+pub fn atomic_write(
+    in path: Slice[u8],
+    in data: Slice[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut staging = stage_prefix(in path);
+    staging.extend(in STAGE_PREFIX.as_bytes());
+    push_decimal(inout staging, widen_u64(process_id()));
+    staging.extend(in STAGE_SUFFIX.as_bytes());
+    if os() == os_windows() {
+        staging.clear();
+    }
+    let mut staged = false;
+    match replace_failure(in path, in data, in staging.as_slice(), inout staged) {
+        Option::Some(e) => {
+            message.clear();
+            if staged || staging.len() == 0 {
+                message.extend(in path);
+            } else {
+                message.extend(in staging.as_slice());
+            }
+            message.push(COLON);
+            message.push(SPACE);
+            let detail = error_text(e);
+            message.extend(in detail.as_slice());
+            false
+        },
+        Option::None => true,
     }
 }

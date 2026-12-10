@@ -1121,8 +1121,14 @@ pub const TY_USIZE: u64 = 3;
 pub const TY_BOOL: u64 = 4;
 // A `PackageName`: a string that is `@org/name` or `std/name`.
 pub const TY_NAME: u64 = 5;
+// A `u16`.
+pub const TY_U16: u64 = 6;
 const TY_STRUCT: u64 = 16;
+// A unit-variant enum from `TY_ENUM` (`ty_enum`).
+const TY_ENUM: u64 = 262144;
 const TY_VEC: u64 = 1048576;
+// A `Vec` of scalars from `TY_SEQ` (`ty_seq`).
+const TY_SEQ: u64 = 2097152;
 
 // A field's flags.
 // `Option<T>`: `null` or an absent field is `None`.
@@ -1131,7 +1137,10 @@ pub const FLAG_OPTION: u64 = 1;
 pub const FLAG_DEFAULT: u64 = 2;
 
 // The expected-type texts of the numbers.
+const EXPECT_U16: Str = "u16";
 const EXPECT_U32: Str = "u32";
+const EXPECT_VARIANT: Str = "string or map";
+const U16_MAX: u64 = 65535;
 const EXPECT_U64: Str = "u64";
 const EXPECT_USIZE: Str = "usize";
 const EXPECT_STRING: Str = "a string";
@@ -1143,6 +1152,10 @@ const NO_NAME: Str = "";
 // The words of a struct's and a field's table entry.
 const STRUCT_WORDS: u64 = 4;
 const FIELD_WORDS: u64 = 4;
+const ENUM_WORDS: u64 = 2;
+const ENUM_FIRST_VARIANT: u64 = 0;
+const ENUM_VARIANT_COUNT: u64 = 1;
+const VARIANT_WORDS: u64 = 2;
 const ENTRY_NAME_START: u64 = 0;
 const ENTRY_NAME_END: u64 = 1;
 const STRUCT_FIRST_FIELD: u64 = 2;
@@ -1161,20 +1174,35 @@ pub fn ty_vec(id: u64) -> u64 {
     wrapping_add(TY_VEC, id)
 }
 
+pub fn ty_enum(id: u64) -> u64 {
+    wrapping_add(TY_ENUM, id)
+}
+
+// A `Vec` of the scalar `ty` (`Vec<u64>`, `Vec<String>`).
+pub fn ty_seq(ty: u64) -> u64 {
+    wrapping_add(TY_SEQ, ty)
+}
+
 // The structs a document is read as, and their fields in declaration
 // order. Build one with `schema_new`, then `schema_struct` and its
 // `schema_field`s in turn; a struct's id is its position.
 pub struct Schema {
     structs: ChunkSeq[u64],
     fields: ChunkSeq[u64],
-    text: ChunkSeq[u8]
+    text: ChunkSeq[u8],
+    // Per enum: its first variant and its variant count; per variant the
+    // text range of its name.
+    enums: ChunkSeq[u64],
+    variants: ChunkSeq[u64]
 }
 
 pub fn schema_new() -> Schema {
     Schema {
         structs: ChunkSeq::new[u64](),
         fields: ChunkSeq::new[u64](),
-        text: ChunkSeq::new[u8]()
+        text: ChunkSeq::new[u8](),
+        enums: ChunkSeq::new[u64](),
+        variants: ChunkSeq::new[u64]()
     }
 }
 
@@ -1208,6 +1236,26 @@ pub fn schema_field(inout s: Schema, in name: Str, ty: u64, flags: u64) {
     let at = wrapping_add(wrapping_mul(k, STRUCT_WORDS), STRUCT_FIELD_COUNT);
     let n = qw(in s.structs, at);
     s.structs.try_set(at, wrapping_add(n, 1));
+}
+
+// Begin the next enum of unit variants; its id is its position.
+pub fn schema_enum(inout s: Schema) -> u64 {
+    let id = s.enums.len() / ENUM_WORDS;
+    let first = s.variants.len() / VARIANT_WORDS;
+    s.enums.push(first);
+    s.enums.push(0);
+    id
+}
+
+// The next variant of the enum last begun, by its serialized name.
+pub fn schema_variant(inout s: Schema, in name: Str) {
+    let k = wrapping_sub(s.enums.len() / ENUM_WORDS, 1);
+    let (a, b) = add_text(inout s, in name);
+    s.variants.push(a);
+    s.variants.push(b);
+    let at = wrapping_add(wrapping_mul(k, ENUM_WORDS), ENUM_VARIANT_COUNT);
+    let n = qw(in s.enums, at);
+    s.enums.try_set(at, wrapping_add(n, 1));
 }
 
 fn st_word(in s: Schema, k: u64, i: u64) -> u64 {
@@ -1333,6 +1381,8 @@ fn num_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     let c = ws(inout j, in t);
     let expected = if ty == TY_U32 {
         EXPECT_U32
+    } else if ty == TY_U16 {
+        EXPECT_U16
     } else if ty == TY_USIZE {
         EXPECT_USIZE
     } else {
@@ -1353,7 +1403,7 @@ fn num_value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     if !n.ok {
         return false;
     }
-    if n.kind == Num::U64 && (ty != TY_U32 || n.v <= U32_MAX) {
+    if n.kind == Num::U64 && (ty != TY_U32 || n.v <= U32_MAX) && (ty != TY_U16 || n.v <= U16_MAX) {
         j.words.push(n.v);
         return true;
     }
@@ -1397,8 +1447,14 @@ fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool
         }
         j.words.push(1);
     }
+    if ty >= TY_SEQ {
+        return scalar_seq_value(inout j, in t, in s, wrapping_sub(ty, TY_SEQ));
+    }
     if ty >= TY_VEC {
         return struct_seq_value(inout j, in t, in s, wrapping_sub(ty, TY_VEC));
+    }
+    if ty >= TY_ENUM {
+        return enum_value(inout j, in t, in s, wrapping_sub(ty, TY_ENUM));
     }
     if ty >= TY_STRUCT {
         return struct_value(inout j, in t, in s, wrapping_sub(ty, TY_STRUCT));
@@ -1550,6 +1606,119 @@ fn open(inout j: J, in t: Slice[u8], bracket: u64, in expected: Str) -> bool {
         return invalid_peek(inout j, in t, expected, NO_NAME.as_bytes());
     }
     eat(inout j);
+    true
+}
+
+fn variant_name_start(in s: Schema, v: u64) -> u64 {
+    qw(in s.variants, wrapping_mul(v, VARIANT_WORDS))
+}
+
+fn variant_name_end(in s: Schema, v: u64) -> u64 {
+    qw(in s.variants, wrapping_add(wrapping_mul(v, VARIANT_WORDS), 1))
+}
+
+fn put_variant_name(inout m: ChunkSeq[u8], in s: Schema, v: u64) {
+    put(inout m, "`");
+    m.extend(in s.text[variant_name_start(in s, v)..variant_name_end(in s, v)]);
+    put(inout m, "`");
+}
+
+// `Error::unknown_variant(variant, VARIANTS)`.
+fn unknown_variant(inout j: J, in s: Schema, a: u64, b: u64, first: u64, n: u64) {
+    j.msg.clear();
+    put(inout j.msg, "unknown variant `");
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in j.st[a..b]);
+    j.msg.extend(in name.as_slice());
+    put(inout j.msg, "`, expected ");
+    if n == ONE_FIELD {
+        put_variant_name(inout j.msg, in s, first);
+    } else if n == TWO_FIELDS {
+        put_variant_name(inout j.msg, in s, first);
+        put(inout j.msg, " or ");
+        put_variant_name(inout j.msg, in s, wrapping_add(first, 1));
+    } else {
+        put(inout j.msg, "one of ");
+        for i in 0..n {
+            if i > 0 {
+                put(inout j.msg, ", ");
+            }
+            put_variant_name(inout j.msg, in s, wrapping_add(first, i));
+        }
+    }
+    custom(inout j);
+    fix(inout j);
+}
+
+// A unit-variant enum written as its name: the variant's index. (serde_json
+// also accepts `{"name":null}`; that form is not read.)
+fn enum_value(inout j: J, in t: Slice[u8], in s: Schema, e: u64) -> bool {
+    let c = ws(inout j, in t);
+    if c == EOF {
+        return perr(inout j, in t, E_EOF_VALUE);
+    }
+    if c != Ch::Quote {
+        return perr(inout j, in t, E_EXPECTED_VALUE);
+    }
+    eat(inout j);
+    let (ok, a, b) = parse_str(inout j, in t);
+    if !ok {
+        return false;
+    }
+    let base = wrapping_mul(e, ENUM_WORDS);
+    let first = qw(in s.enums, wrapping_add(base, ENUM_FIRST_VARIANT));
+    let n = qw(in s.enums, wrapping_add(base, ENUM_VARIANT_COUNT));
+    for i in 0..n {
+        let v = wrapping_add(first, i);
+        let va = variant_name_start(in s, v);
+        let vlen = wrapping_sub(variant_name_end(in s, v), va);
+        if wrapping_sub(b, a) != vlen {
+            continue;
+        }
+        let mut same = true;
+        for x in 0..vlen {
+            let want = match s.text.try_get(wrapping_add(va, x)) {
+                Option::Some(w) => widen_u64(w),
+                Option::None => EOF,
+            };
+            if at(in j.st.as_slice(), wrapping_add(a, x)) != want {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            j.words.push(i);
+            return true;
+        }
+    }
+    unknown_variant(inout j, in s, a, b, first, n);
+    false
+}
+
+// A `Vec` of the scalar `ty`: the count, then each element's words.
+fn scalar_seq_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool {
+    if !open(inout j, in t, Ch::LBracket, EXPECT_SEQUENCE) {
+        return false;
+    }
+    let slot = j.words.len();
+    j.words.push(0);
+    let mut first = true;
+    let mut n: u64 = 0;
+    loop {
+        let r = next_element(inout j, in t, inout first);
+        if r == Next::Failed {
+            return seq_failed(inout j, in t);
+        }
+        if r == Next::Done {
+            break;
+        }
+        if !value(inout j, in t, in s, ty, 0) {
+            return seq_failed(inout j, in t);
+        }
+        n = wrapping_add(n, 1);
+    }
+    eat(inout j);
+    j.words.try_set(slot, n);
     true
 }
 

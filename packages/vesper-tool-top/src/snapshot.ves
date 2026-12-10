@@ -1,0 +1,341 @@
+// The telemetry snapshot of `vesper top` (crates/vesper-tools/src/top.rs):
+// the types, the reader of a trace file (`serde_json::from_slice` of the
+// crate's `deny_unknown_fields` structs, over @vesper/serde-typed) and the
+// writer of a snapshot (`--write-trace`, `serde_json::to_vec_pretty`).
+use @vesper/serde-typed::{
+    FLAG_DEFAULT, FLAG_OPTION, Parsed, Schema, TY_BOOL, TY_STRING, TY_U16, TY_U32, TY_U64,
+    parse_typed, schema_enum, schema_field, schema_new, schema_struct, schema_variant, ty_enum,
+    ty_seq, ty_struct, ty_vec, word
+};
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, json_out, key, null,
+    string_bytes, unsigned
+};
+
+// The fiber states, as the variant order of `FiberStatus`.
+pub const STATUS_RUNNING: u64 = 0;
+pub const STATUS_RUNNABLE: u64 = 1;
+pub const STATUS_PARKED: u64 = 2;
+pub const STATUS_COMPLETED: u64 = 3;
+
+// The only schema version.
+pub const SCHEMA_VERSION: u64 = 1;
+
+// The structs of the schema, by id (their order in `trace_schema`).
+const S_SNAPSHOT: u64 = 0;
+const S_FIBER: u64 = 1;
+const S_OBLIGATION: u64 = 2;
+const E_STATUS: u64 = 0;
+
+// One fiber. Its samples are `Snapshot.wakes[wake_start..wake_end]`, its
+// effects the string ranges of `Snapshot.effs` from `eff_start` to `eff_end`
+// (two words each), its obligations `Snapshot.obs[ob_start..ob_end]`.
+pub copy struct Fiber {
+    pub fiber_id: u64,
+    pub worker_core: u64,
+    pub status: u64,
+    pub run_ns: u64,
+    pub idle_ns: u64,
+    pub wake_start: u64,
+    pub wake_end: u64,
+    pub eff_start: u64,
+    pub eff_end: u64,
+    pub ob_start: u64,
+    pub ob_end: u64,
+    pub has_wait: bool,
+    pub wait_fiber: u64
+}
+
+// One obligation; `kind` is `pool[kind_start..kind_end]`.
+pub copy struct Obligation {
+    pub obligation_id: u64,
+    pub kind_start: u64,
+    pub kind_end: u64,
+    pub parked: bool,
+    pub has_wait_fiber: bool,
+    pub wait_fiber: u64,
+    pub has_wait_obligation: bool,
+    pub wait_obligation: u64
+}
+
+pub struct Snapshot {
+    pub source: ChunkSeq[u8],
+    pub observer_truncated: bool,
+    pub fibers: ChunkSeq[Fiber],
+    pub wakes: ChunkSeq[u64],
+    pub effs: ChunkSeq[u64],
+    pub obs: ChunkSeq[Obligation],
+    pub pool: ChunkSeq[u8]
+}
+
+pub fn snapshot_new() -> Snapshot {
+    Snapshot {
+        source: ChunkSeq::new[u8](),
+        observer_truncated: false,
+        fibers: ChunkSeq::new[Fiber](),
+        wakes: ChunkSeq::new[u64](),
+        effs: ChunkSeq::new[u64](),
+        obs: ChunkSeq::new[Obligation](),
+        pool: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn at(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn trace_schema() -> Schema {
+    let mut s = schema_new();
+    let _snapshot = schema_struct(inout s, "TelemetrySnapshot");
+    schema_field(inout s, "schema_version", TY_U32, 0);
+    schema_field(inout s, "source", TY_STRING, FLAG_DEFAULT);
+    schema_field(inout s, "observer_truncated", TY_BOOL, FLAG_DEFAULT);
+    schema_field(inout s, "fibers", ty_vec(S_FIBER), 0);
+    let _fiber = schema_struct(inout s, "FiberTelemetry");
+    schema_field(inout s, "fiber_id", TY_U64, 0);
+    schema_field(inout s, "worker_core", TY_U16, FLAG_DEFAULT);
+    schema_field(inout s, "status", ty_enum(E_STATUS), 0);
+    schema_field(inout s, "run_ns", TY_U64, 0);
+    schema_field(inout s, "idle_ns", TY_U64, 0);
+    schema_field(inout s, "wake_to_poll_ns", ty_seq(TY_U64), FLAG_DEFAULT);
+    schema_field(inout s, "effect_stack", ty_seq(TY_STRING), FLAG_DEFAULT);
+    schema_field(inout s, "obligations", ty_vec(S_OBLIGATION), FLAG_DEFAULT);
+    schema_field(inout s, "waiting_on_fiber", TY_U64, FLAG_OPTION | FLAG_DEFAULT);
+    let _obligation = schema_struct(inout s, "ObligationEntry");
+    schema_field(inout s, "obligation_id", TY_U64, 0);
+    schema_field(inout s, "kind", TY_STRING, 0);
+    schema_field(inout s, "parked", TY_BOOL, FLAG_DEFAULT);
+    schema_field(inout s, "waiting_on_fiber", TY_U64, FLAG_OPTION | FLAG_DEFAULT);
+    schema_field(inout s, "waiting_on_obligation", TY_U64, FLAG_OPTION | FLAG_DEFAULT);
+    let _status = schema_enum(inout s);
+    schema_variant(inout s, "running");
+    schema_variant(inout s, "runnable");
+    schema_variant(inout s, "parked");
+    schema_variant(inout s, "completed");
+    s
+}
+
+pub fn status_name(status: u64) -> Str {
+    if status == STATUS_RUNNING {
+        "running"
+    } else if status == STATUS_RUNNABLE {
+        "runnable"
+    } else if status == STATUS_PARKED {
+        "parked"
+    } else {
+        "completed"
+    }
+}
+
+// What a read of a trace file leaves: the snapshot and its schema version,
+// or the error text.
+pub struct Read {
+    pub ok: bool,
+    pub error: ChunkSeq[u8],
+    pub schema_version: u64,
+    pub snapshot: Snapshot
+}
+
+// The next string of the tape: a range of the pool.
+fn read_range(in p: Parsed, inout cursor: u64) -> (u64, u64) {
+    let a = word(in p.words, cursor);
+    let b = word(in p.words, wrapping_add(cursor, 1));
+    cursor = wrapping_add(cursor, 2);
+    (a, b)
+}
+
+fn read_word(in p: Parsed, inout cursor: u64) -> u64 {
+    let w = word(in p.words, cursor);
+    cursor = wrapping_add(cursor, 1);
+    w
+}
+
+// An `Option<u64>`: its flag, then the value when there is one.
+fn read_option(in p: Parsed, inout cursor: u64) -> (bool, u64) {
+    let present = read_word(in p, inout cursor);
+    if present == 0 {
+        return (false, 0);
+    }
+    (true, read_word(in p, inout cursor))
+}
+
+// `serde_json::from_slice::<TelemetrySnapshot>(bytes)`.
+pub fn read_snapshot(in bytes: Slice[u8]) -> Read {
+    let schema = trace_schema();
+    let p = parse_typed(in bytes, in schema, S_SNAPSHOT);
+    let mut result = Read {
+        ok: p.ok,
+        error: ChunkSeq::new[u8](),
+        schema_version: 0,
+        snapshot: snapshot_new()
+    };
+    if !p.ok {
+        result.error = p.error;
+        return result;
+    }
+    let mut cursor: u64 = 0;
+    result.schema_version = read_word(in p, inout cursor);
+    let (source_a, source_b) = read_range(in p, inout cursor);
+    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    pool.extend(in p.pool.as_slice());
+    result.snapshot.pool = pool;
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    source.extend(in p.pool[source_a..source_b]);
+    result.snapshot.source = source;
+    result.snapshot.observer_truncated = read_word(in p, inout cursor) != 0;
+    let fiber_count = read_word(in p, inout cursor);
+    for _f in 0..fiber_count {
+        let fiber_id = read_word(in p, inout cursor);
+        let worker_core = read_word(in p, inout cursor);
+        let status = read_word(in p, inout cursor);
+        let run_ns = read_word(in p, inout cursor);
+        let idle_ns = read_word(in p, inout cursor);
+        let wake_start = result.snapshot.wakes.len();
+        let wake_count = read_word(in p, inout cursor);
+        for _w in 0..wake_count {
+            result.snapshot.wakes.push(read_word(in p, inout cursor));
+        }
+        let eff_start = result.snapshot.effs.len();
+        let eff_count = read_word(in p, inout cursor);
+        for _e in 0..eff_count {
+            let (a, b) = read_range(in p, inout cursor);
+            result.snapshot.effs.push(a);
+            result.snapshot.effs.push(b);
+        }
+        let ob_start = result.snapshot.obs.len();
+        let ob_count = read_word(in p, inout cursor);
+        for _o in 0..ob_count {
+            let obligation_id = read_word(in p, inout cursor);
+            let (kind_start, kind_end) = read_range(in p, inout cursor);
+            let parked = read_word(in p, inout cursor) != 0;
+            let (has_wait_fiber, wait_fiber) = read_option(in p, inout cursor);
+            let (has_wait_obligation, wait_obligation) = read_option(in p, inout cursor);
+            result.snapshot.obs.push(Obligation {
+                obligation_id: obligation_id,
+                kind_start: kind_start,
+                kind_end: kind_end,
+                parked: parked,
+                has_wait_fiber: has_wait_fiber,
+                wait_fiber: wait_fiber,
+                has_wait_obligation: has_wait_obligation,
+                wait_obligation: wait_obligation
+            });
+        }
+        let (has_wait, wait_fiber) = read_option(in p, inout cursor);
+        result.snapshot.fibers.push(Fiber {
+            fiber_id: fiber_id,
+            worker_core: worker_core,
+            status: status,
+            run_ns: run_ns,
+            idle_ns: idle_ns,
+            wake_start: wake_start,
+            wake_end: result.snapshot.wakes.len(),
+            eff_start: eff_start,
+            eff_end: result.snapshot.effs.len(),
+            ob_start: ob_start,
+            ob_end: result.snapshot.obs.len(),
+            has_wait: has_wait,
+            wait_fiber: wait_fiber
+        });
+    }
+    result
+}
+
+// The compact member-wise order serde writes a snapshot in, pretty: the
+// bytes `serde_json::to_vec_pretty(&snapshot)` gives.
+pub fn write_snapshot(in snap: Snapshot) -> ChunkSeq[u8] {
+    let mut w = json_out(true);
+    begin_object(inout w);
+    key(inout w, "schema_version");
+    unsigned(inout w, SCHEMA_VERSION);
+    key(inout w, "source");
+    string_bytes(inout w, in snap.source.as_slice());
+    if snap.observer_truncated {
+        key(inout w, "observer_truncated");
+        boolean(inout w, true);
+    }
+    key(inout w, "fibers");
+    begin_array(inout w);
+    for i in 0..snap.fibers.len() {
+        match snap.fibers.try_get(i) {
+            Option::Some(f) => {
+                item(inout w);
+                write_fiber(inout w, in snap, f);
+            },
+            Option::None => (),
+        }
+    }
+    end_array(inout w);
+    end_object(inout w);
+    w.bytes
+}
+
+fn write_fiber(inout w: JsonOut, in snap: Snapshot, f: Fiber) {
+    begin_object(inout w);
+    key(inout w, "fiber_id");
+    unsigned(inout w, f.fiber_id);
+    key(inout w, "worker_core");
+    unsigned(inout w, f.worker_core);
+    key(inout w, "status");
+    string_bytes(inout w, in status_name(f.status).as_bytes());
+    key(inout w, "run_ns");
+    unsigned(inout w, f.run_ns);
+    key(inout w, "idle_ns");
+    unsigned(inout w, f.idle_ns);
+    key(inout w, "wake_to_poll_ns");
+    begin_array(inout w);
+    for i in f.wake_start..f.wake_end {
+        item(inout w);
+        unsigned(inout w, at(in snap.wakes, i));
+    }
+    end_array(inout w);
+    key(inout w, "effect_stack");
+    begin_array(inout w);
+    let mut e = f.eff_start;
+    loop {
+        if e >= f.eff_end {
+            break;
+        }
+        item(inout w);
+        let a = at(in snap.effs, e);
+        let b = at(in snap.effs, wrapping_add(e, 1));
+        string_bytes(inout w, in snap.pool[a..b]);
+        e = wrapping_add(e, 2);
+    }
+    end_array(inout w);
+    key(inout w, "obligations");
+    begin_array(inout w);
+    for i in f.ob_start..f.ob_end {
+        match snap.obs.try_get(i) {
+            Option::Some(o) => {
+                item(inout w);
+                begin_object(inout w);
+                key(inout w, "obligation_id");
+                unsigned(inout w, o.obligation_id);
+                key(inout w, "kind");
+                string_bytes(inout w, in snap.pool[o.kind_start..o.kind_end]);
+                key(inout w, "parked");
+                boolean(inout w, o.parked);
+                if o.has_wait_fiber {
+                    key(inout w, "waiting_on_fiber");
+                    unsigned(inout w, o.wait_fiber);
+                }
+                if o.has_wait_obligation {
+                    key(inout w, "waiting_on_obligation");
+                    unsigned(inout w, o.wait_obligation);
+                }
+                end_object(inout w);
+            },
+            Option::None => (),
+        }
+    }
+    end_array(inout w);
+    if f.has_wait {
+        key(inout w, "waiting_on_fiber");
+        unsigned(inout w, f.wait_fiber);
+    }
+    end_object(inout w);
+}

@@ -693,6 +693,18 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-cas, `vesper-cas` in Vesper (#6808, #6647): put-blob, put-tree, verify and materialize over @vesper/cas-store; built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-tool-chrono",
+        "@vesper/tool-chrono, what `vesper-top` shares of the Chrono bundle handling of `vesper-replay` (#7073, #6647): the bundle key, file reads and the texts of a bundle that does not open; built into vesper-top by the shipped compiler",
+    ),
+    (
+        "vesper-tool-facts",
+        "@vesper/tool-facts, the compiler services of the tools written in Vesper (crates/vesper-tools/src/compiler.rs, #7073, #6647): asks the shipped `vesper tool-facts`; built into vesper-top by the shipped compiler",
+    ),
+    (
+        "vesper-tool-top",
+        "@vesper/tool-top, `vesper-top` in Vesper (#7073, #6647): the Pulse fiber telemetry and live linear obligation inspector, built by the shipped compiler and compared with the recorded answers of the Rust tool (goldens/top.answers) by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-resolve",
         "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),

@@ -1,0 +1,647 @@
+// The analysis of `vesper top` (analyze_snapshot of crates/vesper-tools/src/
+// top.rs): the latency statistics, the wait-for edges and the elementary
+// wait-for cycles of a snapshot.
+use @vesper-std/core::saturating::{saturating_add_u64, saturating_mul_u64};
+use @vesper-std/sort::stable::stable_sort;
+use self::snapshot::{Fiber, Obligation, STATUS_PARKED, Snapshot, at};
+
+// The wake-to-poll buckets: the half-open nanosecond ranges and their labels.
+pub const BUCKET_COUNT: u64 = 5;
+const MICROSECOND_NS: u64 = 1000;
+const TEN_MICROSECONDS_NS: u64 = 10000;
+const HUNDRED_MICROSECONDS_NS: u64 = 100000;
+const MILLISECOND_NS: u64 = 1000000;
+const MAX_NS: u64 = 18446744073709551615;
+// Percentiles: the sorted samples' index is (len - 1) * numerator / denominator.
+const MEDIAN_NUMERATOR: u64 = 1;
+const MEDIAN_DENOMINATOR: u64 = 2;
+const P95_NUMERATOR: u64 = 95;
+const P95_DENOMINATOR: u64 = 100;
+// The run share is in tenths of a percent.
+const TENTHS_PER_WHOLE: u64 = 1000;
+// A cycle search whose vertex count could overflow the packed edge key.
+const MAX_CYCLE_NODES: u64 = 4294967295;
+// The text of a fiber's own wait edge.
+const FIBER_WAIT: Str = "fiber wait";
+
+pub fn bucket_label(i: u64) -> Str {
+    if i == 0 {
+        "<1us"
+    } else if i == 1 {
+        "1-10us"
+    } else if i == 2 {
+        "10-100us"
+    } else if i == 3 {
+        "100us-1ms"
+    } else {
+        ">=1ms"
+    }
+}
+
+fn bucket_low(i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        MICROSECOND_NS
+    } else if i == 2 {
+        TEN_MICROSECONDS_NS
+    } else if i == 3 {
+        HUNDRED_MICROSECONDS_NS
+    } else {
+        MILLISECOND_NS
+    }
+}
+
+fn bucket_high(i: u64) -> u64 {
+    if i == 0 {
+        MICROSECOND_NS
+    } else if i == 1 {
+        TEN_MICROSECONDS_NS
+    } else if i == 2 {
+        HUNDRED_MICROSECONDS_NS
+    } else if i == 3 {
+        MILLISECOND_NS
+    } else {
+        MAX_NS
+    }
+}
+
+pub copy struct Latency {
+    pub samples: u64,
+    pub min_ns: u64,
+    pub p50_ns: u64,
+    pub p95_ns: u64,
+    pub max_ns: u64,
+    pub b0: u64,
+    pub b1: u64,
+    pub b2: u64,
+    pub b3: u64,
+    pub b4: u64
+}
+
+pub fn bucket_count(l: Latency, i: u64) -> u64 {
+    if i == 0 {
+        l.b0
+    } else if i == 1 {
+        l.b1
+    } else if i == 2 {
+        l.b2
+    } else if i == 3 {
+        l.b3
+    } else {
+        l.b4
+    }
+}
+
+fn percentile(in sorted: ChunkSeq[u64], numerator: u64, denominator: u64) -> u64 {
+    let at_index = div_u64(wrapping_mul(wrapping_sub(sorted.len(), 1), numerator), denominator);
+    at(in sorted, at_index)
+}
+
+// `compute_latency`: the statistics of the samples `s`.
+pub fn compute_latency(in samples: Slice[u64]) -> Latency {
+    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sorted.extend(in samples);
+    stable_sort(inout sorted.as_slice_mut());
+    let mut counts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for b in 0..BUCKET_COUNT {
+        let lo = bucket_low(b);
+        let hi = bucket_high(b);
+        let mut count: u64 = 0;
+        for i in 0..sorted.len() {
+            let v = at(in sorted, i);
+            if v >= lo && v < hi {
+                count = wrapping_add(count, 1);
+            }
+        }
+        counts.push(count);
+    }
+    let mut l = Latency {
+        samples: 0,
+        min_ns: 0,
+        p50_ns: 0,
+        p95_ns: 0,
+        max_ns: 0,
+        b0: at(in counts, 0),
+        b1: at(in counts, 1),
+        b2: at(in counts, 2),
+        b3: at(in counts, 3),
+        b4: at(in counts, 4)
+    };
+    if sorted.len() == 0 {
+        return l;
+    }
+    l.samples = sorted.len();
+    l.min_ns = at(in sorted, 0);
+    l.p50_ns = percentile(in sorted, MEDIAN_NUMERATOR, MEDIAN_DENOMINATOR);
+    l.p95_ns = percentile(in sorted, P95_NUMERATOR, P95_DENOMINATOR);
+    l.max_ns = at(in sorted, wrapping_sub(sorted.len(), 1));
+    l
+}
+
+pub struct Report {
+    pub source: ChunkSeq[u8],
+    pub observer_truncated: bool,
+    pub total_fibers: u64,
+    pub parked_fibers: u64,
+    pub total_run_ns: u64,
+    pub total_idle_ns: u64,
+    pub wake: Latency,
+    // The fibers' positions in the snapshot, by fiber id (stable), with each
+    // one's run share in tenths of a percent and p95 wake latency.
+    pub order: ChunkSeq[u64],
+    pub run_percent_tenths: ChunkSeq[u64],
+    pub p95_wake: ChunkSeq[u64],
+    // The live obligations in report order: the obligation's position in the
+    // snapshot and its owner fiber's id.
+    pub live: ChunkSeq[u64],
+    pub live_owner: ChunkSeq[u64],
+    // The wait edges: from, to, and the reason's range in `reasons`.
+    pub edge_from: ChunkSeq[u64],
+    pub edge_to: ChunkSeq[u64],
+    pub edge_reason_start: ChunkSeq[u64],
+    pub edge_reason_end: ChunkSeq[u64],
+    pub reasons: ChunkSeq[u8],
+    // The cycles flattened, and where each one ends.
+    pub cycles: ChunkSeq[u64],
+    pub cycle_ends: ChunkSeq[u64]
+}
+
+// The indices 0..n in ascending order of `keys`, equal keys in input order
+// (a bottom-up merge sort).
+pub fn stable_order(in keys: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let n = keys.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        order.push(i);
+    }
+    let mut width: u64 = 1;
+    loop {
+        if width >= n {
+            break;
+        }
+        let mut merged: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut start: u64 = 0;
+        loop {
+            if start >= n {
+                break;
+            }
+            let mid = min_u64(wrapping_add(start, width), n);
+            let end = min_u64(wrapping_add(mid, width), n);
+            let mut a = start;
+            let mut b = mid;
+            loop {
+                if a >= mid && b >= end {
+                    break;
+                }
+                let take_a = if a >= mid {
+                    false
+                } else if b >= end {
+                    true
+                } else {
+                    at(in keys, at(in order, a)) <= at(in keys, at(in order, b))
+                };
+                if take_a {
+                    merged.push(at(in order, a));
+                    a = wrapping_add(a, 1);
+                } else {
+                    merged.push(at(in order, b));
+                    b = wrapping_add(b, 1);
+                }
+            }
+            start = end;
+        }
+        order = merged;
+        width = wrapping_mul(width, 2);
+    }
+    order
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn push_decimal(inout m: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        push_decimal(inout m, value / 10);
+    }
+    m.push(wrapping_u8(wrapping_add(value % 10, 48)));
+}
+
+// The last obligation of the snapshot, in fiber order, with this id: its
+// owner's fiber id. (`owner_by_obligation` is built by inserting in order, so
+// a later fiber replaces an earlier owner.)
+fn owner_of(in snap: Snapshot, obligation_id: u64) -> Option[u64] {
+    let mut f = snap.fibers.len();
+    loop {
+        if f == 0 {
+            return Option::None;
+        }
+        f = wrapping_sub(f, 1);
+        match snap.fibers.try_get(f) {
+            Option::Some(fiber) => {
+                let mut o = fiber.ob_end;
+                loop {
+                    if o <= fiber.ob_start {
+                        break;
+                    }
+                    o = wrapping_sub(o, 1);
+                    match snap.obs.try_get(o) {
+                        Option::Some(ob) => {
+                            if ob.obligation_id == obligation_id {
+                                return Option::Some(fiber.fiber_id);
+                            }
+                        },
+                        Option::None => (),
+                    }
+                }
+            },
+            Option::None => (),
+        }
+    }
+}
+
+fn add_edge(inout r: Report, from: u64, to: u64, in reason: Slice[u8]) {
+    r.edge_from.push(from);
+    r.edge_to.push(to);
+    r.edge_reason_start.push(r.reasons.len());
+    r.reasons.extend(in reason);
+    r.edge_reason_end.push(r.reasons.len());
+}
+
+// `obligation <id> (<kind>)`.
+fn obligation_reason(in snap: Snapshot, ob: Obligation) -> ChunkSeq[u8] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, "obligation ");
+    push_decimal(inout m, ob.obligation_id);
+    put(inout m, " (");
+    m.extend(in snap.pool[ob.kind_start..ob.kind_end]);
+    put(inout m, ")");
+    m
+}
+
+// `analyze_snapshot`.
+pub fn analyze(in snap: Snapshot) -> Report {
+    let mut r = Report {
+        source: ChunkSeq::new[u8](),
+        observer_truncated: snap.observer_truncated,
+        total_fibers: snap.fibers.len(),
+        parked_fibers: 0,
+        total_run_ns: 0,
+        total_idle_ns: 0,
+        wake: compute_latency(in snap.wakes.as_slice()),
+        order: ChunkSeq::new[u64](),
+        run_percent_tenths: ChunkSeq::new[u64](),
+        p95_wake: ChunkSeq::new[u64](),
+        live: ChunkSeq::new[u64](),
+        live_owner: ChunkSeq::new[u64](),
+        edge_from: ChunkSeq::new[u64](),
+        edge_to: ChunkSeq::new[u64](),
+        edge_reason_start: ChunkSeq::new[u64](),
+        edge_reason_end: ChunkSeq::new[u64](),
+        reasons: ChunkSeq::new[u8](),
+        cycles: ChunkSeq::new[u64](),
+        cycle_ends: ChunkSeq::new[u64]()
+    };
+    r.source.extend(in snap.source.as_slice());
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..snap.fibers.len() {
+        match snap.fibers.try_get(i) {
+            Option::Some(f) => {
+                r.total_run_ns = saturating_add_u64(r.total_run_ns, f.run_ns);
+                r.total_idle_ns = saturating_add_u64(r.total_idle_ns, f.idle_ns);
+                if f.status == STATUS_PARKED {
+                    r.parked_fibers = wrapping_add(r.parked_fibers, 1);
+                }
+                keys.push(f.fiber_id);
+            },
+            Option::None => (),
+        }
+    }
+    r.order = stable_order(in keys);
+    for k in 0..r.order.len() {
+        let f = match snap.fibers.try_get(at(in r.order, k)) {
+            Option::Some(x) => x,
+            Option::None => return r,
+        };
+        let total = saturating_add_u64(f.run_ns, f.idle_ns);
+        let scaled = saturating_mul_u64(f.run_ns, TENTHS_PER_WHOLE);
+        let tenths = if total == 0 { 0 } else { scaled / total };
+        r.run_percent_tenths.push(tenths);
+        let stats = compute_latency(in snap.wakes[f.wake_start..f.wake_end]);
+        r.p95_wake.push(stats.p95_ns);
+        if f.has_wait {
+            add_edge(inout r, f.fiber_id, f.wait_fiber, in FIBER_WAIT.as_bytes());
+        }
+        for o in f.ob_start..f.ob_end {
+            let ob = match snap.obs.try_get(o) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            r.live.push(o);
+            r.live_owner.push(f.fiber_id);
+            if ob.has_wait_fiber {
+                let reason = obligation_reason(in snap, ob);
+                add_edge(inout r, f.fiber_id, ob.wait_fiber, in reason.as_slice());
+            } else if ob.has_wait_obligation {
+                match owner_of(in snap, ob.wait_obligation) {
+                    Option::Some(target) => {
+                        let mut reason = obligation_reason(in snap, ob);
+                        put(inout reason, " -> obligation ");
+                        push_decimal(inout reason, ob.wait_obligation);
+                        add_edge(inout r, f.fiber_id, target, in reason.as_slice());
+                    },
+                    Option::None => (),
+                }
+            }
+        }
+    }
+    detect_cycles(inout r);
+    r
+}
+
+// ---------------------------------------------------------- wait-for cycles
+
+// The index of `id` in the ascending distinct `nodes`.
+fn node_index(in nodes: ChunkSeq[u64], id: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = nodes.len();
+    loop {
+        if lo >= hi {
+            return lo;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        if at(in nodes, mid) < id {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+// The distinct values of `values`, ascending.
+fn distinct_sorted(in values: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sorted.extend(in values.as_slice());
+    stable_sort(inout sorted.as_slice_mut());
+    let mut distinct: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..sorted.len() {
+        let v = at(in sorted, i);
+        if distinct.len() == 0 || at(in distinct, wrapping_sub(distinct.len(), 1)) != v {
+            distinct.push(v);
+        }
+    }
+    distinct
+}
+
+// A compressed adjacency list: the neighbours of `u` are
+// `list[start[u]..start[u + 1]]`, ascending and distinct.
+struct Adjacency {
+    start: ChunkSeq[u64],
+    list: ChunkSeq[u64]
+}
+
+fn adjacency(n: u64, in from: ChunkSeq[u64], in to: ChunkSeq[u64]) -> Adjacency {
+    let mut packed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for e in 0..from.len() {
+        packed.push(wrapping_add(wrapping_mul(at(in from, e), n), at(in to, e)));
+    }
+    stable_sort(inout packed.as_slice_mut());
+    let mut start: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut list: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut previous: u64 = MAX_NS;
+    let mut u: u64 = 0;
+    start.push(0);
+    for i in 0..packed.len() {
+        let key = at(in packed, i);
+        if key == previous {
+            continue;
+        }
+        previous = key;
+        let from_node = div_u64(key, n);
+        loop {
+            if u >= from_node {
+                break;
+            }
+            u = wrapping_add(u, 1);
+            start.push(list.len());
+        }
+        list.push(rem_u64(key, n));
+    }
+    loop {
+        if u >= n {
+            break;
+        }
+        u = wrapping_add(u, 1);
+        start.push(list.len());
+    }
+    Adjacency { start: start, list: list }
+}
+
+// Every elementary cycle of the wait-for graph, as Johnson's circuit search
+// finds them: a cycle begins at its smallest fiber, lists the fibers along
+// the path and ends with the first again; a self-loop is `[f, f]`. They are
+// sorted and distinct.
+fn detect_cycles(inout r: Report) {
+    if r.edge_from.len() == 0 {
+        return;
+    }
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    ends.extend(in r.edge_from.as_slice());
+    ends.extend(in r.edge_to.as_slice());
+    let nodes = distinct_sorted(in ends);
+    let n = nodes.len();
+    if n > MAX_CYCLE_NODES {
+        return;
+    }
+    let mut from: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut to: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for e in 0..r.edge_from.len() {
+        from.push(node_index(in nodes, at(in r.edge_from, e)));
+        to.push(node_index(in nodes, at(in r.edge_to, e)));
+    }
+    let forward = adjacency(n, in from, in to);
+    let backward = adjacency(n, in to, in from);
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut found_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for s in 0..n {
+        circuits_from(s, n, in nodes, in forward, in backward, inout found, inout found_ends);
+    }
+    // Sort the cycles as vectors (lexicographically), by insertion.
+    let count = found_ends.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for c in 0..count {
+        let mut place = order.len();
+        loop {
+            if place == 0 {
+                break;
+            }
+            let before = at(in order, wrapping_sub(place, 1));
+            if cycle_less(in found, in found_ends, c, before) {
+                place = wrapping_sub(place, 1);
+            } else {
+                break;
+            }
+        }
+        let mut shifted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        shifted.extend(in order[0..place]);
+        shifted.push(c);
+        shifted.extend(in order[place..order.len()]);
+        order = shifted;
+    }
+    let mut last: u64 = MAX_NS;
+    for k in 0..order.len() {
+        let c = at(in order, k);
+        if last != MAX_NS && cycle_equal(in found, in found_ends, c, last) {
+            continue;
+        }
+        last = c;
+        let a = cycle_start(in found_ends, c);
+        let b = at(in found_ends, c);
+        r.cycles.extend(in found[a..b]);
+        r.cycle_ends.push(r.cycles.len());
+    }
+}
+
+fn cycle_start(in ends: ChunkSeq[u64], c: u64) -> u64 {
+    if c == 0 {
+        0
+    } else {
+        at(in ends, wrapping_sub(c, 1))
+    }
+}
+
+// Whether cycle `a` sorts before cycle `b`.
+fn cycle_less(in cycles: ChunkSeq[u64], in ends: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    let a0 = cycle_start(in ends, a);
+    let b0 = cycle_start(in ends, b);
+    let alen = wrapping_sub(at(in ends, a), a0);
+    let blen = wrapping_sub(at(in ends, b), b0);
+    let common = min_u64(alen, blen);
+    for i in 0..common {
+        let x = at(in cycles, wrapping_add(a0, i));
+        let y = at(in cycles, wrapping_add(b0, i));
+        if x != y {
+            return x < y;
+        }
+    }
+    alen < blen
+}
+
+fn cycle_equal(in cycles: ChunkSeq[u64], in ends: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    !cycle_less(in cycles, in ends, a, b) && !cycle_less(in cycles, in ends, b, a)
+}
+
+// The cycles through `s` that use only nodes not below it.
+fn circuits_from(
+    s: u64,
+    n: u64,
+    in nodes: ChunkSeq[u64],
+    in forward: Adjacency,
+    in backward: Adjacency,
+    inout found: ChunkSeq[u64],
+    inout found_ends: ChunkSeq[u64]
+) {
+    // The nodes from which `s` can be reached through nodes not below `s`.
+    let mut reaches: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _i in 0..n {
+        reaches.push(false);
+    }
+    reaches.try_set(s, true);
+    let mut queue: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    queue.push(s);
+    let mut head: u64 = 0;
+    loop {
+        if head >= queue.len() {
+            break;
+        }
+        let v = at(in queue, head);
+        head = wrapping_add(head, 1);
+        for e in at(in backward.start, v)..at(in backward.start, wrapping_add(v, 1)) {
+            let w = at(in backward.list, e);
+            let known = match reaches.try_get(w) {
+                Option::Some(b) => b,
+                Option::None => true,
+            };
+            if w >= s && !known {
+                reaches.try_set(w, true);
+                queue.push(w);
+            }
+        }
+    }
+    let mut on_path: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _i in 0..n {
+        on_path.push(false);
+    }
+    on_path.try_set(s, true);
+    let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    path.push(s);
+    // The next edge to try of each node on the path.
+    let mut cursor: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    cursor.push(at(in forward.start, s));
+    loop {
+        if path.len() == 0 {
+            break;
+        }
+        let depth = wrapping_sub(path.len(), 1);
+        let v = at(in path, depth);
+        let e = at(in cursor, depth);
+        if e >= at(in forward.start, wrapping_add(v, 1)) {
+            path.truncate(depth);
+            cursor.truncate(depth);
+            on_path.try_set(v, false);
+            continue;
+        }
+        cursor.try_set(depth, wrapping_add(e, 1));
+        let w = at(in forward.list, e);
+        if w < s {
+            continue;
+        }
+        if w == s {
+            for p in 0..path.len() {
+                found.push(at(in nodes, at(in path, p)));
+            }
+            found.push(at(in nodes, s));
+            found_ends.push(found.len());
+            continue;
+        }
+        let on = match on_path.try_get(w) {
+            Option::Some(b) => b,
+            Option::None => true,
+        };
+        let useful = match reaches.try_get(w) {
+            Option::Some(b) => b,
+            Option::None => false,
+        };
+        if !on && useful {
+            on_path.try_set(w, true);
+            path.push(w);
+            cursor.push(at(in forward.start, w));
+        }
+    }
+}
+
+// Quotient of two counters; the divisors are never zero, and 0 stands in
+// for the unreachable failure.
+fn div_u64(a: u64, b: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        a / b
+    } with {
+        return value => value,
+        raise(overflow, resume) => 0,
+    }
+}
+
+// Remainder of two counters, as `div_u64`.
+fn rem_u64(a: u64, b: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        a % b
+    } with {
+        return value => value,
+        raise(overflow, resume) => 0,
+    }
+}
