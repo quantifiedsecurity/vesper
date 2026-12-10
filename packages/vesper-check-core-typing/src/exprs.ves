@@ -2071,6 +2071,75 @@ pub fn function_capability(inout ck: Ck, name: u32, index: u64) -> u32 {
     inc32w(ck.ctx.names.intern(in text.as_slice()))
 }
 
+// The label a capability label stands for in Pact's evidence (`Checker::
+// capability_sources`): the label its handler writes for `$cap<start>`, the
+// function's declared label for `$fncap:<name>:<index>`. Symbol + 1, 0 for an
+// unlabelled effect, NONE32 when `label` is no capability of this module.
+pub fn capability_source(in ck: Ck, label: u32) -> u32 {
+    if label == 0 {
+        return NONE32;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(wrapping_sub(label, 1), inout text);
+    if starts_with(in text, HANDLER_CAP_PREFIX) {
+        let mut start: u64 = 0;
+        for i in len_of(HANDLER_CAP_PREFIX)..text.len() {
+            start = wrapping_add(
+                wrapping_mul(start, DECIMAL_BASE),
+                wrapping_sub(widen_u64(u8_at(in text, i)), widen_u64(ASCII_ZERO))
+            );
+        }
+        for e in 0..ck.exs.len() {
+            let ex = ck.ex(n32(e));
+            if ex.kind == E_HANDLE && ex.start == start {
+                return handler_label(in ck, ex);
+            }
+        }
+        return NONE32;
+    }
+    if !starts_with(in text, FNCAP_PREFIX) {
+        return NONE32;
+    }
+    // `$fncap:<name>:<index>`: the name may hold `::`, the index follows
+    // the last `:`.
+    let mut cut = text.len();
+    let mut i = text.len();
+    while i > len_of(FNCAP_PREFIX) {
+        i = wrapping_sub(i, 1);
+        if u8_at(in text, i) == COLON {
+            cut = i;
+            break;
+        }
+    }
+    if cut == text.len() {
+        return NONE32;
+    }
+    let mut index: u64 = 0;
+    for k in add(cut, 1)..text.len() {
+        index = wrapping_add(
+            wrapping_mul(index, DECIMAL_BASE),
+            wrapping_sub(widen_u64(u8_at(in text, k)), widen_u64(ASCII_ZERO))
+        );
+    }
+    let mut fname = ChunkSeq::new[u8]();
+    for k in len_of(FNCAP_PREFIX)..cut {
+        fname.push(u8_at(in text, k));
+    }
+    let name = ck.ctx.names.lookup(in fname.as_slice());
+    if name == NONE32 {
+        return NONE32;
+    }
+    let found = fn_index(in ck, name);
+    if found == NONE32 {
+        return NONE32;
+    }
+    let sig = ck.fsig(found);
+    if index >= w(sig.inst_count) {
+        return NONE32;
+    }
+    ck.inst(add(w(sig.inst_start), index)).label
+}
+
 // `latent_capability(f<name>_<index>, e)` of an unlabeled-or-labeled
 // instance `effect` of the function `name`: `$latent:f<name with ':' as
 // '_'>_<index>:<label>:<effect>`, as a label.
@@ -7630,6 +7699,70 @@ fn apply_args(
     result
 }
 
+// A row a call writes for a row generic (`readings[eff [Offset], S](..)`) with
+// each effect bound to the capability in scope for it (`Checker::apply_args`'
+// `resolve_effect` over the written row): the innermost handler's or the
+// function's own, whose label and arguments it takes. An effect with no
+// capability in scope stays as written.
+fn bound_written_row(inout ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let row = ck.ctx.types.row(node.r2);
+    if row.n == 0 {
+        return ty;
+    }
+    let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
+    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        let request_start = n32(ck.inst_args.len());
+        for j in 0..w(eff.n) {
+            ck.inst_args.push(item(in ck.ctx.types, add(w(eff.a), j)));
+        }
+        let request = Inst {
+            name: eff.name,
+            label: eff.label,
+            arg_start: request_start,
+            arg_count: eff.n
+        };
+        let cap = active_cap(inout ck, request);
+        if ck.skip {
+            return ty;
+        }
+        let arg_start = n32(args.len());
+        if cap == NONE64 {
+            for j in 0..w(eff.n) {
+                args.push(item(in ck.ctx.types, add(w(eff.a), j)));
+            }
+            effs.push(EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n });
+            continue;
+        }
+        let bound = cap_at(in ck, cap);
+        let label = cap_label(inout ck, cap);
+        for j in 0..w(bound.arg_count) {
+            args.push(u32_at(in ck.inst_args, add(w(bound.arg_start), j)));
+        }
+        effs.push(EffNode { label: label, name: bound.name, a: arg_start, n: bound.arg_count });
+        changed = true;
+    }
+    if !changed {
+        return ty;
+    }
+    let bound_row = ck.ctx.types.mk_row(in effs, in args, row.tail);
+    let none_items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let none_passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ck.ctx.types.mk_with(
+        TyKind::Row,
+        node.mode,
+        node.name,
+        in none_items,
+        in none_passes,
+        node.r,
+        bound_row,
+        node.lit
+    )
+}
+
 fn apply_args_loaned(
     inout ck: Ck,
     sig: FnSig,
@@ -7661,6 +7794,11 @@ fn apply_args_loaned(
             ck.skip = true;
             return hole;
         }
+        let targ = if generic.row {
+            bound_written_row(inout ck, targ)
+        } else {
+            targ
+        };
         note(inout ck, targ);
         vars.set(generic.name, targ);
         if generic.row {
@@ -8134,6 +8272,33 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         if inst.label != 0 {
             let cap = function_capability(inout ck, sig.name, i);
             ck.alias_from.push(inst.label);
+            ck.alias_to.push(cap);
+        }
+    }
+    // `formal_slot_labels`: an own capability whose label stands for a source
+    // label (an instance's `$cap<start>` row) is also the slot that source
+    // label names, unless another own capability spells it too.
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if inst.label == 0 {
+            continue;
+        }
+        let source = capability_source(in ck, inst.label);
+        if source == NONE32 || source == 0 || source == inst.label {
+            continue;
+        }
+        let mut unique = true;
+        for k in 0..w(sig.inst_count) {
+            let other = ck.inst(add(w(sig.inst_start), k));
+            if k != i
+                && (other.label == source || capability_source(in ck, other.label) == source)
+            {
+                unique = false;
+            }
+        }
+        if unique && lookup_alias(in ck, source) == 0 && !scoped_label(inout ck, source) {
+            let cap = function_capability(inout ck, sig.name, i);
+            ck.alias_from.push(source);
             ck.alias_to.push(cap);
         }
     }

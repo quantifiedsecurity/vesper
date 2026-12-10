@@ -18,12 +18,13 @@ use @vesper/ast::{
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{
-    ANSWER_A, ANSWER_END, ANSWER_FUNCTION, ANSWER_KIND, ANSWER_START, ANSWER_WIDTH, CALL_ROW_COUNT,
-    BOX_ROW_WIDTH, CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE, CALL_VAR_WIDTH, Ck
+    capability_source, ANSWER_A, ANSWER_END, ANSWER_FUNCTION, ANSWER_KIND, ANSWER_START,
+    ANSWER_WIDTH, CALL_ROW_COUNT, BOX_ROW_WIDTH, CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE,
+    CALL_VAR_WIDTH, Ck
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
-use @vesper/check-data::util::{add, n32, put_text_words, u32_at, u64_at, w};
+use @vesper/check-data::util::{add, n32, put_text_words, u32_at, u64_at, u8_at, w};
 use @vesper/check-pact::{
     MonoDiags, MonoPlan, mono_diags_new, session_is_ok, session_mono_plan, session_open
 };
@@ -79,6 +80,9 @@ const BYTE_BITS: u32 = 8;
 // ---------------------------------------------------------------- the words
 
 // The names and types of the plan input, written as they are first used.
+// Between a capability label and its source label in a plan input name.
+const CAPABILITY_SOURCE_SEPARATOR: u8 = 124;
+
 struct Enc {
     names: ChunkSeq[u64],
     name_count: u64,
@@ -118,13 +122,32 @@ fn enc_symbol(inout e: Enc, in names: Names, sym: u32) -> u64 {
     enc_name(inout e, in text.as_slice())
 }
 
+// The row label `label` (symbol + 1) as a name of the plan input. A
+// capability label (`$cap<start>`, `$fncap:<f>:<i>`) is written
+// `<label>|<source>`: the generative identity keeps the instances apart and
+// the source label (empty for an unlabelled effect) is what Pact selects
+// evidence on (`restore_slot_labels`).
+fn enc_label(inout e: Enc, in ck: Ck, label: u32) -> u64 {
+    let source = capability_source(in ck, label);
+    if source == NONE32 {
+        return enc_symbol(inout e, in ck.ctx.names, wrapping_sub(label, 1));
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(wrapping_sub(label, 1), inout text);
+    text.push(CAPABILITY_SOURCE_SEPARATOR);
+    if source != 0 {
+        ck.ctx.names.write(wrapping_sub(source, 1), inout text);
+    }
+    enc_name(inout e, text.as_slice())
+}
+
 // The index of type `ty` of `types`: its parts are written first.
-fn enc_type(inout e: Enc, in types: Types, in names: Names, ty: u32) -> u64 {
+fn enc_type(inout e: Enc, in ck: Ck, ty: u32) -> u64 {
     let known = u32_at(in e.memo, w(ty));
     if known != NONE32 {
         return w(known);
     }
-    let node = types.node(ty);
+    let node = ck.ctx.types.node(ty);
     let mut words = ChunkSeq::new[u64]();
     if node.kind == TyKind::Lit {
         words.push(TYPE_WORD_LITERAL);
@@ -133,12 +156,12 @@ fn enc_type(inout e: Enc, in types: Types, in names: Names, ty: u32) -> u64 {
     } else if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
         let mut args = ChunkSeq::new[u64]();
         for i in 0..w(node.n) {
-            let arg = enc_type(inout e, in types, in names, types.arg(ty, i));
+            let arg = enc_type(inout e, in ck, ck.ctx.types.arg(ty, i));
             args.push(arg);
         }
         if node.kind == TyKind::Named {
             words.push(TYPE_WORD_NAMED);
-            let name = enc_symbol(inout e, in names, node.name);
+            let name = enc_symbol(inout e, in ck.ctx.names, node.name);
             words.push(name);
         } else {
             words.push(TYPE_WORD_TUPLE);
@@ -148,27 +171,22 @@ fn enc_type(inout e: Enc, in types: Types, in names: Names, ty: u32) -> u64 {
     } else if node.kind == TyKind::Row {
         // `read_q_row`: the effects (label word, name, arguments), then the
         // tail; a label or tail is its name's index + 1, or 0.
-        let row = types.row(node.r2);
+        let row = ck.ctx.types.row(node.r2);
         let mut effects = ChunkSeq::new[u64]();
         for i in 0..w(row.n) {
-            let eff = types.effect_at(add(w(row.a), i));
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
             let mut args = ChunkSeq::new[u64]();
             for j in 0..w(eff.n) {
-                let arg = enc_type(
-                    inout e,
-                    in types,
-                    in names,
-                    u32_at(in types.items, add(w(eff.a), j))
-                );
+                let arg = enc_type(inout e, in ck, u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
                 args.push(arg);
             }
             if eff.label == 0 {
                 effects.push(0);
             } else {
-                let label = enc_symbol(inout e, in names, wrapping_sub(eff.label, 1));
+                let label = enc_label(inout e, in ck, eff.label);
                 effects.push(add(label, 1));
             }
-            let name = enc_symbol(inout e, in names, eff.name);
+            let name = enc_symbol(inout e, in ck.ctx.names, eff.name);
             effects.push(name);
             effects.push(args.len());
             effects.extend(in args.as_slice());
@@ -179,7 +197,7 @@ fn enc_type(inout e: Enc, in types: Types, in names: Names, ty: u32) -> u64 {
         if row.tail == 0 {
             words.push(0);
         } else {
-            let tail = enc_symbol(inout e, in names, wrapping_sub(row.tail, 1));
+            let tail = enc_symbol(inout e, in ck.ctx.names, wrapping_sub(row.tail, 1));
             words.push(add(tail, 1));
         }
     } else if node.kind == TyKind::Infer {
@@ -1065,7 +1083,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
                 let ty = u32_at(in ck.call_vars, add(slot, CALL_VAR_TYPE));
                 let key_word = enc_symbol(inout e, in ck.ctx.names, key);
                 body.push(key_word);
-                let ty_word = enc_type(inout e, in ck.ctx.types, in ck.ctx.names, ty);
+                let ty_word = enc_type(inout e, in ck, ty);
                 body.push(ty_word);
             }
             // The `use model` layers in effect at the call, outermost first,
@@ -1090,7 +1108,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
         let walked = walked_types(in ck, w(f.start), w(f.end), in tb_adts, inout walked_seen);
         body.push(walked.len());
         for k in 0..walked.len() {
-            let word = enc_type(inout e, in ck.ctx.types, in ck.ctx.names, u32_at(in walked, k));
+            let word = enc_type(inout e, in ck, u32_at(in walked, k));
             body.push(word);
         }
     }
@@ -1154,12 +1172,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             }
             body.push(start);
             body.push(end);
-            let ty_word = enc_type(
-                inout e,
-                in ck.ctx.types,
-                in ck.ctx.names,
-                n32(u64_at(in ck.box_coercions, add(row, 2)))
-            );
+            let ty_word = enc_type(inout e, in ck, n32(u64_at(in ck.box_coercions, add(row, 2))));
             body.push(ty_word);
             let name_word = enc_symbol(inout e, in ck.ctx.names, trait_node.name);
             body.push(name_word);
@@ -1178,8 +1191,22 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
 }
 
 fn intern_text(inout b: Ast, in names: Names, sym: u32) -> u32 {
+    intern_text_before(inout b, in names, sym, false)
+}
+
+// `intern_text`; with `identity`, a capability label written
+// `<label>|<source>` (`enc_label`) keeps only its label.
+fn intern_text_before(inout b: Ast, in names: Names, sym: u32, identity: bool) -> u32 {
     let mut bytes = ChunkSeq::new[u8]();
     names.write(sym, inout bytes);
+    if identity {
+        for i in 0..bytes.len() {
+            if u8_at(in bytes, i) == CAPABILITY_SOURCE_SEPARATOR {
+                bytes.truncate(i);
+                break;
+            }
+        }
+    }
     match String::from_utf8(in bytes.as_slice()) {
         Option::Some(text) => b.names.intern(in text.as_str()).id(),
         Option::None => none(),
@@ -1247,7 +1274,7 @@ fn row_into(inout b: Ast, in types: Types, in names: Names, row_id: u32) -> u32 
         let label = if eff.label == 0 {
             none()
         } else {
-            intern_text(inout b, in names, wrapping_sub(eff.label, 1))
+            intern_text_before(inout b, in names, wrapping_sub(eff.label, 1), true)
         };
         let name = intern_text(inout b, in names, eff.name);
         let list = list_of(inout b, in args);
