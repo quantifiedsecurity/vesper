@@ -7,9 +7,10 @@
 // What runs here: a script with no manifest, no scripting syntax and no
 // effects, on the evaluator for `--aot` and `--jit` alike (a pure script's
 // answer does not depend on how it runs). Everything else the launcher does
-// is `None` (the caller's command layers) or a decline: `--sandbox`, agent
-// mode, `cmd"..."`/`@cli`/`cli` and `script` imports, effects the evaluator
-// cannot host, and a source the front finds faulty. A script with no fence
+// is `None` (the caller's command layers) or a decline: `cmd"..."`/`@cli`/`cli` and `script` imports, effects the evaluator
+// cannot host, and a source the front finds faulty. A pure script on the
+// sandbox tier (`--sandbox`, agent mode) is built to a component and run by
+// the Rust host (script_sandbox.ves). A script with no fence
 // that imports `@vesper-std/env`, `fs` or `process` is built natively and run
 // (script_std.ves).
 use @vesper/cli-commands::tool::{compiler_command, tool};
@@ -38,6 +39,7 @@ use self::frontmatter::{
 };
 use self::script_deps::{plain_graph, scratch_manifest, script_directory};
 use self::script_embed::{embedded_source};
+use self::script_sandbox::{default_budget, has_effect_syntax, run_sandboxed};
 use self::script_std::{StdUse, rows_fit, run_native, std_use};
 use self::script_lock::{
     LockCheck, closure_digests, interface_deps, interface_digests, needs_digests, verify_lock
@@ -59,6 +61,10 @@ const MANIFEST_FENCE: Str = "```loom";
 const INNER_DOC_PREFIX: Str = "//!";
 const AGENT_MODE: Str = "VESPER_AGENT_MODE";
 const AGENT_MODE_ON: Str = "1";
+const GRANT_READ: Str = "--allow-read";
+const GRANT_WRITE: Str = "--allow-write";
+const GRANT_ENV: Str = "--allow-env";
+const EQUALS: u8 = 61;
 const TIER_AOT: Str = "--aot";
 const TIER_JIT: Str = "--jit";
 const TIER_SANDBOX: Str = "--sandbox";
@@ -348,6 +354,8 @@ pub fn launch(
             false,
             false,
             false,
+            default_budget(),
+            in "".as_bytes(),
             in trailing.as_slice()
         );
     }
@@ -393,6 +401,11 @@ pub fn launch(
         tier = script_tier_jit_value();
     }
     let trailing = trailing_after(in args, dashdash_at(in args));
+    let grants = grants_of(in args);
+    let mut fuel = default_budget();
+    if o.script_fuel {
+        fuel = o.fuel;
+    }
     run_script(
         in input.as_slice(),
         tier,
@@ -400,8 +413,73 @@ pub fn launch(
         o.script_has_ceiling,
         o.script_locked,
         true,
+        fuel,
+        in grants.as_slice(),
         in trailing.as_slice()
     )
+}
+
+// The launcher's `--allow-read`, `--allow-write` and `--allow-env` grants
+// (before any `--`), as the sandbox host takes them: the reads, then the
+// writes, then the environment names, each flag and its value NUL-terminated.
+fn grants_of(in args: Args) -> ChunkSeq[u8] {
+    let mut reads: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut writes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut envs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let end = dashdash_at(in args);
+    let mut i: u64 = 1;
+    loop {
+        if i >= end {
+            break;
+        }
+        let a = arg_bytes_at(in args, i);
+        i = wrapping_add(i, 1);
+        let text = a.as_slice();
+        let mut name_end = text.len();
+        let mut has_value = false;
+        for k in 0..text.len() {
+            if text.try_get(k).unwrap_or(0) == EQUALS && !has_value {
+                name_end = k;
+                has_value = true;
+            }
+        }
+        let name = text[0..name_end];
+        let is_read = eq(in name, in GRANT_READ);
+        let is_write = eq(in name, in GRANT_WRITE);
+        let is_env = eq(in name, in GRANT_ENV);
+        if !is_read && !is_write && !is_env {
+            continue;
+        }
+        let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if has_value {
+            value.extend(in text[wrapping_add(name_end, 1)..text.len()]);
+        } else if i < end {
+            let v = arg_bytes_at(in args, i);
+            value.extend(in v.as_slice());
+            i = wrapping_add(i, 1);
+        }
+        if is_read {
+            reads.extend(in GRANT_READ.as_bytes());
+            reads.push(0);
+            reads.extend(in value.as_slice());
+            reads.push(0);
+        } else if is_write {
+            writes.extend(in GRANT_WRITE.as_bytes());
+            writes.push(0);
+            writes.extend(in value.as_slice());
+            writes.push(0);
+        } else {
+            envs.extend(in GRANT_ENV.as_bytes());
+            envs.push(0);
+            envs.extend(in value.as_slice());
+            envs.push(0);
+        }
+    }
+    let mut all: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    all.extend(in reads.as_slice());
+    all.extend(in writes.as_slice());
+    all.extend(in envs.as_slice());
+    all
 }
 
 fn script_tier_jit_value() -> u64 {
@@ -459,6 +537,8 @@ fn run_script(
     cli_ceiling: bool,
     locked: bool,
     launcher: bool,
+    fuel: u64,
+    in grants_list: Slice[u8],
     in trailing: Slice[u8]
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
     let failure = read_failure(in path);
@@ -500,7 +580,20 @@ fn run_script(
         return Launched::LaunchStatus(wrapping_u64(error(in GRANTS_NEED_SANDBOX.as_bytes())));
     }
     if resolved == script_tier_sandbox() {
-        return Launched::LaunchDeclined;
+        // Built to a component and run by the Rust host. A fence, a
+        // standard import and anything an effect lowering could change stay
+        // with the Rust launcher.
+        if std_script || front.explicit || has_effect_syntax(in bytes.as_slice()) {
+            return Launched::LaunchDeclined;
+        }
+        let checked = run_pure(in path, bytes, in front, locked, true);
+        if !is_none_launch(in checked) {
+            return checked;
+        }
+        return match run_sandboxed(in path, fuel, in grants_list, in trailing) {
+            Option::Some(status) => Launched::LaunchStatus(status),
+            Option::None => Launched::LaunchDeclined,
+        };
     }
     // The manifest's ceiling against `--capability-ceiling`: its names are
     // sorted and diffed by the Rust loader, so only the empty one is read.
@@ -538,7 +631,7 @@ fn run_script(
     if front.dep_count != 0 {
         return run_with_dependencies(in path, bytes, in front, locked);
     }
-    run_pure(in path, bytes, in front, locked)
+    run_pure(in path, bytes, in front, locked, false)
 }
 
 // The front end of the script as `run` of a file, then its world and the
@@ -547,7 +640,8 @@ fn run_pure(
     in path: Slice[u8],
     source: ChunkSeq[u8],
     in front: Front,
-    locked: bool
+    locked: bool,
+    sandbox: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut front_args = args_new();
     args_push(inout front_args, in FRONT_COMMAND.as_bytes());
@@ -563,7 +657,7 @@ fn run_pure(
     if !dh_open_args(inout s, in front_args) {
         return Launched::LaunchDeclined;
     }
-    let got = run_in_session(inout s, in o, in path, source, in front, locked);
+    let got = run_in_session(inout s, in o, in path, source, in front, locked, sandbox);
     dh_close(inout s);
     got
 }
@@ -574,7 +668,8 @@ fn run_in_session(
     in path: Slice[u8],
     source: ChunkSeq[u8],
     in front: Front,
-    locked: bool
+    locked: bool,
+    sandbox: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
@@ -598,7 +693,7 @@ fn run_in_session(
     if check(inout s) != 0 {
         return Launched::LaunchDeclined;
     }
-    run_checked(inout s, in source.as_slice(), true)
+    run_checked(inout s, in source.as_slice(), true, sandbox)
 }
 
 // Whether `launched` is `LaunchNone`: the lock check let the run go on.
@@ -634,7 +729,8 @@ fn lock_ends_run(
 fn run_checked(
     inout s: HostSession,
     in source: Slice[u8],
-    held: bool
+    held: bool,
+    sandbox: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     if is_failure(world_decls(inout s, in source, held)) {
         return Launched::LaunchDeclined;
@@ -652,6 +748,10 @@ fn run_checked(
     }
     if param_count(in world, entry) != 0 || !main_result(in world, entry) {
         return Launched::LaunchStatus(wrapping_u64(error(in MAIN_INVALID.as_bytes())));
+    }
+    // A sandboxed script is built and run by the host: checked here.
+    if sandbox {
+        return Launched::LaunchNone;
     }
     // `world_decls` replaced the session's text: the evaluator's answer
     // comes back in it.

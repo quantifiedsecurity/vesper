@@ -1,0 +1,195 @@
+// The `--sandbox` tier and agent mode (#6624 slice 7): a script that passed
+// the launcher's checks is built to a `wasm32-wasip2` component by this
+// executable's own `build`, and run by the Rust Wasmtime host
+// `vesper-script-sandbox` (the shim that stays Rust) with the fuel, the
+// grants and the script's arguments, as `script_commands::execute` does.
+// Whatever does not build or cannot be started is a decline.
+use @vesper/cli-commands::tool::{locate};
+use @vesper/driver::{default_fuel};
+use @vesper-std/env::{current_exe_bytes};
+use @vesper-std/fs::{IoError, is_file_path, process_id, remove_file};
+use @vesper-std/process::{
+    ProcCommand, arg_bytes, command_path, env_bytes, null, release, spawn, stderr_stream, stdio,
+    stdout_stream, wait
+};
+use super::frontmatter::{contains};
+use super::single::{scratch_directory};
+
+const HOST_TOOL: Str = "script-sandbox";
+const BUILD_COMMAND: Str = "build";
+const TARGET_FLAG: Str = "--target";
+const TARGET_WASI: Str = "wasm32-wasip2";
+const OUTPUT_FLAG: Str = "-o";
+const COMPONENT_PREFIX: Str = "/vesper-script-";
+const COMPONENT_SUFFIX: Str = ".wasm";
+const ARGS_SEPARATOR: Str = "--";
+const COMPILER_ENV: Str = "VESPER_COMPILER";
+const SYNTAX_HANDLE: Str = "handle";
+const SYNTAX_EFFECT: Str = "effect";
+const SYNTAX_PERFORM: Str = "perform";
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+// The status of a child a signal ended: the shell's `128 + signal`.
+const SIGNAL_STATUS_BASE: u64 = 128;
+const STATUS_MASK: u64 = 255;
+
+// Whether the portable and stack-switching effect lowerings could differ
+// for `source`: a handler, an effect declaration or a perform. Those stay
+// with the Rust launcher.
+pub fn has_effect_syntax(in source: Slice[u8]) -> bool {
+    contains(in source, in SYNTAX_HANDLE)
+        || contains(in source, in SYNTAX_EFFECT)
+        || contains(in source, in SYNTAX_PERFORM)
+}
+
+fn push_decimal(inout target: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        push_decimal(inout target, n / DECIMAL_BASE);
+    }
+    target.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+fn add_arguments(inout command: ProcCommand, in list: Slice[u8]) eff [Ffi[StdProcess]] {
+    let mut at: u64 = 0;
+    loop {
+        if at >= list.len() {
+            break;
+        }
+        let mut end = at;
+        loop {
+            if end >= list.len() || list.try_get(end).unwrap_or(0) == 0 {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        arg_bytes(inout command, in list[at..end]);
+        at = wrapping_add(end, 1);
+    }
+}
+
+fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let text = match String::from_utf8(in path) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    handle Fail[IoError] in {
+        remove_file(in text.as_str());
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}
+
+// Build the script at `path` to the component `target`: whether it built.
+// The build's output is discarded.
+fn build_component(
+    in path: Slice[u8],
+    in target: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let me = handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    let exe = match me {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let mut command = command_path(in exe.as_slice());
+    arg_bytes(inout command, in BUILD_COMMAND.as_bytes());
+    arg_bytes(inout command, in TARGET_FLAG.as_bytes());
+    arg_bytes(inout command, in TARGET_WASI.as_bytes());
+    arg_bytes(inout command, in path);
+    arg_bytes(inout command, in OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout command, in target);
+    stdio(inout command, stdout_stream(), null());
+    stdio(inout command, stderr_stream(), null());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_e) => return false,
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => status.exited && status.code == 0,
+        Result::Err(_e) => false,
+    }
+}
+
+// Run the host on `component`: its exit status, or None when there is no
+// host to run. `grants` and `trailing` are NUL-terminated argument lists.
+fn run_host(
+    in component: Slice[u8],
+    fuel: u64,
+    in grants: Slice[u8],
+    in path: Slice[u8],
+    in trailing: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let host = locate(in HOST_TOOL.as_bytes());
+    if host.len() == 0 {
+        return Option::None;
+    }
+    let mut command = command_path(in host.as_slice());
+    arg_bytes(inout command, in component);
+    let mut budget: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout budget, fuel);
+    arg_bytes(inout command, in budget.as_slice());
+    add_arguments(inout command, in grants);
+    arg_bytes(inout command, in ARGS_SEPARATOR.as_bytes());
+    arg_bytes(inout command, in path);
+    add_arguments(inout command, in trailing);
+    // As `tool_commands::run` does: the host's compiler is this one.
+    let me = handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    match me {
+        Option::Some(p) => env_bytes(inout command, in COMPILER_ENV, in p.as_slice()),
+        Option::None => (),
+    }
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_e) => return Option::None,
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => {
+            if status.exited {
+                return Option::Some(wrapping_u64(status.code) & STATUS_MASK);
+            }
+            Option::Some(wrapping_add(SIGNAL_STATUS_BASE, widen_u64(status.signal)))
+        },
+        Result::Err(_e) => Option::None,
+    }
+}
+
+// The script at `path`, already checked, built and run in the sandbox:
+// its exit status, or None when it is not run here. `fuel` is the budget
+// (`--fuel` or the default), `grants` the `--allow-*` pairs and `trailing`
+// the script's arguments, each NUL-terminated.
+pub fn run_sandboxed(
+    in path: Slice[u8],
+    fuel: u64,
+    in grants: Slice[u8],
+    in trailing: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut component = scratch_directory();
+    component.extend(in COMPONENT_PREFIX.as_bytes());
+    push_decimal(inout component, widen_u64(process_id()));
+    component.extend(in COMPONENT_SUFFIX.as_bytes());
+    let mut status: Option[u64] = Option::None;
+    if build_component(in path, in component.as_slice()) && is_file_path(in component.as_slice()) {
+        status = run_host(in component.as_slice(), fuel, in grants, in path, in trailing);
+    }
+    remove_quietly(in component.as_slice());
+    status
+}
+
+// The fuel of a sandboxed script when `--fuel` is not given.
+pub fn default_budget() -> u64 {
+    default_fuel()
+}
