@@ -1,0 +1,1111 @@
+// `vesper-fuzz` and `vesper-refute` from the command line to the exit status
+// (crates/vesper-tools/src/fuzz.rs `fuzz` and `refute`): every line printed
+// and every error text is what the Rust tools print.
+use self::campaign::{
+    Mode, Plan, Report, campaign, nondeterministic, nondeterministic_kind, push_hex_literal,
+    refuted_kind, replay, shrink, tapes_count, tapes_get
+};
+use self::carrier::{Value, draw_args, literals, push_call_args, zero};
+use self::compiler::{Compiler, finish, locate, not_found_text, start};
+use self::files::{io_message, join_path, list_dir, make_dir, read_file, write_file};
+use self::options::{FUZZ_HELP, Options, Parse, REFUTE_HELP, decimal, options_new, parse};
+use self::regress::write_regression;
+use self::service::{
+    CallStatus, Coverage, Failure, Target, coverage_compile, native, returns_bool, same_signature,
+    signature_tail, target
+};
+use self::source::{MAX_TAPE_LEN, source_strict};
+use @vesper/crucible::{Verdict, tape_parse, tape_to_text};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, arguments, print, push_decimal, push_hex,
+    report_error, same
+};
+use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start};
+use @vesper-std/fs::is_dir_path;
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+
+// The executions of a campaign when `--execs` is not given.
+const DEFAULT_EXECS: u64 = 2000;
+const DEFAULT_NATIVE_EXECS: u64 = 200;
+const DEFAULT_REFUTE_EXECS: u64 = 5000;
+// What `ShadowReport::LIMITATION` says.
+const SHADOW_LIMITATION: Str = "finite differential testing over generated inputs is not an equivalence proof";
+const SHADOW_NATIVE: Str = "one process as native code, cross-checked with the evaluator";
+const SHADOW_EVALUATOR: Str = "the evaluator";
+const TAPE_EXTENSION: Str = ".tape";
+const TAPE_NAME_HEX_BYTES: u64 = 8;
+const NOT_UTF8: Str = "stream did not contain valid UTF-8";
+const BOOL_TYPE: Str = "bool";
+// The longest header `TapeError::UnknownHeader` keeps.
+const HEADER_CHARS: u64 = 64;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+
+fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn put_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.extend(in text);
+}
+
+fn put_number(inout r#out: ChunkSeq[u8], n: u64) {
+    push_decimal(inout r#out, n);
+}
+
+// An error text that is `<path>: ` and then `rest`.
+fn path_error(in path: Slice[u8], in rest: Slice[u8], inout error: ChunkSeq[u8]) {
+    error.extend(in path);
+    error.extend(in ": ".as_bytes());
+    error.extend(in rest);
+}
+
+fn copy_bytes(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+fn copy_words(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.extend(in words);
+    r#out
+}
+
+fn setup_failed(in f: Failure, inout error: ChunkSeq[u8]) -> u64 {
+    error.extend(in f.text.as_slice());
+    if f.panicked { EXIT_PANIC } else { EXIT_FAILED }
+}
+
+// `tape_inline`: the words as `0x..`, separated by spaces.
+fn push_tape_inline(inout r#out: ChunkSeq[u8], in tape: Slice[u64]) {
+    for i in 0..tape.len() {
+        if i != 0 {
+            r#out.push(SPACE);
+        }
+        match tape.try_get(i) {
+            Option::Some(w) => push_hex_literal(inout r#out, w),
+            Option::None => (),
+        }
+    }
+}
+
+fn valid_text(in bytes: Slice[u8]) -> bool {
+    match String::from_utf8(in bytes) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn same_carriers(in a: Target, in b: Target) -> bool {
+    if a.carriers.len() != b.carriers.len() {
+        return false;
+    }
+    for i in 0..a.carriers.len() {
+        if a.carriers.try_get(i) != b.carriers.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The compiler service for `input`, or the error text.
+fn begin(
+    in input: Slice[u8],
+    fuel: u64
+) -> Result[Compiler, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let located = locate();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match located {
+        Option::Some(path) => {
+            match start(in path.as_slice(), in input, fuel) {
+                Result::Ok(c) => {
+                    return Result::Ok(c);
+                },
+                Result::Err(text) => {
+                    path_error(in input, in text.as_slice(), inout error);
+                },
+            }
+        },
+        Option::None => {
+            let text = not_found_text();
+            path_error(in input, in text.as_slice(), inout error);
+        },
+    }
+    Result::Err(error)
+}
+
+// Load the module and start the service on it; the session runs on the
+// service, which is then closed.
+fn load(
+    in o: Options,
+    in source: Slice[u8],
+    refute: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    match begin(in o.input.as_slice(), o.fuel) {
+        Result::Ok(started) => {
+            let mut c = started;
+            let status = if refute {
+                refute_session(inout c, in o, in source, inout r#out, inout error)
+            } else {
+                fuzz_session(inout c, in o, in source, inout r#out, inout error)
+            };
+            finish(sink c);
+            status
+        },
+        Result::Err(text) => {
+            error.extend(in text.as_slice());
+            EXIT_FAILED
+        },
+    }
+}
+
+// The module's text; false, with the error, when it cannot be read.
+fn read_module(
+    in o: Options,
+    inout source: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_file(in o.input.as_slice(), inout source) {
+        Option::Some(e) => {
+            io_message(in o.input.as_slice(), e, inout error);
+            return false;
+        },
+        Option::None => (),
+    }
+    if !valid_text(in source.as_slice()) {
+        path_error(in o.input.as_slice(), in NOT_UTF8.as_bytes(), inout error);
+        return false;
+    }
+    true
+}
+
+// `native coverage[ (shadow X)]: ...`, as the campaigns announce a compiled
+// target.
+fn push_coverage(
+    inout r#out: ChunkSeq[u8],
+    cov: Coverage,
+    in shadow: Slice[u8],
+    has_shadow: bool,
+    fuel: u64
+) {
+    put(inout r#out, in "native coverage");
+    if has_shadow {
+        put(inout r#out, in " (shadow ");
+        put_bytes(inout r#out, in shadow);
+        r#out.push(41);
+    }
+    put(inout r#out, in ": ");
+    put_number(inout r#out, cov.functions);
+    put(inout r#out, in " function(s), ");
+    put_number(inout r#out, cov.edges);
+    put(inout r#out, in " edge counter(s), ");
+    put_number(inout r#out, cov.comparisons);
+    put(inout r#out, in " comparison site(s), fuel ");
+    put_number(inout r#out, fuel);
+    put(inout r#out, in " block(s)\n");
+}
+
+// A failing tape and why it fails, as the campaign settles on it.
+pub struct Settled {
+    pub tape: ChunkSeq[u64],
+    pub kind: ChunkSeq[u8],
+    pub detail: ChunkSeq[u8],
+    pub runs: u64,
+}
+
+// Shrink a failing tape; one that does not replay is reported as it was
+// found, with failure kind `nondeterministic`.
+fn settle(
+    inout c: Compiler,
+    in plan: Plan,
+    in tape: Slice[u64],
+    in kind: Slice[u8],
+    in detail: Slice[u8],
+    inout args_out: ChunkSeq[Value]
+) -> Settled eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let shrunk = shrink(inout c, in plan, in tape, inout args_out);
+    if shrunk.ok {
+        Settled { tape: shrunk.tape, kind: shrunk.kind, detail: shrunk.detail, runs: shrunk.runs }
+    } else {
+        Settled {
+            tape: copy_words(in tape),
+            kind: nondeterministic_kind(),
+            detail: nondeterministic(in kind, in detail, in shrunk.verdict.as_slice()),
+            runs: 1,
+        }
+    }
+}
+
+// Regenerate the arguments a tape encodes (strict replay).
+fn args_of(in carriers: Slice[u64], in tape: Slice[u64]) -> Option[ChunkSeq[Value]] {
+    let mut words = copy_words(in tape);
+    let mut src = source_strict(sink words, MAX_TAPE_LEN);
+    draw_args(inout src, in carriers)
+}
+
+// ---------------------------------------------------------------------------
+// The corpus.
+
+// `TapeError` as `{:?}` writes it, for a tape file that does not parse.
+fn push_tape_error(inout r#out: ChunkSeq[u8], code: u64, index: u64, in header: Slice[u8]) {
+    if code == 1 {
+        put(inout r#out, in "MissingHeader");
+    } else if code == 2 {
+        put(inout r#out, in "UnknownHeader(");
+        let mut shown = header.len();
+        if shown > HEADER_CHARS {
+            shown = HEADER_CHARS;
+        }
+        push_debug_text(inout r#out, in header[0..shown]);
+        r#out.push(41);
+    } else if code == 3 {
+        put(inout r#out, in "BadValue { index: ");
+        put_number(inout r#out, index);
+        put(inout r#out, in " }");
+    } else {
+        put(inout r#out, in "TooLong { limit: ");
+        put_number(inout r#out, MAX_TAPE_LEN);
+        put(inout r#out, in " }");
+    }
+}
+
+fn push_debug_text(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.push(34);
+    for i in 0..text.len() {
+        match text.try_get(i) {
+            Option::Some(b) => {
+                if b == 34 {
+                    put(inout r#out, in "\\\"");
+                } else if b == 92 {
+                    put(inout r#out, in "\\\\");
+                } else if b == 10 {
+                    put(inout r#out, in "\\n");
+                } else if b == 13 {
+                    put(inout r#out, in "\\r");
+                } else if b == 9 {
+                    put(inout r#out, in "\\t");
+                } else {
+                    r#out.push(b);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    r#out.push(34);
+}
+
+fn is_tape_name(in name: Slice[u8]) -> bool {
+    let ext = TAPE_EXTENSION.as_bytes();
+    if name.len() <= ext.len() {
+        return false;
+    }
+    same(in name[wrapping_sub(name.len(), ext.len())..name.len()], in ext)
+}
+
+// A counterexample found before the campaign: a saved tape that fails.
+pub struct Found {
+    pub has: bool,
+    pub tape: ChunkSeq[u64],
+    pub kind: ChunkSeq[u8],
+    pub detail: ChunkSeq[u8],
+    pub at: ChunkSeq[u8],
+}
+
+fn found_none() -> Found {
+    Found {
+        has: false,
+        tape: ChunkSeq::new[u64](),
+        kind: ChunkSeq::new[u8](),
+        detail: ChunkSeq::new[u8](),
+        at: ChunkSeq::new[u8](),
+    }
+}
+
+// Replay one saved tape; false, with the error, when it cannot be read.
+fn replay_tape(
+    inout c: Compiler,
+    in plan: Plan,
+    in path: Slice[u8],
+    inout found: Found,
+    inout args_out: ChunkSeq[Value],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match read_file(in path, inout data) {
+        Option::Some(e) => {
+            io_message(in path, e, inout error);
+            return false;
+        },
+        Option::None => (),
+    }
+    let tape = match String::from_utf8(in data.as_slice()) {
+        Option::Some(text) => {
+            let parsed = tape_parse(in text.as_str(), MAX_TAPE_LEN);
+            if parsed.code != 0 {
+                path_error(in path, in "".as_bytes(), inout error);
+                push_tape_error(
+                    inout error,
+                    parsed.code,
+                    parsed.index,
+                    in data[parsed.start..parsed.end]
+                );
+                return false;
+            }
+            parsed.values
+        },
+        Option::None => {
+            path_error(in path, in NOT_UTF8.as_bytes(), inout error);
+            return false;
+        },
+    };
+    let fate = replay(inout c, in plan, in tape.as_slice(), inout args_out);
+    if fate.verdict != Verdict::Fail {
+        return true;
+    }
+    let shrunk = shrink(inout c, in plan, in tape.as_slice(), inout args_out);
+    if !shrunk.ok {
+        put_error_corpus(in path, in shrunk.verdict.as_slice(), inout error);
+        return false;
+    }
+    found.has = true;
+    found.tape = shrunk.tape;
+    found.kind = shrunk.kind;
+    found.detail = shrunk.detail;
+    found.at.extend(in "corpus ".as_bytes());
+    found.at.extend(in path);
+    true
+}
+
+// `corpus tape <path> stopped failing: DoesNotFail(<verdict>)`.
+fn put_error_corpus(in path: Slice[u8], in verdict: Slice[u8], inout error: ChunkSeq[u8]) {
+    put(inout error, in "corpus tape ");
+    put_bytes(inout error, in path);
+    put(inout error, in " stopped failing: DoesNotFail(");
+    put_bytes(inout error, in verdict);
+    error.push(41);
+}
+
+// Replay every saved tape of `dir` in order until one fails; `replayed`
+// counts them.
+fn replay_corpus(
+    inout c: Compiler,
+    in plan: Plan,
+    in dir: Slice[u8],
+    inout found: Found,
+    inout replayed: u64,
+    inout args_out: ChunkSeq[Value],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if !is_dir_path(in dir) {
+        return true;
+    }
+    let mut names: Entries = Entries {
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u32](),
+    };
+    match list_dir(in dir, inout names) {
+        Option::Some(e) => {
+            io_message(in dir, e, inout error);
+            return false;
+        },
+        Option::None => (),
+    }
+    for i in 0..entry_count(in names) {
+        let start = entry_start(in names, i);
+        let end = entry_end(in names, i);
+        if !is_tape_name(in names.bytes[start..end]) {
+            continue;
+        }
+        let path = join_path(in dir, in names.bytes[start..end]);
+        replayed = wrapping_add(replayed, 1);
+        if !replay_tape(
+            inout c,
+            in plan,
+            in path.as_slice(),
+            inout found,
+            inout args_out,
+            inout error
+        ) {
+            return false;
+        }
+        if found.has {
+            break;
+        }
+    }
+    true
+}
+
+// Save the campaign's corpus (and the failing tape) under `dir`, each as
+// `<first 16 hex digits of its BLAKE3>.tape`.
+fn save_corpus(
+    in dir: Slice[u8],
+    in report: Report,
+    in failing: Slice[u64],
+    has_failing: bool,
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match make_dir(in dir) {
+        Option::Some(e) => {
+            io_message(in dir, e, inout error);
+            return false;
+        },
+        Option::None => (),
+    }
+    let count = tapes_count(in report.corpus);
+    let total = if has_failing {
+        wrapping_add(count, 1)
+    } else {
+        count
+    };
+    for i in 0..total {
+        let words = if i < count {
+            tapes_get(in report.corpus, i)
+        } else {
+            copy_words(in failing)
+        };
+        if !save_tape(in dir, in words.as_slice(), inout error) {
+            return false;
+        }
+    }
+    true
+}
+
+fn save_tape(
+    in dir: Slice[u8],
+    in words: Slice[u64],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let text = tape_to_text(in words);
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in text.as_slice()), inout digest);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..TAPE_NAME_HEX_BYTES {
+        match digest.try_get(i) {
+            Option::Some(b) => push_hex(inout name, widen_u64(b), 2),
+            Option::None => (),
+        }
+    }
+    name.extend(in TAPE_EXTENSION.as_bytes());
+    let path = join_path(in dir, in name.as_slice());
+    match write_file(in path.as_slice(), in text.as_slice()) {
+        Option::Some(e) => {
+            io_message(in path.as_slice(), e, inout error);
+            false
+        },
+        Option::None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `vesper-fuzz`.
+
+// The regression the fuzzer writes for a counterexample.
+fn fuzz_regression(
+    inout c: Compiler,
+    in o: Options,
+    in source: Slice[u8],
+    in tail: Slice[u8],
+    in call: Slice[u8],
+    in kind: Slice[u8],
+    in tape: Slice[u64],
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut stem = copy_bytes(in o.target.as_slice());
+    put(inout stem, in "_regression");
+    let mut comment: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout comment, in "vesper fuzz [");
+    for i in 0..kind.len() {
+        match kind.try_get(i) {
+            Option::Some(b) => {
+                if b == LINE_FEED {
+                    comment.push(SPACE);
+                } else {
+                    comment.push(b);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    put(inout comment, in "] tape ");
+    push_tape_inline(inout comment, in tape);
+    let body = regression_body(in o.target.as_slice(), in tail, in call);
+    write_regression(
+        inout c,
+        in source,
+        in o.regressions.as_slice(),
+        in stem.as_slice(),
+        in comment.as_slice(),
+        in body.as_slice(),
+        inout r#out,
+        inout error
+    )
+}
+
+// `fn {name}() <tail> {` and the call of the target.
+fn regression_body(in target: Slice[u8], in tail: Slice[u8], in call: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout body, in "fn {name}() ");
+    put_bytes(inout body, in tail);
+    put(inout body, in " {\n    ");
+    put_bytes(inout body, in target);
+    body.push(40);
+    put_bytes(inout body, in call);
+    put(inout body, in ")\n}\n");
+    body
+}
+
+fn fuzz_session(
+    inout c: Compiler,
+    in o: Options,
+    in source: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let t = match target(inout c, in o.target.as_slice(), in "fuzz target") {
+        Result::Ok(t) => t,
+        Result::Err(f) => {
+            return setup_failed(in f, inout error);
+        },
+    };
+    let tail = match signature_tail(inout c, in o.target.as_slice()) {
+        Result::Ok(tail) => tail,
+        Result::Err(f) => {
+            return setup_failed(in f, inout error);
+        },
+    };
+    if o.has_differential {
+        let s = match target(inout c, in o.differential.as_slice(), in "differential shadow") {
+            Result::Ok(s) => s,
+            Result::Err(f) => {
+                return setup_failed(in f, inout error);
+            },
+        };
+        if !same_signature(in s, in t) {
+            put(inout error, in "differential shadow '");
+            put_bytes(inout error, in o.differential.as_slice());
+            put(inout error, in "' must have the same parameter and result types as '");
+            put_bytes(inout error, in o.target.as_slice());
+            error.push(39);
+            return EXIT_FAILED;
+        }
+    }
+    if o.native {
+        if t.effectful {
+            put(inout error, in "--native supports effect-free targets; '");
+            put_bytes(inout error, in o.target.as_slice());
+            put(inout error, in "' declares effects (fuzz it in the evaluator)");
+            return EXIT_FAILED;
+        }
+        let mut zeros: ChunkSeq[Value] = ChunkSeq::new[Value]();
+        for i in 0..t.carriers.len() {
+            match t.carriers.try_get(i) {
+                Option::Some(k) => zeros.push(zero(k)),
+                Option::None => (),
+            }
+        }
+        let probe = native(
+            inout c,
+            in o.target.as_slice(),
+            in tail.as_slice(),
+            in zeros.as_slice()
+        );
+        if probe.call.status == CallStatus::Panicked {
+            error.extend(in probe.call.text.as_slice());
+            return EXIT_PANIC;
+        }
+        if !probe.compiled || probe.call.status == CallStatus::Failed {
+            put(inout error, in "--native: '");
+            put_bytes(inout error, in o.target.as_slice());
+            if probe.compiled {
+                put(inout error, in "' failed natively on zero arguments: ");
+            } else {
+                put(inout error, in "' is outside the native batch subset: ");
+            }
+            put_bytes(inout error, in probe.call.text.as_slice());
+            return EXIT_FAILED;
+        }
+    }
+    let mut has_coverage = false;
+    let mut coverage_id: u64 = 0;
+    let mut has_shadow_coverage = false;
+    let mut shadow_coverage_id: u64 = 0;
+    if o.native_coverage {
+        match coverage_compile(inout c, in o.target.as_slice()) {
+            Result::Ok(cov) => {
+                coverage_id = cov.id;
+                has_coverage = true;
+                push_coverage(inout r#out, cov, in "".as_bytes(), false, o.fuel);
+            },
+            Result::Err(f) => {
+                return setup_failed(in f, inout error);
+            },
+        }
+        if o.has_differential {
+            match coverage_compile(inout c, in o.differential.as_slice()) {
+                Result::Ok(cov) => {
+                    shadow_coverage_id = cov.id;
+                    has_shadow_coverage = true;
+                    let same_name = same(in o.differential.as_slice(), in o.target.as_slice());
+                    push_coverage(
+                        inout r#out,
+                        cov,
+                        in o.differential.as_slice(),
+                        !same_name,
+                        o.fuel
+                    );
+                },
+                Result::Err(f) => {
+                    return setup_failed(in f, inout error);
+                },
+            }
+        }
+    }
+    let execs = if o.has_execs {
+        o.execs
+    } else if o.native {
+        DEFAULT_NATIVE_EXECS
+    } else {
+        DEFAULT_EXECS
+    };
+    let plan = Plan {
+        mode: Mode::Fuzz,
+        name: copy_bytes(in o.target.as_slice()),
+        carriers: copy_words(in t.carriers.as_slice()),
+        native: o.native,
+        tail: copy_bytes(in tail.as_slice()),
+        has_shadow: o.has_differential,
+        shadow: copy_bytes(in o.differential.as_slice()),
+        has_coverage: has_coverage,
+        coverage: coverage_id,
+        has_shadow_coverage: has_shadow_coverage,
+        shadow_coverage: shadow_coverage_id,
+        constants: literals(in source),
+        has_requires: false,
+        requires: ChunkSeq::new[u8](),
+        seed: o.seed,
+        execs: execs,
+        random: o.random,
+    };
+    let mut args_out: ChunkSeq[Value] = ChunkSeq::new[Value]();
+    let mut found = found_none();
+    let mut replayed: u64 = 0;
+    if o.has_corpus {
+        if !replay_corpus(
+            inout c,
+            in plan,
+            in o.corpus.as_slice(),
+            inout found,
+            inout replayed,
+            inout args_out,
+            inout error
+        ) {
+            return EXIT_FAILED;
+        }
+    }
+    if !found.has {
+        let report = campaign(inout c, in plan, inout args_out);
+        if report.found {
+            let settled = settle(
+                inout c,
+                in plan,
+                in report.tape.as_slice(),
+                in report.kind.as_slice(),
+                in report.detail.as_slice(),
+                inout args_out
+            );
+            found.has = true;
+            found.tape = settled.tape;
+            found.kind = settled.kind;
+            found.detail = settled.detail;
+            found.at.extend(in "execution ".as_bytes());
+            push_decimal(inout found.at, report.found_at);
+        }
+        put(inout r#out, in "fuzz ");
+        put_bytes(inout r#out, in o.target.as_slice());
+        put(inout r#out, in ": ");
+        put_number(inout r#out, report.execs);
+        put(inout r#out, in " execution(s), ");
+        put_number(inout r#out, report.invalid);
+        put(inout r#out, in " invalid, ");
+        let entries = tapes_count(in report.corpus);
+        put_number(inout r#out, entries);
+        if entries == 1 {
+            put(inout r#out, in " corpus entry, ");
+        } else {
+            put(inout r#out, in " corpus entries, ");
+        }
+        put_number(inout r#out, report.features);
+        put(inout r#out, in " feature(s)");
+        if replayed > 0 {
+            put(inout r#out, in ", ");
+            put_number(inout r#out, replayed);
+            put(inout r#out, in " corpus tape(s) replayed");
+        }
+        r#out.push(LINE_FEED);
+        if o.has_corpus {
+            if !save_corpus(
+                in o.corpus.as_slice(),
+                in report,
+                in found.tape.as_slice(),
+                found.has,
+                inout error
+            ) {
+                return EXIT_FAILED;
+            }
+        }
+    }
+    if o.has_differential {
+        put(inout r#out, in "differential against ");
+        put_bytes(inout r#out, in o.differential.as_slice());
+        put(inout r#out, in ": isolation unavailable (both sides ran in ");
+        if o.native_coverage {
+            put(inout r#out, in SHADOW_NATIVE);
+        } else {
+            put(inout r#out, in SHADOW_EVALUATOR);
+        }
+        put(inout r#out, in "); ");
+        put(inout r#out, in SHADOW_LIMITATION);
+        r#out.push(LINE_FEED);
+    }
+    if !found.has {
+        put(inout r#out, in "no failure found within budget\n");
+        return EXIT_OK;
+    }
+    let args = match args_of(in t.carriers.as_slice(), in found.tape.as_slice()) {
+        Option::Some(a) => a,
+        Option::None => {
+            put(inout error, in "tape does not regenerate arguments: Overrun");
+            return EXIT_FAILED;
+        },
+    };
+    let mut call: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_call_args(inout call, in args.as_slice());
+    put(inout r#out, in "counterexample (");
+    put_bytes(inout r#out, in found.at.as_slice());
+    put(inout r#out, in "): ");
+    put_bytes(inout r#out, in o.target.as_slice());
+    r#out.push(40);
+    put_bytes(inout r#out, in call.as_slice());
+    put(inout r#out, in ")\nfailure [");
+    put_bytes(inout r#out, in found.kind.as_slice());
+    put(inout r#out, in "]: ");
+    put_bytes(inout r#out, in found.detail.as_slice());
+    put(inout r#out, in "\ntape: ");
+    push_tape_inline(inout r#out, in found.tape.as_slice());
+    r#out.push(LINE_FEED);
+    if o.has_regressions {
+        if !fuzz_regression(
+            inout c,
+            in o,
+            in source,
+            in tail.as_slice(),
+            in call.as_slice(),
+            in found.kind.as_slice(),
+            in found.tape.as_slice(),
+            inout r#out,
+            inout error
+        ) {
+            return EXIT_FAILED;
+        }
+    }
+    put(inout error, in "fuzz: counterexample found for '");
+    put_bytes(inout error, in o.target.as_slice());
+    error.push(39);
+    EXIT_FAILED
+}
+
+// ---------------------------------------------------------------------------
+// `vesper-refute`.
+
+fn refute_regression(
+    inout c: Compiler,
+    in o: Options,
+    in source: Slice[u8],
+    in call: Slice[u8],
+    in tape: Slice[u64],
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    // The contract's effect row: calling it needs it even where this input
+    // does not raise.
+    let tail = match signature_tail(inout c, in o.target.as_slice()) {
+        Result::Ok(tail) => tail,
+        Result::Err(f) => {
+            let _ = setup_failed(in f, inout error);
+            return false;
+        },
+    };
+    let mut stem = copy_bytes(in o.target.as_slice());
+    put(inout stem, in "_refuted");
+    let mut comment: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout comment, in "vesper verify --refute: ");
+    put_bytes(inout comment, in o.target.as_slice());
+    put(inout comment, in " is false here; tape ");
+    push_tape_inline(inout comment, in tape);
+    let body = regression_body(in o.target.as_slice(), in tail.as_slice(), in call);
+    write_regression(
+        inout c,
+        in source,
+        in o.regressions.as_slice(),
+        in stem.as_slice(),
+        in comment.as_slice(),
+        in body.as_slice(),
+        inout r#out,
+        inout error
+    )
+}
+
+// `verify --refute: '<name>' could not be evaluated: [kind] detail (tape ..)`.
+fn crashed(in o: Options, in s: Settled, inout error: ChunkSeq[u8]) -> u64 {
+    put(inout error, in "verify --refute: '");
+    put_bytes(inout error, in o.target.as_slice());
+    put(inout error, in "' could not be evaluated: [");
+    put_bytes(inout error, in s.kind.as_slice());
+    put(inout error, in "] ");
+    put_bytes(inout error, in s.detail.as_slice());
+    put(inout error, in " (tape ");
+    push_tape_inline(inout error, in s.tape.as_slice());
+    error.push(41);
+    EXIT_FAILED
+}
+
+// `verify --refute: a counterexample to '<name>' did not reproduce (..); tape ..`.
+fn unreproducible(
+    in o: Options,
+    in s: Settled,
+    has_why: bool,
+    invalid: u64,
+    inout error: ChunkSeq[u8]
+) -> u64 {
+    put(inout error, in "verify --refute: a counterexample to '");
+    put_bytes(inout error, in o.target.as_slice());
+    put(inout error, in "' did not reproduce (");
+    if has_why {
+        if invalid == 0 {
+            put(inout error, in "Some(Overrun)");
+        } else {
+            put(inout error, in "Some(Rejected)");
+        }
+    } else {
+        put(inout error, in "None");
+    }
+    put(inout error, in "); tape ");
+    push_tape_inline(inout error, in s.tape.as_slice());
+    EXIT_FAILED
+}
+
+fn refute_session(
+    inout c: Compiler,
+    in o: Options,
+    in source: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let contract = match target(inout c, in o.target.as_slice(), in "contract") {
+        Result::Ok(t) => t,
+        Result::Err(f) => {
+            return setup_failed(in f, inout error);
+        },
+    };
+    if !returns_bool(in contract) {
+        put(inout error, in "contract '");
+        put_bytes(inout error, in o.target.as_slice());
+        put(inout error, in "' must return bool, not ");
+        put_bytes(inout error, in contract.result.as_slice());
+        return EXIT_FAILED;
+    }
+    if o.has_requires {
+        let p = match target(inout c, in o.requires.as_slice(), in "precondition") {
+            Result::Ok(p) => p,
+            Result::Err(f) => {
+                return setup_failed(in f, inout error);
+            },
+        };
+        if !same_carriers(in p, in contract) || !returns_bool(in p) {
+            put(inout error, in "precondition '");
+            put_bytes(inout error, in o.requires.as_slice());
+            put(inout error, in "' must take the contract's parameters and return bool");
+            return EXIT_FAILED;
+        }
+    }
+    let execs = if o.has_execs {
+        o.execs
+    } else {
+        DEFAULT_REFUTE_EXECS
+    };
+    let mut has_coverage = false;
+    let mut coverage_id: u64 = 0;
+    if o.native_coverage {
+        match coverage_compile(inout c, in o.target.as_slice()) {
+            Result::Ok(cov) => {
+                coverage_id = cov.id;
+                has_coverage = true;
+                push_coverage(inout r#out, cov, in "".as_bytes(), false, o.fuel);
+            },
+            Result::Err(f) => {
+                return setup_failed(in f, inout error);
+            },
+        }
+    }
+    let plan = Plan {
+        mode: Mode::Refute,
+        name: copy_bytes(in o.target.as_slice()),
+        carriers: copy_words(in contract.carriers.as_slice()),
+        native: false,
+        tail: ChunkSeq::new[u8](),
+        has_shadow: false,
+        shadow: ChunkSeq::new[u8](),
+        has_coverage: has_coverage,
+        coverage: coverage_id,
+        has_shadow_coverage: false,
+        shadow_coverage: 0,
+        constants: literals(in source),
+        has_requires: o.has_requires,
+        requires: copy_bytes(in o.requires.as_slice()),
+        seed: o.seed,
+        execs: execs,
+        random: false,
+    };
+    let mut args_out: ChunkSeq[Value] = ChunkSeq::new[Value]();
+    let report = campaign(inout c, in plan, inout args_out);
+    if !report.found {
+        put(inout r#out, in "refute ");
+        put_bytes(inout r#out, in o.target.as_slice());
+        put(inout r#out, in ": no counterexample found within budget (");
+        put_number(inout r#out, report.execs);
+        put(inout r#out, in " execution(s), ");
+        put_number(inout r#out, tapes_count(in report.corpus));
+        put(inout r#out, in " boundary witness(es)); continue with Lean proving\n");
+        return EXIT_OK;
+    }
+    let settled = settle(
+        inout c,
+        in plan,
+        in report.tape.as_slice(),
+        in report.kind.as_slice(),
+        in report.detail.as_slice(),
+        inout args_out
+    );
+    let flaky = nondeterministic_kind();
+    if same(in settled.kind.as_slice(), in flaky.as_slice()) {
+        return unreproducible(in o, in settled, false, 0, inout error);
+    }
+    if !same(in settled.kind.as_slice(), in refuted_kind().as_bytes()) {
+        return crashed(in o, in settled, inout error);
+    }
+    // Re-establish the refutation from the saved tape alone.
+    let fate = replay(inout c, in plan, in settled.tape.as_slice(), inout args_out);
+    if fate.verdict == Verdict::Invalid {
+        return unreproducible(in o, in settled, true, fate.invalid, inout error);
+    }
+    if fate.verdict == Verdict::Pass {
+        return unreproducible(in o, in settled, false, 0, inout error);
+    }
+    if !same(in fate.kind.as_slice(), in refuted_kind().as_bytes()) {
+        return crashed(in o, in settled, inout error);
+    }
+    let mut call: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_call_args(inout call, in args_out.as_slice());
+    put(inout r#out, in "refute ");
+    put_bytes(inout r#out, in o.target.as_slice());
+    put(inout r#out, in ": counterexample ");
+    put_bytes(inout r#out, in o.target.as_slice());
+    r#out.push(40);
+    put_bytes(inout r#out, in call.as_slice());
+    put(inout r#out, in ") is false (found after ");
+    put_number(inout r#out, report.found_at);
+    put(inout r#out, in " execution(s), shrunk in ");
+    put_number(inout r#out, settled.runs);
+    put(inout r#out, in " run(s))\ntape: ");
+    push_tape_inline(inout r#out, in settled.tape.as_slice());
+    r#out.push(LINE_FEED);
+    if o.has_regressions {
+        if !refute_regression(
+            inout c,
+            in o,
+            in source,
+            in call.as_slice(),
+            in settled.tape.as_slice(),
+            inout r#out,
+            inout error
+        ) {
+            return EXIT_FAILED;
+        }
+    }
+    put(inout error, in "verify --refute: contract '");
+    put_bytes(inout error, in o.target.as_slice());
+    put(inout error, in "' is refuted");
+    EXIT_FAILED
+}
+
+// ---------------------------------------------------------------------------
+// Entry points.
+
+fn run(
+    in args: Arguments,
+    refute: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut o = options_new();
+    let parsed = parse(in args, refute, inout o, inout error);
+    if parsed == Parse::Help {
+        if refute {
+            put(inout r#out, in REFUTE_HELP);
+        } else {
+            put(inout r#out, in FUZZ_HELP);
+        }
+        return EXIT_OK;
+    }
+    if parsed == Parse::Failed {
+        return EXIT_FAILED;
+    }
+    if !refute && o.native_coverage && o.native {
+        put(inout error, in "--native-coverage cannot be combined with --native");
+        return EXIT_FAILED;
+    }
+    if !o.has_input {
+        if refute {
+            put(inout error, in "missing source file; see vesper verify --refute --help");
+        } else {
+            put(inout error, in "missing source file; see vesper fuzz --help");
+        }
+        return EXIT_FAILED;
+    }
+    if !o.has_target {
+        if refute {
+            put(inout error, in "verify --refute requires --contract <fn>");
+        } else {
+            put(inout error, in "fuzz requires --target <fn>; see vesper fuzz --help");
+        }
+        return EXIT_FAILED;
+    }
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_module(in o, inout source, inout error) {
+        return EXIT_FAILED;
+    }
+    load(in o, in source.as_slice(), refute, inout r#out, inout error)
+}
+
+// What `main` of either tool does: run, print what the tool printed and the
+// error as `vesper: <error>`.
+pub fn tool_main(refute: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = arguments();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut status = run(in args, refute, inout r#out, inout error);
+    if r#out.len() != 0 {
+        if !print(in r#out.as_slice()) {
+            status = EXIT_PANIC;
+        }
+    }
+    if status == EXIT_FAILED || (status == EXIT_PANIC && error.len() != 0) {
+        report_error(in error.as_slice());
+    }
+    status
+}

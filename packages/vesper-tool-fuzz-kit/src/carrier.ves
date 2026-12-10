@@ -1,0 +1,483 @@
+// The parameter types a fuzz target may have (`i64`, `u64`, `u32`, `u8`,
+// `bool`), their draws from a choice source, their text and wire form, and
+// the module's integer literals as the comparison operands the solver tries
+// first (crates/vesper-tools/src/fuzz.rs `Carrier`, `Value`, `literals`,
+// `report_literals`).
+use self::source::{BYTE_MAX, CmpKind, KIND_BYTE, KIND_VALUE, Probe, Source, draw, probe_cmp};
+use @vesper/tool-kit::{byte_at, json_string, push_decimal};
+
+pub enum Carrier: _ {
+    I64,
+    U64,
+    U32,
+    U8,
+    Bool
+}
+
+const U32_MAX: u64 = 4294967295;
+const U8_MAX: u64 = 255;
+const U64_MAX: u64 = 18446744073709551615;
+const SIGN_BIT: u64 = 9223372036854775808;
+const SIGN_SHIFT: u64 = 63;
+const MINUS: u8 = 45;
+const NAME_I64: Str = "i64";
+const NAME_U64: Str = "u64";
+const NAME_U32: Str = "u32";
+const NAME_U8: Str = "u8";
+const NAME_BOOL: Str = "bool";
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+// The comparison sites of the module's literals: `0x4000_0000 | arg << 16
+// | literal << 1 | encoding`.
+const LITERAL_SITE: u64 = 1073741824;
+const ARG_SHIFT: u64 = 16;
+const MAX_LITERALS: u64 = 64;
+const SLASH: u8 = 47;
+const LINE_FEED: u8 = 10;
+const UNDERSCORE: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const LOWER_X: u8 = 120;
+const UPPER_Z: u8 = 90;
+const LOWER_Z: u8 = 122;
+const DECIMAL_BASE: u64 = 10;
+const HEX_BASE: u64 = 16;
+const HEX_LETTER_BIAS: u64 = 10;
+
+// A drawn argument: its carrier and its machine bits (an `i64` as its
+// two's-complement bits, a boolean as 0 or 1).
+pub copy struct Value {
+    pub carrier: u64,
+    pub bits: u64,
+}
+
+fn same(in a: Slice[u8], in b: Str) -> bool {
+    let k = b.as_bytes();
+    if a.len() != k.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in k, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn carrier_of(in name: Slice[u8]) -> Option[u64] {
+    if same(in name, in NAME_I64) {
+        Option::Some(Carrier::I64)
+    } else if same(in name, in NAME_U64) {
+        Option::Some(Carrier::U64)
+    } else if same(in name, in NAME_U32) {
+        Option::Some(Carrier::U32)
+    } else if same(in name, in NAME_U8) {
+        Option::Some(Carrier::U8)
+    } else if same(in name, in NAME_BOOL) {
+        Option::Some(Carrier::Bool)
+    } else {
+        Option::None
+    }
+}
+
+// The carrier's source type name, as the compiler names it.
+pub fn carrier_name(c: u64) -> Str {
+    if c == Carrier::I64 {
+        NAME_I64
+    } else if c == Carrier::U64 {
+        NAME_U64
+    } else if c == Carrier::U32 {
+        NAME_U32
+    } else if c == Carrier::U8 {
+        NAME_U8
+    } else {
+        NAME_BOOL
+    }
+}
+
+// The all-zero argument of a carrier.
+pub fn zero(carrier: u64) -> Value {
+    Value { carrier: carrier, bits: 0 }
+}
+
+// Draw one argument of `carrier`; `None` is an overrun.
+pub fn draw_value(inout s: Source, carrier: u64) -> Option[Value] {
+    if carrier == Carrier::I64 {
+        match draw(inout s, U64_MAX, KIND_VALUE) {
+            Option::Some(z) => {
+                // Zig-zag decoded: 0 is 0, 1 is -1, 2 is 1, ...
+                let sign = wrapping_sub(0, z & 1);
+                Option::Some(Value { carrier: carrier, bits: (z >> 1) ^ sign })
+            },
+            Option::None => Option::None,
+        }
+    } else {
+        let max = if carrier == Carrier::U64 {
+            U64_MAX
+        } else if carrier == Carrier::U32 {
+            U32_MAX
+        } else if carrier == Carrier::U8 {
+            U8_MAX
+        } else {
+            1
+        };
+        let tag = if carrier == Carrier::U8 {
+            KIND_BYTE
+        } else {
+            KIND_VALUE
+        };
+        match draw(inout s, max, tag) {
+            Option::Some(v) => Option::Some(Value { carrier: carrier, bits: v }),
+            Option::None => Option::None,
+        }
+    }
+}
+
+// One argument per carrier; `None` is an overrun.
+pub fn draw_args(inout s: Source, in carriers: Slice[u64]) -> Option[ChunkSeq[Value]] {
+    let mut args: ChunkSeq[Value] = ChunkSeq::new[Value]();
+    for i in 0..carriers.len() {
+        let c = match carriers.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => 0,
+        };
+        match draw_value(inout s, c) {
+            Option::Some(v) => args.push(v),
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(args)
+}
+
+// The source literal of an argument: what `Display` writes.
+pub fn push_value(inout r#out: ChunkSeq[u8], v: Value) {
+    if v.carrier == Carrier::Bool {
+        if v.bits == 0 {
+            r#out.extend(in FALSE_TEXT.as_bytes());
+        } else {
+            r#out.extend(in TRUE_TEXT.as_bytes());
+        }
+    } else if v.carrier == Carrier::I64 && v.bits >= SIGN_BIT {
+        r#out.push(MINUS);
+        push_decimal(inout r#out, wrapping_sub(0, v.bits));
+    } else {
+        push_decimal(inout r#out, v.bits);
+    }
+}
+
+// The bits of an unsigned carrier, as `Value::UInt` carries them.
+const U64_BITS: u64 = 64;
+const U32_BITS: u64 = 32;
+const U8_BITS: u64 = 8;
+// A refutation's detail keeps at most this many bytes of the arguments.
+const DEBUG_ARGS_MAX: u64 = 256;
+// The UTF-8 bytes of `…`, which marks a truncated detail.
+const ELLIPSIS: [u8; 3] = [226, 128, 166];
+
+fn push_debug_value(inout r#out: ChunkSeq[u8], v: Value) {
+    if v.carrier == Carrier::I64 {
+        r#out.extend(in "Int(".as_bytes());
+    } else if v.carrier == Carrier::Bool {
+        r#out.extend(in "Bool(".as_bytes());
+    } else {
+        r#out.extend(in "UInt(".as_bytes());
+    }
+    push_value(inout r#out, v);
+    if v.carrier == Carrier::U64 {
+        r#out.extend(in ", ".as_bytes());
+        push_decimal(inout r#out, U64_BITS);
+    } else if v.carrier == Carrier::U32 {
+        r#out.extend(in ", ".as_bytes());
+        push_decimal(inout r#out, U32_BITS);
+    } else if v.carrier == Carrier::U8 {
+        r#out.extend(in ", ".as_bytes());
+        push_decimal(inout r#out, U8_BITS);
+    }
+    r#out.push(41);
+}
+
+// `format!("{args:?}")` cut to 256 bytes with `…` (the detail of a refutation).
+pub fn push_debug_args(inout r#out: ChunkSeq[u8], in args: Slice[Value]) {
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    shown.push(91);
+    for i in 0..args.len() {
+        if i != 0 {
+            shown.extend(in ", ".as_bytes());
+        }
+        match args.try_get(i) {
+            Option::Some(v) => push_debug_value(inout shown, v),
+            Option::None => (),
+        }
+    }
+    shown.push(93);
+    if shown.len() > DEBUG_ARGS_MAX {
+        r#out.extend(in shown[0..DEBUG_ARGS_MAX]);
+        r#out.push(226);
+        r#out.push(128);
+        r#out.push(166);
+    } else {
+        r#out.extend(in shown.as_slice());
+    }
+}
+
+// `a, b, c`: the arguments of a call.
+pub fn push_call_args(inout r#out: ChunkSeq[u8], in args: Slice[Value]) {
+    for i in 0..args.len() {
+        if i != 0 {
+            r#out.extend(in ", ".as_bytes());
+        }
+        match args.try_get(i) {
+            Option::Some(v) => push_value(inout r#out, v),
+            Option::None => (),
+        }
+    }
+}
+
+// `{"carrier":"i64","value":N}`: an argument as the compiler reads it.
+pub fn push_wire(inout r#out: ChunkSeq[u8], v: Value) {
+    r#out.extend(in "{\"carrier\":".as_bytes());
+    json_string(inout r#out, in carrier_name(v.carrier).as_bytes());
+    r#out.extend(in ",\"value\":".as_bytes());
+    push_decimal(inout r#out, v.bits);
+    r#out.push(125);
+}
+
+// A signed value in the tape's zig-zag encoding.
+pub fn zigzag(bits: u64) -> u64 {
+    let sign = if bits >= SIGN_BIT { U64_MAX } else { 0 };
+    (bits << 1) ^ sign
+}
+
+// The tape value of an integer argument (`None` for a boolean).
+pub fn tape_value(v: Value) -> Option[u64] {
+    if v.carrier == Carrier::I64 {
+        Option::Some(zigzag(v.bits))
+    } else if v.carrier == Carrier::Bool {
+        Option::None
+    } else {
+        Option::Some(v.bits)
+    }
+}
+
+// Tape encodings of `literal` for `carrier` (both signs for `i64`), in the
+// order the solver reports them.
+fn encodings(carrier: u64, literal: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if carrier == Carrier::I64 {
+        if literal < SIGN_BIT {
+            r#out.push(zigzag(literal));
+            r#out.push(zigzag(wrapping_sub(0, literal)));
+        }
+    } else if carrier == Carrier::U64 {
+        r#out.push(literal);
+    } else if carrier == Carrier::U32 {
+        if literal <= U32_MAX {
+            r#out.push(literal);
+        }
+    } else if carrier == Carrier::U8 {
+        if literal <= U8_MAX {
+            r#out.push(literal);
+        }
+    }
+    r#out
+}
+
+// Report each literal of the module as an equality comparison against each
+// drawn argument, in tape encoding, so the input-to-state solver can
+// substitute it into the tape.
+pub fn report_literals(
+    inout p: Probe,
+    in carriers: Slice[u64],
+    in args: Slice[Value],
+    in literals: Slice[u64]
+) {
+    for i in 0..args.len() {
+        let arg = match args.try_get(i) {
+            Option::Some(a) => a,
+            Option::None => continue,
+        };
+        let drawn = match tape_value(arg) {
+            Option::Some(d) => d,
+            Option::None => continue,
+        };
+        let carrier = match carriers.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        for j in 0..literals.len() {
+            let literal = match literals.try_get(j) {
+                Option::Some(l) => l,
+                Option::None => continue,
+            };
+            let encoded = encodings(carrier, literal);
+            for k in 0..encoded.len() {
+                let site = LITERAL_SITE | (i << ARG_SHIFT) | (j << 1) | k;
+                let value = match encoded.try_get(k) {
+                    Option::Some(e) => e,
+                    Option::None => 0,
+                };
+                probe_cmp(inout p, site, CmpKind::Eq, drawn, value);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The module's literals.
+
+fn is_alnum(c: u8) -> bool {
+    (c >= DIGIT_ZERO && c <= DIGIT_NINE)
+        || (c >= LOWER_A && c <= LOWER_Z)
+        || (c >= UPPER_A && c <= UPPER_Z)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= DIGIT_ZERO && c <= DIGIT_NINE
+}
+
+fn hex_value(c: u8) -> Option[u64] {
+    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+        Option::Some(widen_u64(wrapping_sub(c, DIGIT_ZERO)))
+    } else if c >= LOWER_A && c <= LOWER_F {
+        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, LOWER_A)), HEX_LETTER_BIAS))
+    } else if c >= UPPER_A && c <= UPPER_F {
+        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, UPPER_A)), HEX_LETTER_BIAS))
+    } else {
+        Option::None
+    }
+}
+
+// The value of the token `t` without its underscores: decimal digits, or
+// `0x` and hex digits (`parse::<u64>` and `from_str_radix`).
+fn token_value(in t: Slice[u8]) -> Option[u64] {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..t.len() {
+        let c = byte_at(in t, i);
+        if c != UNDERSCORE {
+            digits.push(c);
+        }
+    }
+    let hex = digits.len() >= 2
+        && byte_at(in digits.as_slice(), 0) == DIGIT_ZERO
+        && byte_at(in digits.as_slice(), 1) == LOWER_X;
+    let from = if hex { 2 } else { 0 };
+    let base = if hex { HEX_BASE } else { DECIMAL_BASE };
+    if from >= digits.len() {
+        return Option::None;
+    }
+    let mut v: u64 = 0;
+    for i in from..digits.len() {
+        let d = match hex_value(byte_at(in digits.as_slice(), i)) {
+            Option::Some(d) => d,
+            Option::None => return Option::None,
+        };
+        if d >= base {
+            return Option::None;
+        }
+        match checked_mul_u64(v, base) {
+            Option::Some(scaled) => {
+                match checked_add_u64(scaled, d) {
+                    Option::Some(next) => {
+                        v = next;
+                    },
+                    Option::None => return Option::None,
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(v)
+}
+
+fn lower_bound(in s: Slice[u64], x: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = s.len();
+    loop {
+        if lo >= hi {
+            break lo;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let v = match s.try_get(mid) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if v < x {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+// The integer literals of `source`, sorted and without repeats, up to 64:
+// numeric tokens that start where no identifier character precedes them,
+// outside `//` comments (`literals`).
+pub fn literals(in source: Slice[u8]) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    loop {
+        if i >= source.len() || found.len() >= MAX_LITERALS {
+            break;
+        }
+        let c = byte_at(in source, i);
+        let next = byte_at(in source, wrapping_add(i, 1));
+        if c == SLASH && wrapping_add(i, 1) < source.len() && next == SLASH {
+            loop {
+                if i >= source.len() || byte_at(in source, i) == LINE_FEED {
+                    break;
+                }
+                i = wrapping_add(i, 1);
+            }
+            continue;
+        }
+        let boundary = i == 0
+            || !(is_alnum(byte_at(in source, wrapping_sub(i, 1)))
+                || byte_at(in source, wrapping_sub(i, 1)) == UNDERSCORE);
+        if is_digit(c) && boundary {
+            let start = i;
+            loop {
+                if i >= source.len() {
+                    break;
+                }
+                let d = byte_at(in source, i);
+                if !(is_alnum(d) || d == UNDERSCORE) {
+                    break;
+                }
+                i = wrapping_add(i, 1);
+            }
+            match token_value(in source[start..i]) {
+                Option::Some(v) => {
+                    let pos = lower_bound(in found.as_slice(), v);
+                    let present = match found.try_get(pos) {
+                        Option::Some(x) => x == v,
+                        Option::None => false,
+                    };
+                    if !present {
+                        found.push(0);
+                        let mut j = wrapping_sub(found.len(), 1);
+                        loop {
+                            if j <= pos {
+                                break;
+                            }
+                            let prev = match found.try_get(wrapping_sub(j, 1)) {
+                                Option::Some(x) => x,
+                                Option::None => 0,
+                            };
+                            found.try_set(j, prev);
+                            j = wrapping_sub(j, 1);
+                        }
+                        found.try_set(pos, v);
+                    }
+                },
+                Option::None => (),
+            }
+            continue;
+        }
+        i = wrapping_add(i, 1);
+    }
+    found
+}

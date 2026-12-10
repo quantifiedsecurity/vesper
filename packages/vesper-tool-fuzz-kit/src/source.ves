@@ -1,0 +1,313 @@
+// The choice source a property draws from and the probe through which it
+// reports coverage (crates/vesper-crucible/src/source.rs `Source`, `Probe`),
+// for the draws a fuzz target needs: a value in `0..=max` or one byte. The
+// draw decision itself is @vesper/crucible's `source_draw`; the realized
+// tape, the draw kinds and the probe's features are kept here as the Rust
+// wrapper keeps them.
+use @vesper/crucible::{DrawCode, Rng, source_draw};
+use @vesper/tool-kit::byte_at;
+
+// The longest tape and so the draw budget of a strict replay (`MAX_TAPE_LEN`).
+pub const MAX_TAPE_LEN: u64 = 1048576;
+// The per-run draw budget of a campaign (`DEFAULT_MAX_DRAWS`).
+pub const DEFAULT_MAX_DRAWS: u64 = 65536;
+// Draw kind tags of `fuzzer_keep`: an integer in `0..=max`, or a byte.
+pub const KIND_VALUE: u64 = 0;
+pub const KIND_BYTE: u64 = 1;
+pub const BYTE_MAX: u64 = 255;
+const U64_MAX: u64 = 18446744073709551615;
+// Edge hits and comparison outcome counts saturate at `u32::MAX`.
+const HIT_MAX: u64 = 4294967295;
+// Comparisons kept per run (`MAX_CMP_RECORDS`).
+const MAX_CMP_RECORDS: u64 = 4096;
+// The words of one integer comparison record: `0, kind, lhs, rhs`.
+const CMP_INT_TAG: u64 = 0;
+
+// The comparison kinds, in the order `fuzzer_keep` numbers them.
+pub enum CmpKind: _ {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge
+}
+
+// Feature key tags (the top two bits of a key word).
+const FEATURE_TAG_SHIFT: u64 = 62;
+const TAG_COMPARISON: u64 = 1;
+const TAG_CLOSENESS: u64 = 2;
+const EDGE_SHIFT: u64 = 9;
+const TAKEN_SHIFT: u64 = 8;
+
+// A strictly ordered map of words to words, kept as two sorted columns.
+pub struct Column {
+    pub keys: ChunkSeq[u64],
+    pub vals: ChunkSeq[u64],
+}
+
+fn column_new() -> Column {
+    Column { keys: ChunkSeq::new[u64](), vals: ChunkSeq::new[u64]() }
+}
+
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The first position of `keys` (sorted) not below `x`.
+fn lower_bound(in keys: Slice[u64], x: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = keys.len();
+    loop {
+        if lo >= hi {
+            break lo;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        if word(in keys, mid) < x {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+fn insert_at(inout s: ChunkSeq[u64], pos: u64, x: u64) {
+    s.push(0);
+    let mut j = wrapping_sub(s.len(), 1);
+    loop {
+        if j <= pos {
+            break;
+        }
+        let prev = word(in s.as_slice(), wrapping_sub(j, 1));
+        s.try_set(j, prev);
+        j = wrapping_sub(j, 1);
+    }
+    s.try_set(pos, x);
+}
+
+// Add `by` to the count of `key`, saturating at `HIT_MAX`.
+fn column_hit(inout c: Column, key: u64, by: u64) {
+    let pos = lower_bound(in c.keys.as_slice(), key);
+    if pos < c.keys.len() && word(in c.keys.as_slice(), pos) == key {
+        let sum = wrapping_add(word(in c.vals.as_slice(), pos), by);
+        let kept = if sum > HIT_MAX || sum < by {
+            HIT_MAX
+        } else {
+            sum
+        };
+        c.vals.try_set(pos, kept);
+    } else {
+        insert_at(inout c.keys, pos, key);
+        let first = if by > HIT_MAX { HIT_MAX } else { by };
+        insert_at(inout c.vals, pos, first);
+    }
+}
+
+// Raise the value of `key` to at least `value`.
+fn column_best(inout c: Column, key: u64, value: u64) {
+    let pos = lower_bound(in c.keys.as_slice(), key);
+    if pos < c.keys.len() && word(in c.keys.as_slice(), pos) == key {
+        if value > word(in c.vals.as_slice(), pos) {
+            c.vals.try_set(pos, value);
+        }
+    } else {
+        insert_at(inout c.keys, pos, key);
+        insert_at(inout c.vals, pos, value);
+    }
+}
+
+// The coverage and comparison-operand feedback channel of one run.
+pub struct Probe {
+    pub edges: Column,
+    // Keyed by `(site << 1) | taken`, so the order is `(site, taken)`.
+    pub outcomes: Column,
+    // The best operand closeness seen per comparison site.
+    pub closeness: Column,
+    // The comparison records, four words each, in the order they ran.
+    pub records: ChunkSeq[u64],
+    pub record_count: u64,
+}
+
+pub fn probe_new() -> Probe {
+    Probe {
+        edges: column_new(),
+        outcomes: column_new(),
+        closeness: column_new(),
+        records: ChunkSeq::new[u64](),
+        record_count: 0,
+    }
+}
+
+// Record `hits` hits of coverage edge `id` (a `u32`).
+pub fn probe_edge(inout p: Probe, id: u64, hits: u64) {
+    column_hit(inout p.edges, id & HIT_MAX, hits);
+}
+
+fn note(inout p: Probe, site: u64, taken: bool, close: u64) {
+    let key = wrapping_add(site << 1, if taken { 1 } else { 0 });
+    column_hit(inout p.outcomes, key, 1);
+    column_best(inout p.closeness, site, close);
+}
+
+fn holds(kind: u64, lhs: u64, rhs: u64) -> bool {
+    if kind == CmpKind::Eq {
+        lhs == rhs
+    } else if kind == CmpKind::Ne {
+        lhs != rhs
+    } else if kind == CmpKind::Lt {
+        lhs < rhs
+    } else if kind == CmpKind::Le {
+        lhs <= rhs
+    } else if kind == CmpKind::Gt {
+        lhs > rhs
+    } else {
+        lhs >= rhs
+    }
+}
+
+// Evaluate and record an integer comparison of `site` (a `u32`).
+pub fn probe_cmp(inout p: Probe, site: u64, kind: u64, lhs: u64, rhs: u64) -> bool {
+    let taken = holds(kind, lhs, rhs);
+    let close = widen_u64(trailing_zeros_u64(lhs ^ rhs));
+    note(inout p, site & HIT_MAX, taken, close);
+    if p.record_count < MAX_CMP_RECORDS {
+        p.records.push(CMP_INT_TAG);
+        p.records.push(kind);
+        p.records.push(lhs);
+        p.records.push(rhs);
+        p.record_count = wrapping_add(p.record_count, 1);
+    }
+    taken
+}
+
+// The AFL-style hit-count bucket.
+fn bucket(hits: u64) -> u64 {
+    if hits <= 3 {
+        hits
+    } else if hits <= 7 {
+        4
+    } else if hits <= 15 {
+        5
+    } else if hits <= 31 {
+        6
+    } else if hits <= 127 {
+        7
+    } else {
+        8
+    }
+}
+
+// The run's coverage features as `fuzzer_observe` takes them: `(key,
+// value)` word pairs of edges, comparison outcomes and, with
+// `value_profile`, per-site operand closeness.
+pub fn probe_features(in p: Probe, value_profile: bool) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..p.edges.keys.len() {
+        let id = word(in p.edges.keys.as_slice(), i);
+        let hits = word(in p.edges.vals.as_slice(), i);
+        r#out.push((id << EDGE_SHIFT) | bucket(hits));
+        r#out.push(0);
+    }
+    for i in 0..p.outcomes.keys.len() {
+        let key = word(in p.outcomes.keys.as_slice(), i);
+        let hits = word(in p.outcomes.vals.as_slice(), i);
+        let site = key >> 1;
+        let taken = key & 1;
+        r#out.push(
+            (TAG_COMPARISON << FEATURE_TAG_SHIFT)
+                | (site << EDGE_SHIFT)
+                | (taken << TAKEN_SHIFT)
+                | bucket(hits)
+        );
+        r#out.push(0);
+    }
+    if value_profile {
+        for i in 0..p.closeness.keys.len() {
+            let site = word(in p.closeness.keys.as_slice(), i);
+            let close = word(in p.closeness.vals.as_slice(), i);
+            r#out.push((TAG_CLOSENESS << FEATURE_TAG_SHIFT) | site);
+            r#out.push(close);
+        }
+    }
+    r#out
+}
+
+// ---------------------------------------------------------------------------
+// The source.
+
+pub struct Source {
+    prefix: ChunkSeq[u64],
+    rng: Rng,
+    random: bool,
+    max_draws: u64,
+    // The choices consumed so far, with their draw kind tags and bounds.
+    pub realized: ChunkSeq[u64],
+    pub tags: ChunkSeq[u64],
+    pub maxes: ChunkSeq[u64],
+    pub probe: Probe,
+}
+
+fn capped(max_draws: u64) -> u64 {
+    if max_draws > MAX_TAPE_LEN {
+        MAX_TAPE_LEN
+    } else {
+        max_draws
+    }
+}
+
+// Replay `prefix`, then fresh choices from `seed` (`Source::build_random`).
+pub fn source_random(sink prefix: ChunkSeq[u64], seed: u64, max_draws: u64) -> Source {
+    Source {
+        prefix: prefix,
+        rng: Rng { word: seed },
+        random: true,
+        max_draws: capped(max_draws),
+        realized: ChunkSeq::new[u64](),
+        tags: ChunkSeq::new[u64](),
+        maxes: ChunkSeq::new[u64](),
+        probe: probe_new(),
+    }
+}
+
+// Replay `prefix` strictly: drawing past it is an overrun (`build_strict`).
+pub fn source_strict(sink prefix: ChunkSeq[u64], max_draws: u64) -> Source {
+    Source {
+        prefix: prefix,
+        rng: Rng { word: 0 },
+        random: false,
+        max_draws: capped(max_draws),
+        realized: ChunkSeq::new[u64](),
+        tags: ChunkSeq::new[u64](),
+        maxes: ChunkSeq::new[u64](),
+        probe: probe_new(),
+    }
+}
+
+// One draw of kind `tag`, an integer in `0..=max`: `None` is the overrun of
+// a replayed tape or an exhausted draw budget (`Invalid::Overrun`).
+pub fn draw(inout s: Source, max: u64, tag: u64) -> Option[u64] {
+    let pos = s.realized.len();
+    let replayed = pos < s.prefix.len();
+    let replay = word(in s.prefix.as_slice(), pos);
+    let drawn = source_draw(
+        inout s.rng,
+        replayed,
+        replay,
+        pos,
+        s.max_draws,
+        max,
+        s.random,
+        false,
+        0
+    );
+    if drawn.code != DrawCode::Ok {
+        return Option::None;
+    }
+    s.realized.push(drawn.value);
+    s.tags.push(tag);
+    s.maxes.push(max);
+    Option::Some(drawn.value)
+}

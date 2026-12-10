@@ -625,6 +625,18 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper sim-host` of the Rust-free `vesper` (#6622): the JSON line protocol of src/sim_host.rs (`load` as the Rust host answers it, the requests that need no machine), built under Stage 2 inside @vesper/cli and compared with src/sim_host.rs's `serve` by tests/self_host_sim_host.rs; its machine requests wait for the evaluator's suspension at external operations (#2053)",
     ),
     (
+        "vesper-tool-fuzz",
+        "@vesper/tool-fuzz, `vesper-fuzz` in Vesper (#7074, part of #6647): the command line, corpus and regression files over @vesper/tool-fuzz-kit, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs against the compiler's `tool-facts fuzz-serve`; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-fuzz-kit",
+        "@vesper/tool-fuzz-kit, what `vesper-fuzz` and `vesper-refute` in Vesper share (#7074): the client of `vesper tool-facts fuzz-serve`, the choice source and probe, the campaign and shrink loops over @vesper/crucible's step machines and the regression writer; run through those tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-refute",
+        "@vesper/tool-refute, `vesper-refute` in Vesper (#7074, part of #6647): the search for a counterexample to a bool contract over @vesper/tool-fuzz-kit, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-grammar",
         "@vesper/tool-grammar, `vesper-grammar` in Vesper (#6805, part of #6647): Protobuf, DER and Arrow IPC checks over @vesper/grammar and @vesper/serde, built by the shipped compiler and compared with the Rust tool on every invocation of GRAMMAR_CASES in crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),

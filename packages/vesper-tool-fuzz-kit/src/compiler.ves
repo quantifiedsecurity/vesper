@@ -1,0 +1,452 @@
+// The shipped `vesper` as a campaign's compiler service: `vesper tool-facts
+// fuzz-serve --source FILE --fuel N` checks the module once and then answers
+// one JSON line per request line on its standard streams
+// (crates/vesper-tools/src/fuzz.rs `Compiler`, src/compiler.rs `locate`).
+use self::json::{as_string, is_object, member};
+use @vesper/tool-kit::{byte_at, push_decimal};
+use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
+use @vesper-std/fs::{IoError, canonicalize_path, error_text, is_file_path};
+use @vesper-std/process::{
+    ProcChild, ProcCommand, arg as proc_arg, arg_bytes as proc_bytes, capture, close_input,
+    command_path, inherit, output_stream, pipe_input, read_wait, release, send_input, spawn,
+    stderr_stream, stdio, stdout_stream, wait
+};
+
+// The variable `vesper <tool>` sets to its own path.
+const COMPILER_ENV: Str = "VESPER_COMPILER";
+const PATH_ENV: Str = "PATH";
+const COMPILER_NAME: Str = "vesper";
+// The bytes of `COMPILER_NAME`.
+const COMPILER_NAME_LEN: u64 = 6;
+const EXE_SUFFIX: Str = ".exe";
+// The hidden command and its service kind.
+const FACTS_COMMAND: Str = "tool-facts";
+const SERVICE: Str = "fuzz-serve";
+const SOURCE_OPTION: Str = "--source";
+const FUEL_OPTION: Str = "--fuel";
+// Where `vesper` sits relative to a directory holding the tool: beside it,
+// one up (Cargo puts test executables in `deps/`), and the Bazel layout.
+const BESIDE: Str = "vesper";
+const ONE_UP: Str = "../vesper";
+const BAZEL_BIN: Str = "../../../bin/vesper";
+const NOT_FOUND: Str = "this tool asks the vesper compiler, which was not found: set VESPER_COMPILER, or install vesper beside the tool or on PATH";
+const STOPPED: Str = "fuzz-serve: the vesper compiler stopped answering";
+const INVALID_ANSWER: Str = "fuzz-serve: invalid answer: expected value at line 1 column 1";
+const STDIN_CLOSED: Str = "compiler stdin closed";
+const SERVE_PREFIX: Str = "fuzz-serve: ";
+const NO_CARRIERS: Str = "the compiler sent no carriers";
+const UNKNOWN_CARRIER: Str = "unknown carrier";
+const SEPARATOR: u8 = 47;
+const WINDOWS_SEPARATOR: u8 = 92;
+const UNIX_PATH_LIST: u8 = 58;
+const WINDOWS_PATH_LIST: u8 = 59;
+const LINE_FEED: u8 = 10;
+const READ_CHUNK: u64 = 65536;
+const READ_END: i64 = 0;
+const WAIT_FOREVER: i64 = -1;
+// How long a request send may wait for room in the pipe.
+const SEND_MILLIS: u64 = 600000;
+// What the first `read_chunk`-sized refill drops before reading more.
+const COMPACT_AT: u64 = 65536;
+
+// ---------------------------------------------------------------------------
+// Finding the compiler.
+
+fn is_separator(c: u8) -> bool {
+    c == SEPARATOR || (os() == os_windows() && c == WINDOWS_SEPARATOR)
+}
+
+// The directory part of `path` (everything before the last separator).
+fn dir_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end: u64 = 0;
+    for i in 0..path.len() {
+        if is_separator(byte_at(in path, i)) {
+            end = i;
+        }
+    }
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    dir.extend(in path[0..end]);
+    dir
+}
+
+fn compiler_name() -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in COMPILER_NAME.as_bytes());
+    if os() == os_windows() {
+        name.extend(in EXE_SUFFIX.as_bytes());
+    }
+    name
+}
+
+// `dir` joined with `relative` (whose last component is `vesper`), with the
+// executable suffix.
+fn candidate(in dir: Slice[u8], in relative: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    if dir.len() != 0 {
+        path.push(SEPARATOR);
+    }
+    let rel = relative.as_bytes();
+    // The relative path ends in the name: replace that by the suffixed one.
+    path.extend(in rel[0..wrapping_sub(rel.len(), COMPILER_NAME_LEN)]);
+    let name = compiler_name();
+    path.extend(in name.as_slice());
+    path
+}
+
+fn exe_path() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn canonical(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The first of the candidates under `dir` that is a file.
+fn beside(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let first = candidate(in dir, in BESIDE);
+    if is_file_path(in first.as_slice()) {
+        return Option::Some(first);
+    }
+    let second = candidate(in dir, in ONE_UP);
+    if is_file_path(in second.as_slice()) {
+        return Option::Some(second);
+    }
+    let third = candidate(in dir, in BAZEL_BIN);
+    if is_file_path(in third.as_slice()) {
+        return Option::Some(third);
+    }
+    Option::None
+}
+
+// Where the compiler is: `VESPER_COMPILER`, beside this tool, or on `PATH`.
+pub fn locate() -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match var_bytes(COMPILER_ENV) {
+        Option::Some(path) => {
+            if path.len() != 0 {
+                return Option::Some(path);
+            }
+        },
+        Option::None => (),
+    }
+    match exe_path() {
+        Option::Some(exe) => {
+            let dir = dir_of(in exe.as_slice());
+            match beside(in dir.as_slice()) {
+                Option::Some(found) => return Option::Some(found),
+                Option::None => (),
+            }
+            match canonical(in exe.as_slice()) {
+                Option::Some(real) => {
+                    let real_dir = dir_of(in real.as_slice());
+                    if !same_bytes(in real_dir.as_slice(), in dir.as_slice()) {
+                        match beside(in real_dir.as_slice()) {
+                            Option::Some(found) => return Option::Some(found),
+                            Option::None => (),
+                        }
+                    }
+                },
+                Option::None => (),
+            }
+        },
+        Option::None => (),
+    }
+    match var_bytes(PATH_ENV) {
+        Option::Some(list) => {
+            let list_separator = if os() == os_windows() {
+                WINDOWS_PATH_LIST
+            } else {
+                UNIX_PATH_LIST
+            };
+            let name = compiler_name();
+            let mut from: u64 = 0;
+            let mut i: u64 = 0;
+            loop {
+                if i > list.len() {
+                    break;
+                }
+                if i == list.len() || byte_at(in list.as_slice(), i) == list_separator {
+                    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    path.extend(in list[from..i]);
+                    if path.len() != 0 {
+                        path.push(SEPARATOR);
+                    }
+                    path.extend(in name.as_slice());
+                    if is_file_path(in path.as_slice()) {
+                        return Option::Some(path);
+                    }
+                    from = wrapping_add(i, 1);
+                }
+                i = wrapping_add(i, 1);
+            }
+        },
+        Option::None => (),
+    }
+    Option::None
+}
+
+pub fn not_found_text() -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in NOT_FOUND.as_bytes());
+    text
+}
+
+// ---------------------------------------------------------------------------
+// The running service.
+
+pub linear struct Compiler {
+    child: ProcChild,
+    stream: u64,
+    pending: ChunkSeq[u8],
+    start: u64,
+}
+
+// One line of the service, or why there is none.
+pub struct Line {
+    pub ok: bool,
+    pub text: ChunkSeq[u8],
+}
+
+fn text_of(in message: Str) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in message.as_bytes());
+    text
+}
+
+fn failed_line(in message: Slice[u8]) -> Line {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in message);
+    Line { ok: false, text: text }
+}
+
+fn io_failure(e: IoError) -> Line eff [Ffi[StdFs]] {
+    let mut text = text_of(in SERVE_PREFIX);
+    let detail = error_text(e);
+    text.extend(in detail.as_slice());
+    Line { ok: false, text: text }
+}
+
+// The next line the service wrote (without its line feed).
+pub fn receive(inout c: Compiler) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
+    loop {
+        let mut end = c.start;
+        let mut found = false;
+        loop {
+            if end >= c.pending.len() {
+                break;
+            }
+            if byte_at(in c.pending.as_slice(), end) == LINE_FEED {
+                found = true;
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        if found {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.extend(in c.pending[c.start..end]);
+            c.start = wrapping_add(end, 1);
+            if c.start >= c.pending.len() {
+                c.pending.clear();
+                c.start = 0;
+            }
+            return Line { ok: true, text: text };
+        }
+        // Drop what earlier lines consumed, then read more.
+        if c.start >= COMPACT_AT {
+            let mut rest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            rest.extend(in c.pending[c.start..c.pending.len()]);
+            c.pending = rest;
+            c.start = 0;
+        }
+        let at = c.pending.len();
+        let stream = c.stream;
+        c.pending.resize(wrapping_add(at, READ_CHUNK), 0);
+        match read_wait(stream, inout c.pending[at..c.pending.len()], WAIT_FOREVER) {
+            Result::Ok(n) => {
+                if n > READ_END {
+                    c.pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                } else {
+                    c.pending.truncate(at);
+                    if c.start < at {
+                        // The last line has no line feed: Rust's `read_line` returns it.
+                        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        text.extend(in c.pending[c.start..at]);
+                        c.pending.clear();
+                        c.start = 0;
+                        return Line { ok: true, text: text };
+                    }
+                    return failed_line(in STOPPED.as_bytes());
+                }
+            },
+            Result::Err(e) => {
+                c.pending.truncate(at);
+                return io_failure(e);
+            },
+        }
+    }
+    failed_line(in STOPPED.as_bytes())
+}
+
+// Send `request` and its line feed.
+pub fn send(inout c: Compiler, in request: Slice[u8]) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in request);
+    bytes.push(LINE_FEED);
+    let mut sent: u64 = 0;
+    loop {
+        if sent >= bytes.len() {
+            break;
+        }
+        match send_input(inout c.child, in bytes[sent..bytes.len()], SEND_MILLIS) {
+            Result::Ok(n) => {
+                if n == 0 {
+                    return failed_line(in STDIN_CLOSED.as_bytes());
+                }
+                sent = wrapping_add(sent, n);
+            },
+            Result::Err(e) => return io_failure(e),
+        }
+    }
+    Line { ok: true, text: ChunkSeq::new[u8]() }
+}
+
+// What one request got back: a line of JSON, a transport failure, or the
+// compiler's own panic (`{"panic": ...}`), each with its text.
+pub enum Reply: _ {
+    Answered,
+    Broken,
+    Panicked
+}
+
+pub struct Answer {
+    pub kind: u64,
+    pub text: ChunkSeq[u8],
+}
+
+// One request and its answer line. A request the compiler could not read is
+// an `error` member of the line; a panic in the compiler is `Panicked` with
+// its message, as Rust's `ask` panics with it.
+pub fn ask(inout c: Compiler, in request: Slice[u8]) -> Answer eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let sent = send(inout c, in request);
+    if !sent.ok {
+        return Answer { kind: Reply::Broken, text: sent.text };
+    }
+    let line = receive(inout c);
+    if !line.ok {
+        return Answer { kind: Reply::Broken, text: line.text };
+    }
+    if !is_object(in line.text.as_slice()) {
+        return Answer { kind: Reply::Broken, text: text_of(in INVALID_ANSWER) };
+    }
+    match member(in line.text.as_slice(), in "panic") {
+        Option::Some(s) => {
+            let message = match as_string(in line.text.as_slice(), s) {
+                Option::Some(m) => m,
+                Option::None => ChunkSeq::new[u8](),
+            };
+            return Answer { kind: Reply::Panicked, text: message };
+        },
+        Option::None => (),
+    }
+    Answer { kind: Reply::Answered, text: line.text }
+}
+
+// The service's `error` member, if the answer has one.
+pub fn error_of(in answer: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    match member(in answer, in "error") {
+        Option::Some(s) => {
+            match as_string(in answer, s) {
+                Option::Some(m) => Option::Some(m),
+                Option::None => Option::Some(ChunkSeq::new[u8]()),
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Start the service on `path` (the compiler checks the module first). The
+// error is the text Rust's `start` returns.
+pub fn start(
+    in compiler: Slice[u8],
+    in path: Slice[u8],
+    fuel: u64
+) -> Result[Compiler, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut command = command_path(in compiler);
+    proc_arg(inout command, in FACTS_COMMAND);
+    proc_arg(inout command, in SERVICE);
+    proc_arg(inout command, in SOURCE_OPTION);
+    proc_bytes(inout command, in path);
+    proc_arg(inout command, in FUEL_OPTION);
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout digits, fuel);
+    proc_bytes(inout command, in digits.as_slice());
+    pipe_input(inout command);
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), inherit());
+    match spawn(sink command) {
+        Result::Ok(child) => {
+            let stream = output_stream(in child);
+            let mut service = Compiler {
+                child: child,
+                stream: stream,
+                pending: ChunkSeq::new[u8](),
+                start: 0,
+            };
+            let ready = receive(inout service);
+            if !ready.ok {
+                finish(sink service);
+                return Result::Err(ready.text);
+            }
+            if !is_object(in ready.text.as_slice()) {
+                finish(sink service);
+                return Result::Err(text_of(in INVALID_ANSWER));
+            }
+            match error_of(in ready.text.as_slice()) {
+                Option::Some(message) => {
+                    finish(sink service);
+                    Result::Err(message)
+                },
+                Option::None => Result::Ok(service),
+            }
+        },
+        Result::Err(e) => {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.extend(in compiler);
+            text.extend(in ": ".as_bytes());
+            let detail = error_text(e);
+            text.extend(in detail.as_slice());
+            Result::Err(text)
+        },
+    }
+}
+
+// Close the request stream (which ends the service's loop) and wait for it.
+pub fn finish(sink c: Compiler) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let Compiler { child, stream, pending, start } = c;
+    let mut child = child;
+    close_input(inout child);
+    let _ = wait(inout child);
+    release(sink child);
+}

@@ -1,0 +1,491 @@
+// The one-line JSON documents of `vesper tool-facts fuzz-serve`: a scanner
+// over an answer line (top-level members, strings, unsigned integers,
+// booleans and array elements by span) and the writers of the requests, as
+// `serde_json` writes them (`json_string` of @vesper/tool-kit escapes the
+// same bytes). The answers are the compiler's own compact documents, so the
+// scanner reads exactly the shapes of src/tool_facts_fuzz.rs.
+use @vesper/tool-kit::{byte_at, json_string, push_decimal};
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const OPEN_OBJECT: u8 = 123;
+const CLOSE_OBJECT: u8 = 125;
+const OPEN_ARRAY: u8 = 91;
+const CLOSE_ARRAY: u8 = 93;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const ESCAPE_B: u8 = 98;
+const ESCAPE_F: u8 = 102;
+const ESCAPE_N: u8 = 110;
+const ESCAPE_R: u8 = 114;
+const ESCAPE_T: u8 = 116;
+const ESCAPE_U: u8 = 117;
+const SLASH: u8 = 47;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const DECIMAL_BASE: u64 = 10;
+const HEX_BASE: u64 = 16;
+const UNICODE_DIGITS: u64 = 4;
+const HEX_LETTER_BIAS: u64 = 10;
+const HIGH_SURROGATE_FIRST: u64 = 55296;
+const HIGH_SURROGATE_LAST: u64 = 56319;
+const LOW_SURROGATE_FIRST: u64 = 56320;
+const LOW_SURROGATE_LAST: u64 = 57343;
+const SURROGATE_SHIFT: u64 = 10;
+const SURROGATE_BASE: u64 = 65536;
+const MAX_ASCII: u64 = 127;
+const MAX_TWO_BYTES: u64 = 2047;
+const MAX_THREE_BYTES: u64 = 65535;
+const CONTINUATION: u64 = 128;
+const TWO_BYTE_LEAD: u64 = 192;
+const THREE_BYTE_LEAD: u64 = 224;
+const FOUR_BYTE_LEAD: u64 = 240;
+const SIX_BITS: u64 = 63;
+const SIX_SHIFT: u64 = 6;
+const TWELVE_SHIFT: u64 = 12;
+const EIGHTEEN_SHIFT: u64 = 18;
+// A value that cannot end anywhere: what a scan of a malformed value gives.
+const NO_END: u64 = 18446744073709551615;
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+
+// A value's bytes in an answer line: `start..end`.
+pub copy struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+fn inc(x: u64) -> u64 {
+    wrapping_add(x, 1)
+}
+
+fn is_blank(c: u8) -> bool {
+    c == SPACE || c == TAB || c == LINE_FEED || c == CARRIAGE_RETURN
+}
+
+fn skip_blank(in t: Slice[u8], from: u64) -> u64 {
+    let mut p = from;
+    loop {
+        if p >= t.len() || !is_blank(byte_at(in t, p)) {
+            break p;
+        }
+        p = inc(p);
+    }
+}
+
+// The end of the string whose opening quote is at `open`.
+fn string_end(in t: Slice[u8], open: u64) -> u64 {
+    let mut p = inc(open);
+    loop {
+        if p >= t.len() {
+            break NO_END;
+        }
+        let c = byte_at(in t, p);
+        if c == QUOTE {
+            break inc(p);
+        }
+        if c == BACKSLASH {
+            p = wrapping_add(p, 2);
+        } else {
+            p = inc(p);
+        }
+    }
+}
+
+// The end of the value that starts at `at` (not blank), or `NO_END`.
+fn value_end(in t: Slice[u8], at: u64) -> u64 {
+    if at >= t.len() {
+        return NO_END;
+    }
+    let first = byte_at(in t, at);
+    if first == QUOTE {
+        return string_end(in t, at);
+    }
+    if first == OPEN_OBJECT || first == OPEN_ARRAY {
+        let mut depth: u64 = 0;
+        let mut p = at;
+        return loop {
+            if p >= t.len() {
+                break NO_END;
+            }
+            let c = byte_at(in t, p);
+            if c == QUOTE {
+                let e = string_end(in t, p);
+                if e == NO_END {
+                    break NO_END;
+                }
+                p = e;
+            } else {
+                if c == OPEN_OBJECT || c == OPEN_ARRAY {
+                    depth = inc(depth);
+                } else if c == CLOSE_OBJECT || c == CLOSE_ARRAY {
+                    depth = wrapping_sub(depth, 1);
+                }
+                p = inc(p);
+                if depth == 0 {
+                    break p;
+                }
+            }
+        };
+    }
+    let mut p = at;
+    loop {
+        if p >= t.len() {
+            break p;
+        }
+        let c = byte_at(in t, p);
+        if c == COMMA || c == CLOSE_OBJECT || c == CLOSE_ARRAY || is_blank(c) {
+            break p;
+        }
+        p = inc(p);
+    }
+}
+
+// Whether `t[start..end]` is `key` between quotes (the compiler's keys have
+// no escapes).
+fn key_is(in t: Slice[u8], start: u64, end: u64, in key: Str) -> bool {
+    let k = key.as_bytes();
+    if wrapping_sub(end, start) != wrapping_add(k.len(), 2) {
+        return false;
+    }
+    for i in 0..k.len() {
+        if byte_at(in t, wrapping_add(start, wrapping_add(i, 1))) != byte_at(in k, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the line is one JSON object the scanner can walk: what
+// `serde_json::from_str` would have accepted of the compiler's answers.
+pub fn is_object(in t: Slice[u8]) -> bool {
+    let start = skip_blank(in t, 0);
+    if start >= t.len() || byte_at(in t, start) != OPEN_OBJECT {
+        return false;
+    }
+    let end = value_end(in t, start);
+    if end == NO_END {
+        return false;
+    }
+    skip_blank(in t, end) >= t.len()
+}
+
+// Member `key` of the top-level object `t`: where its value is.
+pub fn member(in t: Slice[u8], in key: Str) -> Option[Span] {
+    let mut p = skip_blank(in t, 0);
+    if p >= t.len() || byte_at(in t, p) != OPEN_OBJECT {
+        return Option::None;
+    }
+    p = skip_blank(in t, inc(p));
+    loop {
+        if p >= t.len() || byte_at(in t, p) != QUOTE {
+            break Option::None;
+        }
+        let key_end = string_end(in t, p);
+        if key_end == NO_END {
+            break Option::None;
+        }
+        let colon = skip_blank(in t, key_end);
+        if colon >= t.len() || byte_at(in t, colon) != COLON {
+            break Option::None;
+        }
+        let value_start = skip_blank(in t, inc(colon));
+        let end = value_end(in t, value_start);
+        if end == NO_END {
+            break Option::None;
+        }
+        if key_is(in t, p, key_end, in key) {
+            break Option::Some(Span { start: value_start, end: end });
+        }
+        let after = skip_blank(in t, end);
+        if after >= t.len() || byte_at(in t, after) != COMMA {
+            break Option::None;
+        }
+        p = skip_blank(in t, inc(after));
+    }
+}
+
+// The value as unsigned integer text of at most 20 digits (`as_u64`).
+pub fn as_u64(in t: Slice[u8], s: Span) -> Option[u64] {
+    if s.start >= s.end {
+        return Option::None;
+    }
+    let mut v: u64 = 0;
+    let mut p = s.start;
+    loop {
+        if p >= s.end {
+            break Option::Some(v);
+        }
+        let c = byte_at(in t, p);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            break Option::None;
+        }
+        let digit = widen_u64(wrapping_sub(c, DIGIT_ZERO));
+        match checked_mul_u64(v, DECIMAL_BASE) {
+            Option::Some(scaled) => {
+                match checked_add_u64(scaled, digit) {
+                    Option::Some(next) => {
+                        v = next;
+                    },
+                    Option::None => break Option::None,
+                }
+            },
+            Option::None => break Option::None,
+        }
+        p = inc(p);
+    }
+}
+
+// The value as a boolean (`as_bool`).
+pub fn as_bool(in t: Slice[u8], s: Span) -> Option[bool] {
+    if span_is(in t, s, in TRUE_TEXT) {
+        Option::Some(true)
+    } else if span_is(in t, s, in FALSE_TEXT) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+fn span_is(in t: Slice[u8], s: Span, in text: Str) -> bool {
+    let k = text.as_bytes();
+    if wrapping_sub(s.end, s.start) != k.len() {
+        return false;
+    }
+    for i in 0..k.len() {
+        if byte_at(in t, wrapping_add(s.start, i)) != byte_at(in k, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the value is the string `text` (plain, no escapes).
+pub fn is_string(in t: Slice[u8], s: Span, in text: Str) -> bool {
+    let k = text.as_bytes();
+    if byte_at(in t, s.start) != QUOTE || wrapping_sub(s.end, s.start) != wrapping_add(k.len(), 2) {
+        return false;
+    }
+    for i in 0..k.len() {
+        if byte_at(in t, wrapping_add(s.start, inc(i))) != byte_at(in k, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn hex_digit_value(c: u8) -> Option[u64] {
+    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+        Option::Some(widen_u64(wrapping_sub(c, DIGIT_ZERO)))
+    } else if c >= LOWER_A && c <= LOWER_F {
+        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, LOWER_A)), HEX_LETTER_BIAS))
+    } else if c >= UPPER_A && c <= UPPER_F {
+        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, UPPER_A)), HEX_LETTER_BIAS))
+    } else {
+        Option::None
+    }
+}
+
+// The four hex digits at `at` as one value.
+fn hex4(in t: Slice[u8], at: u64) -> Option[u64] {
+    let mut v: u64 = 0;
+    for i in 0..UNICODE_DIGITS {
+        match hex_digit_value(byte_at(in t, wrapping_add(at, i))) {
+            Option::Some(d) => {
+                v = wrapping_add(wrapping_mul(v, HEX_BASE), d);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(v)
+}
+
+fn push_utf8(inout r#out: ChunkSeq[u8], c: u64) {
+    if c <= MAX_ASCII {
+        r#out.push(wrapping_u8(c));
+    } else if c <= MAX_TWO_BYTES {
+        r#out.push(wrapping_u8(TWO_BYTE_LEAD | (c >> SIX_SHIFT)));
+        r#out.push(wrapping_u8(CONTINUATION | (c & SIX_BITS)));
+    } else if c <= MAX_THREE_BYTES {
+        r#out.push(wrapping_u8(THREE_BYTE_LEAD | (c >> TWELVE_SHIFT)));
+        r#out.push(wrapping_u8(CONTINUATION | ((c >> SIX_SHIFT) & SIX_BITS)));
+        r#out.push(wrapping_u8(CONTINUATION | (c & SIX_BITS)));
+    } else {
+        r#out.push(wrapping_u8(FOUR_BYTE_LEAD | (c >> EIGHTEEN_SHIFT)));
+        r#out.push(wrapping_u8(CONTINUATION | ((c >> TWELVE_SHIFT) & SIX_BITS)));
+        r#out.push(wrapping_u8(CONTINUATION | ((c >> SIX_SHIFT) & SIX_BITS)));
+        r#out.push(wrapping_u8(CONTINUATION | (c & SIX_BITS)));
+    }
+}
+
+// The value as a string: the bytes between the quotes with the escapes
+// decoded (`as_str`); `None` when the value is not a string.
+pub fn as_string(in t: Slice[u8], s: Span) -> Option[ChunkSeq[u8]] {
+    if s.end <= s.start || byte_at(in t, s.start) != QUOTE {
+        return Option::None;
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let last = wrapping_sub(s.end, 1);
+    let mut p = inc(s.start);
+    loop {
+        if p >= last {
+            break Option::Some(r#out);
+        }
+        let c = byte_at(in t, p);
+        if c != BACKSLASH {
+            r#out.push(c);
+            p = inc(p);
+            continue;
+        }
+        let e = byte_at(in t, inc(p));
+        p = wrapping_add(p, 2);
+        if e == ESCAPE_B {
+            r#out.push(BACKSPACE);
+        } else if e == ESCAPE_F {
+            r#out.push(FORM_FEED);
+        } else if e == ESCAPE_N {
+            r#out.push(LINE_FEED);
+        } else if e == ESCAPE_R {
+            r#out.push(CARRIAGE_RETURN);
+        } else if e == ESCAPE_T {
+            r#out.push(TAB);
+        } else if e == ESCAPE_U {
+            match hex4(in t, p) {
+                Option::Some(unit) => {
+                    p = wrapping_add(p, UNICODE_DIGITS);
+                    let mut scalar = unit;
+                    if unit >= HIGH_SURROGATE_FIRST && unit <= HIGH_SURROGATE_LAST {
+                        // A pair: `😀` is one scalar.
+                        let paired = byte_at(in t, p) == BACKSLASH
+                            && byte_at(in t, inc(p)) == ESCAPE_U;
+                        if paired {
+                            match hex4(in t, wrapping_add(p, 2)) {
+                                Option::Some(low) => {
+                                    if low >= LOW_SURROGATE_FIRST && low <= LOW_SURROGATE_LAST {
+                                        scalar = wrapping_add(
+                                            SURROGATE_BASE,
+                                            wrapping_add(
+                                                wrapping_sub(unit, HIGH_SURROGATE_FIRST)
+                                                    << SURROGATE_SHIFT,
+                                                wrapping_sub(low, LOW_SURROGATE_FIRST)
+                                            )
+                                        );
+                                        p = wrapping_add(p, 6);
+                                    }
+                                },
+                                Option::None => (),
+                            }
+                        }
+                    }
+                    push_utf8(inout r#out, scalar);
+                },
+                Option::None => return Option::None,
+            }
+        } else {
+            // `"`, `\` and `/` stand for themselves.
+            r#out.push(e);
+        }
+    }
+}
+
+// The first element of the array value `s`.
+pub fn first_element(in t: Slice[u8], s: Span) -> Option[Span] {
+    if byte_at(in t, s.start) != OPEN_ARRAY {
+        return Option::None;
+    }
+    let at = skip_blank(in t, inc(s.start));
+    if at >= s.end || byte_at(in t, at) == CLOSE_ARRAY {
+        return Option::None;
+    }
+    let end = value_end(in t, at);
+    if end == NO_END {
+        return Option::None;
+    }
+    Option::Some(Span { start: at, end: end })
+}
+
+// The element after `prev` of the array whose value ends at `array_end`.
+pub fn next_element(in t: Slice[u8], prev: Span, array_end: u64) -> Option[Span] {
+    let after = skip_blank(in t, prev.end);
+    if after >= array_end || byte_at(in t, after) != COMMA {
+        return Option::None;
+    }
+    let at = skip_blank(in t, inc(after));
+    if at >= array_end || byte_at(in t, at) == CLOSE_ARRAY {
+        return Option::None;
+    }
+    let end = value_end(in t, at);
+    if end == NO_END {
+        return Option::None;
+    }
+    Option::Some(Span { start: at, end: end })
+}
+
+// How many elements the array value `s` has.
+pub fn element_count(in t: Slice[u8], s: Span) -> u64 {
+    let mut n: u64 = 0;
+    let mut e = first_element(in t, s);
+    loop {
+        match e {
+            Option::Some(x) => {
+                n = inc(n);
+                e = next_element(in t, x, s.end);
+            },
+            Option::None => break n,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writers.
+
+// `"key":` of an object member; `first` false puts the comma before it.
+pub fn push_key(inout r#out: ChunkSeq[u8], in key: Str, first: bool) {
+    if !first {
+        r#out.push(COMMA);
+    }
+    json_string(inout r#out, in key.as_bytes());
+    r#out.push(COLON);
+}
+
+pub fn push_bool(inout r#out: ChunkSeq[u8], value: bool) {
+    if value {
+        r#out.extend(in TRUE_TEXT.as_bytes());
+    } else {
+        r#out.extend(in FALSE_TEXT.as_bytes());
+    }
+}
+
+pub fn push_number(inout r#out: ChunkSeq[u8], value: u64) {
+    push_decimal(inout r#out, value);
+}
+
+pub fn open_object(inout r#out: ChunkSeq[u8]) {
+    r#out.push(OPEN_OBJECT);
+}
+
+pub fn close_object(inout r#out: ChunkSeq[u8]) {
+    r#out.push(CLOSE_OBJECT);
+}
+
+pub fn open_array(inout r#out: ChunkSeq[u8]) {
+    r#out.push(OPEN_ARRAY);
+}
+
+pub fn close_array(inout r#out: ChunkSeq[u8]) {
+    r#out.push(CLOSE_ARRAY);
+}
+
+pub fn push_comma(inout r#out: ChunkSeq[u8]) {
+    r#out.push(COMMA);
+}

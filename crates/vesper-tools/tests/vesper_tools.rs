@@ -3565,7 +3565,734 @@ const HIGHLIGHT_CASES: &[Case] = &[
     ),
 ];
 
+/// The modules `vesper-fuzz` and `vesper-refute` run over: Crucible's
+/// integration fixtures and the native coverage ones (`tests/fixtures/fuzz`).
+const FUZZ_MODULE: &[u8] = include_bytes!("fixtures/fuzz/fuzz.ves");
+const MAGIC_MODULE: &[u8] = include_bytes!("fixtures/fuzz/magic.ves");
+/// A module that does not check, and a saved tape that overflows
+/// `midpoint(255, 255)`, one that does not parse and one that fails to start.
+const BROKEN_MODULE: &[u8] = b"fn broken( {\n";
+const OVERFLOW_TAPE: &[u8] = b"vesper-crucible-tape/1\nff\nff\n";
+const PASSING_TAPE: &[u8] = b"vesper-crucible-tape/1\n1\n2\n";
+const HEADERLESS_TAPE: &[u8] = b"ff\nff\n";
+const WRONG_HEADER_TAPE: &[u8] = b"vesper-crucible-tape/9\nff\n";
+const BAD_VALUE_TAPE: &[u8] = b"vesper-crucible-tape/1\nff\nxyz\n";
+const FUZZ_FILES: &[(&str, &[u8])] = &[("fuzz.ves", FUZZ_MODULE), ("magic.ves", MAGIC_MODULE)];
+const FUZZ_BROKEN_FILES: &[(&str, &[u8])] =
+    &[("fuzz.ves", FUZZ_MODULE), ("broken.ves", BROKEN_MODULE)];
+const FUZZ_CORPUS_FILES: &[(&str, &[u8])] = &[
+    ("fuzz.ves", FUZZ_MODULE),
+    ("corpus/0-passing.tape", PASSING_TAPE),
+    ("corpus/1-overflow.tape", OVERFLOW_TAPE),
+    ("corpus/ignored.txt", b"not a tape"),
+];
+const FUZZ_BAD_CORPUS_FILES: [&[(&str, &[u8])]; 4] = [
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape", HEADERLESS_TAPE)],
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape", WRONG_HEADER_TAPE)],
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape", BAD_VALUE_TAPE)],
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape/x", b"")],
+];
+
+/// The first run of a campaign, writing its corpus and a regression file.
+const FUZZ_FIRST_RUN: &[&str] = &[
+    "fuzz.ves",
+    "--target",
+    "midpoint_safe",
+    "--execs",
+    "300",
+    "--corpus",
+    "corpus",
+];
+const FUZZ_FIRST_FAILURE: &[&str] = &[
+    "fuzz.ves",
+    "--target",
+    "midpoint",
+    "--regressions",
+    "regressions.ves",
+];
+
+const FUZZ_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["fuzz.ves", "--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&[]),
+    with_files(&["fuzz.ves"], FUZZ_FILES, &[]),
+    with_files(&["--target", "midpoint"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--target"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "x"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "0"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "10000001"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "-5"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "zz"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "0x"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--seed",
+            "18446744073709551616",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--fuel", "0"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--fuel"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--bogus"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "midpoint", "-"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "other.ves", "--target", "midpoint"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--native",
+            "--native-coverage",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "nosuch"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--target", "takes_tuple"], FUZZ_FILES, &[]),
+    with_files(&["missing.ves", "--target", "midpoint"], FUZZ_FILES, &[]),
+    with_files(
+        &["broken.ves", "--target", "midpoint"],
+        FUZZ_BROKEN_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--differential",
+            "clamp",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--differential",
+            "nosuch",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--native"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves", "--target", "ignore", "--native", "--execs", "20",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "midpoint"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "1"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "0x2a"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--random"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "3"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--fuel", "2"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint_safe", "--execs", "1500"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--execs",
+            "400",
+            "--random",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "min_is_at_most_a",
+            "--execs",
+            "500",
+            "--seed",
+            "7",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "not_magic", "--execs", "500"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "positive"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--target", "square_is_nonnegative"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "small_square", "--execs", "400"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_drift",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_drift",
+            "--random",
+            "--execs",
+            "3000",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_safe",
+            "--execs",
+            "100",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves", "--target", "clamp", "--native", "--execs", "100",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "clamp",
+            "--native",
+            "--differential",
+            "clamp",
+            "--execs",
+            "50",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["magic.ves", "--target", "unlock", "--native-coverage"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "magic.ves",
+            "--target",
+            "gate",
+            "--native-coverage",
+            "--execs",
+            "3000",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "magic.ves",
+            "--target",
+            "unlock",
+            "--native-coverage",
+            "--random",
+            "--execs",
+            "300",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--native-coverage"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--native-coverage",
+            "--execs",
+            "300",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_drift",
+            "--native-coverage",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "magic.ves",
+            "--target",
+            "unlock",
+            "--native-coverage",
+            "--fuel",
+            "3",
+            "--execs",
+            "200",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(FUZZ_FIRST_FAILURE, FUZZ_FILES, &["regressions.ves"]),
+    after(
+        &[FUZZ_FIRST_FAILURE],
+        FUZZ_FIRST_FAILURE,
+        FUZZ_FILES,
+        &["regressions.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--regressions",
+            "broken.ves",
+        ],
+        FUZZ_BROKEN_FILES,
+        &["broken.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--regressions",
+            "nodir/regressions.ves",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--regressions", "."],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "clamp",
+            "--differential",
+            "clamp",
+            "--regressions",
+            "regressions.ves",
+        ],
+        FUZZ_FILES,
+        &["regressions.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--native-coverage",
+            "--regressions",
+            "native.ves",
+        ],
+        FUZZ_FILES,
+        &["native.ves"],
+    ),
+    with_files(FUZZ_FIRST_RUN, FUZZ_FILES, &[]),
+    after(&[FUZZ_FIRST_RUN], FUZZ_FIRST_RUN, FUZZ_FILES, &[]),
+    after(
+        &[FUZZ_FIRST_RUN],
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--execs",
+            "100",
+            "--corpus",
+            "corpus",
+            "--seed",
+            "3",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "corpus"],
+        FUZZ_CORPUS_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--corpus",
+            "corpus",
+            "--regressions",
+            "regressions.ves",
+        ],
+        FUZZ_CORPUS_FILES,
+        &["regressions.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--corpus",
+            "corpus",
+            "--execs",
+            "50",
+        ],
+        FUZZ_CORPUS_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[0],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[1],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[2],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[3],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "fuzz.ves"],
+        FUZZ_FILES,
+        &[],
+    ),
+];
+
+const REFUTE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["fuzz.ves", "--help", "--bogus"]),
+    args(&[]),
+    with_files(&["fuzz.ves"], FUZZ_FILES, &[]),
+    with_files(&["--contract", "positive"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--requires"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--bogus"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--native"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--random"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "other.ves", "--contract", "positive"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--execs", "0"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--seed", "nope"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--contract", "nosuch"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract", "clamp"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract", "takes_tuple"], FUZZ_FILES, &[]),
+    with_files(&["missing.ves", "--contract", "positive"], FUZZ_FILES, &[]),
+    with_files(
+        &["broken.ves", "--contract", "positive"],
+        FUZZ_BROKEN_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "not_magic",
+            "--requires",
+            "nosuch",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "not_magic", "--requires", "clamp"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "min_is_at_most_a"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--refute",
+            "--target",
+            "min_is_at_most_a",
+            "--execs",
+            "50",
+            "--seed",
+            "9",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--contract", "not_magic"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract", "positive"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--seed", "0x2a"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "not_magic",
+            "--requires",
+            "positive",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "square_is_nonnegative"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--contract", "small_square"], FUZZ_FILES, &[]),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "small_square",
+            "--native-coverage",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "not_magic",
+            "--native-coverage",
+            "--execs",
+            "800",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "min_is_at_most_a",
+            "--native-coverage",
+            "--execs",
+            "300",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--fuel", "2"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "refuted.ves",
+        ],
+        FUZZ_FILES,
+        &["refuted.ves"],
+    ),
+    after(
+        &[&[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "refuted.ves",
+        ]],
+        &[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "refuted.ves",
+        ],
+        FUZZ_FILES,
+        &["refuted.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "small_square",
+            "--regressions",
+            "refuted.ves",
+        ],
+        FUZZ_FILES,
+        &["refuted.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "broken.ves",
+        ],
+        FUZZ_BROKEN_FILES,
+        &["broken.ves"],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "fuzz",
+        rust: None,
+        package: "vesper-tool-fuzz",
+        cases: FUZZ_CASES,
+        generated: no_generated,
+    },
+    Tool {
+        name: "refute",
+        rust: None,
+        package: "vesper-tool-refute",
+        cases: REFUTE_CASES,
+        generated: no_generated,
+    },
     Tool {
         name: "simd",
         rust: Some(env!("CARGO_BIN_EXE_vesper-simd")),

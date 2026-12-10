@@ -1,0 +1,667 @@
+// The requests of `vesper tool-facts fuzz-serve` and their answers
+// (src/tool_facts_fuzz.rs in the root package; crates/vesper-tools/src/fuzz.rs
+// `target`, `eval`, `native_outcome`, `NativeCoverage`). A request whose
+// transport failed or whose answer is the compiler's own panic is, inside a
+// campaign, a panic of the property (Crucible reports it as a failure of
+// kind `panic`); in the setup it ends the tool.
+use self::carrier::{Carrier, Value, carrier_of, push_wire};
+use self::compiler::{Answer, Compiler, Reply, ask, error_of};
+use self::json::{
+    Span, as_bool, as_string, as_u64, element_count, first_element, is_string, member, next_element,
+    push_bool, push_comma, push_key, push_number
+};
+use self::source::{CmpKind, Probe, probe_cmp, probe_edge};
+use @vesper/tool-kit::{byte_at, json_string};
+
+const NO_CARRIERS: Str = "the compiler sent no carriers";
+const UNKNOWN_CARRIER: Str = "unknown carrier";
+const RETURNED: Str = "returned";
+const FAILED: Str = "failed";
+// The fields of one edge feed event (`[slot, hits]`) and one comparison
+// event (`[site, kind, lhs, rhs]`).
+const EDGE_EVENT_FIELDS: u64 = 2;
+const CMP_EVENT_FIELDS: u64 = 4;
+const BOOL_TYPE: Str = "bool";
+
+// A setup request that could not be answered: `panicked` when the compiler
+// itself panicked, else the error text.
+pub struct Failure {
+    pub panicked: bool,
+    pub text: ChunkSeq[u8],
+}
+
+fn broken(sink a: Answer) -> Failure {
+    Failure { panicked: a.kind == Reply::Panicked, text: a.text }
+}
+
+fn text_of(in message: Str) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in message.as_bytes());
+    text
+}
+
+fn string_member(in line: Slice[u8], in key: Str) -> ChunkSeq[u8] {
+    match member(in line, in key) {
+        Option::Some(s) => {
+            match as_string(in line, s) {
+                Option::Some(v) => v,
+                Option::None => ChunkSeq::new[u8](),
+            }
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Targets.
+
+// A function's signature reduced to drawable carriers.
+pub struct Target {
+    pub name: ChunkSeq[u8],
+    pub carriers: ChunkSeq[u64],
+    pub result: ChunkSeq[u8],
+    pub effectful: bool,
+}
+
+pub fn same_signature(in a: Target, in b: Target) -> bool {
+    if a.carriers.len() != b.carriers.len() || a.result.len() != b.result.len() {
+        return false;
+    }
+    for i in 0..a.carriers.len() {
+        let x = match a.carriers.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let y = match b.carriers.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if x != y {
+            return false;
+        }
+    }
+    for i in 0..a.result.len() {
+        if byte_at(in a.result.as_slice(), i) != byte_at(in b.result.as_slice(), i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn returns_bool(in t: Target) -> bool {
+    let k = BOOL_TYPE.as_bytes();
+    if t.result.len() != k.len() {
+        return false;
+    }
+    for i in 0..k.len() {
+        if byte_at(in t.result.as_slice(), i) != byte_at(in k, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn target(
+    inout c: Compiler,
+    in name: Slice[u8],
+    in role: Str
+) -> Result[Target, Failure] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in "{\"name\":".as_bytes());
+    json_string(inout request, in name);
+    request.extend(in ",\"op\":\"target\",\"role\":".as_bytes());
+    json_string(inout request, in role.as_bytes());
+    request.push(125);
+    let answer = ask(inout c, in request.as_slice());
+    if answer.kind != Reply::Answered {
+        return Result::Err(broken(sink answer));
+    }
+    let line = answer.text.as_slice();
+    match error_of(in line) {
+        Option::Some(message) => {
+            return Result::Err(Failure { panicked: false, text: message });
+        },
+        Option::None => (),
+    }
+    let list = match member(in line, in "carriers") {
+        Option::Some(s) => s,
+        Option::None => {
+            return Result::Err(Failure { panicked: false, text: text_of(in NO_CARRIERS) });
+        },
+    };
+    if byte_at(in line, list.start) != 91 {
+        return Result::Err(Failure { panicked: false, text: text_of(in NO_CARRIERS) });
+    }
+    let mut carriers: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut item = first_element(in line, list);
+    loop {
+        match item {
+            Option::Some(s) => {
+                let named = match as_string(in line, s) {
+                    Option::Some(n) => carrier_of(in n.as_slice()),
+                    Option::None => Option::None,
+                };
+                match named {
+                    Option::Some(k) => carriers.push(k),
+                    Option::None => {
+                        return Result::Err(Failure {
+                            panicked: false,
+                            text: text_of(in UNKNOWN_CARRIER)
+                        });
+                    },
+                }
+                item = next_element(in line, s, list.end);
+            },
+            Option::None => break,
+        }
+    }
+    let effectful = match member(in line, in "effectful") {
+        Option::Some(s) => {
+            match as_bool(in line, s) {
+                Option::Some(b) => b,
+                Option::None => false,
+            }
+        },
+        Option::None => false,
+    };
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in name);
+    Result::Ok(Target {
+        name: copy,
+        carriers: carriers,
+        result: string_member(in line, in "result"),
+        effectful: effectful,
+    })
+}
+
+// The signature text after the parameter list (`-> T eff [...]`), taken from
+// the source so regression cases carry the target's effect row.
+pub fn signature_tail(
+    inout c: Compiler,
+    in name: Slice[u8]
+) -> Result[ChunkSeq[u8], Failure] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in "{\"name\":".as_bytes());
+    json_string(inout request, in name);
+    request.extend(in ",\"op\":\"tail\"}".as_bytes());
+    let answer = ask(inout c, in request.as_slice());
+    if answer.kind != Reply::Answered {
+        return Result::Err(broken(sink answer));
+    }
+    let line = answer.text.as_slice();
+    match error_of(in line) {
+        Option::Some(message) => Result::Err(Failure { panicked: false, text: message }),
+        Option::None => Result::Ok(string_member(in line, in "tail")),
+    }
+}
+
+// The names `text` declares, when it checks.
+pub struct Names {
+    pub bytes: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64],
+}
+
+pub fn check(
+    inout c: Compiler,
+    in text: Slice[u8]
+) -> Result[Names, Failure] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in "{\"op\":\"check\",\"text\":".as_bytes());
+    json_string(inout request, in text);
+    request.push(125);
+    let answer = ask(inout c, in request.as_slice());
+    if answer.kind != Reply::Answered {
+        return Result::Err(broken(sink answer));
+    }
+    let line = answer.text.as_slice();
+    match error_of(in line) {
+        Option::Some(message) => {
+            return Result::Err(Failure { panicked: false, text: message });
+        },
+        Option::None => (),
+    }
+    let mut names = Names { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
+    match member(in line, in "functions") {
+        Option::Some(list) => {
+            let mut item = first_element(in line, list);
+            loop {
+                match item {
+                    Option::Some(s) => {
+                        match as_string(in line, s) {
+                            Option::Some(n) => {
+                                names.bytes.extend(in n.as_slice());
+                                names.ends.push(names.bytes.len());
+                            },
+                            Option::None => (),
+                        }
+                        item = next_element(in line, s, list.end);
+                    },
+                    Option::None => break,
+                }
+            }
+        },
+        Option::None => (),
+    }
+    Result::Ok(names)
+}
+
+// ---------------------------------------------------------------------------
+// Calls.
+
+pub enum CallStatus: _ {
+    Returned,
+    Failed,
+    Panicked
+}
+
+// What one evaluator or native call returned: the value's display text and,
+// for an integer or a boolean, its machine value; or the error text of a
+// failed call, or the message of a panic.
+pub struct Call {
+    pub status: u64,
+    pub text: ChunkSeq[u8],
+    pub has_machine: bool,
+    pub machine: u64,
+    pub has_bool: bool,
+    pub boolean: bool,
+}
+
+fn panicked(in message: Slice[u8]) -> Call {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in message);
+    Call {
+        status: CallStatus::Panicked,
+        text: text,
+        has_machine: false,
+        machine: 0,
+        has_bool: false,
+        boolean: false,
+    }
+}
+
+// The outcome a call's answer line reports (`call_outcome`): its `err`, else
+// its `ok` text with the machine value and boolean.
+fn call_of(in line: Slice[u8]) -> Call {
+    match member(in line, in "err") {
+        Option::Some(_) => {
+            return Call {
+                status: CallStatus::Failed,
+                text: string_member(in line, in "err"),
+                has_machine: false,
+                machine: 0,
+                has_bool: false,
+                boolean: false,
+            };
+        },
+        Option::None => (),
+    }
+    let mut call = Call {
+        status: CallStatus::Returned,
+        text: string_member(in line, in "ok"),
+        has_machine: false,
+        machine: 0,
+        has_bool: false,
+        boolean: false,
+    };
+    match member(in line, in "machine") {
+        Option::Some(s) => {
+            match as_u64(in line, s) {
+                Option::Some(v) => {
+                    call.has_machine = true;
+                    call.machine = v;
+                },
+                Option::None => (),
+            }
+        },
+        Option::None => (),
+    }
+    match member(in line, in "bool") {
+        Option::Some(s) => {
+            match as_bool(in line, s) {
+                Option::Some(b) => {
+                    call.has_bool = true;
+                    call.boolean = b;
+                },
+                Option::None => (),
+            }
+        },
+        Option::None => (),
+    }
+    call
+}
+
+fn push_args(inout r#out: ChunkSeq[u8], in args: Slice[Value]) {
+    r#out.push(91);
+    for i in 0..args.len() {
+        if i != 0 {
+            r#out.push(44);
+        }
+        match args.try_get(i) {
+            Option::Some(v) => push_wire(inout r#out, v),
+            Option::None => (),
+        }
+    }
+    r#out.push(93);
+}
+
+// One evaluator call, the campaign's hot path.
+pub fn eval(
+    inout c: Compiler,
+    in name: Slice[u8],
+    in args: Slice[Value]
+) -> Call eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in "{\"op\":\"eval\",\"name\":".as_bytes());
+    json_string(inout request, in name);
+    request.extend(in ",\"args\":".as_bytes());
+    push_args(inout request, in args);
+    request.push(125);
+    let answer = ask(inout c, in request.as_slice());
+    if answer.kind != Reply::Answered {
+        return panicked(in answer.text.as_slice());
+    }
+    call_of(in answer.text.as_slice())
+}
+
+// The JIT outcome of `name(args)` through the zero-argument wrapper the
+// compiler builds with the native batch backend: `compiled` false is a
+// compile error with its message in `call.text`.
+pub struct NativeCall {
+    pub compiled: bool,
+    pub call: Call,
+}
+
+pub fn native(
+    inout c: Compiler,
+    in name: Slice[u8],
+    in tail: Slice[u8],
+    in args: Slice[Value]
+) -> NativeCall eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in "{\"args\":".as_bytes());
+    push_args(inout request, in args);
+    request.extend(in ",\"name\":".as_bytes());
+    json_string(inout request, in name);
+    request.extend(in ",\"op\":\"native\",\"tail\":".as_bytes());
+    json_string(inout request, in tail);
+    request.push(125);
+    let answer = ask(inout c, in request.as_slice());
+    if answer.kind != Reply::Answered {
+        let call = if answer.kind == Reply::Panicked {
+            panicked(in answer.text.as_slice())
+        } else {
+            Call {
+                status: CallStatus::Failed,
+                text: answer.text,
+                has_machine: false,
+                machine: 0,
+                has_bool: false,
+                boolean: false,
+            }
+        };
+        return NativeCall { compiled: answer.kind == Reply::Panicked, call: call };
+    }
+    let line = answer.text.as_slice();
+    match member(in line, in "compile_error") {
+        Option::Some(_) => {
+            let message = string_member(in line, in "compile_error");
+            let mut call = panicked(in message.as_slice());
+            call.status = CallStatus::Failed;
+            NativeCall { compiled: false, call: call }
+        },
+        Option::None => NativeCall { compiled: true, call: call_of(in line) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native coverage.
+
+// A target compiled once with coverage instrumentation, in the compiler.
+pub struct Coverage {
+    pub id: u64,
+    pub functions: u64,
+    pub edges: u64,
+    pub comparisons: u64,
+}
+
+pub fn coverage_compile(
+    inout c: Compiler,
+    in name: Slice[u8]
+) -> Result[Coverage, Failure] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in "{\"name\":".as_bytes());
+    json_string(inout request, in name);
+    request.extend(in ",\"op\":\"coverage\"}".as_bytes());
+    let answer = ask(inout c, in request.as_slice());
+    if answer.kind != Reply::Answered {
+        return Result::Err(broken(sink answer));
+    }
+    let line = answer.text.as_slice();
+    match error_of(in line) {
+        Option::Some(message) => {
+            return Result::Err(Failure { panicked: false, text: message });
+        },
+        Option::None => (),
+    }
+    Result::Ok(Coverage {
+        id: count_member(in line, in "id"),
+        functions: count_member(in line, in "functions"),
+        edges: count_member(in line, in "edges"),
+        comparisons: count_member(in line, in "comparisons"),
+    })
+}
+
+fn count_member(in line: Slice[u8], in key: Str) -> u64 {
+    match member(in line, in key) {
+        Option::Some(s) => {
+            match as_u64(in line, s) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            }
+        },
+        Option::None => 0,
+    }
+}
+
+pub enum Outcome: _ {
+    Returned,
+    Raised,
+    Exhausted
+}
+
+// One run of an instrumented target: how it ended, its scalar result and its
+// feed (kept as the answer line and where the feed array is).
+pub struct CoverageRun {
+    // 0 answered, 1 a `run_error` (in `effect`), 2 the compiler panicked or
+    // the transport failed (in `effect`).
+    pub status: u64,
+    pub outcome: u64,
+    pub raised: ChunkSeq[u8],
+    pub has_result: bool,
+    pub result: u64,
+    pub line: ChunkSeq[u8],
+    pub has_feed: bool,
+    pub feed: Span,
+}
+
+fn parse_run(in line: Slice[u8], inout run: CoverageRun) {
+    match member(in line, in "run_error") {
+        Option::Some(_) => {
+            run.status = 1;
+            run.raised = string_member(in line, in "run_error");
+            return;
+        },
+        Option::None => (),
+    }
+    match member(in line, in "outcome") {
+        Option::Some(s) => {
+            if is_string(in line, s, in RETURNED) {
+                run.outcome = Outcome::Returned;
+            } else if is_string(in line, s, in FAILED) {
+                run.outcome = Outcome::Raised;
+            }
+        },
+        Option::None => (),
+    }
+    run.raised = string_member(in line, in "effect");
+    match member(in line, in "result") {
+        Option::Some(s) => {
+            match as_u64(in line, s) {
+                Option::Some(v) => {
+                    run.has_result = true;
+                    run.result = v;
+                },
+                Option::None => (),
+            }
+        },
+        Option::None => (),
+    }
+    match member(in line, in "feed") {
+        Option::Some(s) => {
+            run.has_feed = true;
+            run.feed = s;
+        },
+        Option::None => (),
+    }
+}
+
+pub fn coverage_run(
+    inout c: Compiler,
+    id: u64,
+    in args: Slice[Value],
+    shadow: bool
+) -> CoverageRun eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    request.extend(in "{\"args\":[".as_bytes());
+    for i in 0..args.len() {
+        if i != 0 {
+            request.push(44);
+        }
+        match args.try_get(i) {
+            Option::Some(v) => push_number(inout request, v.bits),
+            Option::None => (),
+        }
+    }
+    request.extend(in "],\"id\":".as_bytes());
+    push_number(inout request, id);
+    request.extend(in ",\"op\":\"coverage_run\",\"shadow\":".as_bytes());
+    push_bool(inout request, shadow);
+    request.push(125);
+    let answer = ask(inout c, in request.as_slice());
+    let mut run = CoverageRun {
+        status: 0,
+        outcome: Outcome::Exhausted,
+        raised: ChunkSeq::new[u8](),
+        has_result: false,
+        result: 0,
+        line: ChunkSeq::new[u8](),
+        has_feed: false,
+        feed: Span { start: 0, end: 0 },
+    };
+    if answer.kind != Reply::Answered {
+        run.status = 2;
+        run.raised = answer.text;
+        return run;
+    }
+    parse_run(in answer.text.as_slice(), inout run);
+    run.line = answer.text;
+    run
+}
+
+fn cmp_kind_of(in line: Slice[u8], s: Span) -> Option[u64] {
+    if is_string(in line, s, in "Eq") {
+        Option::Some(CmpKind::Eq)
+    } else if is_string(in line, s, in "Ne") {
+        Option::Some(CmpKind::Ne)
+    } else if is_string(in line, s, in "Lt") {
+        Option::Some(CmpKind::Lt)
+    } else if is_string(in line, s, in "Le") {
+        Option::Some(CmpKind::Le)
+    } else if is_string(in line, s, in "Gt") {
+        Option::Some(CmpKind::Gt)
+    } else if is_string(in line, s, in "Ge") {
+        Option::Some(CmpKind::Ge)
+    } else {
+        Option::None
+    }
+}
+
+fn nth_word(in line: Slice[u8], event: Span, n: u64) -> u64 {
+    let mut item = first_element(in line, event);
+    let mut i: u64 = 0;
+    loop {
+        match item {
+            Option::Some(s) => {
+                if i == n {
+                    break match as_u64(in line, s) {
+                        Option::Some(v) => v,
+                        Option::None => 0,
+                    };
+                }
+                i = wrapping_add(i, 1);
+                item = next_element(in line, s, event.end);
+            },
+            Option::None => break 0,
+        }
+    }
+}
+
+fn nth_span(in line: Slice[u8], event: Span, n: u64) -> Option[Span] {
+    let mut item = first_element(in line, event);
+    let mut i: u64 = 0;
+    loop {
+        match item {
+            Option::Some(s) => {
+                if i == n {
+                    break Option::Some(s);
+                }
+                i = wrapping_add(i, 1);
+                item = next_element(in line, s, event.end);
+            },
+            Option::None => break Option::None,
+        }
+    }
+}
+
+// Report the run's coverage to the probe, as the compiler's
+// `NativeCoverage::feed` would have in process: each edge event adds its
+// hits, each comparison event is one comparison.
+pub fn feed(in run: CoverageRun, inout p: Probe) {
+    if !run.has_feed {
+        return;
+    }
+    let line = run.line.as_slice();
+    let mut event = first_element(in line, run.feed);
+    loop {
+        match event {
+            Option::Some(e) => {
+                let fields = element_count(in line, e);
+                if byte_at(in line, e.start) == 91 {
+                    if fields == EDGE_EVENT_FIELDS {
+                        probe_edge(inout p, nth_word(in line, e, 0), nth_word(in line, e, 1));
+                    } else if fields == CMP_EVENT_FIELDS {
+                        match nth_span(in line, e, 1) {
+                            Option::Some(k) => {
+                                match cmp_kind_of(in line, k) {
+                                    Option::Some(kind) => {
+                                        probe_cmp(
+                                            inout p,
+                                            nth_word(in line, e, 0),
+                                            kind,
+                                            nth_word(in line, e, 2),
+                                            nth_word(in line, e, 3)
+                                        );
+                                    },
+                                    Option::None => (),
+                                }
+                            },
+                            Option::None => (),
+                        }
+                    }
+                }
+                event = next_element(in line, e, run.feed.end);
+            },
+            Option::None => break,
+        }
+    }
+}

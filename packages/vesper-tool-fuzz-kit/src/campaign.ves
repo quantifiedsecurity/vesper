@@ -1,0 +1,1047 @@
+// A fuzz or refute campaign over a target the compiler service evaluates:
+// the property of one run (crates/vesper-tools/src/fuzz.rs `property`), the
+// campaign loop around @vesper/crucible's `Fuzzer` (crates/vesper-crucible
+// src/fuzz.rs `campaign_port`), strict replay and the shrinker loop around
+// `Shrinker` (src/shrink.rs `reduce_port`, `replay`).
+//
+// Property bodies of the Rust tool are closures that may panic; Crucible
+// catches a panic as a failure of kind `panic`. Here a compiler call that
+// panicked or whose transport broke sets that failure itself.
+use self::carrier::{Value, draw_args, push_call_args, push_debug_args, report_literals};
+use self::compiler::Compiler;
+use self::service::{Call, CallStatus, CoverageRun, Outcome, coverage_run, eval, feed, native};
+use self::source::{
+    DEFAULT_MAX_DRAWS, MAX_TAPE_LEN, Source, probe_edge, probe_features, source_random,
+    source_strict
+};
+use @vesper/crucible::{
+    Fuzzer, FuzzStats, Observed, Outcome as ShrinkOutcome, Shrinker, Stats, Verdict,
+    fuzzer_candidate, fuzzer_corpus_entry, fuzzer_corpus_len, fuzzer_keep, fuzzer_new, fuzzer_next,
+    fuzzer_observe, fuzzer_seed, fuzzer_stats, shrinker_best, shrinker_candidate, shrinker_new,
+    shrinker_next, shrinker_record, shrinker_stats
+};
+use @vesper/tool-kit::{byte_at, push_decimal};
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+
+// What the campaign configures besides the plan (`FuzzConfig::default()`).
+const INITIAL_RANDOM: u64 = 64;
+const MAX_SOLVER_CANDIDATES: u64 = 256;
+// The shrinker's run budget (`ShrinkConfig::default()`).
+const SHRINK_MAX_RUNS: u64 = 20000;
+// The longest class of an evaluator error kept in a failure kind.
+const ERROR_KIND_CHARS: u64 = 96;
+const KIND_PANIC: Str = "panic";
+const KIND_NONDETERMINISTIC: Str = "nondeterministic";
+const KIND_REFUTED: Str = "refuted";
+const KIND_NATIVE_RUN: Str = "native-run";
+const KIND_DIVERGENCE: Str = "divergence";
+const KIND_NATIVE_DIVERGENCE: Str = "native-divergence";
+const KIND_NATIVE_COMPILE: Str = "native-compile";
+const KIND_EVALUATOR: Str = "evaluator";
+const FUEL_WORD: Str = "fuel";
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION_BITS: u8 = 128;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const EDGE_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
+
+pub enum Mode: _ {
+    Fuzz,
+    Refute
+}
+
+// Why a run was discarded.
+pub enum Invalid: _ {
+    Overrun,
+    Rejected
+}
+
+// Everything a run needs besides the source: what the campaign targets.
+pub struct Plan {
+    pub mode: u64,
+    pub name: ChunkSeq[u8],
+    pub carriers: ChunkSeq[u64],
+    // `--native`: also run each input through the JIT.
+    pub native: bool,
+    pub tail: ChunkSeq[u8],
+    pub has_shadow: bool,
+    pub shadow: ChunkSeq[u8],
+    // `--native-coverage`: the compiled target (and shadow) by id.
+    pub has_coverage: bool,
+    pub coverage: u64,
+    pub has_shadow_coverage: bool,
+    pub shadow_coverage: u64,
+    // The module's integer literals.
+    pub constants: ChunkSeq[u64],
+    // `--requires`: the precondition of a contract.
+    pub has_requires: bool,
+    pub requires: ChunkSeq[u8],
+    pub seed: u64,
+    pub execs: u64,
+    pub random: bool,
+}
+
+// A run's verdict: `Verdict::Pass`, `Fail` (with kind and detail) or
+// `Invalid`.
+pub struct Fate {
+    pub verdict: u64,
+    pub invalid: u64,
+    pub kind: ChunkSeq[u8],
+    pub detail: ChunkSeq[u8],
+}
+
+pub fn fate_new() -> Fate {
+    Fate {
+        verdict: Verdict::Pass,
+        invalid: Invalid::Overrun,
+        kind: ChunkSeq::new[u8](),
+        detail: ChunkSeq::new[u8](),
+    }
+}
+
+// One run: its fate and the source it drew from (the realized tape, the draw
+// kinds and the probe).
+pub struct Run {
+    pub fate: Fate,
+    pub src: Source,
+}
+
+fn set_fail(inout f: Fate, in kind: Slice[u8], in detail: Slice[u8]) {
+    f.verdict = Verdict::Fail;
+    f.kind.clear();
+    f.kind.extend(in kind);
+    f.detail.clear();
+    f.detail.extend(in detail);
+}
+
+fn set_invalid(inout f: Fate, why: u64) {
+    f.verdict = Verdict::Invalid;
+    f.invalid = why;
+}
+
+// A panic of the property: Crucible's failure of kind `panic`.
+fn set_panic(inout f: Fate, in message: Slice[u8]) {
+    set_fail(inout f, in KIND_PANIC.as_bytes(), in message);
+}
+
+fn contains(in hay: Slice[u8], in needle: Str) -> bool {
+    let k = needle.as_bytes();
+    if k.len() > hay.len() {
+        return false;
+    }
+    let last = wrapping_sub(hay.len(), k.len());
+    let mut i: u64 = 0;
+    loop {
+        if i > last {
+            break false;
+        }
+        let mut all = true;
+        for j in 0..k.len() {
+            if byte_at(in hay, wrapping_add(i, j)) != byte_at(in k, j) {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            break true;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn is_fuel(in message: Slice[u8]) -> bool {
+    contains(in message, in FUEL_WORD)
+}
+
+// `error_kind(prefix, message)`: the message without its digits, cut to 96
+// characters, so a shrunk input that fails the same way keeps the same kind.
+pub fn error_kind(in prefix: Str, in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in prefix.as_bytes());
+    r#out.extend(in ": ".as_bytes());
+    let mut chars: u64 = 0;
+    for i in 0..message.len() {
+        let b = byte_at(in message, i);
+        if b >= DIGIT_ZERO && b <= DIGIT_NINE {
+            continue;
+        }
+        if (b & CONTINUATION_MASK) != CONTINUATION_BITS {
+            if chars >= ERROR_KIND_CHARS {
+                break;
+            }
+            chars = wrapping_add(chars, 1);
+        }
+        r#out.push(b);
+    }
+    r#out
+}
+
+fn same_class(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let x = error_kind("", in a);
+    let y = error_kind("", in b);
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if byte_at(in x.as_slice(), i) != byte_at(in y.as_slice(), i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether two calls ended the same way (`same_outcome`).
+fn same_outcome(in a: Call, in b: Call) -> bool {
+    if a.status == CallStatus::Returned && b.status == CallStatus::Returned {
+        same_text(in a.text.as_slice(), in b.text.as_slice())
+    } else if a.status == CallStatus::Failed && b.status == CallStatus::Failed {
+        same_class(in a.text.as_slice(), in b.text.as_slice())
+    } else {
+        false
+    }
+}
+
+fn push_outcome(inout r#out: ChunkSeq[u8], in call: Call) {
+    if call.status == CallStatus::Returned {
+        r#out.extend(in "returned ".as_bytes());
+    } else {
+        r#out.extend(in "failed: ".as_bytes());
+    }
+    r#out.extend(in call.text.as_slice());
+}
+
+// `{:#x}`: `0x` and the lowercase hex digits, `0x0` for zero.
+pub fn push_hex_literal(inout r#out: ChunkSeq[u8], value: u64) {
+    r#out.extend(in "0x".as_bytes());
+    let mut started = false;
+    let mut shift: u32 = 60;
+    loop {
+        let nibble = wrapping_shr_u64(value, shift) & 15;
+        if nibble != 0 || started || shift == 0 {
+            started = true;
+            let digit = if nibble < 10 {
+                wrapping_add(widen_u64(DIGIT_ZERO), nibble)
+            } else {
+                wrapping_add(87, nibble)
+            };
+            r#out.push(wrapping_u8(digit));
+        }
+        if shift == 0 {
+            break;
+        }
+        shift = wrapping_sub(shift, 4);
+    }
+}
+
+// The edge a call's outcome stands for: the first four bytes of the BLAKE3
+// of `ok:<text>` or `err:<message>`, little endian.
+fn edge_of(in call: Call) -> u64 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if call.status == CallStatus::Returned {
+        text.extend(in "ok:".as_bytes());
+    } else {
+        text.extend(in "err:".as_bytes());
+    }
+    text.extend(in call.text.as_slice());
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in text.as_slice()), inout digest);
+    let mut edge: u64 = 0;
+    for i in 0..EDGE_BYTES {
+        let b = widen_u64(byte_at(in digest.as_slice(), i));
+        edge = edge | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(i, BYTE_BITS)));
+    }
+    edge
+}
+
+// ---------------------------------------------------------------------------
+// One native coverage run (`native_coverage_run`).
+
+// How a `--native-coverage` execution ended: `code` 0 ran (and agreed with
+// the evaluator), 1 failed (the fate says how), 2 invalid.
+pub struct NativeRun {
+    pub code: u64,
+    pub trapped: bool,
+    pub raised: ChunkSeq[u8],
+    pub has_native: bool,
+    pub native: u64,
+    pub reference: Call,
+}
+
+fn machine_of(in args: Slice[Value]) -> ChunkSeq[Value] {
+    // The wire form of a coverage run is the machine value of each argument.
+    let mut r#out: ChunkSeq[Value] = ChunkSeq::new[Value]();
+    r#out.extend(in args);
+    r#out
+}
+
+fn empty_call() -> Call {
+    Call {
+        status: CallStatus::Returned,
+        text: ChunkSeq::new[u8](),
+        has_machine: false,
+        machine: 0,
+        has_bool: false,
+        boolean: false,
+    }
+}
+
+fn native_failed(inout fate: Fate) -> NativeRun {
+    NativeRun {
+        code: 1,
+        trapped: false,
+        raised: ChunkSeq::new[u8](),
+        has_native: false,
+        native: 0,
+        reference: empty_call(),
+    }
+}
+
+// Run the instrumented target `id` on `args`, feed its edges and
+// comparisons to the probe, and cross-check the outcome class and a scalar
+// result against the evaluator. Native fuel or stack exhaustion is an
+// invalid run, like evaluator fuel.
+fn native_coverage_run(
+    inout c: Compiler,
+    id: u64,
+    in name: Slice[u8],
+    in args: Slice[Value],
+    inout src: Source,
+    shadow: bool,
+    inout fate: Fate
+) -> NativeRun eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let run = coverage_run(inout c, id, in args, shadow);
+    if run.status == 2 {
+        set_panic(inout fate, in run.raised.as_slice());
+        return native_failed(inout fate);
+    }
+    if run.status == 1 {
+        set_fail(inout fate, in KIND_NATIVE_RUN.as_bytes(), in run.raised.as_slice());
+        return native_failed(inout fate);
+    }
+    feed(in run, inout src.probe);
+    if run.outcome == Outcome::Exhausted {
+        set_invalid(inout fate, Invalid::Rejected);
+        let mut done = native_failed(inout fate);
+        done.code = 2;
+        return done;
+    }
+    let reference = eval(inout c, in name, in args);
+    if reference.status == CallStatus::Panicked {
+        set_panic(inout fate, in reference.text.as_slice());
+        return native_failed(inout fate);
+    }
+    if reference.status == CallStatus::Failed && is_fuel(in reference.text.as_slice()) {
+        set_invalid(inout fate, Invalid::Rejected);
+        let mut done = native_failed(inout fate);
+        done.code = 2;
+        return done;
+    }
+    let returned = run.outcome == Outcome::Returned;
+    let evaluator_ok = reference.status == CallStatus::Returned;
+    if returned && evaluator_ok {
+        if run.has_result && reference.has_machine && reference.machine != run.result {
+            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            detail.extend(in name);
+            detail.extend(in ": native code returned ".as_bytes());
+            push_hex_literal(inout detail, run.result);
+            detail.extend(in ", evaluator returned ".as_bytes());
+            detail.extend(in reference.text.as_slice());
+            set_fail(inout fate, in KIND_NATIVE_DIVERGENCE.as_bytes(), in detail.as_slice());
+            return native_failed(inout fate);
+        }
+        return NativeRun {
+            code: 0,
+            trapped: false,
+            raised: ChunkSeq::new[u8](),
+            has_native: run.has_result,
+            native: run.result,
+            reference: reference,
+        };
+    }
+    if !returned && !evaluator_ok {
+        return NativeRun {
+            code: 0,
+            trapped: true,
+            raised: run.raised,
+            has_native: false,
+            native: 0,
+            reference: reference,
+        };
+    }
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    detail.extend(in name);
+    if returned {
+        detail.extend(in ": native code returned, evaluator failed: ".as_bytes());
+        detail.extend(in reference.text.as_slice());
+    } else {
+        detail.extend(in ": native code raised ".as_bytes());
+        detail.extend(in run.raised.as_slice());
+        detail.extend(in ", evaluator returned ".as_bytes());
+        detail.extend(in reference.text.as_slice());
+    }
+    set_fail(inout fate, in KIND_NATIVE_DIVERGENCE.as_bytes(), in detail.as_slice());
+    native_failed(inout fate)
+}
+
+// `returned 0x..`, `returned` or `raised <effect>`.
+fn push_native_result(inout r#out: ChunkSeq[u8], in n: NativeRun) {
+    if n.trapped {
+        r#out.extend(in "raised ".as_bytes());
+        r#out.extend(in n.raised.as_slice());
+    } else if n.has_native {
+        r#out.extend(in "returned ".as_bytes());
+        push_hex_literal(inout r#out, n.native);
+    } else {
+        r#out.extend(in "returned".as_bytes());
+    }
+}
+
+// Whether two native results are equal (`ours != theirs`).
+fn same_native(in a: NativeRun, in b: NativeRun) -> bool {
+    if a.trapped != b.trapped {
+        return false;
+    }
+    if a.trapped {
+        return same_text(in a.raised.as_slice(), in b.raised.as_slice());
+    }
+    if a.has_native != b.has_native {
+        return false;
+    }
+    ! a.has_native || a.native == b.native
+}
+
+// ---------------------------------------------------------------------------
+// The properties.
+
+// The fuzz property of one run: draw the arguments, call the target (and its
+// shadow, and the JIT), and fail on an error, a divergence or a native
+// divergence.
+fn fuzz_property(
+    inout c: Compiler,
+    in plan: Plan,
+    inout src: Source,
+    inout fate: Fate
+) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let drawn = draw_args(inout src, in plan.carriers.as_slice());
+    let args = match drawn {
+        Option::Some(a) => a,
+        Option::None => {
+            set_invalid(inout fate, Invalid::Overrun);
+            return;
+        },
+    };
+    if plan.has_coverage {
+        let ours = native_coverage_run(
+            inout c,
+            plan.coverage,
+            in plan.name.as_slice(),
+            in args.as_slice(),
+            inout src,
+            false,
+            inout fate
+        );
+        if ours.code != 0 {
+            return;
+        }
+        if !plan.has_shadow_coverage {
+            if ours.trapped {
+                let mut kind: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                kind.extend(in "native ".as_bytes());
+                kind.extend(in ours.raised.as_slice());
+                let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                detail.extend(in plan.name.as_slice());
+                detail.extend(in " raised ".as_bytes());
+                detail.extend(in ours.raised.as_slice());
+                set_fail(inout fate, in kind.as_slice(), in detail.as_slice());
+            }
+            return;
+        }
+        let theirs = native_coverage_run(
+            inout c,
+            plan.shadow_coverage,
+            in plan.shadow.as_slice(),
+            in args.as_slice(),
+            inout src,
+            true,
+            inout fate
+        );
+        if theirs.code != 0 {
+            return;
+        }
+        // Native code reports scalar results only; the evaluator's outcomes
+        // (already cross-checked against native code) decide for floats,
+        // aggregates and Unit.
+        if !same_native(in ours, in theirs)
+            || !same_outcome(in ours.reference, in theirs.reference)
+        {
+            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            detail.extend(in plan.name.as_slice());
+            detail.push(32);
+            push_native_result(inout detail, in ours);
+            detail.extend(in " (".as_bytes());
+            push_outcome(inout detail, in ours.reference);
+            detail.extend(in "), shadow ".as_bytes());
+            detail.extend(in plan.shadow.as_slice());
+            detail.push(32);
+            push_native_result(inout detail, in theirs);
+            detail.extend(in " (".as_bytes());
+            push_outcome(inout detail, in theirs.reference);
+            detail.extend(in ") (both native)".as_bytes());
+            set_fail(inout fate, in KIND_DIVERGENCE.as_bytes(), in detail.as_slice());
+        }
+        return;
+    }
+    let outcome = eval(inout c, in plan.name.as_slice(), in args.as_slice());
+    if outcome.status == CallStatus::Panicked {
+        set_panic(inout fate, in outcome.text.as_slice());
+        return;
+    }
+    probe_edge(inout src.probe, edge_of(in outcome), 1);
+    report_literals(
+        inout src.probe,
+        in plan.carriers.as_slice(),
+        in args.as_slice(),
+        in plan.constants.as_slice()
+    );
+    if outcome.status == CallStatus::Failed && is_fuel(in outcome.text.as_slice()) {
+        set_invalid(inout fate, Invalid::Rejected);
+        return;
+    }
+    if plan.has_shadow {
+        let other = eval(inout c, in plan.shadow.as_slice(), in args.as_slice());
+        if other.status == CallStatus::Panicked {
+            set_panic(inout fate, in other.text.as_slice());
+            return;
+        }
+        if other.status == CallStatus::Failed && is_fuel(in other.text.as_slice()) {
+            set_invalid(inout fate, Invalid::Rejected);
+            return;
+        }
+        if !same_outcome(in outcome, in other) {
+            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            detail.extend(in plan.name.as_slice());
+            detail.push(32);
+            push_outcome(inout detail, in outcome);
+            detail.extend(in ", shadow ".as_bytes());
+            detail.extend(in plan.shadow.as_slice());
+            detail.push(32);
+            push_outcome(inout detail, in other);
+            set_fail(inout fate, in KIND_DIVERGENCE.as_bytes(), in detail.as_slice());
+            return;
+        }
+    } else if outcome.status == CallStatus::Failed {
+        let kind = error_kind(KIND_EVALUATOR, in outcome.text.as_slice());
+        set_fail(inout fate, in kind.as_slice(), in outcome.text.as_slice());
+        return;
+    }
+    if plan.native {
+        let jit = native(
+            inout c,
+            in plan.name.as_slice(),
+            in plan.tail.as_slice(),
+            in args.as_slice()
+        );
+        if jit.call.status == CallStatus::Panicked {
+            set_panic(inout fate, in jit.call.text.as_slice());
+            return;
+        }
+        if !jit.compiled {
+            set_fail(inout fate, in KIND_NATIVE_COMPILE.as_bytes(), in jit.call.text.as_slice());
+            return;
+        }
+        if !same_outcome(in outcome, in jit.call) {
+            let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            detail.extend(in "evaluator ".as_bytes());
+            push_outcome(inout detail, in outcome);
+            detail.extend(in ", native ".as_bytes());
+            push_outcome(inout detail, in jit.call);
+            set_fail(inout fate, in KIND_NATIVE_DIVERGENCE.as_bytes(), in detail.as_slice());
+        }
+    }
+}
+
+// The refute property: generate the arguments (checking the precondition),
+// then evaluate the contract; a false contract fails with kind `refuted`.
+// `holds` receives the contract's answer when the run got that far.
+fn refute_property(
+    inout c: Compiler,
+    in plan: Plan,
+    inout src: Source,
+    inout fate: Fate,
+    inout args_out: ChunkSeq[Value],
+    inout holds: bool
+) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let drawn = draw_args(inout src, in plan.carriers.as_slice());
+    let args = match drawn {
+        Option::Some(a) => a,
+        Option::None => {
+            set_invalid(inout fate, Invalid::Overrun);
+            return;
+        },
+    };
+    if plan.has_requires {
+        let pre = eval(inout c, in plan.requires.as_slice(), in args.as_slice());
+        if pre.status == CallStatus::Panicked {
+            set_panic(inout fate, in pre.text.as_slice());
+            return;
+        }
+        if pre.status == CallStatus::Returned {
+            if pre.has_bool {
+                if !pre.boolean {
+                    set_invalid(inout fate, Invalid::Rejected);
+                    return;
+                }
+            } else {
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                message.extend(in "precondition returned ".as_bytes());
+                message.extend(in pre.text.as_slice());
+                set_panic(inout fate, in message.as_slice());
+                return;
+            }
+        } else if is_fuel(in pre.text.as_slice()) {
+            set_invalid(inout fate, Invalid::Rejected);
+            return;
+        } else {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in "precondition failed: ".as_bytes());
+            message.extend(in pre.text.as_slice());
+            set_panic(inout fate, in message.as_slice());
+            return;
+        }
+    }
+    args_out.clear();
+    args_out.extend(in args.as_slice());
+    if plan.has_coverage {
+        contract_native(inout c, in plan, in args.as_slice(), inout src, inout fate, inout holds);
+    } else {
+        let outcome = eval(inout c, in plan.name.as_slice(), in args.as_slice());
+        if outcome.status == CallStatus::Panicked {
+            set_panic(inout fate, in outcome.text.as_slice());
+            return;
+        }
+        probe_edge(inout src.probe, edge_of(in outcome), 1);
+        report_literals(
+            inout src.probe,
+            in plan.carriers.as_slice(),
+            in args.as_slice(),
+            in plan.constants.as_slice()
+        );
+        if outcome.status == CallStatus::Returned && outcome.has_bool {
+            holds = outcome.boolean;
+        } else {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if outcome.status == CallStatus::Returned {
+                message.extend(in "contract returned ".as_bytes());
+            } else {
+                message.extend(in "contract evaluation failed: ".as_bytes());
+            }
+            message.extend(in outcome.text.as_slice());
+            set_panic(inout fate, in message.as_slice());
+            return;
+        }
+    }
+    if fate.verdict == Verdict::Pass && !holds {
+        let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_debug_args(inout shown, in args.as_slice());
+        set_fail(inout fate, in KIND_REFUTED.as_bytes(), in shown.as_slice());
+    }
+}
+
+// `native_contract`: the native result guides the search through the probe
+// and the evaluator's result decides; a disagreement is a backend bug that
+// panics the run.
+fn contract_native(
+    inout c: Compiler,
+    in plan: Plan,
+    in args: Slice[Value],
+    inout src: Source,
+    inout fate: Fate,
+    inout holds: bool
+) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let run = coverage_run(inout c, plan.coverage, in args, false);
+    if run.status != 0 {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if run.status == 1 {
+            message.extend(in "native contract run failed: ".as_bytes());
+        }
+        message.extend(in run.raised.as_slice());
+        set_panic(inout fate, in message.as_slice());
+        return;
+    }
+    let exhausted = run.outcome == Outcome::Exhausted;
+    if !exhausted {
+        feed(in run, inout src.probe);
+    }
+    let reference = eval(inout c, in plan.name.as_slice(), in args);
+    if reference.status == CallStatus::Panicked {
+        set_panic(inout fate, in reference.text.as_slice());
+        return;
+    }
+    if reference.status == CallStatus::Returned && reference.has_bool {
+        holds = reference.boolean;
+    } else {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if reference.status == CallStatus::Returned {
+            message.extend(in "contract returned ".as_bytes());
+        } else {
+            message.extend(in "contract evaluation failed: ".as_bytes());
+        }
+        message.extend(in reference.text.as_slice());
+        set_panic(inout fate, in message.as_slice());
+        return;
+    }
+    if run.outcome == Outcome::Returned {
+        if run.has_result && (run.result != 0) != holds {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in "native-divergence: native code says ".as_bytes());
+            message.extend(in plan.name.as_slice());
+            message.extend(in " is ".as_bytes());
+            message.extend(in (if holds { "false" } else { "true" }).as_bytes());
+            message.extend(in ", evaluator says ".as_bytes());
+            message.extend(in (if holds { "true" } else { "false" }).as_bytes());
+            set_panic(inout fate, in message.as_slice());
+        }
+    } else if run.outcome == Outcome::Raised {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in "native-divergence: native code raised ".as_bytes());
+        message.extend(in run.raised.as_slice());
+        message.extend(in ", evaluator returned ".as_bytes());
+        message.extend(in (if holds { "true" } else { "false" }).as_bytes());
+        set_panic(inout fate, in message.as_slice());
+    }
+}
+
+// Run the property once on `src` (`execute`).
+pub fn execute(
+    inout c: Compiler,
+    in plan: Plan,
+    sink src: Source,
+    inout args_out: ChunkSeq[Value]
+) -> Run eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut src = src;
+    let mut fate = fate_new();
+    if plan.mode == Mode::Fuzz {
+        fuzz_property(inout c, in plan, inout src, inout fate);
+    } else {
+        let mut holds = true;
+        refute_property(inout c, in plan, inout src, inout fate, inout args_out, inout holds);
+    }
+    Run { fate: fate, src: src }
+}
+
+// ---------------------------------------------------------------------------
+// The campaign.
+
+// A list of tapes, back to back.
+pub struct Tapes {
+    pub values: ChunkSeq[u64],
+    pub ends: ChunkSeq[u64],
+}
+
+pub fn tapes_new() -> Tapes {
+    Tapes { values: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() }
+}
+
+pub fn tapes_count(in t: Tapes) -> u64 {
+    t.ends.len()
+}
+
+pub fn tapes_get(in t: Tapes, i: u64) -> ChunkSeq[u64] {
+    let start = if i == 0 {
+        0
+    } else {
+        match t.ends.try_get(wrapping_sub(i, 1)) {
+            Option::Some(e) => e,
+            Option::None => 0,
+        }
+    };
+    let end = match t.ends.try_get(i) {
+        Option::Some(e) => e,
+        Option::None => start,
+    };
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.extend(in t.values[start..end]);
+    r#out
+}
+
+pub struct Report {
+    pub execs: u64,
+    pub invalid: u64,
+    pub corpus: Tapes,
+    pub features: u64,
+    // The failing run that ended the campaign: its tape, failure and the
+    // execution it was found at.
+    pub found: bool,
+    pub tape: ChunkSeq[u64],
+    pub kind: ChunkSeq[u8],
+    pub detail: ChunkSeq[u8],
+    pub found_at: u64,
+}
+
+fn keep(inout f: Fuzzer, in src: Source) {
+    // Comparison words for `fuzzer_keep` come from the probe's records.
+    fuzzer_keep(
+        inout f,
+        in src.realized.as_slice(),
+        in src.tags.as_slice(),
+        in src.maxes.as_slice(),
+        in src.probe.records.as_slice()
+    );
+}
+
+// Run the campaign: `Fuzzer` picks every run, this loop runs the property.
+pub fn campaign(
+    inout c: Compiler,
+    in plan: Plan,
+    inout args_out: ChunkSeq[Value]
+) -> Report eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut machine = fuzzer_new(
+        plan.seed,
+        plan.execs,
+        plan.random,
+        INITIAL_RANDOM,
+        MAX_SOLVER_CANDIDATES
+    );
+    let mut report = Report {
+        execs: 0,
+        invalid: 0,
+        corpus: tapes_new(),
+        features: 0,
+        found: false,
+        tape: ChunkSeq::new[u64](),
+        kind: ChunkSeq::new[u8](),
+        detail: ChunkSeq::new[u8](),
+        found_at: 0,
+    };
+    loop {
+        if !fuzzer_next(inout machine) {
+            break;
+        }
+        let src = source_random(
+            sink fuzzer_candidate(in machine),
+            fuzzer_seed(in machine),
+            DEFAULT_MAX_DRAWS
+        );
+        let run = execute(inout c, in plan, sink src, inout args_out);
+        let mut features: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if run.fate.verdict == Verdict::Pass && !plan.random {
+            features = probe_features(in run.src.probe, true);
+        }
+        let observed = fuzzer_observe(inout machine, run.fate.verdict, in features.as_slice());
+        if observed == Observed::NewCoverage {
+            keep(inout machine, in run.src);
+        } else if observed == Observed::Failure {
+            report.found = true;
+            report.tape = run.src.realized;
+            report.kind = run.fate.kind;
+            report.detail = run.fate.detail;
+            report.found_at = fuzzer_stats(in machine).execs;
+        }
+    }
+    let stats = fuzzer_stats(in machine);
+    report.execs = stats.execs;
+    report.invalid = stats.invalid;
+    report.features = stats.features;
+    for e in 0..fuzzer_corpus_len(in machine) {
+        let entry = fuzzer_corpus_entry(in machine, e);
+        report.corpus.values.extend(in entry.as_slice());
+        report.corpus.ends.push(report.corpus.values.len());
+    }
+    report
+}
+
+// Replay `tape` strictly (`replay`): the verdict of a saved counterexample.
+pub fn replay(
+    inout c: Compiler,
+    in plan: Plan,
+    in tape: Slice[u64],
+    inout args_out: ChunkSeq[Value]
+) -> Fate eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    values.extend(in tape);
+    let src = source_strict(sink values, MAX_TAPE_LEN);
+    execute(inout c, in plan, sink src, inout args_out).fate
+}
+
+// A shrunk counterexample, or why the tape did not fail.
+pub struct Shrunk {
+    pub ok: bool,
+    // `DoesNotFail`'s verdict, as `{:?}` writes it.
+    pub verdict: ChunkSeq[u8],
+    pub tape: ChunkSeq[u64],
+    pub kind: ChunkSeq[u8],
+    pub detail: ChunkSeq[u8],
+    pub runs: u64,
+}
+
+// `Verdict` as `{:?}` writes it.
+pub fn push_debug_verdict(inout r#out: ChunkSeq[u8], in f: Fate) {
+    if f.verdict == Verdict::Pass {
+        r#out.extend(in "Pass".as_bytes());
+    } else if f.verdict == Verdict::Invalid {
+        r#out.extend(in "Invalid(".as_bytes());
+        if f.invalid == Invalid::Overrun {
+            r#out.extend(in "Overrun".as_bytes());
+        } else {
+            r#out.extend(in "Rejected".as_bytes());
+        }
+        r#out.push(41);
+    } else {
+        r#out.extend(in "Fail(Failure { kind: ".as_bytes());
+        push_debug_string(inout r#out, in f.kind.as_slice());
+        r#out.extend(in ", detail: ".as_bytes());
+        push_debug_string(inout r#out, in f.detail.as_slice());
+        r#out.extend(in " })".as_bytes());
+    }
+}
+
+// A string as `{:?}` writes it: quoted, with `\"`, `\\`, `\n`, `\r`, `\t`
+// and other control characters escaped.
+pub fn push_debug_string(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.push(34);
+    for i in 0..text.len() {
+        let b = byte_at(in text, i);
+        if b == 34 {
+            r#out.extend(in "\\\"".as_bytes());
+        } else if b == 92 {
+            r#out.extend(in "\\\\".as_bytes());
+        } else if b == 10 {
+            r#out.extend(in "\\n".as_bytes());
+        } else if b == 13 {
+            r#out.extend(in "\\r".as_bytes());
+        } else if b == 9 {
+            r#out.extend(in "\\t".as_bytes());
+        } else if b < 32 || b == 127 {
+            r#out.extend(in "\\u{".as_bytes());
+            push_hex_digits(inout r#out, widen_u64(b));
+            r#out.push(125);
+        } else {
+            r#out.push(b);
+        }
+    }
+    r#out.push(34);
+}
+
+fn push_hex_digits(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= 16 {
+        push_hex_digits(inout r#out, value >> 4);
+    }
+    let nibble = value & 15;
+    let digit = if nibble < 10 {
+        wrapping_add(widen_u64(DIGIT_ZERO), nibble)
+    } else {
+        wrapping_add(87, nibble)
+    };
+    r#out.push(wrapping_u8(digit));
+}
+
+// `shrink`: replay `tape` strictly (it must fail), then let `Shrinker`
+// propose smaller candidates; only a candidate that fails with the same kind
+// and has a smaller `(len, sum)` key is kept.
+pub fn shrink(
+    inout c: Compiler,
+    in plan: Plan,
+    in tape: Slice[u64],
+    inout args_out: ChunkSeq[Value]
+) -> Shrunk eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut first_tape: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    first_tape.extend(in tape);
+    let first = execute(
+        inout c,
+        in plan,
+        sink source_strict(sink first_tape, DEFAULT_MAX_DRAWS),
+        inout args_out
+    );
+    if first.fate.verdict != Verdict::Fail {
+        let mut verdict: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_debug_verdict(inout verdict, in first.fate);
+        return Shrunk {
+            ok: false,
+            verdict: verdict,
+            tape: ChunkSeq::new[u64](),
+            kind: ChunkSeq::new[u8](),
+            detail: ChunkSeq::new[u8](),
+            runs: 0,
+        };
+    }
+    let kind = first.fate.kind;
+    let mut detail = first.fate.detail;
+    let mut machine = shrinker_new(sink first.src.realized, SHRINK_MAX_RUNS);
+    loop {
+        if !shrinker_next(inout machine) {
+            break;
+        }
+        let candidate = shrinker_candidate(in machine);
+        let run = execute(
+            inout c,
+            in plan,
+            sink source_strict(sink candidate, DEFAULT_MAX_DRAWS),
+            inout args_out
+        );
+        let same_kind = run.fate.verdict == Verdict::Fail
+            && same_text(in run.fate.kind.as_slice(), in kind.as_slice());
+        let outcome = if same_kind {
+            ShrinkOutcome::FailedSameKind
+        } else if run.fate.verdict == Verdict::Invalid {
+            ShrinkOutcome::Invalid
+        } else {
+            ShrinkOutcome::Other
+        };
+        let accepted = shrinker_record(inout machine, outcome, in run.src.realized.as_slice());
+        if accepted {
+            detail = run.fate.detail;
+        }
+    }
+    let stats = shrinker_stats(in machine);
+    Shrunk {
+        ok: true,
+        verdict: ChunkSeq::new[u8](),
+        tape: shrinker_best(in machine),
+        kind: kind,
+        detail: detail,
+        runs: stats.runs,
+    }
+}
+
+// The failure text of a counterexample that did not replay: `kind` and
+// `detail` for kind `nondeterministic` (`NONDETERMINISTIC_KIND`).
+pub fn nondeterministic(
+    in failure_kind: Slice[u8],
+    in failure_detail: Slice[u8],
+    in verdict: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in failure_kind);
+    r#out.extend(in ": ".as_bytes());
+    r#out.extend(in failure_detail);
+    r#out.extend(in "; strict replay gave ".as_bytes());
+    r#out.extend(in verdict);
+    r#out
+}
+
+pub fn nondeterministic_kind() -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in KIND_NONDETERMINISTIC.as_bytes());
+    r#out
+}
+
+pub fn refuted_kind() -> Str {
+    KIND_REFUTED
+}
+
+pub fn panic_kind() -> Str {
+    KIND_PANIC
+}
