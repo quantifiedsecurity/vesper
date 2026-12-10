@@ -2516,7 +2516,27 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
         "fn f[T](a: T) -> i64 { let x: T = a; let y: Absent = 3; 0 }",
         true,
     ),
-    ("fn main() { let f = |q: Absent| 1; }", false),
+    // Closure results and parameters: the closure's span, then each
+    // parameter's, where the closure is typed.
+    ("fn main() { let f = |q: Absent| 1; }", true),
+    (
+        "fn apply(g: fn(i64) -> i64, x: i64) -> i64 { g(x) } fn main() -> i64 { apply(|q: i64| -> Absent { q }, 1) }",
+        true,
+    ),
+    ("fn main() -> i64 { let f = |q: Nope, r: Gone| 1; 0 }", true),
+    ("fn main() -> i64 { let f: Missing = |q: i64| q; 0 }", true),
+    (
+        "fn f[T](a: T) -> i64 { let g = |q: T, r: Absent| 1; 0 }",
+        true,
+    ),
+    (
+        "fn main() -> i64 { let x: Absent = 1; let f = |q: Gone| 2; 0 }",
+        true,
+    ),
+    (
+        "fn main() -> i64 { let f = |q: i64| q; let g = |r: Absent| f(1); 0 }",
+        true,
+    ),
     ("fn main() -> i64 { let x = Absent { a: 1 }; 0 }", false),
     ("fn main(y: Absent) -> i64 { let z: Absent = y; 0 }", true),
     // A generic of another declaration, a wrong arity or shape.
@@ -2540,7 +2560,7 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
 ];
 
 /// The least of [`UNKNOWN_TYPE_SOURCES`] the chain answers.
-const MIN_UNKNOWN_TYPE_ANSWERED: usize = 27;
+const MIN_UNKNOWN_TYPE_ANSWERED: usize = 34;
 
 #[test]
 fn unknown_type_rows_match_rust_or_decline() {

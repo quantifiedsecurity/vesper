@@ -158,8 +158,10 @@ const ROW_HELP: u8 = 78;
 const ROW_SKIPPED: u8 = 83;
 // `F start end`: a checked function's rows follow.
 const ROW_FUNCTION: u8 = 70;
-// `A start end`: a `let` annotation is checked here (`AnnotMark`).
+// `A start end site`: an annotation is checked here (`AnnotMark`); `site` is
+// 0 for a `let`'s value and 1 for a closure or its parameter.
 const ROW_ANNOTATION: u8 = 65;
+const ANNOTATION_CLOSURE_SITE: u64 = 1;
 const ROW_UNHANDLED: u8 = 85;
 
 // The dump lines of check-collect (`diag CODE start..end message | help`).
@@ -365,14 +367,17 @@ copy struct FnMark {
     at: u64
 }
 
-// Where core typing checked a `let` annotation: the span of the value (the key
-// of the rows `Checker::valid_type` writes there), the index of the first row
-// after it, and the function (an index of `Diags::marks`) it belongs to.
+// Where core typing checked an annotation: the span of a `let`'s value or of
+// a closure or its parameter (the key of the rows `Checker::valid_type` writes
+// there), the index of the first row after it, the function (an index of
+// `Diags::marks`) it belongs to, and whether it is a closure's (`site`: the
+// span of a closure is also its `let`'s value).
 copy struct AnnotMark {
     start: u64,
     end: u64,
     at: u64,
-    function: u64
+    function: u64,
+    closure: bool
 }
 
 struct Diags {
@@ -722,11 +727,13 @@ fn typing_rows(in text: Slice[u8], source_len: u64, inout d: Diags) -> bool {
             }
             let (start, past_start) = number_at(in text, body);
             let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            let (site, past_site) = number_at(in text, wrapping_add(past_end, 1));
             d.annots.push(AnnotMark {
                 start: start,
                 end: end,
                 at: d.rows.len(),
-                function: d.marks.len()
+                function: d.marks.len(),
+                closure: site == ANNOTATION_CLOSURE_SITE
             });
         } else if tag == ROW_UNHANDLED {
             d.unhandled = true;
@@ -2057,7 +2064,8 @@ fn no_decl_row() -> DeclRow {
         other: none(),
         count: 0,
         owner: NO_OWNER,
-        body: false
+        body: false,
+        closure: false
     }
 }
 
@@ -2227,13 +2235,14 @@ fn assemble_rows(
             for k in 0..d.annots.len() {
                 let site = d.annots
                     .try_get(k)
-                    .unwrap_or(AnnotMark { start: 0, end: 0, at: 0, function: 0 });
+                    .unwrap_or(AnnotMark { start: 0, end: 0, at: 0, function: 0, closure: false });
                 if site.function != wrapping_add(m, 1) || site.at != i {
                     continue;
                 }
                 for r in 0..found.len() {
                     let row = found.try_get(r).unwrap_or(no_decl_row());
                     if row.body
+                        && row.closure == site.closure
                         && row.owner == mark.start
                         && row.start == site.start
                         && row.end == site.end

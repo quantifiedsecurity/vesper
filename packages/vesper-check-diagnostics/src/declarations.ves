@@ -11,7 +11,8 @@ use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{Ck};
 use self::unknown_types::{
     FINDING_REGION_ARITY, FINDING_REGION_LABEL, FINDING_UNKNOWN_EFFECT, FINDING_UNREAD, TypeFinding,
-    annotated_lets, effect_decl_node, fn_node, is_effect_op, row_names, stmt_node, type_names
+    annotated_closures, annotated_lets, effect_decl_node, type_written, fn_node, is_effect_op,
+    row_names, stmt_node, type_names
 };
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD};
 use @vesper/check-data::types::{TyMode};
@@ -185,7 +186,10 @@ pub copy struct DeclRow {
     // A row of a `let` annotation in the function's body: its span is the
     // value's, and it comes where core typing checked the annotation
     // (`AnnotMark`), not at the start of the function.
-    body: bool
+    body: bool,
+    // The annotation is a closure's result (the closure's span) or one of its
+    // parameters (the parameter's span).
+    closure: bool
 }
 
 fn row(kind: u8, start: u64, end: u64) -> DeclRow {
@@ -199,7 +203,8 @@ fn row(kind: u8, start: u64, end: u64) -> DeclRow {
         other: none(),
         count: 0,
         owner: NO_OWNER,
-        body: false
+        body: false,
+        closure: false
     }
 }
 
@@ -514,6 +519,35 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
                     let _ = found.try_set(r, site);
                 }
             }
+            let closures = annotated_closures(in a, f);
+            for c in 0..closures.len() {
+                let closure = expr_at(in a, closures.try_get(c).unwrap_or(0));
+                if !closure_site(
+                    in a,
+                    in ck,
+                    f,
+                    closure.c,
+                    closure.start,
+                    closure.end,
+                    inout found
+                ) {
+                    return Option::None;
+                }
+                for p in 0..list_len(in a, closure.a) {
+                    let param = param_at(in a, list_at(in a, closure.a, p));
+                    if !closure_site(
+                        in a,
+                        in ck,
+                        f,
+                        param.ty,
+                        param.start,
+                        param.end,
+                        inout found
+                    ) {
+                        return Option::None;
+                    }
+                }
+            }
         }
         for r in 0..found.len() {
             let mut owned = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
@@ -522,6 +556,35 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
         }
     }
     Option::Some(rows)
+}
+
+// The rows of one annotation of a closure of `f`: its result (the closure's
+// span) or a parameter (its span). `false` when a type is not walkable.
+fn closure_site(
+    in a: Ast,
+    in ck: Ck,
+    f: FnNode,
+    ty: u32,
+    start: u32,
+    end: u32,
+    inout found: ChunkSeq[DeclRow]
+) -> bool {
+    if !type_written(in a, ty) {
+        return true;
+    }
+    let mut names: ChunkSeq[TypeFinding] = ChunkSeq::new[TypeFinding]();
+    if !type_names(in a, in ck, ty, f.generics, inout names) {
+        return false;
+    }
+    let before = found.len();
+    push_unknown(in names, widen_u64(start), widen_u64(end), inout found);
+    for r in before..found.len() {
+        let mut site = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
+        site.body = true;
+        site.closure = true;
+        let _ = found.try_set(r, site);
+    }
+    true
 }
 
 fn has_generator_state(in a: Ast, variant: VariantNode) -> bool {
