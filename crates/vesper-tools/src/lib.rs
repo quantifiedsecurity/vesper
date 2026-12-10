@@ -17,29 +17,25 @@
 //! left the compiler's closure (tests/compiler_closure.rs guards it). Part 2
 //! moved `highlight` and `shot`, so vesper-highlight (with its rasterizer)
 //! left too.
+//!
+//! The tools that are Vesper packages (`audit`, `cas`, `grammar`, `json`, `replay`,
+//! `resolve`, `sbom`, `semver`, `tee` and `traceparent`, #6647) have no Rust
+//! binary any more: `tests/vesper_tools.rs` checks each package against the
+//! recorded answers of its Rust twin (`goldens/`).
 pub mod atomic_file;
 pub mod attest;
-pub mod audit;
 pub mod bench;
-pub mod cas;
 pub mod compiler;
 pub mod fuzz;
-pub mod grammar;
 pub mod highlight;
-pub mod json;
 pub mod migrate;
 pub mod native_kernel;
 pub mod proof_gate;
 pub mod publish;
-pub mod replay;
-pub mod resolve;
 pub mod sbom;
-pub mod semver;
 pub mod shot;
 pub mod simd;
-pub mod tee;
 pub mod top;
-pub mod traceparent;
 
 use std::process;
 
@@ -81,27 +77,18 @@ mod compiler_free {
     const SOURCES: &[(&str, &str, bool)] = &[
         ("atomic_file.rs", include_str!("atomic_file.rs"), false),
         ("attest.rs", include_str!("attest.rs"), false),
-        ("audit.rs", include_str!("audit.rs"), false),
         ("bench.rs", include_str!("bench.rs"), false),
-        ("cas.rs", include_str!("cas.rs"), false),
         ("compiler.rs", include_str!("compiler.rs"), false),
         ("fuzz.rs", include_str!("fuzz.rs"), false),
-        ("grammar.rs", include_str!("grammar.rs"), false),
         ("highlight.rs", include_str!("highlight.rs"), false),
-        ("json.rs", include_str!("json.rs"), false),
         ("migrate.rs", include_str!("migrate.rs"), false),
         ("native_kernel.rs", include_str!("native_kernel.rs"), false),
         ("proof_gate.rs", include_str!("proof_gate.rs"), false),
         ("publish.rs", include_str!("publish.rs"), false),
-        ("replay.rs", include_str!("replay.rs"), false),
-        ("resolve.rs", include_str!("resolve.rs"), false),
         ("sbom.rs", include_str!("sbom.rs"), false),
-        ("semver.rs", include_str!("semver.rs"), false),
         ("shot.rs", include_str!("shot.rs"), false),
         ("simd.rs", include_str!("simd.rs"), false),
-        ("tee.rs", include_str!("tee.rs"), false),
         ("top.rs", include_str!("top.rs"), false),
-        ("traceparent.rs", include_str!("traceparent.rs"), false),
     ];
 
     /// Whether `source` names the compiler library: `vesper::` not preceded

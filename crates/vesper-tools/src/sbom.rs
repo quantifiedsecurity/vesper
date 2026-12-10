@@ -1,41 +1,10 @@
-//! Deterministic CycloneDX inventory of validated, declared snapshot metadata.
+//! Deterministic CycloneDX inventory of validated, declared snapshot metadata
+//! (the Vesper `vesper-sbom` is packages/vesper-tool-sbom; `vesper publish`
+//! embeds this one).
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use vesper_loom_calculus::{PackageName, Solution, validate_solution};
-
-const HELP: &str = "Usage: vesper sbom [Loom.lock]\n\nEmit CycloneDX 1.6 JSON for the reachable Vesper/native package graph.\nThe entire snapshot is validated first. This inventories declared metadata,\nnot authenticated sources, compiler authority, actual native installations or CVEs.\nNo files are written and no package/build code executes.\n";
-
-pub fn run(args: Vec<String>) -> Result<(), String> {
-    let mut input = None;
-    for arg in args {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                print!("{HELP}");
-                return Ok(());
-            }
-            _ if arg.starts_with('-') => return Err(format!("unknown sbom option '{arg}'")),
-            _ => {
-                if input.replace(arg).is_some() {
-                    return Err("sbom accepts one solution snapshot".into());
-                }
-            }
-        }
-    }
-    let input = input.as_deref().unwrap_or("Loom.lock");
-    let bytes = fs::read(input).map_err(|e| format!("{input}: {e}"))?;
-    let solution =
-        serde_json::from_slice(&bytes).map_err(|e| format!("{input}: invalid snapshot: {e}"))?;
-    let bom = build(&solution)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&bom).map_err(|e| e.to_string())?
-    );
-    Ok(())
-}
 
 fn encode(value: &str) -> String {
     let mut encoded = String::new();

@@ -3,8 +3,9 @@
 The shipped compiler is the Stage 2-built, Rust-free `vesper`
 (`//:vesper_shipped_compiler`, the E5 flip, #3912), and it finds the CLI tools
 (`vesper highlight` and the rest) beside it. Bazel builds the compiler; the
-tools are the Cargo-built `vesper-tools` binaries until they are ported
-(#6647). Building the compiler takes about 48 minutes, so
+tools are the Cargo-built `vesper-tools` binaries, except the ones written in
+Vesper (#6647), which Bazel builds with the compiler. Building the compiler
+takes about 48 minutes, so
 `.github/actions/shipped-compiler` restores a build of the same sources from
 the Actions cache and runs this task only on a miss: the first workflow on a
 source revision builds the compiler, the others reuse that build.
@@ -17,6 +18,12 @@ _COMPILER = "vesper"
 _COMPILER_TARGET = "//:vesper_shipped_compiler"
 _TOOL_PREFIX = "vesper-"
 _TOOLS_PACKAGE = "vesper-tools"
+
+# The tools written in Vesper: `_VESPER_TOOLS` in BUILD.bazel, minus `simd`,
+# whose Rust binary Cargo still builds. Bazel builds each as
+# `:shipped_tool_<name>`.
+_VESPER_TOOL_NAMES = ["audit", "cas", "grammar", "json", "replay", "resolve", "sbom", "semver", "tee", "traceparent"]
+_VESPER_TOOL_TARGET = "//:shipped_tool_"
 _DEFAULT_TARGET = "target"
 _PROFILE = "debug"
 
@@ -29,8 +36,11 @@ _GITHUB_ENV = "GITHUB_ENV"
 def _is_tool(name: str) -> bool:
     return name.startswith(_TOOL_PREFIX) and "." not in name
 
-def install(ctx: TaskContext, built_compiler: str, built: str, destination: str) -> str:
-    """Copy the Stage 2-built compiler as `vesper`, and the built tools beside it."""
+def install(ctx: TaskContext, built_compiler: str, built: str, destination: str, vesper_tools: dict[str, str] = {}) -> str:
+    """Copy the Stage 2-built compiler as `vesper`, and the built tools beside it.
+
+    `vesper_tools` maps the name of a tool written in Vesper to its executable.
+    """
     ctx.std.fs.create_dir_all(destination)
     compiler = destination + "/" + _COMPILER
     ctx.std.fs.copy(built_compiler, compiler)
@@ -38,6 +48,8 @@ def install(ctx: TaskContext, built_compiler: str, built: str, destination: str)
         name = entry.path.rpartition("/")[2]
         if entry.is_file and _is_tool(name):
             ctx.std.fs.copy(built + "/" + name, destination + "/" + name)
+    for name, path in vesper_tools.items():
+        ctx.std.fs.copy(path, destination + "/" + _TOOL_PREFIX + name)
     return compiler
 
 def export_environment(ctx: TaskContext, path: str | None, compiler: str):
@@ -59,7 +71,8 @@ def _provide(ctx: TaskContext) -> int:
         built_compiler = executable(ctx, root, _COMPILER_TARGET)
         check(ctx, "cargo", ["build", "--locked", "-p", _TOOLS_PACKAGE], root)
         built = root_path(root, ctx.std.env.var("CARGO_TARGET_DIR") or _DEFAULT_TARGET) + "/" + _PROFILE
-        install(ctx, built_compiler, built, destination)
+        vesper_tools = {name: executable(ctx, root, _VESPER_TOOL_TARGET + name) for name in _VESPER_TOOL_NAMES}
+        install(ctx, built_compiler, built, destination, vesper_tools)
     checker = destination + "/vesper-receipt-checker.wasm"
     runtime = destination + "/vesper-receipt-runtime"
     if not ctx.std.fs.exists(runtime):
