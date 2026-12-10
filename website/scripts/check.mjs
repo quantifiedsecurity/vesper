@@ -96,7 +96,7 @@ while (current) {
 }
 assert.equal(visited.size, lessonCount, 'Tour should reach every lesson');
 await checkTourWasm(dist, tour, pages);
-if (process.env.VESPER_TOUR_STAGE2) await compareTour(resolve(dist, 'vesper-tour.wasm'), resolve(process.env.VESPER_TOUR_STAGE2));
+await compareTour(resolve(dist, 'vesper-tour.wasm'));
 for (const file of ['transaction.ves', 'projections.ves', 'checked_math.ves']) {
   const actual = await readFile(resolve(dist, 'examples', file));
   const original = await readFile(resolve(root, '..', 'examples', file));

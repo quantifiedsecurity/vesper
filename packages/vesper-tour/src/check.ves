@@ -7,7 +7,11 @@
 // each one's range in UTF-16 units, as the editor reads them, and its
 // related labels.
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
-use @vesper/check-lower-input::{checked_complete, post_checks_from_source};
+use @vesper/ast::{Ast};
+use @vesper/front::{parse_tables};
+use @vesper/check-lower-input::{
+    checked_complete, checked_complete_of, post_checks_from_source, post_checks_of
+};
 use self::json::{put_decimal, put_string, response};
 
 // `CheckedFields::Fields` words are u64 little-endian.
@@ -30,14 +34,14 @@ const CONTINUATION_TAG: u8 = 128;
 const FOUR_BYTE_LEAD: u8 = 240;
 const UTF16_PAIR: u64 = 2;
 
-const SUCCESS_TEXT: Str = "Source checks successfully.";
+pub const SUCCESS_TEXT: Str = "Source checks successfully.";
 // The Rust tour expands `sugar` items before it checks. The Vesper checker
 // does not, so it would report the sugared syntax as errors: a source that
 // mentions the keyword is declined (conservatively, comments included)
 // until the expansion is ported.
 const SUGAR_KEYWORD: Str = "sugar";
 
-fn mentions_sugar(in source: Slice[u8]) -> bool {
+pub fn mentions_sugar(in source: Slice[u8]) -> bool {
     let word = SUGAR_KEYWORD.as_bytes();
     if source.len() < word.len() {
         return false;
@@ -104,7 +108,7 @@ fn floor_boundary(in source: Slice[u8], offset: u64) -> u64 {
 
 // `test_discovery::location`: the 1-based line and the 1-based character
 // column of `offset`.
-fn location(in source: Slice[u8], offset: u64) -> (u64, u64) {
+pub fn location(in source: Slice[u8], offset: u64) -> (u64, u64) {
     let end = floor_boundary(in source, offset);
     let mut line: u64 = 1;
     let mut column: u64 = 1;
@@ -144,8 +148,34 @@ fn put_field_decimal(inout r#out: ChunkSeq[u8], in key: Str, n: u64) {
     put_decimal(inout r#out, n);
 }
 
+// The words of a remap row: a generated range of the checked text and the
+// range of the source it stands for (the `@case` wrappers of the test modes).
+const REMAP_WORDS: u64 = 4;
+
+// `start` and `end` moved to the row whose generated range holds `start`.
+fn remapped(in remap: Slice[u64], start: u64, end: u64) -> (u64, u64) {
+    let rows = remap.len() / REMAP_WORDS;
+    for k in 0..rows {
+        let at = wrapping_mul(k, REMAP_WORDS);
+        let from = remap.try_get(at).unwrap_or(0);
+        let to = remap.try_get(wrapping_add(at, 1)).unwrap_or(0);
+        if from <= start && start <= to {
+            return (
+                remap.try_get(wrapping_add(at, 2)).unwrap_or(0),
+                remap.try_get(wrapping_add(at, 3)).unwrap_or(0)
+            );
+        }
+    }
+    (start, end)
+}
+
 // The response of a source with `count` diagnostics in `fields`.
-fn render(in source: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8] {
+fn render(
+    in source: Slice[u8],
+    in remap: Slice[u64],
+    count: u64,
+    in fields: Slice[u8]
+) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
     let mut json = ChunkSeq::new[u8]();
     let mut c = Cursor { pos: 0 };
@@ -154,8 +184,9 @@ fn render(in source: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8
     for d in 0..count {
         let (ca, cz) = read_range(in fields, inout c);
         let (ma, mz) = read_range(in fields, inout c);
-        let start = read_word(in fields, inout c);
-        let end = read_word(in fields, inout c);
+        let raw_start = read_word(in fields, inout c);
+        let raw_end = read_word(in fields, inout c);
+        let (start, end) = remapped(in remap, raw_start, raw_end);
         let related = read_word(in fields, inout c);
         let (line, column) = location(in source, start);
         put_decimal(inout text, line);
@@ -219,11 +250,11 @@ pub enum Check {
     Failed(ChunkSeq[u8])
 }
 
-fn fields_check(in source: Str, count: u64, in bytes: ChunkSeq[u8]) -> Check {
+fn fields_check(in source: Str, in remap: Slice[u64], count: u64, in bytes: ChunkSeq[u8]) -> Check {
     if count == 0 {
         Check::Passed
     } else {
-        Check::Failed(render(in source.as_bytes(), count, in bytes.as_slice()))
+        Check::Failed(render(in source.as_bytes(), in remap, count, in bytes.as_slice()))
     }
 }
 
@@ -238,18 +269,131 @@ pub fn check_outcome(in source: Str, parses: bool, expanded: bool) -> Check {
     if !parses || (!expanded && mentions_sugar(in source.as_bytes())) {
         return Check::Skipped;
     }
+    let no_remap: ChunkSeq[u64] = ChunkSeq::new[u64]();
     match checked_complete(in source) {
-        CheckedFields::Fields(count, bytes) => fields_check(in source, count, in bytes),
+        CheckedFields::Fields(count, bytes) =>
+            fields_check(in source, in no_remap.as_slice(), count, in bytes),
         CheckedFields::Declined(reason) => {
             if !is_clean_decline(in reason.as_slice()) {
                 return Check::Skipped;
             }
             match post_checks_from_source(in source) {
-                CheckedFields::Fields(count, bytes) => fields_check(in source, count, in bytes),
+                CheckedFields::Fields(count, bytes) =>
+                    fields_check(in source, in no_remap.as_slice(), count, in bytes),
                 CheckedFields::Declined(_why) => Check::Skipped,
             }
         },
     }
+}
+
+// What the Vesper checker finds in the module `ast` of `text`, a test
+// source and its `@case` wrappers, as `check::check` of the test modes:
+// the diagnostics of the wrappers (the generated ranges in `remap`) are
+// reported at the rows of `source`, the text the page shows.
+pub fn check_tests_outcome(
+    in source: Str,
+    in text: Str,
+    in ast: Ast,
+    in remap: Slice[u64]
+) -> Check {
+    match checked_complete_of(in text, in ast) {
+        CheckedFields::Fields(count, bytes) => fields_check(in source, in remap, count, in bytes),
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return Check::Skipped;
+            }
+            match post_checks_of(in text, in ast) {
+                CheckedFields::Fields(count, bytes) =>
+                    fields_check(in source, in remap, count, in bytes),
+                CheckedFields::Declined(_why) => Check::Skipped,
+            }
+        },
+    }
+}
+
+// The words of the table header of `parse_tables`: leaves, nodes, diagnostics.
+const TABLE_HEADER_WORDS: u64 = 3;
+// The words of a leaf or node row of `parse_tables`.
+const TABLE_ROW_WORDS: u64 = 4;
+// The header words: leaf, node and diagnostic counts.
+const LEAF_COUNT_AT: u64 = 0;
+const NODE_COUNT_AT: u64 = 1;
+const DIAG_COUNT_AT: u64 = 2;
+// A diagnostic row: code, start, end and message length, then the message.
+const DIAG_START_AT: u64 = 1;
+const DIAG_END_AT: u64 = 2;
+const DIAG_LENGTH_AT: u64 = 3;
+const DIAG_MESSAGE_AT: u64 = 4;
+// The decimal digit offset of `E000n` codes.
+const CODE_DIGIT_BASE: u64 = 48;
+
+fn word_at(in table: Slice[u64], i: u64) -> u64 {
+    table.try_get(i).unwrap_or(0)
+}
+
+// The response of a source the parser rejects: one row per syntax
+// diagnostic of `parse_tables` (`vesper_syntax::parser::parse`), as the Rust
+// tour's `diagnostics`. `None` when the parser finds none.
+pub fn syntax_failure(in source: Str) -> Option[ChunkSeq[u8]] {
+    let table = parse_tables(in source);
+    let t = table.as_slice();
+    let rows = word_at(in t, DIAG_COUNT_AT);
+    if rows == 0 {
+        return Option::None;
+    }
+    let bytes = source.as_bytes();
+    let mut at = wrapping_add(
+        TABLE_HEADER_WORDS,
+        wrapping_mul(
+            TABLE_ROW_WORDS,
+            wrapping_add(word_at(in t, LEAF_COUNT_AT), word_at(in t, NODE_COUNT_AT))
+        )
+    );
+    let mut text = ChunkSeq::new[u8]();
+    let mut json = ChunkSeq::new[u8]();
+    for d in 0..rows {
+        let code = word_at(in t, at);
+        let start = word_at(in t, wrapping_add(at, DIAG_START_AT));
+        let end = word_at(in t, wrapping_add(at, DIAG_END_AT));
+        let length = word_at(in t, wrapping_add(at, DIAG_LENGTH_AT));
+        let mut message = ChunkSeq::new[u8]();
+        for j in 0..length {
+            message.push(wrapping_u8(word_at(
+                in t,
+                wrapping_add(wrapping_add(at, DIAG_MESSAGE_AT), j)
+            )));
+        }
+        at = wrapping_add(wrapping_add(at, DIAG_MESSAGE_AT), length);
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "E000".as_bytes());
+        name.push(wrapping_u8(wrapping_add(CODE_DIGIT_BASE, code)));
+        let (line, column) = location(in bytes, start);
+        put_decimal(inout text, line);
+        text.push(COLON);
+        put_decimal(inout text, column);
+        text.extend(in "  ".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "  ".as_bytes());
+        text.extend(in message.as_slice());
+        text.push(NEWLINE);
+        if d != 0 {
+            json.push(COMMA);
+        }
+        json.extend(in "{\"code\":".as_bytes());
+        put_string(inout json, in name.as_slice());
+        json.extend(in ",\"message\":".as_bytes());
+        put_string(inout json, in message.as_slice());
+        put_field_decimal(inout json, in ",\"start\":", utf16_offset(in bytes, start));
+        put_field_decimal(inout json, in ",\"end\":", utf16_offset(in bytes, end));
+        json.push(CLOSE_BRACE);
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "{\"ok\":false,\"output\":".as_bytes());
+    put_string(inout r#out, in text.as_slice());
+    r#out.extend(in ",\"diagnostics\":[".as_bytes());
+    r#out.extend(in json.as_slice());
+    r#out.extend(in "]}".as_bytes());
+    Option::Some(r#out)
 }
 
 // What `check` answers for `source`: `Some(response)`, or `None` when the
@@ -263,8 +407,10 @@ pub fn check_response(in source: Str, parses: bool) -> Option[ChunkSeq[u8]] {
 }
 
 // Whether `source` has diagnostics: `None` when the checker declines it.
-pub fn has_diagnostics(in source: Str, parses: bool) -> Option[bool] {
-    match check_outcome(in source, parses, false) {
+// `settled` says the sugar driver found nothing to expand in a source that
+// mentions `sugar`.
+pub fn has_diagnostics(in source: Str, parses: bool, settled: bool) -> Option[bool] {
+    match check_outcome(in source, parses, settled) {
         Check::Skipped => Option::None,
         Check::Passed => Option::Some(false),
         Check::Failed(_r) => Option::Some(true),

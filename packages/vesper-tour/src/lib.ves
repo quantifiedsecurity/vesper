@@ -20,10 +20,15 @@
 //   evaluator over it, which are not in Vesper yet. They answer that the
 //   mode is not available in this build.
 use @vesper/fmt::{FmtFail, format, fail_code, fail_offset};
-use self::check::{Check, check_outcome, check_response, has_diagnostics};
-use self::expand::{expanded_source};
+use self::check::{
+    Check, syntax_failure, SUCCESS_TEXT, check_outcome, has_diagnostics, mentions_sugar
+};
+use self::expand::{Sugared, desugared, expanded_source};
 use self::run::{run_response};
 use self::highlight::{tier0_html};
+use self::lean::{lean_response};
+use self::tier1::{tier1_html};
+use self::tests::{TestMode, blank, no_case_response, tests_response};
 use self::json::{put_decimal, read_request, response};
 
 // `MAX_SOURCE`: the largest source an example may have.
@@ -212,6 +217,99 @@ fn expand_mode(in source: Str, run: bool) -> Option[ChunkSeq[u8]] {
     }
 }
 
+// `run`, `check` and `lean` of `source`: it is checked, as `check_compiler_source`
+// does after it expands the source's `sugar` items. A diagnostic on an
+// expansion is the Rust tour's to map back to the source, so it stays not
+// available here.
+fn checked_mode(in source: Str, mode: Mode, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text = match String::from_utf8(in source.as_bytes()) {
+        Option::Some(s) => s,
+        Option::None => return unavailable(in name),
+    };
+    // The check's own guard declines a source that mentions `sugar` unless
+    // the driver has settled whether it has sugar items.
+    let mut settled = false;
+    let mut rewritten = false;
+    if mentions_sugar(in source.as_bytes()) {
+        match desugared(in source) {
+            Sugared::SugarNone => {
+                settled = true;
+            },
+            Sugared::SugarExpanded(bytes) => match String::from_utf8(in bytes.as_slice()) {
+                Option::Some(s) => {
+                    text = s;
+                    settled = true;
+                    rewritten = true;
+                },
+                Option::None => return unavailable(in name),
+            },
+            Sugared::SugarRefused => return unavailable(in name),
+        }
+    }
+    match check_outcome(in text.as_str(), parses(in text.as_str()), settled) {
+        Check::Failed(r) => {
+            if rewritten {
+                return unavailable(in name);
+            }
+            r
+        },
+        Check::Skipped => unavailable(in name),
+        Check::Passed => {
+            let answer = match mode {
+                Mode::Check => Option::Some(response(true, in SUCCESS_TEXT.as_bytes())),
+                Mode::Lean => lean_response(in text.as_str()),
+                _ => run_response(in text.as_str()),
+            };
+            match answer {
+                Option::Some(r) => r,
+                Option::None => unavailable(in name),
+            }
+        },
+    }
+}
+
+// `Mode::Highlight`: Tier 1 for a source that checks, Tier 0 for one that
+// does not. The Rust tour's `check_source` does not expand `sugar` items,
+// so a source with some has Tier 0.
+fn highlight_mode(in source: Str, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut settled = false;
+    if mentions_sugar(in source.as_bytes()) {
+        match desugared(in source) {
+            Sugared::SugarNone => {
+                settled = true;
+            },
+            _ => {
+                match tier0_html(in source) {
+                    Option::Some(html) => {
+                        return response(true, in html.as_slice());
+                    },
+                    Option::None => {
+                        return unavailable(in name);
+                    },
+                }
+            },
+        }
+    }
+    // A source the parser rejects has the checker's syntax diagnostics: Tier 0.
+    if !parses(in source) {
+        return match tier0_html(in source) {
+            Option::Some(html) => response(true, in html.as_slice()),
+            Option::None => unavailable(in name),
+        };
+    }
+    match has_diagnostics(in source, true, settled) {
+        Option::Some(true) => match tier0_html(in source) {
+            Option::Some(html) => response(true, in html.as_slice()),
+            Option::None => unavailable(in name),
+        },
+        Option::Some(false) => match tier1_html(in source) {
+            Option::Some(html) => response(true, in html.as_slice()),
+            Option::None => unavailable(in name),
+        },
+        Option::None => unavailable(in name),
+    }
+}
+
 // A mode whose engine is not in Vesper yet.
 fn unavailable(in name: Slice[u8]) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
@@ -250,6 +348,29 @@ pub fn execute(in request: Slice[u8]) -> ChunkSeq[u8] {
             return invalid_request();
         },
     };
+    // The modes that check the source answer a syntax error with the
+    // parser's diagnostics, as the Rust tour does before anything else.
+    match mode {
+        Mode::Run | Mode::Lean | Mode::Check | Mode::Test | Mode::CheckTests | Mode::TestCase => {
+            let named = !(!parsed.has_test_case || blank(in parsed.test_case.as_slice()));
+            let unnamed = match mode {
+                Mode::TestCase => !named,
+                _ => false,
+            };
+            if !unnamed
+                && !mentions_sugar(in source.as_str().as_bytes())
+                && !parses(in source.as_str())
+            {
+                match syntax_failure(in source.as_str()) {
+                    Option::Some(r) => {
+                        return r;
+                    },
+                    Option::None => {},
+                }
+            }
+        },
+        _ => {},
+    }
     match mode {
         Mode::Format => format_mode(in source.as_str()),
         Mode::Expand => match expand_mode(in source.as_str(), false) {
@@ -260,24 +381,42 @@ pub fn execute(in request: Slice[u8]) -> ChunkSeq[u8] {
             Option::Some(r) => r,
             Option::None => unavailable(in parsed.mode.as_slice()),
         },
-        Mode::Run => match check_outcome(in source.as_str(), parses(in source.as_str()), false) {
-            Check::Failed(r) => r,
-            Check::Passed => match run_response(in source.as_str()) {
-                Option::Some(r) => r,
-                Option::None => unavailable(in parsed.mode.as_slice()),
-            },
-            Check::Skipped => unavailable(in parsed.mode.as_slice()),
-        },
-        Mode::Highlight => match has_diagnostics(in source.as_str(), parses(in source.as_str())) {
-            Option::Some(true) => match tier0_html(in source.as_str()) {
-                Option::Some(html) => response(true, in html.as_slice()),
-                Option::None => unavailable(in parsed.mode.as_slice()),
-            },
-            _ => unavailable(in parsed.mode.as_slice()),
-        },
-        Mode::Check => match check_response(in source.as_str(), parses(in source.as_str())) {
+        Mode::Run => checked_mode(in source.as_str(), Mode::Run, in parsed.mode.as_slice()),
+        Mode::Lean => checked_mode(in source.as_str(), Mode::Lean, in parsed.mode.as_slice()),
+        Mode::Highlight => highlight_mode(in source.as_str(), in parsed.mode.as_slice()),
+        Mode::Check => checked_mode(in source.as_str(), Mode::Check, in parsed.mode.as_slice()),
+        Mode::Test =>
+            match tests_response(
+                in source.as_str(),
+                TestMode::RunAll,
+                in parsed.test_case.as_slice()
+            )
+        {
             Option::Some(r) => r,
             Option::None => unavailable(in parsed.mode.as_slice()),
+        },
+        Mode::CheckTests =>
+            match tests_response(
+                in source.as_str(),
+                TestMode::CheckOnly,
+                in parsed.test_case.as_slice()
+            )
+        {
+            Option::Some(r) => r,
+            Option::None => unavailable(in parsed.mode.as_slice()),
+        },
+        Mode::TestCase => {
+            if !parsed.has_test_case || blank(in parsed.test_case.as_slice()) {
+                return no_case_response();
+            }
+            match tests_response(
+                in source.as_str(),
+                TestMode::RunNamed,
+                in parsed.test_case.as_slice()
+            ) {
+                Option::Some(r) => r,
+                Option::None => unavailable(in parsed.mode.as_slice()),
+            }
         },
         _ => unavailable(in parsed.mode.as_slice()),
     }

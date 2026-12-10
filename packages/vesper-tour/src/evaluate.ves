@@ -1,0 +1,85 @@
+// The evaluator half of the tour's test modes: the parse with test blocks,
+// the lowered program of a module and one test's run, as `vesper test` of
+// the Rust-free vesper does them (@vesper/test-engine's evaluate.ves, which
+// imports the driver-front host the Stage 2 build overrides and so cannot
+// be linked into a core module).
+//
+// The program is not optimized: the tour's `run` runs the lowering as it
+// is, and an optimizer must not change what a test answers.
+
+use @vesper/ast::{Ast};
+use @vesper/ast::lower::{lower_source_tests};
+use @vesper/check-lower-input::{lowered_of};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/run::{RUN_DECLINED, RUN_OK};
+use @vesper/run-input::{run_checked};
+
+// The parse of `text` with its test blocks.
+pub fn parse_tests(in text: Str) -> Ast {
+    lower_source_tests(in text, false).ast
+}
+
+// The lowered program of the module `parsed`, whose spans index `text`, or
+// None when this build does not lower it.
+pub fn lowered_program_of(in text: Str, in parsed: Ast) -> Option[L] {
+    let mut code: u64 = 0;
+    lowered_of(in text, in parsed, inout code)
+}
+
+// How one test ended.
+pub enum Outcome {
+    // `evaluate_outcome`'s (passed, result, message).
+    TestEnded(bool, Option[ChunkSeq[u8]], ChunkSeq[u8]),
+    // The evaluator declines the program.
+    TestDeclined
+}
+
+const ERR_PREFIX: Str = "Err(";
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+const OK_TEXT: Str = "ok";
+const FALSE_MESSAGE: Str = "assertion failed: test returned false";
+const ERR_MESSAGE: Str = "test returned ";
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    if text.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if text.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+// `evaluate_outcome` of the run of `entry`.
+pub fn run_test(in text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
+    let answer = run_checked(in text, inout l, in entry, fuel);
+    if answer.status == RUN_DECLINED {
+        return Outcome::TestDeclined;
+    }
+    if answer.status != RUN_OK {
+        return Outcome::TestEnded(false, Option::None, answer.message);
+    }
+    let shown = answer.message;
+    if starts_with(in shown.as_slice(), in TRUE_TEXT) && shown.len() == TRUE_TEXT.len() {
+        return Outcome::TestEnded(true, Option::Some(shown), text_of(in OK_TEXT));
+    }
+    if starts_with(in shown.as_slice(), in FALSE_TEXT) && shown.len() == FALSE_TEXT.len() {
+        return Outcome::TestEnded(false, Option::Some(shown), text_of(in FALSE_MESSAGE));
+    }
+    if starts_with(in shown.as_slice(), in ERR_PREFIX) {
+        let mut message: ChunkSeq[u8] = text_of(in ERR_MESSAGE);
+        message.extend(in shown.as_slice());
+        return Outcome::TestEnded(false, Option::Some(shown), message);
+    }
+    Outcome::TestEnded(true, Option::Some(shown), text_of(in OK_TEXT))
+}

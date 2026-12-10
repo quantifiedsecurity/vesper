@@ -13,7 +13,7 @@ const BYTE_ALIGN: i32 = 1;
 /// The entry returns the address of a (pointer, length) pair of 32-bit words.
 const WORD_BYTES: usize = 4;
 
-/// Requests and the responses the Rust tour (src/browser_tour.rs) gives.
+/// Requests and the responses the retired Rust tour (src/browser_tour.rs) gave.
 const CASES: &[(&str, &str)] = &[
     (
         r#"{"source":"fn main()->i64{42}","mode":"format"}"#,
@@ -50,10 +50,25 @@ const CASES: &[(&str, &str)] = &[
         r#"{"source":"fn main() -> i64 { true }","mode":"highlight"}"#,
         "{\"ok\":true,\"output\":\"<pre class=\\\"vc\\\" data-vc-tier=\\\"0\\\"><code><span class=\\\"vc-k\\\">fn</span> <span class=\\\"vc-f\\\">main</span><span class=\\\"vc-o\\\">(</span><span class=\\\"vc-o\\\">)</span> <span class=\\\"vc-o\\\">-&gt;</span> <span class=\\\"vc-t\\\">i64</span> <span class=\\\"vc-o\\\">{</span> <span class=\\\"vc-n\\\">true</span> <span class=\\\"vc-o\\\">}</span></code></pre>\\n\"}",
     ),
-    // A source that checks needs Tier 1 facts: declined for now.
+    // A source that checks highlights at Tier 1.
     (
         r#"{"source":"fn main() -> i64 { 42 }","mode":"highlight"}"#,
-        r#"{"ok":false,"output":"The 'highlight' mode is not available in this build of the tour yet."}"#,
+        "{\"ok\":true,\"output\":\"<pre class=\\\"vc\\\" data-vc-tier=\\\"1\\\"><code><span class=\\\"vc-k\\\">fn</span> <span class=\\\"vc-f\\\">main</span><span class=\\\"vc-o\\\">(</span><span class=\\\"vc-o\\\">)</span> <span class=\\\"vc-o\\\">-&gt;</span> <span class=\\\"vc-t\\\">i64</span> <span class=\\\"vc-o\\\">{</span> <span class=\\\"vc-n\\\">42</span> <span class=\\\"vc-o\\\">}</span></code></pre>\\n\"}",
+    ),
+    // A syntax error answers the parser's diagnostics.
+    (
+        r#"{"source":"fn main(","mode":"check"}"#,
+        "{\"ok\":false,\"output\":\"1:9  E0002  expected RParen, found Eof\\n1:9  E0002  expected LBrace, found Eof\\n1:9  E0002  expected RBrace, found Eof\\n\",\"diagnostics\":[{\"code\":\"E0002\",\"message\":\"expected RParen, found Eof\",\"start\":8,\"end\":8},{\"code\":\"E0002\",\"message\":\"expected LBrace, found Eof\",\"start\":8,\"end\":8},{\"code\":\"E0002\",\"message\":\"expected RBrace, found Eof\",\"start\":8,\"end\":8}]}",
+    ),
+    // Two `inout` arguments of one projected place: both E0301 rows.
+    (
+        "{\"source\":\"struct Room { seats: u64, used: u64 }\\nfn transfer(inout room.{used}: Room, inout other: u64) { room.used = other; other = 0; }\\nfn main() -> u64 {\\n    let mut room = Room { seats: 8, used: 2 };\\n    transfer(inout room, inout room.used);\\n    room.used\\n}\\n\",\"mode\":\"check\"}",
+        "{\"ok\":false,\"output\":\"5:32  E0301  overlapping arguments 'room.used' and 'room.used' violate alias XOR mutability\\n5:32  E0301  access to 'room.used' conflicts with active argument loan 'room.used'\\n\",\"diagnostics\":[{\"code\":\"E0301\",\"message\":\"overlapping arguments 'room.used' and 'room.used' violate alias XOR mutability\",\"start\":224,\"end\":233,\"related\":[{\"message\":\"earlier overlapping argument evaluated here\",\"start\":212,\"end\":216}]},{\"code\":\"E0301\",\"message\":\"access to 'room.used' conflicts with active argument loan 'room.used'\",\"start\":224,\"end\":233,\"related\":[{\"message\":\"conflicting argument access requested here\",\"start\":212,\"end\":216},{\"message\":\"accessed binding introduced here\",\"start\":158,\"end\":162}]}]}",
+    ),
+    // A source without `main` has no entry.
+    (
+        r#"{"source":"fn helper() -> i64 { 1 }","mode":"run"}"#,
+        r#"{"ok":false,"output":"Missing entry function 'main'."}"#,
     ),
     // A program the Place IR evaluator runs.
     (

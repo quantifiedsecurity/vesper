@@ -1,0 +1,677 @@
+// The tour's `test`, `test-case` and `check-tests` modes (src/browser_tour.rs
+// `tests`): the unit tests and `@case` table rows of one source, checked
+// and run on the evaluator with the tour's fuel.
+//
+// `@case` rows become generated wrapper functions after the source
+// (`case_rows` of @vesper/test-runner); each wrapper takes the result type
+// and effect row of its target, written into its text, and a diagnostic
+// inside one is reported at its row. A source whose tests another engine
+// runs (property, SimPulse, budget and expect-error tests, pins) stays not
+// available.
+use @vesper/ast::{
+    Ast, EffectNode, EffectsNode, FnNode, ItemNode, ParamNode, list_at, list_len, none
+};
+use @vesper-std/intern::{symbol_from_id};
+use self::evaluate::{Outcome, lowered_program_of, parse_tests, run_test};
+use self::words::{
+    Cursor, cursor_new, next_flag, next_text, next_word, put_flag, put_text, put_word, skip_option,
+    status_error
+};
+use @vesper/test-runner::discover::{case_rows, discover};
+use @vesper-std/arena::{idx_from_raw};
+use self::check::{Check, check_tests_outcome, location, mentions_sugar};
+use self::json::{put_decimal, response};
+
+// `browser_tour::FUEL`.
+const FUEL: u64 = 100000;
+const ITEM_FUNCTION: u8 = 2;
+// `TestMode::Unit`.
+const MODE_UNIT: u64 = 0;
+// A custom fault profile follows its word when that is past the named ones.
+const FAULT_NAMED_LAST: u64 = 3;
+// The words of one `@case` row of `case_rows`' answer, kept as
+// (name start, name end, span start, span end, entry start, entry end,
+// generated start, generated end, function index).
+const ROW_WORDS: u64 = 9;
+const NAME_START: u64 = 0;
+const NAME_END: u64 = 1;
+const SPAN_START: u64 = 2;
+const SPAN_END: u64 = 3;
+const ENTRY_START: u64 = 4;
+const ENTRY_END: u64 = 5;
+const GEN_START: u64 = 6;
+const GEN_END: u64 = 7;
+const ROW_INDEX: u64 = 8;
+// The words of a remap row (`check::REMAP_WORDS`).
+const REMAP_ROW_WORDS: u64 = 4;
+// The words of one test of `discover`'s answer that this module keeps:
+// (display name start, name end, entry start, entry end, span start,
+// ignore, fuel).
+const TEST_WORDS: u64 = 7;
+
+const OPEN_PAREN: u8 = 40;
+const COLON: u8 = 58;
+// The `() ` after a wrapper's name.
+const EMPTY_PARAMS_LEN: u64 = 3;
+const CLOSE_PAREN: u8 = 41;
+const OPEN_BRACE: u8 = 123;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const TAB: u8 = 9;
+const RETURN: u8 = 13;
+
+const CHECKS_TEXT: Str = "Test source checks successfully.";
+const NO_CASE_TEXT: Str = "Enter the name of a test or table row.";
+const NO_MATCH_TEXT: Str = "No matching tests.";
+const FN_KEYWORD: Str = "fn ";
+
+pub enum TestMode {
+    // Check only, `Mode::CheckTests`.
+    CheckOnly,
+    // Run every test, `Mode::Test`.
+    RunAll,
+    // Run the test named by the request, `Mode::TestCase`.
+    RunNamed
+}
+
+// The name of the interned symbol `id`.
+fn name_bytes(in a: Ast, id: u32) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if id == none() {
+        return bytes;
+    }
+    let (start, end_at) = a.names.span(symbol_from_id(id));
+    for i in start..end_at {
+        bytes.push(a.names.text_byte(i).unwrap_or(0));
+    }
+    bytes
+}
+
+fn function_of(in a: Ast, index: u64) -> Option[FnNode] {
+    let id = a.m_items.try_get(index).unwrap_or(none());
+    let item = a.items.get(idx_from_raw[ItemNode](id))?;
+    if item.kind != ITEM_FUNCTION {
+        return Option::None;
+    }
+    a.fns.get(idx_from_raw[FnNode](item.node))
+}
+
+fn is_space(b: u8) -> bool {
+    b == SPACE || b == NEWLINE || b == TAB || b == RETURN
+}
+
+// `case_rows`' input: the source, the names a wrapper must avoid, and each
+// function item's index, start, generic and body flags and name.
+fn case_rows_input(in source: Slice[u8], in a: Ast) -> ChunkSeq[u8] {
+    let mut w: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout w, in source);
+    let mut count: u64 = 0;
+    for index in 0..a.m_items.len() {
+        match function_of(in a, index) {
+            Option::Some(_f) => {
+                count = wrapping_add(count, 1);
+            },
+            Option::None => {},
+        }
+    }
+    put_word(inout w, count);
+    for index in 0..a.m_items.len() {
+        match function_of(in a, index) {
+            Option::Some(f) => {
+                let name = name_bytes(in a, f.name);
+                put_text(inout w, in name.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+    put_word(inout w, count);
+    for index in 0..a.m_items.len() {
+        match function_of(in a, index) {
+            Option::Some(f) => {
+                put_word(inout w, index);
+                put_word(inout w, widen_u64(f.start));
+                put_flag(inout w, list_len(in a, f.generics) != 0);
+                put_flag(inout w, f.body != none());
+                let name = name_bytes(in a, f.name);
+                put_text(inout w, in name.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+    w
+}
+
+// The `discover` input of the expanded module `a` and the source's rows.
+fn discover_input(
+    in source: Slice[u8],
+    in a: Ast,
+    in rows: Slice[u64],
+    in texts: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut w: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout w, in source);
+    put_word(inout w, a.m_items.len());
+    for index in 0..a.m_items.len() {
+        let f = match function_of(in a, index) {
+            Option::Some(f) => f,
+            Option::None => {
+                put_word(inout w, 0);
+                continue;
+            },
+        };
+        put_word(inout w, 1);
+        let name = name_bytes(in a, f.name);
+        put_text(inout w, in name.as_slice());
+        put_word(inout w, widen_u64(f.start));
+        put_word(inout w, widen_u64(f.end));
+        put_flag(inout w, list_len(in a, f.generics) != 0);
+        put_flag(inout w, f.body != none());
+        let params = list_len(in a, f.params);
+        put_word(inout w, params);
+        for p in 0..params {
+            let param = a.params.get_or(
+                idx_from_raw[ParamNode](list_at(in a, f.params, p)),
+                ParamNode {
+                    name: none(),
+                    pass: 0,
+                    projections: 0,
+                    projection_passes: 0,
+                    ty: 0,
+                    start: 0,
+                    end: 0
+                }
+            );
+            let param_name = name_bytes(in a, param.name);
+            put_text(inout w, in param_name.as_slice());
+            put_text(inout w, in "".as_bytes());
+        }
+        let row = a.effects.get_or(
+            idx_from_raw[EffectsNode](f.effects),
+            EffectsNode { instances: 0, tail: none() }
+        );
+        let effects = list_len(in a, row.instances);
+        put_word(inout w, effects);
+        for e in 0..effects {
+            let effect = a.effect_nodes.get_or(
+                idx_from_raw[EffectNode](list_at(in a, row.instances, e)),
+                EffectNode { label: none(), name: none(), args: 0 }
+            );
+            let effect_name = name_bytes(in a, effect.name);
+            put_text(inout w, in effect_name.as_slice());
+        }
+    }
+    let count = rows.len() / ROW_WORDS;
+    put_word(inout w, count);
+    for k in 0..count {
+        let at = wrapping_mul(k, ROW_WORDS);
+        let entry = texts[
+            word(in rows, wrapping_add(at, ENTRY_START))..word(in rows, wrapping_add(at, ENTRY_END))
+        ];
+        let name = texts[
+            word(in rows, wrapping_add(at, NAME_START))..word(in rows, wrapping_add(at, NAME_END))
+        ];
+        put_text(inout w, in entry);
+        put_text(inout w, in name);
+        put_word(inout w, word(in rows, wrapping_add(at, SPAN_START)));
+        put_word(inout w, word(in rows, wrapping_add(at, SPAN_END)));
+        put_word(inout w, word(in rows, wrapping_add(at, ROW_INDEX)));
+    }
+    w
+}
+
+fn word(in words: Slice[u64], at: u64) -> u64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+fn matches_at(in text: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
+    if wrapping_add(at, word.len()) > text.len() {
+        return false;
+    }
+    for k in 0..word.len() {
+        if text.try_get(wrapping_add(at, k)).unwrap_or(0) != word.try_get(k).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The text between the parameters' closing parenthesis and the body's
+// brace of the function `name` declared at `from`: the result type and the
+// effect row a `@case` wrapper takes from its target.
+fn signature_of(in src: Slice[u8], in name: Slice[u8], from: u64) -> Option[ChunkSeq[u8]] {
+    let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    head.extend(in FN_KEYWORD.as_bytes());
+    head.extend(in name);
+    head.push(OPEN_PAREN);
+    let mut at = from;
+    loop {
+        if at >= src.len() {
+            return Option::None;
+        }
+        if matches_at(in src, at, in head.as_slice()) {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    let mut pos = wrapping_add(at, wrapping_sub(head.len(), 1));
+    let mut depth: u64 = 0;
+    loop {
+        if pos >= src.len() {
+            return Option::None;
+        }
+        let b = src.try_get(pos).unwrap_or(0);
+        if b == OPEN_PAREN {
+            depth = wrapping_add(depth, 1);
+        } else if b == CLOSE_PAREN {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                break;
+            }
+        }
+        pos = wrapping_add(pos, 1);
+    }
+    let start = wrapping_add(pos, 1);
+    let mut stop = start;
+    loop {
+        if stop >= src.len() {
+            return Option::None;
+        }
+        if src.try_get(stop).unwrap_or(0) == OPEN_BRACE {
+            break;
+        }
+        stop = wrapping_add(stop, 1);
+    }
+    let mut from_at = start;
+    let mut to_at = stop;
+    loop {
+        if from_at >= to_at || !is_space(src.try_get(from_at).unwrap_or(0)) {
+            break;
+        }
+        from_at = wrapping_add(from_at, 1);
+    }
+    loop {
+        if to_at <= from_at || !is_space(src.try_get(wrapping_sub(to_at, 1)).unwrap_or(0)) {
+            break;
+        }
+        to_at = wrapping_sub(to_at, 1);
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in src[from_at..to_at]);
+    Option::Some(text)
+}
+
+// What `case_rows` expands a source to: the text with its wrappers, the
+// rows' words (`ROW_WORDS` each, in `rows`) and their texts (`texts`), and
+// the remap rows for diagnostics.
+struct Expansion {
+    text: ChunkSeq[u8],
+    rows: ChunkSeq[u64],
+    texts: ChunkSeq[u8],
+    remap: ChunkSeq[u64],
+    expanded: bool
+}
+
+// `Err` when the source's rows are invalid: the message to answer.
+enum Expanded {
+    CasesDone(Expansion),
+    CasesRefused(ChunkSeq[u8]),
+    CasesDeclined
+}
+
+fn expand_cases(in source: Slice[u8], in a: Ast) -> Expanded {
+    let input = case_rows_input(in source, in a);
+    let result = case_rows(in input.as_slice());
+    let mut c = cursor_new(sink result);
+    match status_error(inout c) {
+        Option::Some(message) => return Expanded::CasesRefused(message),
+        Option::None => {},
+    };
+    let count = next_word(inout c);
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut texts: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        let name = next_text(inout c);
+        let span_start = next_word(inout c);
+        let span_end = next_word(inout c);
+        let entry = next_text(inout c);
+        let gen_start = next_word(inout c);
+        let gen_end = next_word(inout c);
+        let index = next_word(inout c);
+        let name_start = texts.len();
+        texts.extend(in name.as_slice());
+        let name_end = texts.len();
+        texts.extend(in entry.as_slice());
+        let entry_end = texts.len();
+        found.push(name_start);
+        found.push(name_end);
+        found.push(span_start);
+        found.push(span_end);
+        found.push(name_end);
+        found.push(entry_end);
+        found.push(gen_start);
+        found.push(gen_end);
+        found.push(index);
+    }
+    let expanded = next_flag(inout c);
+    let suffix = next_text(inout c);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in source);
+    if !expanded {
+        return Expanded::CasesDone(Expansion {
+            text: text,
+            rows: rows,
+            texts: texts,
+            remap: ChunkSeq::new[u64](),
+            expanded: false
+        });
+    }
+    // The generated text, to cut each wrapper out of.
+    let mut generated: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    generated.extend(in source);
+    generated.extend(in suffix.as_slice());
+    let mut remap: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let total = found.len() / ROW_WORDS;
+    for k in 0..total {
+        let at = wrapping_mul(k, ROW_WORDS);
+        let old_start = word(in found.as_slice(), wrapping_add(at, GEN_START));
+        let old_end = word(in found.as_slice(), wrapping_add(at, GEN_END));
+        let index = word(in found.as_slice(), wrapping_add(at, ROW_INDEX));
+        let entry = texts
+            .as_slice()[
+                word(in found.as_slice(), wrapping_add(at, ENTRY_START))..word(
+                    in found.as_slice(),
+                    wrapping_add(at, ENTRY_END)
+                )
+            ];
+        let target = match function_of(in a, index) {
+            Option::Some(f) => name_bytes(in a, f.name),
+            Option::None => return Expanded::CasesDeclined,
+        };
+        let from = match function_of(in a, index) {
+            Option::Some(f) => widen_u64(f.start),
+            Option::None => return Expanded::CasesDeclined,
+        };
+        let signature = match signature_of(in source, in target.as_slice(), from) {
+            Option::Some(s) => s,
+            Option::None => return Expanded::CasesDeclined,
+        };
+        // `fn ENTRY() { CALL }` of the case rows becomes `fn ENTRY() SIGNATURE { CALL }`.
+        let head_len = wrapping_add(wrapping_add(FN_KEYWORD.len(), entry.len()), EMPTY_PARAMS_LEN);
+        if wrapping_add(old_start, head_len) > old_end || old_end > generated.len() {
+            return Expanded::CasesDeclined;
+        }
+        text.push(NEWLINE);
+        let new_start = text.len();
+        text.extend(in generated.as_slice()[old_start..wrapping_add(old_start, head_len)]);
+        if signature.len() != 0 {
+            text.extend(in signature.as_slice());
+            text.push(SPACE);
+        }
+        text.extend(in generated.as_slice()[wrapping_add(old_start, head_len)..old_end]);
+        let new_end = text.len();
+        rows.push(word(in found.as_slice(), wrapping_add(at, NAME_START)));
+        rows.push(word(in found.as_slice(), wrapping_add(at, NAME_END)));
+        rows.push(word(in found.as_slice(), wrapping_add(at, SPAN_START)));
+        rows.push(word(in found.as_slice(), wrapping_add(at, SPAN_END)));
+        rows.push(word(in found.as_slice(), wrapping_add(at, ENTRY_START)));
+        rows.push(word(in found.as_slice(), wrapping_add(at, ENTRY_END)));
+        rows.push(new_start);
+        rows.push(new_end);
+        rows.push(index);
+        remap.push(new_start);
+        remap.push(new_end);
+        remap.push(word(in found.as_slice(), wrapping_add(at, SPAN_START)));
+        remap.push(word(in found.as_slice(), wrapping_add(at, SPAN_END)));
+    }
+    Expanded::CasesDone(Expansion {
+        text: text,
+        rows: rows,
+        texts: texts,
+        remap: remap,
+        expanded: true
+    })
+}
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn trimmed(in text: Slice[u8]) -> Slice[u8] {
+    let mut from_at: u64 = 0;
+    let mut to_at = text.len();
+    loop {
+        if from_at >= to_at || !is_space(text.try_get(from_at).unwrap_or(0)) {
+            break;
+        }
+        from_at = wrapping_add(from_at, 1);
+    }
+    loop {
+        if to_at <= from_at || !is_space(text.try_get(wrapping_sub(to_at, 1)).unwrap_or(0)) {
+            break;
+        }
+        to_at = wrapping_sub(to_at, 1);
+    }
+    text[from_at..to_at]
+}
+
+// The tests of the module, in source order: `TEST_WORDS` words each, with
+// the display names and entry names in `texts`. `None` when a test is not a
+// plain unit test or the discovery fails (then `error` says why, if it can).
+enum Found {
+    TestsFound(ChunkSeq[u64], ChunkSeq[u8]),
+    DiscoveryFailed(ChunkSeq[u8]),
+    OtherModeFound
+}
+
+fn find_tests(in input: Slice[u8], in a: Ast) -> Found {
+    let result = discover(in input);
+    let mut c = cursor_new(sink result);
+    match status_error(inout c) {
+        Option::Some(message) => return Found::DiscoveryFailed(message),
+        Option::None => {},
+    };
+    let count = next_word(inout c);
+    let mut tests: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut texts: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..count {
+        let index = next_word(inout c);
+        let name = next_text(inout c);
+        let span_start = next_word(inout c);
+        let span_end = next_word(inout c);
+        // The plan (`skip_plan` of @vesper/test-engine).
+        let plan_name = next_text(inout c);
+        let mode = next_word(inout c);
+        let property_params = next_flag(inout c);
+        let simpulse = next_flag(inout c);
+        skip_option(inout c);
+        skip_option(inout c);
+        let zero_alloc = next_flag(inout c);
+        let const_time = next_flag(inout c);
+        let realtime = next_flag(inout c);
+        let has_expect_error = next_flag(inout c);
+        let property_cases = next_word(inout c);
+        let sim_schedules = next_word(inout c);
+        let profile = next_word(inout c);
+        if profile > FAULT_NAMED_LAST {
+            let custom = next_text(inout c);
+        }
+        let seed = next_word(inout c);
+        let pins = next_word(inout c);
+        let has_fuel = next_flag(inout c);
+        let mut fuel = FUEL;
+        if has_fuel {
+            fuel = next_word(inout c);
+        }
+        let has_timeout = next_flag(inout c);
+        if has_timeout {
+            let timeout = next_word(inout c);
+        }
+        let ignore = next_flag(inout c);
+        let nondeterministic = next_flag(inout c);
+        let ambient = next_flag(inout c);
+        let raw_cases = next_word(inout c);
+        if has_expect_error || pins != 0 || raw_cases != 0 {
+            return Found::OtherModeFound;
+        }
+        if mode != MODE_UNIT && !ignore {
+            return Found::OtherModeFound;
+        }
+        let entry = match function_of(in a, index) {
+            Option::Some(f) => name_bytes(in a, f.name),
+            Option::None => return Found::OtherModeFound,
+        };
+        let name_start = texts.len();
+        texts.extend(in name.as_slice());
+        let entry_start = texts.len();
+        texts.extend(in entry.as_slice());
+        tests.push(name_start);
+        tests.push(entry_start);
+        tests.push(texts.len());
+        tests.push(entry_start);
+        tests.push(span_start);
+        tests.push(if ignore { 1 } else { 0 });
+        tests.push(if fuel < FUEL { fuel } else { FUEL });
+    }
+    Found::TestsFound(tests, texts)
+}
+
+fn push_name(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.extend(in text);
+}
+
+// `tests(source, test_case, check_only)`: `None` when the checker, the
+// evaluator or this port does not answer the source.
+pub fn tests_response(
+    in source: Str,
+    mode: TestMode,
+    in test_case: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    let src = source.as_bytes();
+    // The test parser does not expand `sugar` items: the Rust tour reports
+    // their syntax as errors, which this build does not.
+    if mentions_sugar(in src) {
+        return Option::None;
+    }
+    let parsed = parse_tests(in source);
+    let expansion = match expand_cases(in src, in parsed) {
+        Expanded::CasesDone(e) => e,
+        Expanded::CasesRefused(message) =>
+            return Option::Some(response(false, in message.as_slice())),
+        Expanded::CasesDeclined => return Option::None,
+    };
+    let text = match String::from_utf8(in expansion.text.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    let ast = if expansion.expanded {
+        parse_tests(in text.as_str())
+    } else {
+        parsed
+    };
+    match check_tests_outcome(in source, in text.as_str(), in ast, in expansion.remap.as_slice()) {
+        Check::Skipped => return Option::None,
+        Check::Failed(r) => return Option::Some(r),
+        Check::Passed => {},
+    }
+    match mode {
+        TestMode::CheckOnly => return Option::Some(response(true, in CHECKS_TEXT.as_bytes())),
+        _ => {},
+    }
+    let input = discover_input(
+        in src,
+        in ast,
+        in expansion.rows.as_slice(),
+        in expansion.texts.as_slice()
+    );
+    let (tests, texts) = match find_tests(in input.as_slice(), in ast) {
+        Found::TestsFound(t, x) => (t, x),
+        Found::DiscoveryFailed(message) =>
+            return Option::Some(response(false, in message.as_slice())),
+        Found::OtherModeFound => return Option::None,
+    };
+    let mut program = match lowered_program_of(in text.as_str(), in ast) {
+        Option::Some(l) => l,
+        Option::None => return Option::None,
+    };
+    let wanted = trimmed(in test_case);
+    let mut output: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut passed: u64 = 0;
+    let mut failed: u64 = 0;
+    let total = tests.len() / TEST_WORDS;
+    for k in 0..total {
+        let at = wrapping_mul(k, TEST_WORDS);
+        let name_start = word(in tests.as_slice(), at);
+        let entry_start = word(in tests.as_slice(), wrapping_add(at, 1));
+        let entry_end = word(in tests.as_slice(), wrapping_add(at, 2));
+        let span_start = word(in tests.as_slice(), wrapping_add(at, 4));
+        let ignore = word(in tests.as_slice(), wrapping_add(at, 5)) != 0;
+        let fuel = word(in tests.as_slice(), wrapping_add(at, 6));
+        let name = texts.as_slice()[name_start..entry_start];
+        let run_this = match mode {
+            TestMode::RunNamed => same(in name, in wanted),
+            _ => true,
+        };
+        if ignore || !run_this {
+            continue;
+        }
+        let entry = match String::from_utf8(in texts.as_slice()[entry_start..entry_end]) {
+            Option::Some(e) => e,
+            Option::None => return Option::None,
+        };
+        let (line, column) = location(in src, span_start);
+        put_decimal(inout output, line);
+        output.push(COLON);
+        put_decimal(inout output, column);
+        output.extend(in ": ".as_bytes());
+        match run_test(in text.as_str(), inout program, in entry.as_str(), fuel) {
+            Outcome::TestDeclined => return Option::None,
+            Outcome::TestEnded(ok, _result, message) => {
+                if ok {
+                    passed = wrapping_add(passed, 1);
+                    output.extend(in "PASS ".as_bytes());
+                } else {
+                    failed = wrapping_add(failed, 1);
+                    output.extend(in "FAIL ".as_bytes());
+                }
+                push_name(inout output, in name);
+                output.extend(in " (".as_bytes());
+                output.extend(in message.as_slice());
+                output.extend(in ")\n".as_bytes());
+            },
+        }
+    }
+    if wrapping_add(passed, failed) == 0 {
+        return Option::Some(response(false, in NO_MATCH_TEXT.as_bytes()));
+    }
+    output.extend(in "tests: ".as_bytes());
+    put_decimal(inout output, passed);
+    output.extend(in " passed, ".as_bytes());
+    put_decimal(inout output, failed);
+    output.extend(in " failed".as_bytes());
+    Option::Some(response(failed == 0, in output.as_slice()))
+}
+
+// `Mode::TestCase` without a name.
+pub fn no_case_response() -> ChunkSeq[u8] {
+    response(false, in NO_CASE_TEXT.as_bytes())
+}
+
+// Whether `test_case` is empty once trimmed.
+pub fn blank(in test_case: Slice[u8]) -> bool {
+    trimmed(in test_case).len() == 0
+}

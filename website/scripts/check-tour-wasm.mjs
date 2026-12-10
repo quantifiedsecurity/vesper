@@ -6,8 +6,8 @@ import { evaluate } from '../tour-wasm.js';
 export async function checkTourWasm(dist, tour, pages) {
   const wasm = await WebAssembly.compile(await readFile(resolve(dist, 'vesper-tour.wasm')));
   assert.deepEqual(WebAssembly.Module.imports(wasm), [], 'Tour Wasm must load without host bindings');
-  const instance = await WebAssembly.instantiate(wasm);
-  const invoke = (source, mode = 'run', test_case) => evaluate(instance.exports, { source, mode, test_case });
+  // The Stage 2 module's heap only grows: each request gets a fresh instance.
+  const invoke = (source, mode = 'run', test_case) => evaluate(new WebAssembly.Instance(wasm).exports, { source, mode, test_case });
   const expectedErrors = new Map([
     ['tour/isolate-one-failing-row.html', 'FAIL test_reserve::over'],
   ]);

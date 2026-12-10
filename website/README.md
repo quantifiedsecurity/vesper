@@ -41,9 +41,9 @@ Serve `website/dist` with any static HTTP server. During `npm run build`, `scrip
 
 ## Browser tour Wasm (`vesper-tour.wasm`)
 
-`npm run build:wasm` compiles `website/wasm` (`wasm32-unknown-unknown`) into `dist/vesper-tour.wasm`. The browser Web Worker (`tour-worker.js`) runs Vesper’s lossless parser, bounded checker, one-shot effect evaluator, Stylus formatter, Forge macro/sugar expander, Lean 4 model extractor, and table-driven test runner with bounded source size, evaluation fuel, and wall-clock timeouts—importing zero host clock, filesystem, or network APIs.
+`npm run build:wasm` compiles `@vesper/tour` (`packages/vesper-tour`) with the self-hosted Stage 2 compiler (`aspect bootstrap stage2 -- core`) into the import-free core module `target/vesper-tour-stage2.wasm`, which `npm run build` copies to `dist/vesper-tour.wasm` (set `VESPER_TOUR_WASM` to use another module). The browser Web Worker (`tour-worker.js`) runs Vesper’s lossless parser, checker, one-shot evaluator, Stylus formatter, Forge macro/sugar expander, Lean 4 model extractor, test runner and Chroma highlighter with bounded source size, evaluation fuel, and wall-clock timeouts—importing zero host clock, filesystem, or network APIs.
 
-In CI (`website.yml`), `@vesper/tour` (`packages/vesper-tour`) is also compiled by the self-hosted Stage 2 WebAssembly seed (`aspect bootstrap stage2`) and compared against `vesper-tour.wasm` across every tour lesson via `scripts/compare-tour.mjs`.
+`npm run check` holds the module to the answers of the Rust tour it replaced (recorded in `scripts/tour-goldens.json`) across every tour lesson and probe via `scripts/compare-tour.mjs`. Some modes decline requests the tour does not send (macro and expand on sources without `sugar`, `sugar` sources in the test modes); a decline answers that the mode is not available.
 
 ## Deployment and custom domain
 

@@ -27,7 +27,8 @@ const reference = await manuscriptReference(root);
 const { pages: chapters, topics } = await buildDocs(root, out, reference.architecture, reference.sections);
 await writeFile(resolve(out, 'docs/reference.html'), reference.html);
 chapters.push('docs/reference.html');
-const wasm = await readFile(resolve(root, '../target/wasm32-unknown-unknown/port-compiler/vesper_tour_wasm.wasm'));
+// The Stage 2 build of @vesper/tour (`npm run build:wasm`).
+const wasm = await readFile(resolve(root, process.env.VESPER_TOUR_WASM ?? '../target/vesper-tour-stage2.wasm'));
 const { instance } = await WebAssembly.instantiate(wasm);
 await writeFile(resolve(out, 'vesper-tour.wasm'), wasm);
 const tour = await buildTour(root, out, instance.exports);

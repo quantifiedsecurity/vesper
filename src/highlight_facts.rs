@@ -1,7 +1,7 @@
 //! Chroma's Tier 1 semantic facts (design §43), gathered read-only from the
 //! parser's AST and the checker's outputs. Shared by `vesper tool-facts
 //! chroma` (src/tool_facts/chroma.rs, which serializes them for `vesper
-//! highlight` and `vesper shot`) and the browser tour (src/browser_tour.rs,
+//! highlight` and `vesper shot`) and the browser tour (packages/vesper-tour,
 //! which highlights in place). Each includer puts the AST and checker names
 //! and the fact records (`vesper_highlight`'s, or a serializable mirror) in
 //! scope as `super::`.

@@ -10,28 +10,32 @@
 use @vesper/highlight::{Refused, tier0};
 
 // A span word: `end | class << 32 | flags << 48` (@vesper/highlight).
-const END_MASK: u64 = 4294967295;
-const CLASS_SHIFT: u64 = 32;
-const CLASS_MASK: u64 = 65535;
+pub const END_MASK: u64 = 4294967295;
+pub const CLASS_SHIFT: u64 = 32;
+pub const CLASS_MASK: u64 = 65535;
 
 // `VesperTokenClass` discriminants (crates/vesper-highlight/src/lib.rs).
-const CLASS_KEYWORD_CONTROL: u64 = 0;
-const CLASS_MODAL_SPECIFIER: u64 = 1;
-const CLASS_PASS_MODE_IN: u64 = 2;
-const CLASS_PASS_MODE_INOUT: u64 = 3;
-const CLASS_PASS_MODE_SINK: u64 = 4;
-const CLASS_LINEAR_BINDING: u64 = 5;
-const CLASS_FIELD_LEAF_MUT: u64 = 6;
-const CLASS_FIELD_LEAF_READ: u64 = 7;
-const CLASS_EFFECT_LINEAR: u64 = 8;
-const CLASS_EFFECT_ABORTABLE: u64 = 9;
-const CLASS_TYPE_NOMINAL: u64 = 10;
-const CLASS_WIRE_ENDIAN_SCALAR: u64 = 11;
-const CLASS_FUNCTION_IDENT: u64 = 12;
-const CLASS_LITERAL_SCALAR: u64 = 13;
-const CLASS_DOC_PROOF_ANCHOR: u64 = 14;
-const CLASS_PUNCT_LIGATURE: u64 = 15;
-const CLASS_COMMENT_TRIVIA: u64 = 16;
+pub const CLASS_KEYWORD_CONTROL: u64 = 0;
+pub const CLASS_MODAL_SPECIFIER: u64 = 1;
+pub const CLASS_PASS_MODE_IN: u64 = 2;
+pub const CLASS_PASS_MODE_INOUT: u64 = 3;
+pub const CLASS_PASS_MODE_SINK: u64 = 4;
+pub const CLASS_LINEAR_BINDING: u64 = 5;
+pub const CLASS_FIELD_LEAF_MUT: u64 = 6;
+pub const CLASS_FIELD_LEAF_READ: u64 = 7;
+pub const CLASS_EFFECT_LINEAR: u64 = 8;
+pub const CLASS_EFFECT_ABORTABLE: u64 = 9;
+pub const CLASS_TYPE_NOMINAL: u64 = 10;
+pub const CLASS_WIRE_ENDIAN_SCALAR: u64 = 11;
+pub const CLASS_FUNCTION_IDENT: u64 = 12;
+pub const CLASS_LITERAL_SCALAR: u64 = 13;
+pub const CLASS_DOC_PROOF_ANCHOR: u64 = 14;
+pub const CLASS_PUNCT_LIGATURE: u64 = 15;
+pub const CLASS_COMMENT_TRIVIA: u64 = 16;
+pub const CLASS_WHITESPACE: u64 = 17;
+// A span with no hover row.
+pub const NO_HOVER: u64 = 18446744073709551615;
+const DIGIT_ZERO: u8 = 48;
 
 const LINE_FEED: u8 = 10;
 const CARRIAGE_RETURN: u8 = 13;
@@ -117,8 +121,19 @@ fn write_segment(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, z: u64) 
     }
 }
 
-// One span `text[a..z]` of `class`, split after each line terminator.
-fn write_span(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, z: u64, class: u64) {
+// One span `text[a..z]` of `class`, split after each line terminator. A
+// span that is a live linear binding has the `vc-lin-live` class and one
+// with a hover row has its text as `title`.
+fn write_span(
+    inout r#out: ChunkSeq[u8],
+    in text: Slice[u8],
+    a: u64,
+    z: u64,
+    class: u64,
+    live: bool,
+    in title: Slice[u8],
+    titled: bool
+) {
     let name = class_name(class);
     let mut at = a;
     loop {
@@ -136,7 +151,16 @@ fn write_span(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, z: u64, cla
         if name.len() != 0 {
             r#out.extend(in "<span class=\"".as_bytes());
             r#out.extend(in name.as_bytes());
-            r#out.extend(in "\">".as_bytes());
+            if live {
+                r#out.extend(in " vc-lin-live".as_bytes());
+            }
+            r#out.push(DOUBLE_QUOTE);
+            if titled {
+                r#out.extend(in " title=\"".as_bytes());
+                escape_range(inout r#out, in title, 0, title.len());
+                r#out.push(DOUBLE_QUOTE);
+            }
+            r#out.push(GREATER_THAN);
             write_segment(inout r#out, in text, at, end);
             r#out.extend(in "</span>".as_bytes());
         } else {
@@ -146,23 +170,78 @@ fn write_span(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, z: u64, cla
     }
 }
 
+// The block of `source` whose spans are `ends[i]` and `classes[i]`
+// (contiguous from 0), at `tier`; `live[i]` marks a live linear binding and
+// `hovers[i]` (`NO_HOVER` for none) names a row of `titles`: its text is
+// `texts[title_start[row]..title_end[row]]`.
+pub fn render_block(
+    in source: Str,
+    tier: u8,
+    in ends: Slice[u64],
+    in classes: Slice[u64],
+    in live: Slice[bool],
+    in hovers: Slice[u64],
+    in title_start: Slice[u64],
+    in title_end: Slice[u64],
+    in texts: Slice[u8]
+) -> ChunkSeq[u8] {
+    let text = source.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "<pre class=\"vc\" data-vc-tier=\"".as_bytes());
+    r#out.push(wrapping_add(DIGIT_ZERO, tier));
+    r#out.extend(in "\"><code>".as_bytes());
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        let class = classes.try_get(i).unwrap_or(CLASS_WHITESPACE);
+        let row = hovers.try_get(i).unwrap_or(NO_HOVER);
+        let titled = row != NO_HOVER;
+        let from = title_start.try_get(row).unwrap_or(0);
+        let to = title_end.try_get(row).unwrap_or(0);
+        write_span(
+            inout r#out,
+            in text,
+            start,
+            end,
+            class,
+            live.try_get(i).unwrap_or(false),
+            in texts[from..to],
+            titled
+        );
+        start = end;
+    }
+    r#out.extend(in "</code></pre>\n".as_bytes());
+    r#out
+}
+
 // The Tier 0 block for `source`; `None` when the classifier refuses it.
 pub fn tier0_html(in source: Str) -> Option[ChunkSeq[u8]] {
     handle Fail[Refused] in {
         let words = tier0(in source);
-        let text = source.as_bytes();
-        let mut r#out = ChunkSeq::new[u8]();
-        r#out.extend(in "<pre class=\"vc\" data-vc-tier=\"0\"><code>".as_bytes());
-        let mut start: u64 = 0;
+        let mut ends = ChunkSeq::new[u64]();
+        let mut classes = ChunkSeq::new[u64]();
+        let mut live = ChunkSeq::new[bool]();
+        let mut hovers = ChunkSeq::new[u64]();
         for i in 0..words.len() {
             let w = words.try_get(i).unwrap_or(0);
-            let end = w & END_MASK;
-            let class = (w >> CLASS_SHIFT) & CLASS_MASK;
-            write_span(inout r#out, in text, start, end, class);
-            start = end;
+            ends.push(w & END_MASK);
+            classes.push((w >> CLASS_SHIFT) & CLASS_MASK);
+            live.push(false);
+            hovers.push(NO_HOVER);
         }
-        r#out.extend(in "</code></pre>\n".as_bytes());
-        Option::Some(r#out)
+        let none_start = ChunkSeq::new[u64]();
+        let none_text = ChunkSeq::new[u8]();
+        Option::Some(render_block(
+            in source,
+            0,
+            in ends.as_slice(),
+            in classes.as_slice(),
+            in live.as_slice(),
+            in hovers.as_slice(),
+            in none_start.as_slice(),
+            in none_start.as_slice(),
+            in none_text.as_slice()
+        ))
     } with {
         return v => v,
         raise(_e, _k) => Option::None,

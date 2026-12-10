@@ -1,0 +1,520 @@
+// The tour's Tier 1 highlight (`highlight_tier1` of crates/vesper-highlight
+// and `Mode::Highlight` of src/browser_tour.rs): the Tier 0 classes of a
+// source that checks, decorated with the checker's facts.
+//
+// @vesper/check-lower-input writes the facts as JSON (`editor_chroma_facts`,
+// the `"facts"` of `vesper tool-facts chroma`: effects, field leaves, hovers
+// and linear bindings, with their keys in the order serde_json writes
+// them). This module reads that text, applies the facts to the spans in
+// `highlight_tier1`'s order (hovers, effect names, field leaves, linear
+// bindings) and renders the block with the hover rows as `title`s.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{editor_chroma_facts};
+use @vesper/highlight::{Refused, tier0};
+use self::highlight::{
+    CLASS_COMMENT_TRIVIA, CLASS_EFFECT_ABORTABLE, CLASS_EFFECT_LINEAR, CLASS_FIELD_LEAF_MUT,
+    CLASS_FIELD_LEAF_READ, CLASS_LINEAR_BINDING, CLASS_MASK, CLASS_SHIFT, CLASS_TYPE_NOMINAL,
+    CLASS_WHITESPACE, END_MASK, NO_HOVER, render_block
+};
+
+// `Tier::Semantic1`.
+const TIER_SEMANTIC: u8 = 1;
+const NO_VALUE: u64 = 18446744073709551615;
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const COMMA: u8 = 44;
+const CLOSE_BRACKET: u8 = 93;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+const LOWER_B: u8 = 98;
+const LOWER_F: u8 = 102;
+const LOWER_N: u8 = 110;
+const LOWER_R: u8 = 114;
+const LOWER_T: u8 = 116;
+const LOWER_U: u8 = 117;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const TAB: u8 = 9;
+const LOWER_A: u8 = 97;
+const UPPER_A: u8 = 65;
+const HEX_LETTERS: u8 = 10;
+const HEX_BITS: u64 = 4;
+// `\u00XX`: the four hex digits after the `u`.
+const UNICODE_ESCAPE_DIGITS: u64 = 4;
+
+// A reader over the facts' text.
+struct Scan {
+    pos: u64,
+    failed: bool
+}
+
+fn peek(in b: Slice[u8], in s: Scan) -> u8 {
+    b.try_get(s.pos).unwrap_or(0)
+}
+
+// Consumes `word`, or fails.
+fn expect(in b: Slice[u8], inout s: Scan, in word: Str) {
+    let w = word.as_bytes();
+    for k in 0..w.len() {
+        if b.try_get(wrapping_add(s.pos, k)).unwrap_or(0) != w.try_get(k).unwrap_or(1) {
+            s.failed = true;
+            return;
+        }
+    }
+    s.pos = wrapping_add(s.pos, w.len());
+}
+
+fn number(in b: Slice[u8], inout s: Scan) -> u64 {
+    let mut n: u64 = 0;
+    let mut digits: u64 = 0;
+    loop {
+        let c = peek(in b, in s);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            break;
+        }
+        n = wrapping_add(wrapping_mul(n, DECIMAL), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        s.pos = wrapping_add(s.pos, 1);
+        digits = wrapping_add(digits, 1);
+    }
+    if digits == 0 {
+        s.failed = true;
+    }
+    n
+}
+
+fn hex_value(c: u8) -> u64 {
+    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+        widen_u64(wrapping_sub(c, DIGIT_ZERO))
+    } else if c >= LOWER_A {
+        wrapping_add(widen_u64(wrapping_sub(c, LOWER_A)), widen_u64(HEX_LETTERS))
+    } else {
+        wrapping_add(widen_u64(wrapping_sub(c, UPPER_A)), widen_u64(HEX_LETTERS))
+    }
+}
+
+// A string as `serde_json` writes it, decoded into `r#out`.
+fn string(in b: Slice[u8], inout s: Scan, inout r#out: ChunkSeq[u8]) {
+    expect(in b, inout s, in "\"");
+    loop {
+        if s.failed || s.pos >= b.len() {
+            s.failed = true;
+            return;
+        }
+        let c = peek(in b, in s);
+        s.pos = wrapping_add(s.pos, 1);
+        if c == QUOTE {
+            return;
+        }
+        if c != BACKSLASH {
+            r#out.push(c);
+            continue;
+        }
+        let e = peek(in b, in s);
+        s.pos = wrapping_add(s.pos, 1);
+        if e == LOWER_B {
+            r#out.push(BACKSPACE);
+        } else if e == LOWER_F {
+            r#out.push(FORM_FEED);
+        } else if e == LOWER_N {
+            r#out.push(NEWLINE);
+        } else if e == LOWER_R {
+            r#out.push(RETURN);
+        } else if e == LOWER_T {
+            r#out.push(TAB);
+        } else if e == LOWER_U {
+            // `\u00XX`: the only escape of a control byte.
+            let mut v: u64 = 0;
+            for _ in 0..UNICODE_ESCAPE_DIGITS {
+                v = wrapping_add(wrapping_shl_u64(v, HEX_BITS), hex_value(peek(in b, in s)));
+                s.pos = wrapping_add(s.pos, 1);
+            }
+            r#out.push(wrapping_u8(v));
+        } else {
+            r#out.push(e);
+        }
+    }
+}
+
+// `{"end":E,"start":S}`.
+fn range(in b: Slice[u8], inout s: Scan) -> (u64, u64) {
+    expect(in b, inout s, in "{\"end\":");
+    let end = number(in b, inout s);
+    expect(in b, inout s, in ",\"start\":");
+    let start = number(in b, inout s);
+    expect(in b, inout s, in "}");
+    (start, end)
+}
+
+fn boolean(in b: Slice[u8], inout s: Scan) -> bool {
+    if peek(in b, in s) == LOWER_T {
+        expect(in b, inout s, in "true");
+        true
+    } else {
+        expect(in b, inout s, in "false");
+        false
+    }
+}
+
+// The facts: the effects (names in `names`, as ranges), field leaves,
+// hover rows and linear bindings.
+struct Facts {
+    effect_start: ChunkSeq[u64],
+    effect_end: ChunkSeq[u64],
+    effect_linear: ChunkSeq[bool],
+    names: ChunkSeq[u8],
+    leaf_start: ChunkSeq[u64],
+    leaf_end: ChunkSeq[u64],
+    leaf_mutated: ChunkSeq[bool],
+    hover_start: ChunkSeq[u64],
+    hover_end: ChunkSeq[u64],
+    title_start: ChunkSeq[u64],
+    title_end: ChunkSeq[u64],
+    texts: ChunkSeq[u8],
+    // Per binding: its mint range, hover row (`NO_VALUE`), discharge end
+    // (`NO_VALUE`), and the first and count of its occurrences in `occ_*`.
+    mint_start: ChunkSeq[u64],
+    mint_end: ChunkSeq[u64],
+    bind_hover: ChunkSeq[u64],
+    discharge_end: ChunkSeq[u64],
+    occ_first: ChunkSeq[u64],
+    occ_count: ChunkSeq[u64],
+    occ_start: ChunkSeq[u64],
+    occ_end: ChunkSeq[u64]
+}
+
+fn facts_new() -> Facts {
+    Facts {
+        effect_start: ChunkSeq::new[u64](),
+        effect_end: ChunkSeq::new[u64](),
+        effect_linear: ChunkSeq::new[bool](),
+        names: ChunkSeq::new[u8](),
+        leaf_start: ChunkSeq::new[u64](),
+        leaf_end: ChunkSeq::new[u64](),
+        leaf_mutated: ChunkSeq::new[bool](),
+        hover_start: ChunkSeq::new[u64](),
+        hover_end: ChunkSeq::new[u64](),
+        title_start: ChunkSeq::new[u64](),
+        title_end: ChunkSeq::new[u64](),
+        texts: ChunkSeq::new[u8](),
+        mint_start: ChunkSeq::new[u64](),
+        mint_end: ChunkSeq::new[u64](),
+        bind_hover: ChunkSeq::new[u64](),
+        discharge_end: ChunkSeq::new[u64](),
+        occ_first: ChunkSeq::new[u64](),
+        occ_count: ChunkSeq::new[u64](),
+        occ_start: ChunkSeq::new[u64](),
+        occ_end: ChunkSeq::new[u64]()
+    }
+}
+
+// `{"facts":{"effects":[..],"field_leaves":[..],"hovers":[..],"linear_bindings":[..]}}`,
+// or None when the text is not that.
+fn read_facts(in b: Slice[u8]) -> Option[Facts] {
+    let mut f = facts_new();
+    let mut s = Scan { pos: 0, failed: false };
+    expect(in b, inout s, in "{\"facts\":{\"effects\":[");
+    loop {
+        if s.failed || peek(in b, in s) == CLOSE_BRACKET {
+            break;
+        }
+        expect(in b, inout s, in "{\"linear\":");
+        let linear = boolean(in b, inout s);
+        expect(in b, inout s, in ",\"name\":");
+        let at = f.names.len();
+        string(in b, inout s, inout f.names);
+        expect(in b, inout s, in "}");
+        f.effect_start.push(at);
+        f.effect_end.push(f.names.len());
+        f.effect_linear.push(linear);
+        if peek(in b, in s) == COMMA {
+            s.pos = wrapping_add(s.pos, 1);
+        }
+    }
+    expect(in b, inout s, in "],\"field_leaves\":[");
+    loop {
+        if s.failed || peek(in b, in s) == CLOSE_BRACKET {
+            break;
+        }
+        expect(in b, inout s, in "{\"mutated\":");
+        let mutated = boolean(in b, inout s);
+        expect(in b, inout s, in ",\"span\":");
+        let (start, end) = range(in b, inout s);
+        expect(in b, inout s, in "}");
+        f.leaf_start.push(start);
+        f.leaf_end.push(end);
+        f.leaf_mutated.push(mutated);
+        if peek(in b, in s) == COMMA {
+            s.pos = wrapping_add(s.pos, 1);
+        }
+    }
+    expect(in b, inout s, in "],\"hovers\":[");
+    loop {
+        if s.failed || peek(in b, in s) == CLOSE_BRACKET {
+            break;
+        }
+        expect(in b, inout s, in "{\"span\":");
+        let (start, end) = range(in b, inout s);
+        expect(in b, inout s, in ",\"text\":");
+        let at = f.texts.len();
+        string(in b, inout s, inout f.texts);
+        expect(in b, inout s, in "}");
+        f.hover_start.push(start);
+        f.hover_end.push(end);
+        f.title_start.push(at);
+        f.title_end.push(f.texts.len());
+        if peek(in b, in s) == COMMA {
+            s.pos = wrapping_add(s.pos, 1);
+        }
+    }
+    expect(in b, inout s, in "],\"linear_bindings\":[");
+    loop {
+        if s.failed || peek(in b, in s) == CLOSE_BRACKET {
+            break;
+        }
+        expect(in b, inout s, in "{\"discharge\":");
+        let mut discharge = NO_VALUE;
+        if peek(in b, in s) == LOWER_N {
+            expect(in b, inout s, in "null");
+        } else {
+            let (_from, to) = range(in b, inout s);
+            discharge = to;
+        }
+        expect(in b, inout s, in ",\"hover\":");
+        let mut hover = NO_VALUE;
+        if peek(in b, in s) == LOWER_N {
+            expect(in b, inout s, in "null");
+        } else {
+            hover = number(in b, inout s);
+        }
+        expect(in b, inout s, in ",\"mint\":");
+        let (mint_from, mint_to) = range(in b, inout s);
+        expect(in b, inout s, in ",\"name\":");
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        string(in b, inout s, inout name);
+        expect(in b, inout s, in ",\"occurrences\":[");
+        let first = f.occ_start.len();
+        loop {
+            if s.failed || peek(in b, in s) == CLOSE_BRACKET {
+                break;
+            }
+            let (from, to) = range(in b, inout s);
+            f.occ_start.push(from);
+            f.occ_end.push(to);
+            if peek(in b, in s) == COMMA {
+                s.pos = wrapping_add(s.pos, 1);
+            }
+        }
+        expect(in b, inout s, in "]}");
+        f.mint_start.push(mint_from);
+        f.mint_end.push(mint_to);
+        f.bind_hover.push(hover);
+        f.discharge_end.push(discharge);
+        f.occ_first.push(first);
+        f.occ_count.push(wrapping_sub(f.occ_start.len(), first));
+        if peek(in b, in s) == COMMA {
+            s.pos = wrapping_add(s.pos, 1);
+        }
+    }
+    expect(in b, inout s, in "]}}");
+    if s.failed {
+        return Option::None;
+    }
+    Option::Some(f)
+}
+
+// Whether the bytes `text[a..z]` spell `names[from..to]`.
+fn spells(in text: Slice[u8], a: u64, z: u64, in names: Slice[u8], from: u64, to: u64) -> bool {
+    if wrapping_sub(z, a) != wrapping_sub(to, from) {
+        return false;
+    }
+    for k in 0..wrapping_sub(z, a) {
+        if text.try_get(wrapping_add(a, k)).unwrap_or(0)
+            != names.try_get(wrapping_add(from, k)).unwrap_or(1)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The index of the span that is exactly `start..end`, or `NO_VALUE`.
+fn exact(in starts: Slice[u64], in ends: Slice[u64], start: u64, end: u64) -> u64 {
+    for i in 0..starts.len() {
+        let from = starts.try_get(i).unwrap_or(0);
+        if from == start {
+            if ends.try_get(i).unwrap_or(0) == end {
+                return i;
+            }
+            return NO_VALUE;
+        }
+        if from > start {
+            return NO_VALUE;
+        }
+    }
+    NO_VALUE
+}
+
+fn hover_applicable(class: u64) -> bool {
+    class != CLASS_WHITESPACE && class != CLASS_COMMENT_TRIVIA
+}
+
+// `highlight_tier1` of `source` with `f`'s facts, as its HTML block.
+fn tier1_block(in source: Str, in words: ChunkSeq[u64], in f: Facts) -> Option[ChunkSeq[u8]] {
+    let text = source.as_bytes();
+    let n = words.len();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut ends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut classes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut live: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](n);
+    let mut hovers: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut at: u64 = 0;
+    for i in 0..n {
+        let w = words.try_get(i).unwrap_or(0);
+        let end = w & END_MASK;
+        starts.push(at);
+        ends.push(end);
+        classes.push((w >> CLASS_SHIFT) & CLASS_MASK);
+        live.push(false);
+        hovers.push(NO_HOVER);
+        at = end;
+    }
+    // A fact outside the source is a typed error of the Rust tour.
+    let rows = f.hover_start.len();
+    for h in 0..rows {
+        if f.hover_start.try_get(h).unwrap_or(0) > f.hover_end.try_get(h).unwrap_or(0)
+            || f.hover_end.try_get(h).unwrap_or(0) > text.len()
+        {
+            return Option::None;
+        }
+    }
+    // Hovers first, so the more specific facts below override their ids.
+    for h in 0..rows {
+        let from = f.hover_start.try_get(h).unwrap_or(0);
+        let to = f.hover_end.try_get(h).unwrap_or(0);
+        for i in 0..n {
+            if starts.try_get(i).unwrap_or(0) >= from
+                && ends.try_get(i).unwrap_or(0) <= to
+                && hover_applicable(classes.try_get(i).unwrap_or(CLASS_WHITESPACE))
+            {
+                let _ok = hovers.try_set(i, h);
+            }
+        }
+    }
+    for i in 0..n {
+        let class = classes.try_get(i).unwrap_or(CLASS_WHITESPACE);
+        if class != CLASS_TYPE_NOMINAL
+            && class != CLASS_EFFECT_LINEAR
+            && class != CLASS_EFFECT_ABORTABLE
+        {
+            continue;
+        }
+        // The last fact of a name wins.
+        let mut found = false;
+        let mut linear = false;
+        for e in 0..f.effect_start.len() {
+            if spells(
+                in text,
+                starts.try_get(i).unwrap_or(0),
+                ends.try_get(i).unwrap_or(0),
+                in f.names.as_slice(),
+                f.effect_start.try_get(e).unwrap_or(0),
+                f.effect_end.try_get(e).unwrap_or(0)
+            ) {
+                found = true;
+                linear = f.effect_linear.try_get(e).unwrap_or(false);
+            }
+        }
+        if found {
+            let next = if linear {
+                CLASS_EFFECT_LINEAR
+            } else {
+                CLASS_EFFECT_ABORTABLE
+            };
+            let _ok = classes.try_set(i, next);
+        }
+    }
+    for k in 0..f.leaf_start.len() {
+        let i = exact(
+            in starts.as_slice(),
+            in ends.as_slice(),
+            f.leaf_start.try_get(k).unwrap_or(0),
+            f.leaf_end.try_get(k).unwrap_or(0)
+        );
+        if i != NO_VALUE {
+            let next = if f.leaf_mutated.try_get(k).unwrap_or(false) {
+                CLASS_FIELD_LEAF_MUT
+            } else {
+                CLASS_FIELD_LEAF_READ
+            };
+            let _ok = classes.try_set(i, next);
+        }
+    }
+    for k in 0..f.mint_start.len() {
+        let first = f.occ_first.try_get(k).unwrap_or(0);
+        let count = f.occ_count.try_get(k).unwrap_or(0);
+        // Live from minting to the consuming use (or to the last use seen).
+        let mut live_end = f.mint_end.try_get(k).unwrap_or(0);
+        let discharge = f.discharge_end.try_get(k).unwrap_or(NO_VALUE);
+        if discharge != NO_VALUE {
+            live_end = discharge;
+        } else if count != 0 {
+            let mut latest: u64 = 0;
+            for o in 0..count {
+                let end = f.occ_end.try_get(wrapping_add(first, o)).unwrap_or(0);
+                if end > latest {
+                    latest = end;
+                }
+            }
+            live_end = latest;
+        }
+        let hover = f.bind_hover.try_get(k).unwrap_or(NO_VALUE);
+        // The mint, then each occurrence.
+        for o in 0..wrapping_add(count, 1) {
+            let (from, to) = if o == 0 {
+                (f.mint_start.try_get(k).unwrap_or(0), f.mint_end.try_get(k).unwrap_or(0))
+            } else {
+                let at = wrapping_add(first, wrapping_sub(o, 1));
+                (f.occ_start.try_get(at).unwrap_or(0), f.occ_end.try_get(at).unwrap_or(0))
+            };
+            let i = exact(in starts.as_slice(), in ends.as_slice(), from, to);
+            if i != NO_VALUE {
+                let _ok = classes.try_set(i, CLASS_LINEAR_BINDING);
+                let _live = live.try_set(i, to <= live_end);
+                if hover != NO_VALUE && hover < rows {
+                    let _set = hovers.try_set(i, hover);
+                }
+            }
+        }
+    }
+    Option::Some(render_block(
+        in source,
+        TIER_SEMANTIC,
+        in ends.as_slice(),
+        in classes.as_slice(),
+        in live.as_slice(),
+        in hovers.as_slice(),
+        in f.title_start.as_slice(),
+        in f.title_end.as_slice(),
+        in f.texts.as_slice()
+    ))
+}
+
+// The Tier 1 block of a source that checks; `None` when this build does not
+// have its facts.
+pub fn tier1_html(in source: Str) -> Option[ChunkSeq[u8]] {
+    let ast = lower_source(in source).ast;
+    let mut code: u64 = 0;
+    let json = editor_chroma_facts(in source, in ast, inout code)?;
+    let facts = read_facts(in json.as_slice())?;
+    handle Fail[Refused] in {
+        let words = tier0(in source);
+        tier1_block(in source, in words, in facts)
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
