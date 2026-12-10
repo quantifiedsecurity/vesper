@@ -697,6 +697,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/semver-core, the interface reader (serde_json's texts and positions over the Interface schema, the word-stream encoder) and the text and JSON reports of `vesper semver` and the release gate of `vesper publish` (#7073, #6647): built into vesper-tool-semver and checked through it by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
+        "vesper-tool-publish",
+        "@vesper/tool-publish, `vesper-publish` in Vesper (#7073, part of #6647): the manifest, source and capability gates, the SemVer release gate and the publication receipt over @vesper/manifest-core, @vesper/tool-facts and @vesper/semver-core; built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; the solution, audit, proof, attestation and CAS gates are the next slices",
+    ),
+    (
         "vesper-tool-semver",
         "@vesper/tool-semver, `vesper-semver` in Vesper (#6647, #6800): serde_json's reader (texts and positions) over the Interface schema, the word-stream encoder and @vesper/semver's checker; built by the shipped compiler and compared with the Rust tool on 157 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),

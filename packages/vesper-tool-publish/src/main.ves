@@ -1,0 +1,1239 @@
+// `vesper-publish <SOURCE.ves> (--initial | --baseline F --old-version V)
+// [options]`: the offline package publication gate
+// (crates/vesper-tools/src/publish.rs, #7073). The manifest is read by
+// @vesper/manifest-core, the source is checked and its interface exported by
+// the shipped compiler's `tool-facts publish` (@vesper/tool-facts), the
+// release bump by @vesper/semver-core, and the receipt is written the way
+// serde_json writes a `json!` value: object keys sorted, two-space indent.
+use @vesper/loom-calculus::seed_json::{SEED_NONE};
+use @vesper/manifest-core::json_text::{
+    NONE, compact, decode_string, elements, member_start, render, string_end
+};
+use @vesper/manifest-core::parse_manifest;
+use @vesper/semver::{compare, release};
+use @vesper/semver-core::{
+    ISSUE_WORDS, REL_NEW_LEN, REL_NEW_OFF, REL_OLD_LEN, REL_OLD_OFF, json_release, new_enc,
+    put_range, read_interface, release_issue_count, version_error, word_at, finish, text_report
+};
+use @vesper/loom-calculus::seed_json::{SeedDoc};
+use @vesper/tool-facts::{as_text, as_u64, facts, first_element, member, node};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, atomic_write,
+    hex_digit, json_bool, json_string, parse_decimal, path_error, print, push_decimal, read_bounded,
+    report_error, same, starts_with_byte, utf8_error
+};
+
+const HELP: Str = "Usage:\n  vesper publish <SOURCE.ves> (--initial | --baseline <old.vhir> --old-version <semver>) [options]\n\nRequired release mode (choose one):\n  --initial                    First publication of this package version (skips baseline diff)\n  --baseline <old.vhir>        Baseline .vhir interface JSON to compare via vesper semver\n  --old-version <semver>       Baseline release SemVer version (required with --baseline)\n\nOptions:\n  --manifest <Loom.toml>       Package manifest (default: Loom.toml)\n  --solution <Loom.lock>       Validated Loom snapshot; enables CycloneDX 1.6 SBOM generation\n  --advisories <osv.json>      Local OSV advisory catalog (requires --solution & --audit-policy)\n  --audit-policy <policy.json> Local audit policy JSON (requires --solution & --advisories)\n  --olean-root <dir>           Local Lean artifact directory (.olean/.ir) for kernel replay\n  --olean-module <Module>      Qualified Lean module name (required with --olean-root)\n  --theorem <Qualified.name>   Theorem name to kernel-audit (repeatable, required with --olean-root)\n  --allow-axiom <Name>         Additional Lean axiom allowed besides empty default (never sorryAx or compiler-trust escapes)\n  --lean <path>                Lean launcher path for kernel replay (or VESPER_LEAN)\n  --timeout <seconds>          Lean kernel-replay timeout (1..=300 seconds)\n  --expected <identity.json>   Expected build identity JSON for builder quorum gate\n  --policy <builders.json>     Builder policy JSON (required with --expected/--bundle)\n  --bundle <attestations.json> Ed25519 attestation bundle JSON (required with --expected/--policy)\n  --artifact <file>            Optional built artifact binary whose BLAKE3 blob ID must match expected.output\n  --at <unix_seconds>          Evaluation timestamp for attestation quorum (default: host UTC clock)\n  --store <cas_dir>            Local CAS directory to ingest verified source and interface blobs\n  -o <receipt.json>            Write deterministic JSON publication receipt atomically\n  --json                       Emit structured JSON receipt/diagnostics on stdout\n  -h, --help                   Show this help text\n";
+
+// The words of one `@vesper/semver` issue record that locate its caller
+// witness in the pool (offset, then length; zero length means no witness).
+const ISSUE_WITNESS_OFF: u64 = 7;
+const ISSUE_WITNESS_LEN: u64 = 8;
+// `Classification` as `compare` numbers it, and the layout of BUMP_DEBUG.
+const CLASS_PATCH: u64 = 0;
+const CLASS_MINOR: u64 = 1;
+const CLASS_MAJOR: u64 = 2;
+const BUMP_DEBUG_WIDTH: u64 = 5;
+const BUMP_DEBUG_MINOR_AT: u64 = 5;
+const BUMP_DEBUG_MAJOR_AT: u64 = 10;
+const BUMP_DEBUG_UNKNOWN_AT: u64 = 15;
+const BUMP_DEBUG_UNKNOWN_WIDTH: u64 = 7;
+// The attestation gate options (--expected, --policy, --bundle) come all together or not at all.
+const ATTESTATION_OPTIONS: u64 = 3;
+const MAX_SMALL_JSON_BYTES: u64 = 1048576;
+const MAX_SOURCE_BYTES: u64 = 4194304;
+// The `vesper tool-facts` kind that checks the released source.
+const PUBLISH_FACTS: Str = "publish";
+const PACKAGE_OPTION: Str = "--package";
+const FACTS_NUMBER: u64 = 0;
+const SCHEMA_VERSION: u64 = 1;
+const TIMEOUT_MIN: u64 = 1;
+const TIMEOUT_MAX: u64 = 300;
+
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const FLAG_INITIAL: Str = "--initial";
+const FLAG_JSON: Str = "--json";
+const FLAG_MANIFEST: Str = "--manifest";
+const FLAG_BASELINE: Str = "--baseline";
+const FLAG_OLD_VERSION: Str = "--old-version";
+const FLAG_SOLUTION: Str = "--solution";
+const FLAG_ADVISORIES: Str = "--advisories";
+const FLAG_AUDIT_POLICY: Str = "--audit-policy";
+const FLAG_OLEAN_ROOT: Str = "--olean-root";
+const FLAG_OLEAN_MODULE: Str = "--olean-module";
+const FLAG_THEOREM: Str = "--theorem";
+const FLAG_ALLOW_AXIOM: Str = "--allow-axiom";
+const FLAG_LEAN: Str = "--lean";
+const FLAG_TIMEOUT: Str = "--timeout";
+const FLAG_EXPECTED: Str = "--expected";
+const FLAG_POLICY: Str = "--policy";
+const FLAG_BUNDLE: Str = "--bundle";
+const FLAG_ARTIFACT: Str = "--artifact";
+const FLAG_AT: Str = "--at";
+const FLAG_STORE: Str = "--store";
+const FLAG_OUTPUT: Str = "-o";
+const DEFAULT_MANIFEST: Str = "Loom.toml";
+
+const OPTION_START: u8 = 45;
+const APOSTROPHE: u8 = 39;
+const LINE_FEED: u8 = 10;
+const COMMA: u8 = 44;
+const OBJECT_START: u8 = 123;
+const OBJECT_END: u8 = 125;
+const ARRAY_START: u8 = 91;
+const ARRAY_END: u8 = 93;
+const NIBBLE_BITS: u8 = 4;
+
+// `ObjectId` and `Digest` texts of the content-addressed store.
+const SOURCE_BLOB_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 source blob";
+const INTERFACE_BLOB_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 interface blob";
+const SOURCE_BLOB_PREFIX: Str = "b3v1:source:blob:";
+const INTERFACE_BLOB_PREFIX: Str = "b3v1:interface:blob:";
+const MIF_PREFIX: Str = "mif:blake3:";
+
+// `ceiling` entries and effect names that are foreign authority.
+const FOREIGN_FFI: Str = "Ffi";
+const FOREIGN_UNSAFE_FFI: Str = "UnsafeFfi";
+const FOREIGN_UNSAFE_FFI_UPPER: Str = "UnsafeFFI";
+const ARGUMENT_OPEN: u8 = 91;
+
+// The classification names of `Classification`'s `Debug`, by number.
+const BUMP_DEBUG: Str = "PatchMinorMajorUnknown";
+
+enum Parsed {
+    Help,
+    Failed,
+    Ready,
+}
+
+// One option that takes a text.
+struct Text {
+    set: bool,
+    text: ChunkSeq[u8],
+}
+
+// The options of `vesper publish`, as `run` of the Rust tool reads them.
+struct Options {
+    source: Text,
+    manifest: Text,
+    initial: bool,
+    baseline: Text,
+    old_version: Text,
+    solution: Text,
+    advisories: Text,
+    audit_policy: Text,
+    olean_root: Text,
+    olean_module: Text,
+    theorems: u64,
+    allowed_axioms: u64,
+    lean: Text,
+    timeout: Text,
+    expected: Text,
+    policy: Text,
+    bundle: Text,
+    artifact: Text,
+    at: Text,
+    store: Text,
+    output: Text,
+    json: bool,
+}
+
+fn no_text() -> Text {
+    Text { set: false, text: ChunkSeq::new[u8]() }
+}
+
+fn new_options() -> Options {
+    Options {
+        source: no_text(),
+        manifest: no_text(),
+        initial: false,
+        baseline: no_text(),
+        old_version: no_text(),
+        solution: no_text(),
+        advisories: no_text(),
+        audit_policy: no_text(),
+        olean_root: no_text(),
+        olean_module: no_text(),
+        theorems: 0,
+        allowed_axioms: 0,
+        lean: no_text(),
+        timeout: no_text(),
+        expected: no_text(),
+        policy: no_text(),
+        bundle: no_text(),
+        artifact: no_text(),
+        at: no_text(),
+        store: no_text(),
+        output: no_text(),
+        json: false
+    }
+}
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+fn is(in a: Slice[u8], flag: Str) -> bool {
+    same(in a, in flag.as_bytes())
+}
+
+fn message_of(in s: Str) -> ChunkSeq[u8] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, in s);
+    m
+}
+
+fn requires(inout message: ChunkSeq[u8], in text: Str) {
+    message.clear();
+    put(inout message, in text);
+}
+
+fn once(inout message: ChunkSeq[u8], flag: Str) {
+    message.clear();
+    put(inout message, in flag);
+    put(inout message, in " may only be specified once");
+}
+
+// `set_once`: the value is read first, then a second one is refused.
+fn take(
+    in args: Arguments,
+    inout i: u64,
+    inout slot: Text,
+    flag: Str,
+    missing: Str,
+    inout message: ChunkSeq[u8]
+) -> bool {
+    if i >= argument_count(in args) {
+        requires(inout message, in missing);
+        return false;
+    }
+    let value = argument(in args, i);
+    i = wrapping_add(i, 1);
+    if slot.set {
+        once(inout message, flag);
+        return false;
+    }
+    slot.set = true;
+    slot.text = value;
+    true
+}
+
+// The flags whose repeat is refused before their value is read.
+fn take_unique(
+    in args: Arguments,
+    inout i: u64,
+    inout slot: Text,
+    flag: Str,
+    missing: Str,
+    inout message: ChunkSeq[u8]
+) -> bool {
+    if slot.set {
+        once(inout message, flag);
+        return false;
+    }
+    if i >= argument_count(in args) {
+        requires(inout message, in missing);
+        return false;
+    }
+    slot.set = true;
+    slot.text = argument(in args, i);
+    i = wrapping_add(i, 1);
+    true
+}
+
+// `crate::proof_gate::forbidden_axiom`: the proof and compiler escapes.
+fn forbidden_axiom(in name: Slice[u8]) -> bool {
+    if is(in name, "sorryAx")
+        || is(in name, "Lean.ofReduceBool")
+        || is(in name, "Lean.trustCompiler")
+    {
+        return true;
+    }
+    let mut start: u64 = 0;
+    let n = name.len();
+    let mut i: u64 = 0;
+    while i <= n {
+        if i == n || byte_of(in name, i) == DOT {
+            if is(in name[start..i], "_native") {
+                return true;
+            }
+            start = wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+
+const DOT: u8 = 46;
+
+fn byte_of(in text: Slice[u8], i: u64) -> u8 {
+    match text.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+// The `u64` of a flag whose text is checked as `1..=300` or any count.
+fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u8]) -> Parsed {
+    let count = argument_count(in args);
+    let mut i: u64 = 0;
+    while i < count {
+        let a = argument(in args, i);
+        let text = a.as_slice();
+        i = wrapping_add(i, 1);
+        if is(in text, HELP_LONG) || is(in text, HELP_SHORT) {
+            return Parsed::Help;
+        } else if is(in text, FLAG_INITIAL) {
+            o.initial = true;
+        } else if is(in text, FLAG_JSON) {
+            o.json = true;
+        } else if is(in text, FLAG_MANIFEST) {
+            if !take(
+                in args,
+                inout i,
+                inout o.manifest,
+                FLAG_MANIFEST,
+                "--manifest requires a Loom.toml path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_BASELINE) {
+            if !take(
+                in args,
+                inout i,
+                inout o.baseline,
+                FLAG_BASELINE,
+                "--baseline requires a .vhir path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_OLD_VERSION) {
+            if !take(
+                in args,
+                inout i,
+                inout o.old_version,
+                FLAG_OLD_VERSION,
+                "--old-version requires a SemVer string",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_SOLUTION) {
+            if !take(
+                in args,
+                inout i,
+                inout o.solution,
+                FLAG_SOLUTION,
+                "--solution requires a Loom.lock path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_ADVISORIES) {
+            if !take(
+                in args,
+                inout i,
+                inout o.advisories,
+                FLAG_ADVISORIES,
+                "--advisories requires a catalog path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_AUDIT_POLICY) {
+            if !take(
+                in args,
+                inout i,
+                inout o.audit_policy,
+                FLAG_AUDIT_POLICY,
+                "--audit-policy requires a policy path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_OLEAN_ROOT) {
+            if !take_unique(
+                in args,
+                inout i,
+                inout o.olean_root,
+                FLAG_OLEAN_ROOT,
+                "--olean-root requires a directory",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_OLEAN_MODULE) {
+            if !take(
+                in args,
+                inout i,
+                inout o.olean_module,
+                FLAG_OLEAN_MODULE,
+                "--olean-module requires a Lean module",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_THEOREM) {
+            if i >= count {
+                requires(inout message, in "--theorem requires a qualified name");
+                return Parsed::Failed;
+            }
+            i = wrapping_add(i, 1);
+            o.theorems = wrapping_add(o.theorems, 1);
+        } else if is(in text, FLAG_ALLOW_AXIOM) {
+            if i >= count {
+                requires(inout message, in "--allow-axiom requires an axiom name");
+                return Parsed::Failed;
+            }
+            let value = argument(in args, i);
+            i = wrapping_add(i, 1);
+            if forbidden_axiom(in value.as_slice()) {
+                message.clear();
+                message.extend(in value.as_slice());
+                put(inout message, in " cannot be allowed by publish proof policy");
+                return Parsed::Failed;
+            }
+            o.allowed_axioms = wrapping_add(o.allowed_axioms, 1);
+        } else if is(in text, FLAG_LEAN) {
+            if !take(
+                in args,
+                inout i,
+                inout o.lean,
+                FLAG_LEAN,
+                "--lean requires an executable path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_TIMEOUT) {
+            if !take_unique(
+                in args,
+                inout i,
+                inout o.timeout,
+                FLAG_TIMEOUT,
+                "--timeout requires seconds",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+            let mut secs: u64 = 0;
+            if !parse_decimal(in o.timeout.text.as_slice(), inout secs) {
+                requires(inout message, in "invalid --timeout; expected 1..=300");
+                return Parsed::Failed;
+            }
+            if secs < TIMEOUT_MIN || secs > TIMEOUT_MAX {
+                requires(inout message, in "--timeout must be between 1 and 300 seconds");
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_EXPECTED) {
+            if !take(
+                in args,
+                inout i,
+                inout o.expected,
+                FLAG_EXPECTED,
+                "--expected requires an identity JSON path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_POLICY) {
+            if !take(
+                in args,
+                inout i,
+                inout o.policy,
+                FLAG_POLICY,
+                "--policy requires a builder policy JSON path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_BUNDLE) {
+            if !take(
+                in args,
+                inout i,
+                inout o.bundle,
+                FLAG_BUNDLE,
+                "--bundle requires an attestation bundle path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_ARTIFACT) {
+            if !take(
+                in args,
+                inout i,
+                inout o.artifact,
+                FLAG_ARTIFACT,
+                "--artifact requires an artifact file path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_AT) {
+            if !take_unique(
+                in args,
+                inout i,
+                inout o.at,
+                FLAG_AT,
+                "--at requires Unix seconds",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+            let mut secs: u64 = 0;
+            if !parse_decimal(in o.at.text.as_slice(), inout secs) {
+                requires(inout message, in "invalid --at; expected unsigned Unix seconds");
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_STORE) {
+            if !take_unique(
+                in args,
+                inout i,
+                inout o.store,
+                FLAG_STORE,
+                "--store requires a CAS directory",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if is(in text, FLAG_OUTPUT) {
+            if !take_unique(
+                in args,
+                inout i,
+                inout o.output,
+                FLAG_OUTPUT,
+                "-o requires a receipt output path",
+                inout message
+            ) {
+                return Parsed::Failed;
+            }
+        } else if starts_with_byte(in text, OPTION_START) {
+            message.clear();
+            put(inout message, in "unknown publish option '");
+            message.extend(in text);
+            message.push(APOSTROPHE);
+            return Parsed::Failed;
+        } else {
+            if o.source.set {
+                requires(inout message, in "publish accepts one entry .ves source file");
+                return Parsed::Failed;
+            }
+            o.source.set = true;
+            o.source.text = copy_of(in text);
+        }
+    }
+    Parsed::Ready
+}
+
+fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+// The checks of `run` between the options and the first file read.
+fn validate_options(in o: Options, inout message: ChunkSeq[u8]) -> bool {
+    if !o.source.set {
+        requires(inout message, in "publish requires a .ves entry source file; see publish --help");
+        return false;
+    }
+    if o.initial && (o.baseline.set || o.old_version.set) {
+        requires(inout message, in "--initial cannot be combined with --baseline or --old-version");
+        return false;
+    }
+    if !o.initial && (!o.baseline.set || !o.old_version.set) {
+        requires(
+            inout message,
+            in "publish requires either --initial or both --baseline and --old-version"
+        );
+        return false;
+    }
+    if o.advisories.set != o.audit_policy.set {
+        requires(inout message, in "--advisories and --audit-policy must be supplied together");
+        return false;
+    }
+    if o.advisories.set && !o.solution.set {
+        requires(inout message, in "--advisories/--audit-policy require --solution <Loom.lock>");
+        return false;
+    }
+    let has_proof_flags = o.olean_root.set || o.olean_module.set || o.theorems != 0;
+    if has_proof_flags && (!o.olean_root.set || !o.olean_module.set || o.theorems == 0) {
+        requires(
+            inout message,
+            in "Lean proof gate requires --olean-root, --olean-module, and at least one --theorem"
+        );
+        return false;
+    }
+    let mut attest: u64 = 0;
+    if o.expected.set {
+        attest = wrapping_add(attest, 1);
+    }
+    if o.policy.set {
+        attest = wrapping_add(attest, 1);
+    }
+    if o.bundle.set {
+        attest = wrapping_add(attest, 1);
+    }
+    if attest != 0 && attest != ATTESTATION_OPTIONS {
+        requires(
+            inout message,
+            in "attestation quorum gate requires --expected, --policy, and --bundle together"
+        );
+        return false;
+    }
+    if (o.artifact.set || o.at.set) && attest == 0 {
+        requires(
+            inout message,
+            in "--artifact and --at apply only with --expected/--policy/--bundle"
+        );
+        return false;
+    }
+    true
+}
+
+// ------------------------------------------------------------------ files
+
+// `read_utf8_bounded`: the file's text within `max` bytes, or the error.
+fn read_text(
+    in path: Slice[u8],
+    max: u64,
+    in label: Str,
+    inout text: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_bounded(in path, max, inout data, inout message) {
+        return false;
+    }
+    if data.len() > max {
+        message.extend(in path);
+        put(inout message, in ": ");
+        put(inout message, in label);
+        put(inout message, in " exceeds ");
+        push_decimal(inout message, max);
+        put(inout message, in " byte limit");
+        return false;
+    }
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if utf8_error(in data.as_slice(), inout detail) {
+        message.extend(in path);
+        put(inout message, in ": invalid UTF-8: ");
+        message.extend(in detail.as_slice());
+        return false;
+    }
+    text = data;
+    true
+}
+
+// `read_bounded` of the Rust tool without the UTF-8 check.
+fn read_binary(
+    in path: Slice[u8],
+    max: u64,
+    in label: Str,
+    inout data: ChunkSeq[u8],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if !read_bounded(in path, max, inout data, inout message) {
+        return false;
+    }
+    if data.len() > max {
+        message.clear();
+        message.extend(in path);
+        put(inout message, in ": ");
+        put(inout message, in label);
+        put(inout message, in " exceeds ");
+        push_decimal(inout message, max);
+        put(inout message, in " byte limit");
+        return false;
+    }
+    true
+}
+
+// -------------------------------------------------------------------- JSON
+
+fn pretty_sorted(in compact: Slice[u8]) -> ChunkSeq[u8] {
+    render(in compact, true)
+}
+
+fn json_text(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    json_string(inout r#out, in text);
+}
+
+// `println!` of a document.
+fn print_document(in compact: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut text = pretty_sorted(in compact);
+    text.push(LINE_FEED);
+    print(in text.as_slice())
+}
+
+// `fail`: the rejection document on standard output with `--json`, then the
+// message as the error.
+fn reject(
+    json: bool,
+    in kind: Str,
+    in message: Slice[u8],
+    in details: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    if json {
+        let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout doc, in "{\"schema_version\":");
+        push_decimal(inout doc, SCHEMA_VERSION);
+        put(inout doc, in ",\"status\":\"rejected\",\"error\":{\"kind\":");
+        json_text(inout doc, in kind.as_bytes());
+        put(inout doc, in ",\"message\":");
+        json_text(inout doc, in message);
+        doc.push(OBJECT_END);
+        if details.len() != 0 {
+            put(inout doc, in ",\"details\":");
+            doc.extend(in details);
+        }
+        doc.push(OBJECT_END);
+        if !print_document(in doc.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    report_error(in message);
+    EXIT_FAILED
+}
+
+fn error_exit(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    report_error(in message);
+    EXIT_FAILED
+}
+
+// ---------------------------------------------------------------- manifest
+
+// What the release needs of the manifest, from its canonical JSON.
+struct Release {
+    name: ChunkSeq[u8],
+    version: ChunkSeq[u8],
+    ceiling: ChunkSeq[ChunkSeq[u8]],
+    forbid_unsafe_ffi: bool,
+}
+
+fn release_of(in json: Slice[u8]) -> Release {
+    let package = member_start(in json, 0, in "package");
+    let name_at = member_start(in json, package, in "name");
+    let version_at = member_start(in json, package, in "version");
+    let name = decode_string(in json, name_at, string_end(in json, name_at));
+    let version = decode_string(in json, version_at, string_end(in json, version_at));
+    let mut ceiling: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let ceiling_at = member_start(in json, package, in "capability_ceiling");
+    if ceiling_at != NONE {
+        let items = elements(in json, ceiling_at);
+        for k in 0..items.len() / ELEMENT_WORDS {
+            let at = word_at(in items, wrapping_mul(k, ELEMENT_WORDS));
+            let entry = decode_string(in json, at, string_end(in json, at));
+            ceiling.push(sink entry);
+        }
+    }
+    let forbid_at = member_start(in json, package, in "forbid_unsafe_ffi");
+    let forbid = forbid_at != NONE && byte_of(in json, forbid_at) == TRUE_LEAD;
+    Release { name: name, version: version, ceiling: ceiling, forbid_unsafe_ffi: forbid }
+}
+
+const TRUE_LEAD: u8 = 116;
+// The words per element of `elements`: its start and its end.
+const ELEMENT_WORDS: u64 = 2;
+
+// ------------------------------------------------------------------ facts
+
+// `is_foreign_effect_name`: `Ffi`, `UnsafeFfi` and `UnsafeFFI`, with or
+// without arguments.
+fn is_foreign_name(in name: Slice[u8]) -> bool {
+    let mut end = name.len();
+    for i in 0..name.len() {
+        if byte_of(in name, i) == ARGUMENT_OPEN {
+            end = i;
+            break;
+        }
+    }
+    let base = name[0..end];
+    is(in base, FOREIGN_FFI)
+        || is(in base, FOREIGN_UNSAFE_FFI)
+        || is(in base, FOREIGN_UNSAFE_FFI_UPPER)
+}
+
+fn ceiling_has(in r: Release, in name: Slice[u8]) -> bool {
+    for k in 0..r.ceiling.len() {
+        match r.ceiling.try_get(k) {
+            Option::Some(entry) => {
+                if same(in entry.as_slice(), in name) {
+                    return true;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    false
+}
+
+// The text member `key` of the object `obj` of `doc`.
+fn text_member(in doc: SeedDoc, obj: u64, in key: Str) -> ChunkSeq[u8] {
+    match as_text(in doc, member(in doc, obj, in key)) {
+        Option::Some(v) => v,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// A JSON array of the strings of `items`.
+fn strings_json(in items: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(ARRAY_START);
+    for k in 0..items.len() {
+        if k > 0 {
+            r#out.push(COMMA);
+        }
+        match items.try_get(k) {
+            Option::Some(s) => json_text(inout r#out, in s.as_slice()),
+            Option::None => (),
+        }
+    }
+    r#out.push(ARRAY_END);
+    r#out
+}
+
+// `{"violations":[...]}`.
+fn violations_json(in items: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout r#out, in "{\"violations\":");
+    let list = strings_json(in items);
+    r#out.extend(in list.as_slice());
+    r#out.push(OBJECT_END);
+    r#out
+}
+
+fn joined(in items: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..items.len() {
+        if k > 0 {
+            put(inout r#out, in ", ");
+        }
+        match items.try_get(k) {
+            Option::Some(s) => r#out.extend(in s.as_slice()),
+            Option::None => (),
+        }
+    }
+    r#out
+}
+
+// `<function> (<capability>)`.
+fn effect_label(in doc: SeedDoc, effect: u64) -> ChunkSeq[u8] {
+    let mut r#out = text_member(in doc, effect, in "function");
+    put(inout r#out, in " (");
+    let capability = text_member(in doc, effect, in "capability");
+    r#out.extend(in capability.as_slice());
+    r#out.push(CLOSE_PAREN);
+    r#out
+}
+
+const CLOSE_PAREN: u8 = 41;
+
+// ------------------------------------------------------------------ ids
+
+fn push_digest_hex(inout r#out: ChunkSeq[u8], in digest: Slice[u8]) {
+    for i in 0..digest.len() {
+        let b = byte_of(in digest, i);
+        r#out.push(hex_digit(b >> NIBBLE_BITS));
+        r#out.push(hex_digit(b));
+    }
+}
+
+// The 32-byte BLAKE3 key derivation of `bytes` under `context`, in hex.
+fn blob_hex(in context: Str, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let digest = blake3_derive_key(in context, in bytes);
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout raw);
+    let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_digest_hex(inout hex, in raw.as_slice());
+    hex
+}
+
+// ----------------------------------------------------------------- release
+
+// The `Debug` of a classification (`Patch`, `Minor`, `Major`, `Unknown`).
+fn class_debug(class: u64) -> ChunkSeq[u8] {
+    let all = BUMP_DEBUG.as_bytes();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    let mut width: u64 = 0;
+    if class == CLASS_PATCH {
+        width = BUMP_DEBUG_WIDTH;
+    } else if class == CLASS_MINOR {
+        start = BUMP_DEBUG_MINOR_AT;
+        width = BUMP_DEBUG_WIDTH;
+    } else if class == CLASS_MAJOR {
+        start = BUMP_DEBUG_MAJOR_AT;
+        width = BUMP_DEBUG_WIDTH;
+    } else {
+        start = BUMP_DEBUG_UNKNOWN_AT;
+        width = BUMP_DEBUG_UNKNOWN_WIDTH;
+    }
+    r#out.extend(in all[start..wrapping_add(start, width)]);
+    r#out
+}
+
+// ------------------------------------------------------------------- run
+
+fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let manifest_path = if o.manifest.set {
+        copy_of(in o.manifest.text.as_slice())
+    } else {
+        message_of(in DEFAULT_MANIFEST)
+    };
+    let mut manifest_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_text(
+        in manifest_path.as_slice(),
+        MAX_SMALL_JSON_BYTES,
+        in "manifest",
+        inout manifest_source,
+        inout message
+    ) {
+        return error_exit(in message.as_slice());
+    }
+    let mut manifest_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut manifest_errors: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !parse_manifest(in manifest_source.as_slice(), inout manifest_json, inout manifest_errors) {
+        message.extend(in manifest_path.as_slice());
+        put(inout message, in ": invalid manifest: ");
+        message.extend(in manifest_errors.as_slice());
+        return error_exit(in message.as_slice());
+    }
+    let manifest = release_of(in manifest_json.as_slice());
+
+    let source_path = o.source.text.as_slice();
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_text(in source_path, MAX_SOURCE_BYTES, in "source", inout source, inout message) {
+        return error_exit(in message.as_slice());
+    }
+    let mut options = Arguments { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
+    options.bytes.extend(in PACKAGE_OPTION.as_bytes());
+    options.ends.push(options.bytes.len());
+    options.bytes.extend(in manifest.name.as_slice());
+    options.ends.push(options.bytes.len());
+    let answer = facts(in PUBLISH_FACTS, in source_path, in options, FACTS_NUMBER, inout message);
+    let doc = match answer {
+        Option::Some(d) => d,
+        Option::None => return error_exit(in message.as_slice()),
+    };
+    let syntax = member(in doc, 0, in "syntax_errors");
+    match as_u64(in doc, syntax) {
+        Option::Some(count) => {
+            message.clear();
+            message.extend(in source_path);
+            put(inout message, in ": ");
+            push_decimal(inout message, count);
+            put(inout message, in " syntax error(s)");
+            let mut details: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout details, in "{\"count\":");
+            push_decimal(inout details, count);
+            details.push(OBJECT_END);
+            return reject(o.json, in "syntax_error", in message.as_slice(), in details.as_slice());
+        },
+        Option::None => (),
+    }
+    let semantic = member(in doc, 0, in "semantic_errors");
+    match as_u64(in doc, semantic) {
+        Option::Some(count) => {
+            message.clear();
+            message.extend(in source_path);
+            put(inout message, in ": ");
+            push_decimal(inout message, count);
+            put(inout message, in " semantic error(s)");
+            let mut details: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout details, in "{\"count\":");
+            push_decimal(inout details, count);
+            details.push(OBJECT_END);
+            return reject(
+                o.json,
+                in "typecheck_error",
+                in message.as_slice(),
+                in details.as_slice()
+            );
+        },
+        Option::None => (),
+    }
+    let effects = member(in doc, 0, in "effects");
+    if effects == SEED_NONE {
+        return error_exit(in "publish facts: missing 'effects'".as_bytes());
+    }
+
+    if manifest.forbid_unsafe_ffi {
+        let mut bad: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        for k in 0..manifest.ceiling.len() {
+            match manifest.ceiling.try_get(k) {
+                Option::Some(cap) => {
+                    if is_foreign_name(in cap.as_slice()) {
+                        let mut label = message_of(in "manifest capability_ceiling (");
+                        label.extend(in cap.as_slice());
+                        label.push(CLOSE_PAREN);
+                        bad.push(sink label);
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        let mut e = first_element(in doc, effects);
+        while e != SEED_NONE {
+            let name = text_member(in doc, e, in "name");
+            if is_foreign_name(in name.as_slice()) {
+                bad.push(effect_label(in doc, e));
+            }
+            e = node(in doc, e).next;
+        }
+        if bad.len() != 0 {
+            message.clear();
+            message.extend(in manifest.name.as_slice());
+            put(inout message, in ": forbid_unsafe_ffi = true blocks foreign authority: ");
+            let list = joined(in bad);
+            message.extend(in list.as_slice());
+            let details = violations_json(in bad);
+            return reject(
+                o.json,
+                in "capability_violation",
+                in message.as_slice(),
+                in details.as_slice()
+            );
+        }
+    }
+
+    let mut over: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut e = first_element(in doc, effects);
+    while e != SEED_NONE {
+        let name = text_member(in doc, e, in "name");
+        let capability = text_member(in doc, e, in "capability");
+        if !ceiling_has(in manifest, in capability.as_slice())
+            && !ceiling_has(in manifest, in name.as_slice())
+        {
+            over.push(effect_label(in doc, e));
+        }
+        e = node(in doc, e).next;
+    }
+    if over.len() != 0 {
+        message.clear();
+        message.extend(in manifest.name.as_slice());
+        put(inout message, in ": checked source exceeds package capability_ceiling: ");
+        let list = joined(in over);
+        message.extend(in list.as_slice());
+        let details = violations_json(in over);
+        return reject(
+            o.json,
+            in "capability_violation",
+            in message.as_slice(),
+            in details.as_slice()
+        );
+    }
+
+    let interface_node = member(in doc, 0, in "interface");
+    let interface_text = match as_text(in doc, interface_node) {
+        Option::Some(v) => v,
+        Option::None => {
+            let detail = text_member(in doc, 0, in "interface_error");
+            if detail.len() == 0 {
+                return error_exit(in "publish facts: no interface".as_bytes());
+            }
+            return error_exit(in detail.as_slice());
+        },
+    };
+    let mut candidate = new_enc();
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_interface(in interface_text.as_slice(), inout candidate, inout detail) {
+        message.clear();
+        put(inout message, in "publish facts: invalid interface: ");
+        message.extend(in detail.as_slice());
+        return error_exit(in message.as_slice());
+    }
+    let source_hex = blob_hex(SOURCE_BLOB_CONTEXT, in source.as_slice());
+    let interface_hex = blob_hex(INTERFACE_BLOB_CONTEXT, in interface_text.as_slice());
+    let mut source_id = message_of(in SOURCE_BLOB_PREFIX);
+    source_id.extend(in source_hex.as_slice());
+    let mut interface_id = message_of(in INTERFACE_BLOB_PREFIX);
+    interface_id.extend(in interface_hex.as_slice());
+    let mut interface_mif = message_of(in MIF_PREFIX);
+    interface_mif.extend(in interface_hex.as_slice());
+
+    let mut semver_gate: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.initial {
+        put(inout semver_gate, in "{\"mode\":\"initial\",\"accepted\":true,\"version\":");
+        json_text(inout semver_gate, in manifest.version.as_slice());
+        semver_gate.push(OBJECT_END);
+    } else {
+        let mut old_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_binary(
+            in o.baseline.text.as_slice(),
+            MAX_SOURCE_BYTES,
+            in "baseline interface",
+            inout old_bytes,
+            inout message
+        ) {
+            return error_exit(in message.as_slice());
+        }
+        let mut e = new_enc();
+        let mut old_detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_interface(in old_bytes.as_slice(), inout e, inout old_detail) {
+            message.clear();
+            message.extend(in o.baseline.text.as_slice());
+            put(inout message, in ": invalid baseline .vhir interface: ");
+            message.extend(in old_detail.as_slice());
+            return error_exit(in message.as_slice());
+        }
+        let first = e.result;
+        let mut again: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_interface(in interface_text.as_slice(), inout e, inout again) {
+            message.clear();
+            put(inout message, in "publish facts: invalid interface: ");
+            message.extend(in again.as_slice());
+            return error_exit(in message.as_slice());
+        }
+        let second = e.result;
+        let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let words = finish(inout e, first, second, inout pool);
+        let q = compare(in words.as_slice(), in pool.as_slice());
+        let old_version = o.old_version.text.as_slice();
+        let rel = release(in old_version, in manifest.version.as_slice(), q.class);
+        if rel.err != 0 {
+            let m = version_error(in rel, in old_version, in manifest.version.as_slice());
+            return error_exit(in m.as_slice());
+        }
+        let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        json_release(inout report, in q, in rel);
+        let report_compact = compact(in report.as_slice());
+        let issues = release_issue_count(in rel);
+        if issues != 0 {
+            message.clear();
+            put(inout message, in "SemVer release gate rejected ");
+            put_range(
+                inout message,
+                in rel.pool,
+                word_at(in rel.words, REL_OLD_OFF),
+                word_at(in rel.words, REL_OLD_LEN)
+            );
+            put(inout message, in " -> ");
+            put_range(
+                inout message,
+                in rel.pool,
+                word_at(in rel.words, REL_NEW_OFF),
+                word_at(in rel.words, REL_NEW_LEN)
+            );
+            put(inout message, in " (required ");
+            let bump = class_debug(q.class);
+            message.extend(in bump.as_slice());
+            put(inout message, in " bump)");
+            let mut details: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout details, in "{\"release_report\":");
+            details.extend(in report_compact.as_slice());
+            put(inout details, in ",\"caller_witnesses\":[");
+            let mut first_witness = true;
+            let found = q.issues.len() / ISSUE_WORDS;
+            for i in 0..found {
+                let k = wrapping_mul(i, ISSUE_WORDS);
+                let at = word_at(in q.issues, wrapping_add(k, ISSUE_WITNESS_OFF));
+                let len = word_at(in q.issues, wrapping_add(k, ISSUE_WITNESS_LEN));
+                if len != 0 {
+                    if !first_witness {
+                        details.push(COMMA);
+                    }
+                    first_witness = false;
+                    json_text(inout details, in q.pool[at..wrapping_add(at, len)]);
+                }
+            }
+            put(inout details, in "]}");
+            return reject(
+                o.json,
+                in "semver_rejected",
+                in message.as_slice(),
+                in details.as_slice()
+            );
+        }
+        semver_gate = report_compact;
+    }
+
+    if o.solution.set || o.olean_root.set || o.expected.set || o.store.set {
+        return error_exit(in "publish: this gate is not yet in the Vesper port".as_bytes());
+    }
+
+    let mut receipt: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout receipt, in "{\"schema_version\":");
+    push_decimal(inout receipt, SCHEMA_VERSION);
+    put(inout receipt, in ",\"status\":\"published_locally\",\"package\":");
+    json_text(inout receipt, in manifest.name.as_slice());
+    put(inout receipt, in ",\"version\":");
+    json_text(inout receipt, in manifest.version.as_slice());
+    put(inout receipt, in ",\"source_id\":");
+    json_text(inout receipt, in source_id.as_slice());
+    put(inout receipt, in ",\"interface_id\":");
+    json_text(inout receipt, in interface_id.as_slice());
+    put(inout receipt, in ",\"interface_mif\":");
+    json_text(inout receipt, in interface_mif.as_slice());
+    put(inout receipt, in ",\"capability_ceiling\":");
+    let ceiling = strings_json(in manifest.ceiling);
+    receipt.extend(in ceiling.as_slice());
+    put(inout receipt, in ",\"forbid_unsafe_ffi\":");
+    json_bool(inout receipt, manifest.forbid_unsafe_ffi);
+    put(inout receipt, in ",\"gates\":{\"semver\":");
+    receipt.extend(in semver_gate.as_slice());
+    put(
+        inout receipt,
+        in ",\"sbom\":null,\"audit\":null,\"proof_audit\":null,\"attestation\":null},\"cas\":null}"
+    );
+
+    if o.output.set {
+        let pretty = pretty_sorted(in receipt.as_slice());
+        if !atomic_write(in o.output.text.as_slice(), in pretty.as_slice(), inout message) {
+            return error_exit(in message.as_slice());
+        }
+    }
+    if o.json {
+        if !print_document(in receipt.as_slice()) {
+            return EXIT_PANIC;
+        }
+    } else {
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout line, in "vesper publish accepted: ");
+        line.extend(in manifest.name.as_slice());
+        line.push(SPACE);
+        line.extend(in manifest.version.as_slice());
+        put(inout line, in " (");
+        line.extend(in interface_mif.as_slice());
+        put(inout line, in ")\n  source:    ");
+        line.extend(in source_id.as_slice());
+        put(inout line, in "\n  interface: ");
+        line.extend(in interface_id.as_slice());
+        line.push(LINE_FEED);
+        if !print(in line.as_slice()) {
+            return EXIT_PANIC;
+        }
+    }
+    EXIT_OK
+}
+
+const SPACE: u8 = 32;
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut o = new_options();
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match parse_options(in args, inout o, inout message) {
+        Parsed::Help => {
+            if print(in HELP.as_bytes()) {
+                return EXIT_OK;
+            }
+            return EXIT_PANIC;
+        },
+        Parsed::Failed => return error_exit(in message.as_slice()),
+        Parsed::Ready => (),
+    }
+    if !validate_options(in o, inout message) {
+        return error_exit(in message.as_slice());
+    }
+    execute(in o)
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = arguments();
+    run(in args)
+}

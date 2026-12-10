@@ -4749,7 +4749,1098 @@ const SHOT_CASES: &[Case] = &[
     ),
 ];
 
+// The cases of `vesper publish` that end before the solution, audit, proof, attestation and CAS gates (#7073); manifests, sources and baseline interfaces (fixtures/publish, written by the shipped compiler) are constants.
+const M_V101: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_V110: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.1.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_V200: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"2.0.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_V100: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_RC: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.1.0-rc.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_CEIL_FAIL: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Fail[ArithOverflow]\"]\nforbid_unsafe_ffi = true\n";
+const M_CEIL_FFI: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Ffi[LibA]\"]\nforbid_unsafe_ffi = true\n";
+const M_OPEN_FFI: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Ffi[LibA]\"]\nforbid_unsafe_ffi = false\n";
+const M_BAD_NAME: &[u8] = b"[package]\nname = \"plain\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_BAD_CEIL: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Warp\"]\nforbid_unsafe_ffi = true\n";
+const M_SYNTAX: &[u8] = b"[package\nname = 1\n";
+const M_EMPTY: &[u8] = b"";
+const M_MISSING_FIELD: &[u8] = b"[package]\nname = \"@test/package\"\n";
+const M_BADUTF8: &[u8] = b"[package]\nname = \"@test/package\"\n# \xff\xfe\n";
+const S_BASE: &[u8] = b"fn answer() -> i64 { 42 }\n";
+const S_MINOR: &[u8] = b"fn answer() -> i64 { 42 }\nfn extra() -> i64 { 1 }\n";
+const S_MAJOR: &[u8] = b"fn answer() -> i32 { 42 }\n";
+const S_SYNTAX: &[u8] = b"fn answer( -> i64 { 42 }\n";
+const S_TYPE: &[u8] = b"fn answer() -> i64 { true }\n";
+const S_FAIL: &[u8] = b"fn oops(x: i64) -> i64 eff [Fail[ArithOverflow]] {\n    x\n}\n";
+const S_FFI: &[u8] = b"effect Ffi[L] { fn call() -> i64; }\nstruct LibA {}\nfn foreign() -> i64 eff [Ffi[LibA]] { 1 }\n";
+const S_UNSAFE: &[u8] =
+    b"effect UnsafeFfi { fn call() -> i64; }\nfn unsafe_foreign() -> i64 eff [UnsafeFfi] { 1 }\n";
+const S_BADUTF8: &[u8] = b"fn answer() -> i64 { 42 } // \xff\xfe\n";
+const BASE_VHIR: &[u8] = include_bytes!("fixtures/publish/base.vhir");
+const MINOR_VHIR: &[u8] = include_bytes!("fixtures/publish/minor.vhir");
+const MAJOR_VHIR: &[u8] = include_bytes!("fixtures/publish/major.vhir");
+const B_EMPTY: &[u8] = b"";
+const B_BRACE: &[u8] = b"{";
+const B_LIST: &[u8] = b"[]";
+const B_NO_EXPORTS: &[u8] = b"{\"schema_version\": 1, \"semantics_version\": 2}";
+const B_BAD_SCHEMA: &[u8] =
+    b"{\"schema_version\": \"one\", \"semantics_version\": 2, \"exports\": {}}";
+const B_TRAILING: &[u8] = b"{\"schema_version\": 1, \"semantics_version\": 2, \"exports\": {}} x";
+
+const PUBLISH_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["main.ves", "--help"]),
+    args(&[]),
+    args(&["--nope"]),
+    args(&["a.ves", "b.ves", "--initial"]),
+    args(&["main.ves"]),
+    args(&["main.ves", "--initial", "--baseline", "x.vhir"]),
+    args(&["main.ves", "--initial", "--old-version", "1.0.0"]),
+    args(&["main.ves", "--baseline", "x.vhir"]),
+    args(&["main.ves", "--old-version", "1.0.0"]),
+    args(&["main.ves", "--initial", "--advisories", "a.json"]),
+    args(&["main.ves", "--initial", "--audit-policy", "p.json"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--advisories",
+        "a.json",
+        "--audit-policy",
+        "p.json",
+    ]),
+    args(&["main.ves", "--initial", "--olean-root", "x"]),
+    args(&["main.ves", "--initial", "--olean-module", "M"]),
+    args(&["main.ves", "--initial", "--theorem", "M.t"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--olean-root",
+        "x",
+        "--olean-module",
+        "M",
+    ]),
+    args(&["main.ves", "--initial", "--expected", "e.json"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--expected",
+        "e.json",
+        "--policy",
+        "p.json",
+    ]),
+    args(&["main.ves", "--initial", "--artifact", "a.bin"]),
+    args(&["main.ves", "--initial", "--at", "5"]),
+    args(&["main.ves", "--initial", "--manifest"]),
+    args(&["main.ves", "--initial", "--baseline"]),
+    args(&["main.ves", "--initial", "--old-version"]),
+    args(&["main.ves", "--initial", "--solution"]),
+    args(&["main.ves", "--initial", "--advisories"]),
+    args(&["main.ves", "--initial", "--audit-policy"]),
+    args(&["main.ves", "--initial", "--olean-root"]),
+    args(&["main.ves", "--initial", "--olean-module"]),
+    args(&["main.ves", "--initial", "--theorem"]),
+    args(&["main.ves", "--initial", "--allow-axiom"]),
+    args(&["main.ves", "--initial", "--lean"]),
+    args(&["main.ves", "--initial", "--timeout"]),
+    args(&["main.ves", "--initial", "--expected"]),
+    args(&["main.ves", "--initial", "--policy"]),
+    args(&["main.ves", "--initial", "--bundle"]),
+    args(&["main.ves", "--initial", "--artifact"]),
+    args(&["main.ves", "--initial", "--at"]),
+    args(&["main.ves", "--initial", "--store"]),
+    args(&["main.ves", "--initial", "-o"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--manifest",
+        "a",
+        "--manifest",
+        "b",
+    ]),
+    args(&["main.ves", "--initial", "--manifest", "a", "--manifest"]),
+    args(&["main.ves", "--baseline", "a", "--baseline", "b"]),
+    args(&["main.ves", "--old-version", "1", "--old-version", "2"]),
+    args(&["main.ves", "--solution", "a", "--solution", "b"]),
+    args(&["main.ves", "--advisories", "a", "--advisories", "b"]),
+    args(&["main.ves", "--audit-policy", "a", "--audit-policy", "b"]),
+    args(&["main.ves", "--olean-root", "a", "--olean-root", "b"]),
+    args(&["main.ves", "--olean-root", "a", "--olean-root"]),
+    args(&["main.ves", "--olean-module", "a", "--olean-module", "b"]),
+    args(&["main.ves", "--lean", "a", "--lean", "b"]),
+    args(&["main.ves", "--timeout", "5", "--timeout", "6"]),
+    args(&["main.ves", "--timeout", "5", "--timeout"]),
+    args(&["main.ves", "--expected", "a", "--expected", "b"]),
+    args(&["main.ves", "--policy", "a", "--policy", "b"]),
+    args(&["main.ves", "--bundle", "a", "--bundle", "b"]),
+    args(&["main.ves", "--artifact", "a", "--artifact", "b"]),
+    args(&["main.ves", "--at", "1", "--at", "2"]),
+    args(&["main.ves", "--at", "1", "--at"]),
+    args(&["main.ves", "--store", "a", "--store", "b"]),
+    args(&["main.ves", "--store", "a", "--store"]),
+    args(&["main.ves", "-o", "a", "-o", "b"]),
+    args(&["main.ves", "-o", "a", "-o"]),
+    args(&["main.ves", "--initial", "--timeout", "abc"]),
+    args(&["main.ves", "--initial", "--timeout", "0"]),
+    args(&["main.ves", "--initial", "--timeout", "301"]),
+    args(&["main.ves", "--initial", "--timeout", "-1"]),
+    args(&["main.ves", "--initial", "--timeout", "+5"]),
+    args(&["main.ves", "--initial", "--timeout", "300"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--timeout",
+        "99999999999999999999999",
+    ]),
+    args(&["main.ves", "--initial", "--at", "abc"]),
+    args(&["main.ves", "--initial", "--at", "-3"]),
+    args(&["main.ves", "--initial", "--at", "99999999999999999999999"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "sorryAx"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--allow-axiom",
+        "Lean.ofReduceBool",
+    ]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--allow-axiom",
+        "Lean.trustCompiler",
+    ]),
+    args(&["main.ves", "--initial", "--allow-axiom", "Foo._native.bar"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "_native"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "A._native"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "A._nativeX.b"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "propext"]),
+    args(&["main.ves", "-x"]),
+    args(&["main.ves", "-"]),
+    args(&["main.ves", "--initial", "--json", "--bogus"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--json",
+        "--manifest",
+        "absent.toml",
+    ]),
+    args(&["--initial", "--help"]),
+    args(&["--initial", "--bogus", "--help"]),
+    args(&["main.ves", "--initial"]),
+    args(&["main.ves", "--initial", "--manifest", "absent.toml"]),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_V101)], &[]),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101)],
+        &[],
+    ),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_SYNTAX)], &[]),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_EMPTY)], &[]),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_MISSING_FIELD)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_BAD_NAME)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_BAD_CEIL)],
+        &[],
+    ),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_BADUTF8)], &[]),
+    with_files(
+        &["main.ves", "--initial", "--manifest", "dir"],
+        &[("dir/x", M_EMPTY)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BADUTF8)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--manifest", "alt/Pkg.toml"],
+        &[("alt/Pkg.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_SYNTAX)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_SYNTAX)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_TYPE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_TYPE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FAIL), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_CEIL_FAIL), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_UNSAFE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FFI), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FFI), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_CEIL_FFI), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_OPEN_FFI), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_OPEN_FFI), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_MINOR)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V200), ("main.ves", S_MAJOR)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FAIL), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "-o", "receipt.json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &["receipt.json"],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json", "-o", "receipt.json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &["receipt.json"],
+    ),
+    with_files(
+        &["--initial", "--manifest", "Loom.toml", "main.ves", "--json"],
+        &[("Loom.toml", M_RC), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.1.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.1.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_RC),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_RC),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0-rc.1",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0-rc.1",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "not.a.version",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "not.a.version",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "-o",
+            "receipt.json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &["receipt.json"],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "absent.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_EMPTY),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_BRACE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_LIST),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_NO_EXPORTS),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_BAD_SCHEMA),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_TRAILING),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--baseline", "dir", "--old-version", "1.0.0"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("dir/x", B_EMPTY),
+        ],
+        &[],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "publish",
+        rust: None,
+        package: "vesper-tool-publish",
+        cases: PUBLISH_CASES,
+        generated: no_generated,
+    },
     Tool {
         name: "fuzz",
         rust: None,

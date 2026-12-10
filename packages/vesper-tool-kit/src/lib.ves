@@ -5,7 +5,8 @@
 // tools print, so a Vesper tool and its Rust twin are byte-comparable.
 use @vesper-std/env::{arg_bytes, arg_count, os, os_windows};
 use @vesper-std/fs::{
-    IoError, error_text, process_id, replace_compiler_output, write_stderr, write_stdout
+    IoError, error_text, process_id, read_path_limit, replace_compiler_output, write_stderr,
+    write_stdout
 };
 
 // The status of a tool that ends in an error (`process::exit(1)`).
@@ -293,6 +294,176 @@ pub fn atomic_write(
             message.push(SPACE);
             let detail = error_text(e);
             message.extend(in detail.as_slice());
+            false
+        },
+        Option::None => true,
+    }
+}
+
+fn put(inout m: ChunkSeq[u8], in s: Str) {
+    m.extend(in s.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// Bounded file reads and the texts the Rust tools print for them (#7073):
+// the first `limit + 1` bytes of a file (`File::take`), `<path>: <error>`,
+// the `Utf8Error` text of `String::from_utf8`, and `str::parse::<u64>`.
+
+const PLUS: u8 = 43;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_RADIX: u64 = 10;
+const U64_LAST_DIGIT_LIMIT: u64 = 1844674407370955161;
+const MIN_TWO_BYTE: u8 = 194;
+const MAX_TWO_BYTE: u8 = 223;
+const THREE_BYTE_LOW: u8 = 224;
+const THREE_BYTE_HIGH: u8 = 239;
+const OVERLONG_THREE: u8 = 224;
+const SURROGATE_LEAD: u8 = 237;
+const FOUR_BYTE_LOW: u8 = 240;
+const FOUR_BYTE_HIGH: u8 = 244;
+const CONTINUATION_LOW: u8 = 128;
+const CONTINUATION_HIGH: u8 = 191;
+const SURROGATE_SECOND_HIGH: u8 = 159;
+const THREE_SECOND_LOW: u8 = 160;
+const FOUR_SECOND_LOW: u8 = 144;
+const FOUR_SECOND_HIGH_LAST: u8 = 143;
+
+// `str::parse::<u64>`: an optional `+` and decimal digits.
+pub fn parse_decimal(in text: Slice[u8], inout value: u64) -> bool {
+    let mut start: u64 = 0;
+    if text.len() != 0 && byte_at(in text, 0) == PLUS {
+        start = 1;
+    }
+    if start >= text.len() {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    for i in start..text.len() {
+        let c = byte_at(in text, i);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return false;
+        }
+        if acc > U64_LAST_DIGIT_LIMIT {
+            return false;
+        }
+        let scaled = wrapping_mul(acc, DECIMAL_RADIX);
+        let next = wrapping_add(scaled, widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        if next < scaled {
+            return false;
+        }
+        acc = next;
+    }
+    value = acc;
+    true
+}
+
+// The `Utf8Error` text of `String::from_utf8` for invalid `text`, or false
+// when it is valid.
+pub fn utf8_error(in text: Slice[u8], inout message: ChunkSeq[u8]) -> bool {
+    let n = text.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            return false;
+        }
+        let first = byte_at(in text, i);
+        if first < CONTINUATION_LOW {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut need: u64 = 0;
+        let mut low = CONTINUATION_LOW;
+        let mut high = CONTINUATION_HIGH;
+        if first >= MIN_TWO_BYTE && first <= MAX_TWO_BYTE {
+            need = 1;
+        } else if first >= THREE_BYTE_LOW && first <= THREE_BYTE_HIGH {
+            need = 2;
+            if first == OVERLONG_THREE {
+                low = THREE_SECOND_LOW;
+            }
+            if first == SURROGATE_LEAD {
+                high = SURROGATE_SECOND_HIGH;
+            }
+        } else if first >= FOUR_BYTE_LOW && first <= FOUR_BYTE_HIGH {
+            need = 3;
+            if first == FOUR_BYTE_LOW {
+                low = FOUR_SECOND_LOW;
+            }
+            if first == FOUR_BYTE_HIGH {
+                high = FOUR_SECOND_HIGH_LAST;
+            }
+        }
+        if need == 0 {
+            put(inout message, "invalid utf-8 sequence of 1 bytes from index ");
+            push_decimal(inout message, i);
+            return true;
+        }
+        for k in 1..wrapping_add(need, 1) {
+            let at_k = wrapping_add(i, k);
+            if at_k >= n {
+                put(inout message, "incomplete utf-8 byte sequence from index ");
+                push_decimal(inout message, i);
+                return true;
+            }
+            let b = byte_at(in text, at_k);
+            let lo = if k == 1 { low } else { CONTINUATION_LOW };
+            let hi = if k == 1 { high } else { CONTINUATION_HIGH };
+            if b < lo || b > hi {
+                put(inout message, "invalid utf-8 sequence of ");
+                push_decimal(inout message, k);
+                put(inout message, " bytes from index ");
+                push_decimal(inout message, i);
+                return true;
+            }
+        }
+        i = wrapping_add(i, wrapping_add(need, 1));
+    }
+}
+
+// `<path>: <error>`, the text of an I/O error naming the file.
+pub fn io_message(in path: Slice[u8], error: IoError, inout r#out: ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    r#out.extend(in path);
+    r#out.push(COLON);
+    r#out.push(SPACE);
+    let detail = error_text(error);
+    r#out.extend(in detail.as_slice());
+}
+
+// `<path>: <error>`.
+pub fn path_error(in path: Slice[u8], in text: Slice[u8], inout error: ChunkSeq[u8]) {
+    error.extend(in path);
+    error.push(COLON);
+    error.push(SPACE);
+    error.extend(in text);
+}
+
+// The first `limit + 1` bytes of the file (`File::take`), or the error.
+pub fn read_limited(
+    in path: Slice[u8],
+    limit: u64,
+    inout data: ChunkSeq[u8]
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path, wrapping_add(limit, 1));
+        data.extend(in bytes.as_slice());
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `read_bounded`: the file's bytes, or the error text.
+pub fn read_bounded(
+    in path: Slice[u8],
+    max: u64,
+    inout data: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match read_limited(in path, max, inout data) {
+        Option::Some(e) => {
+            io_message(in path, e, inout error);
             false
         },
         Option::None => true,
