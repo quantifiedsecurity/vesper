@@ -240,10 +240,8 @@ fn clif_of_a_vsys_package_calls_the_import() {
 
 /// A library declared for one target is not lowered for another: the Rust
 /// lowering reported `TargetMismatch` for an object of `aarch64` over a
-/// `x86_64` `.vsys`. Stage 2 builds the object with the x86-64 ABI's
-/// descriptor instead.
+/// `x86_64` `.vsys`. Stage 2 refuses it with the same text (#6909).
 #[test]
-#[ignore = "#6909: Stage 2 emit does not check a .vsys library's target against --target"]
 fn a_library_for_another_target_is_refused() {
     let t = Temp::new("mismatch");
     t.write("Loom.toml", BRIDGE_MANIFEST);
@@ -265,5 +263,13 @@ fn a_library_for_another_target_is_refused() {
         .args(["--target", TARGETS[1].triple])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "accepted");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "accepted: {err}");
+    assert!(!t.0.join("out.o").exists(), "wrote an object");
+    // Rust's `FfiError` text (#6909).
+    let refusal = format!(
+        "TargetMismatch: library 'Bridge' targets {} but the object targets {}",
+        TARGETS[0].triple, TARGETS[1].triple
+    );
+    assert!(err.contains(&refusal), "{err}");
 }
