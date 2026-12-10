@@ -14,7 +14,7 @@ use @vesper-std/process::{
     arg_bytes, command_arg0, command_path, null, release, spawn, stderr_stream, stdio,
     stdout_stream, wait
 };
-use super::frontmatter::{contains, starts_with};
+use super::frontmatter::{Front, contains, starts_with, trim};
 use super::single::{package_new_with, package_remove, scratch_directory};
 
 const STD_SCOPE: Str = "@vesper-std/";
@@ -32,7 +32,6 @@ const EXECUTABLE_SUFFIX: Str = ".exe";
 // The default capability ceiling of a script with no fence: `Fail`, `Alloc`
 // and the capability of each standard scripting library (the Rust loader's
 // `default_ceiling`).
-const MANIFEST_HEAD: Str = "[package]\nname = \"@script/root\"\nversion = \"0.0.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Fail\", \"Ffi[StdEnv]\", \"Ffi[StdFs]\", \"Ffi[StdProcess]\"]\nforbid_unsafe_ffi = true\n\n[dependencies]\n";
 const DEPENDENCY_OPEN: Str = " = { version = \"^0.1\", path = \"";
 const DEPENDENCY_CLOSE: Str = "\" }\n";
 const NAME_QUOTE: u8 = 34;
@@ -49,6 +48,31 @@ const LOWER_Z: u8 = 122;
 // The status of a child a signal ended: the shell's `128 + signal`.
 const SIGNAL_STATUS_BASE: u64 = 128;
 const STATUS_MASK: u64 = 255;
+const EFFECT_ALLOC: Str = "Alloc";
+const EFFECT_FAIL: Str = "Fail";
+const EFFECT_FAIL_ROW: Str = "Fail[";
+const EFFECT_FS: Str = "Ffi[StdFs]";
+const EFFECT_ENV: Str = "Ffi[StdEnv]";
+const EFFECT_PROCESS: Str = "Ffi[StdProcess]";
+const ROW_KEYWORD: Str = "eff";
+const DIRECT_FFI_SYS: Str = "::sys";
+const DIRECT_FFI_FS: Str = "StdFs::";
+const DIRECT_FFI_ENV: Str = "StdEnv::";
+const DIRECT_FFI_PROCESS: Str = "StdProcess::";
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const MANIFEST_CEILING_OPEN: Str = "capability_ceiling = [";
+const MANIFEST_FORBID_FALSE: Str = "forbid_unsafe_ffi = false\n";
+const MANIFEST_FORBID_TRUE: Str = "forbid_unsafe_ffi = true\n";
+const MANIFEST_PACKAGE: Str = "[package]\nname = \"@script/root\"\nversion = \"0.0.0\"\nedition = \"2026\"\n";
+const MANIFEST_DEPENDENCIES: Str = "\n[dependencies]\n";
+const MANIFEST_CEILING_CLOSE: Str = "]\n";
+const LIST_SEPARATOR: Str = ", ";
 // How far up a directory chain the library search goes.
 const MAX_ANCESTORS: u64 = 64;
 
@@ -379,24 +403,309 @@ fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// The end of the NUL-terminated field of `list` that starts at `at`.
+fn field_end(in list: Slice[u8], at: u64) -> u64 {
+    let mut end = at;
+    loop {
+        if end >= list.len() || list.try_get(end).unwrap_or(0) == 0 {
+            return end;
+        }
+        end = wrapping_add(end, 1);
+    }
+}
+
+// Whether the NUL-terminated `list` holds `name`.
+fn has_name(in list: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= list.len() {
+            return false;
+        }
+        let end = field_end(in list, at);
+        if same_bytes(in list[at..end], in name) {
+            return true;
+        }
+        at = wrapping_add(end, 1);
+    }
+}
+
+fn has_effect(in list: Slice[u8], in name: Str) -> bool {
+    has_name(in list, in name.as_bytes())
+}
+
+fn add_name(inout list: ChunkSeq[u8], in name: Str) {
+    push_str(inout list, in name);
+    list.push(0);
+}
+
+// The ceiling of a script with no fence: `Fail`, `Alloc` and the capability
+// of each standard scripting library.
+fn default_ceiling() -> ChunkSeq[u8] {
+    let mut list: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    add_name(inout list, in EFFECT_ALLOC);
+    add_name(inout list, in EFFECT_FAIL);
+    add_name(inout list, in EFFECT_ENV);
+    add_name(inout list, in EFFECT_FS);
+    add_name(inout list, in EFFECT_PROCESS);
+    list
+}
+
+// Whether `entry` (one element of an `eff [..]` row) is an effect the
+// ceiling allows. Only the effects of the standard scripting libraries are
+// known here; any other leaves the check to the Rust launcher.
+fn row_entry_ok(in entry: Slice[u8], in ceiling: Slice[u8]) -> bool {
+    if entry.len() == 0 {
+        return true;
+    }
+    if same(in entry, in EFFECT_ALLOC) {
+        return has_effect(in ceiling, in EFFECT_ALLOC);
+    }
+    if same(in entry, in EFFECT_FAIL) || starts_with(in entry, in EFFECT_FAIL_ROW) {
+        return has_effect(in ceiling, in EFFECT_FAIL);
+    }
+    if same(in entry, in EFFECT_FS)
+        || same(in entry, in EFFECT_ENV)
+        || same(in entry, in EFFECT_PROCESS)
+    {
+        return has_name(in ceiling, in entry);
+    }
+    false
+}
+
+fn is_space(c: u8) -> bool {
+    c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
+}
+
+// Whether every effect row (`eff [..]`) of `source` names only effects the
+// ceiling allows, and the source makes no direct foreign call (which
+// `forbid_unsafe_ffi` rejects and a library has to declare).
+fn effects_ok(in source: Slice[u8], in ceiling: Slice[u8], forbid: bool) -> bool {
+    if forbid
+        && (contains(in source, in DIRECT_FFI_SYS)
+            || contains(in source, in DIRECT_FFI_FS)
+            || contains(in source, in DIRECT_FFI_ENV)
+            || contains(in source, in DIRECT_FFI_PROCESS))
+    {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= source.len() {
+            return true;
+        }
+        let at_keyword = starts_with(in source[i..source.len()], in ROW_KEYWORD)
+            && (i == 0 || !is_name_byte(source.try_get(wrapping_sub(i, 1)).unwrap_or(0)));
+        if !at_keyword {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut j = wrapping_add(i, ROW_KEYWORD.len());
+        loop {
+            if j >= source.len() || !is_space(source.try_get(j).unwrap_or(0)) {
+                break;
+            }
+            j = wrapping_add(j, 1);
+        }
+        if j >= source.len() || source.try_get(j).unwrap_or(0) != OPEN_BRACKET {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut depth: u64 = 1;
+        let mut start = wrapping_add(j, 1);
+        let mut k = start;
+        loop {
+            if k >= source.len() {
+                return false;
+            }
+            let c = source.try_get(k).unwrap_or(0);
+            if c == OPEN_BRACKET {
+                depth = wrapping_add(depth, 1);
+            } else if c == CLOSE_BRACKET {
+                depth = wrapping_sub(depth, 1);
+                if depth == 0 {
+                    if !row_entry_ok(in trim(in source[start..k]), in ceiling) {
+                        return false;
+                    }
+                    break;
+                }
+            } else if c == COMMA && depth == 1 {
+                if !row_entry_ok(in trim(in source[start..k]), in ceiling) {
+                    return false;
+                }
+                start = wrapping_add(k, 1);
+            }
+            k = wrapping_add(k, 1);
+        }
+        i = wrapping_add(k, 1);
+    }
+}
+
+// The libraries a fence declares: each `name NUL (effect NUL)* NUL` of
+// `std_deps` must be a scripting library whose effects cover its own and fit
+// the ceiling, and the ceiling must cover `Fail`, `Alloc` and the
+// capabilities of the whole closure. None for anything the Rust loader
+// would reject or this launcher does not take.
+fn fence_libraries(in front: Front) -> Option[StdUse] {
+    let ceiling = front.ceiling.as_slice();
+    let list = front.std_deps.as_slice();
+    let mut declared = StdUse { env: false, fs: false, process: false, other: false };
+    let scope = STD_SCOPE.len();
+    let mut at: u64 = 0;
+    loop {
+        if at >= list.len() {
+            break;
+        }
+        let name_end = field_end(in list, at);
+        let name = list[at..name_end];
+        at = wrapping_add(name_end, 1);
+        let mut effects: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        loop {
+            let end = field_end(in list, at);
+            if end == at {
+                at = wrapping_add(end, 1);
+                break;
+            }
+            let effect = list[at..end];
+            if !has_name(in ceiling, in effect) {
+                return Option::None;
+            }
+            effects.extend(in effect);
+            effects.push(0);
+            at = wrapping_add(end, 1);
+        }
+        if name.len() <= scope || !starts_with(in name, in STD_SCOPE) {
+            return Option::None;
+        }
+        let library = name[scope..name.len()];
+        let mut capability = EFFECT_FS;
+        if same(in library, in LIBRARY_ENV) {
+            declared.env = true;
+            capability = EFFECT_ENV;
+        } else if same(in library, in LIBRARY_FS) {
+            declared.fs = true;
+        } else if same(in library, in LIBRARY_PROCESS) {
+            declared.process = true;
+            capability = EFFECT_PROCESS;
+        } else {
+            return Option::None;
+        }
+        if !has_effect(in effects.as_slice(), in EFFECT_FAIL)
+            || !has_effect(in effects.as_slice(), in EFFECT_ALLOC)
+            || !has_effect(in effects.as_slice(), in capability)
+        {
+            return Option::None;
+        }
+    }
+    if !has_effect(in ceiling, in EFFECT_FAIL) || !has_effect(in ceiling, in EFFECT_ALLOC) {
+        return Option::None;
+    }
+    if (declared.env && !has_effect(in ceiling, in EFFECT_ENV))
+        || (declared.process && !has_effect(in ceiling, in EFFECT_PROCESS))
+        || ((declared.env || declared.process || declared.fs)
+            && !has_effect(in ceiling, in EFFECT_FS))
+    {
+        return Option::None;
+    }
+    Option::Some(declared)
+}
+
+// The manifest ceiling `["a", "b"]` of a NUL-terminated name list; None when
+// a name cannot be written in one.
+fn ceiling_line(in list: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout line, in MANIFEST_CEILING_OPEN);
+    let mut at: u64 = 0;
+    let mut first = true;
+    loop {
+        if at >= list.len() {
+            break;
+        }
+        let end = field_end(in list, at);
+        if !plain_path(in list[at..end]) {
+            return Option::None;
+        }
+        if !first {
+            push_str(inout line, in LIST_SEPARATOR);
+        }
+        first = false;
+        line.push(NAME_QUOTE);
+        line.extend(in list[at..end]);
+        line.push(NAME_QUOTE);
+        at = wrapping_add(end, 1);
+    }
+    push_str(inout line, in MANIFEST_CEILING_CLOSE);
+    Option::Some(line)
+}
+
 // The exit status of the script `source` (read from `path`) built and run
-// natively, or None when it is not built here. `trailing` holds the
-// script's arguments, each NUL-terminated.
+// natively, or None when it is not built here. `front` is the script's
+// fence (none, or the standard dependencies and ceiling it declares) and
+// `trailing` the script's arguments, each NUL-terminated.
 pub fn run_native(
     in path: Slice[u8],
     in source: Slice[u8],
     in used: StdUse,
+    in front: Front,
     in trailing: Slice[u8]
 ) -> Option[u64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut ceiling: ChunkSeq[u8] = default_ceiling();
+    let mut forbid = true;
+    let mut libraries = StdUse { env: used.env, fs: used.fs, process: used.process, other: false };
+    if front.explicit {
+        // A fence's own ceiling and dependencies: every library the source
+        // imports has to be declared.
+        if front.dep_count != 0 || front.lock_count != 0 || front.has_lock_name {
+            return Option::None;
+        }
+        let declared = match fence_libraries(in front) {
+            Option::Some(d) => d,
+            Option::None => return Option::None,
+        };
+        if (used.env && !declared.env)
+            || (used.fs && !declared.fs)
+            || (used.process && !declared.process)
+        {
+            return Option::None;
+        }
+        ceiling = ChunkSeq::new[u8]();
+        ceiling.extend(in front.ceiling.as_slice());
+        forbid = front.forbid;
+        libraries = declared;
+    }
+    if !effects_ok(in source, in ceiling.as_slice(), forbid) {
+        return Option::None;
+    }
     let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_str(inout manifest, in MANIFEST_HEAD);
-    if used.env && !add_dependency(inout manifest, in LIBRARY_ENV) {
+    push_str(inout manifest, in MANIFEST_PACKAGE);
+    match ceiling_line(in ceiling.as_slice()) {
+        Option::Some(line) => manifest.extend(in line.as_slice()),
+        Option::None => return Option::None,
+    }
+    if forbid {
+        push_str(inout manifest, in MANIFEST_FORBID_TRUE);
+    } else {
+        push_str(inout manifest, in MANIFEST_FORBID_FALSE);
+    }
+    push_str(inout manifest, in MANIFEST_DEPENDENCIES);
+    if libraries.env && !add_dependency(inout manifest, in LIBRARY_ENV) {
         return Option::None;
     }
-    if used.fs && !add_dependency(inout manifest, in LIBRARY_FS) {
+    if libraries.fs && !add_dependency(inout manifest, in LIBRARY_FS) {
         return Option::None;
     }
-    if used.process && !add_dependency(inout manifest, in LIBRARY_PROCESS) {
+    if libraries.process && !add_dependency(inout manifest, in LIBRARY_PROCESS) {
         return Option::None;
     }
     let scratch = scratch_directory();
@@ -416,4 +725,13 @@ pub fn run_native(
     remove_quietly(in target.as_slice());
     package_remove(in root.as_slice());
     status
+}
+
+// Whether the effect rows of a fenced script fit its ceiling (a script with
+// no fence has the default one and nothing to check here).
+pub fn rows_fit(in source: Slice[u8], in front: Front) -> bool {
+    if !front.explicit {
+        return true;
+    }
+    effects_ok(in source, in front.ceiling.as_slice(), front.forbid)
 }

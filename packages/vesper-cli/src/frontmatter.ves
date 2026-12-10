@@ -52,6 +52,7 @@ const UPPER_Z: u8 = 90;
 const MAX_VERSION_PARTS: u64 = 3;
 // The std libraries are not path dependencies of a script.
 const STD_SCOPE: Str = "@vesper-std/";
+const STD_VERSION: Str = "^0.1";
 const TIER_AOT: Str = "aot";
 const TIER_JIT: Str = "jit";
 const TIER_SANDBOX: Str = "sandbox";
@@ -128,6 +129,14 @@ pub struct Front {
     pub fence_start: u64,
     pub fence_end: u64,
     pub header_end: u64,
+    // The names in `capability_ceiling`, each NUL-terminated.
+    pub ceiling: ChunkSeq[u8],
+    // `forbid_unsafe_ffi` as written (true when absent).
+    pub forbid: bool,
+    // The standard-library dependencies (`{ version = "^0.1", effects = [..]
+    // }` with no path): how many, each as `name NUL (effect NUL)* NUL`.
+    pub std_count: u64,
+    pub std_deps: ChunkSeq[u8],
 }
 
 pub fn front_new(kind: u64) -> Front {
@@ -151,6 +160,10 @@ pub fn front_new(kind: u64) -> Front {
         fence_start: 0,
         fence_end: 0,
         header_end: 0,
+        ceiling: ChunkSeq::new[u8](),
+        forbid: true,
+        std_count: 0,
+        std_deps: ChunkSeq::new[u8](),
     }
 }
 
@@ -461,8 +474,12 @@ fn manifest(in text: Slice[u8]) -> Front {
                 Option::None => return declined(),
             };
             for j in 0..names.len() {
-                if is_none_string(in d, names.get(j)) {
-                    return declined();
+                match d.string_bytes(names.get(j)) {
+                    Option::Some(name) => {
+                        f.ceiling.extend(in name.as_slice());
+                        f.ceiling.push(FIELD_END);
+                    },
+                    Option::None => return declined(),
                 }
             }
             f.ceiling_count = names.len();
@@ -474,7 +491,7 @@ fn manifest(in text: Slice[u8]) -> Front {
             known = wrapping_add(known, 1);
             f.has_forbid = true;
             match d.boolean(id) {
-                Option::Some(_) => (),
+                Option::Some(forbidden) => f.forbid = forbidden,
                 Option::None => return declined(),
             }
         },
@@ -617,6 +634,12 @@ fn dependencies(in d: Doc, id: u32, inout f: Front) -> bool {
             Option::Some(v) => v,
             Option::None => return false,
         };
+        if starts_with(in name.as_slice(), in STD_SCOPE) {
+            if !std_dependency(in d, value, in name.as_slice(), inout f) {
+                return false;
+            }
+            continue;
+        }
         if !plain_package_name(in name.as_slice()) {
             return false;
         }
@@ -681,15 +704,79 @@ fn dependencies(in d: Doc, id: u32, inout f: Front) -> bool {
         f.deps.extend(in path.as_slice());
         f.deps.push(FIELD_END);
     }
-    f.dep_count = n;
+    f.dep_count = wrapping_sub(n, f.std_count);
     true
 }
 
-fn is_none_string(in d: Doc, id: u32) -> bool {
-    match d.string_bytes(id) {
-        Option::Some(_) => false,
-        Option::None => true,
+// A standard-library dependency `{ version = "^0.1", effects = [..] }` (a
+// path is the loader's to find): its name and effects are recorded.
+fn std_dependency(in d: Doc, value: u32, in name: Slice[u8], inout f: Front) -> bool {
+    let total = match table_len(in d, value) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let mut known: u64 = 0;
+    match string_field(in d, value, in KEY_VERSION) {
+        Option::Some(version) => {
+            known = wrapping_add(known, 1);
+            if !eq(in version.as_slice(), in STD_VERSION) {
+                return false;
+            }
+        },
+        Option::None => return false,
     }
+    let mut record: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    record.extend(in name);
+    record.push(FIELD_END);
+    match d.field(value, KEY_EFFECTS) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            let names = match d.array_values(id) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            for j in 0..names.len() {
+                match d.string_bytes(names.get(j)) {
+                    Option::Some(effect) => {
+                        record.extend(in effect.as_slice());
+                        record.push(FIELD_END);
+                    },
+                    Option::None => return false,
+                }
+            }
+        },
+        Option::None => return false,
+    }
+    match d.field(value, KEY_FEATURES) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            if !empty_array(in d, id) {
+                return false;
+            }
+        },
+        Option::None => (),
+    }
+    match d.field(value, KEY_OPTIONAL) {
+        Option::Some(id) => {
+            known = wrapping_add(known, 1);
+            match d.boolean(id) {
+                Option::Some(optional) => {
+                    if optional {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        },
+        Option::None => (),
+    }
+    if total != known {
+        return false;
+    }
+    record.push(FIELD_END);
+    f.std_deps.extend(in record.as_slice());
+    f.std_count = wrapping_add(f.std_count, 1);
+    true
 }
 
 // The `[script]` table: `tier = "aot" | "jit" | "sandbox"` and `lock = "..."`.

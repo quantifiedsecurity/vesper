@@ -38,7 +38,7 @@ use self::frontmatter::{
 };
 use self::script_deps::{plain_graph, scratch_manifest, script_directory};
 use self::script_embed::{embedded_source};
-use self::script_std::{StdUse, run_native, std_use};
+use self::script_std::{StdUse, rows_fit, run_native, std_use};
 use self::script_lock::{
     LockCheck, closure_digests, interface_deps, interface_digests, needs_digests, verify_lock
 };
@@ -502,23 +502,6 @@ fn run_script(
     if resolved == script_tier_sandbox() {
         return Launched::LaunchDeclined;
     }
-    if std_script {
-        // The default tier builds the script natively. A fence, a lock, a
-        // ceiling option and the evaluator's tier stay with the Rust
-        // launcher.
-        if used.other
-            || front.explicit
-            || cli_ceiling
-            || locked
-            || (resolved != script_tier_none() && resolved != script_tier_aot())
-        {
-            return Launched::LaunchDeclined;
-        }
-        return match run_native(in path, in bytes.as_slice(), in used, in trailing) {
-            Option::Some(status) => Launched::LaunchStatus(status),
-            Option::None => Launched::LaunchDeclined,
-        };
-    }
     // The manifest's ceiling against `--capability-ceiling`: its names are
     // sorted and diffed by the Rust loader, so only the empty one is read.
     if front.kind != front_none() && cli_ceiling && front.ceiling_count != 0 {
@@ -529,6 +512,28 @@ fn run_script(
         message.extend(in UNSUPPORTED_EDITION.as_bytes());
         message.extend(in front.edition.as_slice());
         return io_text_failed(in path, in message.as_slice());
+    }
+    if front.std_count != 0 && !std_script {
+        return Launched::LaunchDeclined;
+    }
+    if std_script {
+        // The default tier builds the script natively. A fence, a lock, a
+        // ceiling option and the evaluator's tier stay with the Rust
+        // launcher.
+        if used.other
+            || cli_ceiling
+            || locked
+            || (resolved != script_tier_none() && resolved != script_tier_aot())
+        {
+            return Launched::LaunchDeclined;
+        }
+        return match run_native(in path, in bytes.as_slice(), in used, in front, in trailing) {
+            Option::Some(status) => Launched::LaunchStatus(status),
+            Option::None => Launched::LaunchDeclined,
+        };
+    }
+    if !rows_fit(in bytes.as_slice(), in front) {
+        return Launched::LaunchDeclined;
     }
     if front.dep_count != 0 {
         return run_with_dependencies(in path, bytes, in front, locked);
@@ -843,6 +848,7 @@ fn resolve_embed(in path: Slice[u8]) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], F
     if may_have_script_syntax(in bytes.as_slice())
         || front.has_ceiling
         || front.has_forbid
+        || front.std_count != 0
         || front.tier == script_tier_sandbox()
     {
         return Launched::LaunchDeclined;
