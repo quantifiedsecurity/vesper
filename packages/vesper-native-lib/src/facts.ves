@@ -25,7 +25,9 @@ use @vesper/check-data::util::{
     add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, w
 };
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, Types, Vars, default_type, substitute, substitute_row};
+use @vesper/check-data::types::{
+    TyKind, Types, Vars, default_type, substitute, substitute_row, vars_new
+};
 use @vesper/check-data::input::{Ctx, put_view_spans};
 use @vesper/check-layout::{Layouts};
 use @vesper/place-ir::{Op, Program};
@@ -161,7 +163,9 @@ fn call_words(
     a: u64,
     shape: u64,
     on: bool,
-    in vars: Vars
+    in vars: Vars,
+    own: bool,
+    in rv: Vars
 ) -> bool {
     let callee = n32(p.op(a));
     let index = calls.function(callee);
@@ -191,7 +195,7 @@ fn call_words(
     };
     for i in 0..count {
         let name = calls.generic(add(widen_u64(info.generic_start), i));
-        let arg = subst_if(inout c.types, n32(p.op(add(add(at, 1), i))), on, in vars);
+        let arg = subst_row(inout c.types, n32(p.op(add(add(at, 1), i))), on, in vars, own, in rv);
         let ty = default_type(inout c.types, arg);
         cv.insert(in c.names, name, ty);
     }
@@ -221,6 +225,68 @@ fn subst_if(inout t: Types, ty: u32, on: bool, in vars: Vars) -> u32 {
     if on { subst(inout t, ty, in vars) } else { ty }
 }
 
+// `subst_if`, or `subst` under the row's own arguments `rv` when `own`.
+fn subst_row(inout t: Types, ty: u32, on: bool, in vars: Vars, own: bool, in rv: Vars) -> u32 {
+    if own {
+        subst(inout t, ty, in rv)
+    } else {
+        subst_if(inout t, ty, on, in vars)
+    }
+}
+
+// The arguments of the graphs of a planner input that are instances of
+// their own (an inlined generic callee's, #7172): graph `q`'s are
+// `keys[start[q]..start[q] + count[q]]` with their types, none when the
+// graph's `count` is 0 or the lists end before it.
+pub struct RowVars {
+    keys: ChunkSeq[u32],
+    tys: ChunkSeq[u32],
+    start: ChunkSeq[u64],
+    count: ChunkSeq[u64],
+}
+
+pub fn row_vars_none() -> RowVars {
+    RowVars {
+        keys: ChunkSeq::new[u32](),
+        tys: ChunkSeq::new[u32](),
+        start: ChunkSeq::new[u64](),
+        count: ChunkSeq::new[u64]()
+    }
+}
+
+impl RowVars {
+    // Whether graph `q` is an instance of its own.
+    fn has(in self, q: u64) -> bool {
+        match self.count.try_get(q) {
+            Option::Some(n) => n != 0,
+            Option::None => false,
+        }
+    }
+
+    // The next graph's arguments (none for an empty `vars`).
+    pub fn push_row(inout self, in vars: IVars) {
+        let at = self.keys.len();
+        self.start.push(at);
+        self.count.push(vars.len());
+        for j in 0..vars.len() {
+            self.keys.push(vars.key(j));
+            self.tys.push(vars.ty(j));
+        }
+    }
+
+    // Graph `q`'s arguments.
+    fn at(in self, q: u64) -> Vars {
+        let mut r#out = vars_new();
+        if self.has(q) {
+            let from = u64_at(in self.start, q);
+            for j in 0..u64_at(in self.count, q) {
+                r#out.set(u32_at(in self.keys, add(from, j)), u32_at(in self.tys, add(from, j)));
+            }
+        }
+        r#out
+    }
+}
+
 // The facts of a planner input whose graphs are `rows` of `p`, in output
 // order, graph `q` planned as instance `keys[q]` (its own name for a
 // plain function); the graph at output position `instance` (or none, past
@@ -235,7 +301,8 @@ pub fn put_facts(
     in rows: ChunkSeq[u64],
     in keys: ChunkSeq[u32],
     instance: u64,
-    in vars: Vars
+    in vars: Vars,
+    in row_vars: RowVars
 ) {
     o.push(calls.fns.len());
     for i in 0..calls.fns.len() {
@@ -293,8 +360,10 @@ pub fn put_facts(
         let fi = u64_at(in rows, q);
         let f = p.function(fi);
         let on = q == instance;
+        let own = row_vars.has(q);
+        let rv = row_vars.at(q);
         let key = u32_at(in keys, q);
-        let result = subst_if(inout c.types, graph_result(in p, fi), on, in vars);
+        let result = subst_row(inout c.types, graph_result(in p, fi), on, in vars, own, in rv);
         let words = abis.of(key);
         let shape = enum_shape_words(inout c, result);
         let ok = o.try_set(pos, if words != 0 && words == shape { 1 } else { 0 });
@@ -312,7 +381,7 @@ pub fn put_facts(
                 let call_shape = if ty == NONE32 {
                     0
                 } else {
-                    let call_ty = subst_if(inout c.types, ty, on, in vars);
+                    let call_ty = subst_row(inout c.types, ty, on, in vars, own, in rv);
                     enum_shape_words(inout c, call_ty)
                 };
                 let yes = call_shape != 0
@@ -325,7 +394,9 @@ pub fn put_facts(
                         inst.a,
                         call_shape,
                         on,
-                        in vars
+                        in vars,
+                        own,
+                        in rv
                     );
                 let ok = o.try_set(pos, if yes { 1 } else { 0 });
                 pos = add(pos, 1);

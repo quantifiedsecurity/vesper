@@ -13,9 +13,11 @@
 // value or a `dyn` argument is planned here too, but the plain gate
 // (`frame_plan`) keeps it from the body hook.
 
-use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, w
+};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{Types, Vars, display, vars_new};
+use @vesper/check-data::types::{TyKind, Types, Vars, display, substitute, vars_new};
 use @vesper/check-data::input::{
     Ctx, GivenNames, Reader, WORLD_VIEW_SPANS, given_from, put_view_spans, put_world_declarations,
     read_ctx, read_ctx_given
@@ -24,12 +26,14 @@ use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol};
 use @vesper/place-ir::{Op, Program, Tag, put_names, put_names_after, put_types, read_program_sized};
 use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{
-    IVars, Syms, cmp_names, discover_roots, program_facts, syms_new
+    IVars, Syms, cmp_names, concrete, discover_roots, inline_expanded, instance_key, ivars_new,
+    program_facts, syms_new
 };
 use @vesper/codegen-scalar::{
     NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why,
     codegen_scalar_body_plan_bytes_with_homes, codegen_scalar_body_plan_bytes_with_homes_given
 };
+use @vesper/codegen-scalar::NESTED_CALLS_ENTRY;
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS, WHY_HEADER_HOIST, WHY_INSTANCE, WHY_NO_GRAPH, why_of
 };
@@ -37,7 +41,7 @@ use @vesper/bounds-hoist::hoists::{HOIST_NONE};
 use @vesper/bounds-hoist::plans::{sort_u64};
 use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED};
 use @vesper/check-layout::{layouts_new};
-use super::facts::{Abis, instance_abis, plannable, put_facts, subst};
+use super::facts::{Abis, RowVars, instance_abis, plannable, put_facts, row_vars_none, subst};
 use @vesper/codegen-scalar::views::{graph_views};
 use super::{OK};
 
@@ -118,6 +122,10 @@ pub struct InstancePlans {
     // `INSTANCE_FACTS`: native-lib's answer with the facts file
     // (`facts_answer`); empty otherwise.
     pub facts: ChunkSeq[u8],
+    // The nested calls of the functions planned from a program of their own
+    // that inlines generic callees (#7172), as `[function, n, n words]`
+    // entries over the walk's program (`plans_of`'s `nested`).
+    pub nested: ChunkSeq[u64],
 }
 
 // What `instance_plans` does: everything; only the optimize path's
@@ -135,7 +143,7 @@ pub const INSTANCE_FACTS_PARTS: u64 = 4;
 const INSTANCE_BATCH: u64 = 3;
 const INSTANCE_BATCH_JOBS: u64 = 1024;
 const INSTANCE_BATCH_HEAP_BYTES: u64 = 512 * 1024 * 1024;
-const BATCH_HEADER_WORDS: u64 = 5;
+const BATCH_HEADER_WORDS: u64 = 6;
 const BATCH_ROW_WORDS: u64 = 4;
 // A facts or main file's first word: whether the optimize path plans the
 // whole program (the rest of the file follows) or not (the file ends).
@@ -309,6 +317,7 @@ fn empty_instance_plans(count: u64) -> InstancePlans {
         views: ChunkSeq::new[u64](),
         view_at: ChunkSeq::new[u64](),
         facts: ChunkSeq::new[u8](),
+        nested: ChunkSeq::new[u64](),
     };
     r#out.at.resize(count, NO_INSTANCE_PLAN);
     r#out.view_at.resize(count, NO_INSTANCE_PLAN);
@@ -448,12 +457,23 @@ fn instance_plans_from(
         r#out.next = inc(i);
         let inst = found.inst(i);
         let vars = found.vars_of(inst);
-        if vars.len() == 0 {
+        let fi = graph_index(in rows_by_name, inst.name);
+        // A graph that calls a generic function the walk expands in its
+        // caller is planned from a program of its own (#7172), whether or not
+        // it has type arguments itself.
+        let mut mini = mini_new();
+        let mut inlined = false;
+        if fi != NO_INSTANCE_PLAN
+            && inline_candidate(inout c, in p, in calls, in rows_by_name, fi)
+        {
+            mini = mini_build(inout c, in p, in calls, k, in rows_by_name, fi, in vars, inst.key);
+            inlined = mini.changed && !mini.failed;
+        }
+        if vars.len() == 0 && !inlined {
             continue;
         }
         jobs = inc(jobs);
         let ok = r#out.generic.try_set(i, 1);
-        let fi = graph_index(in rows_by_name, inst.name);
         if fi == NO_INSTANCE_PLAN {
             let ok = r#out.why.try_set(i, why_of(WHY_NO_GRAPH, 0));
             continue;
@@ -486,26 +506,48 @@ fn instance_plans_from(
         // that `instance_input` mostly looks them up and everything from the
         // mark until the plan's words are copied is scratch. The facts of
         // the optimize path may still intern types; then nothing is freed.
-        instance_prepare(inout c, in p, fi, in vars);
+        if inlined {
+            let text = instance_name(in c, p.function(fi).name, in vars);
+            let own = c.names.intern(in text.as_slice());
+            let ok = mini.name.try_set(0, own);
+        } else {
+            instance_prepare(inout c, in p, fi, in vars);
+        }
         let names_before = c.names.len();
         let types_before = c.types.size();
         // Below the mark: the table the instance's heap is freed back to.
         given.sync(in c.names);
         let mark = stage2_heap_mark();
-        let (input, row) = instance_input(
-            inout c,
-            in p,
-            in rows_by_name,
-            in fixed_input,
-            fi,
-            in vars,
-            inst.key,
-            optimize,
-            in calls,
-            k,
-            in abis,
-            in given
-        );
+        let (input, row, planned_from) = if inlined {
+            let (bytes, from) = mini_input(
+                inout c,
+                in p,
+                in fixed_input,
+                in mini,
+                optimize,
+                in calls,
+                k,
+                in abis,
+                in given
+            );
+            (bytes, from.row, from)
+        } else {
+            let (bytes, at) = instance_input(
+                inout c,
+                in p,
+                in rows_by_name,
+                in fixed_input,
+                fi,
+                in vars,
+                inst.key,
+                optimize,
+                in calls,
+                k,
+                in abis,
+                in given
+            );
+            (bytes, at, mini_input_none())
+        };
         let (plans, whys, homes) = if optimize {
             codegen_scalar_body_plan_bytes_with_homes_given(
                 in input.as_slice(),
@@ -524,6 +566,36 @@ fn instance_plans_from(
                 let ok = r#out.why.try_set(i, why);
             },
             Option::None => {},
+        }
+        // The program's nested calls, in the walk's instructions.
+        let mut nested_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if inlined {
+            let mut at_plan: u64 = 0;
+            loop {
+                if add(at_plan, PLAN_HEADER_WORDS) > plans.len() {
+                    break;
+                }
+                let function = u64_of(in plans, at_plan);
+                let n = u64_of(in plans, inc(at_plan));
+                let first = add(at_plan, PLAN_HEADER_WORDS);
+                if function == (NESTED_CALLS_ENTRY | row) {
+                    let (whole, walked) = walk_nested(
+                        in p,
+                        in planned_from,
+                        in plans[first..add(first, n)]
+                    );
+                    if !whole {
+                        let ok = r#out.why.try_set(i, why_of(WHY_INSTANCE, 1));
+                        nested_words.push(NONE_WORD);
+                    } else {
+                        nested_words = walked;
+                    }
+                }
+                at_plan = add(first, n);
+            }
+            if nested_words.len() == 1 && u64_of(in nested_words, 0) == NONE_WORD {
+                continue;
+            }
         }
         let mut fits = true;
         // The instance's result homes entry, which follows its plan words.
@@ -595,7 +667,12 @@ fn instance_plans_from(
                 fits = false;
             }
         }
-        if fits && c.names.len() == names_before && c.types.size() == types_before {
+        if inlined && at64_of(in r#out.at, i) != NO_INSTANCE_PLAN && nested_words.len() != 0 {
+            r#out.nested.push(fi);
+            r#out.nested.push(nested_words.len());
+            r#out.nested.extend(in nested_words.as_slice());
+        }
+        if fits && !inlined && c.names.len() == names_before && c.types.size() == types_before {
             stage2_heap_reset(mark);
         }
     }
@@ -630,17 +707,22 @@ pub fn instance_batch(
     header.push(batch.next);
     header.push(batch.words.len());
     header.push(batch.views.len());
+    header.push(batch.nested.len());
     for i in start..batch.next {
         header.push(u64_of(in batch.at, i));
         header.push(u64_of(in batch.view_at, i));
         header.push(u64_of(in batch.generic, i));
         header.push(u64_of(in batch.why, i));
     }
-    let size = add(header.len(), add(batch.words.len(), batch.views.len()));
+    let size = add(
+        header.len(),
+        add(batch.words.len(), add(batch.views.len(), batch.nested.len()))
+    );
     let mut bytes = ChunkSeq::with_capacity[u8](wrapping_mul(size, WORD_BYTES));
     put_words_raw(inout bytes, in header);
     put_words_raw(inout bytes, in batch.words);
     put_words_raw(inout bytes, in batch.views);
+    put_words_raw(inout bytes, in batch.nested);
     (true, bytes)
 }
 
@@ -664,6 +746,7 @@ pub fn read_instance_batches(
         let next = reader.word(in bytes);
         let n = reader.word(in bytes);
         let m = reader.word(in bytes);
+        let q = reader.word(in bytes);
         if total != count
             || start != first
             || next < start
@@ -678,7 +761,10 @@ pub fn read_instance_batches(
             return (false, plans);
         }
         let payload = wrapping_sub(left, wrapping_mul(rows, BATCH_ROW_WORDS));
-        if n > payload || m > wrapping_sub(payload, n) {
+        if n > payload
+            || m > wrapping_sub(payload, n)
+            || q > wrapping_sub(wrapping_sub(payload, n), m)
+        {
             return (false, plans);
         }
         for i in start..next {
@@ -706,6 +792,9 @@ pub fn read_instance_batches(
         }
         for _ in 0..m {
             plans.views.push(reader.word(in bytes));
+        }
+        for _ in 0..q {
+            plans.nested.push(reader.word(in bytes));
         }
         pos = reader.pos;
         if next == count {
@@ -843,7 +932,8 @@ fn put_graph(
     fi: u64,
     name: u32,
     in vars: Vars,
-    instance: bool
+    instance: bool,
+    in renames: ChunkSeq[u64]
 ) {
     let f = p.function(fi);
     o.push(w(name));
@@ -868,7 +958,8 @@ fn put_graph(
         put_plain(inout o, in p, bk.ha, bk.hn);
         o.push(bk.ic);
         for kk in 0..bk.ic {
-            let i = p.inst(add(bk.i0, kk));
+            let x = add(bk.i0, kk);
+            let i = p.inst(x);
             o.push(w(i.dest));
             o.push(
                 if instance {
@@ -884,7 +975,28 @@ fn put_graph(
             o.push(i.tout);
             o.push(i.fallible);
             o.push(widen_u64(i.op));
-            if instance && i.op == Op::Exit && i.n == EXIT_WORDS {
+            let renamed = if i.op == Op::Call {
+                rename_of(in renames, x)
+            } else {
+                NONE_WORD
+            };
+            if renamed != NONE_WORD && i.n != 0 {
+                // A call of a generic callee's instance (#7172): the
+                // callee's name, then the rest of the operands.
+                o.push(renamed);
+                if instance {
+                    put_substituted(
+                        inout o,
+                        inout t,
+                        in p,
+                        inc(i.a),
+                        wrapping_sub(i.n, 1),
+                        in vars
+                    );
+                } else {
+                    put_plain(inout o, in p, inc(i.a), wrapping_sub(i.n, 1));
+                }
+            } else if instance && i.op == Op::Exit && i.n == EXIT_WORDS {
                 // A `return` that leaves the function itself leaves the
                 // instance: its owner is the instance's name
                 // (`mono::instantiate`).
@@ -921,7 +1033,8 @@ fn instance_prepare(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) {
     let name = c.names.intern(in text.as_slice());
     let subst_vars = vars.vars();
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_graph(inout words, inout c.types, in p, fi, name, in subst_vars, true);
+    let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    put_graph(inout words, inout c.types, in p, fi, name, in subst_vars, true, in no_renames);
 }
 
 fn instance_input(
@@ -973,19 +1086,39 @@ fn instance_input(
         }
     }
     let mut section: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
     section.push(inc(rows.len()));
     for q in 0..rows.len() {
         if q == row {
-            put_graph(inout section, inout c.types, in p, fi, name, in subst_vars, true);
+            put_graph(
+                inout section,
+                inout c.types,
+                in p,
+                fi,
+                name,
+                in subst_vars,
+                true,
+                in no_renames
+            );
         }
         let x = u64_of(in rows, q);
-        put_graph(inout section, inout c.types, in p, x, p.function(x).name, in subst_vars, false);
+        put_graph(
+            inout section,
+            inout c.types,
+            in p,
+            x,
+            p.function(x).name,
+            in subst_vars,
+            false,
+            in no_renames
+        );
     }
     if row == rows.len() {
-        put_graph(inout section, inout c.types, in p, fi, name, in subst_vars, true);
+        put_graph(inout section, inout c.types, in p, fi, name, in subst_vars, true, in no_renames);
     }
     // The facts, by output position: the callees as themselves, the
     // instance as its key with its arguments.
+    let none_rows = row_vars_none();
     if optimize {
         let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1012,7 +1145,8 @@ fn instance_input(
             in order,
             in keys,
             row,
-            in subst_vars
+            in subst_vars,
+            in none_rows
         );
     } else if calls.view_spans_known {
         section.push(WORLD_VIEW_SPANS);
@@ -1213,6 +1347,7 @@ fn main_facts(
     }
     // The facts name functions by their text, so they follow the walk's
     // own context and program as they are.
+    let none_rows = row_vars_none();
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_facts(
         inout o,
@@ -1224,7 +1359,8 @@ fn main_facts(
         in rows,
         in keys,
         rows.len(),
-        in vars_new()
+        in vars_new(),
+        in none_rows
     );
     (o, can)
 }
@@ -1347,5 +1483,546 @@ fn put_pool_and_paths(inout o: ChunkSeq[u64], in p: Program) {
         for k in 0..row.n {
             o.push(w(p.path_name(i, k)));
         }
+    }
+}
+
+// ----- inlined generic callees (#7172) -------------------------------------
+//
+// A graph that calls a generic function the walk expands in its caller
+// (`inline_expanded`: a function value parameter, or a `Fail` row) is planned
+// from a program of its own, as `native.rs`'s `inline_instance_program` lends
+// it to the body hook: the callee's instance (its graph with every type
+// substituted and its bounds cleared, named by `mono::instance_name`) stands
+// where the generic callee does, and the graph's call names it. The program
+// holds the direct callees' graphs as they are beside them.
+
+// The most graphs one such program holds (`MAX_INLINE_DEPTH` bounds Rust's
+// recursion; a polymorphic recursion here ends in a decline instead).
+const MINI_LIMIT: u64 = 4096;
+// A call's operands: the callee, the argument count, then four words per
+// argument, the type count, the types and the capability.
+const CALL_ARGS_AT: u64 = 2;
+const CALL_ARG_WORDS: u64 = 4;
+// The workers prelude's `parallel_for` (#7144).
+const WORKER_LOOP: Str = "parallel_for";
+// A rename's words: the call instruction and its new callee.
+const RENAME_WORDS: u64 = 2;
+// A nested call's words (`nested_call_insts`): its instruction, target,
+// bound mask and parent; a parent of the body's own call has this bit.
+const NESTED_SITE_WORDS: u64 = 4;
+const NESTED_SITE_BOUND: u64 = 2;
+const NESTED_SITE_PARENT: u64 = 3;
+const NESTED_PARENT_OWN: u64 = 9223372036854775808;
+// A target that is a closure literal rather than a function's name + 1.
+const CLOSURE_TARGET: u64 = 1099511627776;
+// No name yet (the root graph's, until it is known to be needed).
+const NO_NAME: u32 = 4294967295;
+const NONE_WORD: u64 = 18446744073709551615;
+
+// The graphs of the program one function is planned from: `src[g]` is the
+// walk program's graph `g` is made from, `instance[g]` whether its types are
+// substituted by the type arguments `vkeys`/`vtys[vstart[g]..+vcount[g]]`,
+// `key[g]` its facts key, and `rwords[rstart[g]..+rcount[g] * 2]` the calls
+// of it that name another graph than the walk program's (instruction, name).
+// Graph 0 is the function itself.
+struct Mini {
+    src: ChunkSeq[u64],
+    name: ChunkSeq[u32],
+    key: ChunkSeq[u32],
+    instance: ChunkSeq[u8],
+    vstart: ChunkSeq[u64],
+    vcount: ChunkSeq[u64],
+    vkeys: ChunkSeq[u32],
+    vtys: ChunkSeq[u32],
+    rstart: ChunkSeq[u64],
+    rcount: ChunkSeq[u64],
+    rwords: ChunkSeq[u64],
+    // whether a call was renamed to a generic callee's instance
+    changed: bool,
+    // whether the program cannot be made (Rust's `Err`): the function stays
+    // with the walk
+    failed: bool,
+}
+
+fn mini_new() -> Mini {
+    Mini {
+        src: ChunkSeq::new[u64](),
+        name: ChunkSeq::new[u32](),
+        key: ChunkSeq::new[u32](),
+        instance: ChunkSeq::new[u8](),
+        vstart: ChunkSeq::new[u64](),
+        vcount: ChunkSeq::new[u64](),
+        vkeys: ChunkSeq::new[u32](),
+        vtys: ChunkSeq::new[u32](),
+        rstart: ChunkSeq::new[u64](),
+        rcount: ChunkSeq::new[u64](),
+        rwords: ChunkSeq::new[u64](),
+        changed: false,
+        failed: false
+    }
+}
+
+// The type arguments of graph `g`.
+fn mini_ivars(in m: Mini, in names: Names, g: u64) -> IVars {
+    let mut r#out = ivars_new();
+    let from = u64_at(in m.vstart, g);
+    for j in 0..u64_at(in m.vcount, g) {
+        r#out.insert(in names, u32_at(in m.vkeys, add(from, j)), u32_at(in m.vtys, add(from, j)));
+    }
+    r#out
+}
+
+// The renames of graph `g`'s calls.
+fn mini_renames(in m: Mini, g: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let from = u64_at(in m.rstart, g);
+    for j in 0..wrapping_mul(u64_at(in m.rcount, g), RENAME_WORDS) {
+        r#out.push(u64_at(in m.rwords, add(from, j)));
+    }
+    r#out
+}
+
+fn mini_add(inout m: Mini, src: u64, name: u32, key: u32, instance: u8, in vars: IVars) -> u64 {
+    let g = m.src.len();
+    let at = m.vkeys.len();
+    m.src.push(src);
+    m.name.push(name);
+    m.key.push(key);
+    m.instance.push(instance);
+    m.vstart.push(at);
+    m.vcount.push(vars.len());
+    for j in 0..vars.len() {
+        m.vkeys.push(vars.key(j));
+        m.vtys.push(vars.ty(j));
+    }
+    m.rstart.push(0);
+    m.rcount.push(0);
+    g
+}
+
+// The graph named `name`, or `NONE_WORD`.
+fn mini_find(in m: Mini, name: u32) -> u64 {
+    for g in 0..m.name.len() {
+        if u32_at(in m.name, g) == name {
+            return g;
+        }
+    }
+    NONE_WORD
+}
+
+// Whether `fi` calls a function that may be expanded in it: a generic one,
+// or one that takes a function value. A cheap superset, so that most
+// functions never build a program of their own.
+fn inline_candidate(
+    inout c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    in rows_by_name: ChunkSeq[u32],
+    fi: u64
+) -> bool {
+    let f = p.function(fi);
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if inst.op != Op::Call {
+                continue;
+            }
+            let callee = n32(p.op(inst.a));
+            let source = calls.function(callee);
+            if source == NONE32 || graph_index(in rows_by_name, callee) == NO_INSTANCE_PLAN {
+                continue;
+            }
+            let info = calls.fn_info(source);
+            if info.generic_count != 0 {
+                return true;
+            }
+            for j in 0..w(info.param_count) {
+                if c.types.kind(calls.param(add(w(info.param_start), j)).ty) == TyKind::Fn {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// `calls.function`'s miss.
+const NONE32: u32 = 4294967295;
+
+// The calls of graph `g` to generic callees the walk expands in its caller,
+// renamed to their instances (added to `m` with their own calls scanned
+// after), and to generic-free ones (added as they are, their calls scanned
+// too): `rewrite_inline_calls`.
+fn mini_scan(
+    inout m: Mini,
+    inout c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    k: Syms,
+    in rows_by_name: ChunkSeq[u32],
+    g: u64
+) {
+    let f = p.function(u64_at(in m.src, g));
+    let outer = mini_ivars(in m, in c.names, g).vars();
+    let first = m.rwords.len();
+    let ok = m.rstart.try_set(g, first);
+    let mut renamed: u64 = 0;
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if inst.op != Op::Call {
+                continue;
+            }
+            let callee = n32(p.op(inst.a));
+            let source = calls.function(callee);
+            let row = graph_index(in rows_by_name, callee);
+            if source == NONE32 || row == NO_INSTANCE_PLAN {
+                continue;
+            }
+            let info = calls.fn_info(source);
+            let nargs = p.op(inc(inst.a));
+            let types_at = add(add(inst.a, CALL_ARGS_AT), wrapping_mul(nargs, CALL_ARG_WORDS));
+            // A call through a capability is not expanded.
+            if p.op(add(inc(types_at), p.op(types_at))) != 0 {
+                continue;
+            }
+            // The callee at the call's type arguments, under this graph's.
+            let mut inner = ivars_new();
+            if info.generic_count != 0 {
+                let site = calls.call_row(inst.s0, inst.s1);
+                for j in 0..w(site.pair_count) {
+                    let at = add(w(site.pair_start), j);
+                    let ty = substitute(inout c.types, calls.pair_ty(at), in outer);
+                    inner.insert(in c.names, calls.pair_key(at), ty);
+                }
+                if inner.len() != w(info.generic_count) {
+                    m.failed = true;
+                    return;
+                }
+            }
+            let conc = concrete(inout c.types, inout c.names, in calls, callee, in inner);
+            let worker = info.generic_count != 0
+                && c.types.row(info.row).tail != 0
+                && c.names.spells(callee, in WORKER_LOOP.as_bytes());
+            if !worker && !inline_expanded(inout c.types, in c.names, in c.world, k, in conc) {
+                continue;
+            }
+            if m.src.len() >= MINI_LIMIT {
+                m.failed = true;
+                return;
+            }
+            if info.generic_count == 0 {
+                if mini_find(in m, callee) == NONE_WORD {
+                    let none = ivars_new();
+                    let ok = mini_add(inout m, row, callee, callee, 0, in none);
+                }
+                continue;
+            }
+            let text = instance_name(in c, callee, in inner);
+            let name = c.names.intern(in text.as_slice());
+            if mini_find(in m, name) == NONE_WORD {
+                let key = instance_key(inout c.names, in c.types, callee, in inner);
+                let ok = mini_add(inout m, row, name, key, 1, in inner);
+            }
+            m.rwords.push(ii);
+            m.rwords.push(widen_u64(name));
+            renamed = inc(renamed);
+            m.changed = true;
+        }
+    }
+    let ok = m.rcount.try_set(g, renamed);
+}
+
+// The direct callees of the graphs of `m` that it has not, as they are,
+// including the functions they name as values (`inline_instance_program`).
+fn mini_callees(inout m: Mini, in p: Program, in calls: Calls, in rows_by_name: ChunkSeq[u32]) {
+    let graphs = m.src.len();
+    for g in 0..graphs {
+        let f = p.function(u64_at(in m.src, g));
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let inst = p.inst(ii);
+                let mut callee = NO_NAME;
+                if inst.op == Op::Call {
+                    callee = n32(p.op(inst.a));
+                } else if inst.op == Op::Read && p.path(p.op(inc(inst.a))).n == 0 {
+                    let root = n32(p.op(inst.a));
+                    if calls.function(root) != NONE32 {
+                        callee = root;
+                    }
+                }
+                if callee == NO_NAME {
+                    continue;
+                }
+                let row = graph_index(in rows_by_name, callee);
+                if row == NO_INSTANCE_PLAN || mini_find(in m, callee) != NONE_WORD {
+                    continue;
+                }
+                let none = ivars_new();
+                let ok = mini_add(inout m, row, callee, callee, 0, in none);
+            }
+        }
+    }
+}
+
+// The program function `fi` (at `vars`, named `name`, facts key `key`) is
+// planned from. `changed` is set when it has a generic callee's instance.
+fn mini_build(
+    inout c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    k: Syms,
+    in rows_by_name: ChunkSeq[u32],
+    fi: u64,
+    in vars: IVars,
+    key: u32
+) -> Mini {
+    let mut m = mini_new();
+    let root = mini_add(inout m, fi, NO_NAME, key, 1, in vars);
+    let mut g: u64 = 0;
+    loop {
+        if g >= m.src.len() || m.failed {
+            break;
+        }
+        mini_scan(inout m, inout c, in p, in calls, k, in rows_by_name, g);
+        g = inc(g);
+    }
+    if m.failed || !m.changed {
+        return m;
+    }
+    mini_callees(inout m, in p, in calls, in rows_by_name);
+    m
+}
+
+// The name a call renames to, or `NONE_WORD`.
+fn rename_of(in renames: ChunkSeq[u64], x: u64) -> u64 {
+    let mut j: u64 = 0;
+    loop {
+        if add(j, RENAME_WORDS) > renames.len() {
+            break;
+        }
+        if u64_of(in renames, j) == x {
+            return u64_of(in renames, inc(j));
+        }
+        j = add(j, RENAME_WORDS);
+    }
+    NONE_WORD
+}
+
+// `idx` inserted at `pos` of `order`.
+fn insert_at(inout order: ChunkSeq[u64], pos: u64, idx: u64) {
+    order.push(0);
+    let mut j = wrapping_sub(order.len(), 1);
+    loop {
+        if j <= pos {
+            break;
+        }
+        let ok = order.try_set(j, u64_of(in order, wrapping_sub(j, 1)));
+        j = wrapping_sub(j, 1);
+    }
+    let ok = order.try_set(pos, idx);
+}
+
+// How many instructions graph `fi` holds.
+fn graph_instructions(in p: Program, fi: u64) -> u64 {
+    let f = p.function(fi);
+    let mut n: u64 = 0;
+    for bi in f.b0..add(f.b0, f.bc) {
+        n = add(n, p.block(bi).ic);
+    }
+    n
+}
+
+// The first instruction of graph `fi` in the walk's program.
+fn graph_first(in p: Program, fi: u64) -> u64 {
+    let f = p.function(fi);
+    if f.bc == 0 { 0 } else { p.block(f.b0).i0 }
+}
+
+// A program of its own: the row of the function in it and, per graph in the
+// program's order, the walk's graph it is made from and the first
+// instruction it has in the program.
+struct MiniInput {
+    row: u64,
+    src: ChunkSeq[u64],
+    first: ChunkSeq[u64],
+}
+
+fn mini_input_none() -> MiniInput {
+    MiniInput { row: 0, src: ChunkSeq::new[u64](), first: ChunkSeq::new[u64]() }
+}
+
+// `instance_input` for a program of its own.
+fn mini_input(
+    inout c: Ctx,
+    in p: Program,
+    in fixed_input: InstanceStaticInput,
+    in m: Mini,
+    optimize: bool,
+    in calls: Calls,
+    k: Syms,
+    in abis: Abis,
+    in given: GivenNames
+) -> (ChunkSeq[u8], MiniInput) {
+    // The graphs by name, as the program's `BTreeMap` has them.
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for g in 0..m.src.len() {
+        let mut pos = order.len();
+        for q in 0..order.len() {
+            if cmp_names(in c.names, u32_at(in m.name, g), u32_at(in m.name, u64_of(in order, q)))
+                < 0
+            {
+                pos = q;
+                break;
+            }
+        }
+        insert_at(inout order, pos, g);
+    }
+    let mut row: u64 = 0;
+    let mut src: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut section: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    section.push(order.len());
+    let mut at: u64 = 0;
+    for q in 0..order.len() {
+        let g = u64_of(in order, q);
+        if g == 0 {
+            row = q;
+        }
+        let from = u64_at(in m.src, g);
+        let vars = mini_ivars(in m, in c.names, g).vars();
+        let renames = mini_renames(in m, g);
+        put_graph(
+            inout section,
+            inout c.types,
+            in p,
+            from,
+            u32_at(in m.name, g),
+            in vars,
+            u64_of8(in m.instance, g) != 0,
+            in renames
+        );
+        src.push(from);
+        first.push(at);
+        at = add(at, graph_instructions(in p, from));
+    }
+    if optimize {
+        let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut row_vars = row_vars_none();
+        for q in 0..order.len() {
+            let g = u64_of(in order, q);
+            rows.push(u64_of(in src, q));
+            keys.push(u32_at(in m.key, g));
+            // The root's arguments are `put_facts`'s own instance's.
+            if g == 0 {
+                row_vars.push_row(in ivars_new());
+            } else {
+                row_vars.push_row(in mini_ivars(in m, in c.names, g));
+            }
+        }
+        let root_vars = mini_ivars(in m, in c.names, 0).vars();
+        put_facts(
+            inout section,
+            inout c,
+            in calls,
+            k,
+            in abis,
+            in p,
+            in rows,
+            in keys,
+            row,
+            in root_vars,
+            in row_vars
+        );
+    } else if calls.view_spans_known {
+        section.push(WORLD_VIEW_SPANS);
+        put_view_spans(inout section, in calls.view_spans);
+    }
+    let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if optimize {
+        put_names_after(inout o, in c.names, given.len());
+    } else {
+        put_names(inout o, in c.names);
+    }
+    put_types(inout o, in c.types);
+    let mut others: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for q in 0..src.len() {
+        others.push(u64_of(in src, q));
+    }
+    let spans = instance_span_words(in c.world, in p, u64_at(in m.src, 0), in others);
+    let fixed_bytes = add(fixed_input.declarations.len(), fixed_input.pool.len());
+    let words = add(add(o.len(), spans.len()), section.len());
+    let bytes = add(fixed_bytes, wrapping_mul(words, WORD_BYTES));
+    let mut r#out = ChunkSeq::with_capacity[u8](bytes);
+    put_words_raw(inout r#out, in o);
+    r#out.extend(in fixed_input.declarations.as_slice());
+    put_words_raw(inout r#out, in spans);
+    r#out.extend(in fixed_input.pool.as_slice());
+    put_words_raw(inout r#out, in section);
+    (r#out, MiniInput { row: row, src: src, first: first })
+}
+
+// A byte of `seq` as a word.
+fn u64_of8(in seq: ChunkSeq[u8], i: u64) -> u64 {
+    match seq.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+// The walk's instruction an instruction of a program of its own (`mi`) is,
+// or `NONE_WORD`: the same place in the graph it is made from.
+fn walk_instruction(in p: Program, in mi: MiniInput, x: u64) -> u64 {
+    for q in 0..mi.src.len() {
+        let from = u64_of(in mi.src, q);
+        let base = u64_of(in mi.first, q);
+        if x >= base && x < add(base, graph_instructions(in p, from)) {
+            return add(graph_first(in p, from), wrapping_sub(x, base));
+        }
+    }
+    NONE_WORD
+}
+
+// The nested calls entry of a program of its own (`words`, the entry's
+// words after its header) in the walk's instructions, or empty when a site
+// cannot be named there (a closure's).
+fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, ChunkSeq[u64]) {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut j: u64 = 0;
+    loop {
+        if add(j, NESTED_SITE_WORDS) > words.len() {
+            break;
+        }
+        let x = walk_instruction(in p, in mi, u64_at_slice(in words, j));
+        let target = u64_at_slice(in words, inc(j));
+        let parent = u64_at_slice(in words, add(j, NESTED_SITE_PARENT));
+        let mut new_parent = parent;
+        if parent >= NESTED_PARENT_OWN {
+            let own = walk_instruction(in p, in mi, parent & ~NESTED_PARENT_OWN);
+            if own == NONE_WORD {
+                return (false, r#out);
+            }
+            new_parent = own | NESTED_PARENT_OWN;
+        }
+        if x == NONE_WORD || target >= CLOSURE_TARGET {
+            return (false, r#out);
+        }
+        r#out.push(x);
+        r#out.push(target);
+        r#out.push(u64_at_slice(in words, add(j, NESTED_SITE_BOUND)));
+        r#out.push(new_parent);
+        j = add(j, NESTED_SITE_WORDS);
+    }
+    (true, r#out)
+}
+
+fn u64_at_slice(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
     }
 }
