@@ -143,6 +143,14 @@ const OUTPUT_WRITE_FAILED: u64 = 4;
 // names another. More than 65,536 pages (4 GiB) asks the backend for a
 // wide (64-bit) heap, which the frozen vwasm runner cannot load.
 const DEFAULT_HEAP_PAGES: u64 = 65535;
+// `VESPER_STAGE2_THREADS`: the worker threads a threaded core module runs
+// beside its main thread (Facts::threads of @vesper/wasm-backend). Unset or
+// 0 builds the single-threaded output; any other count builds a core module
+// that imports its shared memory and is run by crates/vesper-stage2-runner,
+// so it is never wrapped as a component.
+const THREADS_ENV: Str = "VESPER_STAGE2_THREADS";
+// The exit code of a `THREADS_ENV` that is not a decimal count.
+const BAD_THREADS: u64 = 13;
 const DECIMAL_BASE: u64 = 10;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
@@ -1852,7 +1860,8 @@ pub fn stage2_compile_dir(
         false,
         in "",
         DEFAULT_HEAP_PAGES,
-        false
+        false,
+        0
     )
 }
 
@@ -1877,6 +1886,26 @@ fn heap_pages_of(in text: Slice[u8]) -> u64 {
         );
     }
     pages
+}
+
+// A decimal worker count, or `None` when `text` has anything but digits.
+// An empty text is 0 workers: the variable is set but off.
+fn threads_of(in text: Slice[u8]) -> Option[u64] {
+    let mut count: u64 = 0;
+    for i in 0..text.len() {
+        let digit = match text.try_get(i) {
+            Option::Some(byte_val) => byte_val,
+            Option::None => 0,
+        };
+        if digit < ASCII_ZERO || digit > ASCII_NINE {
+            return Option::None;
+        }
+        count = wrapping_add(
+            wrapping_mul(count, DECIMAL_BASE),
+            wrapping_sub(widen_u64(digit), widen_u64(ASCII_ZERO))
+        );
+    }
+    Option::Some(count)
 }
 
 /// Stage 2's front end for `entry_name` in the package at `root_dir`, up to
@@ -2174,8 +2203,11 @@ fn stage2_compile_dir_impl(
     want_core: bool,
     in sandbox_wit_path: Str,
     heap_pages: u64,
-    heap_profile: bool
+    heap_profile: bool,
+    threads: u64
 ) -> (u64, u64) eff [Ffi[StdFs]] {
+    // A threaded module imports its memory, which no component wraps.
+    let want_core = want_core || threads != 0;
     if want_core && sandbox_wit_path.len() != 0 {
         write_err_header(
             in out_wasm,
@@ -2210,6 +2242,7 @@ fn stage2_compile_dir_impl(
     let mut facts = empty_facts(entry_sym, heap_pages, 65536, 50000000);
     facts.builtin_region = builtin_region(in low.ast, in low.ctx.names, low.ctx.world.k.region);
     facts.heap_profile = heap_profile;
+    facts.threads = threads;
     facts.calls = call_rows;
     facts.pairs = call_pairs;
     mark_mut_element_views(inout low);
@@ -2535,6 +2568,15 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(value) => value,
         Option::None => String::new(),
     };
+    let threads = match var(in THREADS_ENV) {
+        Option::Some(v) => match threads_of(in v.as_bytes()) {
+            Option::Some(count) => count,
+            Option::None => {
+                return BAD_THREADS;
+            },
+        },
+        Option::None => 0,
+    };
     let (code, val) = if n >= 4 {
         match arg(3) {
             Option::Some(s) =>
@@ -2546,7 +2588,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     want_core,
                     in sandbox_wit_path.as_str(),
                     heap_pages,
-                    heap_profile
+                    heap_profile,
+                    threads
                 ),
             Option::None =>
                 stage2_compile_dir_impl(
@@ -2557,7 +2600,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     want_core,
                     in sandbox_wit_path.as_str(),
                     heap_pages,
-                    heap_profile
+                    heap_profile,
+                    threads
                 ),
         }
     } else {
@@ -2569,7 +2613,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             want_core,
             in sandbox_wit_path.as_str(),
             heap_pages,
-            heap_profile
+            heap_profile,
+            threads
         )
     };
     if code == 0 {

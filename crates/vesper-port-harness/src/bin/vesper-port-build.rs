@@ -31,6 +31,11 @@ const STAGE2_ERROR_SUFFIX: &str = ".err.txt";
 const STAGE2_SIDECARS: &[&str] = &[STAGE2_ERROR_SUFFIX, ".stage", ".syms"];
 // Stage 2's heap size for the program it builds (packages/vesper-stage2).
 const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
+// Stage 2's worker thread count for the program it builds: a threaded core
+// module for crates/vesper-stage2-runner instead of a component (#6984).
+const THREADS_ENV: &str = "VESPER_STAGE2_THREADS";
+// The trailing option of `--stage2-build` that sets `THREADS_ENV`.
+const THREADS_OPTION: &str = "--threads=";
 const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
 // `STAGE2_PRECOMPILE` for the composed port builder: compiled with the
 // memory reservation `stage2::build_precompiled` runs it with.
@@ -197,6 +202,19 @@ fn persist_output(staged: PathBuf, output: &Path) -> Result<(), String> {
 // Bazel's per-file symlinks cannot be followed from a WASI preopen.
 // Materialize precisely the action inputs as regular files in its sandbox.
 fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), String> {
+    // An optional `--threads=N` after everything else asks for a threaded
+    // core module with N workers (`VESPER_STAGE2_THREADS`).
+    let (args, threads) = match args.split_last() {
+        Some((last, rest)) if last.to_str().is_some_and(|l| l.starts_with(THREADS_OPTION)) => {
+            let count = last
+                .to_str()
+                .and_then(|l| l.strip_prefix(THREADS_OPTION))
+                .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or("Stage 2 worker threads must be a decimal number")?;
+            (rest, Some(count.to_string()))
+        }
+        _ => (args, None),
+    };
     // An optional last argument sets the built program's heap pages
     // (`VESPER_STAGE2_HEAP_PAGES`; above 65536 a 64-bit heap, #3008).
     let (wasmtime, compiler, package, output, sources, heap_pages) = match args {
@@ -238,6 +256,9 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
             command
                 .arg("--env")
                 .arg(format!("{HEAP_PAGES_ENV}={pages}"));
+        }
+        if let Some(count) = &threads {
+            command.arg("--env").arg(format!("{THREADS_ENV}={count}"));
         }
         let status = command
             .arg("--dir")

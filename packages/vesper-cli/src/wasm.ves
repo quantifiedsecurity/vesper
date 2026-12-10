@@ -17,8 +17,8 @@ use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_strea
 use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_module};
 use @vesper/wasm-input::{WasmInputStatus, build_options, wasm_input_source};
 use @vesper/wit-component::{wit_component_command};
-use @vesper-std/env::{os, os_linux, os_macos, os_windows};
-use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
+use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
+use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str, write_u64};
 use @vesper-std/fs::{IoError, process_id, replace_compiler_output};
 
 // `@vesper/wit-component` could not wrap the core module and gave no
@@ -26,6 +26,14 @@ use @vesper-std/fs::{IoError, process_id, replace_compiler_output};
 const WASM_WRAP_DECLINED: Str = "wasm32-wasip2: internal: the Vesper component encoder declined this module";
 // The component written when `-o` is not given.
 const DEFAULT_OUTPUT: Str = "a.wasm";
+// `VESPER_WASM_THREADS=N` builds a threaded core module with `N` workers beside
+// the main thread (@vesper/wasm-backend threads.ves) instead of a component:
+// it imports its shared memory, so no component wraps it, and
+// crates/vesper-stage2-runner runs it. Unset, empty or 0 builds the component.
+const THREADS_VARIABLE: Str = "VESPER_WASM_THREADS";
+const THREADS_NOT_A_COUNT: Str = "VESPER_WASM_THREADS must be a count of worker threads";
+const THREADED_BUILT: Str = " (wasm32-wasip2 threaded core module)\n";
+const COMPONENT_BUILT: Str = " (wasm32-wasip2 component)\n";
 // The `/` of a Unix path.
 const SLASH: u8 = 47;
 
@@ -181,13 +189,29 @@ pub fn build_wasm(
         Option::Some(a) => a,
         Option::None => return Option::None,
     };
+    let mut options = build_options(o.optimize);
+    match var_bytes(in THREADS_VARIABLE) {
+        Option::Some(named) => {
+            if named.len() != 0 {
+                match parse_u64(in named.as_slice()) {
+                    Result::Ok(workers) => {
+                        options.threads = workers;
+                    },
+                    Result::Err(_) => {
+                        return Option::Some(error(in THREADS_NOT_A_COUNT.as_bytes()));
+                    },
+                }
+            }
+        },
+        Option::None => {},
+    }
     let mut input = ChunkSeq::new[u8]();
     let mut code: u64 = 0;
     let status = wasm_input_source(
         in text.as_str(),
         in ast,
         in entry.as_str(),
-        in build_options(o.optimize),
+        in options,
         inout input,
         inout code
     );
@@ -237,24 +261,29 @@ pub fn build_wasm(
         },
     }
     let mut component: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut diagnostic = ChunkSeq::new[u8]();
-    let wrapped = wit_component_command(
-        in wit.as_slice(),
-        in core.as_slice(),
-        inout component,
-        inout diagnostic,
-        !o.optimize
-    );
-    if wrapped != 0 {
-        if diagnostic.len() != 0 {
-            let message = fmt{
-                new;
-                write_str(in "wasm32-wasip2: encoding: "),
-                write_bytes(in diagnostic.as_slice())
-            };
-            return Option::Some(error(in message.as_slice()));
+    let threaded = options.threads != 0;
+    if threaded {
+        component.extend(in core.as_slice());
+    } else {
+        let mut diagnostic = ChunkSeq::new[u8]();
+        let wrapped = wit_component_command(
+            in wit.as_slice(),
+            in core.as_slice(),
+            inout component,
+            inout diagnostic,
+            !o.optimize
+        );
+        if wrapped != 0 {
+            if diagnostic.len() != 0 {
+                let message = fmt{
+                    new;
+                    write_str(in "wasm32-wasip2: encoding: "),
+                    write_bytes(in diagnostic.as_slice())
+                };
+                return Option::Some(error(in message.as_slice()));
+            }
+            return Option::Some(error(in WASM_WRAP_DECLINED.as_bytes()));
         }
-        return Option::Some(error(in WASM_WRAP_DECLINED.as_bytes()));
     }
     let mut path = value(in o, slot_output());
     if !has(in o, slot_output()) {
@@ -313,7 +342,13 @@ pub fn build_wasm(
         new;
         write_str(in "built "),
         write_bytes(in path.as_slice()),
-        write_str(in " (wasm32-wasip2 component)\n")
+        write_str(
+            in if threaded {
+                THREADED_BUILT
+            } else {
+                COMPONENT_BUILT
+            }
+        )
     };
     print(stdout_stream(), in line.as_slice());
     Option::Some(0)

@@ -2466,3 +2466,25 @@ fn threaded_parallel_for_runs_like_the_evaluator() {
         assert_eq!(workers as u64, WORKERS, "run {run}: one pool, started once");
     }
 }
+
+/// Static data in a threaded module: its start function copies the passive
+/// segments in, so the function section has to declare it (the port builder,
+/// which has data, was refused by validation before).
+const THREADED_DATA_SOURCE: &str = r#"
+fn main() -> u64 {
+    let text = "static data in a threaded module";
+    text.len()
+}
+"#;
+
+#[test]
+fn threaded_modules_with_static_data_validate_and_run() {
+    let core = threaded_core(THREADED_DATA_SOURCE, 2);
+    let (got, workers) = run_threaded(&core);
+    assert_eq!(
+        got,
+        evaluator_number(THREADED_DATA_SOURCE),
+        "wasm vs evaluator"
+    );
+    assert_eq!(workers, 0, "no parallel_for, so no thread starts");
+}

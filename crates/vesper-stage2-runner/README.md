@@ -90,3 +90,20 @@ and `VESPER_WASMTIME`; skipped otherwise).
 Epoch interruption (needed so a trap in one thread stops the others) costs
 about 20% of single-threaded speed, so the engine enables it only for modules
 that import `wasi.thread-spawn`.
+
+## Building a module that uses the threads
+
+A program asks for the threaded output at build time (#6984):
+
+- Stage 2: `VESPER_STAGE2_THREADS=N` writes a core module with `N` workers
+  beside the main thread (`Facts::threads` of `@vesper/wasm-backend`). It
+  imports its shared memory, so no component wraps it: the output is the
+  bare core module, as with `VESPER_STAGE2_CORE`. The memory is 32-bit, so the
+  heap stays at most 65536 pages (Stage 2's default).
+- The Rust-free `vesper build --target wasm32-wasip2`: `VESPER_WASM_THREADS=N`
+  writes the same core module to `-o`.
+- Bazel: `stage2_port_builder(threads = N)` builds the Stage 2 output with no
+  Cranelift component composed in (`//:port_builder_threaded`).
+
+The runner serves such a module's imports itself; pass `--max-threads` at
+least `N`. A program with no `parallel_for` starts no worker.

@@ -19,6 +19,11 @@ The native port tool copies the declared package inputs inside each action's
 sandbox for the WASI preopen. Wasmtime cannot follow Bazel's per-file sandbox
 symlinks out of that preopen. The harness and vesper_port.bzl run the result
 (`--config=stage2-ports`).
+
+With `threads` set the rule builds a threaded core module instead (#6984): Stage 2
+writes the module with a shared memory import and the worker pool
+(`VESPER_STAGE2_THREADS`), and crates/vesper-stage2-runner runs it, serving the
+Cranelift imports natively, so step 4 (the composition) is skipped.
 """
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
@@ -67,7 +72,7 @@ def _wide_program_resources(_os_name, _input_count):
 
 Stage2CompilerInfo = provider(fields = {"precompiled": "The Stage 2 compiler precompiled for the execution platform."})
 
-def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0, resource_set = None):
+def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0, resource_set = None, threads = 0):
     files = [
         f
         for f in package.files.to_list()
@@ -87,6 +92,10 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
     args.add(manifest)
     if heap_pages:
         args.add(str(heap_pages))
+    if threads:
+        # The port tool reads it after the heap pages, which it leaves out of
+        # a build with the default heap.
+        args.add("--threads=%d" % threads)
     ctx.actions.run(
         executable = ctx.executable._port_tool,
         tools = [ctx.executable._wasmtime],
@@ -156,8 +165,32 @@ stage2_bootstrap = rule(
     },
 )
 
+def _stage2_threaded_builder(ctx):
+    # A threaded builder is the core module Stage 2 writes: it imports its
+    # shared memory and `vesper:cranelift/vcl`, which crates/vesper-stage2-runner
+    # runs and serves natively, so nothing plugs the Cranelift component in.
+    package = ctx.attr.package[VesperPackageInfo]
+    if ctx.attr.heap_pages > STAGE2_DEFAULT_HEAP_PAGES:
+        fail("a threaded builder has a 32-bit shared memory: heap_pages is at most %d" % STAGE2_DEFAULT_HEAP_PAGES)
+    path = _package_path(package)
+    _stage2_run(
+        ctx,
+        ctx.attr.compiler[Stage2CompilerInfo].precompiled,
+        package,
+        ctx.outputs.out,
+        "Stage2ThreadedBuilder",
+        "Building %s with Stage 2, threaded (%d workers)" % (path, ctx.attr.threads),
+        precompiled = True,
+        heap_pages = ctx.attr.heap_pages,
+        resource_set = _narrow_program_resources,
+        threads = ctx.attr.threads,
+    )
+    return [DefaultInfo(files = depset([ctx.outputs.out]))]
+
 def _stage2_port_builder_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
+    if ctx.attr.threads:
+        return _stage2_threaded_builder(ctx)
     core = ctx.actions.declare_file(ctx.label.name + "_core.wasm")
     path = _package_path(package)
     compiler = ctx.attr.compiler[Stage2CompilerInfo].precompiled
@@ -205,13 +238,20 @@ stage2_port_builder = rule(
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "cranelift": attr.label(
             allow_files = True,
-            mandatory = True,
-            doc = "//crates/vesper-cranelift-component:component.",
+            doc = "//crates/vesper-cranelift-component:component; required unless `threads` is set.",
         ),
         "heap_pages": attr.int(
             default = 0,
             doc = "Wasm pages for the built component's heap (VESPER_STAGE2_HEAP_PAGES); " +
                   "more than 65536 gives it a 64-bit heap (#3008). 0 keeps Stage 2's default.",
+        ),
+        "threads": attr.int(
+            default = 0,
+            doc = "Worker threads beside the main one: builds a threaded core module " +
+                  "(VESPER_STAGE2_THREADS) for crates/vesper-stage2-runner instead of a " +
+                  "component composed with the Cranelift component, so `out` is that " +
+                  "module and `precompiled` is unused. Its memory is a 32-bit shared one: " +
+                  "heap_pages stays at most 65536 (#6984). 0 builds the component.",
         ),
         "out": attr.output(mandatory = True, doc = "The composed component (`//:vesper-port-builder.wasm`)."),
         "precompiled": attr.output(doc = "The composed component precompiled for the execution platform."),

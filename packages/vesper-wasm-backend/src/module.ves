@@ -451,10 +451,31 @@ impl Builder {
     pub fn set_threads(inout self, workers: u64) {
         self.workers = workers;
         self.data_start = THREADED_DATA_START;
+        // The start function `finish` adds is a `() -> ()` that no other
+        // function need share, so the type has to exist before `finish`.
+        let none = ChunkSeq::new[ValTy]();
+        let _ = self.func_type(in none, in none);
     }
 
     pub fn is_threaded(in self) -> bool {
         self.workers != 0
+    }
+
+    // Whether `finish` adds the start function that copies the passive data
+    // in (a threaded module with static data).
+    fn has_start(in self) -> bool {
+        self.is_threaded() && self.data.len() != 0
+    }
+
+    // The type of the start function: the first `() -> ()`.
+    fn unit_func_type(in self) -> u32 {
+        for i in 0..self.types.len() {
+            let def = self.type_def(i);
+            if def.kind == TD_FUNC && def.pn == 0 && def.result_count == 0 {
+                return wrapping_u32(i);
+            }
+        }
+        0
     }
 
     // The address of the first worker slab.
@@ -694,9 +715,20 @@ impl Builder {
             section(inout r#out, S_IMPORT, in body);
         }
         body.clear();
-        uleb(inout body, self.funcs.len());
+        let starts = self.has_start();
+        uleb(
+            inout body,
+            if starts {
+                wrapping_add(self.funcs.len(), 1)
+            } else {
+                self.funcs.len()
+            }
+        );
         for i in 0..self.funcs.len() {
             uleb(inout body, widen_u64(self.func_row(i).ty));
+        }
+        if starts {
+            uleb(inout body, widen_u64(self.unit_func_type()));
         }
         section(inout r#out, S_FUNCTION, in body);
         body.clear();
@@ -824,7 +856,6 @@ impl Builder {
         // A threaded module claims its data once: every thread's instance
         // runs the start function, whose first caller copies the passive
         // data segments in and the others wait for it.
-        let starts = self.is_threaded() && self.data.len() != 0;
         if starts {
             body.clear();
             uleb(inout body, wrapping_add(self.imports.len(), self.funcs.len()));
