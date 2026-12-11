@@ -3,6 +3,7 @@
 // `@vesper/check-names-packages::assembly_begin`.
 
 use @vesper/ast::lower::{lower_source};
+use @vesper/check-collect::floats::{float_defined_mask, float_source_masks, float_uses_mask};
 use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
@@ -288,6 +289,18 @@ struct DepSpec {
 const OBJECT_LIST_END: u8 = 93;
 const OBJECT_COMMENT: u8 = 35;
 const QUOTE_BYTE: u8 = 34;
+// The bytes and the length of the `_f32` / `_f64` suffix of a transcendental
+// function's name.
+const UNDERSCORE_BYTE: u8 = 95;
+const LOWER_F_BYTE: u8 = 102;
+const DIGIT_TWO_BYTE: u8 = 50;
+const DIGIT_THREE_BYTE: u8 = 51;
+const DIGIT_FOUR_BYTE: u8 = 52;
+const DIGIT_SIX_BYTE: u8 = 54;
+// Byte offsets within a `_f32` / `_f64` suffix: the `f`, then the two digits.
+const FLOAT_SUFFIX_F: u64 = 1;
+const FLOAT_SUFFIX_TENS: u64 = 2;
+const FLOAT_SUFFIX_ONES: u64 = 3;
 // A TOML literal string's quote (`'`), which has no escapes.
 const LITERAL_QUOTE_BYTE: u8 = 39;
 
@@ -2526,6 +2539,64 @@ fn needs_string_prelude(in src: Slice[u8]) -> bool {
     false
 }
 
+// Whether `source` spells `_f32` or `_f64`, as every transcendental function
+// does (`exp_f64`, `cos_f32`).
+fn spells_float_kind(in source: Slice[u8]) -> bool {
+    let n = source.len();
+    for at in 0..n {
+        if wrapping_add(at, FLOAT_SUFFIX_ONES) >= n
+            || byte_at(in source, at) != UNDERSCORE_BYTE
+            || byte_at(in source, wrapping_add(at, FLOAT_SUFFIX_F)) != LOWER_F_BYTE
+        {
+            continue;
+        }
+        let tens = byte_at(in source, wrapping_add(at, FLOAT_SUFFIX_TENS));
+        let ones = byte_at(in source, wrapping_add(at, FLOAT_SUFFIX_ONES));
+        if (tens == DIGIT_THREE_BYTE && ones == DIGIT_TWO_BYTE)
+            || (tens == DIGIT_SIX_BYTE && ones == DIGIT_FOUR_BYTE)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The transcendental functions `source` names, and those it defines (bit `k`
+// for function `k` of @vesper/check-collect `float_source_masks`).
+fn scan_floats(in source: Slice[u8]) -> (u64, u64) {
+    if !spells_float_kind(in source) {
+        return (0, 0);
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(text) => text,
+        Option::None => return (0, 0),
+    };
+    let ast = lower_source(in text.as_str()).ast;
+    let uses = uses_of(in ast);
+    (float_uses_mask(in uses), float_defined_mask(in ast))
+}
+
+// The float prelude (`vesper.float.ieee754/1`, the Rust checker's
+// src/float_math.rs `prelude`): the transcendental functions the modules
+// name and none defines, with their helpers.
+fn append_float_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8]) {
+    let mut used: u64 = 0;
+    let mut defined: u64 = 0;
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            let mark = stage2_heap_mark();
+            let (names, defines) = scan_floats(in module.text.as_slice());
+            stage2_heap_reset(mark);
+            used = used | names;
+            defined = defined | defines;
+        }
+    }
+    if used != 0 {
+        let source = float_source_masks(used, defined);
+        r#out.extend(in source.as_bytes());
+    }
+}
+
 // The string prelude (@vesper/preludes `strings_source`, the Rust
 // checker's src/strings.rs `PRELUDE`), when a module needs it.
 fn append_string_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8]) {
@@ -3623,9 +3694,10 @@ fn encode_graph(
         add_derived_conformances(inout files, inout mods, inout base_off);
     }
     // The Rust checker's order (src/check.rs `World::collect`): the width
-    // intrinsics, the string prelude, the atomic prelude, then the option
+    // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
     // methods.
     append_extra_intrinsics(in mods, inout sp_src);
+    append_float_prelude(in mods, inout sp_src);
     append_string_prelude(in mods, inout sp_src);
     append_atomics_prelude(in mods, inout sp_src);
     if workers {

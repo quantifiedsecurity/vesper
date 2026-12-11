@@ -5,8 +5,8 @@
 
 use @vesper/ast::{Ast, FnNode, ItemNode, none};
 use @vesper-std/arena::{idx_from_raw};
-use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
-use self::prelude::{Uses, sorted_symbols};
+use @vesper-std/intern::{symbol_from_id};
+use self::prelude::{Uses};
 use self::codes::{I_FN};
 
 // The sources by index, in `ALL_SOURCES` order: exp, ln, sin, cos of f64
@@ -158,39 +158,96 @@ fn has(in s: ChunkSeq[u8], k: u8) -> bool {
     false
 }
 
-// The float prelude's source for a module with uses `u`: the closure of
-// each transcendental it names and does not define, in name order, less
-// the functions it defines, one per line.
-pub fn float_source(in u: Uses, in module: Ast) -> String {
-    let mut defined = interner_new();
+const NAME_POS_COS_F32: u8 = 0;
+const NAME_POS_COS_F64: u8 = 1;
+const NAME_POS_EXP_F32: u8 = 2;
+const NAME_POS_EXP_F64: u8 = 3;
+const NAME_POS_LN_F32: u8 = 4;
+const NAME_POS_LN_F64: u8 = 5;
+const NAME_POS_SIN_F32: u8 = 6;
+const NAME_POS_SIN_F64: u8 = 7;
+
+// The transcendental functions in the order of their names (the order of the
+// `BTreeSet` of names `float_math::prelude` walks): the position of the
+// function `n`th by name.
+fn name_order(n: u8) -> u8 {
+    if n == NAME_POS_COS_F32 {
+        TS_COS_F32
+    } else if n == NAME_POS_COS_F64 {
+        TS_COS_F64
+    } else if n == NAME_POS_EXP_F32 {
+        TS_EXP_F32
+    } else if n == NAME_POS_EXP_F64 {
+        TS_EXP_F64
+    } else if n == NAME_POS_LN_F32 {
+        TS_LN_F32
+    } else if n == NAME_POS_LN_F64 {
+        TS_LN_F64
+    } else if n == NAME_POS_SIN_F32 {
+        TS_SIN_F32
+    } else if n == NAME_POS_SIN_F64 {
+        TS_SIN_F64
+    } else {
+        NO_SOURCE
+    }
+}
+// The sources `float_uses_mask` reports: the helpers are never named directly.
+const TRANSCENDENTAL_COUNT: u64 = 8;
+
+fn kind_bit(k: u8) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(widen_u64(k)))
+}
+
+// Bit `k` set: the transcendental function `k` (`TS_*`) is named in `u`.
+pub fn float_uses_mask(in u: Uses) -> u64 {
+    let mut mask: u64 = 0;
+    for id in 0..u.names.len() {
+        let mut t = String::new();
+        let ok = u.names.resolve_into(symbol_from_id(wrapping_u32(id)), inout t);
+        let k = source_of(in t.as_str());
+        if widen_u64(k) < TRANSCENDENTAL_COUNT {
+            mask = mask | kind_bit(k);
+        }
+    }
+    mask
+}
+
+// Bit `k` set: `module` defines a function spelled like source `k`.
+pub fn float_defined_mask(in module: Ast) -> u64 {
+    let mut mask: u64 = 0;
     for i in 0..module.m_items.len() {
         let it = match module.m_items.try_get(i) {
             Option::Some(v) => f_item(in module, v),
             Option::None => ItemNode { kind: 0, node: none() },
         };
-        if it.kind == I_FN {
-            let mut t = String::new();
-            let ok = module
-                .names
-                .resolve_into(symbol_from_id(f_fn_name(in module, it.node)), inout t);
-            let s = defined.intern(in t.as_str());
+        if it.kind != I_FN {
+            continue;
+        }
+        let mut t = String::new();
+        let ok = module.names.resolve_into(symbol_from_id(f_fn_name(in module, it.node)), inout t);
+        let k = source_of(in t.as_str());
+        if k != NO_SOURCE {
+            mask = mask | kind_bit(k);
         }
     }
+    mask
+}
+
+// The float prelude's source for the transcendental functions `used` names
+// (bit `k` of `used` for source `k`) less those `defined` already holds: the
+// closure of each, in name order, one function per line.
+pub fn float_source_masks(used: u64, defined: u64) -> String {
     let mut names = ChunkSeq::new[u8]();
-    let order = sorted_symbols(in u.names);
-    for i in 0..order.len() {
-        let id = order.try_get(i).unwrap_or(0);
-        let mut t = String::new();
-        let ok = u.names.resolve_into(symbol_from_id(id), inout t);
-        let k = source_of(in t.as_str());
-        if k >= TS_KERNEL_SIN_F64 || is_defined(in defined, source_name(k)) {
+    for n in 0..TRANSCENDENTAL_COUNT {
+        let k = name_order(wrapping_u8(n));
+        if (used & kind_bit(k)) == 0 || (defined & kind_bit(k)) != 0 {
             continue;
         }
         let mut c = ChunkSeq::new[u8]();
         closure(k, inout c);
         for j in 0..c.len() {
             let f = c.try_get(j).unwrap_or(NO_SOURCE);
-            if !is_defined(in defined, source_name(f)) && !has(in names, f) {
+            if (defined & kind_bit(f)) == 0 && !has(in names, f) {
                 names.push(f);
             }
         }
@@ -204,9 +261,9 @@ pub fn float_source(in u: Uses, in module: Ast) -> String {
     r#out
 }
 
-fn is_defined(in d: Interner, in name: Str) -> bool {
-    match d.lookup(in name) {
-        Option::Some(s) => true,
-        Option::None => false,
-    }
+// The float prelude's source for a module with uses `u`: the closure of
+// each transcendental it names and does not define, in name order, less
+// the functions it defines, one per line.
+pub fn float_source(in u: Uses, in module: Ast) -> String {
+    float_source_masks(float_uses_mask(in u), float_defined_mask(in module))
 }
