@@ -16,18 +16,21 @@ const CONST_TIME_EFFECT: Str = "ConstTime";
 const REALTIME_EFFECT: Str = "Realtime";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
-const ISA_EFFECT: Str = "Isa";
+pub const ISA_EFFECT: Str = "Isa";
 
 // `vector::Profile::from_name`: the one argument of a valid `Isa[P]` entry.
 // The call kind of `Ex`, and the dispatch intrinsic whose type argument is a
 // profile.
 const EX_CALL: u8 = 9;
+// The handler kind of `Ex`: `handle Isa[P]` is rejected (E0701) before its
+// profile is read as a type.
+const EX_HANDLE: u8 = 22;
 const ISA_SUPPORTED: Str = "Isa::supported";
-const PROFILE_BASELINE128: Str = "Baseline128";
-const PROFILE_AVX2: Str = "Avx2";
-const PROFILE_AVX512: Str = "Avx512";
-const PROFILE_SVE2: Str = "Sve2";
-const PROFILE_RVV1: Str = "Rvv1";
+pub const PROFILE_BASELINE128: Str = "Baseline128";
+pub const PROFILE_AVX2: Str = "Avx2";
+pub const PROFILE_AVX512: Str = "Avx512";
+pub const PROFILE_SVE2: Str = "Sve2";
+pub const PROFILE_RVV1: Str = "Rvv1";
 
 fn generic_at(in ck: Ck, i: u64) -> Generic {
     match ck.generics.try_get(i) {
@@ -149,7 +152,7 @@ fn function_checked(in ck: Ck, sig_index: u32) -> bool {
 
 // Whether a function's (or closure's or operation's) declared row may be
 // one `valid_effects` rejects.
-fn sig_rows(inout ck: Ck, unknown_ok: bool) -> bool {
+fn sig_rows(inout ck: Ck, unknown_ok: bool, isa_ok: bool) -> bool {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
         let checked = function_checked(in ck, wrapping_u32(f));
@@ -182,6 +185,10 @@ fn sig_rows(inout ck: Ck, unknown_ok: bool) -> bool {
             }
             // The declaration rows hold an unknown effect's E0400.
             if unknown_ok && unknown_effect(inout ck, inst.name) {
+                continue;
+            }
+            // The declaration rows hold an invalid `Isa` entry's E1404.
+            if isa_ok && names_text(inout ck, inst.name, ISA_EFFECT) {
                 continue;
             }
             if maybe_invalid_instance(inout ck, inst.name, in args, checked) {
@@ -275,6 +282,9 @@ pub fn isa_profile_nodes(inout ck: Ck, input_types: u64) -> ChunkSeq[u32] {
     // `Isa::supported[P]`: core typing checks its profile (E1404).
     for e in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(e));
+        if ex.kind == EX_HANDLE && ex.m == 1 && names_text(inout ck, ex.y, ISA_EFFECT) {
+            r#out.push(u32_at(in ck.targs, widen_u64(ex.b)));
+        }
         if ex.kind != EX_CALL || ex.m != 1 {
             continue;
         }
@@ -287,11 +297,9 @@ pub fn isa_profile_nodes(inout ck: Ck, input_types: u64) -> ChunkSeq[u32] {
         let sig = ck.fsig(wrapping_u32(f));
         for i in 0..widen_u64(sig.inst_count) {
             let inst = inst_at(in ck, wrapping_add(widen_u64(sig.inst_start), i));
-            if inst.arg_count == 1 && names_text(inout ck, inst.name, ISA_EFFECT) {
-                r#out.push(u32_at(in ck.inst_args, widen_u64(inst.arg_start)));
-            }
-            // An unknown effect's arguments are never read as types.
-            if unknown_effect(inout ck, inst.name) {
+            // An unknown effect's arguments, and every argument of an `Isa` entry,
+            // are never read as types.
+            if unknown_effect(inout ck, inst.name) || names_text(inout ck, inst.name, ISA_EFFECT) {
                 for j in 0..widen_u64(inst.arg_count) {
                     r#out.push(u32_at(in ck.inst_args, wrapping_add(widen_u64(inst.arg_start), j)));
                 }
@@ -306,8 +314,10 @@ pub fn isa_profile_nodes(inout ck: Ck, input_types: u64) -> ChunkSeq[u32] {
         let row = ck.ctx.types.row(node.r2);
         for i in 0..widen_u64(row.n) {
             let eff = ck.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i));
-            if eff.n == 1 && names_text(inout ck, eff.name, ISA_EFFECT) {
-                r#out.push(u32_at(in ck.ctx.types.items, widen_u64(eff.a)));
+            if names_text(inout ck, eff.name, ISA_EFFECT) {
+                for j in 0..widen_u64(eff.n) {
+                    r#out.push(u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(eff.a), j)));
+                }
             }
         }
     }
@@ -315,8 +325,8 @@ pub fn isa_profile_nodes(inout ck: Ck, input_types: u64) -> ChunkSeq[u32] {
 }
 
 // Whether a declared row of the checked world may be invalid.
-pub fn maybe_invalid_rows(inout ck: Ck, input_types: u64, unknown_ok: bool) -> bool {
-    sig_rows(inout ck, unknown_ok) || type_rows(inout ck, input_types)
+pub fn maybe_invalid_rows(inout ck: Ck, input_types: u64, unknown_ok: bool, isa_ok: bool) -> bool {
+    sig_rows(inout ck, unknown_ok, isa_ok) || type_rows(inout ck, input_types)
 }
 
 fn byte_of(in s: Slice[u8], i: u64) -> u8 {
@@ -324,4 +334,42 @@ fn byte_of(in s: Slice[u8], i: u64) -> u8 {
         Option::Some(c) => c,
         Option::None => 0,
     }
+}
+
+// How many `Isa[P]` entries of the declared rows and `Isa::supported[P]`
+// calls have the bare type name `name` as their profile: sites that never
+// read it as a type.
+pub fn isa_profile_uses(inout ck: Ck, name: u32) -> u64 {
+    let mut uses: u64 = 0;
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(e));
+        if ex.kind != EX_CALL || ex.m != 1 {
+            continue;
+        }
+        let callee = ck.ex(ex.x);
+        if fn_index(in ck, callee.x) == NONE32 && is_qualified(in ck, callee.x, ISA_SUPPORTED) {
+            let node = ck.ctx.types.node(u32_at(in ck.targs, widen_u64(ex.b)));
+            if node.kind == TyKind::Named && node.n == 0 && node.name == name {
+                uses = wrapping_add(uses, 1);
+            }
+        }
+    }
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        for i in 0..widen_u64(sig.inst_count) {
+            let inst = inst_at(in ck, wrapping_add(widen_u64(sig.inst_start), i));
+            if !names_text(inout ck, inst.name, ISA_EFFECT) {
+                continue;
+            }
+            for j in 0..widen_u64(inst.arg_count) {
+                let node = ck.ctx
+                    .types
+                    .node(u32_at(in ck.inst_args, wrapping_add(widen_u64(inst.arg_start), j)));
+                if node.kind == TyKind::Named && node.n == 0 && node.name == name {
+                    uses = wrapping_add(uses, 1);
+                }
+            }
+        }
+    }
+    uses
 }

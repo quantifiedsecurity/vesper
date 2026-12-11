@@ -8,9 +8,10 @@ use @vesper/check-data::util::{add, u32_at, u8_at, w};
 use @vesper/check-data::types::{default_type, TyKind};
 use @vesper/check-data::world::{vector_words};
 use self::exprs::{
-    Arg, Ck, Ex, actual_arg, expect_type, expr, expr_expected, is_named, named, note, record
+    Arg, Ck, Ex, ISA_EFFECT, actual_arg, expect_type, expr, expr_expected, is_named, named, note,
+    record
 };
-use self::report::{error};
+use self::report::{error, fail};
 use self::methods::{is_seq_or_slice, peek_type, view_base};
 use self::opfacts::{mark_partial};
 
@@ -295,6 +296,12 @@ pub fn is_vector_intrinsic(in ck: Ck, name: u32) -> bool {
     family != F_NONE && family != F_UNKNOWN
 }
 
+// Whether `name` is `Vec::store` or `Vec::store_masked`.
+pub fn is_vector_store(in ck: Ck, name: u32) -> bool {
+    let family = lookup_intrinsic(in ck, name).family;
+    family == F_STORE || family == F_STORE_MASKED
+}
+
 fn takes_shape_arguments(family: u8) -> bool {
     family == F_SPLAT
         || family == F_FROM
@@ -359,34 +366,99 @@ fn conv_target(in ck: Ck, op: u8, elem: u32) -> u32 {
     }
 }
 
-// `Intrinsic::lane_error`: whether the intrinsic is undefined for `elem`.
-fn lane_error(in ck: Ck, it: Intr, elem: u32) -> bool {
+// Why `Intrinsic::lane_error` refuses an element, by message.
+const LANE_OK: u8 = 0;
+const LANE_MUL_U8: u8 = 1;
+const LANE_DIV: u8 = 2;
+const LANE_FLOAT_ONLY: u8 = 3;
+const LANE_TO_BITS: u8 = 4;
+const LANE_FROM_BITS: u8 = 5;
+const LANE_WIDEN: u8 = 6;
+const LANE_NARROW: u8 = 7;
+const LANE_SATURATING: u8 = 8;
+const LANE_BITWISE: u8 = 9;
+const LANE_STRING_LOAD: u8 = 10;
+
+// `Intrinsic::lane_error`: why the intrinsic is undefined for `elem`, or
+// LANE_OK.
+fn lane_error(in ck: Ck, it: Intr, elem: u32) -> u8 {
     let known = ck.ctx.world.k;
     let float = is_float_elem(in ck, elem);
     let f = it.family;
     if f == F_BINARY && it.op == OP_MUL && elem == known.u8_ {
-        return true;
+        return LANE_MUL_U8;
     }
     if f == F_BINARY && it.op == OP_DIV && !float {
-        return true;
+        return LANE_DIV;
     }
     if (f == F_UNARY || f == F_MUL_ADD) && !float {
-        return true;
+        return LANE_FLOAT_ONLY;
     }
     if f == F_CONVERT && !conv_accepts(in ck, it.op, elem) {
-        return true;
+        return if it.op == OP_TO_BITS {
+            LANE_TO_BITS
+        } else if it.op == OP_FROM_BITS {
+            LANE_FROM_BITS
+        } else if it.op == OP_WIDEN {
+            LANE_WIDEN
+        } else {
+            LANE_NARROW
+        };
     }
     if f == F_BINARY && it.op == OP_SATURATING && elem != known.u8_ {
-        return true;
+        return LANE_SATURATING;
     }
     let bitwise = (f == F_BINARY && it.op == OP_BITWISE)
         || f == F_NOT
         || f == F_SHIFT
         || (f == F_REDUCE && it.op == OP_BITWISE);
     if bitwise && float {
-        return true;
+        return LANE_BITWISE;
     }
-    (f == F_LOAD_MASKED || f == F_IN_BOUNDS) && elem != known.u8_
+    if (f == F_LOAD_MASKED || f == F_IN_BOUNDS) && elem != known.u8_ {
+        return LANE_STRING_LOAD;
+    }
+    LANE_OK
+}
+
+// The E1402 row of a `lane_error` reason, with Rust's message.
+fn lane_row(inout ck: Ck, reason: u8, ex: Ex) {
+    if reason == LANE_MUL_U8 {
+        error(inout ck, "E1402 Vec::mul is not defined for u8 lanes", ex.start, ex.end);
+    } else if reason == LANE_DIV {
+        error(inout ck, "E1402 Vec::div is defined for f32 and f64 lanes only", ex.start, ex.end);
+    } else if reason == LANE_FLOAT_ONLY {
+        error(
+            inout ck,
+            "E1402 Vec::sqrt, Vec::abs, Vec::neg and Vec::mul_add are defined for f32 and f64 lanes only",
+            ex.start,
+            ex.end
+        );
+    } else if reason == LANE_TO_BITS {
+        error(inout ck, "E1402 Vec::to_bits takes f32 or f64 lanes", ex.start, ex.end);
+    } else if reason == LANE_FROM_BITS {
+        error(inout ck, "E1402 Vec::from_bits takes u32 or u64 lanes", ex.start, ex.end);
+    } else if reason == LANE_WIDEN {
+        error(inout ck, "E1402 Vec::widen_f64 takes f32 lanes", ex.start, ex.end);
+    } else if reason == LANE_NARROW {
+        error(inout ck, "E1402 Vec::nearest_f32 takes f64 lanes", ex.start, ex.end);
+    } else if reason == LANE_SATURATING {
+        error(
+            inout ck,
+            "E1402 saturating lane arithmetic is defined for u8 lanes only",
+            ex.start,
+            ex.end
+        );
+    } else if reason == LANE_BITWISE {
+        error(
+            inout ck,
+            "E1402 bitwise lane operations are not defined for float lanes",
+            ex.start,
+            ex.end
+        );
+    } else {
+        error(inout ck, "E1402 string loads produce u8 lanes", ex.start, ex.end);
+    }
 }
 
 // `Shape::new`.
@@ -491,12 +563,59 @@ fn put_decimal(inout r#out: ChunkSeq[u8], value: u64) {
 }
 
 // `Checker::arity`.
-fn arity(inout ck: Ck, ex: Ex, n: u64) -> bool {
+fn arity(inout ck: Ck, ex: Ex, name: u32, n: u64) -> bool {
     if w(ex.n) == n {
         return true;
     }
-    error(inout ck, "E0207", ex.start, ex.end);
+    fail(
+        inout ck,
+        "E0207 '$n' expects $d arguments, found $d",
+        w(name),
+        n,
+        w(ex.n),
+        ex.start,
+        ex.end
+    );
     false
+}
+
+// E1401 for explicit type arguments that spell no shape: `spelled` is
+// whether they have the `[T, N]` form (`explicit_shape`).
+fn shape_row(inout ck: Ck, ex: Ex, name: u32, spelled: bool) {
+    if spelled {
+        fail(
+            inout ck,
+            "E1401 [$t, $t] is not a 128-, 256- or 512-bit shape of u8, u32, u64, i64, f32 or f64 lanes",
+            w(u32_at(in ck.targs, w(ex.b))),
+            w(u32_at(in ck.targs, add(w(ex.b), 1))),
+            0,
+            ex.start,
+            ex.end
+        );
+    } else {
+        fail(
+            inout ck,
+            "E1401 '$n' takes a [T, N] lane type and count",
+            w(name),
+            0,
+            0,
+            ex.start,
+            ex.end
+        );
+    }
+}
+
+// E1401 for a call whose shape no explicit argument or expectation gives.
+fn cannot_infer(inout ck: Ck, ex: Ex, name: u32) {
+    fail(
+        inout ck,
+        "E1401 cannot infer the shape of '$n'; write $n[T, N](...)",
+        w(name),
+        w(name),
+        0,
+        ex.start,
+        ex.end
+    );
 }
 
 // `Checker::vector_fallback`: every argument checked with no goal.
@@ -517,6 +636,59 @@ fn is_profile(in ck: Ck, sym: u32) -> bool {
         || sym == ck.ctx.names.lookup(in PROFILE_RVV1.as_bytes())
 }
 
+// E1402 for an operand that is not a literal lane index below `lanes`.
+fn lane_index_row(inout ck: Ck, name: u32, lanes: u64, arg_ex: Ex) {
+    if arg_ex.kind != E_INT {
+        fail(
+            inout ck,
+            "E1402 '$n' takes literal lane indices",
+            w(name),
+            0,
+            0,
+            arg_ex.start,
+            arg_ex.end
+        );
+    } else if arg_ex.hi != 0 {
+        // A literal past 64 bits prints in decimal as Rust's i128.
+        error(inout ck, "E1402", arg_ex.start, arg_ex.end);
+    } else if arg_ex.neg {
+        fail(
+            inout ck,
+            "E1402 lane index -$d is out of range for $d lanes",
+            arg_ex.mag,
+            lanes,
+            0,
+            arg_ex.start,
+            arg_ex.end
+        );
+    } else {
+        fail(
+            inout ck,
+            "E1402 lane index $d is out of range for $d lanes",
+            arg_ex.mag,
+            lanes,
+            0,
+            arg_ex.start,
+            arg_ex.end
+        );
+    }
+}
+
+// Whether a handler of `name` with `count` type arguments, the first `ty`, is
+// `handle Isa[P]` of a valid ISA profile (`profile_of`).
+pub fn is_isa_profile_handler(in ck: Ck, name: u32, ty: u32, count: u32) -> bool {
+    if count != 1 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    if !rest_is(in text, 0, ISA_EFFECT) {
+        return false;
+    }
+    let p = ck.ctx.types.node(ty);
+    p.kind == TyKind::Named && p.n == 0 && is_profile(in ck, p.name)
+}
+
 // `Checker::vector_call`: the type of a call of a reserved vector path,
 // or NONE32 when `name` is outside those namespaces.
 pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
@@ -528,7 +700,7 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         return NONE32;
     }
     if family == F_UNKNOWN {
-        error(inout ck, "E1402", ex.start, ex.end);
+        fail(inout ck, "E1402 unknown vector operation '$n'", w(name), 0, 0, ex.start, ex.end);
         return fallback(inout ck, ex, 0);
     }
     // A slice view argument has no type yet: it selects the slice form like
@@ -551,24 +723,37 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         || family == F_STORE_MASKED
         || (family == F_LOAD_MASKED && first_seq)
     {
-        return slice_io(inout ck, ex, family, expected);
+        return slice_io(inout ck, ex, name, family, expected);
     }
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
         if arg.pass != P_IN {
             let arg_ex = ck.ex(arg.expr);
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0308 '$n' takes its operands by value",
+                w(name),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         }
     }
     if family == F_ISA_SUPPORTED {
-        let counted = arity(inout ck, ex, 0);
+        let counted = arity(inout ck, ex, name, 0);
         let mut ok = false;
         if ex.m == 1 {
             let p = ck.ctx.types.node(u32_at(in ck.targs, w(ex.b)));
             ok = p.kind == TyKind::Named && p.n == 0 && is_profile(in ck, p.name);
         }
         if !ok {
-            error(inout ck, "E1404", ex.start, ex.end);
+            error(
+                inout ck,
+                "E1404 Isa::supported takes one ISA profile type argument",
+                ex.start,
+                ex.end
+            );
         }
         return named(inout ck, known.bool_);
     }
@@ -582,11 +767,11 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
             return hole;
         }
         if shape.lanes == 0 {
-            error(inout ck, "E1401", ex.start, ex.end);
+            shape_row(inout ck, ex, name, spelled);
             return fallback(inout ck, ex, 0);
         }
     } else if !takes_shape_arguments(family) && ex.m != 0 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        fail(inout ck, "E0207 '$n' does not take type arguments", w(name), 0, 0, ex.start, ex.end);
     }
     let result_kind = if mask_result(family) {
         KIND_MASK
@@ -597,7 +782,7 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
     let mut rest: u64 = 0;
     if shape.lanes == 0 && takes_shape_arguments(family) {
         if from_expected.lanes == 0 {
-            error(inout ck, "E1401", ex.start, ex.end);
+            cannot_infer(inout ck, ex, name);
             return fallback(inout ck, ex, 0);
         }
         shape = from_expected;
@@ -605,7 +790,7 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         // Type the first operand, guided by the expected result where the
         // operand has the result's type.
         if ex.n == 0 {
-            let counted = arity(inout ck, ex, 1);
+            let counted = arity(inout ck, ex, name, 1);
             return hole;
         }
         let operand_kind = if mask_operand(family) {
@@ -628,15 +813,36 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         if operand_shape.lanes == 0 {
             if t != hole {
                 let first_ex = ck.ex(first.expr);
-                error(inout ck, "E1402", first_ex.start, first_ex.end);
+                if operand_kind == KIND_MASK {
+                    fail(
+                        inout ck,
+                        "E1402 '$n' expects a Mask operand, found $t",
+                        w(name),
+                        w(t),
+                        0,
+                        first_ex.start,
+                        first_ex.end
+                    );
+                } else {
+                    fail(
+                        inout ck,
+                        "E1402 '$n' expects a Vec operand, found $t",
+                        w(name),
+                        w(t),
+                        0,
+                        first_ex.start,
+                        first_ex.end
+                    );
+                }
             }
             return fallback(inout ck, ex, 1);
         }
         shape = operand_shape;
         rest = 1;
     }
-    if lane_error(in ck, it, shape.elem) {
-        error(inout ck, "E1402", ex.start, ex.end);
+    let lane_reason = lane_error(in ck, it, shape.elem);
+    if lane_reason != LANE_OK {
+        lane_row(inout ck, lane_reason, ex);
     }
     let vec = shape_type(inout ck, shape, KIND_VEC);
     let mask = shape_type(inout ck, shape, KIND_MASK);
@@ -667,7 +873,19 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         operands.push(vec);
         let converted = shape_new(in ck, conv_target(in ck, it.op, shape.elem), shape.lanes);
         if converted.lanes == 0 {
-            error(inout ck, "E1401", ex.start, ex.end);
+            let target_bits = wrapping_mul(
+                w(ck.ctx.world.k.elem_bits(conv_target(in ck, it.op, shape.elem))),
+                shape.lanes
+            );
+            fail(
+                inout ck,
+                "E1401 '$n' of $t would be a $d-bit vector; convert 128-, 256- or 512-bit halves",
+                w(name),
+                w(vec),
+                target_bits,
+                ex.start,
+                ex.end
+            );
             result = hole;
         } else {
             result = shape_type(inout ck, converted, KIND_VEC);
@@ -726,9 +944,9 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         result = mask;
     }
     if family == F_MASK_BITMASK && shape.lanes > BITMASK_LANES {
-        error(inout ck, "E1402", ex.start, ex.end);
+        error(inout ck, "E1402 Mask::bitmask needs at most 64 lanes", ex.start, ex.end);
     }
-    if !arity(inout ck, ex, operands.len()) {
+    if !arity(inout ck, ex, name, operands.len()) {
         let from = if rest < w(ex.n) { rest } else { w(ex.n) };
         let t = fallback(inout ck, ex, from);
         return result;
@@ -760,7 +978,7 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
                 && arg_ex.hi == 0
                 && arg_ex.mag < shape.lanes;
             if !in_range {
-                error(inout ck, "E1402", arg_ex.start, arg_ex.end);
+                lane_index_row(inout ck, name, shape.lanes, arg_ex);
             }
         }
     }
@@ -771,25 +989,33 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
 // `Vec::store(inout s, at, v)` and their masked forms on a `Slice[T]` or
 // `ChunkSeq[T]`. The unmasked forms' `Fail[RuntimeError]` is marked for the
 // failure walk (opfacts.ves).
-fn slice_io(inout ck: Ck, ex: Ex, family: u8, expected: u32) -> u32 {
+fn slice_io(inout ck: Ck, ex: Ex, name: u32, family: u8, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let store = family == F_STORE || family == F_STORE_MASKED;
     let fallback_ty = if store { ck.ctx.types.unit } else { hole };
     let operands = if store { STORE_OPERANDS } else { LOAD_OPERANDS };
-    if !arity(inout ck, ex, operands) {
+    if !arity(inout ck, ex, name, operands) {
         let t = fallback(inout ck, ex, 0);
         return fallback_ty;
     }
     if store && ex.m != 0 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        fail(inout ck, "E0207 '$n' does not take type arguments", w(name), 0, 0, ex.start, ex.end);
     }
     let s = actual_arg(in ck, ex, 0);
     let s_ex = ck.ex(s.expr);
     if store && !(s.explicit && s.pass == P_INOUT) {
-        error(inout ck, "E0308", s_ex.start, s_ex.end);
+        fail(
+            inout ck,
+            "E0308 '$n' writes its slice: pass it by 'inout'",
+            w(name),
+            0,
+            0,
+            s_ex.start,
+            s_ex.end
+        );
     } else if !store && s.explicit && s.pass != P_IN {
-        error(inout ck, "E0308", s_ex.start, s_ex.end);
+        fail(inout ck, "E0308 '$n' borrows its slice by 'in'", w(name), 0, 0, s_ex.start, s_ex.end);
     }
     let seq_ty = expr(inout ck, s.expr);
     if ck.skip {
@@ -799,13 +1025,29 @@ fn slice_io(inout ck: Ck, ex: Ex, family: u8, expected: u32) -> u32 {
     if is_seq_or_slice(in ck, seq_ty) {
         elem_ty = default_type(inout ck.ctx.types, ck.ctx.types.arg(seq_ty, 0));
     } else if seq_ty != hole {
-        error(inout ck, "E1402", s_ex.start, s_ex.end);
+        fail(
+            inout ck,
+            "E1402 '$n' takes a Slice[T] or ChunkSeq[T], found '$t'",
+            w(name),
+            w(seq_ty),
+            0,
+            s_ex.start,
+            s_ex.end
+        );
     }
     let u64_ty = named(inout ck, known.u64_);
     let at = actual_arg(in ck, ex, 1);
     let at_ex = ck.ex(at.expr);
     if at.pass != P_IN {
-        error(inout ck, "E0308", at_ex.start, at_ex.end);
+        fail(
+            inout ck,
+            "E0308 '$n' takes its lane offset by value",
+            w(name),
+            0,
+            0,
+            at_ex.start,
+            at_ex.end
+        );
     }
     let at_ty = expr_expected(inout ck, at.expr, u64_ty);
     if ck.skip {
@@ -822,7 +1064,15 @@ fn slice_io(inout ck: Ck, ex: Ex, family: u8, expected: u32) -> u32 {
         let v = actual_arg(in ck, ex, 2);
         let v_ex = ck.ex(v.expr);
         if v.pass != P_IN {
-            error(inout ck, "E0308", v_ex.start, v_ex.end);
+            fail(
+                inout ck,
+                "E0308 '$n' takes its vector by value",
+                w(name),
+                0,
+                0,
+                v_ex.start,
+                v_ex.end
+            );
         }
         let t = expr_expected(inout ck, v.expr, hole);
         if ck.skip {
@@ -830,12 +1080,20 @@ fn slice_io(inout ck: Ck, ex: Ex, family: u8, expected: u32) -> u32 {
         }
         shape = shape_of(in ck, t, KIND_VEC);
         if shape.lanes == 0 && t != hole {
-            error(inout ck, "E1402", v_ex.start, v_ex.end);
+            fail(
+                inout ck,
+                "E1402 '$n' stores a Vec operand, found $t",
+                w(name),
+                w(t),
+                0,
+                v_ex.start,
+                v_ex.end
+            );
         }
     } else if ex.m == 0 {
         shape = shape_of(in ck, expected, KIND_VEC);
         if shape.lanes == 0 {
-            error(inout ck, "E1401", ex.start, ex.end);
+            cannot_infer(inout ck, ex, name);
         }
     } else {
         let mut spelled = false;
@@ -844,7 +1102,7 @@ fn slice_io(inout ck: Ck, ex: Ex, family: u8, expected: u32) -> u32 {
             return hole;
         }
         if shape.lanes == 0 {
-            error(inout ck, "E1401", ex.start, ex.end);
+            shape_row(inout ck, ex, name, spelled);
         }
     }
     if shape.lanes != 0
@@ -852,7 +1110,15 @@ fn slice_io(inout ck: Ck, ex: Ex, family: u8, expected: u32) -> u32 {
         && elem_ty != hole
         && !(is_named(in ck, elem_ty, shape.elem) && ck.ctx.types.node(elem_ty).n == 0)
     {
-        error(inout ck, "E1402", ex.start, ex.end);
+        fail(
+            inout ck,
+            "E1402 '$n' moves $n lanes, but the sequence holds '$t'",
+            w(name),
+            w(shape.elem),
+            w(elem_ty),
+            ex.start,
+            ex.end
+        );
     }
     if family == F_LOAD || family == F_STORE {
         mark_partial(inout ck.facts, ex.start, ex.end);

@@ -84,9 +84,9 @@ use self::builtin_prelude::{
     builtins_of, lowered_injection, request_free_items
 };
 use self::declarations::{
-    DECL_DUP_FIELD, DECL_DUP_PARAM, DECL_DUP_VARIANT, DECL_RELAX, DECL_REGION_ARITY,
-    DECL_REGION_LABEL, DECL_UNKNOWN_EFFECT, DECL_UNKNOWN_TYPE, DeclRow, NO_OWNER, declaration_rows,
-    maybe_declaration_error
+    DECL_DUP_FIELD, DECL_DUP_PARAM, DECL_DUP_VARIANT, DECL_RELAX, DECL_REGION_ARITY, DECL_ISA_ENTRY,
+    DECL_REGION_LABEL, DECL_UNKNOWN_EFFECT, DECL_UNKNOWN_TYPE, DECL_VECTOR_SHAPE, DeclRow, NO_OWNER,
+    declaration_rows, maybe_declaration_error
 };
 use self::dyn_lower::{
     DynStage, FN_OBJECT_SPAN_GAP, FnStage, ForwardFailure, forward_failures, lower_dyn_module,
@@ -96,6 +96,11 @@ use @vesper/check-dyn::core::{D};
 use @vesper/check-dyn::fnobj::{relocate};
 use self::generators::{
     ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported
+};
+use self::callbacks::{put_type};
+use self::unknown_types::{
+    MAX_LANE_COUNT, VECTOR_BAD_LANE, VECTOR_BITS_128, VECTOR_BITS_256, VECTOR_BITS_512, effect_at,
+    invalid_isa_entries, invalid_vector_types, type_at
 };
 use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, seq_elem};
@@ -118,7 +123,7 @@ use self::pact_mono::{
 };
 use self::projections::{projections_of};
 use self::struct_update::{WHY_NONE, struct_update_module, why_text};
-use self::scopes::{stray_numeric_type, unscoped_generic};
+use self::scopes::{SHAPE_ARGS, stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope};
@@ -142,11 +147,6 @@ const DIGIT_NINE: u8 = 57;
 // The arguments of a vector or mask type, and the lane counts
 // `vector::Shape::new` accepts: a `u16` count of lanes filling 128, 256 or
 // 512 bits.
-const VECTOR_ARGS: u32 = 2;
-const MAX_LANES: u64 = 65535;
-const VECTOR_BITS_128: u64 = 128;
-const VECTOR_BITS_256: u64 = 256;
-const VECTOR_BITS_512: u64 = 512;
 const DECIMAL: u64 = 10;
 const UNDERSCORE: u8 = 95;
 const UPPER_A: u8 = 65;
@@ -321,6 +321,13 @@ const REASON_DECLARATION: Str = "declarations";
 const CODE_DUPLICATE: Str = "E0100";
 const CODE_RELAX: Str = "E0105";
 const CODE_UNKNOWN_TYPE: Str = "E0101";
+const CLOSE_BRACKET_BYTE: u8 = 93;
+const CODE_VECTOR_SHAPE: Str = "E1401";
+const CODE_ISA_ENTRY: Str = "E1404";
+const ISA_ENTRY_MESSAGE: Str = "'Isa' takes one ISA profile argument, found [";
+const HELP_ISA_ENTRY: Str = "use Isa[Baseline128], Isa[Avx2], Isa[Avx512], Isa[Sve2] or Isa[Rvv1]";
+const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64, found ";
+const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
 const CODE_REGION: Str = "E0797";
 const CODE_EFFECT: Str = "E0400";
 const HELP_REGION_LABEL: Str = "bind one with `region r { ... }` or declare `eff [r: Region]`";
@@ -586,6 +593,36 @@ fn mismatch_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
             {
                 return false;
             }
+        }
+    }
+    true
+}
+
+// Whether the one typing row is the E0308 of a slice store passing its slice
+// without `inout`, at the span of the one E0307 finding of the same call: the
+// finding comes right after the row.
+fn store_pass_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    if d.rows.len() != 1 || unwinds.len() != 1 {
+        return false;
+    }
+    let unwind = match unwinds.try_get(0) {
+        Option::Some(u) => u,
+        Option::None => return false,
+    };
+    let row = diag_at(in d.rows, 0);
+    let want = MISMATCH_CODE.as_bytes();
+    if unwind.kind != FINDING_SHARED_WRITE
+        || row.start != unwind.start
+        || row.end != unwind.end
+        || wrapping_sub(row.code_b, row.code_a) != want.len()
+    {
+        return false;
+    }
+    for k in 0..want.len() {
+        if d.text.try_get(wrapping_add(row.code_a, k)).unwrap_or(0)
+            != want.try_get(k).unwrap_or(1)
+        {
+            return false;
         }
     }
     true
@@ -1182,7 +1219,7 @@ fn vector_lane(in ck: Ck, ty: u32) -> u32 {
     if node.kind != TyKind::Named || (node.name != k.vec && node.name != k.mask) {
         return NONE32;
     }
-    if node.n != VECTOR_ARGS {
+    if widen_u64(node.n) != SHAPE_ARGS {
         return NONE32;
     }
     let lane = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), 1));
@@ -1220,7 +1257,7 @@ fn vector_shape_valid(in ck: Ck, ty: u32, lane: u32) -> bool {
     for i in 0..ck.ctx.names.size(name) {
         let digit = widen_u64(wrapping_sub(ck.ctx.names.byte(name, i), DIGIT_ZERO));
         lanes = wrapping_add(wrapping_mul(lanes, DECIMAL), digit);
-        if lanes > MAX_LANES {
+        if lanes > MAX_LANE_COUNT {
             return false;
         }
     }
@@ -1273,6 +1310,7 @@ fn maybe_invalid_type(
     inout ck: Ck,
     input_types: u64,
     numeric_ok: bool,
+    vectors_ok: bool,
     in explained: ChunkSeq[u32]
 ) -> bool {
     let k = ck.ctx.world.k;
@@ -1317,7 +1355,7 @@ fn maybe_invalid_type(
         }
         let lane = vector_lane(in ck, wrapping_u32(t));
         if lane != NONE32 {
-            if !vector_shape_valid(in ck, wrapping_u32(t), lane) {
+            if !vector_shape_valid(in ck, wrapping_u32(t), lane) && !vectors_ok {
                 return true;
             }
             continue;
@@ -2177,6 +2215,32 @@ fn mode_word(mode: u8) -> Str {
     }
 }
 
+// `vector::type_error`: the message of an invalid vector spelling `row.name`.
+fn vector_message(in a: Ast, row: DeclRow, inout message: ChunkSeq[u8]) {
+    let spelled = type_at(in a, row.name);
+    if row.count == widen_u64(VECTOR_BAD_LANE) {
+        message.extend(in name_text(in a, spelled.a).as_bytes());
+        message.extend(in VECTOR_LANES_MESSAGE.as_bytes());
+        let _ = put_type(in a, list_at(in a, spelled.b, 0), inout message);
+    } else {
+        let _ = put_type(in a, row.name, inout message);
+        message.extend(in VECTOR_SHAPE_MESSAGE.as_bytes());
+    }
+}
+
+// `isa_row_entry`: the message of the `Isa` entry `row.name` that is no profile.
+fn isa_entry_message(in a: Ast, row: DeclRow, inout message: ChunkSeq[u8]) {
+    let entry = effect_at(in a, row.name);
+    message.extend(in ISA_ENTRY_MESSAGE.as_bytes());
+    for j in 0..list_len(in a, entry.args) {
+        if j != 0 {
+            message.extend(in ", ".as_bytes());
+        }
+        let _ = put_type(in a, list_at(in a, entry.args, j), inout message);
+    }
+    message.push(CLOSE_BRACKET_BYTE);
+}
+
 // One row of `declaration_rows`: E0100 for a repeat, E0105 for a relaxed field.
 fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
     let mut message = ChunkSeq::new[u8]();
@@ -2191,6 +2255,10 @@ fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
         message.extend(in "unknown type '".as_bytes());
         message.extend(in unknown.as_bytes());
         message.extend(in "'".as_bytes());
+    } else if row.kind == DECL_VECTOR_SHAPE {
+        vector_message(in a, row, inout message);
+    } else if row.kind == DECL_ISA_ENTRY {
+        isa_entry_message(in a, row, inout message);
     } else if row.kind == DECL_UNKNOWN_EFFECT {
         let unknown = name_text(in a, row.name);
         message.extend(in "unknown effect '".as_bytes());
@@ -2223,6 +2291,10 @@ fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
         CODE_RELAX
     } else if row.kind == DECL_UNKNOWN_TYPE {
         CODE_UNKNOWN_TYPE
+    } else if row.kind == DECL_VECTOR_SHAPE {
+        CODE_VECTOR_SHAPE
+    } else if row.kind == DECL_ISA_ENTRY {
+        CODE_ISA_ENTRY
     } else if row.kind == DECL_UNKNOWN_EFFECT {
         CODE_EFFECT
     } else if row.kind == DECL_REGION_ARITY || row.kind == DECL_REGION_LABEL {
@@ -2239,7 +2311,13 @@ fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
             HELP_WATERMARK
         };
     }
-    if row.kind == DECL_REGION_ARITY || row.kind == DECL_REGION_LABEL {
+    if row.kind == DECL_ISA_ENTRY {
+        help = HELP_ISA_ENTRY;
+    }
+    if row.kind == DECL_REGION_ARITY
+        || row.kind == DECL_REGION_LABEL
+        || row.kind == DECL_ISA_ENTRY
+    {
         let (help_a, help_b) = add_text(inout d, in help.as_bytes());
         diag.has_help = true;
         diag.help_a = help_a;
@@ -3938,7 +4016,10 @@ fn checked_typed(
     // An effect no declaration holds, in a function's row (the foreign
     // libraries' `Ffi[Lib]` when their `.vsys` is not loaded).
     let unknown_effects = unknown_signature_effects(inout ck);
-    if maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) || unknown_effects != 0 {
+    if maybe_invalid_type(inout ck, input_types, numeric_ok, false, in explained)
+        || unknown_effects != 0
+        || invalid_isa_entries(in a) != 0
+    {
         match unknown_names(in source, in a, inout ck) {
             Option::Some(names) => {
                 explained = names;
@@ -3949,7 +4030,9 @@ fn checked_typed(
         if !type_rows {
             return reason_text(in REASON_UNKNOWN_TYPE);
         }
-        if maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) {
+        // `unknown_names` accounted for every invalid vector spelling.
+        let vectors_ok = invalid_vector_types(in a) != 0;
+        if maybe_invalid_type(inout ck, input_types, numeric_ok, vectors_ok, in explained) {
             return reason_text(in REASON_UNKNOWN_TYPE);
         }
     }
@@ -3986,7 +4069,8 @@ fn checked_typed(
             return reason_text(in REASON_UNKNOWN_TYPE);
         }
     }
-    if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows) {
+    let isa_ok = type_rows && invalid_isa_entries(in a) != 0;
+    if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok) {
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
@@ -4056,6 +4140,7 @@ fn checked_typed(
         && found.len() == 0
         && unwinds.len() != 0
         && !mismatch_precedes(in d, in unwinds)
+        && !store_pass_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds)
     {
         // The ownership walk runs separately from core typing. Mixed diagnostics
@@ -4211,11 +4296,13 @@ fn pass1_ownership_rows(
     if d.unhandled || d.unported || d.rows.len() != 0 {
         return false;
     }
-    if rewrite_reason(inout ck).len() != 0 || maybe_invalid_rows(inout ck, input_types, false) {
+    if rewrite_reason(inout ck).len() != 0
+        || maybe_invalid_rows(inout ck, input_types, false, false)
+    {
         return false;
     }
     let explained = ChunkSeq::new[u32]();
-    if maybe_invalid_type(inout ck, input_types, !stray_numeric_type(in a), in explained)
+    if maybe_invalid_type(inout ck, input_types, !stray_numeric_type(in a), false, in explained)
         || maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck))
         || unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
     {

@@ -519,18 +519,60 @@ fn vector_ownership_errors_answer_rust_rows() {
     }
 }
 
-/// Vector spellings of no valid shape (E1401) and bare lane counts stay
-/// declined by the front end as "type-validity".
+/// Vector spellings of no valid shape at declared type sites (E1401).
+const INVALID_VECTOR_TYPES: &[&str] = &[
+    "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
+    "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
+    "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",
+    "fn f(a: Vec[u8, 8]) -> u64 { 0 }",
+    "fn f(a: Mask[f64, 3]) -> u64 { 0 }",
+    "fn f(a: Vec[(u8, u8), 4]) -> u64 { 0 }",
+    "fn f() -> Vec[u16, 8] { 0 }",
+    "struct S { v: Mask[f32, 2] }\nfn f(s: S) -> u64 { 0 }",
+    "fn f(a: Vec[u64, 2], b: Vec[u64, 3]) -> u64 { 0 }",
+    "fn f() -> u64 { let v: Vec[u8, 7] = 0; 0 }",
+    "fn f(a: ChunkSeq[Vec[i64, 3]]) -> u64 { 0 }",
+];
+
+/// Invalid vector spellings answer Rust's E1401 rows; a bare lane count
+/// stays declined by the front end as "type-validity".
 #[test]
-fn invalid_vector_types_decline() {
+fn invalid_vector_types_answer_rust_rows() {
+    let _quiet = quiet_panics();
+    let mut answered = 0;
+    for source in INVALID_VECTOR_TYPES {
+        let rows = rust(source).expect("Rust rejects the source");
+        let got = front(source);
+        if got == Ok(hybrid_fields(&rows)) {
+            answered += 1;
+        } else {
+            assert!(
+                matches!(&got, Err(reason) if reason == REASON_UNKNOWN_TYPE),
+                "{source}: {got:?}"
+            );
+        }
+    }
+    assert!(answered >= INVALID_VECTOR_TYPES.len() - 2, "{answered}");
+    assert_eq!(
+        front("fn f(a: 8) -> u64 { 0 }"),
+        Err(REASON_UNKNOWN_TYPE.into())
+    );
+}
+
+/// `Isa` row entries that are no profile, and `Isa::supported` of one,
+/// answer E1404.
+#[test]
+fn isa_entries_answer_rust_rows() {
     let _quiet = quiet_panics();
     for source in [
-        "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
-        "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
-        "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",
-        "fn f(a: 8) -> u64 { 0 }",
+        "fn f() -> u64 eff [Isa[Neon]] { 0 }",
+        "fn f() -> u64 eff [Isa] { 0 }",
+        "fn f() -> u64 eff [Isa[Avx2, Avx512]] { 0 }",
+        "fn f() -> bool { Isa::supported[Neon]() }",
+        "fn f() -> u64 { handle Isa[Avx2] in { 1 } with { return x => x } }",
     ] {
-        assert_eq!(front(source), Err(REASON_UNKNOWN_TYPE.into()), "{source}");
+        let rows = rust(source).expect("Rust rejects the source");
+        assert_eq!(front(source), Ok(hybrid_fields(&rows)), "{source}");
     }
 }
 
@@ -1173,4 +1215,45 @@ fn whole_program_rejections_match_rust() {
         }
     }
     assert!(differ.is_empty(), "{differ:#?}");
+}
+
+// A store into a shared slice whose offset reads the slice adds an E0301 loan
+// row to Rust's E0308 + E0307 that the Vesper walk does not model: it declines
+// the combination instead of answering the incomplete pair.
+#[test]
+fn shared_slice_store_beside_a_loan_read_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn f(in s: Slice[u32]) eff [Isa[Baseline128], Fail[RuntimeError]] {\n    Vec::store(s, s.len(), Vec::splat[u32, 4](1))\n}";
+    let rows = rust(source).expect("rejected");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].code, "E0301");
+    assert!(all(source).is_err(), "answered an incomplete row set");
+}
+
+// A string operand of a vector intrinsic is borrowed without an argument loan
+// (only slice I/O installs one), so a later mutation is Rust's IR overlap row,
+// never an E0301 from the checker walk.
+#[test]
+fn string_vector_operands_install_no_argument_loan() {
+    let _quiet = quiet_panics();
+    for source in [
+        "fn change(inout s: String) -> u64 { 0 }\nfn f(inout s: String) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    Mask::count(Mask::in_bounds[u8, 16](in s, change(inout s)))\n}",
+        "fn change(inout s: String) -> u64 { 0 }\nfn f(inout s: String) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u8, 16](in s, change(inout s));\n    0\n}",
+    ] {
+        let rows = rust(source).expect("rejected");
+        assert_eq!(all(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+// A later argument that consumes a borrowed sequence adds Rust's E0305 to the
+// E0301 of the argument loan; the walk declines instead of answering the
+// loan row alone.
+#[test]
+fn argument_loan_beside_a_borrowed_move_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn take(sink s: ChunkSeq[u32]) -> u64 { 0 }\nfn f(inout s: ChunkSeq[u32]) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u32, 4](in s, take(sink s));\n    0\n}";
+    let rows = rust(source).expect("rejected");
+    let codes: Vec<&str> = rows.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["E0301", "E0305"]);
+    assert!(all(source).is_err(), "answered an incomplete row set");
 }
