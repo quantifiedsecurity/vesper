@@ -308,6 +308,11 @@ pub fn assert_emit_refused(name: &str, source: &str, kind: &str, needle: &str) {
 
 /// `vesper emit --emit <kind>` on `source`.
 pub fn emit(name: &str, source: &str, kind: &str) -> String {
+    emit_with(name, source, kind, &[])
+}
+
+/// `vesper emit --emit <kind> <extra>` on `source`.
+pub fn emit_with(name: &str, source: &str, kind: &str, extra: &[&str]) -> String {
     let scratch = Scratch::new("emit");
     let file = scratch.source(name, source);
     let out = crate::support::vesper()
@@ -315,6 +320,7 @@ pub fn emit(name: &str, source: &str, kind: &str) -> String {
         .arg(&file)
         .arg("--emit")
         .arg(kind)
+        .args(extra)
         .output()
         .unwrap();
     assert!(
