@@ -35,7 +35,7 @@ const KEYWORDS = new Map(
   Object.entries({
     struct: "decl", enum: "decl", effect: "decl", impl: "decl", fn: "decl",
     let: "decl", eff: "contextual", mod: "modal", copy: "modal", affine: "modal",
-    linear: "modal", in: "mode", inout: "mode", sink: "mode", self: "self",
+    linear: "modal", in: "mode", inout: "mode", out: "mode", sink: "mode", self: "self",
     handle: "control", state: "contextual", with: "control", return: "control",
     match: "control", if: "control", else: "control", true: "bool", false: "bool",
   }),
@@ -49,7 +49,7 @@ const RULES = [
   ["string", /b"(?:[^"\\\r\n]|\\[^\r\n])*"/uy],
   ["comment", /\/\/[^\n]*/y],
   ["upper", /[A-Z][A-Za-z0-9_]*/y],
-  ["lower", /[a-z_][A-Za-z0-9_]*/y],
+  ["lower", /(?:r#)?[a-z_][A-Za-z0-9_]*/y],
   ["number", /(?:0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*)(?:[iu](?:128|64|32|16|8|size))/y],
   ["number", /[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?f(?:32|64)/y],
   ["number", /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/y],
@@ -201,6 +201,39 @@ for (const op of ["??", "!?"]) {
   const start = optionProbe.indexOf(op);
   assert(optionScopes.slice(start, start + op.length)
     .every((stack) => stack.includes("keyword.operator.question.vesper")), op);
+}
+const strongUpdateProbe = "fn update(inout v: Before ~> After) {}";
+const strongUpdateStart = strongUpdateProbe.indexOf("~>");
+assert(scopes(strongUpdateProbe).slice(strongUpdateStart, strongUpdateStart + "~>".length)
+  .every((stack) => stack.includes("keyword.operator.arrow.vesper")));
+const partOneProbe = "fn f[k: clock](ghost out dst: Later[k, u8] @ portable + lifo) { let portable = dst; let ghost = true; }";
+const partOneScopes = scopes(partOneProbe);
+for (const [word, scope] of [
+  ["clock", "storage.modifier.clock.vesper"],
+  ["ghost", "storage.modifier.ghost.vesper"],
+  ["out", "storage.modifier.mode.vesper"],
+  ["portable", "storage.modifier.modal.vesper"],
+  ["lifo", "storage.modifier.modal.vesper"],
+]) {
+  const start = partOneProbe.indexOf(word);
+  assert(partOneScopes.slice(start, start + word.length).every((stack) => stack.includes(scope)), word);
+}
+assert(!partOneScopes[partOneProbe.lastIndexOf("portable")].includes("storage.modifier.modal.vesper"));
+assert(!partOneScopes[partOneProbe.lastIndexOf("ghost")].includes("storage.modifier.ghost.vesper"));
+const declarationProbe = "portable + lifo quotient Key = repr u8 modulo Same {}\nghost  measure cost(in x: u8) -> u64 { 0 }\nfn run() eff [ConstTime @ exact, Stack @ <= 8] ensures true {}\n// @verify";
+const declarationScopes = scopes(declarationProbe);
+for (const [word, scope] of [
+  ["portable", "storage.modifier.modal.vesper"],
+  ["lifo", "storage.modifier.modal.vesper"],
+  ["quotient", "keyword.other.vesper"],
+  ["measure", "keyword.other.vesper"],
+  ["exact", "storage.modifier.grade.vesper"],
+  ["<=", "keyword.operator.comparison.vesper"],
+  ["ensures", "keyword.other.vesper"],
+  ["@verify", "storage.type.annotation.directive.vesper"],
+]) {
+  const start = declarationProbe.indexOf(word);
+  assert(declarationScopes.slice(start, start + word.length).every((stack) => stack.includes(scope)), word);
 }
 const pathProbe = "@vesper-std::collections::flat_table";
 const pathScopes = scopes(pathProbe);

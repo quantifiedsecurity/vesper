@@ -166,7 +166,7 @@ fn typed(value: &Type, monad: Option<&Term>, erase_box: bool) -> Result<Term, St
             }
             result
         }
-        Type::Infer => Term::Infer,
+        Type::Infer | Type::PartITerm(_) => Term::Infer,
         Type::Row(_) => return Err("effect rows are not first-class Lean values".into()),
     })
 }

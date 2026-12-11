@@ -22,6 +22,9 @@ use vesper_syntax::parser;
 #[path = "common/ast_words.rs"]
 mod ast_words;
 
+#[path = "common/parse_words.rs"]
+mod parse_words;
+
 const PACKAGE: &str = "packages/vesper-ast";
 
 fn root() -> PathBuf {
@@ -74,6 +77,7 @@ fn pass(p: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Out => "out",
     }
 }
 
@@ -152,6 +156,16 @@ impl Dump {
             }
             Type::Infer => self.line(d, "T _"),
             Type::IntLiteral(_) => self.line(d, "T int"),
+            Type::PartITerm(term) => match term.as_ref() {
+                PartITerm::Expr(expr) => {
+                    self.line(d, "T expr");
+                    self.expr(expr, d + 1);
+                }
+                PartITerm::Pattern(pattern) => {
+                    self.line(d, "T pattern");
+                    self.pat(pattern, d + 1);
+                }
+            },
         }
     }
 
@@ -1813,6 +1827,155 @@ fn fuzzed_corpus_matches_the_rust_ast() {
 }
 
 // ---------------------------------------------------------------- crossing
+
+fn parse_words_entry() -> &'static native::WordFunction {
+    static PARSE_WORDS: OnceLock<native::WordFunction> = OnceLock::new();
+    PARSE_WORDS.get_or_init(|| {
+        let checked = load_checked(&root().join("packages/vesper-parse-words"));
+        native::WordFunction::compile(&checked.world, "parse_words", true)
+            .unwrap_or_else(|error| panic!("parse_words: {error}"))
+    })
+}
+
+fn compare_parse_words(source: &str) -> Option<String> {
+    let rust = parser::rust_parse(source);
+    let words = take_words(call(parse_words_entry(), source));
+    let crossed = parse_words::decode(&words);
+    let rust_events = parse_words::rust_cst_events(&rust.syntax());
+    if rust_events != crossed.events {
+        return Some(first_difference(
+            &format!("{:#?}", rust_events),
+            &format!("{:#?}", crossed.events),
+        ));
+    }
+    if rust.diagnostics != crossed.diagnostics {
+        return Some(format!(
+            "diagnostics differ: Rust {:?}, parse_words {:?}",
+            rust.diagnostics, crossed.diagnostics
+        ));
+    }
+    if rust.constants != crossed.constants {
+        return Some(format!(
+            "constant declarations differ: Rust {:?}, parse_words {:?}",
+            rust.constants, crossed.constants
+        ));
+    }
+    let rust_dump = dump_module(&rust.module);
+    let crossed_dump = dump_module(&crossed.module);
+    (rust_dump != crossed_dump).then(|| first_difference(&rust_dump, &crossed_dump))
+}
+
+#[test]
+fn parse_words_restores_cst_diagnostics_and_ast() {
+    for source in [
+        "",
+        "fn f(x: u64) -> u64 { /* retain trivia */ x + 1 }",
+        "gen fn values() -> u64 { yield 1; }",
+        "gen fn values() -> u64 { return 1; }",
+        "gen fn values(in stop: bool) -> u64 { yield 1; if stop { return; } yield 2; }",
+        "gen fn values(in stop: bool) { yield 1; if stop { return; } yield 2; }",
+        "gen fn values(stop: bool) -> u64 { if stop { yield 1; return; } yield 2; }",
+        "fn accept(f: fn() -> u64) -> u64 { f() } gen fn values(stop: bool) -> u64 { if stop { yield 1; yield accept(|| { return 9; }); } yield 2; }",
+        "gen fn values(sink input: ChunkSeq[u64]) -> u64 { let mut source: ChunkSeq[u64] = input; for item in source { yield item; source.push(item); } }",
+        "gen fn values(inout n: u64) -> u64 { yield n; }",
+        "gen fn values() -> u64 { yield from inout compute(); }",
+        "gen fn values(in first: u64) -> u64 { if first > 0 { yield first; } yield 2; }",
+        "gen fn values(in choose: bool) -> u64 { match choose { true => { yield 1; }, false => { yield 2; }, } yield 3; }",
+        "gen fn values(in active: bool) -> u64 { loop { if active { yield 1; } else { break; } } }",
+        "gen fn values(limit: i64) -> i64 { let mut i = 0; while i < limit { yield i; i = wrapping_add(i, 1); } }",
+        "gen fn values(stop: bool) -> i64 { let value: i64 = 2; if stop { let value: i64 = value +% 1; yield value; } yield value; }",
+        "gen fn values(input: bool) -> i64 { match (input, 2) { (true, value) => { yield value; }, (_, _) => {} } yield 9; }",
+        "gen fn values() -> i64 { let _ = yield 2; yield 5; }",
+        "gen fn values(enabled: bool) -> i64 { let value = if enabled { yield 2; 5 } else { yield 3; 7 }; yield value; }",
+        "gen fn values(input: i32) -> i64 { let result = -{ yield 2; input }; yield result :> i64; }",
+        "gen fn values() -> u8 { let result = { yield 2; 5 } :> u8; yield result; }",
+        "gen fn values(input: i64) -> i64 { let sum: i64 = input +% { yield 1; 2i64 }; yield sum; }",
+        "gen fn values() -> u64 { if false && { yield 100; true } { yield 50; } yield 7; }",
+        "fn sum(sink a: u64, sink b: u64) -> u64 { a +% b } gen fn values() -> u64 { let pair: (u64, u64) = (3u64, 9u64); let (a, b) = pair; yield sum(sink a, sink { yield 2; b }); }",
+        "copy struct Packet { value: u64 } fn packet(value: u64) -> Packet { Packet { value } } gen fn values(first: bool) -> u64 { let item = (if first { yield 2; packet(40) } else { yield 3; packet(39) }).value; yield item; }",
+        "gen fn values(index: i32) -> u64 { let pair: [u64; 2] = [3, 9]; yield pair[{ yield 2; index }]; }",
+        "gen fn child() -> u64 { yield 1; } gen fn parent() -> u64 { yield from child(); let mut cursor = child(); yield from inout cursor; yield 3; }",
+        "gen fn values() -> u8 { for value in 254u8..=255u8 { if value == 254 { continue; } yield value; } }",
+        "gen fn values() -> u64 { let mut low: u64 = 2; for value in low..{ low = 4; yield low; 3u64 } { yield value; } }",
+        "gen fn values(array: [u64; 2]) -> u64 { for value in array { yield value; } }",
+        "gen fn values() -> u64 { let mut source = ChunkSeq::new[u64](); source.push(7); for value in source { yield value; } source.push(3); }",
+        "gen fn values(sink source: ChunkSeq[u64]) -> u64 { for value in source { yield value; } }",
+        "gen fn child() -> u64 { yield 1; } gen fn values() { let mut source = child(); for value in inout source { yield value; break; } yield from inout source; }",
+        "linear struct Ticket { value: u64 } linear gen fn values(sink last: Ticket) -> Ticket { yield Ticket { value: 1 }; yield last; }",
+        "gen fn child() -> u64 { yield 3; } gen fn values() -> u64 { let mut total: u64 = 0; for item in { yield 2; child() } { total = item; break; } yield total; }",
+        "linear gen fn once[T: mod copy](sink item: T) -> T { yield item; }",
+        "gen fn values(in active: bool) -> u64 { if active { let value: u64 = 1; yield value; } yield 2; }",
+        "gen fn values(in active: bool) -> u64 { if active { let first: u64 = 19; let second: u64 = first; yield second; } else { let other: u64 = 22; yield other; } yield 42; }",
+        "enum A: _ { X = 1 } enum B: _ { Y = A::X, Z = B::Y + 1 } fn value() -> u64 { B::Z }",
+        "fn f() { let x = ; }",
+        "fn f(inout x: u64 /* before */ ~> /* after */ u8) {}",
+        "type Update = fn(inout u64 ~> u8);",
+        "fn f(inout x: u64 ~>) {}",
+        "type UnexpectedTransition = u64 ~> u8;",
+        "fn delayed(in value: Later[k, /* payload */ u64]) {}",
+        "fn delayed[k: /* binder */ clock, T](in value: Later[k, T]) {}",
+        "fn delayed[k: clock extra]() {}",
+        "pub copy + portable quotient Key[T] = repr T modulo same { fn observe(x: T) -> T { x } }",
+        "pub quotient Key = repr u8 modulo Relation::same { @respects pub fn observe(x: u8) -> u8 { x } }",
+        "fn timed() eff [ConstTime @ /* grade */ exact] {}",
+        "fn budget[r: eff]() eff [Stack @ <= base + 8, Fuel @ == cap | r] {}",
+        "fn budget[r: eff]() eff [Fuel @ == (base | mask) ^ cap | r] {}",
+        "fn budget() eff [Stack @ <= ] {}",
+        "fn refine(x: { n: u8 | n > 0 }, y: Option[u8] is Some(_)) {}",
+        "fn refine(x: u8) -> u8 ensures /* preserve */ x > 0 { x }",
+        "fn refine[T](x: u8) where T: Bound, x > 0, ensures x < 8 {}",
+        "fn refine(x: [u8; 2]) where x[0] > 0 {}",
+        "fn delayed(in value: Later[k, ]) {}",
+        "struct Later[T] { value: T } fn nominal(in value: Later[u8]) {}",
+        "fn proof() { ghost /* retain */ true }",
+        "pub ghost linear struct Proof { pub ghost evidence: bool, ghost: u8 } ghost enum Witness { Present }",
+        "ghost measure size[T](in value: T) -> u64 { 0 } ghost linear struct Proof[@slot: u32] {} fn retain(value: Proof[@(slot + 1)]) {}",
+        "fn proof() { let ghost /* retain */ value = true; let ghost = value; }",
+        "fn proof(ghost in value: bool) -> ghost bool { value }",
+        "type Proof = fn(ghost in bool) -> ghost bool;",
+        "fn ordinary(in ghost: bool) -> bool { ghost }",
+        "fn ordinary(in ghost: bool) { if ghost { () } }",
+        "fn call() { target(ghost in true, ghost 1 + 2); }",
+        "fn isolate(portable: Capsule[u8] @ linear + portable + contended + lifo) {}",
+        "pub linear + portable + contended + lifo struct Handle { value: u8 } pinned enum Token { A } portable effect Sink { fn send(); }",
+        "fn isolate[T: copy + portable + Trait + lifo](value: T) {}",
+        "trait Modal[T: portable] { fn apply(value: T); }",
+        "fn isolate(value: u64 @ portable + Unknown) {}",
+        "struct Snapshot { pinned: u8 @@ portable + uncontended, legacy: u8 @@ copy }",
+        "fn f() { let closure = || @ portable + lifo { 1 }; }",
+        "fn f() { let closure = || @ copy { 1 }; }",
+        "type GuardedFn = fn @ portable + lifo(inout u64) -> bool;",
+        "type LegacyFn = fn @ copy(u64) -> bool;",
+        "fn init(out result: u64) {} type Init = fn(out u64);",
+        "fn init(out head[..mid]: [u8; 8], out tail[mid..]: [u8; 8], out cell[1, 2]: u8) {}",
+        "fn init(out result[]: u8) {}",
+        "fn run(inout buffer: [u8; 8]) { init(out buffer[1..3]); (out buffer).init(); }",
+        "fn init(result.{out value}: Output) {}",
+        "fn ghost(in x: bool) -> bool { x } fn call() -> bool { ghost(true) }",
+    ] {
+        assert_eq!(compare_parse_words(source), None, "{source:?}");
+    }
+}
+
+#[test]
+fn repository_sources_match_through_parse_words() {
+    let sources = repository_sources();
+    let minimum_sources = if under_bazel() { 300 } else { 800 };
+    assert!(
+        sources.len() >= minimum_sources,
+        "{} sources",
+        sources.len()
+    );
+    let failures: Vec<_> = sources
+        .iter()
+        .filter_map(|path| {
+            let source = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            compare_parse_words(&source).map(|diff| format!("{}: {diff}", path.display()))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
 
 /// `ast_words_dump`, compiled on first use (the checker AST crossing,
 /// #1910).

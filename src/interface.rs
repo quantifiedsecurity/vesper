@@ -88,6 +88,7 @@ fn pass(pass: ast::Pass) -> api::Pass {
         ast::Pass::In => api::Pass::In,
         ast::Pass::Inout => api::Pass::Inout,
         ast::Pass::Sink => api::Pass::Sink,
+        ast::Pass::Out => unreachable!("out destinations cannot reach interface export"),
     }
 }
 fn resumption(linear: bool) -> api::Resumption {
@@ -151,7 +152,10 @@ fn refers_to(ty: &ast::Type, gs: &[ast::Generic]) -> bool {
                     .iter()
                     .any(|e| e.args.iter().any(|t| refers_to(t, gs)))
         }
-        ast::Type::Row(_) | ast::Type::Infer | ast::Type::IntLiteral(_) => false,
+        ast::Type::Row(_)
+        | ast::Type::Infer
+        | ast::Type::IntLiteral(_)
+        | ast::Type::PartITerm(_) => false,
     }
 }
 struct Exporter<'a> {
@@ -281,7 +285,9 @@ impl Exporter<'_> {
                 }
             }
             ast::Type::Row(_) => unknown("nominal row arguments are not representable"),
-            ast::Type::Infer | ast::Type::IntLiteral(_) => unknown("unresolved source type"),
+            ast::Type::Infer | ast::Type::IntLiteral(_) | ast::Type::PartITerm(_) => {
+                unknown("unresolved source type")
+            }
         }
     }
 

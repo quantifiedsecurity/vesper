@@ -1,0 +1,390 @@
+// Validate loans of named sequences before generator suspension splits
+// the original loop into poll and body states.
+use self::{
+    AdtNode, ArgNode, FieldNode, FnNode, ParamNode, VariantNode, list_len, list_at, type_at, pat_at,
+    none, TYPE_NAMED, EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF
+};
+use self::lower::{L, ex, inc, w, n32, u32_at};
+use self::generators::{
+    STMT_LET, PAT_BIND, EX_ASSIGN, EX_MATCH, EX_FOR, EX_LOOP, EX_BREAK, EX_RETURN, EX_INDEX,
+    EX_RANGE, EX_TRY, EX_CLOSURE, GENERATOR_MATCH_ARM_WORDS, collect_pattern_bindings,
+    generator_statement
+};
+use self::generator_types::{generator_sequence_type};
+use @vesper/check-data::types::{TyPass};
+use @vesper/front::diag::{SEQUENCE_LOAN_DIAG, diag_push_limit, diag_related};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+copy struct LoanBinding {
+    name: u32,
+    ty: u32
+}
+
+struct LoanPlace {
+    root: u32,
+    // Field symbols from the outermost projection inward.
+    fields: ChunkSeq[u32]
+}
+
+pub fn check_generator_sequence_loans(
+    inout l: L,
+    constructor: FnNode,
+    in controls: ChunkSeq[u32]
+) -> bool {
+    let body = ex(in l, constructor.body);
+    if body.kind != EX_BLOCK {
+        return true;
+    }
+    let mut bindings = ChunkSeq::new[LoanBinding]();
+    for i in 0..list_len(in l.ast, constructor.params) {
+        if let Option::Some(param) = l.ast
+            .params
+            .get(idx_from_raw[ParamNode](list_at(in l.ast, constructor.params, i)))
+        {
+            if param.pass == TyPass::Sink {
+                bindings.push(LoanBinding { name: param.name, ty: param.ty });
+            }
+        }
+    }
+    for i in 0..list_len(in l.ast, body.a) {
+        let stmt = generator_statement(in l, list_at(in l.ast, body.a, i));
+        if !check_sequence_loop(inout l, stmt.value, in bindings, in controls) {
+            return false;
+        }
+        if stmt.kind == STMT_LET {
+            let pat = pat_at(in l.ast, stmt.pat);
+            if pat.kind == PAT_BIND {
+                bindings.push(LoanBinding { name: pat.a, ty: stmt.ty });
+            } else {
+                let mut patterns = ChunkSeq::new[u32]();
+                collect_pattern_bindings(in l.ast, stmt.pat, inout patterns);
+                for j in 0..patterns.len() {
+                    let binding = pat_at(in l.ast, u32_at(in patterns, j));
+                    bindings.push(LoanBinding { name: binding.a, ty: none() });
+                }
+            }
+        }
+    }
+    check_sequence_loop(inout l, body.b, in bindings, in controls)
+}
+
+fn check_sequence_loop(
+    inout l: L,
+    id: u32,
+    in bindings: ChunkSeq[LoanBinding],
+    in controls: ChunkSeq[u32]
+) -> bool {
+    let node = ex(in l, id);
+    if node.kind != EX_FOR {
+        return true;
+    }
+    let mut suspends = false;
+    for i in 0..controls.len() {
+        let edge = ex(in l, u32_at(in controls, i));
+        if edge.kind == EX_UNARY && node.start <= edge.start && edge.end <= node.end {
+            suspends = true;
+            break;
+        }
+    }
+    if !suspends {
+        return true;
+    }
+    let place = loan_place(in l, node.b);
+    let root = ex(in l, place.root);
+    if root.kind != EX_NAME || pattern_hides(in l, node.a, root.a) {
+        return true;
+    }
+    let mut ty = none();
+    for i in 0..bindings.len() {
+        if let Option::Some(binding) = bindings.try_get(bindings.len() -% inc(i)) {
+            if binding.name == root.a {
+                ty = binding.ty;
+                break;
+            }
+        }
+    }
+    for i in 0..place.fields.len() {
+        ty = loan_field_type(in l, ty, u32_at(in place.fields, place.fields.len() -% inc(i)));
+    }
+    if !generator_sequence_type(in l.ast, ty) {
+        return true;
+    }
+    if let Option::Some(conflict) = loan_conflict(in l, node.c, root.a, in place.fields, true) {
+        let conflict = ex(in l, conflict);
+        let source = ex(in l, node.b);
+        let mut name = String::new();
+        l.ast.names.resolve_into(symbol_from_id(root.a), inout name);
+        let mut message = String::new();
+        message.push_str(in "access to '");
+        message.push_str(in name.as_str());
+        message.push_str(
+            in "' conflicts with the suspended sequence loop; only direct 'len()' reads of its source are supported in its body"
+        );
+        push_loan_error(inout l, w(conflict.start), w(conflict.end), in message.as_str());
+        diag_related(
+            inout l.p.d,
+            w(source.start),
+            w(source.end),
+            in "this loop iterates the borrowed sequence".as_bytes()
+        );
+        return false;
+    }
+    true
+}
+
+fn push_loan_error(inout l: L, start: u64, end: u64, in message: Str) {
+    diag_push_limit(
+        inout l.p.d,
+        SEQUENCE_LOAN_DIAG,
+        start,
+        end,
+        in message.as_bytes(),
+        l.p.max_diag
+    );
+}
+
+fn loan_place(in l: L, id: u32) -> LoanPlace {
+    let mut fields = ChunkSeq::new[u32]();
+    let mut root = id;
+    let mut expr = ex(in l, root);
+    while expr.kind == EX_FIELD {
+        fields.push(expr.b);
+        root = expr.a;
+        expr = ex(in l, root);
+    }
+    LoanPlace { root, fields }
+}
+
+fn loan_field_type(in l: L, ty: u32, field: u32) -> u32 {
+    let ty = type_at(in l.ast, ty);
+    if ty.kind != TYPE_NAMED {
+        return none();
+    }
+    for i in 0..l.ast.adts.len() {
+        if let Option::Some(adt) = l.ast.adts.get(idx_from_raw[AdtNode](n32(i))) {
+            if adt.name != ty.a || adt.is_enum || list_len(in l.ast, adt.variants) != 1 {
+                continue;
+            }
+            if let Option::Some(variant) = l.ast
+                .variants
+                .get(idx_from_raw[VariantNode](list_at(in l.ast, adt.variants, 0)))
+            {
+                for j in 0..list_len(in l.ast, variant.fields) {
+                    if let Option::Some(member) = l.ast
+                        .fields
+                        .get(idx_from_raw[FieldNode](list_at(in l.ast, variant.fields, j)))
+                    {
+                        if member.name == field {
+                            return member.ty;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    none()
+}
+
+fn pattern_hides(in l: L, pat: u32, name: u32) -> bool {
+    let mut patterns = ChunkSeq::new[u32]();
+    collect_pattern_bindings(in l.ast, pat, inout patterns);
+    for i in 0..patterns.len() {
+        if pat_at(in l.ast, u32_at(in patterns, i)).a == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        if u32_at(in a, a.len() -% inc(i)) != u32_at(in b, b.len() -% inc(i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn loan_conflict(
+    in l: L,
+    id: u32,
+    name: u32,
+    in path: ChunkSeq[u32],
+    allow_len: bool
+) -> Option[u32] {
+    if id == none() {
+        return Option::None;
+    }
+    let node = ex(in l, id);
+    match node.kind {
+        EX_NAME => if node.a == name {
+            Option::Some(id)
+        } else {
+            Option::None
+        },
+        EX_FIELD => {
+            let place = loan_place(in l, id);
+            if allow_len
+                && ex(in l, place.root).kind == EX_NAME
+                && !overlap(in place.fields, in path)
+            {
+                Option::None
+            } else {
+                loan_conflict(in l, place.root, name, in path, allow_len)
+            }
+        },
+        EX_CALL => {
+            let callee = ex(in l, node.a);
+            if allow_len && callee.kind == EX_FIELD {
+                let receiver = loan_place(in l, callee.a);
+                let direct_len = l.ast.names.symbol_eq(symbol_from_id(callee.b), in "len")
+                    && list_len(in l.ast, node.b) == 0
+                    && list_len(in l.ast, node.c) == 0
+                    && ex(in l, receiver.root).kind == EX_NAME
+                    && receiver.fields.len() == path.len()
+                    && overlap(in receiver.fields, in path);
+                if !direct_len {
+                    if let Option::Some(conflict) = loan_conflict(
+                        in l,
+                        callee.a,
+                        name,
+                        in path,
+                        allow_len
+                    ) {
+                        return Option::Some(conflict);
+                    }
+                }
+            } else if let Option::Some(conflict) = loan_conflict(
+                in l,
+                node.a,
+                name,
+                in path,
+                allow_len
+            ) {
+                return Option::Some(conflict);
+            }
+            for i in 0..list_len(in l.ast, node.c) {
+                if let Option::Some(arg) = l.ast
+                    .args
+                    .get(idx_from_raw[ArgNode](list_at(in l.ast, node.c, i)))
+                {
+                    if let Option::Some(conflict) = loan_conflict(
+                        in l,
+                        arg.expr,
+                        name,
+                        in path,
+                        allow_len
+                    ) {
+                        return Option::Some(conflict);
+                    }
+                }
+            }
+            Option::None
+        },
+        EX_BLOCK => {
+            for i in 0..list_len(in l.ast, node.a) {
+                let stmt = generator_statement(in l, list_at(in l.ast, node.a, i));
+                if let Option::Some(conflict) = loan_conflict(
+                    in l,
+                    stmt.value,
+                    name,
+                    in path,
+                    allow_len
+                ) {
+                    return Option::Some(conflict);
+                }
+                if stmt.kind == STMT_LET && pattern_hides(in l, stmt.pat, name) {
+                    return Option::None;
+                }
+            }
+            loan_conflict(in l, node.b, name, in path, allow_len)
+        },
+        EX_CLOSURE => {
+            for i in 0..list_len(in l.ast, node.a) {
+                if let Option::Some(param) = l.ast
+                    .params
+                    .get(idx_from_raw[ParamNode](list_at(in l.ast, node.a, i)))
+                {
+                    if param.name == name {
+                        return Option::None;
+                    }
+                }
+            }
+            loan_conflict(in l, node.e, name, in path, false)
+        },
+        EX_MATCH => {
+            if let Option::Some(conflict) = loan_conflict(in l, node.a, name, in path, allow_len) {
+                return Option::Some(conflict);
+            }
+            for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+                let at = i *% GENERATOR_MATCH_ARM_WORDS;
+                if !pattern_hides(in l, list_at(in l.ast, node.b, at), name) {
+                    if let Option::Some(conflict) = loan_conflict(
+                        in l,
+                        list_at(in l.ast, node.b, inc(at)),
+                        name,
+                        in path,
+                        allow_len
+                    ) {
+                        return Option::Some(conflict);
+                    }
+                }
+            }
+            Option::None
+        },
+        EX_FOR => {
+            let source = loan_conflict(in l, node.b, name, in path, allow_len);
+            if source.is_some() || pattern_hides(in l, node.a, name) {
+                source
+            } else {
+                loan_conflict(in l, node.c, name, in path, allow_len)
+            }
+        },
+        EX_IF => {
+            let first = loan_pair_conflict(in l, node.a, node.b, name, in path, allow_len);
+            if first.is_some() {
+                first
+            } else {
+                loan_conflict(in l, node.c, name, in path, allow_len)
+            }
+        },
+        EX_BINARY | EX_ASSIGN => loan_pair_conflict(in l, node.b, node.c, name, in path, allow_len),
+        EX_INDEX | EX_RANGE => loan_pair_conflict(in l, node.a, node.b, name, in path, allow_len),
+        EX_UNARY => loan_conflict(in l, node.b, name, in path, allow_len),
+        EX_TRY | EX_LOOP | EX_BREAK | EX_RETURN =>
+            loan_conflict(in l, node.a, name, in path, allow_len),
+        EX_TUPLE => {
+            for i in 0..list_len(in l.ast, node.a) {
+                if let Option::Some(conflict) = loan_conflict(
+                    in l,
+                    list_at(in l.ast, node.a, i),
+                    name,
+                    in path,
+                    allow_len
+                ) {
+                    return Option::Some(conflict);
+                }
+            }
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
+fn loan_pair_conflict(
+    in l: L,
+    left: u32,
+    right: u32,
+    name: u32,
+    in path: ChunkSeq[u32],
+    allow_len: bool
+) -> Option[u32] {
+    let first = loan_conflict(in l, left, name, in path, allow_len);
+    if first.is_some() {
+        first
+    } else {
+        loan_conflict(in l, right, name, in path, allow_len)
+    }
+}

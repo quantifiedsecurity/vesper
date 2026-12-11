@@ -113,6 +113,7 @@ pub(super) fn lower(
         record_fields,
         span,
         Some(&item_type),
+        generics,
     );
     if mode == Mode::Linear {
         for p in params {
@@ -187,7 +188,13 @@ pub(super) fn lower(
             linear: Some(linear),
         });
     }
-    let next = graph.next_method(state_type, params, item_type, effects, &slots, &live, span);
+    let captures: Vec<_> = params
+        .iter()
+        .filter(|param| is_direct_generator_capture(&param.ty, generics, record_fields))
+        .collect();
+    let next = graph.next_method(
+        state_type, &captures, item_type, effects, &slots, &live, span,
+    );
     Ok(Lowered {
         entry: entry as i128,
         slots,
@@ -570,7 +577,7 @@ impl Graph<'_> {
     fn next_method(
         self,
         state_type: Type,
-        params: &[Param],
+        params: &[&Param],
         item_type: Type,
         effects: Effects,
         slots: &[Slot],
@@ -588,7 +595,6 @@ impl Graph<'_> {
         for (pc, block) in self.blocks.into_iter().enumerate() {
             let mut statements = params
                 .iter()
-                .filter(|p| is_copy_scalar_or_tuple(&p.ty))
                 .map(|param| {
                     bind(
                         &param.name,
@@ -849,7 +855,7 @@ pub(super) fn infer_item_type(
     record_fields: &RecordFields,
 ) -> Result<Type, Diagnostic> {
     let span = body.span.clone();
-    let mut bindings = Bindings::new(params, function_results, record_fields, &span, None);
+    let mut bindings = Bindings::new(params, function_results, record_fields, &span, None, &[]);
     bindings.rename(&mut body, &BTreeMap::new());
     if let Some(error) = bindings.loan_error.take() {
         return Err(error);
@@ -909,11 +915,12 @@ impl<'a> Bindings<'a> {
         record_fields: &'a RecordFields,
         generated_at: &'a Span,
         item_type: Option<&'a Type>,
+        generics: &[Generic],
     ) -> Self {
         Self {
             locals: params
                 .iter()
-                .filter(|param| !is_copy_scalar_or_tuple(&param.ty))
+                .filter(|param| !is_direct_generator_capture(&param.ty, generics, record_fields))
                 .map(|param| {
                     (
                         param.name.clone(),

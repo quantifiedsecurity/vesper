@@ -1,12 +1,18 @@
 // Lower the standalone generator subset to ordinary constructors and stream frames.
 use self::merge::{copy_function_into};
+use self::generator_loans::{check_generator_sequence_loans};
+use self::generator_graph::{
+    branch_generator_parameters, branch_owned_parameter, append_branch_step,
+    plan_generator_branches, merge_branch_jumps, plan_branch_locals, lower_generator_returns,
+    plan_copy_slots, restore_copy_slots, BranchContext
+};
 use self::{
-    Ast, ast_new, expr_at, ExprNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
+    Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
     EffectDeclNode, FieldNode, VariantNode, AdtNode, FnNode, ImplNode, ItemNode, TraitRefNode,
     ConfNode, WhereNode, TypeNode, EffectsNode, EffectNode, none, list_len, list_at, pat_at,
     type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE, TYPE_ROW, EX_LITERAL, EX_NAME,
     EX_BLOCK, EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, EX_BINARY, PAT_CONSTRUCTOR,
-    EXPLICIT_PASS_BASE
+    EXPLICIT_PASS_BASE, PAT_RANGE, DYN_TYPE_NAME
 };
 use self::lower::{
     L, ValueBinding, GeneratorChild, inc, n32, w, u32_at, kind, cur_start, bump, eat, intern_buf,
@@ -19,7 +25,8 @@ use self::lower::{
 use self::generator_types::{
     same_generator_type, generator_copy_generics, generator_owned_generics, generator_copy_capture,
     generator_linear_item, generator_linear_capture, generator_owned_capture,
-    generator_sequence_type, generator_local_mode, generator_slot_owner_type, generator_string_type
+    generator_affine_parameter, generator_sequence_type, generator_local_mode,
+    generator_slot_owner_type, generator_string_type
 };
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD, GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD,
@@ -28,11 +35,11 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
-use @vesper/front::diag::{diag_push_limit};
+use @vesper/front::diag::{diag_push_limit, GENERATOR_BORROW_DIAG, YIELD_CONTEXT_DIAGNOSTIC};
 use @vesper/front::kinds::{k_inout, k_arrow};
 
 pub const GENERATOR_KEYWORD_NODE: u32 = 229;
-const GENERATOR_BODY: Str = "$generator_body_result";
+pub const GENERATOR_BODY: Str = "$generator_body_result";
 const GENERATOR_ITEM: Str = "$generator_item";
 const GENERATOR_RECEIVER: Str = "$generator_self";
 const GENERATOR_PC: Str = "$generator_pc";
@@ -61,6 +68,12 @@ const GENERATOR_RAISE_PATH: Str = "Fail::raise";
 const GENERATOR_LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
 const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
 const GENERATOR_METHOD_FRAME_PREFIX: Str = "_generator_frame_method_";
+const GENERATOR_OWNED_METHOD_FRAME_PREFIX: Str = "_generator_method_frame_";
+const GENERATOR_HEX_DIGITS: Str = "0123456789abcdef";
+const GENERATOR_CONTINUATION_PREFIX: Str = "_generator_continuation_";
+const GENERATOR_SAVED_PREFIX: Str = "$generator_saved_";
+const GENERATOR_SAVED_STATE: Str = "$generator_saved_state";
+const GENERATOR_NEXT_STATE: Str = "$generator_next_state";
 const INLINE_GENERATOR_PREFIX: Str = "$inline_generator_";
 const GENERATOR_FOR_INDEX_PREFIX: Str = "$generator_for_index_";
 const GENERATOR_FOR_END_PREFIX: Str = "$generator_for_end_";
@@ -77,33 +90,34 @@ const ADT_ITEM: u8 = 1;
 const FN_ITEM: u8 = 2;
 const IMPL_ITEM: u8 = 4;
 const CONFORMANCE_ITEM: u8 = 6;
-const EX_STRUCT: u8 = 4;
-const EX_INDEX: u8 = 8;
-const EX_TRY: u8 = 9;
-const EX_ASSIGN: u8 = 12;
-const EX_MATCH: u8 = 14;
-const EX_CLOSURE: u8 = 15;
+pub const EX_STRUCT: u8 = 4;
+pub const EX_INDEX: u8 = 8;
+pub const EX_TRY: u8 = 9;
+pub const EX_ASSIGN: u8 = 12;
+pub const EX_MATCH: u8 = 14;
+pub const EX_CLOSURE: u8 = 15;
 const EX_HANDLE: u8 = 16;
-const EX_LOOP: u8 = 17;
+pub const EX_LOOP: u8 = 17;
 pub const EX_FOR: u8 = 18;
-const EX_RANGE: u8 = 19;
-const EX_BREAK: u8 = 20;
-const EX_RETURN: u8 = 21;
-const EX_CONTINUE: u8 = 22;
-const STMT_LET: u8 = 1;
+pub const EX_RANGE: u8 = 19;
+pub const EX_BREAK: u8 = 20;
+pub const EX_RETURN: u8 = 21;
+pub const EX_CONTINUE: u8 = 22;
+pub const STMT_LET: u8 = 1;
 pub const STMT_EXPR: u8 = 2;
-const PAT_WILD: u8 = 1;
+pub const PAT_WILD: u8 = 1;
 pub const PAT_BIND: u8 = 2;
 const PAT_LITERAL: u8 = 3;
-const PAT_TUPLE: u8 = 4;
-const GENERATOR_MATCH_ARM_WORDS: u64 = 2;
+pub const PAT_TUPLE: u8 = 4;
+pub const GENERATOR_MATCH_ARM_WORDS: u64 = 2;
 const GENERATOR_SPAN_STRIDE: u64 = 2;
 const GENERATOR_BOUND_ARM_WORDS: u64 = 3;
 const GENERATOR_CAPTURE_WORDS: u64 = 3;
-const NAMED_PATTERN_FIELD_WORDS: u64 = 2;
+pub const NAMED_PATTERN_FIELD_WORDS: u64 = 2;
+const NAMED_PATTERN_FIELDS: u32 = 1;
 const OPTION_TYPE: Str = "Option";
 const EFFECT_OPERATION_SEPARATOR: Str = "::";
-const OPTION_ABSENT: Str = "Option::None";
+pub const OPTION_ABSENT: Str = "Option::None";
 const OPTION_PRESENT: Str = "Option::Some";
 const OPTION_PRESENT_BARE: Str = "Some";
 const RESULT_TYPE: Str = "Result";
@@ -114,8 +128,6 @@ const RESULT_FAILURE_BARE: Str = "Err";
 const PAYLOAD_FIELD: Str = "0";
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
-const GENERATOR_RETURN_VALUE_CODE: u8 = 220;
-const GENERATOR_RETURN_VALUE_MESSAGE: Str = "a generator can only return without a value. Use `yield` to produce an item.";
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
 const RESULT_TYPE_ARGUMENTS: u64 = 2;
 pub const INFERRED_TYPE: u8 = 5;
@@ -141,7 +153,7 @@ fn closed_body(in l: L, body: GeneratorBody) -> GeneratorBody {
     }
 }
 
-struct GeneratorStep {
+pub struct GeneratorStep {
     statements: ChunkSeq[u32],
     item: u32,
     restore: u64,
@@ -149,13 +161,14 @@ struct GeneratorStep {
     action: GeneratorAction
 }
 
-copy enum GeneratorAction {
+pub copy enum GeneratorAction {
     FlatSegment,
     EndGenerator,
     JumpGenerator(u64),
     BindGenerator(u64, u64),
     YieldGenerator(u64),
     DelegateGenerator(GeneratorPoll),
+    BranchDelegateGenerator(u64, u64),
     SelectGenerator(u32),
     MatchGenerator(GeneratorMatch)
 }
@@ -173,7 +186,7 @@ copy struct GeneratorPoll {
     retain_source: bool
 }
 
-copy struct GeneratorLocal {
+pub copy struct GeneratorLocal {
     name: u32,
     field: u32,
     ty: u32,
@@ -185,7 +198,8 @@ copy struct GeneratorLocal {
     mutable: bool,
     owned: bool,
     tracked: bool,
-    linear: bool
+    linear: bool,
+    parameter: bool
 }
 
 pub copy struct GeneratorSource {
@@ -197,7 +211,8 @@ pub copy struct GeneratorSource {
     linear: bool
 }
 
-copy struct GeneratorFrame {
+pub copy struct GeneratorFrame {
+    generics: u32,
     start: u64,
     state: u32,
     receiver: u32,
@@ -205,7 +220,9 @@ copy struct GeneratorFrame {
     item: u32,
     result: u32,
     captures: u32,
-    capture_flow: u32
+    capture_flow: u32,
+    copy_slots: u32,
+    entry: Option[u64]
 }
 
 copy struct GeneratorCapture {
@@ -248,6 +265,10 @@ pub fn generator_function(inout l: L, start: u64) -> u32 {
     let item = item_node(inout l, FN_ITEM, id);
     if l.p.surface {
         generator_surface_function(inout l, id, constructor, body_range);
+        return item;
+    }
+    if reject_generator_context(inout l, id, constructor) {
+        l.generator_children.truncate(body_range.children);
         return item;
     }
     lower_generator(
@@ -301,6 +322,10 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
         generator_surface_function(inout l, id, constructor, body_range);
         return id;
     }
+    if reject_generator_context(inout l, id, constructor) {
+        l.generator_children.truncate(body_range.children);
+        return id;
+    }
     lower_generator(
         inout l,
         id,
@@ -312,19 +337,6 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
     );
     l.generator_children.truncate(body_range.children);
     id
-}
-
-// E0220 at the value of a generator's `return value;`.
-fn generator_return_value_diagnostic(inout l: L, returning: ExprNode) {
-    let written = ex(in l, returning.a);
-    diag_push_limit(
-        inout l.p.d,
-        GENERATOR_RETURN_VALUE_CODE,
-        w(written.start),
-        w(written.end),
-        in GENERATOR_RETURN_VALUE_MESSAGE.as_bytes(),
-        l.p.max_diag
-    );
 }
 
 // The surface profile keeps a generator as the function the user wrote, its
@@ -341,9 +353,6 @@ fn generator_surface_function(inout l: L, id: u32, constructor: FnNode, body_ran
         let node = n32(i);
         let x = ex(in l, node);
         if x.kind == EX_RETURN {
-            if x.a != none() {
-                generator_return_value_diagnostic(inout l, x);
-            }
             let value = mk(inout l, EX_NAME, w(x.start), w(x.start), absent, none(), none());
             let mut returning = x;
             returning.a = value;
@@ -557,6 +566,29 @@ fn lower_generator(
     let mut constructor = constructor;
     let start = w(constructor.start);
     let linear = written_mode == LINEAR_AST_MODE;
+    if (linear || written_mode == NO_AST_MODE || written_mode == AFFINE_AST_MODE)
+        && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE
+    {
+        for i in 0..list_len(in l.ast, constructor.params) {
+            let id_param = list_at(in l.ast, constructor.params, i);
+            if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id_param)) {
+                if param.pass == TyPass::Inout
+                    || param.projections != 0
+                    || generator_view_type(in l.ast, param.ty)
+                {
+                    reject_generator_borrow(
+                        inout l,
+                        id,
+                        constructor,
+                        w(param.start),
+                        w(param.end),
+                        in "generator parameters are captured before stepping and cannot retain mutable borrows or views"
+                    );
+                    return false;
+                }
+            }
+        }
+    }
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
     let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
     let borrowed = l.ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
@@ -600,12 +632,14 @@ fn lower_generator(
         if let Option::Some(param) = param {
             borrowed_params = borrowed_params
                 || (param.pass == TyPass::In
-                    && !generator_copy_capture(in l.ast, constructor.generics, param.ty));
+                    && !generator_copy_capture(in l.ast, constructor.generics, param.ty)
+                    && !branch_owned_parameter(in l.ast, constructor.generics, param));
             push_style = push_style && param.pass != TyPass::Inout && param.projections == 0;
             supported = supported && param.pass != TyPass::Inout && param.projections == 0;
             // Affine aggregates have no empty value to exchange with their
             // frame slot. Carry them in the same optional slots as linear owners.
             let affine_owner = param.pass == TyPass::Sink
+                && (linear || !generator_affine_parameter(in l.ast, constructor.generics, param.ty))
                 && !generator_slot_owner_type(in l.ast, param.ty)
                 && generator_local_mode(in l.ast, constructor.generics, param.ty)
                     == AFFINE_AST_MODE;
@@ -628,7 +662,8 @@ fn lower_generator(
                 }
             } else {
                 supported = supported
-                    && generator_param_capture(in l.ast, constructor.generics, param);
+                    && (generator_param_capture(in l.ast, constructor.generics, param)
+                        || branch_owned_parameter(in l.ast, constructor.generics, param));
             }
             deferrable = deferrable && supported;
         }
@@ -638,6 +673,9 @@ fn lower_generator(
         defer_generator(inout l, id, constructor, body_range, PUSH_AST_MODE);
         return false;
     }
+    let mut closures = ChunkSeq::new[u64]();
+    collect_generator_closures(in l, body_range.first, body_range.end, inout closures);
+    collect_generator_closures(in l, body_range.extra_first, body_range.extra_end, inout closures);
     let mut i = body_range.first;
     let mut child_index = body_range.children;
     let mut limit = body_range.end;
@@ -661,14 +699,35 @@ fn lower_generator(
         let node = n32(i);
         let x = ex(in l, node);
         i = inc(i);
+        if x.kind == EX_UNARY
+            && x.a == borrowed
+            && !generator_borrow_place(in l, x.b)
+            && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE
+        {
+            let source = ex(in l, x.b);
+            reject_generator_borrow(
+                inout l,
+                id,
+                constructor,
+                w(source.start),
+                w(source.end),
+                in "borrowed generator delegation requires a mutable local or field place"
+            );
+            return false;
+        }
         if x.kind == EX_UNARY && (x.a == yield_symbol || x.a == delegate || x.a == borrowed) {
             expected = inc(expected);
             control_nodes.push(node);
         }
+        if (x.kind == EX_RETURN || x.kind == EX_BREAK || x.kind == EX_CONTINUE)
+            && generator_nested_closure_jump(in l, x, i, limit, in closures)
+        {
+            continue;
+        }
         if x.kind == EX_RETURN {
             returns = inc(returns);
             if x.a != none() {
-                generator_return_value_diagnostic(inout l, x);
+                // The front end has already diagnosed the written operand.
                 let mut valueless = x;
                 valueless.a = none();
                 l.ast.exprs.set(idx_from_raw[ExprNode](node), valueless);
@@ -679,19 +738,118 @@ fn lower_generator(
             control_nodes.push(node);
         }
     }
+    if !check_generator_sequence_loans(inout l, constructor, in control_nodes) {
+        discard_generator_body(inout l, id, constructor);
+        return false;
+    }
     let mut locals = ChunkSeq::new[GeneratorLocal]();
     let mut flat = supported;
     let mut flat_returns: u64 = 0;
+    let scalar_dispatch = !linear && !method
+        && captures == 0
+        && branch_generator_parameters(in l, constructor.params, constructor.generics, false);
+    let branch_dispatch = scalar_dispatch
+        || (!linear && (!method || generator_owned_receiver(in l, constructor).is_some())
+            && branch_generator_parameters(in l, constructor.params, constructor.generics, true));
+    let mut requires_copy_slots = false;
     let mut steps = generator_steps(
         inout l,
         constructor,
         yield_symbol,
+        !linear && captures == 0,
+        scalar_dispatch && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE,
         inout locals,
         inout flat,
-        inout flat_returns
+        inout flat_returns,
+        inout requires_copy_slots
     );
-    let structured = supported && (steps.len() != inc(expected) || flat_returns != returns);
-    if structured {
+    let mut structured = supported
+        && (steps.len() != inc(expected) || (!scalar_dispatch && flat_returns != returns));
+    if !structured && !flat && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE {
+        if let Option::Some(view) = suspended_view_binding(in l, in steps) {
+            let pattern = pat_at(in l.ast, view);
+            reject_generator_borrow(
+                inout l,
+                id,
+                constructor,
+                w(pattern.start),
+                w(pattern.end),
+                in "a local crossing a generator control-flow edge needs a known, owned type with a supported usage mode"
+            );
+            return false;
+        }
+    }
+    let mut entry: Option[u64] = Option::None;
+    let mut copy_slots = 0;
+    let mut branch_item_types = 0;
+    let linear_graph = linear && !method && (structured || captures != 0);
+    if supported
+        && (linear_graph
+            || (branch_dispatch
+                && (structured
+                    || !flat
+                    || !scalar_dispatch
+                    || generator_has_local_owners(in locals))))
+    {
+        let mut planned = ChunkSeq::new[GeneratorStep]();
+        let done = append_branch_step(inout planned, none(), GeneratorAction::EndGenerator);
+        let context = BranchContext {
+            yield_symbol,
+            delegate,
+            borrowed,
+            params: constructor.params,
+            body: constructor.body,
+            first: body_range.first,
+            item: constructor.result,
+            start: constructor.start,
+            end: constructor.end,
+            linear,
+            generics: constructor.generics
+        };
+        entry = plan_generator_branches(
+            inout l,
+            constructor.body,
+            done,
+            context,
+            Option::None,
+            in control_nodes,
+            inout planned
+        );
+        let mut yields: u64 = 0;
+        for i in 0..planned.len() {
+            if let Option::Some(step) = planned.try_get(i) {
+                match step.action {
+                    GeneratorAction::YieldGenerator(_)
+                    | GeneratorAction::BranchDelegateGenerator(_, _) => {
+                        yields = inc(yields);
+                    },
+                    _ => (),
+                }
+            }
+        }
+        if yields != expected {
+            entry = Option::None;
+        }
+        if let Option::Some(start) = entry {
+            merge_branch_jumps(inout l, start, inout planned);
+            if let Option::Some(plan) = plan_branch_locals(
+                inout l,
+                constructor,
+                context,
+                in planned
+            ) {
+                steps = planned;
+                locals = plan.locals;
+                copy_slots = plan.rows;
+                branch_item_types = plan.item_types;
+                structured = true;
+            } else {
+                entry = Option::None;
+            }
+        }
+    }
+    let mut ordinary_controls = ChunkSeq::new[u32]();
+    if structured && entry.is_none() {
         let flow = plan_generator_flow(
             inout l,
             constructor,
@@ -706,16 +864,44 @@ fn lower_generator(
         supported = flow.supported && flow.controls == expected +% jumps;
         steps = flow.steps;
         locals = flow.locals;
-    } else {
+    } else if !structured {
+        if flat && scalar_dispatch && flat_returns != returns {
+            ordinary_controls = control_nodes;
+        }
         supported = flat;
+    } else {
+        ordinary_controls = control_nodes;
     }
-    supported = supported && generator_local_owners_supported(in l, captures, in locals, linear);
-    let capture_flow = if supported && (captures != 0 || generator_has_local_owners(in locals)) {
+    let owner_captures = if entry.is_some() { 0 } else { captures };
+    supported = supported
+        && generator_local_owners_supported(
+            in l,
+            owner_captures,
+            in locals,
+            linear || entry.is_some()
+        );
+    let capture_flow = if supported
+        && entry.is_none()
+        && (captures != 0 || generator_has_local_owners(in locals))
+    {
         generator_capture_liveness(inout l, captures, in steps, in locals, structured)
     } else {
         0
     };
     supported = supported && capture_flow != none();
+    if supported
+        && !structured
+        && scalar_dispatch
+        && capture_flow == 0
+        && locals.len() != 0
+        && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE
+    {
+        if let Option::Some(plan) = plan_copy_slots(inout l, in steps, in locals) {
+            copy_slots = plan.rows;
+            locals = plan.locals;
+        }
+    }
+    supported = supported && (structured || !requires_copy_slots || copy_slots != 0);
     if !supported && deferrable {
         defer_generator(inout l, id, constructor, body_range, written_mode);
         return false;
@@ -729,7 +915,9 @@ fn lower_generator(
                 constructor.params,
                 in steps,
                 in locals,
-                structured
+                structured,
+                entry.is_some(),
+                branch_item_types
             );
             if inferred != none() {
                 constructor.result = inferred;
@@ -753,19 +941,20 @@ fn lower_generator(
         return false;
     }
     if type_at(in l.ast, constructor.result).kind == INFERRED_TYPE {
-        constructor
-            .result = standalone_item_type(
-                inout l,
-                constructor.params,
-                in steps,
-                in locals,
-                structured
-            );
-        if constructor.result == none() && deferrable {
+        let item = standalone_item_type(
+            inout l,
+            constructor.params,
+            in steps,
+            in locals,
+            structured,
+            entry.is_some(),
+            branch_item_types
+        );
+        if item == none() && deferrable {
             defer_generator(inout l, id, constructor, body_range, written_mode);
             return false;
         }
-        if constructor.result == none() {
+        if item == none() {
             diag_push_limit(
                 inout l.p.d,
                 GENERATOR_INFER_CODE,
@@ -777,6 +966,7 @@ fn lower_generator(
             );
             return false;
         }
+        constructor.result = item;
     }
     if linear && !generator_copy_capture(in l.ast, constructor.generics, constructor.result)
         && !generator_linear_item(in l.ast, constructor.result)
@@ -792,6 +982,9 @@ fn lower_generator(
         );
         return false;
     }
+    if ordinary_controls.len() != 0 {
+        lower_generator_returns(inout l, in ordinary_controls);
+    }
     let frame = generator_frame(
         inout l,
         id,
@@ -802,7 +995,9 @@ fn lower_generator(
         method,
         linear,
         captures,
-        capture_flow
+        capture_flow,
+        copy_slots,
+        entry
     );
     if !method
         && (linear || generator_owned_capture(in l.ast, constructor.generics, constructor.result))
@@ -816,6 +1011,208 @@ fn lower_generator(
         });
     }
     true
+}
+
+fn collect_generator_closures(in l: L, first: u64, limit: u64, inout closures: ChunkSeq[u64]) {
+    for i in first..limit {
+        if ex(in l, n32(i)).kind == EX_CLOSURE {
+            closures.push(i);
+        }
+    }
+}
+
+fn generator_nested_closure_jump(
+    in l: L,
+    jump: ExprNode,
+    after: u64,
+    limit: u64,
+    in closures: ChunkSeq[u64]
+) -> bool {
+    // A closure expression is allocated after its body. Its jumps target the
+    // closure or a loop within it, even when the closure is created in a generator.
+    for i in 0..closures.len() {
+        let index = closures.try_get(i).unwrap_or(0);
+        if index < after || index >= limit {
+            continue;
+        }
+        let body = ex(in l, ex(in l, n32(index)).e);
+        if body.start <= jump.start && jump.end <= body.end {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn generator_borrow_place(in l: L, id: u32) -> bool {
+    let node = ex(in l, id);
+    node.kind == EX_NAME || (node.kind == EX_FIELD && generator_borrow_place(in l, node.a))
+}
+
+fn generator_view_type(in ast: Ast, id: u32) -> bool {
+    let ty = type_at(in ast, id);
+    let args = if ty.kind == TYPE_TUPLE {
+        ty.a
+    } else if ty.kind == TYPE_NAMED {
+        let symbol = symbol_from_id(ty.a);
+        if ast.names.symbol_eq(symbol, in "Slice")
+            || ast.names.symbol_eq(symbol, in "Str")
+            || ast.names.symbol_eq(symbol, in "OsStrView")
+            || ast.names.symbol_eq(symbol, in DYN_TYPE_NAME)
+        {
+            return true;
+        }
+        if ast.names.symbol_eq(symbol, in "Box") && list_len(in ast, ty.b) == 1 {
+            let inner = type_at(in ast, list_at(in ast, ty.b, 0));
+            if inner.kind == TYPE_NAMED
+                && ast.names.symbol_eq(symbol_from_id(inner.a), in DYN_TYPE_NAME)
+            {
+                return false;
+            }
+        }
+        ty.b
+    } else {
+        return false;
+    };
+    for i in 0..list_len(in ast, args) {
+        if generator_view_type(in ast, list_at(in ast, args, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn suspended_view_binding(in l: L, in steps: ChunkSeq[GeneratorStep]) -> Option[u32] {
+    for i in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            for j in 0..step.statements.len() {
+                let stmt = generator_statement(in l, u32_at(in step.statements, j));
+                if stmt.kind == STMT_LET && generator_view_type(in l.ast, stmt.ty) {
+                    let pattern = pat_at(in l.ast, stmt.pat);
+                    if pattern.kind != PAT_BIND {
+                        continue;
+                    }
+                    let mut shadowed = false;
+                    for k in inc(j)..step.statements.len() {
+                        let later = generator_statement(in l, u32_at(in step.statements, k));
+                        if generator_binds_name(in l, later, pattern.a) {
+                            shadowed = true;
+                            break;
+                        }
+                    }
+                    if !shadowed && generator_steps_use(in l, in steps, inc(i), pattern.a) {
+                        return Option::Some(stmt.pat);
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn generator_steps_use(in l: L, in steps: ChunkSeq[GeneratorStep], begin: u64, name: u32) -> bool {
+    for i in begin..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            for j in 0..step.statements.len() {
+                let stmt = generator_statement(in l, u32_at(in step.statements, j));
+                if direct_generator_use(in l, stmt.value, name) {
+                    return true;
+                }
+                if generator_binds_name(in l, stmt, name) {
+                    return false;
+                }
+            }
+            if direct_generator_use(in l, step.item, name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn generator_binds_name(in l: L, stmt: StmtNode, name: u32) -> bool {
+    if stmt.kind == STMT_LET {
+        let mut bindings = ChunkSeq::new[u32]();
+        collect_pattern_bindings(in l.ast, stmt.pat, inout bindings);
+        for i in 0..bindings.len() {
+            if u32_at(in bindings, i) == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Follow use sites that do not introduce another lexical scope. Calls and
+// projections can use a view as their receiver or as an argument.
+fn direct_generator_use(in l: L, id: u32, name: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let node = ex(in l, id);
+    if node.kind == EX_NAME {
+        return node.a == name;
+    }
+    if node.kind == EX_FIELD || node.kind == EX_TRY {
+        return direct_generator_use(in l, node.a, name);
+    }
+    if node.kind == EX_UNARY {
+        return direct_generator_use(in l, node.b, name);
+    }
+    if node.kind == EX_CALL {
+        if direct_generator_use(in l, node.a, name) {
+            return true;
+        }
+        for i in 0..list_len(in l.ast, node.c) {
+            if let Option::Some(arg) = l.ast
+                .args
+                .get(idx_from_raw[ArgNode](list_at(in l.ast, node.c, i)))
+            {
+                if direct_generator_use(in l, arg.expr, name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn reject_generator_borrow(
+    inout l: L,
+    id: u32,
+    constructor: FnNode,
+    start: u64,
+    end: u64,
+    in message: Str
+) {
+    discard_generator_body(inout l, id, constructor);
+    diag_push_limit(
+        inout l.p.d,
+        GENERATOR_BORROW_DIAG,
+        start,
+        end,
+        in message.as_bytes(),
+        l.p.max_diag
+    );
+}
+
+fn discard_generator_body(inout l: L, id: u32, constructor: FnNode) {
+    let mut rejected = constructor;
+    rejected.body = none();
+    rejected.effects = effects_node(inout l, 0, none());
+    l.ast.fns.set(idx_from_raw[FnNode](id), rejected);
+}
+
+fn reject_generator_context(inout l: L, id: u32, constructor: FnNode) -> bool {
+    for i in 0..l.p.d.code.len() {
+        if l.p.d.code.try_get(i) == Option::Some(YIELD_CONTEXT_DIAGNOSTIC)
+            && constructor.start <= u32_at(in l.p.d.start, i)
+            && u32_at(in l.p.d.end, i) <= constructor.end
+        {
+            discard_generator_body(inout l, id, constructor);
+            return true;
+        }
+    }
+    false
 }
 
 // Keep a generator the planner cannot yet lower as an ordinary function whose
@@ -930,7 +1327,9 @@ fn standalone_item_type(
     params: u32,
     in steps: ChunkSeq[GeneratorStep],
     in locals: ChunkSeq[GeneratorLocal],
-    structured: bool
+    structured: bool,
+    branch_dispatch: bool,
+    branch_item_types: u32
 ) -> u32 {
     let mut item = none();
     let mut has_integer = false;
@@ -947,6 +1346,14 @@ fn standalone_item_type(
             item = delegate.item;
             continue;
         }
+        if let GeneratorAction::BranchDelegateGenerator(_, _) = action {
+            let value = list_at(in l.ast, branch_item_types, i);
+            if value == none() || (item != none() && !same_generator_type(in l.ast, item, value)) {
+                return none();
+            }
+            item = value;
+            continue;
+        }
         if yielded == none() {
             continue;
         }
@@ -961,6 +1368,12 @@ fn standalone_item_type(
             }
         }
         let mut value = standalone_yield_type(inout l, params, node, live, in locals, structured);
+        if value == none() {
+            value = list_at(in l.ast, branch_item_types, i);
+        }
+        if value == none() && branch_dispatch && node.kind == EX_NAME {
+            value = branch_yield_name_type(in l, node.a, in steps, in locals);
+        }
         if value == none() && node.kind == EX_CALL {
             value = generator_scoped_call_result(
                 inout l,
@@ -988,6 +1401,37 @@ fn standalone_item_type(
         return named(inout l, symbol, 0);
     }
     unit(inout l)
+}
+
+fn branch_yield_name_type(
+    in l: L,
+    name: u32,
+    in steps: ChunkSeq[GeneratorStep],
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    // The branch planner gives each binding a unique name. Definitions in
+    // different arms share the same type, even if they need no frame slot.
+    for i in 0..locals.len() {
+        if let Option::Some(local) = locals.try_get(i) {
+            if local.name == name {
+                return local.ty;
+            }
+        }
+    }
+    for i in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            for j in 0..step.statements.len() {
+                let stmt = generator_statement(in l, u32_at(in step.statements, j));
+                if stmt.kind == STMT_LET
+                    && pat_at(in l.ast, stmt.pat).a == name
+                    && type_at(in l.ast, stmt.ty).kind != INFERRED_TYPE
+                {
+                    return stmt.ty;
+                }
+            }
+        }
+    }
+    none()
 }
 
 fn standalone_yield_type(
@@ -1041,7 +1485,7 @@ fn standalone_yield_type(
     none()
 }
 
-fn generator_statement(in l: L, id: u32) -> StmtNode {
+pub fn generator_statement(in l: L, id: u32) -> StmtNode {
     l.ast.stmts.get_or(
         idx_from_raw[StmtNode](id),
         StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
@@ -1052,7 +1496,9 @@ fn register_generator_locals(
     inout l: L,
     in statements: ChunkSeq[u32],
     inout locals: ChunkSeq[GeneratorLocal],
-    original: FnNode
+    original: FnNode,
+    allow_unknown_dead_locals: bool,
+    inout requires_copy_slots: bool
 ) -> bool {
     for i in 0..statements.len() {
         let node = generator_statement(in l, u32_at(in statements, i));
@@ -1107,10 +1553,19 @@ fn register_generator_locals(
                 false
             )
         };
-        if pattern.kind != PAT_BIND || ty == none() {
+        if pattern.kind != PAT_BIND {
             return false;
         }
-        register_flat_local(inout l, inout locals, ty, node.mutable, pattern.a);
+        let local_type = if ty == none() {
+            if !allow_unknown_dead_locals || type_at(in l.ast, node.ty).kind != INFERRED_TYPE {
+                return false;
+            }
+            requires_copy_slots = true;
+            node.ty
+        } else {
+            ty
+        };
+        register_flat_local(inout l, inout locals, local_type, node.mutable, pattern.a);
     }
     true
 }
@@ -1217,7 +1672,7 @@ fn generator_local_type(
     none()
 }
 
-fn generator_local(
+pub fn generator_local(
     inout l: L,
     ty: u32,
     mutable: bool,
@@ -1254,7 +1709,8 @@ fn generator_local(
         mutable,
         owned: tracked || cursor.is_some(),
         tracked,
-        linear
+        linear,
+        parameter: false
     }
 }
 
@@ -1304,9 +1760,12 @@ fn generator_steps(
     inout l: L,
     original: FnNode,
     yield_symbol: u32,
+    keep_final_bindings_local: bool,
+    allow_unknown_dead_locals: bool,
     inout locals: ChunkSeq[GeneratorLocal],
     inout supported: bool,
-    inout returns: u64
+    inout returns: u64,
+    inout requires_copy_slots: bool
 ) -> ChunkSeq[GeneratorStep] {
     let body = ex(in l, original.body);
     let mut steps = ChunkSeq::new[GeneratorStep]();
@@ -1323,12 +1782,21 @@ fn generator_steps(
         if node.kind == STMT_EXPR && value.kind == EX_UNARY && value.a == yield_symbol {
             let statements = replace(inout pending, sink ChunkSeq::new[u32]());
             let restore = locals.len();
-            if supported {
+            // No source code runs after a final, top-level yield. Its
+            // bindings stay in that state when the item type is explicit.
+            let final_yield = i == statement_count
+                || (inc(i) == statement_count && body.b == none());
+            let needs_slots = !keep_final_bindings_local
+                || !final_yield
+                || type_at(in l.ast, original.result).kind == INFERRED_TYPE;
+            if supported && needs_slots {
                 supported = register_generator_locals(
                     inout l,
                     in statements,
                     inout locals,
-                    original
+                    original,
+                    allow_unknown_dead_locals,
+                    inout requires_copy_slots
                 );
             }
             steps.push(sink GeneratorStep {
@@ -1374,7 +1842,7 @@ struct GeneratorFlow {
     supported: bool
 }
 
-copy struct GeneratorLoop {
+pub copy struct GeneratorLoop {
     again: u64,
     exit: u64
 }
@@ -2882,9 +3350,14 @@ fn generator_match_subject_type(inout l: L, in flow: GeneratorFlow, live: u64, i
 }
 
 fn generator_range_type(inout l: L, in flow: GeneratorFlow, live: u64, range: ExprNode) -> u32 {
-    let mut ty = generator_match_subject_type(inout l, in flow, live, range.a);
+    let start = ex(in l, range.a);
+    let start_literal = start.kind == EX_LITERAL && lit_at(in l.ast, start.a).kind == LIT_INT;
+    // An unsuffixed lower bound takes its width from the other bound.
+    let first = if start_literal { range.b } else { range.a };
+    let mut ty = generator_comparison_type(inout l, in flow, live, first);
     if ty == none() {
-        ty = generator_match_subject_type(inout l, in flow, live, range.b);
+        let second = if start_literal { range.a } else { range.b };
+        ty = generator_comparison_type(inout l, in flow, live, second);
     }
     let node = type_at(in l.ast, ty);
     if node.kind == TYPE_NAMED && node.b == 0 {
@@ -3163,7 +3636,7 @@ fn plan_generator_iteration(
     plan_generator_value(inout l, inout flow, body, node.c, advance, loop_, yield_symbol, 0);
 }
 
-fn generator_indexed_item(
+pub fn generator_indexed_item(
     inout l: L,
     start: u64,
     cursor: u32,
@@ -3284,6 +3757,27 @@ fn plan_generator_pattern(
 
 // The declared type of `field` in the nongeneric struct type `ty`, or none.
 fn generator_struct_field_type(in l: L, ty: TypeNode, field: u32) -> u32 {
+    if let Option::Some((member, 0)) = generator_record_field(in l, ty, field) {
+        return member;
+    }
+    none()
+}
+
+pub fn generator_field_result(inout l: L, ty: TypeNode, field: u32) -> u32 {
+    let Option::Some((member, generics)) = generator_record_field(in l, ty, field) else {
+        return none();
+    };
+    if generics == 0 {
+        return member;
+    }
+    if list_len(in l.ast, generics) != list_len(in l.ast, ty.b) {
+        return none();
+    }
+    let variables = generator_named_type_parameters(inout l, generics);
+    generator_item_instance(inout l, member, variables, ty.b)
+}
+
+fn generator_record_field(in l: L, ty: TypeNode, field: u32) -> Option[(u32, u32)] {
     for i in 0..l.ast.adts.len() {
         let decl = match l.ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
             Option::Some(decl) => decl,
@@ -3292,15 +3786,15 @@ fn generator_struct_field_type(in l: L, ty: TypeNode, field: u32) -> u32 {
         if decl.name != ty.a {
             continue;
         }
-        if decl.is_enum || decl.generics != 0 || list_len(in l.ast, decl.variants) != 1 {
-            return none();
+        if decl.is_enum || list_len(in l.ast, decl.variants) != 1 {
+            return Option::None;
         }
         let variant = match l.ast
             .variants
             .get(idx_from_raw[VariantNode](list_at(in l.ast, decl.variants, 0)))
         {
             Option::Some(variant) => variant,
-            Option::None => return none(),
+            Option::None => return Option::None,
         };
         for j in 0..list_len(in l.ast, variant.fields) {
             if let Option::Some(member) = l.ast
@@ -3308,16 +3802,16 @@ fn generator_struct_field_type(in l: L, ty: TypeNode, field: u32) -> u32 {
                 .get(idx_from_raw[FieldNode](list_at(in l.ast, variant.fields, j)))
             {
                 if member.name == field {
-                    return member.ty;
+                    return Option::Some((member.ty, decl.generics));
                 }
             }
         }
-        return none();
+        return Option::None;
     }
-    none()
+    Option::None
 }
 
-fn generator_payload_type(in l: L, ty: TypeNode, variant: u32) -> u32 {
+pub fn generator_payload_type(in l: L, ty: TypeNode, variant: u32) -> u32 {
     let len = list_len(in l.ast, ty.b);
     if len == 1
         && generator_name_is(in l, ty.a, OPTION_TYPE)
@@ -3382,7 +3876,7 @@ fn generator_expr_type(in l: L, id: u32) -> u32 {
 }
 
 // The pattern ids of the names `id` binds, outermost first.
-fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
+pub fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
     let pat = pat_at(in ast, id);
     if pat.kind == PAT_BIND {
         bound.push(id);
@@ -3398,32 +3892,32 @@ fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
     }
 }
 
-fn generator_at(in l: L) -> u64 {
+pub fn generator_at(in l: L) -> u64 {
     l.span_base +% inc(l.ast.exprs.len() *% GENERATOR_SPAN_STRIDE)
 }
 
-fn generator_bind_pattern(inout l: L, start: u64, name: u32) -> u32 {
+pub fn generator_bind_pattern(inout l: L, start: u64, name: u32) -> u32 {
     // Binding and expression types share a span-keyed table. Allocate
     // pattern endpoints separately from the generated expression endpoints.
     let end = l.span_base +% (inc(l.ast.pats.len()) *% GENERATOR_SPAN_STRIDE);
     mkp(inout l, PAT_BIND, start, end, name, none(), none())
 }
 
-fn generator_name(inout l: L, start: u64, name: u32) -> u32 {
+pub fn generator_name(inout l: L, start: u64, name: u32) -> u32 {
     mk(inout l, EX_NAME, start, generator_at(in l), name, none(), none())
 }
 
-fn generator_number(inout l: L, start: u64, negative: bool, n: u64) -> u32 {
+pub fn generator_number(inout l: L, start: u64, negative: bool, n: u64) -> u32 {
     let number = lit(inout l, LIT_INT, negative, n);
     mk(inout l, EX_LITERAL, start, generator_at(in l), number, none(), none())
 }
 
-fn generator_field(inout l: L, frame: GeneratorFrame, field: u32) -> u32 {
+pub fn generator_field(inout l: L, frame: GeneratorFrame, field: u32) -> u32 {
     let receiver = generator_name(inout l, frame.start, frame.receiver);
     mk(inout l, EX_FIELD, frame.start, generator_at(in l), receiver, field, none())
 }
 
-fn generator_binding(inout l: L, start: u64, name: u32, ty: u32, value: u32) -> u32 {
+pub fn generator_binding(inout l: L, start: u64, name: u32, ty: u32, value: u32) -> u32 {
     let pat = generator_bind_pattern(inout l, start, name);
     let_stmt(inout l, pat, ty, value, false)
 }
@@ -3440,7 +3934,7 @@ fn generator_set_field(inout l: L, frame: GeneratorFrame, name: u32, value: u32)
     expr_stmt(inout l, assignment)
 }
 
-fn generator_option_type(inout l: L, item: u32) -> u32 {
+pub fn generator_option_type(inout l: L, item: u32) -> u32 {
     let args = mark(in l);
     push(inout l, item);
     let args = list_from(inout l, args);
@@ -3448,7 +3942,7 @@ fn generator_option_type(inout l: L, item: u32) -> u32 {
     named(inout l, option, args)
 }
 
-fn generator_option(inout l: L, start: u64, item: u32, value: u32) -> u32 {
+pub fn generator_option(inout l: L, start: u64, item: u32, value: u32) -> u32 {
     if value == none() {
         let absent = l.ast.names.intern(in OPTION_ABSENT).id();
         return generator_name(inout l, start, absent);
@@ -3498,7 +3992,7 @@ fn generator_empty_sequence(inout l: L, start: u64, ty: u32) -> u32 {
 }
 
 // Exchange a frame slot without implicitly dropping its previous value.
-fn generator_take(inout l: L, frame: GeneratorFrame, field: u32, replacement: u32) -> u32 {
+pub fn generator_take(inout l: L, frame: GeneratorFrame, field: u32, replacement: u32) -> u32 {
     let place = generator_field(inout l, frame, field);
     let name = l.ast.names.intern(in GENERATOR_REPLACE).id();
     let callee = generator_name(inout l, frame.start, name);
@@ -3564,7 +4058,7 @@ fn generator_capture_index(in l: L, captures: u32, name: u32, by_field: bool) ->
 // Capture parameters have no local definitions. Conservatively count every
 // reference, including references inside an opaque expression. The ordinary
 // ownership checker still decides whether that expression borrows or moves it.
-fn generator_mentions_capture(in l: L, id: u32, name: u32) -> bool {
+pub fn generator_mentions_capture(in l: L, id: u32, name: u32) -> bool {
     if id == none() {
         return false;
     }
@@ -3686,7 +4180,7 @@ fn generator_pc_literal(in l: L, id: u32) -> u32 {
     n32(value.bits)
 }
 
-fn generator_capture_edges(inout l: L, action: GeneratorAction) -> u32 {
+pub fn generator_capture_edges(inout l: L, action: GeneratorAction) -> u32 {
     let edges = mark(in l);
     match action {
         GeneratorAction::JumpGenerator(next) | GeneratorAction::BindGenerator(_, next)
@@ -3719,6 +4213,10 @@ fn generator_capture_edges(inout l: L, action: GeneratorAction) -> u32 {
         GeneratorAction::DelegateGenerator(poll) => {
             push(inout l, n32(poll.again));
             push(inout l, n32(poll.target));
+        },
+        GeneratorAction::BranchDelegateGenerator(poll, next) => {
+            push(inout l, n32(poll));
+            push(inout l, n32(next));
         },
         _ => push(inout l, none()),
     }
@@ -4005,14 +4503,22 @@ fn generator_segment(
     let stmts = mark(in l);
     generator_capture_params(inout l, frame, params);
     generator_restore_live_locals(inout l, frame, in locals, pc);
-    for i in 0..step.restore {
-        if let Option::Some(local) = locals.try_get(i) {
-            if !local.tracked && local.shadowed_at >= step.restore {
-                let restore = generator_restore(inout l, frame, local);
-                push(inout l, restore);
+    let (saved, pattern) = if frame.copy_slots != 0 && pc != 0 {
+        let row = list_at(in l.ast, frame.copy_slots, pc -% 1);
+        restore_copy_slots(inout l, frame, in locals, row)
+    } else {
+        if frame.copy_slots == 0 {
+            for i in 0..step.restore {
+                if let Option::Some(local) = locals.try_get(i) {
+                    if !local.tracked && local.shadowed_at >= step.restore {
+                        let restore = generator_restore(inout l, frame, local);
+                        push(inout l, restore);
+                    }
+                }
             }
         }
-    }
+        (none(), none())
+    };
     for i in 0..step.statements.len() {
         push(inout l, u32_at(in step.statements, i));
     }
@@ -4022,10 +4528,14 @@ fn generator_segment(
         let name = l.ast.names.intern(in GENERATOR_ITEM).id();
         let bind = generator_binding(inout l, frame.start, name, frame.item, step.item);
         push(inout l, bind);
-        for i in 0..step.save {
-            if let Option::Some(local) = locals.try_get(i) {
-                if !local.tracked && local.shadowed_at >= step.save {
-                    generator_save(inout l, frame, local, local.name);
+        if frame.copy_slots != 0 {
+            save_copy_slots(inout l, frame, in locals, pc);
+        } else {
+            for i in 0..step.save {
+                if let Option::Some(local) = locals.try_get(i) {
+                    if !local.tracked && local.shadowed_at >= step.save {
+                        generator_save(inout l, frame, local, local.name);
+                    }
                 }
             }
         }
@@ -4038,6 +4548,12 @@ fn generator_segment(
     let statements = list_from(inout l, stmts);
     let result = generator_option(inout l, frame.start, frame.item, value);
     let body = mk(inout l, EX_BLOCK, frame.start, generator_at(in l), statements, result, none());
+    if saved != none() {
+        let fallback = mkp(inout l, PAT_WILD, frame.start, frame.start, none(), none(), none());
+        let absent = generator_option(inout l, frame.start, frame.item, none());
+        let arms = option_arms(inout l, pattern, body, fallback, absent);
+        return mk(inout l, EX_MATCH, frame.start, generator_at(in l), saved, arms, none());
+    }
     generator_restore_live_captures(inout l, frame, pc, body)
 }
 
@@ -4045,7 +4561,10 @@ fn generator_capture_params(inout l: L, frame: GeneratorFrame, params: u32) {
     for i in 0..list_len(in l.ast, params) {
         let param = l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)));
         if let Option::Some(param) = param {
-            if generator_capture_index(in l, frame.captures, param.name, false) != none() {
+            if generator_capture_index(in l, frame.captures, param.name, false) != none()
+                || (frame.entry.is_some()
+                    && branch_owned_parameter(in l.ast, frame.generics, param))
+            {
                 continue;
             }
             let value = if generator_slot_owner_type(in l.ast, param.ty) {
@@ -4129,6 +4648,148 @@ fn generator_flow_scope(
 fn generator_flow_stop(inout l: L, frame: GeneratorFrame, value: u32) -> u32 {
     let output = generator_option(inout l, frame.start, frame.item, value);
     mk(inout l, EX_BREAK, frame.start, generator_at(in l), output, none(), none())
+}
+
+fn branch_generator_jump(
+    inout l: L,
+    frame: GeneratorFrame,
+    pc_name: u32,
+    target: u32,
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    let start = frame.start;
+    let pc = generator_name(inout l, start, pc_name);
+    let equals = l.ast.names.intern(in "=").id();
+    let assign = mk(inout l, EX_ASSIGN, start, generator_at(in l), equals, pc, target);
+    let statements = mark(in l);
+    let next = w(generator_pc_literal(in l, target));
+    save_copy_slots(inout l, frame, in locals, next);
+    let stmt = expr_stmt(inout l, assign);
+    push(inout l, stmt);
+    let statements = list_from(inout l, statements);
+    let again = mk(inout l, EX_CONTINUE, start, generator_at(in l), none(), none(), none());
+    mk(inout l, EX_BLOCK, start, generator_at(in l), statements, again, none())
+}
+
+fn branch_generator_segment(
+    inout l: L,
+    frame: GeneratorFrame,
+    params: u32,
+    in step: GeneratorStep,
+    pc_name: u32,
+    in locals: ChunkSeq[GeneratorLocal],
+    pc: u64
+) -> u32 {
+    let statements = mark(in l);
+    generator_capture_params(inout l, frame, params);
+    let row = list_at(in l.ast, frame.copy_slots, pc);
+    let (saved, pattern) = restore_copy_slots(inout l, frame, in locals, row);
+    for i in 0..step.statements.len() {
+        push(inout l, u32_at(in step.statements, i));
+    }
+    let statements = list_from(inout l, statements);
+    let start = frame.start;
+    let tail = match step.action {
+        GeneratorAction::JumpGenerator(next) => {
+            let target = generator_number(inout l, start, false, next);
+            branch_generator_jump(inout l, frame, pc_name, target, in locals)
+        },
+        GeneratorAction::YieldGenerator(next) => {
+            let pending = mark(in l);
+            let name = l.ast.names.intern(in GENERATOR_ITEM).id();
+            let bind = generator_binding(inout l, start, name, frame.item, step.item);
+            push(inout l, bind);
+            save_copy_slots(inout l, frame, in locals, next);
+            let save = generator_set_pc(inout l, frame, false, next);
+            push(inout l, save);
+            let pending = list_from(inout l, pending);
+            let item = generator_name(inout l, start, name);
+            let finish = generator_flow_stop(inout l, frame, item);
+            mk(inout l, EX_BLOCK, start, generator_at(in l), pending, finish, none())
+        },
+        GeneratorAction::BranchDelegateGenerator(poll, next) => {
+            let method = l.ast.names.intern(in GENERATOR_NEXT).id();
+            let value = generator_method_call_with(
+                inout l,
+                start,
+                step.item,
+                method,
+                TyPass::Inout,
+                0
+            );
+            let item = l.ast.names.intern(in GENERATOR_ITEM).id();
+            let payload = generator_bind_pattern(inout l, start, item);
+            let (some, absent) = option_payload_patterns(inout l, payload, start);
+            let pending = mark(in l);
+            save_copy_slots(inout l, frame, in locals, poll);
+            let save = generator_set_pc(inout l, frame, false, poll);
+            push(inout l, save);
+            let pending = list_from(inout l, pending);
+            let item = generator_name(inout l, start, item);
+            let finish = generator_flow_stop(inout l, frame, item);
+            let some_body = mk(
+                inout l,
+                EX_BLOCK,
+                start,
+                generator_at(in l),
+                pending,
+                finish,
+                none()
+            );
+            let target = generator_number(inout l, start, false, next);
+            let absent_body = branch_generator_jump(inout l, frame, pc_name, target, in locals);
+            let arms = option_arms(inout l, some, some_body, absent, absent_body);
+            mk(inout l, EX_MATCH, start, generator_at(in l), value, arms, none())
+        },
+        GeneratorAction::SelectGenerator(choose) => {
+            let node = ex(in l, choose);
+            if node.kind == EX_IF {
+                let yes = branch_generator_jump(inout l, frame, pc_name, node.b, in locals);
+                let no = branch_generator_jump(inout l, frame, pc_name, node.c, in locals);
+                mk(inout l, EX_IF, start, generator_at(in l), node.a, yes, no)
+            } else {
+                let arms = mark(in l);
+                for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+                    let at = i *% GENERATOR_MATCH_ARM_WORDS;
+                    let pattern = list_at(in l.ast, node.b, at);
+                    let target = list_at(in l.ast, node.b, inc(at));
+                    let jump = branch_generator_jump(inout l, frame, pc_name, target, in locals);
+                    push(inout l, pattern);
+                    push(inout l, jump);
+                }
+                let arms = list_from(inout l, arms);
+                mk(inout l, EX_MATCH, start, generator_at(in l), node.a, arms, none())
+            }
+        },
+        _ => generator_flow_stop(inout l, frame, none()),
+    };
+    let body = mk(inout l, EX_BLOCK, start, generator_at(in l), statements, tail, none());
+    if saved == none() {
+        return body;
+    }
+    let wildcard = mkp(inout l, PAT_WILD, start, start, none(), none(), none());
+    let absent = generator_flow_stop(inout l, frame, none());
+    let arms = option_arms(inout l, pattern, body, wildcard, absent);
+    mk(inout l, EX_MATCH, start, generator_at(in l), saved, arms, none())
+}
+
+fn save_copy_slots(
+    inout l: L,
+    frame: GeneratorFrame,
+    in locals: ChunkSeq[GeneratorLocal],
+    pc: u64
+) {
+    let row = list_at(in l.ast, frame.copy_slots, pc);
+    for i in 0..list_len(in l.ast, row) {
+        if let Option::Some(local) = locals.try_get(w(list_at(in l.ast, row, i))) {
+            // Branch slots have already been taken on entry. Their assignments
+            // move the live binding into the empty slot for the selected edge.
+            let value = generator_name(inout l, frame.start, local.name);
+            let saved = generator_option(inout l, frame.start, local.ty, value);
+            let assignment = generator_set_field(inout l, frame, local.field, saved);
+            push(inout l, assignment);
+        }
+    }
 }
 
 fn generator_visible_params(
@@ -4460,7 +5121,17 @@ fn generator_next(
         if let Option::Some(step) = steps.try_get(pc) {
             let lit = lit(inout l, LIT_INT, false, pc);
             let pat = mkp(inout l, PAT_LITERAL, frame.start, frame.start, lit, none(), none());
-            let body = if structured {
+            let body = if frame.entry.is_some() {
+                branch_generator_segment(
+                    inout l,
+                    frame,
+                    original.params,
+                    in step,
+                    pc_name,
+                    in locals,
+                    pc
+                )
+            } else if structured {
                 generator_flow_segment(
                     inout l,
                     frame,
@@ -4502,6 +5173,16 @@ fn generator_next(
         dispatch
     };
     let body = mk(inout l, EX_BLOCK, frame.start, generator_at(in l), statements, dispatch, none());
+    generator_next_function(inout l, frame, state_ty, original, body)
+}
+
+fn generator_next_function(
+    inout l: L,
+    frame: GeneratorFrame,
+    state_ty: u32,
+    original: FnNode,
+    body: u32
+) -> u32 {
     let param = l.ast.params.alloc(ParamNode {
         name: frame.receiver,
         pass: TyPass::Inout,
@@ -4596,7 +5277,7 @@ fn generator_method_call(inout l: L, start: u64, receiver: u32, method: u32, pas
     generator_method_call_with(inout l, start, value, method, pass, 0)
 }
 
-fn generator_method_call_with(
+pub fn generator_method_call_with(
     inout l: L,
     start: u64,
     value: u32,
@@ -4608,6 +5289,25 @@ fn generator_method_call_with(
     let place = mk(inout l, EX_UNARY, start, generator_at(in l), mode, value, none());
     let callee = mk(inout l, EX_FIELD, start, generator_at(in l), place, method, none());
     mk(inout l, EX_CALL, start, generator_at(in l), callee, 0, arguments)
+}
+
+pub fn generator_method_result(in l: L, receiver: u32, in name: Str) -> u32 {
+    for i in 0..l.ast.impls.len() {
+        if let Option::Some(implementation) = l.ast.impls.get(idx_from_raw[ImplNode](n32(i))) {
+            if implementation.generics != 0
+                || !same_generator_type(in l.ast, implementation.ty, receiver)
+            {
+                continue;
+            }
+            for j in 0..list_len(in l.ast, implementation.methods) {
+                let method = fn_at(in l, list_at(in l.ast, implementation.methods, j));
+                if l.ast.names.symbol_eq(symbol_from_id(method.name), in name) {
+                    return method.result;
+                }
+            }
+        }
+    }
+    none()
 }
 
 fn generator_catch_poll(inout l: L, frame: GeneratorFrame, step: u32, effect: u32) -> u32 {
@@ -4679,8 +5379,20 @@ fn generator_drain_caught(
     mk(inout l, EX_MATCH, start, generator_at(in l), outcome, arms, none())
 }
 
-fn generator_drain_body(inout l: L, frame: GeneratorFrame, ty: u32, failure: u32) -> u32 {
+fn generator_drain_body(
+    inout l: L,
+    frame: GeneratorFrame,
+    ty: u32,
+    failure: u32,
+    simple: bool
+) -> u32 {
     let start = frame.start;
+    if simple {
+        let wild = mkp(inout l, PAT_WILD, start, start, none(), none(), none());
+        let owner = generator_name(inout l, start, frame.receiver);
+        let discard = mk(inout l, EX_TUPLE, start, generator_at(in l), 0, none(), none());
+        return mk(inout l, EX_FOR, start, generator_at(in l), wild, owner, discard);
+    }
     let cursor = l.ast.names.intern(in GENERATOR_DRAIN_CURSOR).id();
     let next = l.ast.names.intern(in GENERATOR_NEXT).id();
     let stmts = mark(in l);
@@ -4767,7 +5479,15 @@ fn generator_exhaust_body(
         }
     }
     let bind_fields = list_from(inout l, bind_fields);
-    let frame_pattern = mkp(inout l, PAT_CONSTRUCTOR, start, start, frame_name, bind_fields, 0);
+    let frame_pattern = mkp(
+        inout l,
+        PAT_CONSTRUCTOR,
+        start,
+        start,
+        frame_name,
+        bind_fields,
+        NAMED_PATTERN_FIELDS
+    );
     let value = generator_name(inout l, start, frame.receiver);
     if exact {
         let done = mk(inout l, EX_TUPLE, start, generator_at(in l), 0, none(), none());
@@ -4795,7 +5515,7 @@ fn generator_consuming_method(
         projection_passes: 0,
         ty,
         start,
-        end: start
+        end: n32(l.last)
     });
     let params = mark(in l);
     push(inout l, receiver.raw());
@@ -4889,8 +5609,10 @@ fn generator_try_body(inout l: L, start: u64, step: u32, item: u32, args: u32) -
     let binder = l.ast.names.intern(in GENERATOR_ITEM).id();
     let payload = generator_bind_pattern(inout l, start, binder);
     let (some, absent) = option_payload_patterns(inout l, payload, start);
-    let ok = single_payload_pattern(inout l, start, "Result::Ok", payload);
-    let error = single_payload_pattern(inout l, start, "Result::Err", payload);
+    let ok_payload = generator_bind_pattern(inout l, start, binder);
+    let error_payload = generator_bind_pattern(inout l, start, binder);
+    let ok = single_payload_pattern(inout l, start, "Result::Ok", ok_payload);
+    let error = single_payload_pattern(inout l, start, "Result::Err", error_payload);
     let item_value = generator_name(inout l, start, binder);
     let optional = generator_option(inout l, start, item, item_value);
     let success = generator_variant(inout l, start, "Result::Ok", args, optional);
@@ -4979,6 +5701,346 @@ fn generator_frame_bounds(inout l: L, original: FnNode, frame_name: u32, methods
     list_from(inout l, wheres)
 }
 
+fn linear_variant_name(inout l: L, ty: u32, pc: Option[u64], qualified: bool) -> u32 {
+    let state = type_at(in l.ast, ty).a;
+    l.buf.clear();
+    if qualified {
+        push_name(inout l, state);
+        l.buf.push_str(in "::");
+    }
+    push_name(inout l, state);
+    match pc {
+        Option::Some(index) => {
+            l.buf.push_str(in "_Step_");
+            push_decimal(inout l.buf, index);
+        },
+        Option::None => l.buf.push_str(in "_Done"),
+    }
+    intern_buf(inout l)
+}
+
+fn linear_continuation_type(
+    inout l: L,
+    original: FnNode,
+    frame: u32,
+    args: u32,
+    rows: u32,
+    count: u64,
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    l.buf.clear();
+    l.buf.push_str(in GENERATOR_CONTINUATION_PREFIX);
+    push_name(inout l, frame);
+    let name = intern_buf(inout l);
+    let ty = named(inout l, name, args);
+    let variants = mark(in l);
+    for pc in 0..count {
+        let row = list_at(in l.ast, rows, pc);
+        let fields = mark(in l);
+        for i in 0..list_len(in l.ast, row) {
+            let slot = w(list_at(in l.ast, row, i));
+            if let Option::Some(local) = locals.try_get(slot) {
+                l.buf.clear();
+                push_decimal(inout l.buf, i);
+                let label = intern_buf(inout l);
+                let field = l.ast.fields.alloc(FieldNode {
+                    name: label,
+                    ty: local.ty,
+                    modality: NO_AST_MODE,
+                    temperature: NO_FIELD_TEMPERATURE
+                });
+                push(inout l, field.raw());
+            }
+        }
+        let fields = list_from(inout l, fields);
+        let variant_name = linear_variant_name(inout l, ty, Option::Some(pc), false);
+        let variant = l.ast
+            .variants
+            .alloc(VariantNode { name: variant_name, fields, named: false });
+        push(inout l, variant.raw());
+    }
+    let done = linear_variant_name(inout l, ty, Option::None, false);
+    let variant = l.ast.variants.alloc(VariantNode { name: done, fields: 0, named: false });
+    push(inout l, variant.raw());
+    let variants = list_from(inout l, variants);
+    let adt = l.ast.adts.alloc(AdtNode {
+        name,
+        mode: LINEAR_AST_MODE,
+        generics: original.generics,
+        variants,
+        is_enum: true,
+        tiled: false,
+        tile_width: 0,
+        wire: false,
+        start: original.start,
+        end: original.end
+    });
+    let item = item_node(inout l, ADT_ITEM, adt.raw());
+    l.extra.push(item);
+    ty
+}
+
+fn linear_state_value(
+    inout l: L,
+    frame: GeneratorFrame,
+    pc: Option[u64],
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    let start = frame.start;
+    let ty = type_at(in l.ast, frame.pc_type);
+    let name = linear_variant_name(inout l, frame.pc_type, pc, true);
+    let callee = generator_name(inout l, start, name);
+    let row = if let Option::Some(index) = pc {
+        list_at(in l.ast, frame.copy_slots, index)
+    } else {
+        0
+    };
+    if row == 0 && ty.b == 0 {
+        return callee;
+    }
+    let args = mark(in l);
+    for i in 0..list_len(in l.ast, row) {
+        if let Option::Some(local) = locals.try_get(w(list_at(in l.ast, row, i))) {
+            let value = generator_name(inout l, start, local.name);
+            let argument = l.ast.args.alloc(ArgNode {
+                pass: TyPass::Sink,
+                explicit: true,
+                expr: value,
+                projections: 0
+            });
+            push(inout l, argument.raw());
+        }
+    }
+    let args = list_from(inout l, args);
+    mk(inout l, EX_CALL, start, generator_at(in l), callee, ty.b, args)
+}
+
+fn linear_discharge(inout l: L, frame: GeneratorFrame, outer: u32, next: u32) -> u32 {
+    let previous = generator_take(inout l, frame, frame.state, next);
+    let fields = mark(in l);
+    push(inout l, frame.state);
+    push(inout l, previous);
+    let fields = list_from(inout l, fields);
+    let name = type_at(in l.ast, outer).a;
+    let value = mk(inout l, EX_STRUCT, frame.start, generator_at(in l), name, fields, none());
+    let method = l.ast.names.intern(in GENERATOR_EXHAUST_METHOD).id();
+    generator_method_call_with(inout l, frame.start, value, method, TyPass::Sink, 0)
+}
+
+fn linear_variant_pattern(inout l: L, frame: GeneratorFrame, pc: Option[u64], fields: u32) -> u32 {
+    let name = linear_variant_name(inout l, frame.pc_type, pc, true);
+    mkp(inout l, PAT_CONSTRUCTOR, frame.start, frame.start, name, fields, 0)
+}
+
+fn linear_exhaust_body(inout l: L, frame: GeneratorFrame, outer: u32) -> u32 {
+    let saved = l.ast.names.intern(in GENERATOR_SAVED_STATE).id();
+    let payload = generator_bind_pattern(inout l, frame.start, saved);
+    let fields = mark(in l);
+    push(inout l, frame.state);
+    push(inout l, payload);
+    let fields = list_from(inout l, fields);
+    let name = type_at(in l.ast, outer).a;
+    let pattern = mkp(
+        inout l,
+        PAT_CONSTRUCTOR,
+        frame.start,
+        frame.start,
+        name,
+        fields,
+        NAMED_PATTERN_FIELDS
+    );
+    let value = generator_name(inout l, frame.start, frame.receiver);
+    let statements = mark(in l);
+    let bind = let_stmt(inout l, pattern, outer, value, false);
+    push(inout l, bind);
+    let statements = list_from(inout l, statements);
+    let done = linear_variant_pattern(inout l, frame, Option::None, 0);
+    let empty = mk(inout l, EX_TUPLE, frame.start, generator_at(in l), 0, none(), none());
+    let arms = mark(in l);
+    push(inout l, done);
+    push(inout l, empty);
+    let arms = list_from(inout l, arms);
+    let saved = generator_name(inout l, frame.start, saved);
+    let finish = mk(inout l, EX_MATCH, frame.start, generator_at(in l), saved, arms, none());
+    mk(inout l, EX_BLOCK, frame.start, generator_at(in l), statements, finish, none())
+}
+
+fn linear_yield_exit(
+    inout l: L,
+    frame: GeneratorFrame,
+    outer: u32,
+    next: u64,
+    item: u32,
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    let start = frame.start;
+    let name = l.ast.names.intern(in GENERATOR_ITEM).id();
+    let statements = mark(in l);
+    if item != none() {
+        let bind = generator_binding(inout l, start, name, frame.item, item);
+        push(inout l, bind);
+    }
+    let state = linear_state_value(inout l, frame, Option::Some(next), in locals);
+    let discharge = linear_discharge(inout l, frame, outer, state);
+    let replace = expr_stmt(inout l, discharge);
+    push(inout l, replace);
+    let statements = list_from(inout l, statements);
+    let item = generator_name(inout l, start, name);
+    let stop = generator_flow_stop(inout l, frame, item);
+    mk(inout l, EX_BLOCK, start, generator_at(in l), statements, stop, none())
+}
+
+fn linear_branch_exit(
+    inout l: L,
+    frame: GeneratorFrame,
+    outer: u32,
+    in step: GeneratorStep,
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    let start = frame.start;
+    match step.action {
+        GeneratorAction::JumpGenerator(next) =>
+            linear_state_value(inout l, frame, Option::Some(next), in locals),
+        GeneratorAction::YieldGenerator(next) =>
+            linear_yield_exit(inout l, frame, outer, next, step.item, in locals),
+        GeneratorAction::BranchDelegateGenerator(poll, next) => {
+            let method = l.ast.names.intern(in GENERATOR_NEXT).id();
+            let value = generator_method_call_with(
+                inout l,
+                start,
+                step.item,
+                method,
+                TyPass::Inout,
+                0
+            );
+            let item = l.ast.names.intern(in GENERATOR_ITEM).id();
+            let payload = generator_bind_pattern(inout l, start, item);
+            let (some, absent) = option_payload_patterns(inout l, payload, start);
+            let yielded = linear_yield_exit(inout l, frame, outer, poll, none(), in locals);
+            let finished = linear_state_value(inout l, frame, Option::Some(next), in locals);
+            let arms = option_arms(inout l, some, yielded, absent, finished);
+            mk(inout l, EX_MATCH, start, generator_at(in l), value, arms, none())
+        },
+        GeneratorAction::SelectGenerator(choice) => {
+            let node = ex(in l, choice);
+            if node.kind == EX_IF {
+                let yes = w(generator_pc_literal(in l, node.b));
+                let no = w(generator_pc_literal(in l, node.c));
+                let yes = linear_state_value(inout l, frame, Option::Some(yes), in locals);
+                let no = linear_state_value(inout l, frame, Option::Some(no), in locals);
+                return mk(inout l, EX_IF, start, generator_at(in l), node.a, yes, no);
+            }
+            let arms = mark(in l);
+            for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+                let at = i *% GENERATOR_MATCH_ARM_WORDS;
+                let pattern = list_at(in l.ast, node.b, at);
+                let target = w(generator_pc_literal(in l, list_at(in l.ast, node.b, inc(at))));
+                let next = linear_state_value(inout l, frame, Option::Some(target), in locals);
+                push(inout l, pattern);
+                push(inout l, next);
+            }
+            let arms = list_from(inout l, arms);
+            mk(inout l, EX_MATCH, start, generator_at(in l), node.a, arms, none())
+        },
+        _ => generator_flow_stop(inout l, frame, none()),
+    }
+}
+
+fn linear_branch_arm(
+    inout l: L,
+    frame: GeneratorFrame,
+    outer: u32,
+    pc: u64,
+    in step: GeneratorStep,
+    in locals: ChunkSeq[GeneratorLocal]
+) -> (u32, u32) {
+    let start = frame.start;
+    let row = list_at(in l.ast, frame.copy_slots, pc);
+    let mut restores = ChunkSeq::new[u32]();
+    let fields = mark(in l);
+    for i in 0..list_len(in l.ast, row) {
+        let slot = w(list_at(in l.ast, row, i));
+        if let Option::Some(local) = locals.try_get(slot) {
+            l.buf.clear();
+            push_decimal(inout l.buf, i);
+            let label = intern_buf(inout l);
+            l.buf.clear();
+            l.buf.push_str(in GENERATOR_SAVED_PREFIX);
+            push_decimal(inout l.buf, slot);
+            let saved = intern_buf(inout l);
+            let binding = generator_bind_pattern(inout l, start, saved);
+            push(inout l, label);
+            push(inout l, binding);
+            let pattern = generator_bind_pattern(inout l, start, local.name);
+            let value = generator_name(inout l, start, saved);
+            let bind = let_stmt(inout l, pattern, local.ty, value, local.mutable);
+            restores.push(bind);
+        }
+    }
+    let fields = list_from(inout l, fields);
+    let pattern = linear_variant_pattern(inout l, frame, Option::Some(pc), fields);
+    let statements = mark(in l);
+    for i in 0..restores.len() {
+        push(inout l, u32_at(in restores, i));
+    }
+    for i in 0..step.statements.len() {
+        push(inout l, u32_at(in step.statements, i));
+    }
+    let statements = list_from(inout l, statements);
+    let tail = linear_branch_exit(inout l, frame, outer, in step, in locals);
+    let branch = mk(inout l, EX_BLOCK, start, generator_at(in l), statements, tail, none());
+    (pattern, branch)
+}
+
+fn linear_branch_next(
+    inout l: L,
+    frame: GeneratorFrame,
+    outer: u32,
+    original: FnNode,
+    in steps: ChunkSeq[GeneratorStep],
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    let start = frame.start;
+    let arms = mark(in l);
+    for pc in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(pc) {
+            let (pattern, body) = linear_branch_arm(inout l, frame, outer, pc, in step, in locals);
+            push(inout l, pattern);
+            push(inout l, body);
+        }
+    }
+    let done = linear_variant_pattern(inout l, frame, Option::None, 0);
+    let stop = generator_flow_stop(inout l, frame, none());
+    push(inout l, done);
+    push(inout l, stop);
+    let arms = list_from(inout l, arms);
+    let pc = l.ast.names.intern(in GENERATOR_PC).id();
+    let value = generator_name(inout l, start, pc);
+    let poll = mk(inout l, EX_MATCH, start, generator_at(in l), value, arms, none());
+    let done = linear_state_value(inout l, frame, Option::None, in locals);
+    let previous = generator_take(inout l, frame, frame.state, done);
+    let next = l.ast.names.intern(in GENERATOR_NEXT_STATE).id();
+    let statements = mark(in l);
+    let restore = generator_binding(inout l, start, pc, frame.pc_type, previous);
+    let following = generator_binding(inout l, start, next, frame.pc_type, poll);
+    push(inout l, restore);
+    push(inout l, following);
+    let statements = list_from(inout l, statements);
+    let value = generator_name(inout l, start, next);
+    let advance = linear_discharge(inout l, frame, outer, value);
+    let step = mk(inout l, EX_BLOCK, start, generator_at(in l), statements, advance, none());
+    let body = mk(inout l, EX_LOOP, start, generator_at(in l), step, none(), none());
+    generator_next_function(inout l, frame, outer, original, body)
+}
+
+fn linear_branch_drain(inout l: L, frame: GeneratorFrame) -> u32 {
+    let start = frame.start;
+    let pat = mkp(inout l, PAT_WILD, start, start, none(), none(), none());
+    let source = generator_name(inout l, start, frame.receiver);
+    let body = mk(inout l, EX_TUPLE, start, generator_at(in l), 0, none(), none());
+    mk(inout l, EX_FOR, start, generator_at(in l), pat, source, body)
+}
+
 fn generator_frame(
     inout l: L,
     id: u32,
@@ -4989,13 +6051,23 @@ fn generator_frame(
     method: bool,
     linear: bool,
     captures: u32,
-    capture_flow: u32
+    capture_flow: u32,
+    copy_slots: u32,
+    entry: Option[u64]
 ) -> u32 {
+    let extra_start = l.extra.len();
     let mut original = original;
     l.buf.clear();
     if method {
-        l.buf.push_str(in GENERATOR_METHOD_FRAME_PREFIX);
-        push_decimal(inout l.buf, w(original.start));
+        if let Option::Some(owner) = generator_owned_receiver(in l, original) {
+            if entry.is_some() {
+                push_generator_method_frame_name(inout l, owner, original.name);
+            }
+        }
+        if l.buf.len() == 0 {
+            l.buf.push_str(in GENERATOR_METHOD_FRAME_PREFIX);
+            push_decimal(inout l.buf, w(original.start));
+        }
     } else {
         l.buf.push_str(in GENERATOR_FRAME_PREFIX);
         push_name(inout l, original.name);
@@ -5003,12 +6075,26 @@ fn generator_frame(
     let frame_name = intern_buf(inout l);
     let generic_args = generator_named_type_parameters(inout l, original.generics);
     let state_ty = named(inout l, frame_name, generic_args);
-    let i64_name = l.ast.names.intern(in "i64").id();
-    let pc_type = named(inout l, i64_name, 0);
+    let linear_graph = linear && entry.is_some();
+    let pc_type = if linear_graph {
+        linear_continuation_type(
+            inout l,
+            original,
+            frame_name,
+            generic_args,
+            copy_slots,
+            steps.len(),
+            in locals
+        )
+    } else {
+        let i64_name = l.ast.names.intern(in "i64").id();
+        named(inout l, i64_name, 0)
+    };
     let result = generator_option_type(inout l, original.result);
     let state = l.ast.names.intern(in GENERATOR_STATE_FIELD).id();
     let receiver = l.ast.names.intern(in GENERATOR_RECEIVER).id();
     let frame = GeneratorFrame {
+        generics: original.generics,
         start: w(original.start),
         state,
         receiver,
@@ -5016,7 +6102,9 @@ fn generator_frame(
         item: original.result,
         result,
         captures,
-        capture_flow
+        capture_flow,
+        copy_slots,
+        entry
     };
     let fields = mark(in l);
     let tag = l.ast.fields.alloc(FieldNode {
@@ -5031,6 +6119,11 @@ fn generator_frame(
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
+            if linear_graph
+                || (entry.is_some() && branch_owned_parameter(in l.ast, original.generics, param))
+            {
+                continue;
+            }
             let index = generator_capture_index(in l, captures, param.name, false);
             let (field_name, field_ty) = if index == none() {
                 (param.name, param.ty)
@@ -5048,6 +6141,9 @@ fn generator_frame(
         }
     }
     for i in 0..locals.len() {
+        if linear_graph {
+            break;
+        }
         if let Option::Some(local) = locals.try_get(i) {
             let field = l.ast.fields.alloc(FieldNode {
                 name: local.field,
@@ -5081,7 +6177,11 @@ fn generator_frame(
     });
     let adt = item_node(inout l, ADT_ITEM, adt.raw());
     l.extra.push(adt);
-    let next = generator_next(inout l, frame, state_ty, original, in steps, in locals, structured);
+    let next = if linear_graph {
+        linear_branch_next(inout l, frame, state_ty, original, in steps, in locals)
+    } else {
+        generator_next(inout l, frame, state_ty, original, in steps, in locals, structured)
+    };
     let methods = mark(in l);
     push(inout l, next);
     // A path call `TryStream::try_next(inout state)` applies the state's own
@@ -5090,16 +6190,31 @@ fn generator_frame(
     // gets the step, so other generators keep their exact items.
     if !linear && !method && source_names_try_next(in l) {
         let step = fn_at(in l, next);
-        if let Option::Some(try_step) = generator_try_step(inout l, state_ty, frame.item, step) {
-            let try_step = l.ast.fns.alloc(try_step);
-            push(inout l, try_step.raw());
+        if generator_pure(in l.ast, step.effects) {
+            if let Option::Some(try_step) = generator_try_step(
+                inout l,
+                state_ty,
+                frame.item,
+                step
+            ) {
+                let try_step = l.ast.fns.alloc(try_step);
+                push(inout l, try_step.raw());
+            }
         }
     }
     if linear {
         if generator_copy_capture(in l.ast, original.generics, original.result) {
             let drain = l.ast.names.intern(in GENERATOR_DRAIN).id();
             let failure = generator_fail_effect(in l, original.effects);
-            let body = generator_drain_body(inout l, frame, state_ty, failure);
+            let simple = !structured
+                && captures == 0
+                && locals.len() == 0
+                && generator_pure(in l.ast, original.effects);
+            let body = if linear_graph {
+                linear_branch_drain(inout l, frame)
+            } else {
+                generator_drain_body(inout l, frame, state_ty, failure, simple)
+            };
             let method = generator_consuming_method(
                 inout l,
                 frame,
@@ -5111,7 +6226,11 @@ fn generator_frame(
             push(inout l, method);
         }
         let exhaust = l.ast.names.intern(in GENERATOR_EXHAUST_METHOD).id();
-        let body = generator_exhaust_body(inout l, frame, state_ty, frame_name, fields);
+        let body = if linear_graph {
+            linear_exhaust_body(inout l, frame, state_ty)
+        } else {
+            generator_exhaust_body(inout l, frame, state_ty, frame_name, fields)
+        };
         let pure = effects_node(inout l, 0, none());
         let witness = generator_consuming_method(inout l, frame, state_ty, exhaust, body, pure);
         push(inout l, witness);
@@ -5135,13 +6254,22 @@ fn generator_frame(
     }
     let initial = mark(in l);
     push(inout l, state);
-    let zero = generator_number(inout l, frame.start, false, 0);
-    push(inout l, zero);
+    let initial_pc = if linear_graph {
+        linear_state_value(inout l, frame, entry, in locals)
+    } else {
+        generator_number(inout l, frame.start, false, entry.unwrap_or(0))
+    };
+    push(inout l, initial_pc);
     for i in 0..list_len(in l.ast, original.params) {
         if let Option::Some(param) = l.ast
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
+            if linear_graph
+                || (entry.is_some() && branch_owned_parameter(in l.ast, original.generics, param))
+            {
+                continue;
+            }
             let value = generator_name(inout l, frame.start, param.name);
             let index = generator_capture_index(in l, captures, param.name, false);
             if index != none() {
@@ -5156,10 +6284,18 @@ fn generator_frame(
         }
     }
     for i in 0..locals.len() {
+        if linear_graph {
+            break;
+        }
         if let Option::Some(local) = locals.try_get(i) {
             push(inout l, local.field);
-            let empty = generator_option(inout l, frame.start, local.ty, none());
-            push(inout l, empty);
+            let value = if local.parameter {
+                generator_name(inout l, frame.start, local.name)
+            } else {
+                none()
+            };
+            let stored = generator_option(inout l, frame.start, local.ty, value);
+            push(inout l, stored);
         }
     }
     let initial = list_from(inout l, initial);
@@ -5176,7 +6312,244 @@ fn generator_frame(
             none()
         );
     l.ast.fns.set(idx_from_raw[FnNode](id), original);
+    let mut next = l.span_base;
+    generator_number_spans(inout l, original.body, original, inout next);
+    for i in extra_start..l.extra.len() {
+        if let Option::Some(item) = l.ast.items.get(idx_from_raw[ItemNode](u32_at(in l.extra, i))) {
+            if item.kind == IMPL_ITEM {
+                if let Option::Some(implementation) = l.ast
+                    .impls
+                    .get(idx_from_raw[ImplNode](item.node))
+                {
+                    generator_number_method_spans(
+                        inout l,
+                        implementation.methods,
+                        original,
+                        inout next
+                    );
+                }
+            } else if item.kind == CONFORMANCE_ITEM {
+                if let Option::Some(conformance) = l.ast
+                    .confs
+                    .get(idx_from_raw[ConfNode](item.node))
+                {
+                    generator_number_method_spans(
+                        inout l,
+                        conformance.methods,
+                        original,
+                        inout next
+                    );
+                }
+            }
+        }
+    }
     state_ty
+}
+
+fn generator_owned_receiver(in l: L, original: FnNode) -> Option[u32] {
+    if let Option::Some(param) = l.ast
+        .params
+        .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, 0)))
+    {
+        let ty = type_at(in l.ast, param.ty);
+        if ty.kind == TYPE_NAMED
+            && branch_owned_parameter(in l.ast, original.generics, param)
+            && l.ast.names.symbol_eq(symbol_from_id(param.name), in "self")
+        {
+            return Option::Some(ty.a);
+        }
+    }
+    Option::None
+}
+
+fn push_generator_method_frame_name(inout l: L, owner: u32, method: u32) {
+    let mut name = String::new();
+    l.ast.names.resolve_into(symbol_from_id(owner), inout name);
+    l.buf.push_str(in GENERATOR_OWNED_METHOD_FRAME_PREFIX);
+    for index in 0..name.len() {
+        let byte = name.try_byte_at(index).unwrap_or(0);
+        let upper = widen_u64(byte >> 4);
+        let lower = widen_u64(byte & 0xf);
+        l.buf.push_str(in GENERATOR_HEX_DIGITS[upper..inc(upper)]);
+        l.buf.push_str(in GENERATOR_HEX_DIGITS[lower..inc(lower)]);
+    }
+    l.buf.push_str(in "_");
+    push_name(inout l, method);
+}
+
+// The Rust parser assigns generated keys in tree postorder. Arena allocation
+// order also includes unused nodes, so it cannot supply the published keys.
+fn generator_number_method_spans(inout l: L, methods: u32, origin: FnNode, inout next: u64) {
+    for i in 0..list_len(in l.ast, methods) {
+        let method = fn_at(in l, list_at(in l.ast, methods, i));
+        generator_number_spans(inout l, method.body, origin, inout next);
+    }
+}
+
+fn generator_number_list_spans(
+    inout l: L,
+    list: u32,
+    stride: u64,
+    origin: FnNode,
+    inout next: u64
+) {
+    let len = list_len(in l.ast, list);
+    let mut field = stride -% 1;
+    while field < len {
+        let expression = list_at(in l.ast, list, field);
+        generator_number_spans(inout l, expression, origin, inout next);
+        field = field +% stride;
+    }
+}
+
+fn generator_number_pattern_spans(inout l: L, id: u32, origin: FnNode, inout next: u64) {
+    if id == none() {
+        return;
+    }
+    let mut pattern = pat_at(in l.ast, id);
+    if pattern.kind == PAT_TUPLE {
+        for i in 0..list_len(in l.ast, pattern.a) {
+            generator_number_pattern_spans(
+                inout l,
+                list_at(in l.ast, pattern.a, i),
+                origin,
+                inout next
+            );
+        }
+    } else if pattern.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in l.ast, pattern.b) / NAMED_PATTERN_FIELD_WORDS) {
+            let child = list_at(in l.ast, pattern.b, inc(i *% NAMED_PATTERN_FIELD_WORDS));
+            generator_number_pattern_spans(inout l, child, origin, inout next);
+        }
+    } else if pattern.kind == PAT_RANGE {
+        generator_number_pattern_spans(inout l, pattern.a, origin, inout next);
+        generator_number_pattern_spans(inout l, pattern.b, origin, inout next);
+    }
+    if pattern.kind == PAT_BIND && w(pattern.end) > l.span_base {
+        next = inc(next);
+        pattern.start = origin.start;
+        pattern.end = n32(next);
+        l.ast.pats.set(idx_from_raw[PatNode](id), pattern);
+    } else if pattern.start == pattern.end && pattern.start == origin.start {
+        pattern.end = origin.end;
+        l.ast.pats.set(idx_from_raw[PatNode](id), pattern);
+    }
+}
+
+fn generator_number_spans(inout l: L, id: u32, origin: FnNode, inout next: u64) {
+    if id == none() {
+        return;
+    }
+    let mut node = expr_at(in l.ast, id);
+    let a = node.a;
+    let b = node.b;
+    let c = node.c;
+    match node.kind {
+        EX_TUPLE => generator_number_list_spans(inout l, a, 1, origin, inout next),
+        EX_STRUCT =>
+            generator_number_list_spans(inout l, b, NAMED_PATTERN_FIELD_WORDS, origin, inout next),
+        EX_BLOCK => {
+            for i in 0..list_len(in l.ast, a) {
+                if let Option::Some(statement) = l.ast
+                    .stmts
+                    .get(idx_from_raw[StmtNode](list_at(in l.ast, a, i)))
+                {
+                    generator_number_spans(inout l, statement.value, origin, inout next);
+                }
+            }
+            generator_number_spans(inout l, b, origin, inout next);
+            for i in 0..list_len(in l.ast, a) {
+                if let Option::Some(statement) = l.ast
+                    .stmts
+                    .get(idx_from_raw[StmtNode](list_at(in l.ast, a, i)))
+                {
+                    if statement.kind == STMT_LET {
+                        generator_number_pattern_spans(inout l, statement.pat, origin, inout next);
+                    }
+                }
+            }
+        },
+        EX_CALL => {
+            generator_number_spans(inout l, a, origin, inout next);
+            for i in 0..list_len(in l.ast, c) {
+                if let Option::Some(arg) = l.ast
+                    .args
+                    .get(idx_from_raw[ArgNode](list_at(in l.ast, c, i)))
+                {
+                    generator_number_spans(inout l, arg.expr, origin, inout next);
+                }
+            }
+        },
+        EX_FIELD | EX_TRY | EX_LOOP | EX_BREAK | EX_RETURN =>
+            generator_number_spans(inout l, a, origin, inout next),
+        EX_UNARY => generator_number_spans(inout l, b, origin, inout next),
+        EX_INDEX | EX_RANGE => {
+            generator_number_spans(inout l, a, origin, inout next);
+            generator_number_spans(inout l, b, origin, inout next);
+        },
+        EX_BINARY | EX_ASSIGN | EX_FOR => {
+            generator_number_spans(inout l, b, origin, inout next);
+            generator_number_spans(inout l, c, origin, inout next);
+            if node.kind == EX_FOR {
+                generator_number_pattern_spans(inout l, a, origin, inout next);
+            }
+        },
+        EX_IF => {
+            generator_number_spans(inout l, a, origin, inout next);
+            generator_number_spans(inout l, b, origin, inout next);
+            generator_number_spans(inout l, c, origin, inout next);
+        },
+        EX_MATCH => {
+            generator_number_spans(inout l, a, origin, inout next);
+            generator_number_list_spans(inout l, b, GENERATOR_MATCH_ARM_WORDS, origin, inout next);
+            for i in 0..(list_len(in l.ast, b) / GENERATOR_MATCH_ARM_WORDS) {
+                generator_number_pattern_spans(
+                    inout l,
+                    list_at(in l.ast, b, i *% GENERATOR_MATCH_ARM_WORDS),
+                    origin,
+                    inout next
+                );
+            }
+        },
+        EX_CLOSURE => generator_number_spans(inout l, node.e, origin, inout next),
+        EX_HANDLE => {
+            if b != none() {
+                generator_number_spans(inout l, c, origin, inout next);
+            }
+            generator_number_spans(inout l, node.d, origin, inout next);
+            for i in 0..list_len(in l.ast, node.e) {
+                if let Option::Some(clause) = l.ast
+                    .clauses
+                    .get(idx_from_raw[ClauseNode](list_at(in l.ast, node.e, i)))
+                {
+                    generator_number_spans(inout l, clause.body, origin, inout next);
+                }
+            }
+            generator_number_pattern_spans(inout l, b, origin, inout next);
+            for i in 0..list_len(in l.ast, node.e) {
+                if let Option::Some(clause) = l.ast
+                    .clauses
+                    .get(idx_from_raw[ClauseNode](list_at(in l.ast, node.e, i)))
+                {
+                    for j in 0..list_len(in l.ast, clause.pats) {
+                        generator_number_pattern_spans(
+                            inout l,
+                            list_at(in l.ast, clause.pats, j),
+                            origin,
+                            inout next
+                        );
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    if w(node.end) > l.span_base {
+        next = inc(next);
+        node.start = origin.start;
+        node.end = n32(next);
+        l.ast.exprs.set(idx_from_raw[ExprNode](id), node);
+    }
 }
 
 // ---------------------------------------------------------------- deferred shells

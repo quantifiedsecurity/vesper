@@ -453,6 +453,7 @@ fn wrapper(
         Pass::In => "in ",
         Pass::Sink => "",
         Pass::Inout => unreachable!(),
+        Pass::Out => unreachable!("out script entries are rejected by checking"),
     };
     write!(out, "}};\n{prefix}{ENTRY}({pass}config)").unwrap();
     if unit {

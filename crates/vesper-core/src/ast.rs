@@ -73,17 +73,21 @@ pub enum Pass {
     In,
     Inout,
     Sink,
+    Out,
 }
 impl Pass {
+    pub const OUT_WIRE_TAG: u64 = 3;
+
     pub fn receiver_marker(self) -> &'static str {
         match self {
             Self::In => "$receiver_in",
             Self::Inout => "$receiver_inout",
             Self::Sink => "$receiver_sink",
+            Self::Out => "$receiver_out",
         }
     }
     pub fn from_receiver_marker(marker: &str) -> Option<Self> {
-        [Self::In, Self::Inout, Self::Sink]
+        [Self::In, Self::Inout, Self::Sink, Self::Out]
             .into_iter()
             .find(|pass| pass.receiver_marker() == marker)
     }
@@ -102,13 +106,28 @@ pub enum Type {
     },
     Row(Effects),
     Infer,
+    /// A term carried by a Part I annotation until its checker gate is implemented.
+    PartITerm(Box<PartITerm>),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartITerm {
+    Expr(Expr),
+    Pattern(Pattern),
+}
+
 impl Type {
     pub fn named(name: &str) -> Self {
         Self::Named(name.into(), vec![])
     }
     pub fn unit() -> Self {
         Self::Tuple(vec![])
+    }
+    pub fn part_i_expr(expr: Expr) -> Self {
+        Self::PartITerm(Box::new(PartITerm::Expr(expr)))
+    }
+    pub fn part_i_pattern(pattern: Pattern) -> Self {
+        Self::PartITerm(Box::new(PartITerm::Pattern(pattern)))
     }
     pub fn name(&self) -> &str {
         match self {
@@ -155,6 +174,7 @@ impl std::fmt::Display for Type {
             ),
             Self::Row(e) => write!(f, "eff {:?}", e),
             Self::Infer => write!(f, "_"),
+            Self::PartITerm(term) => write!(f, "{term:?}"),
         }
     }
 }
@@ -216,7 +236,7 @@ pub struct Adt {
     pub wire: bool,
     pub span: Span,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
     pub pass: Pass,
@@ -512,6 +532,55 @@ pub const PROJECTION_MEMBER: usize = 2;
 /// parameter type.
 pub const DYN_TYPE: &str = "dyn";
 
+/// The pre- and post-types of a strong-update parameter.
+pub const STRONG_UPDATE_TYPE: &str = "$strong_update";
+pub const SUBSET_REFINEMENT_TYPE: &str = "$subset_refinement";
+pub const PATTERN_REFINEMENT_TYPE: &str = "$pattern_refinement";
+pub const ENSURES_TYPE: &str = "$ensures";
+pub const WHERE_PREDICATE: &str = "$where_predicate";
+pub const PARAM_INDEX_SELECTOR: &str = "$param_index_selector";
+pub const PARAM_INDEX_RANGE: &str = "$param_index_range";
+
+/// A guarded type with a clock name followed by its delayed type.
+pub const LATER_TYPE: &str = "$later";
+pub const CLOCK_BOUND_TYPE: &str = "$clock";
+pub const QUOTIENT_TYPE: &str = "$quotient";
+pub const EXACT_EFFECT_GRADE: &str = "$effect_grade_exact";
+pub const BOUNDED_EFFECT_GRADE: &str = "$effect_grade_bounded";
+pub const EQUALITY_EFFECT_GRADE: &str = "$effect_grade_equality";
+
+pub fn is_effect_grade(name: &str) -> bool {
+    matches!(
+        name,
+        EXACT_EFFECT_GRADE | BOUNDED_EFFECT_GRADE | EQUALITY_EFFECT_GRADE
+    )
+}
+
+/// AST unary operator for an expression in an erased context.
+pub const GHOST_EXPR_OPERATOR: &str = "$ghost";
+/// AST unary operator marking the initializer of a ghost declaration.
+pub const GHOST_LET_OPERATOR: &str = "$ghost_let";
+/// AST unary operator marking an erased call argument.
+pub const GHOST_ARG_OPERATOR: &str = "$ghost_arg";
+/// A parameter or result type marked as erased.
+pub const GHOST_TYPE: &str = "$ghost_type";
+pub const GHOST_DECL: &str = "$ghost_decl";
+pub const GHOST_MEASURE_TYPE: &str = "$ghost_measure";
+pub const GHOST_INDEX_BOUND: &str = "$ghost_index_bound";
+pub const GHOST_INDEX_EXPR: &str = "$ghost_index_expr";
+/// A base type followed by the bit set of its explicit mode qualifiers.
+pub const MODE_SPEC_TYPE: &str = "$mode_spec";
+
+pub const MODE_COPY: i128 = 1 << 0;
+pub const MODE_AFFINE: i128 = 1 << 1;
+pub const MODE_LINEAR: i128 = 1 << 2;
+pub const MODE_PORTABLE: i128 = 1 << 3;
+pub const MODE_PINNED: i128 = 1 << 4;
+pub const MODE_UNCONTENDED: i128 = 1 << 5;
+pub const MODE_CONTENDED: i128 = 1 << 6;
+pub const MODE_UNORDERED: i128 = 1 << 7;
+pub const MODE_LIFO: i128 = 1 << 8;
+
 /// A shared OS-byte parameter that accepts a text view by coercion.
 pub const OS_STR_VIEW_TYPE: &str = "OsStrView";
 /// The builtin owned, growable sequence type `ChunkSeq[T]`.
@@ -597,7 +666,7 @@ pub struct GeneratedFunction {
     /// Always false: generated bodies are never public source exports.
     pub public: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -620,7 +689,7 @@ impl Expr {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Literal {
     Int(i128),
     Float(#[serde(with = "float_literal_serde")] f64),
@@ -633,6 +702,24 @@ pub enum Literal {
     /// A read-only slice of exact bytes held in static storage.
     ByteString(Vec<u8>),
 }
+
+impl PartialEq for Literal {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(left), Self::Int(right)) => left == right,
+            (Self::Float(left), Self::Float(right)) => {
+                left == right || left.to_bits() == right.to_bits()
+            }
+            (Self::Bool(left), Self::Bool(right)) => left == right,
+            (Self::String(left), Self::String(right)) => left == right,
+            (Self::WideInt(left), Self::WideInt(right)) => left == right,
+            (Self::ByteString(left), Self::ByteString(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Literal {}
 
 /// Serializes the payload of `Literal::Float` without the variant wrapper.
 /// JSON sidecars use this to supply the payload to other IR emitters.
@@ -709,7 +796,7 @@ pub const PROJECTION_BRANCH_WORDS: usize = 2;
 pub const PROJECTION_BRANCH_MODE: usize = 0;
 pub const PROJECTION_BRANCH_PATH: usize = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Arg {
     pub pass: Pass,
     pub explicit: bool,
@@ -718,7 +805,7 @@ pub struct Arg {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projections: Vec<(Vec<String>, Pass)>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Statement {
     Let {
         pat: Pattern,
@@ -731,7 +818,7 @@ pub enum Statement {
     },
     Expr(Expr),
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Clause {
     pub name: String,
     pub pats: Vec<Pattern>,
@@ -797,8 +884,9 @@ pub const GENERATOR_EXHAUST_METHOD: &str = "$generator_exhaust";
 pub const GENERATOR_DRAIN_METHOD: &str = "drain";
 pub const GENERATOR_STATE_FIELD: &str = "$generator_state";
 pub const GENERATOR_STREAM_TRAIT_PREFIX: &str = "$generator_trait_";
+pub const GENERATOR_STREAM_PACKAGE: &str = "$generator_stream";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ExprKind {
     Literal(Literal),
     Name(String),
@@ -899,7 +987,7 @@ impl ExprKind {
         })
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pattern {
     pub kind: PatternKind,
     pub span: Span,
@@ -943,7 +1031,7 @@ impl Pattern {
             .or_else(|| self.float_kind.map(crate::numeric::FloatKind::name))
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PatternKind {
     Wild,
     Bind(String),

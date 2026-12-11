@@ -32,12 +32,19 @@ use self::{
     AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode, ModelUseNode,
     BoundNode, UseNode, UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name,
     LIT_BYTE_STRING, LIT_INT, LIT_BOOL, LIT_UNRESOLVED, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
-    TYPE_ROW, TYPE_INT_LITERAL, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME,
-    EX_BLOCK, EX_CALL, EX_BINARY, PAT_CONSTRUCTOR, PAT_RANGE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME,
-    DYN_TYPE_NAME, EX_FIELD, EX_UNARY, EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS,
-    PROJECTION_BRANCH_PATH
+    TYPE_ROW, TYPE_INT_LITERAL, TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN, FUNCTION_PARAM_WORDS,
+    FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL, EX_BINARY, PAT_CONSTRUCTOR,
+    PAT_RANGE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME, DYN_TYPE_NAME, STRONG_UPDATE_TYPE_NAME,
+    LATER_TYPE_NAME, CLOCK_BOUND_TYPE_NAME, QUOTIENT_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME,
+    PATTERN_REFINEMENT_TYPE_NAME, ENSURES_TYPE_NAME, WHERE_PREDICATE_NAME,
+    PARAM_INDEX_SELECTOR_NAME, PARAM_INDEX_RANGE_NAME, EXACT_EFFECT_GRADE_NAME,
+    BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR,
+    GHOST_ARG_OPERATOR, GHOST_TYPE_NAME, GHOST_DECL_NAME, GHOST_MEASURE_TYPE_NAME,
+    GHOST_INDEX_BOUND_NAME, GHOST_INDEX_EXPR_NAME, MODE_SPEC_TYPE_NAME, EX_FIELD, EX_UNARY,
+    EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
 };
 use self::text::{parse_float, parse_f32, decode_string};
+use self::{OUT_RECEIVER_MARKER};
 use self::effect_aliases::{expand_effect_aliases};
 use self::generators::{
     generator_call_result, generator_inferred_call_result, generator_function, generator_method,
@@ -57,9 +64,10 @@ use @vesper/front::parse::{
     BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, bracket_member_at, bracket_type_at,
     dyn_trait_start, value_type_arg, hard_depth, head_word, parse_surface_tokens,
     parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
-    integer_wide, operand_end
+    integer_wide, operand_end, mode_axis_bit_at
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
+use @vesper/front::tree::{NodeKind};
 use @vesper/front::kinds::{
     k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum, k_effect, k_impl, k_fn, k_let,
     k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_self_kw, k_handle, k_state, k_with,
@@ -71,7 +79,7 @@ use @vesper/front::kinds::{
     k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul,
     k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap,
     k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int, k_suffixed_float,
-    k_byte_string, k_coalesce, k_require_some, k_out
+    k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
@@ -476,7 +484,7 @@ fn value_binding_before(in l: L, sym: u32, before: u64) -> Option[(u64, ValueBin
     Option::None
 }
 
-const LIT_FLOAT: u8 = 2;
+pub const LIT_FLOAT: u8 = 2;
 
 pub fn capture_literal_type(inout l: L, id: u32, node: ExprNode) -> u32 {
     let name = if node.kind == EX_LITERAL {
@@ -1120,6 +1128,8 @@ pub fn receiver_marker(pass: u8) -> Str {
         "$receiver_in"
     } else if pass == EXPLICIT_PASS_BASE +% 1 {
         "$receiver_inout"
+    } else if pass == EXPLICIT_PASS_BASE +% TyPass::Out {
+        OUT_RECEIVER_MARKER
     } else {
         "$receiver_sink"
     }
@@ -1137,6 +1147,9 @@ fn pass(inout l: L) -> u8 {
     } else if k == k_sink() {
         bump(inout l);
         EXPLICIT_PASS_BASE +% 2
+    } else if k == k_out() {
+        bump(inout l);
+        EXPLICIT_PASS_BASE +% TyPass::Out
     } else {
         0
     }
@@ -1167,13 +1180,55 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
             break;
         }
         let before = l.pos;
-        let row = at(in l, k_lower());
+        if node_ahead(in l, NodeKind::GhostIndexBinder) {
+            let start = cur_start(in l);
+            bump(inout l);
+            let name = lower(inout l);
+            expect(inout l, k_colon());
+            let t = ty(inout l);
+            let end = l.last;
+            let entries = mark(in l);
+            push(inout l, t);
+            let args = list_from(inout l, entries);
+            let marker = l.ast.names.intern(in GHOST_INDEX_BOUND_NAME).id();
+            let tr = trait_ref_node(inout l, none(), marker, args, start, end);
+            let bound = l.ast.bounds.alloc(BoundNode {
+                param: name,
+                trait_ref: tr,
+                start: n32(start),
+                end: n32(end),
+                owner: l.s.empty
+            });
+            l.pending.push(bound.raw());
+            let generic = l.ast.generics.alloc(GenericNode { name: name, bound: 0, row: false });
+            push(inout l, generic.raw());
+            if !eat(inout l, k_comma()) {
+                break;
+            }
+            continue;
+        }
+        let clock = node_ahead(in l, NodeKind::ClockBinder);
+        let row = at(in l, k_lower()) && !clock;
         let region = regions && row && nth(in l, 1) == k_colon() && at_region_bound(in l, 2);
         let name = ident(inout l);
         let mut bound: u8 = 2;
         if eat(inout l, k_colon()) {
             if region {
                 bump(inout l);
+            } else if clock {
+                let start = cur_start(in l);
+                bump(inout l);
+                let end = l.last;
+                let clock_name = l.ast.names.intern(in CLOCK_BOUND_TYPE_NAME).id();
+                let tr = trait_ref_node(inout l, none(), clock_name, 0, start, end);
+                let b = l.ast.bounds.alloc(BoundNode {
+                    param: name,
+                    trait_ref: tr,
+                    start: n32(start),
+                    end: n32(end),
+                    owner: l.s.empty
+                });
+                l.pending.push(b.raw());
             } else if row {
                 expect(inout l, k_eff());
             } else if at_word(in l, 0, w_dim()) {
@@ -1196,8 +1251,28 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                         if at_word(in l, 0, w_mod()) {
                             bump(inout l);
                         }
-                        let md = mode(inout l);
-                        bound = if md == 3 { 2 } else { md };
+                        if node_ahead(in l, NodeKind::GenericModeAxis) {
+                            let start = cur_start(in l);
+                            let axis = mode_axis_bit_at(
+                                in l.p.src.as_slice(),
+                                in l.p.t,
+                                idx(in l, 0)
+                            );
+                            bump(inout l);
+                            let end = l.last;
+                            let tr = mode_bound_ref(inout l, axis, start, end);
+                            let b = l.ast.bounds.alloc(BoundNode {
+                                param: name,
+                                trait_ref: tr,
+                                start: n32(start),
+                                end: n32(end),
+                                owner: l.s.empty
+                            });
+                            l.pending.push(b.raw());
+                        } else {
+                            let md = mode(inout l);
+                            bound = if md == 3 { 2 } else { md };
+                        }
                     }
                     if !eat(inout l, k_plus()) {
                         break;
@@ -1228,6 +1303,7 @@ fn fields(inout l: L, cli: bool) -> u32 {
         }
         if at_word(in l, 0, w_pub())
             && ((nth(in l, 1) == k_lower() && nth(in l, 2) == k_colon())
+                || ghost_field_ahead(in l, 1)
                 || ((at_word(in l, 1, w_hot()) || at_word(in l, 1, w_cold()))
                     && ((nth(in l, 2) == k_lower() && nth(in l, 3) == k_colon())
                         || is_mode_kind(nth(in l, 2))))
@@ -1235,6 +1311,7 @@ fn fields(inout l: L, cli: bool) -> u32 {
         {
             bump(inout l);
         }
+        let ghost = ghost_type_modifier(inout l);
         let mut temperature: u8 = 0;
         if at_word(in l, 0, w_hot()) && (nth(in l, 1) == k_lower() || is_mode_kind(nth(in l, 1))) {
             bump(inout l);
@@ -1252,7 +1329,7 @@ fn fields(inout l: L, cli: bool) -> u32 {
         };
         let name = lower(inout l);
         expect(inout l, k_colon());
-        let t = ty(inout l);
+        let mut t = ty(inout l);
         if cli && at_text(in l, 0, in "is") {
             bump(inout l);
             eat(inout l, k_minus());
@@ -1261,10 +1338,13 @@ fn fields(inout l: L, cli: bool) -> u32 {
             eat(inout l, k_minus());
             expect(inout l, k_int());
         }
-        if eat(inout l, k_at_at()) {
+        if at(in l, k_at_at()) && node_ahead(in l, NodeKind::TypeModeSpec) {
+            t = lower_type_mode_spec(inout l, t);
+        } else if eat(inout l, k_at_at()) {
             let md = mode(inout l);
             modality = if md == 3 { 2 } else { md };
         }
+        let t = wrap_ghost_type(inout l, t, ghost);
         let f = l.ast
             .fields
             .alloc(FieldNode { name: name, ty: t, modality: modality, temperature: temperature });
@@ -1275,6 +1355,11 @@ fn fields(inout l: L, cli: bool) -> u32 {
     }
     expect(inout l, k_r_brace());
     list_from(inout l, m)
+}
+
+fn ghost_field_ahead(in l: L, offset: u64) -> bool {
+    let next = nth(in l, inc(offset));
+    at_text(in l, offset, in "ghost") && (next == k_lower() || is_mode_kind(next))
 }
 
 // `Parser::attr_paren_args`: a balanced `(...)` after `@test` or
@@ -1389,6 +1474,9 @@ fn skip_test_block(inout l: L) {
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in l: L) -> bool {
     at_word(in l, 1, w_trait())
+        || at_quotient(in l, 1)
+        || at_ghost_decl(in l, 1)
+        || at_decl_mode_spec(in l, 1)
         || at_generator_item(in l, 1)
         || (at_word(in l, 1, w_const()) && nth(in l, 2) == k_upper())
         || (at_word(in l, 1, w_type()) && nth(in l, 2) == k_upper())
@@ -1412,6 +1500,42 @@ fn at_generator_item(in l: L, offset: u64) -> bool {
         offset
     };
     nth(in l, gen) == k_lower() && at_text(in l, gen, in "gen") && nth(in l, inc(gen)) == k_fn()
+}
+
+fn mode_prefix_end(in l: L, start: u64) -> u64 {
+    let mut offset = start;
+    while mode_axis_bit_at(in l.p.src.as_slice(), in l.p.t, idx(in l, offset)) != 0 {
+        offset = inc(offset);
+        if nth(in l, offset) != k_plus() {
+            break;
+        }
+        offset = inc(offset);
+    }
+    offset
+}
+
+fn at_decl_mode_spec(in l: L, start: u64) -> bool {
+    let end = mode_prefix_end(in l, start);
+    end > start
+        && (!is_mode_kind(nth(in l, start)) || end > inc(start))
+        && is_type_decl_kind(nth(in l, end))
+}
+
+fn at_quotient(in l: L, start: u64) -> bool {
+    let end = mode_prefix_end(in l, start);
+    at_text(in l, end, in "quotient") && nth(in l, inc(end)) == k_upper()
+}
+
+fn at_ghost_decl(in l: L, offset: u64) -> bool {
+    let next = nth(in l, inc(offset));
+    let after = nth(in l, wrapping_add(offset, 2));
+    let decl = nth(in l, mode_prefix_end(in l, inc(offset)));
+    at_text(in l, offset, in "ghost")
+        && (next == k_struct()
+            || next == k_enum()
+            || ((is_mode_kind(next) || at_word(in l, inc(offset), w_wire()))
+                && (after == k_struct() || after == k_enum()))
+            || (at_decl_mode_spec(in l, inc(offset)) && (decl == k_struct() || decl == k_enum())))
 }
 
 fn fip_attr(inout l: L) -> bool {
@@ -1615,6 +1739,20 @@ fn declaration(inout l: L) -> u32 {
     if at_generator_item(in l, 0) {
         return generator_function(inout l, start);
     }
+    if node_ahead(in l, NodeKind::QuotientDecl) {
+        return quotient_decl(inout l, public);
+    }
+    if node_ahead(in l, NodeKind::GhostMeasure) {
+        let f = function(inout l, false, false);
+        return item_node(inout l, 2, f);
+    }
+    let ghost_span = if node_ahead(in l, NodeKind::GhostDeclModifier) {
+        let start = cur_start(in l);
+        bump(inout l);
+        Option::Some((start, l.last))
+    } else {
+        Option::None
+    };
     let mut tiled = false;
     let mut tile: u32 = 0;
     if at_word(in l, 0, w_tiled()) && nth(in l, 1) == k_l_paren() {
@@ -1632,10 +1770,25 @@ fn declaration(inout l: L) -> u32 {
         tiled = true;
         tile = n32(width);
     }
+    let mode_start = cur_start(in l);
+    let modes = if node_ahead(in l, NodeKind::DeclModeSpec) {
+        mode_mask(inout l)
+    } else {
+        0
+    };
+    let mode_end = l.last;
     let wire = at_word(in l, 0, w_wire()) && nth(in l, 1) == k_struct();
     let md = if wire {
         bump(inout l);
         0
+    } else if modes != 0 {
+        if (modes & 7) == 1 {
+            0
+        } else if (modes & 7) == 4 {
+            2
+        } else {
+            1
+        }
     } else {
         let m = mode(inout l);
         if m == 3 { 1 } else { m }
@@ -1644,6 +1797,8 @@ fn declaration(inout l: L) -> u32 {
     if k == k_struct() {
         bump(inout l);
         let name = upper(inout l);
+        record_ghost_decl(inout l, name, ghost_span);
+        record_decl_modes(inout l, name, modes, mode_start, mode_end);
         let gs = generics(inout l);
         own_type_bounds(inout l, name);
         let fs = fields(inout l, cli);
@@ -1671,6 +1826,8 @@ fn declaration(inout l: L) -> u32 {
     } else if k == k_enum() {
         bump(inout l);
         let name = upper(inout l);
+        record_ghost_decl(inout l, name, ghost_span);
+        record_decl_modes(inout l, name, modes, mode_start, mode_end);
         let gs = generics(inout l);
         own_type_bounds(inout l, name);
         if eat(inout l, k_colon()) {
@@ -1734,6 +1891,7 @@ fn declaration(inout l: L) -> u32 {
     } else if k == k_effect() {
         bump(inout l);
         let name = upper(inout l);
+        record_decl_modes(inout l, name, modes, mode_start, mode_end);
         let gs = generics(inout l);
         expect(inout l, k_l_brace());
         let m = mark(in l);
@@ -1790,6 +1948,130 @@ fn take_pending(inout l: L) -> u64 {
 }
 
 // The `impl` arm of `Parser::declaration` (at `impl`).
+fn record_decl_modes(inout l: L, name: u32, modes: u64, start: u64, end: u64) {
+    if modes == 0 {
+        return;
+    }
+    let tr = mode_bound_ref(inout l, modes, start, end);
+    push_bound(inout l, name, tr, start, end, name);
+}
+
+fn mode_bound_ref(inout l: L, modes: u64, start: u64, end: u64) -> u32 {
+    let literal = lit(inout l, LIT_INT, false, modes);
+    let flags = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
+    let entries = mark(in l);
+    push(inout l, flags);
+    let args = list_from(inout l, entries);
+    let marker = l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id();
+    trait_ref_node(inout l, none(), marker, args, start, end)
+}
+
+fn record_ghost_decl(inout l: L, name: u32, span: Option[(u64, u64)]) {
+    if let Option::Some((start, end)) = span {
+        let marker = l.ast.names.intern(in GHOST_DECL_NAME).id();
+        let tr = trait_ref_node(inout l, none(), marker, 0, start, end);
+        push_bound(inout l, name, tr, start, end, name);
+    }
+}
+
+fn quotient_decl(inout l: L, public: bool) -> u32 {
+    let mut modes: u64 = 0;
+    loop {
+        let axis = mode_axis_bit_at(in l.p.src.as_slice(), in l.p.t, idx(in l, 0));
+        if axis == 0 {
+            break;
+        }
+        modes = modes | axis;
+        bump(inout l);
+        if !eat(inout l, k_plus()) {
+            break;
+        }
+    }
+    bump(inout l);
+    let name = upper(inout l);
+    if public {
+        l.ast.m_public.push(name);
+    }
+    let gs = generics(inout l);
+    own_type_bounds(inout l, name);
+    expect(inout l, k_eq());
+    if at_text(in l, 0, in "repr") {
+        bump(inout l);
+    }
+    let repr = ty(inout l);
+    if at_text(in l, 0, in "modulo") {
+        bump(inout l);
+    }
+    let relation = if at_path_root(in l) || at(in l, k_lower()) || at(in l, k_upper()) {
+        let (name, _) = qualified_path(inout l);
+        name
+    } else {
+        ident(inout l)
+    };
+    let name = named(inout l, name, 0);
+    let relation = named(inout l, relation, 0);
+    let literal = lit(inout l, LIT_INT, false, modes);
+    let modes = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
+    expect(inout l, k_l_brace());
+    let entries = mark(in l);
+    let mut method_attributes = ChunkSeq::new[u32]();
+    let mut has_attributes = false;
+    while at_method(in l) || node_ahead(in l, NodeKind::QuotientMethodAttribute) {
+        let start = cur_start(in l);
+        let attributes = mark(in l);
+        let mut fip = false;
+        while node_ahead(in l, NodeKind::QuotientMethodAttribute) {
+            let begin = cur_start(in l);
+            fip = fip || at_word(in l, 1, w_fip());
+            bump(inout l);
+            lower(inout l);
+            if at(in l, k_l_paren()) {
+                attr_paren_args(inout l);
+            }
+            let end = l.last;
+            let attribute = intern_text(inout l, begin, end);
+            let attribute = named(inout l, attribute, 0);
+            push(inout l, attribute);
+        }
+        let attributes = list_from(inout l, attributes);
+        if !at_method(in l) {
+            break;
+        }
+        let f = method(inout l, gs != 0);
+        if attributes != 0 {
+            has_attributes = true;
+            let mut method = fn_at(in l, f);
+            method.start = n32(start);
+            method.fip = method.fip || fip;
+            l.ast.fns.set(idx_from_raw[FnNode](f), method);
+        }
+        let attributes = mkt(inout l, TYPE_TUPLE, attributes, 0, 0, 0);
+        method_attributes.push(attributes);
+        push(inout l, f);
+    }
+    expect(inout l, k_r_brace());
+    let methods = list_from(inout l, entries);
+    let entries = mark(in l);
+    push(inout l, name);
+    push(inout l, repr);
+    push(inout l, relation);
+    push(inout l, modes);
+    if has_attributes {
+        let attributes = mark(in l);
+        for i in 0..method_attributes.len() {
+            push(inout l, u32_at(in method_attributes, i));
+        }
+        let attributes = list_from(inout l, attributes);
+        let attributes = mkt(inout l, TYPE_TUPLE, attributes, 0, 0, 0);
+        push(inout l, attributes);
+    }
+    let args = list_from(inout l, entries);
+    let marker = l.ast.names.intern(in QUOTIENT_TYPE_NAME).id();
+    let target = named(inout l, marker, args);
+    let item = l.ast.impls.alloc(ImplNode { ty: target, generics: gs, methods: methods });
+    item_node(inout l, 4, item.raw())
+}
+
 fn impl_decl(inout l: L, start: u64) -> u32 {
     bump(inout l);
     let gs = generics(inout l);
@@ -1952,7 +2234,13 @@ fn function(inout l: L, op: bool, fip: bool) -> u32 {
 pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool) -> u32 {
     let old_values = vals_mark(in l);
     let start = cur_start(in l);
-    expect(inout l, k_fn());
+    let measure = node_ahead(in l, NodeKind::GhostMeasure);
+    if measure {
+        bump(inout l);
+        bump(inout l);
+    } else {
+        expect(inout l, k_fn());
+    }
     let name = lower(inout l);
     l.regions.clear();
     let gs = generic_params(inout l, true);
@@ -1978,8 +2266,16 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         }
     }
     expect(inout l, k_r_paren());
-    let result = if eat(inout l, k_arrow()) {
-        ty(inout l)
+    let result = if measure {
+        expect(inout l, k_arrow());
+        let ty = ty(inout l);
+        let entries = mark(in l);
+        push(inout l, ty);
+        let args = list_from(inout l, entries);
+        let name = l.ast.names.intern(in GHOST_MEASURE_TYPE_NAME).id();
+        named(inout l, name, args)
+    } else if eat(inout l, k_arrow()) {
+        result_type(inout l)
     } else if infer_result {
         infer(inout l)
     } else {
@@ -1999,6 +2295,19 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
             push_bound(inout l, param, wn.trait_ref, w(wn.start), w(wn.end), name);
         }
     }
+    let result = if node_ahead(in l, NodeKind::EnsuresClause) {
+        bump(inout l);
+        let predicate = restricted(inout l);
+        let predicate = mkt(inout l, TYPE_PART_I_EXPR, predicate, 0, 0, 0);
+        let entries = mark(in l);
+        push(inout l, result);
+        push(inout l, predicate);
+        let args = list_from(inout l, entries);
+        let name = l.ast.names.intern(in ENSURES_TYPE_NAME).id();
+        named(inout l, name, args)
+    } else {
+        result
+    };
     let previous = l.inline_blocked;
     l.inline_blocked = previous || gs != 0;
     let body = if op {
@@ -2244,16 +2553,31 @@ pub fn untyped_integer_bounds() -> IntegerFoldBounds {
 
 fn const_pattern_lit(
     inout l: L,
-    value: u32,
-    ty: u32,
+    declaration: ConstantDecl,
     in ops: ChunkSeq[u32],
     in known: ChunkSeq[ConstantOperand]
 ) -> u32 {
+    let value = declaration.initializer;
     let literal = const_lit(inout l, value);
     if literal != none() {
         return literal;
     }
-    let name = type_name(in l.ast, ty);
+    if declaration.untyped {
+        let (ok, folded) = fold_member(
+            in l.ast,
+            value,
+            in ops,
+            in known,
+            untyped_integer_bounds(),
+            none()
+        );
+        return if ok {
+            lit(inout l, LIT_INT, false, folded)
+        } else {
+            none()
+        };
+    }
+    let name = type_name(in l.ast, declaration.ty);
     if name == none() {
         return none();
     }
@@ -2705,7 +3029,7 @@ fn fold_member(
     }
     if x.kind == EX_NAME {
         if let Option::Some(entry) = known.try_get(w(x.a)) {
-            let same_kind = kind == none() || entry.kind == none() || entry.kind == kind;
+            let same_kind = entry.kind == none() || entry.kind == kind;
             if entry.literal_kind == LIT_INT && same_kind {
                 return fold_integer_operand(entry.negative, entry.value, bounds);
             }
@@ -3198,9 +3522,15 @@ fn params(inout l: L, end: u8) -> u32 {
             break;
         }
         let start = cur_start(in l);
+        let ghost = ghost_type_modifier(inout l);
         let mut ps = pass(inout l) & PASS_MODE_MASK;
         let name = lower(inout l);
-        let (projections, projection_modes) = if eat(inout l, k_dot()) {
+        let selector = if node_ahead(in l, NodeKind::ParamIndex) {
+            param_index(inout l)
+        } else {
+            none()
+        };
+        let (projections, projection_modes) = if selector == none() && eat(inout l, k_dot()) {
             let branches = place_tree(inout l, 0);
             let count = list_len(in l.ast, branches) / PROJECTION_BRANCH_WORDS;
             let paths = mark(in l);
@@ -3218,8 +3548,8 @@ fn params(inout l: L, end: u8) -> u32 {
                 let branch = list_at(in l.ast, branches, wrapping_mul(i, PROJECTION_BRANCH_WORDS));
                 marked = marked || branch != 0;
                 let mode = wrapping_u8(branch) & PASS_MODE_MASK;
-                if mode == TyPass::Inout {
-                    ps = TyPass::Inout;
+                if mode == TyPass::Out || (mode == TyPass::Inout && ps != TyPass::Out) {
+                    ps = mode;
                 }
                 push(inout l, widen_u32(mode));
             }
@@ -3229,10 +3559,21 @@ fn params(inout l: L, end: u8) -> u32 {
             (0, 0)
         };
         let t = if eat(inout l, k_colon()) {
-            ty(inout l)
+            parameter_type(inout l)
         } else {
             infer(inout l)
         };
+        let t = if selector == none() {
+            t
+        } else {
+            let entries = mark(in l);
+            push(inout l, t);
+            push(inout l, selector);
+            let args = list_from(inout l, entries);
+            let marker = l.ast.names.intern(in PARAM_INDEX_SELECTOR_NAME).id();
+            named(inout l, marker, args)
+        };
+        let t = wrap_ghost_type(inout l, t, ghost);
         let last = l.last;
         let p = l.ast.params.alloc(ParamNode {
             name: name,
@@ -3249,6 +3590,48 @@ fn params(inout l: L, end: u8) -> u32 {
         }
     }
     list_from(inout l, m)
+}
+
+fn param_index(inout l: L) -> u32 {
+    bump(inout l);
+    let start = if at(in l, k_dot_dot()) {
+        none()
+    } else {
+        let expression = dexpr(inout l);
+        mkt(inout l, TYPE_PART_I_EXPR, expression, 0, 0, 0)
+    };
+    let entries = mark(in l);
+    let selector = if eat(inout l, k_dot_dot()) {
+        let start = if start == none() {
+            infer(inout l)
+        } else {
+            start
+        };
+        let end = if at(in l, k_r_bracket()) {
+            infer(inout l)
+        } else {
+            let expression = dexpr(inout l);
+            mkt(inout l, TYPE_PART_I_EXPR, expression, 0, 0, 0)
+        };
+        push(inout l, start);
+        push(inout l, end);
+        let args = list_from(inout l, entries);
+        let name = l.ast.names.intern(in PARAM_INDEX_RANGE_NAME).id();
+        named(inout l, name, args)
+    } else {
+        if start != none() {
+            push(inout l, start);
+        }
+        while eat(inout l, k_comma()) {
+            let expression = dexpr(inout l);
+            let index = mkt(inout l, TYPE_PART_I_EXPR, expression, 0, 0, 0);
+            push(inout l, index);
+        }
+        let indices = list_from(inout l, entries);
+        mkt(inout l, TYPE_TUPLE, indices, 0, 0, 0)
+    };
+    expect(inout l, k_r_bracket());
+    selector
 }
 
 // Interleaved explicit mode and path, with the closest branch mode inherited.
@@ -3314,14 +3697,37 @@ pub fn ty(inout l: L) -> u32 {
         3
     };
     let brackets = bracket_type_at(in l.p.t, idx(in l, 0), l.p.ntok);
-    let result = if eat(inout l, k_fn()) {
-        let md = if eat(inout l, k_at()) {
+    let result = if node_ahead(in l, NodeKind::SubsetRefinement) {
+        bump(inout l);
+        let binder = lower(inout l);
+        expect(inout l, k_colon());
+        let base = ty(inout l);
+        expect(inout l, k_pipe());
+        let predicate = dexpr(inout l);
+        expect(inout l, k_r_brace());
+        let binder = named(inout l, binder, 0);
+        let predicate = mkt(inout l, TYPE_PART_I_EXPR, predicate, 0, 0, 0);
+        let entries = mark(in l);
+        push(inout l, base);
+        push(inout l, binder);
+        push(inout l, predicate);
+        let args = list_from(inout l, entries);
+        let name = l.ast.names.intern(in SUBSET_REFINEMENT_TYPE_NAME).id();
+        named(inout l, name, args)
+    } else if eat(inout l, k_fn()) {
+        let modes = if at(in l, k_at()) && node_ahead(in l, NodeKind::TypeModeSpec) {
+            read_mode_mask(inout l)
+        } else {
+            0
+        };
+        let md = if modes == 0 && eat(inout l, k_at()) {
             let m = mode(inout l);
             if m == 3 { 1 } else { m }
         } else {
             if leading == 3 { 1 } else { leading }
         };
-        function_signature(inout l, md)
+        let signature = function_signature(inout l, md);
+        wrap_mode_spec(inout l, signature, modes)
     } else if eat(inout l, k_l_paren()) {
         let m = mark(in l);
         loop {
@@ -3376,6 +3782,20 @@ pub fn ty(inout l: L) -> u32 {
         let dims = list_from(inout l, m);
         let s = l.s.shape;
         named(inout l, s, dims)
+    } else if node_ahead(in l, NodeKind::ClockIndexedType) {
+        bump(inout l);
+        expect(inout l, k_l_bracket());
+        let clock_name = lower(inout l);
+        let clock = named(inout l, clock_name, 0);
+        expect(inout l, k_comma());
+        let body = ty(inout l);
+        expect(inout l, k_r_bracket());
+        let start = mark(in l);
+        push(inout l, clock);
+        push(inout l, body);
+        let args = list_from(inout l, start);
+        let name = l.ast.names.intern(in LATER_TYPE_NAME).id();
+        named(inout l, name, args)
     } else if at_word(in l, 0, w_dyn()) && dyn_trait_start(nth(in l, 1), nth(in l, 2)) {
         bump(inout l);
         let name = scoped_item_name(inout l);
@@ -3414,7 +3834,64 @@ pub fn ty(inout l: L) -> u32 {
             named(inout l, name, args)
         }
     };
-    result
+    let result = if node_ahead(in l, NodeKind::PatternRefinement) {
+        bump(inout l);
+        let pattern = pattern(inout l);
+        let pattern = mkt(inout l, TYPE_PART_I_PATTERN, pattern, 0, 0, 0);
+        let entries = mark(in l);
+        push(inout l, result);
+        push(inout l, pattern);
+        let args = list_from(inout l, entries);
+        let name = l.ast.names.intern(in PATTERN_REFINEMENT_TYPE_NAME).id();
+        named(inout l, name, args)
+    } else {
+        result
+    };
+    if at(in l, k_at()) && node_ahead(in l, NodeKind::TypeModeSpec) {
+        lower_type_mode_spec(inout l, result)
+    } else {
+        result
+    }
+}
+
+fn lower_type_mode_spec(inout l: L, base: u32) -> u32 {
+    let modes = read_mode_mask(inout l);
+    wrap_mode_spec(inout l, base, modes)
+}
+
+fn wrap_mode_spec(inout l: L, base: u32, modes: u64) -> u32 {
+    if modes == 0 {
+        return base;
+    }
+    let literal = lit(inout l, LIT_INT, false, modes);
+    let flags = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
+    let start = mark(in l);
+    push(inout l, base);
+    push(inout l, flags);
+    let args = list_from(inout l, start);
+    let name = l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id();
+    named(inout l, name, args)
+}
+
+fn read_mode_mask(inout l: L) -> u64 {
+    bump(inout l);
+    mode_mask(inout l)
+}
+
+fn mode_mask(inout l: L) -> u64 {
+    let mut modes: u64 = 0;
+    loop {
+        let bit = mode_axis_bit_at(in l.p.src.as_slice(), in l.p.t, idx(in l, 0));
+        if bit == 0 {
+            break;
+        }
+        bump(inout l);
+        modes = modes | bit;
+        if !eat(inout l, k_plus()) {
+            break;
+        }
+    }
+    modes
 }
 
 // `projection_type`: `Named($projection, [self, Named(trait, args), Named(assoc)])`.
@@ -3430,6 +3907,45 @@ fn projection(inout l: L, self_ty: u32, trait_name: u32, trait_args: u32, assoc:
     named(inout l, p, args)
 }
 
+fn parameter_type(inout l: L) -> u32 {
+    let before = ty(inout l);
+    if !eat(inout l, k_strong_update()) {
+        return before;
+    }
+    let after = ty(inout l);
+    let mark = mark(in l);
+    push(inout l, before);
+    push(inout l, after);
+    let args = list_from(inout l, mark);
+    let name = l.ast.names.intern(in STRONG_UPDATE_TYPE_NAME).id();
+    named(inout l, name, args)
+}
+
+fn ghost_type_modifier(inout l: L) -> bool {
+    if !node_ahead(in l, NodeKind::GhostTypeModifier) {
+        return false;
+    }
+    bump(inout l);
+    true
+}
+
+fn wrap_ghost_type(inout l: L, ty: u32, ghost_modifier: bool) -> u32 {
+    if !ghost_modifier {
+        return ty;
+    }
+    let start = mark(in l);
+    push(inout l, ty);
+    let args = list_from(inout l, start);
+    let name = l.ast.names.intern(in GHOST_TYPE_NAME).id();
+    named(inout l, name, args)
+}
+
+fn result_type(inout l: L) -> u32 {
+    let ghost = ghost_type_modifier(inout l);
+    let result = ty(inout l);
+    wrap_ghost_type(inout l, result, ghost)
+}
+
 // `Parser::function_signature`.
 fn function_signature(inout l: L, md: u8) -> u32 {
     expect(inout l, k_l_paren());
@@ -3438,8 +3954,10 @@ fn function_signature(inout l: L, md: u8) -> u32 {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
         }
-        let ps = pass(inout l) & 3;
-        let t = ty(inout l);
+        let ghost = ghost_type_modifier(inout l);
+        let ps = pass(inout l) & PASS_MODE_MASK;
+        let t = parameter_type(inout l);
+        let t = wrap_ghost_type(inout l, t, ghost);
         push(inout l, widen_u32(ps));
         push(inout l, t);
         if !eat(inout l, k_comma()) {
@@ -3449,7 +3967,7 @@ fn function_signature(inout l: L, md: u8) -> u32 {
     expect(inout l, k_r_paren());
     let ps = list_from(inout l, m);
     let result = if eat(inout l, k_arrow()) {
-        ty(inout l)
+        result_type(inout l)
     } else {
         unit(inout l)
     };
@@ -3671,6 +4189,18 @@ fn type_args(inout l: L) -> u32 {
                 let t = mkt(inout l, 4, effs, 0, 0, 0);
                 push(inout l, t);
             }
+        } else if node_ahead(in l, NodeKind::GhostIndexArgument) {
+            bump(inout l);
+            bump(inout l);
+            let expression = dexpr(inout l);
+            expect(inout l, k_r_paren());
+            let expression = mkt(inout l, TYPE_PART_I_EXPR, expression, 0, 0, 0);
+            let entries = mark(in l);
+            push(inout l, expression);
+            let args = list_from(inout l, entries);
+            let marker = l.ast.names.intern(in GHOST_INDEX_EXPR_NAME).id();
+            let t = named(inout l, marker, args);
+            push(inout l, t);
         } else if at(in l, k_int()) || value_type_arg(kind(in l), nth(in l, 1), nth(in l, 2)) {
             eat(inout l, k_at());
             let i = bump(inout l);
@@ -3741,7 +4271,41 @@ fn effect_row(inout l: L) -> u32 {
         } else {
             upper(inout l)
         };
-        let args = type_args(inout l);
+        let mut args = type_args(inout l);
+        if node_ahead(in l, NodeKind::EffectGrade) {
+            bump(inout l);
+            let grade = if at_text(in l, 0, in "exact") {
+                bump(inout l);
+                let grade_name = l.ast.names.intern(in EXACT_EFFECT_GRADE_NAME).id();
+                named(inout l, grade_name, 0)
+            } else if at(in l, k_le()) || at(in l, k_eq_eq()) {
+                let bound = eat(inout l, k_le());
+                if !bound {
+                    bump(inout l);
+                }
+                let operand = binary(inout l, EFFECT_GRADE_PRECEDENCE);
+                let operand = mkt(inout l, TYPE_PART_I_EXPR, operand, 0, 0, 0);
+                let grade_args = mark(in l);
+                push(inout l, operand);
+                let grade_args = list_from(inout l, grade_args);
+                let grade_name = if bound {
+                    l.ast.names.intern(in BOUNDED_EFFECT_GRADE_NAME).id()
+                } else {
+                    l.ast.names.intern(in EQUALITY_EFFECT_GRADE_NAME).id()
+                };
+                named(inout l, grade_name, grade_args)
+            } else {
+                none()
+            };
+            if grade != none() {
+                let entries = mark(in l);
+                for i in 0..list_len(in l.ast, args) {
+                    push(inout l, list_at(in l.ast, args, i));
+                }
+                push(inout l, grade);
+                args = list_from(inout l, entries);
+            }
+        }
         let e = effect_node(inout l, label, name, args);
         push(inout l, e);
         if !eat(inout l, k_comma()) && !at(in l, k_pipe()) {
@@ -3919,15 +4483,30 @@ fn where_clauses(inout l: L) -> u32 {
     bump(inout l);
     loop {
         let start = cur_start(in l);
-        let t = ty(inout l);
-        expect(inout l, k_colon());
-        let tr = trait_ref(inout l);
+        let (t, tr) = if node_ahead(in l, NodeKind::WherePredicate) {
+            let predicate = restricted(inout l);
+            let end = l.last;
+            let predicate = mkt(inout l, TYPE_PART_I_EXPR, predicate, 0, 0, 0);
+            let entries = mark(in l);
+            push(inout l, predicate);
+            let args = list_from(inout l, entries);
+            let marker = l.ast.names.intern(in WHERE_PREDICATE_NAME).id();
+            (named(inout l, marker, 0), trait_ref_node(inout l, none(), marker, args, start, end))
+        } else {
+            let t = ty(inout l);
+            expect(inout l, k_colon());
+            (t, trait_ref(inout l))
+        };
         let end = l.last;
         let wn = l.ast
             .wheres
             .alloc(WhereNode { ty: t, trait_ref: tr, start: n32(start), end: n32(end) });
         push(inout l, wn.raw());
-        if !eat(inout l, k_comma()) || at(in l, k_l_brace()) || at(in l, k_semi()) {
+        if !eat(inout l, k_comma())
+            || at(in l, k_l_brace())
+            || at(in l, k_semi())
+            || node_ahead(in l, NodeKind::EnsuresClause)
+        {
             break;
         }
     }
@@ -3959,6 +4538,31 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
     bump(inout l);
     let name = upper(inout l);
     let gs = generics(inout l);
+    let mode_marker = match l.ast.names.lookup(in MODE_SPEC_TYPE_NAME) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => none(),
+    };
+    let clock_marker = match l.ast.names.lookup(in CLOCK_BOUND_TYPE_NAME) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => none(),
+    };
+    let index_marker = match l.ast.names.lookup(in GHOST_INDEX_BOUND_NAME) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => none(),
+    };
+    for i in 0..l.pending.len() {
+        let id = u32_at(in l.pending, i);
+        let bound = bound_at(in l, id);
+        if let Option::Some(tr) = l.ast
+            .trait_refs
+            .get(idx_from_raw[TraitRefNode](bound.trait_ref))
+        {
+            if tr.name == mode_marker || tr.name == clock_marker || tr.name == index_marker {
+                set_owner(inout l, id, name);
+                l.ast.m_bounds.push(id);
+            }
+        }
+    }
     l.pending.clear();
     expect(inout l, k_l_brace());
     let am = mark(in l);
@@ -4168,6 +4772,10 @@ pub fn block(inout l: L) -> u32 {
         let let_start = cur_start(in l);
         if eat(inout l, k_let()) {
             let let_end = l.last;
+            let ghost_binding = node_ahead(in l, NodeKind::GhostLetModifier);
+            if ghost_binding {
+                bump(inout l);
+            }
             let mutable = at_word(in l, 0, w_mut()) && nth(in l, 1) != k_colon();
             if mutable {
                 bump(inout l);
@@ -4181,6 +4789,21 @@ pub fn block(inout l: L) -> u32 {
             };
             expect(inout l, k_eq());
             let value = expr(inout l);
+            let value = if ghost_binding {
+                let initializer = ex(in l, value);
+                let op = l.ast.names.intern(in GHOST_LET_OPERATOR).id();
+                mk(
+                    inout l,
+                    EX_UNARY,
+                    widen_u64(initializer.start),
+                    widen_u64(initializer.end),
+                    op,
+                    value,
+                    none()
+                )
+            } else {
+                value
+            };
             let else_start = cur_start(in l);
             let (binding, annotation, initializer) = if eat(inout l, k_else()) {
                 let else_end = l.last;
@@ -4745,7 +5368,12 @@ fn closure(inout l: L) -> u32 {
         expect(inout l, k_pipe());
         p
     };
-    let md = if eat(inout l, k_at()) {
+    let modes = if at(in l, k_at()) && node_ahead(in l, NodeKind::TypeModeSpec) {
+        read_mode_mask(inout l)
+    } else {
+        0
+    };
+    let md = if modes == 0 && eat(inout l, k_at()) {
         mode(inout l)
     } else {
         3
@@ -4774,7 +5402,14 @@ fn closure(inout l: L) -> u32 {
     vals_restore(inout l, outer);
     let end = l.last;
     let flags = wrapping_add(widen_u32(md), if infer_effects { 256 } else { 0 });
-    mk5(inout l, 15, start, end, ps, flags, result, effs, body)
+    let closure = mk5(inout l, 15, start, end, ps, flags, result, effs, body);
+    if modes == 0 {
+        return closure;
+    }
+    let literal = lit(inout l, LIT_INT, false, modes);
+    let mask = mk(inout l, EX_LITERAL, start, start, literal, none(), none());
+    let op = l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id();
+    mk(inout l, EX_BINARY, start, end, op, closure, mask)
 }
 
 fn clause(inout l: L, name: u32, pats: u32, body: u32) -> u32 {
@@ -5136,6 +5771,8 @@ fn precedence_bits(k: u8) -> (u8, bool) {
 // the odd level 3 for the surface pipeline).
 const CAST_PRECEDENCE: u8 = 23;
 const OPTION_PRECEDENCE: u8 = 3;
+// Match the CST parser so an unparenthesized `|` starts the row tail.
+const EFFECT_GRADE_PRECEDENCE: u8 = 14;
 
 fn binary(inout l: L, min: u8) -> u32 {
     let k = kind(in l);
@@ -5500,8 +6137,20 @@ fn args(inout l: L) -> u32 {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
         }
+        let start = cur_start(in l);
+        let ghost_argument = node_ahead(in l, NodeKind::GhostArgModifier);
+        if ghost_argument {
+            bump(inout l);
+        }
         let ps = pass(inout l);
         let value = dexpr(inout l);
+        let value = if ghost_argument {
+            let end = ex(in l, value).end;
+            let op = l.ast.names.intern(in GHOST_ARG_OPERATOR).id();
+            mk(inout l, EX_UNARY, start, widen_u64(end), op, value, none())
+        } else {
+            value
+        };
         let mut mode = ps & PASS_MODE_MASK;
         let projections = if at(in l, k_dot()) && nth(in l, 1) == k_l_brace() {
             bump(inout l);
@@ -5510,8 +6159,10 @@ fn args(inout l: L) -> u32 {
             for i in 0..(list_len(in l.ast, written) / PROJECTION_BRANCH_WORDS) {
                 let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
                 let branch = list_at(in l.ast, written, at) & widen_u32(PASS_MODE_MASK);
-                if branch == widen_u32(TyPass::Inout) {
-                    mode = TyPass::Inout;
+                if branch == widen_u32(TyPass::Out)
+                    || (branch == widen_u32(TyPass::Inout) && mode != TyPass::Out)
+                {
+                    mode = wrapping_u8(branch);
                 }
                 let path = list_at(in l.ast, written, wrapping_add(at, PROJECTION_BRANCH_PATH));
                 push(inout l, branch);
@@ -5537,6 +6188,12 @@ fn args(inout l: L) -> u32 {
 
 fn primary(inout l: L) -> u32 {
     let start = cur_start(in l);
+    if node_ahead(in l, NodeKind::GhostExpression) {
+        bump(inout l);
+        let operand = primary(inout l);
+        let name = l.ast.names.intern(in GHOST_EXPR_OPERATOR).id();
+        return mk(inout l, EX_UNARY, start, l.last, name, operand, none());
+    }
     let token_kind = kind(in l);
     let head = if is_mode_kind(token_kind) { 1 } else { 0 };
     let next = nth(in l, inc(head));
@@ -6154,7 +6811,7 @@ fn fold_local_constants(inout l: L) {
         // declaration of the name then shares (`local_constant_values`).
         let last = u32_at(in rows, w(declaration.name)) == n32(row);
         let literal = if last {
-            const_pattern_lit(inout l, declaration.initializer, declaration.ty, in ops, in known)
+            const_pattern_lit(inout l, declaration, in ops, in known)
         } else {
             none()
         };
@@ -6492,6 +7149,16 @@ pub fn lower_source(in source: Str) -> L {
 }
 
 test {
+    fn test_standalone_generator_lowers_suffixed_range_before_checking() -> bool {
+        let source = "gen fn items() -> u8 { for item in 254..=255u8 { yield item; } }";
+        let lowered = lower_source(in source);
+        let constructor = fn_at(in lowered, 0);
+        let frame = type_name(in lowered.ast, constructor.result);
+        lowered.p.d.code.len() == 0
+            && lowered.desync == 0
+            && lowered.ast.names.symbol_eq(symbol_from_id(frame), in "_generator_frame_items")
+    }
+
     // The array types still written as an unexpanded `$array_length[T, N]`.
     fn unexpanded_arrays(in l: L) -> u64 {
         let marker = match l.ast.names.lookup(in ARRAY_LENGTH_MARKER) {
@@ -6948,7 +7615,9 @@ fn run(inout l: L) {
             lower_const_uses(inout l);
             expand_constant_array_types(inout l);
         }
-        if l.aliases.len() != 0 && (l.p.d.code.len() == 0 || l.p.alias_reported) {
+        // As in Rust (`parser.rs`): aliases expand unless the parse halted, even
+        // after a syntax error.
+        if l.aliases.len() != 0 && !l.p.halted {
             expand_effect_aliases(inout l);
         }
     }
@@ -7190,6 +7859,7 @@ fn surface_macro_call(inout l: L, start: u64) -> u32 {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
         }
+        let _ = pass(inout l);
         let a = dexpr(inout l);
         push(inout l, a);
         if !eat(inout l, k_comma()) {

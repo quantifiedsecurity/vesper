@@ -176,6 +176,7 @@ impl Encoded {
             Pass::In => 0,
             Pass::Inout => 1,
             Pass::Sink => 2,
+            Pass::Out => Pass::OUT_WIRE_TAG as _,
         });
     }
     fn ty(&mut self, t: &Type) {
@@ -224,7 +225,7 @@ impl Encoded {
                 self.words.push(4);
                 self.effects(effects);
             }
-            Type::Infer => self.words.push(5),
+            Type::Infer | Type::PartITerm(_) => self.words.push(5),
         }
     }
     fn types(&mut self, ts: &[Type]) {

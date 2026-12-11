@@ -9,7 +9,8 @@ const YIELD: &str = "yield";
 const FROM: &str = "from";
 const YIELD_MARKER: &str = "$generator_yield";
 const DELEGATE_MARKER: &str = "$generator_yield_from";
-const BORROW_DELEGATE_MARKER: &str = "$generator_yield_from_inout";
+const BORROW_DELEGATE_MARKER: &str = "$generator_yield_from_borrowed";
+const YIELD_CONTEXT_DIAGNOSTIC: &str = "E0222";
 const RECEIVER: &str = "$generator_self";
 const STATE: &str = GENERATOR_STATE_FIELD;
 const PC: &str = "$generator_pc";
@@ -273,6 +274,9 @@ impl Parser<'_> {
         let start = self.start();
         let mode = self.mode().unwrap_or(Mode::Affine);
         self.generator_keyword();
+        if self.core_cst && mode == Mode::Copy {
+            self.reject_copy_generator(mode_span.clone());
+        }
         let result = if self.eat(K::Arrow) {
             self.ty()
         } else {
@@ -281,7 +285,7 @@ impl Parser<'_> {
         let effects = self.effects();
         let mut generator = self.generator_body(mode, effects, mode_span);
         let span = start..self.end();
-        if self.surface {
+        if self.surface || self.core_cst {
             return expr(
                 ExprKind::Closure {
                     params: vec![],
@@ -436,7 +440,7 @@ impl Parser<'_> {
         let span = start..self.end();
         match &mut self.generator_suspensions {
             None => self.diagnostic(Diagnostic::new(
-                "E0222",
+                YIELD_CONTEXT_DIAGNOSTIC,
                 "`yield` is only allowed in a generator body outside closures and handlers",
                 span.clone(),
             )),
@@ -456,6 +460,9 @@ impl Parser<'_> {
         let mode_span = self.span();
         let mode = self.mode().unwrap_or(Mode::Affine);
         self.generator_keyword();
+        if self.core_cst && mode == Mode::Copy {
+            self.reject_copy_generator(mode_span.clone());
+        }
         let old_rows = self.row_names.clone();
         let old_values = self.bound_values.mark();
         let bound_start = self.trait_bounds.len();
@@ -484,7 +491,25 @@ impl Parser<'_> {
             body: None,
             span: span.clone(),
         };
+        if !self.surface
+            && !self.core_cst
+            && self.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == YIELD_CONTEXT_DIAGNOSTIC
+                    && span.start <= diagnostic.span.start
+                    && diagnostic.span.end <= span.end
+            })
+        {
+            return constructor;
+        }
         self.lower_generator(constructor, generator, owner, &bounds)
+    }
+
+    fn reject_copy_generator(&mut self, span: Span) {
+        self.diagnostic(Diagnostic::new(
+            "E0002",
+            "a generator must be affine or linear",
+            span,
+        ));
     }
 
     fn lower_generator(
@@ -503,14 +528,30 @@ impl Parser<'_> {
         } = generator;
         let span = constructor.span.clone();
         if mode == Mode::Copy {
-            self.diagnostic(Diagnostic::new(
-                "E0002",
-                "a generator must be affine or linear",
-                mode_span,
-            ));
+            if !self.core_cst {
+                self.reject_copy_generator(mode_span);
+            }
             return constructor;
         }
         if self.surface {
+            constructor.body = Some(body);
+            return constructor;
+        }
+        if self.core_cst {
+            for param in &constructor.params {
+                if param.pass == Pass::Inout || is_view(&param.ty) || !param.projections.is_empty()
+                {
+                    break;
+                }
+                if param.ty == Type::Infer {
+                    self.diagnostic(Diagnostic::new(
+                        "E0002",
+                        "this generator parameter requires a known type and supported capture mode",
+                        param.span.clone(),
+                    ));
+                    break;
+                }
+            }
             constructor.body = Some(body);
             return constructor;
         }
@@ -592,16 +633,17 @@ impl Parser<'_> {
                 })
                 .collect(),
         );
-        let straight = if constructor
-            .params
-            .iter()
-            .all(|p| is_copy_scalar_or_tuple(&p.ty))
-        {
+        // Copy captures can stay in frame fields even when the stream itself is linear.
+        let straight = if constructor.params.iter().all(|p| {
+            is_direct_generator_capture(&p.ty, &constructor.generics, &self.record_fields)
+                || is_copy_generator_capture(&p.ty, &constructor.generics)
+        }) {
             split_steps(body.clone(), suspensions)
                 .and_then(|mut steps| plan_slots(&mut steps).ok().map(|slots| (steps, slots)))
         } else {
             None
         };
+        let straight_captures = straight.is_some();
         let lowered = if let Some((steps, slots)) = straight {
             let next = next_method(
                 state_type.clone(),
@@ -651,7 +693,18 @@ impl Parser<'_> {
         } else {
             &constructor.params
         };
-        let (mut adt, mut initial) = state(&state_name, mode, frame_params, &slots, entry, &span);
+        let (mut adt, mut initial) = state(
+            &state_name,
+            mode,
+            frame_params,
+            &slots,
+            entry,
+            &span,
+            |ty| {
+                straight_captures
+                    || is_direct_generator_capture(ty, &constructor.generics, &self.record_fields)
+            },
+        );
         adt.generics = constructor.generics.clone();
         self.function_results
             .known
@@ -679,11 +732,17 @@ impl Parser<'_> {
         let mut methods = vec![next];
         let mut conformances = Vec::new();
         if mode == Mode::Linear {
-            methods.push(drain_method(
-                state_type.clone(),
-                methods[0].effects.clone(),
-                &span,
-            ));
+            if !known_linear_item(
+                &constructor.result,
+                &constructor.generics,
+                &self.record_fields,
+            ) {
+                methods.push(drain_method(
+                    state_type.clone(),
+                    methods[0].effects.clone(),
+                    &span,
+                ));
+            }
             if let Some(linear) = linear {
                 adt.variants[0].fields[0].ty = linear.state;
                 let ExprKind::Struct { fields, .. } = &mut initial.kind else {
@@ -698,6 +757,15 @@ impl Parser<'_> {
         } else {
             conformances =
                 stream_conformances(&state_type, &constructor.generics, &methods[0], &span);
+            if owner.is_none()
+                && self.source.contains("try_next")
+                && let Some(instance) = conformances
+                    .iter()
+                    .find(|instance| instance.trait_ref.name == "TryStream")
+            {
+                // Stage 2 dispatches this qualified stream call through the frame.
+                methods.push(instance.methods[0].clone());
+            }
         }
         // The user body executes inside next. Each generated entry point
         // must carry the evidence originally available on the constructor.
@@ -718,9 +786,12 @@ impl Parser<'_> {
         // Checked types, calls and moves use expression spans as keys. Keep
         // user expression locations and give each generated expression its
         // own key, anchored to this declaration after package assembly.
+        let mut next = self.source.len();
         let mut mark = |node: &mut Expr| {
+            generator_patterns(&mut node.kind, &span, &mut next);
             if node.span == span {
-                node.span = self.generator_span(&span);
+                next += 1;
+                node.span = span.start..next;
             }
         };
         super::walk_exprs(&mut initial, &mut mark);
@@ -781,6 +852,58 @@ fn is_copy_scalar_or_tuple(ty: &Type) -> bool {
     }
 }
 
+fn is_direct_generator_capture(ty: &Type, generics: &[Generic], records: &RecordFields) -> bool {
+    match ty {
+        Type::Named(name, args) if args.is_empty() => {
+            vesper_core::numeric::is_scalar_name(name)
+                || (!generics.iter().any(|generic| generic.name == *name)
+                    && records.get(name).is_some_and(|record| {
+                        record.mode == Mode::Copy
+                            && record.fields.is_empty()
+                            && record.parameters.is_empty()
+                    }))
+        }
+        Type::Tuple(items) => items
+            .iter()
+            .all(|item| is_direct_generator_capture(item, generics, records)),
+        _ => false,
+    }
+}
+
+fn is_copy_generator_capture(ty: &Type, generics: &[Generic]) -> bool {
+    match ty {
+        Type::Function { mode, .. } => *mode == Mode::Copy,
+        Type::Named(name, args) => {
+            args.is_empty()
+                && (vesper_core::numeric::is_scalar_name(name)
+                    || generics
+                        .iter()
+                        .any(|g| !g.row && g.name == *name && g.bound == Mode::Copy))
+        }
+        Type::Tuple(types) => types
+            .iter()
+            .all(|ty| is_copy_generator_capture(ty, generics)),
+        _ => false,
+    }
+}
+
+// Declarations outside the parser's scope are still resolved by the checker,
+// which removes the generated drain when the yielded type is linear.
+fn known_linear_item(ty: &Type, generics: &[Generic], records: &RecordFields) -> bool {
+    match ty {
+        Type::Named(name, _) => {
+            !generics.iter().any(|generic| generic.name == *name)
+                && records
+                    .get(name)
+                    .is_some_and(|record| record.mode == Mode::Linear)
+        }
+        Type::Tuple(items) => items
+            .iter()
+            .any(|item| known_linear_item(item, generics, records)),
+        _ => false,
+    }
+}
+
 struct Step {
     statements: Vec<Statement>,
     item: Option<Expr>,
@@ -797,7 +920,9 @@ fn split_steps(body: Expr, suspensions: usize) -> Option<Vec<Step>> {
         return None;
     };
     if let Some(tail) = tail {
-        if matches!(&tail.kind, ExprKind::Unary(op, _) if op == YIELD_MARKER) {
+        if matches!(&tail.kind, ExprKind::Unary(op, _) if op == YIELD_MARKER)
+            || matches!(&tail.kind, ExprKind::Return(_))
+        {
             statements.push(Statement::Expr(*tail));
         } else {
             let span = tail.span.clone();
@@ -808,6 +933,10 @@ fn split_steps(body: Expr, suspensions: usize) -> Option<Vec<Step>> {
     let mut pending = vec![];
     for stmt in statements {
         match stmt {
+            Statement::Expr(Expr {
+                kind: ExprKind::Return(_),
+                ..
+            }) => break,
             Statement::Expr(Expr {
                 kind: ExprKind::Unary(op, item),
                 ..
@@ -925,6 +1054,64 @@ fn plan_slots(steps: &mut [Step]) -> Result<Vec<Slot>, Diagnostic> {
     Ok(slots)
 }
 
+fn generator_patterns(kind: &mut ExprKind, origin: &Span, next: &mut usize) {
+    let mut mark = |pattern: &mut Pattern| mark_generator_pattern(pattern, origin, next);
+    match kind {
+        ExprKind::Block { statements, .. } => {
+            for statement in statements {
+                if let Statement::Let { pat, .. } = statement {
+                    mark(pat);
+                }
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for (pattern, _) in arms {
+                mark(pattern);
+            }
+        }
+        ExprKind::For { pat, .. } => mark(pat),
+        ExprKind::Handle {
+            state, ret, ops, ..
+        } => {
+            if let Some((pattern, _)) = state {
+                mark(pattern);
+            }
+            for clause in std::iter::once(ret.as_mut()).chain(ops.iter_mut()) {
+                for pattern in &mut clause.pats {
+                    mark(pattern);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_generator_pattern(pattern: &mut Pattern, origin: &Span, next: &mut usize) {
+    match &mut pattern.kind {
+        PatternKind::Tuple(patterns) => {
+            for pattern in patterns {
+                mark_generator_pattern(pattern, origin, next);
+            }
+        }
+        PatternKind::Constructor { fields, .. } => {
+            for (_, pattern) in fields {
+                mark_generator_pattern(pattern, origin, next);
+            }
+        }
+        PatternKind::Range { first, last } => {
+            mark_generator_pattern(first, origin, next);
+            mark_generator_pattern(last, origin, next);
+        }
+        _ => {}
+    }
+    if let PatternKind::Bind(name) = &pattern.kind
+        && (name.starts_with('$') || pattern.span == *origin)
+    {
+        *next += 1;
+        pattern.span = origin.start..*next;
+    }
+}
+
 fn expr(kind: ExprKind, span: &Span) -> Expr {
     Expr {
         kind,
@@ -1025,8 +1212,8 @@ fn stream_conformances(
         kind: ConformanceKind::Canonical,
         generics: generics.to_vec(),
         trait_ref: TraitRef {
-            package: None,
-            name: format!("{GENERATOR_STREAM_TRAIT_PREFIX}{stream_trait}"),
+            package: Some(GENERATOR_STREAM_PACKAGE.into()),
+            name: stream_trait.into(),
             args,
             span: span.clone(),
         },
@@ -1144,6 +1331,7 @@ fn state(
     slots: &[Slot],
     entry: i128,
     span: &Span,
+    direct_capture: impl Fn(&Type) -> bool,
 ) -> (Adt, Expr) {
     let mut fields = vec![Field {
         name: STATE.into(),
@@ -1152,7 +1340,7 @@ fn state(
         temperature: None,
     }];
     let mut initial = vec![(STATE.into(), integer(entry, span))];
-    for param in params.iter().filter(|p| is_copy_scalar_or_tuple(&p.ty)) {
+    for param in params.iter().filter(|p| direct_capture(&p.ty)) {
         fields.push(Field {
             name: param.name.clone(),
             ty: param.ty.clone(),
@@ -1172,7 +1360,7 @@ fn state(
         // the same name is uninitialized until the body reaches its let.
         let value = if params
             .iter()
-            .any(|param| param.name == slot.name && !is_copy_scalar_or_tuple(&param.ty))
+            .any(|param| param.name == slot.name && !direct_capture(&param.ty))
         {
             some(name(&slot.name, span), slot.ty.clone(), span)
         } else {

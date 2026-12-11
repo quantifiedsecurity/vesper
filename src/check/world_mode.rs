@@ -147,7 +147,7 @@ enum Shape<'a> {
 
 fn shape<'a>(w: &'a World, ty: &'a Type, bounds: &BTreeMap<String, Mode>) -> Shape<'a> {
     match ty {
-        Type::Infer | Type::IntLiteral(_) => Shape::Leaf(Mode::Copy),
+        Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => Shape::Leaf(Mode::Copy),
         Type::Row(_) => Shape::Leaf(Mode::Copy),
         Type::Tuple(ts) => Shape::Join(ts, Mode::Copy),
         Type::Function { mode, .. } => Shape::Leaf(*mode),
@@ -203,7 +203,7 @@ pub fn reference(w: &World, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode 
         seen: &mut BTreeSet<String>,
     ) -> Mode {
         match ty {
-            Type::Infer | Type::IntLiteral(_) => Mode::Copy,
+            Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => Mode::Copy,
             Type::Row(_) => Mode::Copy,
             Type::Tuple(ts) => ts
                 .iter()

@@ -32,7 +32,7 @@ pub fn slot_key(world: &World, generics: &[Generic], t: &Type) -> Result<(String
                 params.iter().any(|(_, t)| has_generic(t, generics))
                     || has_generic(result, generics)
             }
-            Type::Row(_) | Type::IntLiteral(_) | Type::Infer => false,
+            Type::Row(_) | Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
         }
     }
     let norm = vesper::numeric::default_type(t);

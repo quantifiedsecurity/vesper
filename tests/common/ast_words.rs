@@ -1,7 +1,7 @@
 //! The checker AST crossing (front-end wiring slice 3, #1910): a Rust
 //! `vesper_core::ast::Module` written as the `ast` section of the
 //! `parse_words` stream (packages/vesper-parse-words/src/lib.ves
-//! documents the layout; crates/vesper-hybrid/src/parse_words.rs reads it
+//! documents the layout; tests/common/parse_words.rs reads it
 //! back), so a Vesper port can read any module the Rust checker holds, not
 //! only the parse of a source: `read_words` in
 //! packages/vesper-ast/src/words.ves rebuilds the `@vesper/ast` arenas.
@@ -20,7 +20,9 @@ use std::{borrow::Cow, collections::HashMap};
 use vesper::ast::*;
 
 /// The format of the `parse_words` stream this writes the `ast` section of.
-pub const AST_WORDS_FORMAT: u64 = 1;
+pub const AST_WORDS_FORMAT: u64 = 3;
+pub const TYPE_PART_I_EXPR: u64 = 7;
+pub const TYPE_PART_I_PATTERN: u64 = 8;
 
 const NONE: u64 = u32::MAX as u64;
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
@@ -42,6 +44,7 @@ fn pass(p: Pass) -> u64 {
         Pass::In => 0,
         Pass::Inout => 1,
         Pass::Sink => 2,
+        Pass::Out => Pass::OUT_WIRE_TAG,
     }
 }
 
@@ -233,6 +236,10 @@ impl<'m> Writer<'m> {
             }
             Type::Row(e) => [4, self.effects(e), 0, 0, 0],
             Type::Infer => [5, 0, 0, 0, 0],
+            Type::PartITerm(term) => match term.as_ref() {
+                PartITerm::Expr(expr) => [TYPE_PART_I_EXPR, self.expr(expr), 0, 0, 0],
+                PartITerm::Pattern(pattern) => [TYPE_PART_I_PATTERN, self.pat(pattern), 0, 0, 0],
+            },
             Type::IntLiteral(n) => {
                 let m = n.unsigned_abs();
                 let l = self.lits.push([1, b(*n < 0), m as u64, (m >> 64) as u64]);

@@ -234,7 +234,7 @@ fn type_uses(t: &Type) -> bool {
             ..
         } => params.iter().any(|(_, t)| type_uses(t)) || type_uses(result) || effects_use(effects),
         Type::Row(e) => effects_use(e),
-        Type::IntLiteral(_) | Type::Infer => false,
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
     }
 }
 fn expr_uses(e: &Expr) -> bool {

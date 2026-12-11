@@ -217,7 +217,7 @@ pub fn collect_kinds(
             collect_row_kinds(effects, generics, adts, out);
         }
         Type::Row(effects) => collect_row_kinds(effects, generics, adts, out),
-        Type::IntLiteral(_) | Type::Infer => {}
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => {}
     }
 }
 pub fn collect_row_kinds(
@@ -389,7 +389,7 @@ impl Scope<'_> {
                     .collect::<Result<_, _>>()?,
                 Box::new(self.ty(result)?),
             ),
-            Type::IntLiteral(_) | Type::Infer | Type::Row(_) => Ty::Unknown,
+            Type::IntLiteral(_) | Type::Infer | Type::Row(_) | Type::PartITerm(_) => Ty::Unknown,
         })
     }
     pub fn dtype(&self, t: &Type) -> Result<DType, String> {

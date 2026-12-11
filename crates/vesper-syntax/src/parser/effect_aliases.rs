@@ -220,7 +220,7 @@ impl Resolver {
                 size.add(self.row(effects, span)?);
             }
             Type::Row(row) => size.add(self.row(row, span)?),
-            Type::IntLiteral(_) | Type::Infer => {}
+            Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => {}
         }
         Ok(size.parent())
     }

@@ -304,6 +304,7 @@ impl Flow<'_, '_> {
                                 Pass::In => SugarPass::In,
                                 Pass::Inout => SugarPass::Inout,
                                 Pass::Sink => SugarPass::Sink,
+                                Pass::Out => SugarPass::Out,
                             },
                         )?;
                     }

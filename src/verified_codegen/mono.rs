@@ -57,7 +57,7 @@ pub fn mentions_generic(world: &World, t: &Type) -> bool {
         // not type parameters.
         Type::Row(_) => false,
         Type::Function { .. } | Type::Infer => true,
-        Type::IntLiteral(_) => false,
+        Type::IntLiteral(_) | Type::PartITerm(_) => false,
     }
 }
 

@@ -1,7 +1,6 @@
 //! Self-hosting SH0 lane 7 (#1129): the front end v2 in
-//! `packages/vesper-front` against the Rust parser (`vesper_syntax::parser::
-//! parse`). The Vesper package is compiled once, as optimized native code,
-//! and its `parse_tables` entry runs on each source. Its result rows (see
+//! `packages/vesper-front` against the Rust parser's core CST profile. The
+//! Vesper package is compiled once as optimized native code, and its `parse_tables` entry runs on each source. Its result rows (see
 //! `packages/vesper-front/src/lib.ves`) must equal the same rows read off
 //! the rowan tree and diagnostics of the Rust parser: every CST token's
 //! kind, range and parent node, every node's kind, parent and range, and
@@ -36,13 +35,13 @@ struct Tables {
 
 /// The Rust parser's CST and diagnostics as rows.
 fn rust_tables(source: &str) -> Tables {
-    parse_rows(&parser::parse(source))
+    parse_rows(&parser::parse_core_cst(source))
 }
 
-/// `parse_with_limits` as rows: an `Err(LexLimit)` is no tokens or nodes
+/// The core CST profile with limits as rows: an `Err(LexLimit)` is no tokens or nodes
 /// and one E0003 at 0..0 with the limit's text (`parse_tables_with_limits`).
 fn rust_tables_with_limits(source: &str, limits: parser::ParseLimits) -> Tables {
-    match parser::parse_with_limits(source, limits) {
+    match parser::parse_core_cst_with_limits(source, limits) {
         Ok(parse) => parse_rows(&parse),
         Err(limit) => Tables {
             diagnostics: vec![(3, 0, 0, limit.to_string())],
@@ -418,8 +417,7 @@ fn repository_sources_match_the_rust_parser() {
     );
 }
 
-/// `parse_tables_with_limits` against `parse_with_limits` over a grid of
-/// limits: out of range (`Err` from the preflight), an oversized source,
+/// Compare both CST front ends over a grid of explicit limits: out of range (`Err` from the preflight), an oversized source,
 /// token and diagnostic caps below and above the corpus, and the hard
 /// ceilings the formatter uses. Sources: a sample of repository files and
 /// the limit cases.

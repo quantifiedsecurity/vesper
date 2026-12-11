@@ -11,8 +11,11 @@ Tier 0 classes of `crates/vesper-highlight/src/tier0.rs`:
 - hard keywords, and the contextual words (`for`, `loop`, `break`,
   `continue`, `let mut`, `pub`, `use`, `trait`, `type`, `where`, `region`,
   `state`, ...) only where the parser reads them as keywords;
-- modal specifiers (`copy`, `affine`, `linear`, `mod`) and pass modes
-  (`in`, `inout`, `sink`), including `@copy` and `@@linear` annotations;
+- modal specifiers (`copy`, `affine`, `linear`, `mod`), contextual mode
+  annotations such as `@ portable + lifo`, and pass modes (`in`, `inout`,
+  `out`, `sink`);
+- clock binder kinds (`k: clock`), contextual `ghost` modifiers and measures,
+  quotient declarations, `ensures` clauses, `~>` arrows, and effect grades;
 - effect rows (`eff [Fail[E]]`), `handle ... with` handlers;
 - primitive scalars up to `u128`/`i128`, wire scalars (`u16be`, `i64le`);
 - integer, hex and float literals, strings with escapes, nested block

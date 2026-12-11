@@ -24,6 +24,7 @@ fn parser<'a>(
     let capture_types = super::generators::has_inline_generators(source, &owned);
     Ok(Parser {
         surface: false,
+        core_cst: false,
         defer_constants: false,
         template_scopes: false,
         group_ends: Vec::new(),

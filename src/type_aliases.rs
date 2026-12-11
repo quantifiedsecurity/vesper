@@ -80,7 +80,7 @@ impl Expander<'_> {
                 self.copy_effects(effects, span, depth + 1)?;
             }
             Type::Row(effects) => self.copy_effects(effects, span, depth + 1)?,
-            Type::Infer | Type::IntLiteral(_) => {}
+            Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => {}
         }
         Ok(())
     }
@@ -190,7 +190,7 @@ impl Expander<'_> {
                 Self::validate_effect_arguments(effects, next)
             }
             Type::Row(effects) => Self::validate_effect_arguments(effects, next),
-            Type::Infer | Type::IntLiteral(_) => Ok(()),
+            Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => Ok(()),
         }
     }
 
@@ -336,7 +336,7 @@ impl Expander<'_> {
                 self.effects(&mut effects, bound, span, depth + 1)?;
                 Ok(Type::Row(effects))
             }
-            Type::Infer | Type::IntLiteral(_) => Ok(ty.clone()),
+            Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => Ok(ty.clone()),
         }
     }
 

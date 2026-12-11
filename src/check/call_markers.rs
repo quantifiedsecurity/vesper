@@ -66,6 +66,7 @@ pub(crate) fn require(check: impl FnOnce() -> Checked) -> Checked {
                         "write `sink` before the place",
                     ),
                     Pass::In => unreachable!("shared arguments do not need a marker"),
+                    Pass::Out => unreachable!("out destinations are rejected before migration"),
                 };
                 Diagnostic::new(MISSING_ARGUMENT_MODE, message, marker.argument).with_help(help)
             }));

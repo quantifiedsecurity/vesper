@@ -187,7 +187,7 @@ fn surface_expansion(module: &ast::Module) -> Result<(), String> {
         let mut stack = vec![ty];
         while let Some(ty) = stack.pop() {
             match ty {
-                Type::Infer | Type::IntLiteral(_) => {
+                Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => {
                     return Err("lint unresolved result/type inference unsupported".into());
                 }
                 Type::Named(name, args) => {
@@ -310,7 +310,7 @@ fn surface_expansion(module: &ast::Module) -> Result<(), String> {
                         self.visit(ty, path, depth + 1)?;
                     }
                 }
-                Type::Infer | Type::IntLiteral(_) => (),
+                Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => (),
             }
             Ok(())
         }

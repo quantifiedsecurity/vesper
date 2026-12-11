@@ -253,7 +253,7 @@ fn type_mentions_box(t: &Type) -> bool {
             .instances
             .iter()
             .any(|e| e.args.iter().any(type_mentions_box)),
-        Type::IntLiteral(_) | Type::Infer => false,
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
     }
 }
 
@@ -393,7 +393,11 @@ pub fn type_contains_box(world: &World, ty: &Type) -> bool {
                 seen.remove(n);
                 found
             }
-            Type::Function { .. } | Type::Row(_) | Type::IntLiteral(_) | Type::Infer => false,
+            Type::Function { .. }
+            | Type::Row(_)
+            | Type::IntLiteral(_)
+            | Type::Infer
+            | Type::PartITerm(_) => false,
         }
     }
     visit(world, ty, &mut BTreeSet::new())
@@ -584,7 +588,7 @@ fn slots_match(world: &World, generics: &[Generic], a: &Type, b: &Type) -> Resul
                 params.iter().any(|(_, t)| has_generic(t, generics))
                     || has_generic(result, generics)
             }
-            Type::Row(_) | Type::IntLiteral(_) | Type::Infer => false,
+            Type::Row(_) | Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
         }
     }
     let a_norm = crate::numeric::default_type(a);
@@ -635,7 +639,7 @@ pub(crate) fn slot_key(
                 params.iter().any(|(_, t)| has_generic(t, generics))
                     || has_generic(result, generics)
             }
-            Type::Row(_) | Type::IntLiteral(_) | Type::Infer => false,
+            Type::Row(_) | Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
         }
     }
     let norm = crate::numeric::default_type(t);

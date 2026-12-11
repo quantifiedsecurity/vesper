@@ -1,10 +1,9 @@
-// @vesper/parse-words: `vesper_syntax::parser::parse` served from Vesper
-// in the hybrid Stage 2 build (self-hosting SH1 lane 12, #1155).
+// @vesper/parse-words: the packed result of the Vesper parser and AST lowering.
 //
 // `parse_words` runs the front end v2 (@vesper/front) and the AST lowering
 // (@vesper/ast) once and returns everything `Parse` holds as one word
 // stream: the CST as its builder events, the diagnostics, and the AST's
-// arenas row by row. crates/vesper-hybrid/src/parse.rs reads the stream
+// arenas row by row. tests/common/parse_words.rs reads the stream
 // back into a rowan `GreenNode`, `Diagnostic`s and a `vesper_core::ast::
 // Module`. The layout (one u64 per word, sections in this order):
 //
@@ -13,9 +12,11 @@
 //                            node start   1 * 2^62 + kind
 //                            node finish  2 * 2^62
 //                            token        kind * 2^48 + end * 2^24 + start
-//   diagnostics            count, then per diagnostic its code (1, 2 or 3
-//                          for E000n), start, end and message length, then
+//   diagnostics            count, then per diagnostic its numeric E-code,
+//                          start, end and message length, then
 //                          the message bytes eight per word, little-endian
+//   diagnostic labels      count, then the diagnostic index, start, end,
+//                          message length and packed bytes of each label
 //   ast                    0 for a source over the byte budget (the empty
 //                          module), else 1 and (empty arenas when the parse
 //                          halted or hit a limit):
@@ -36,11 +37,11 @@ use @vesper/ast::words::{put_ast_words};
 use @vesper/ast::lower::{L, lower_source, lower_source_tests};
 use @vesper/front::Diags;
 use @vesper/front::lex::{max_source_bytes, token_end};
-use @vesper/front::diag::{limit_message_observed};
+use @vesper/front::diag::{diagnostic_number, limit_message_observed};
 
 // The layout version of `parse_words`; the Rust reader checks it.
 pub fn format() -> u64 {
-    1
+    4
 }
 
 fn tag_start() -> u64 {
@@ -115,11 +116,30 @@ fn put_diags(inout o: ChunkSeq[u64], in d: Diags) {
         } else {
             d.text.len()
         };
-        o.push(widen_u64(u8_at(in d.code, i)));
+        o.push(diagnostic_number(u8_at(in d.code, i)));
         o.push(w(u32_at(in d.start, i)));
         o.push(w(u32_at(in d.end, i)));
         o.push(wrapping_sub(to, from));
         pack(inout o, in d.text.as_slice(), from, to);
+    }
+}
+
+fn put_labels(inout o: ChunkSeq[u64], in d: Diags) {
+    o.push(d.labels.len());
+    for i in 0..d.labels.len() {
+        if let Option::Some(label) = d.labels.try_get(i) {
+            let from = w(label.at);
+            let to = if let Option::Some(next) = d.labels.try_get(wrapping_add(i, 1)) {
+                w(next.at)
+            } else {
+                d.label_text.len()
+            };
+            o.push(w(label.diagnostic));
+            o.push(w(label.start));
+            o.push(w(label.end));
+            o.push(wrapping_sub(to, from));
+            pack(inout o, in d.label_text.as_slice(), from, to);
+        }
     }
 }
 
@@ -156,6 +176,7 @@ fn oversized(inout o: ChunkSeq[u64], in b: Slice[u8]) {
     o.push(retained);
     o.push(m.len());
     pack(inout o, in m.as_slice(), 0, m.len());
+    o.push(0);
     o.push(0);
 }
 
@@ -201,6 +222,7 @@ fn words_of(in source: Str, include_tests: bool) -> ChunkSeq[u64] {
         }
     }
     put_diags(inout o, in l.p.d);
+    put_labels(inout o, in l.p.d);
     // A halted or limited parse lowers nothing: its arenas hold the empty
     // module, which reads back as `Module::default()`.
     o.push(1);

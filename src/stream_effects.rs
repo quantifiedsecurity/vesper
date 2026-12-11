@@ -1,7 +1,7 @@
 //! The pull-stream traits and the linear push effect. Source declarations
 //! with these names take precedence over the corresponding prelude items.
 
-use crate::ast::{GENERATOR_STREAM_TRAIT_PREFIX, Item, Module};
+use crate::ast::{Item, Module, TraitRef};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -59,7 +59,7 @@ pub(crate) fn with_prelude(module: &Module) -> Cow<'_, Module> {
             let Item::Conformance(c) = item else {
                 return None;
             };
-            c.trait_ref.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX)
+            generator_stream_trait(&c.trait_ref)
         })
         .collect();
     if wanted.is_empty() && generated.is_empty() {
@@ -99,15 +99,26 @@ pub(crate) fn with_prelude(module: &Module) -> Cow<'_, Module> {
     let mut module = module.clone();
     for item in &mut module.items {
         if let Item::Conformance(c) = item
-            && let Some(name) = c.trait_ref.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX)
+            && let Some(name) = generator_stream_trait(&c.trait_ref)
         {
             c.trait_ref.name = if shadowed.contains(name) {
                 hidden_trait(name)
             } else {
                 name.to_owned()
             };
+            c.trait_ref.package = None;
         }
     }
     module.items.append(&mut prelude.items);
     Cow::Owned(module)
+}
+
+pub(crate) fn generator_stream_trait(trait_ref: &TraitRef) -> Option<&str> {
+    use crate::ast::{GENERATOR_STREAM_PACKAGE, GENERATOR_STREAM_TRAIT_PREFIX};
+
+    match trait_ref.package.as_deref() {
+        Some(GENERATOR_STREAM_PACKAGE) => Some(&trait_ref.name),
+        None => trait_ref.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX),
+        _ => None,
+    }
 }

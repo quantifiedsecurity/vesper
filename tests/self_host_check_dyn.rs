@@ -83,6 +83,7 @@ fn pass(p: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Out => "out",
     }
 }
 
@@ -161,6 +162,17 @@ impl Dump {
             }
             Type::Infer => self.line(d, "T _"),
             Type::IntLiteral(_) => self.line(d, "T int"),
+            // As @vesper/ast's dump writes a Part I term in type position.
+            Type::PartITerm(term) => match term.as_ref() {
+                PartITerm::Expr(expr) => {
+                    self.line(d, "T expr");
+                    self.expr(expr, d + 1);
+                }
+                PartITerm::Pattern(pattern) => {
+                    self.line(d, "T pattern");
+                    self.pat(pattern, d + 1);
+                }
+            },
         }
     }
 

@@ -45,17 +45,29 @@ macro_rules! visit_fields {
 
 visit_fields!(Diagnostic, span, related);
 visit_fields!(DiagnosticLabel, span);
-visit_fields!(Adt, span);
-visit_fields!(Param, span);
-visit_fields!(Function, span, params, body);
+visit_fields!(Field, ty);
+visit_fields!(Variant, fields);
+visit_fields!(Adt, span, variants);
+visit_fields!(Param, span, ty);
+visit_fields!(Function, span, params, result, effects, body);
+visit_fields!(Effects, instances);
+visit_fields!(Effect, args);
 visit_fields!(EffectDecl, span, ops);
 visit_fields!(TraitDecl, span, assoc, methods);
 visit_fields!(AssocTypeDecl, span);
-visit_fields!(AssocTypeBinding, span);
-visit_fields!(TraitRef, span);
-visit_fields!(WhereClause, span, trait_ref);
-visit_fields!(Conformance, span, trait_ref, where_clauses, assoc, methods);
-visit_fields!(TypeAlias, span);
+visit_fields!(AssocTypeBinding, span, ty);
+visit_fields!(TraitRef, span, args);
+visit_fields!(WhereClause, span, ty, trait_ref);
+visit_fields!(
+    Conformance,
+    span,
+    trait_ref,
+    self_ty,
+    where_clauses,
+    assoc,
+    methods
+);
+visit_fields!(TypeAlias, span, ty);
 visit_fields!(UseDecl, span, names);
 visit_fields!(UseName, span);
 visit_fields!(ModelUse, span, scope);
@@ -90,9 +102,38 @@ impl VisitSpans for Item {
             Self::Adt(adt) => adt.visit_spans(visit),
             Self::Function(function) => function.visit_spans(visit),
             Self::Effect(effect) => effect.visit_spans(visit),
-            Self::Impl { methods, .. } => methods.visit_spans(visit),
+            Self::Impl { ty, methods, .. } => {
+                ty.visit_spans(visit);
+                methods.visit_spans(visit);
+            }
             Self::Trait(trait_) => trait_.visit_spans(visit),
             Self::Conformance(conformance) => conformance.visit_spans(visit),
+        }
+    }
+}
+
+impl VisitSpans for Type {
+    fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
+        match self {
+            Self::Named(_, arguments) | Self::Tuple(arguments) => arguments.visit_spans(visit),
+            Self::Function {
+                params,
+                result,
+                effects,
+                ..
+            } => {
+                for (_, parameter) in params {
+                    parameter.visit_spans(visit);
+                }
+                result.visit_spans(visit);
+                effects.visit_spans(visit);
+            }
+            Self::Row(effects) => effects.visit_spans(visit),
+            Self::PartITerm(term) => match term.as_mut() {
+                PartITerm::Expr(expr) => expr.visit_spans(visit),
+                PartITerm::Pattern(pattern) => pattern.visit_spans(visit),
+            },
+            Self::IntLiteral(_) | Self::Infer => {}
         }
     }
 }
@@ -119,8 +160,9 @@ impl VisitSpans for Pattern {
 impl VisitSpans for Statement {
     fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
         match self {
-            Self::Let { pat, value, .. } => {
+            Self::Let { pat, ty, value, .. } => {
                 pat.visit_spans(visit);
+                ty.visit_spans(visit);
                 value.visit_spans(visit);
             }
             Self::Expr(expr) => expr.visit_spans(visit),
@@ -143,8 +185,13 @@ impl VisitSpans for Expr {
                 statements.visit_spans(visit);
                 tail.visit_spans(visit);
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call {
+                callee,
+                types,
+                args,
+            } => {
                 callee.visit_spans(visit);
+                types.visit_spans(visit);
                 args.visit_spans(visit);
             }
             ExprKind::Field(child, _)
@@ -178,17 +225,27 @@ impl VisitSpans for Expr {
                     body.visit_spans(visit);
                 }
             }
-            ExprKind::Closure { params, body, .. } => {
+            ExprKind::Closure {
+                params,
+                result,
+                effects,
+                body,
+                ..
+            } => {
                 params.visit_spans(visit);
+                result.visit_spans(visit);
+                effects.visit_spans(visit);
                 body.visit_spans(visit);
             }
             ExprKind::Handle {
+                effect,
                 state,
                 body,
                 ret,
                 ops,
                 ..
             } => {
+                effect.visit_spans(visit);
                 if let Some((pattern, state)) = state {
                     pattern.visit_spans(visit);
                     state.visit_spans(visit);

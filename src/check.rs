@@ -1,6 +1,13 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 mod bindings;
+mod clock_quotient;
+mod ghost;
+mod modes_4axis;
+mod out_dest;
+mod refinements;
+mod resource_grades;
 use self::bindings::Bindings;
+use self::out_dest::out_parameter;
 pub use crate::ast::free_names;
 pub(crate) use crate::ast::pattern_names;
 use crate::ast::*;
@@ -948,6 +955,20 @@ impl CheckedCompilation {
 }
 
 fn check_module(module: &Module, retained: Option<&mut Option<crate::ir::Program>>) -> Checked {
+    if let Some(diagnostic) = clock_quotient::check_quotient(module).or_else(|| {
+        module.trait_bounds.iter().find_map(|bound| {
+            clock_quotient::check_clock_bound(bound)
+                .or_else(|| ghost::check_ghost_bound(bound))
+                .or_else(|| modes_4axis::check_mode_bound(bound))
+                .or_else(|| refinements::check_where_predicate(bound))
+        })
+    }) {
+        return Checked {
+            world: World::default(),
+            diagnostics: vec![diagnostic],
+            expression_types: TypeMap::new(),
+        };
+    }
     if module.symbolic_array_lengths || !module.type_aliases.is_empty() {
         return match crate::type_aliases::expand(module) {
             Ok(expanded) => check_module(&expanded, retained),
@@ -1670,13 +1691,27 @@ impl Checker<'_> {
                     self.error("E0100", "duplicate effect operation", op.span.clone());
                 }
                 for p in &op.params {
-                    self.valid_type(&p.ty, &effect.generics, p.span.clone());
+                    if out_parameter(p) {
+                        self.check_out_dest(p.span.clone());
+                    } else {
+                        self.valid_type(&p.ty, &effect.generics, p.span.clone());
+                    }
                 }
                 self.valid_type(&op.result, &effect.generics, op.span.clone());
             }
         }
     }
     fn valid_type(&mut self, t: &Type, g: &[Generic], span: Span) {
+        if matches!(t.name(), GHOST_TYPE | GHOST_INDEX_EXPR | GHOST_MEASURE_TYPE) {
+            self.check_ghost(span);
+            return;
+        }
+        if self.check_refinements(t, &span)
+            || self.check_clock_quotient(t, &span)
+            || self.check_modes_4axis(t, &span)
+        {
+            return;
+        }
         if crate::vector::is_vector_spelling(t) {
             if let Some(message) = crate::vector::type_error(t) {
                 self.error("E1401", message, span);
@@ -1779,6 +1814,10 @@ impl Checker<'_> {
                 effects,
                 ..
             } => {
+                if params.iter().any(|(pass, _)| *pass == Pass::Out) {
+                    self.check_out_dest(span);
+                    return;
+                }
                 for (_, t) in params {
                     self.valid_type(t, g, span.clone());
                 }
@@ -1798,6 +1837,15 @@ impl Checker<'_> {
         }
     }
     fn valid_effects(&mut self, effects: &Effects, gs: &[Generic], span: Span) {
+        if effects.instances.iter().any(|effect| {
+            effect
+                .args
+                .last()
+                .is_some_and(|grade| is_effect_grade(grade.name()))
+        }) {
+            self.check_resource_grades();
+            return;
+        }
         if let Some(row) = &effects.tail
             && !gs.iter().any(|g| g.row && &g.name == row)
         {
@@ -1847,6 +1895,18 @@ impl Checker<'_> {
         }
     }
     fn function_body(&mut self, f: &Function) {
+        if f.result.name() == GHOST_MEASURE_TYPE {
+            self.check_ghost(f.span.clone());
+            return;
+        }
+        if f.result.name() == ENSURES_TYPE {
+            self.check_refinements(&f.result, &f.span);
+            return;
+        }
+        if let Some(parameter) = f.params.iter().find(|p| out_parameter(p)) {
+            self.check_out_dest(parameter.span.clone());
+            return;
+        }
         self.current = f.name.clone();
         self.bounds = f
             .generics
@@ -2504,7 +2564,7 @@ impl Checker<'_> {
                             if *ty == Type::Infer {
                                 self.open_literal_bindings(pat, &actual);
                             }
-                            if unresolved(&t) {
+                            if unresolved(&t) && !gated_ghost(value) {
                                 self.error("E0208", "cannot infer an ownership-relevant type; add a type annotation", value.span.clone());
                             }
                             if !self.irrefutable(pat, &t) {
@@ -2622,6 +2682,9 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, _) if Pass::from_receiver_marker(op) == Some(Pass::Out) => {
+                self.check_out_dest(e.span.clone())
+            }
             ExprKind::Unary(op, _) if Pass::from_receiver_marker(op).is_some() => {
                 self.error(
                     "E0308",
@@ -2631,6 +2694,14 @@ impl Checker<'_> {
                 Type::Infer
             }
             ExprKind::Unary(op, v) if op == "*" => self.region_deref(v, env, e.span.clone()),
+            ExprKind::Unary(op, _)
+                if matches!(
+                    op.as_str(),
+                    GHOST_EXPR_OPERATOR | GHOST_LET_OPERATOR | GHOST_ARG_OPERATOR
+                ) =>
+            {
+                self.check_ghost(e.span.clone())
+            }
             ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
                 self.conversion_expr(op, conversion, v, env, e.span.clone())
             }
@@ -2685,6 +2756,10 @@ impl Checker<'_> {
                     e.span.clone(),
                     expected,
                 )
+            }
+            ExprKind::Binary(op, _, _) if op == MODE_SPEC_TYPE => {
+                self.reject_four_axis_modes(e.span.clone());
+                Type::Infer
             }
             ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
@@ -3480,6 +3555,21 @@ impl Checker<'_> {
         span: Span,
         expected: &Type,
     ) -> Type {
+        if let Some(argument) = args.iter().find(|argument| {
+            argument.pass == Pass::Out
+                || argument
+                    .projections
+                    .iter()
+                    .any(|(_, pass)| *pass == Pass::Out)
+        }) {
+            return self.check_out_dest(argument.expr.span.clone());
+        }
+        if let ExprKind::Field(receiver, _) = &callee.kind
+            && matches!(&receiver.kind, ExprKind::Unary(op, _)
+                if Pass::from_receiver_marker(op) == Some(Pass::Out))
+        {
+            return self.check_out_dest(receiver.span.clone());
+        }
         let result = self.dispatch_call(callee, types, args, env, span, expected);
         for arg in args.iter().filter(|arg| !arg.projections.is_empty()) {
             let site = &arg.expr.span;
@@ -4308,6 +4398,7 @@ impl Checker<'_> {
                 Pass::In => SugarPass::In,
                 Pass::Inout => SugarPass::Inout,
                 Pass::Sink => SugarPass::Sink,
+                Pass::Out => SugarPass::Out,
             };
             if let Some(d) = self.sugar.access(&span, expr, pass) {
                 self.diagnostics.push(d);
@@ -5861,6 +5952,9 @@ impl Checker<'_> {
         env: &mut Env,
         span: Span,
     ) -> Type {
+        if let Some(parameter) = params.iter().find(|p| out_parameter(p)) {
+            return self.check_out_dest(parameter.span.clone());
+        }
         self.valid_effects(effects, &self.generics.clone(), span.clone());
         let mut free = free_names(body);
         for p in params {
@@ -6700,6 +6794,18 @@ fn join_types(a: &Type, b: &Type, span: &Span, diagnostics: &mut Vec<Diagnostic>
         }
         _ => a.clone(),
     }
+}
+/// A ghost value: gated with E1597 and typed `_`, so its binding's
+/// type needs no E0208 as well.
+fn gated_ghost(e: &Expr) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::Unary(op, _)
+            if matches!(
+                op.as_str(),
+                GHOST_EXPR_OPERATOR | GHOST_LET_OPERATOR | GHOST_ARG_OPERATOR
+            )
+    )
 }
 fn unresolved(t: &Type) -> bool {
     match t {

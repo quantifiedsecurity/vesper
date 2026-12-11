@@ -73,6 +73,7 @@ pub fn pass_word(p: Pass) -> u64 {
         Pass::In => 0,
         Pass::Inout => 1,
         Pass::Sink => 2,
+        Pass::Out => Pass::OUT_WIRE_TAG as _,
     }
 }
 
@@ -172,6 +173,10 @@ impl Enc {
                 self.row(e, &mut words);
             }
             Type::Infer => words.push(5),
+            Type::PartITerm(_) => {
+                self.unfit = true;
+                words.push(5);
+            }
         }
         let i = self.type_count;
         self.type_count += 1;
@@ -398,6 +403,7 @@ pub fn type_hash(t: &Type) -> u64 {
                 row(e, h, depth);
             }
             Type::Infer => 5u8.hash(h),
+            Type::PartITerm(_) => std::mem::discriminant(t).hash(h),
         }
     }
     let mut h = Fx::default();
@@ -435,6 +441,7 @@ pub fn encodable_with(t: &Type, wide: bool) -> bool {
         }
         Type::Row(e) => row_encodable(e, wide),
         Type::Infer => true,
+        Type::PartITerm(_) => false,
     }
 }
 

@@ -206,7 +206,7 @@ fn type_labels(t: &mut Type, g: &mut dyn FnMut(&mut String)) {
             row_labels(effects, g);
         }
         Type::Row(effects) => row_labels(effects, g),
-        Type::IntLiteral(_) | Type::Infer => {}
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => {}
     }
 }
 
@@ -544,7 +544,7 @@ fn rename_type(t: &mut Type, renaming: &Renaming) {
             rename_row(effects, renaming);
         }
         Type::Row(effects) => rename_row(effects, renaming),
-        Type::IntLiteral(_) | Type::Infer => {}
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => {}
     }
 }
 

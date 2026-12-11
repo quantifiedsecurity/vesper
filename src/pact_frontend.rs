@@ -2529,6 +2529,7 @@ impl Elaborator {
                 ));
             }
             Type::Row(_) => return Err("an effect row is not a type".into()),
+            Type::PartITerm(_) => return Err("a Part I annotation term is not a type".into()),
         })
     }
 
@@ -2649,6 +2650,7 @@ impl Elaborator {
                     ));
                 }
                 Type::Row(_) => return Err("an effect row is not a type".into()),
+                Type::PartITerm(_) => return Err("a Part I annotation term is not a type".into()),
             })
         }
 

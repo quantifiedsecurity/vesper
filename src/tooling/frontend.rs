@@ -741,7 +741,7 @@ fn ast_items_guard(
                     stack.push((Node::Effects(effects), next));
                 }
                 Type::Row(e) => stack.push((Node::Effects(e), next)),
-                Type::Infer | Type::IntLiteral(_) => (),
+                Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => (),
             },
             Node::Effects(e) => {
                 if e.instances.len() > 64 {

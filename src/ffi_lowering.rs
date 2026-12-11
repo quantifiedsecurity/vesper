@@ -1536,7 +1536,7 @@ impl<'a> Rewriter<'a> {
                 self.effects(effects, span);
             }
             Type::Row(effects) => self.effects(effects, span),
-            Type::IntLiteral(_) | Type::Infer => {}
+            Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => {}
         }
     }
     fn foreign_path<'n>(&self, name: &'n str) -> Option<(&'n str, &'n str)> {

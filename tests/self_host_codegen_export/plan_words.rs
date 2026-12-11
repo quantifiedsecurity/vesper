@@ -305,6 +305,7 @@ pub fn plan_input(
                 Pass::In => 0,
                 Pass::Inout => 1,
                 Pass::Sink => 2,
+                Pass::Out => Pass::OUT_WIRE_TAG as _,
             });
             let t = e.ty(&p.ty);
             funcs.push(t);

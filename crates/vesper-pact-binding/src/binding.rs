@@ -205,7 +205,7 @@ impl TypeDto {
                 ));
             }
             Type::Row(_) => return Err("an effect row is not a type".into()),
-            Type::IntLiteral(_) | Type::Infer => {
+            Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => {
                 return Err(format!("unresolved source type `{t}`"));
             }
         })

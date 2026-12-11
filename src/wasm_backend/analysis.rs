@@ -604,7 +604,7 @@ fn mentions_generic(world: &World, t: &Type) -> bool {
         }
         Type::Tuple(ts) => ts.iter().any(|a| mentions_generic(world, a)),
         Type::Function { .. } | Type::Infer | Type::Row(_) => true,
-        Type::IntLiteral(_) => false,
+        Type::IntLiteral(_) | Type::PartITerm(_) => false,
     }
 }
 

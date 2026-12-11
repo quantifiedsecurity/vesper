@@ -151,7 +151,7 @@ fn open(t: &Type) -> bool {
         Type::Infer | Type::Row(_) => true,
         Type::Named(_, ts) | Type::Tuple(ts) => ts.iter().any(open),
         Type::Function { .. } => true,
-        Type::IntLiteral(_) => false,
+        Type::IntLiteral(_) | Type::PartITerm(_) => false,
     }
 }
 

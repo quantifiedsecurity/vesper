@@ -311,6 +311,7 @@ fn mutants(m: &Module, k: usize) -> Vec<(&'static str, Module)> {
             Pass::In => Pass::Inout,
             Pass::Inout => Pass::Sink,
             Pass::Sink => Pass::In,
+            Pass::Out => Pass::In,
         };
         true
     });

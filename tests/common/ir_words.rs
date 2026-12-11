@@ -896,6 +896,7 @@ pub fn literal_fits_with(t: &Type, wide: bool) -> bool {
         }
         Type::Row(e) => row(e, wide),
         Type::Infer => true,
+        Type::PartITerm(_) => false,
     }
 }
 

@@ -9,7 +9,7 @@
 // The checker reports no E1531 view diagnostics, which the clean corpus
 // never raises.
 
-use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
 use @vesper/check-data::types::{default_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
@@ -17,7 +17,7 @@ use self::exprs::{
     fn_index, fn_generics, is_named, lookup, named, place_of, record, constrain_literals,
     literal_unconstrained, trait_call_index, trait_method, join, TRAIT_REPORTED, integer,
     mark_shared_view_operand, note_place_marker, previous_pass_type, E_BYTE_STRING,
-    drop_unchecked_expr
+    drop_unchecked_expr, ctor_of
 };
 use self::report::{error, fail};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
@@ -27,6 +27,8 @@ use self::opfacts::{mark_narrow, mark_partial};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+// A struct literal's qualifier word when it names no path (`ctor_of`).
+const UNQUALIFIED: u32 = 0;
 
 // Expression kinds (keep equal to exprs.ves).
 const E_INT: u8 = 1;
@@ -188,9 +190,27 @@ fn is_place(in ck: Ck, e: u32) -> bool {
     place_of(in ck, e, inout path) != NONE32
 }
 
+// The name of the struct an unqualified struct literal builds, when the
+// struct is not generic (`receiver_type`'s `adts` lookup), or NONE32.
+fn struct_literal_type(in ck: Ck, ex: Ex) -> u32 {
+    if ex.y != UNQUALIFIED {
+        return NONE32;
+    }
+    let ctor = ctor_of(in ck, ex.y, ex.z);
+    if ctor == NONE64 {
+        return NONE32;
+    }
+    let adt = ck.ctx.world.adt(n32(ctor >> 32));
+    if adt.is_enum || adt.gn != 0 {
+        return NONE32;
+    }
+    adt.name
+}
+
 // `Checker::receiver_type`: the static type of a receiver before it is
-// checked, or the hole. A call resolved through a trait, and a struct
-// literal receiver, skip the function.
+// checked, or the hole. A call resolved through a trait skips the function.
+// A struct literal has its struct's type when the struct is not generic, as
+// in Rust; any other struct literal receiver skips the function.
 pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let ex = ck.ex(e);
@@ -207,6 +227,10 @@ pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
         return peeked;
     }
     if ex.kind == E_STRUCT {
+        let struct_type = struct_literal_type(in ck, ex);
+        if struct_type != NONE32 {
+            return named(inout ck, struct_type);
+        }
         ck.skip = true;
         return hole;
     }

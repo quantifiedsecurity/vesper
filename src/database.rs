@@ -444,7 +444,7 @@ fn unresolved_type(root: &ast::Type) -> bool {
         };
         remaining = next;
         match ty {
-            ast::Type::Infer => return true,
+            ast::Type::Infer | ast::Type::PartITerm(_) => return true,
             ast::Type::Named(_, args) | ast::Type::Tuple(args) => {
                 if args.len() > remaining {
                     return true;
@@ -593,6 +593,7 @@ impl SignatureWords {
             ast::Pass::In => PASS_IN,
             ast::Pass::Inout => PASS_INOUT,
             ast::Pass::Sink => PASS_SINK,
+            ast::Pass::Out => ast::Pass::OUT_WIRE_TAG as _,
         });
     }
     /// A type: its tag, its byte length (tag word included), then its payload.
@@ -605,7 +606,7 @@ impl SignatureWords {
             ast::Type::Tuple(_) => TYPE_TUPLE,
             ast::Type::Function { .. } => TYPE_FUNCTION,
             ast::Type::Row(_) => TYPE_ROW,
-            ast::Type::Infer => TYPE_INFER,
+            ast::Type::Infer | ast::Type::PartITerm(_) => TYPE_INFER,
         };
         self.word(tag);
         self.word(0);
@@ -640,7 +641,7 @@ impl SignatureWords {
                 self.mode(*mode);
             }
             ast::Type::Row(effects) => self.effects(effects),
-            ast::Type::Infer => {}
+            ast::Type::Infer | ast::Type::PartITerm(_) => {}
         }
         let len = (self.0.len() - at) as u64;
         let length_at = at + signature_tags::TYPE_LENGTH_AT;

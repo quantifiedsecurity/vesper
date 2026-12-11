@@ -827,6 +827,7 @@ fn site_bindings(
                 None => return Err("borrowed sequence argument is not a local place"),
             },
             Pass::In | Pass::Sink => Binding::Bind(a.value),
+            Pass::Out => unreachable!("out destinations cannot reach inlining"),
         });
     }
     let handles = callee

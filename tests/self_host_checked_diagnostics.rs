@@ -481,6 +481,44 @@ fn small_sources_match_rust() {
 }
 
 #[test]
+fn part_one_feature_rejection_matches_rust() {
+    for (source, code) in [
+        ("fn update(inout value: u64 ~> u8) {}", "E1599"),
+        ("fn refine(x: u8) -> u8 ensures x > 0 { x }", "E1599"),
+        ("fn refine(x: u8) where x > 0 {}", "E1599"),
+        ("fn refine(value: { n: u8 | n > 0 }) {}", "E1599"),
+        ("fn refine(value: Option[u8] is Some(_)) {}", "E1599"),
+        ("fn budget() eff [Stack @ <= base + 8] {}", "E1594"),
+        ("fn delayed(value: Later[k, u64]) {}", "E1598"),
+        ("fn delayed[k: clock]() {}", "E1598"),
+        ("quotient Key = repr u8 modulo same {}", "E1598"),
+        ("fn init(out result: u64) {}", "E1595"),
+        ("fn init(out result[0..4]: [u8; 4]) {}", "E1595"),
+        ("linear + portable struct Handle {}", "E1596"),
+        ("fn isolate[T: portable](value: T) {}", "E1596"),
+        ("fn proof() { ghost true }", "E1597"),
+        ("ghost struct Proof {}", "E1597"),
+        ("ghost measure size(in value: u8) -> u64 { 0 }", "E1597"),
+        ("struct Proof[@slot: u32] {}", "E1597"),
+        ("fn proof() { let ghost value = true; }", "E1597"),
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code, code, "{source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&diagnostics)),
+            "{source}"
+        );
+        assert_eq!(
+            vesper_fields(source),
+            Ok(hybrid_fields(&diagnostics)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn break_and_continue_outside_loop_match_rust() {
     for source in [
         "fn f() -> i64 { break; 0 }",
@@ -6889,6 +6927,7 @@ fn rust_markers(source: &str) -> Option<String> {
         let pass = match m.pass {
             Pass::Inout => PASS_INOUT,
             Pass::Sink => PASS_SINK,
+            Pass::Out => Pass::OUT_WIRE_TAG as _,
             Pass::In => unreachable!(),
         };
         text.push_str(&format!(

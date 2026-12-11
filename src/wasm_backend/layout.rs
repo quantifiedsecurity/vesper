@@ -165,7 +165,7 @@ pub(crate) fn shape(world: &World, ty: &Type) -> Result<Shape, WasmError> {
         Type::Tuple(ts) => Shape::Tuple(ts.clone()),
         Type::Function { .. } => Shape::Function,
         Type::IntLiteral(_) => Shape::Scalar(Scalar::I64),
-        Type::Infer | Type::Row(_) => Shape::Opaque,
+        Type::Infer | Type::Row(_) | Type::PartITerm(_) => Shape::Opaque,
     })
 }
 

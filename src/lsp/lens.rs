@@ -386,6 +386,7 @@ impl View {
                         Pass::In => ReceiverPass::In,
                         Pass::Inout => ReceiverPass::Inout,
                         Pass::Sink => ReceiverPass::Sink,
+                        Pass::Out => return None,
                     },
                     abortable_effects: f
                         .effects
@@ -450,6 +451,7 @@ pub(crate) fn signature(f: &Function) -> String {
                 Pass::In => "",
                 Pass::Inout => "inout ",
                 Pass::Sink => "sink ",
+                Pass::Out => "out ",
             };
             if p.name == "self" {
                 format!("{pass}self")

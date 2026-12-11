@@ -54,6 +54,20 @@ fn invoke(args: Vec<String>) -> bool {
     }
 }
 #[test]
+fn strong_update_formatting_preserves_comments() {
+    let fixture = Fixture::new();
+    fixture.write(b"fn update(inout value:u64/*before*/~>/*after*/u8){}");
+    assert!(fixture.run(&[]));
+    let formatted = fs::read_to_string(fixture.file()).unwrap();
+    assert!(
+        formatted.contains("u64 /*before*/ ~> /*after*/ u8"),
+        "{formatted}"
+    );
+    assert!(fixture.run(&["--check"]));
+    fixture.unchanged(formatted.as_bytes());
+}
+
+#[test]
 fn check_is_read_only_then_format_is_atomic_and_idempotent() {
     let f = Fixture::new();
     let source = b"fn main( )->u64{let x=1;x}";

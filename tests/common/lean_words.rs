@@ -461,7 +461,7 @@ fn has_int_literal(t: &Type) -> bool {
                 || row(effects)
         }
         Type::Row(e) => row(e),
-        Type::Infer => false,
+        Type::Infer | Type::PartITerm(_) => false,
     }
 }
 

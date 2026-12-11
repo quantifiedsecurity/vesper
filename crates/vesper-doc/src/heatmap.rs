@@ -240,6 +240,7 @@ pub fn heatmaps(
                 Pass::In => Access::Read,
                 Pass::Inout => Access::Write,
                 Pass::Sink => Access::Consume,
+                Pass::Out => Access::Write,
             };
             // A selector path either prefixes leaves, or reaches below an
             // opaque leaf; either way the leaf is (partly) borrowed.

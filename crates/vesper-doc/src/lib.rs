@@ -548,7 +548,9 @@ fn type_walk(
         return Err("type node/depth budget exceeded".into());
     }
     match ty {
-        Type::Infer | Type::IntLiteral(_) => unsupported.push("unresolved type".into()),
+        Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => {
+            unsupported.push("unresolved type".into());
+        }
         Type::Row(effects) => {
             unsupported.push("row-valued type requires a richer scoped contract".into());
             effect_walk(effects, depth, nodes, limit, unsupported)?;
@@ -1884,7 +1886,7 @@ pub fn ast_preflight(module: &vesper_core::ast::Module) -> Result<(), String> {
                     stack.push((Node::Effects(effects), next));
                 }
                 Type::Row(e) => stack.push((Node::Effects(e), next)),
-                Type::Infer | Type::IntLiteral(_) => (),
+                Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => (),
             },
             Node::Effects(e) => {
                 for effect in &e.instances {

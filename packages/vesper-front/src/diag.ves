@@ -2,8 +2,26 @@
 // `start` and `end`, with each message's bytes in `text` from `at`. The
 // messages are the Rust parser's, byte for byte.
 
-use self::Diags;
+use self::{Diags, DiagnosticLabel};
 use self::util::{narrow, w32, push_decimal};
+
+// The lowered generator checks share E0320 with the Rust front end. Keep
+// its tag compact in Diags and write the full number to the word stream.
+pub const GENERATOR_BORROW_DIAG: u8 = 32;
+pub const SEQUENCE_LOAN_DIAG: u8 = 31;
+pub const YIELD_CONTEXT_DIAGNOSTIC: u8 = 222;
+const GENERATOR_BORROW_NUMBER: u64 = 320;
+const SEQUENCE_LOAN_NUMBER: u64 = 301;
+
+pub fn diagnostic_number(code: u8) -> u64 {
+    if code == GENERATOR_BORROW_DIAG {
+        GENERATOR_BORROW_NUMBER
+    } else if code == SEQUENCE_LOAN_DIAG {
+        SEQUENCE_LOAN_NUMBER
+    } else {
+        widen_u64(code)
+    }
+}
 
 pub fn diags_new() -> Diags {
     Diags {
@@ -11,7 +29,9 @@ pub fn diags_new() -> Diags {
         start: ChunkSeq::new[u32](),
         end: ChunkSeq::new[u32](),
         at: ChunkSeq::new[u32](),
-        text: ChunkSeq::new[u8]()
+        text: ChunkSeq::new[u8](),
+        labels: ChunkSeq::new[DiagnosticLabel](),
+        label_text: ChunkSeq::new[u8]()
     }
 }
 
@@ -40,8 +60,31 @@ pub fn diag_push_limit(
         d.end.truncate(last);
         d.at.truncate(last);
         d.text.truncate(at);
+        while d.labels.len() != 0 {
+            let index = wrapping_sub(d.labels.len(), 1);
+            match d.labels.try_get(index) {
+                Option::Some(label) => {
+                    if widen_u64(label.diagnostic) < last {
+                        break;
+                    }
+                    d.labels.truncate(index);
+                    d.label_text.truncate(widen_u64(label.at));
+                },
+                Option::None => break,
+            }
+        }
     }
     diag_push(inout d, code, start, end, in message);
+}
+
+pub fn diag_related(inout d: Diags, start: u64, end: u64, in message: Slice[u8]) {
+    d.labels.push(DiagnosticLabel {
+        diagnostic: narrow(wrapping_sub(d.code.len(), 1)),
+        start: narrow(start),
+        end: narrow(end),
+        at: narrow(d.label_text.len())
+    });
+    d.label_text.extend(in message);
 }
 
 // `LexLimit` as Display prints it. Kinds: 0 SourceBytes, 1 Tokens,

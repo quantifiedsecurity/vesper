@@ -78,6 +78,13 @@ use @vesper/check-world::{
 };
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
+use self::clock_quotient::{check_clock_quotient};
+use self::gate_diagnostic::{GateDiagnostic, gate_code, gate_message};
+use self::ghost::{check_ghost};
+use self::modes_4axis::{check_modes_4axis};
+use self::out_dest::{check_out_dest};
+use self::refinements::{check_refinements};
+use self::resource_grades::{check_resource_grades};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
     Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
@@ -95,7 +102,8 @@ use self::dyn_lower::{
 use @vesper/check-dyn::core::{D};
 use @vesper/check-dyn::fnobj::{relocate};
 use self::generators::{
-    ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported
+    ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported,
+    ConstructorRefusal, constructor_refusal
 };
 use self::callbacks::{put_type};
 use self::unknown_types::{
@@ -285,6 +293,11 @@ const REASON_SKIPPED: Str = "skipped-function";
 // A receiver written with a pass that the checker cannot vouch for
 // (`generators.ves`).
 const REASON_RECEIVER: Str = "receiver-pass";
+// A generator constructor captures a shared borrow of a non-copy parameter
+// (Rust's E0320).
+const REASON_GENERATOR_BORROW: Str = "generator-borrow";
+// A generator constructor drops a non-copy owned parameter (Rust's E0302).
+const REASON_GENERATOR_DROP: Str = "generator-drop";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 // A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
@@ -3097,6 +3110,26 @@ fn checked_core(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    let mut gate: Option[GateDiagnostic] = Option::None;
+    if check_out_dest(in a, inout gate)
+        || check_ghost(in a, inout gate)
+        || check_modes_4axis(in a, inout gate)
+        || check_refinements(in a, inout gate)
+        || check_clock_quotient(in a, inout gate)
+        || check_resource_grades(in a, inout gate)
+    {
+        if let Option::Some(rejection) = gate {
+            let diagnostic = new_diag(
+                inout d,
+                in gate_code(rejection.reason).as_bytes(),
+                in gate_message(rejection.reason).as_bytes(),
+                rejection.start,
+                rejection.end
+            );
+            d.rows.push(diagnostic);
+        }
+        return ChunkSeq::new[u8]();
+    }
     if standalone && builtin_from == NO_BUILTINS {
         // Function objects first (`check_prepared_package`): hidden traits,
         // closure structs and conformances, whose diagnostics are reported
@@ -4051,6 +4084,11 @@ fn checked_typed(
     ck.synthetic_from = d.synthetic_from;
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
+    }
+    match constructor_refusal(in a) {
+        ConstructorRefusal::Accepted => (),
+        ConstructorRefusal::SharedBorrow => return reason_text(in REASON_GENERATOR_BORROW),
+        ConstructorRefusal::DroppedOwner => return reason_text(in REASON_GENERATOR_DROP),
     }
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);

@@ -88,6 +88,7 @@ fn put_ty(out: &mut Vec<u8>, t: &Type) {
             put_row(out, e);
         }
         Type::Infer => put(out, 5),
+        Type::PartITerm(_) => panic!("gated Part I term in checked eBPF types"),
     }
 }
 

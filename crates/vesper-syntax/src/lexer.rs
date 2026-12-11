@@ -238,6 +238,10 @@ token_kinds! {
     RequireSome,
     #[token("out")]
     Out,
+    /// Reserved for the Vesper specification lexer.
+    SpecHash,
+    #[token("~>")]
+    StrongUpdate,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

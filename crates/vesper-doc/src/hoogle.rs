@@ -192,7 +192,7 @@ fn index_type(
         }),
         Type::Function { .. } => Err("function-typed signature".into()),
         Type::Row(_) => Err("row-typed signature".into()),
-        Type::IntLiteral(_) | Type::Infer => Err("unresolved type".into()),
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => Err("unresolved type".into()),
     }
 }
 
@@ -229,6 +229,7 @@ pub(crate) fn pass_text(p: Pass) -> &'static str {
         Pass::In => IN_KEYWORD,
         Pass::Inout => INOUT_KEYWORD,
         Pass::Sink => SINK_KEYWORD,
+        Pass::Out => "out",
     }
 }
 

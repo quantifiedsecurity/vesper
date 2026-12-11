@@ -207,8 +207,13 @@ pub(super) fn syntax(
     if !macro_tokens_in_groups(&syntax) {
         return Err(Error::OpaqueMacro);
     }
+    // The surface parser already validated generator syntax. The compiler
+    // parser can also reject a generator while constructing its state machine.
     if nodes.is_empty()
         && let Some(error) = core_error
+        && !syntax
+            .descendants()
+            .any(|node| node.kind() == parser::GENERATOR_KEYWORD)
     {
         return Err(error);
     }

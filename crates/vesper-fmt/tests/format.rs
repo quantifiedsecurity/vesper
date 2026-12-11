@@ -23,6 +23,21 @@ fn verify(source: &str) -> String {
     result.output
 }
 #[test]
+fn part_one_syntax_is_idempotent_and_preserves_comments() {
+    for source in [
+        "portable/*keep*/+lifo struct Handle{value:Capsule[u8]@@pinned}",
+        "ghost /*keep*/ measure size(in x:u8)->u64{0}",
+        "fn init(out head[0/*keep*/..4]:[u8;4]){}",
+        "fn f(x:{n:u8|n>0})->u8 where x>0 ensures /*keep*/ x<8{x}",
+        "fn f()eff[Stack @ /*keep*/ <= 64]{}",
+        "fn f[k:/*keep*/clock](x:Later[k,u8]){}",
+        "quotient Key=repr u8 modulo Relations::same{@respects /*keep*/ fn get(x:u8)->u8{x}}",
+    ] {
+        verify(source);
+    }
+}
+
+#[test]
 fn canonical_simple_program_and_empty() {
     assert_eq!(
         verify("fn main( )->u64{let x=1;x}"),
@@ -1290,5 +1305,26 @@ fn a_parenthesized_operand_hugs_its_parentheses_like_rustfmt() {
     pair
 }
 "
+    );
+}
+#[test]
+fn generator_ownership_does_not_prevent_formatting() {
+    let source = "gen fn values(inout x:u64)->u64{yield x;}";
+    let formatted = format_source(source, Limits::default()).unwrap().output;
+    assert_eq!(
+        formatted,
+        "gen fn values(inout x: u64) -> u64 {\n    yield x;\n}\n",
+    );
+    assert!(format_source("gen fn values() -> u64 { yield 1;", Limits::default()).is_err());
+}
+
+#[test]
+fn linear_generator_with_test_block_uses_generator_syntax() {
+    let source = "linear gen fn values()->u64{yield 1;} test { @test fn smoke()->bool{true} }";
+    let output = format_source(source, Limits::default()).unwrap().output;
+    assert!(output.starts_with("linear gen fn values() -> u64 {"));
+    assert_eq!(
+        format_source(&output, Limits::default()).unwrap().output,
+        output
     );
 }

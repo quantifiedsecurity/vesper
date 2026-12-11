@@ -370,7 +370,11 @@ fn validate_effect(effect: &Effect) -> Result<(), LintError> {
 }
 fn opaque_type(ty: &Type) -> bool {
     match ty {
-        Type::Infer | Type::IntLiteral(_) | Type::Function { .. } | Type::Row(_) => true,
+        Type::Infer
+        | Type::IntLiteral(_)
+        | Type::Function { .. }
+        | Type::Row(_)
+        | Type::PartITerm(_) => true,
         Type::Named(_, args) | Type::Tuple(args) => args.iter().any(opaque_type),
     }
 }

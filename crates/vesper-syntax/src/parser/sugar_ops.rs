@@ -108,6 +108,7 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
                 | K::Bang
                 | K::FatArrow
                 | K::Arrow
+                | K::StrongUpdate
         ) || core_operator(token.kind).is_some();
         if !symbol || tokens[end - 1].span.end != token.span.start {
             break;

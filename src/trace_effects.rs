@@ -325,7 +325,7 @@ impl Uses<'_> {
                 self.effects(effects);
             }
             Type::Row(effects) => self.effects(effects),
-            Type::IntLiteral(_) | Type::Infer => {}
+            Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => {}
         }
     }
     fn effects(&mut self, effects: &Effects) {

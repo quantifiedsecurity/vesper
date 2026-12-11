@@ -395,7 +395,7 @@ impl<'a> Admission<'a> {
             // Header/annotation holes are not closed source evidence. The
             // checker may refine them or use a refined function result on a
             // later pass; a one-node placeholder cannot bound those clones.
-            Type::Infer => return Err(UNCERTAIN.into()),
+            Type::Infer | Type::PartITerm(_) => return Err(UNCERTAIN.into()),
             Type::IntLiteral(_) => (),
         }
         self.bounded(v.bound)?;

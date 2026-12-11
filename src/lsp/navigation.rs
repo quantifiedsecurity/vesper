@@ -539,6 +539,7 @@ fn pass_name(p: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Out => "out",
     }
 }
 fn text_write(out: &mut Text, s: &str) -> Result<(), Error> {
@@ -549,6 +550,7 @@ fn print_type(out: &mut Text, t: &Type, b: &mut Budget, depth: usize) -> Result<
     b.charge(depth)?;
     match t {
         Type::Infer => text_write(out, "_")?,
+        Type::PartITerm(_) => text_write(out, &t.to_string())?,
         Type::IntLiteral(n) => {
             write!(out, "integer literal {n}").map_err(|_| Error::Resource("output bytes"))?
         }
@@ -645,7 +647,7 @@ fn mode_work(
 ) -> Result<Mode, Error> {
     b.charge(depth)?;
     Ok(match t {
-        Type::Infer | Type::IntLiteral(_) | Type::Row(_) => Mode::Copy,
+        Type::Infer | Type::IntLiteral(_) | Type::Row(_) | Type::PartITerm(_) => Mode::Copy,
         Type::Function { mode, .. } => *mode,
         Type::Tuple(ts) => {
             let mut m = Mode::Copy;

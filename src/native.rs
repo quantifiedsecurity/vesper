@@ -8180,6 +8180,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     Pass::In => 0,
                     Pass::Inout => 1,
                     Pass::Sink => 2,
+                    Pass::Out => unreachable!("out destinations cannot reach native lowering"),
                 };
                 facts.flags = type_flags(ty, flags::RESULT_AGGREGATE, flags::RESULT_FUNCTION)?
                     | place_flags(root, path)?;

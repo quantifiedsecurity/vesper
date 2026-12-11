@@ -108,6 +108,7 @@ fn ty(o: &mut String, t: &Type) {
         }
         Type::Infer => o.push('_'),
         Type::IntLiteral(_) => o.push_str("lit"),
+        Type::PartITerm(_) => panic!("gated Part I term in collected types"),
     }
 }
 
@@ -504,6 +505,7 @@ mod world_words {
                 }
                 ast::Type::Row(_) => self.n(3),
                 ast::Type::Infer | ast::Type::IntLiteral(_) => self.n(4),
+                ast::Type::PartITerm(_) => panic!("gated Part I term in collected types"),
             }
         }
         fn function(&mut self, f: &ast::Function) {

@@ -18,7 +18,8 @@ use self::kinds::{
     k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq, kind_name, k_caret_eq,
     k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul,
     k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character,
-    k_byte, k_suffixed_int, k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out
+    k_byte, k_suffixed_int, k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out,
+    k_strong_update
 };
 use self::util::{integer_suffix_start};
 use self::words::{
@@ -37,7 +38,7 @@ use self::aliases::{
     alias_record, alias_next_id, alias_define, alias_patch, alias_uses_span, check_aliases,
     has_aliases
 };
-use self::diag::{diags_new, diag_push_limit, limit_message};
+use self::diag::{diags_new, diag_push_limit, limit_message, YIELD_CONTEXT_DIAGNOSTIC};
 use self::lex::{
     multiline_layout, multiline_line, triple_quote_at, trivia_kind, max_diagnostics, token_end,
     token_word, token_sym, tokens_new
@@ -903,7 +904,7 @@ fn mode(inout p: P) -> bool {
 // `Parser::pass`: consume an optional pass marker.
 fn pass(inout p: P) -> bool {
     let k = kind(in p);
-    if k == k_in() || k == k_inout() || k == k_sink() {
+    if k == k_in() || k == k_inout() || k == k_sink() || k == k_out() {
         bump(inout p);
         true
     } else {
@@ -939,15 +940,42 @@ fn generic_params(inout p: P, regions: bool) -> bool {
             break;
         }
         let before = p.pos;
-        let row = at(in p, k_lower());
+        if at(in p, k_at()) && nth(in p, 1) == k_lower() && nth(in p, 2) == k_colon() {
+            any = true;
+            trivia(inout p);
+            start_node(inout p, NodeKind::GhostIndexBinder);
+            bump(inout p);
+            lower(inout p);
+            expect(inout p, k_colon());
+            if !is_primitive_word(tword(in p, idx(in p, 0))) {
+                err(inout p, in "expected a primitive refinement index type");
+            }
+            ty(inout p);
+            finish_node(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+            continue;
+        }
+        let clock = at(in p, k_lower())
+            && nth(in p, 1) == k_colon()
+            && at_text(in p, 2, in "clock");
+        let row = at(in p, k_lower()) && !clock;
         let region = regions && row && nth(in p, 1) == k_colon() && at_region_bound(in p, 2);
         if !region {
             any = true;
+        }
+        if clock {
+            trivia(inout p);
+            start_node(inout p, NodeKind::ClockBinder);
         }
         let name = ident(inout p);
         if eat(inout p, k_colon()) {
             if region {
                 bump(inout p);
+            } else if clock {
+                bump(inout p);
+                finish_node(inout p);
             } else if row {
                 expect(inout p, k_eff());
             } else if at_word(in p, 0, w_dim()) {
@@ -965,12 +993,21 @@ fn generic_params(inout p: P, regions: bool) -> bool {
                         if at_word(in p, 0, w_mod()) {
                             bump(inout p);
                         }
-                        if saw_mode {
-                            err(inout p, in "duplicate modal bound");
-                        }
-                        saw_mode = true;
-                        if !mode(inout p) {
-                            err(inout p, in "expected modal bound");
+                        if !is_mode_kind(kind(in p))
+                            && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0)) != 0
+                        {
+                            trivia(inout p);
+                            start_node(inout p, NodeKind::GenericModeAxis);
+                            bump(inout p);
+                            finish_node(inout p);
+                        } else {
+                            if saw_mode {
+                                err(inout p, in "duplicate modal bound");
+                            }
+                            saw_mode = true;
+                            if !mode(inout p) {
+                                err(inout p, in "expected modal bound");
+                            }
                         }
                     }
                     if !eat(inout p, k_plus()) {
@@ -1001,12 +1038,16 @@ fn fields(inout p: P, cli: bool) {
         }
         if at_word(in p, 0, w_pub())
             && ((nth(in p, 1) == k_lower() && nth(in p, 2) == k_colon())
+                || ghost_field_ahead(in p, 1)
                 || ((at_word(in p, 1, w_hot()) || at_word(in p, 1, w_cold()))
                     && ((nth(in p, 2) == k_lower() && nth(in p, 3) == k_colon())
                         || is_mode_kind(nth(in p, 2))))
                 || is_mode_kind(nth(in p, 1)))
         {
             bump(inout p);
+        }
+        if ghost_field_ahead(in p, 0) {
+            ghost_type_modifier(inout p);
         }
         if (at_word(in p, 0, w_hot()) || at_word(in p, 0, w_cold()))
             && (nth(in p, 1) == k_lower() || is_mode_kind(nth(in p, 1)))
@@ -1016,7 +1057,7 @@ fn fields(inout p: P, cli: bool) {
         let leading = nth(in p, 1) != k_colon() && mode(inout p);
         lower(inout p);
         expect(inout p, k_colon());
-        ty(inout p);
+        ty_with_pattern(inout p, !cli);
         if cli && at_lower(in p, 0, in "is") {
             trivia(inout p);
             start_node(inout p, NodeKind::ScriptCliRange);
@@ -1028,7 +1069,12 @@ fn fields(inout p: P, cli: bool) {
             expect(inout p, k_int());
             finish_node(inout p);
         }
-        if eat(inout p, k_at_at()) {
+        if at(in p, k_at_at())
+            && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 1)) != 0
+            && (!is_mode_kind(nth(in p, 1)) || nth(in p, 2) == k_plus())
+        {
+            read_type_mode_spec(inout p);
+        } else if eat(inout p, k_at_at()) {
             if leading {
                 err(inout p, in "duplicate field modality");
             }
@@ -1041,6 +1087,11 @@ fn fields(inout p: P, cli: bool) {
         }
     }
     expect(inout p, k_r_brace());
+}
+
+fn ghost_field_ahead(in p: P, offset: u64) -> bool {
+    let next = nth(in p, inc(offset));
+    at_lower(in p, offset, in "ghost") && (next == k_lower() || is_mode_kind(next))
 }
 
 fn fip_attr(inout p: P) -> bool {
@@ -1182,6 +1233,9 @@ fn import_root(in p: P, n: u64) -> bool {
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
+        || at_quotient(in p, 1)
+        || at_ghost_decl(in p, 1)
+        || at_decl_mode_spec(in p, 1)
         || at_generator_item(in p, 1)
         || (at_word(in p, 1, w_const()) && nth(in p, 2) == k_upper())
         || (at_word(in p, 1, w_type()) && nth(in p, 2) == k_upper())
@@ -1239,7 +1293,13 @@ fn declaration(inout p: P) -> bool {
         }
         return false;
     }
-    if p.surface && at_item_phrase(in p) {
+    if p.surface
+        && at_item_phrase(in p)
+        && !at_quotient(in p, 0)
+        && !at_ghost_decl(in p, 0)
+        && !at_ghost_measure(in p)
+        && !at_decl_mode_spec(in p, 0)
+    {
         sugar_phrase(inout p, NodeKind::SugarItem);
         return false;
     }
@@ -1365,6 +1425,20 @@ fn declaration(inout p: P) -> bool {
         generator_function(inout p, false);
         return true;
     }
+    if at_quotient(in p, 0) {
+        quotient_decl(inout p);
+        return true;
+    }
+    if at_ghost_measure(in p) {
+        function(inout p, false);
+        return true;
+    }
+    if at_ghost_decl(in p, 0) {
+        trivia(inout p);
+        start_node(inout p, NodeKind::GhostDeclModifier);
+        bump(inout p);
+        finish_node(inout p);
+    }
     let mut tiled = false;
     if at_word(in p, 0, w_tiled()) && nth(in p, 1) == k_l_paren() {
         bump(inout p);
@@ -1380,7 +1454,12 @@ fn declaration(inout p: P) -> bool {
         expect(inout p, k_r_paren());
         tiled = true;
     }
-    if at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct() {
+    if at_decl_mode_spec(in p, 0) {
+        trivia(inout p);
+        start_node(inout p, NodeKind::DeclModeSpec);
+        mode_axes(inout p);
+        finish_node(inout p);
+    } else if at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct() {
         bump(inout p);
     } else {
         mode(inout p);
@@ -1534,6 +1613,102 @@ fn declaration(inout p: P) -> bool {
     }
 }
 
+fn at_ghost_measure(in p: P) -> bool {
+    at_lower(in p, 0, in "ghost") && at_lower(in p, 1, in "measure") && nth(in p, 2) == k_lower()
+}
+
+fn at_ghost_decl(in p: P, offset: u64) -> bool {
+    let next = nth(in p, inc(offset));
+    let after = nth(in p, wrapping_add(offset, 2));
+    let decl = nth(in p, mode_prefix_end(in p, inc(offset)));
+    at_lower(in p, offset, in "ghost")
+        && (next == k_struct()
+            || next == k_enum()
+            || ((is_mode_kind(next) || at_word(in p, inc(offset), w_wire()))
+                && (after == k_struct() || after == k_enum()))
+            || (at_decl_mode_spec(in p, inc(offset)) && (decl == k_struct() || decl == k_enum())))
+}
+
+fn mode_prefix_end(in p: P, start: u64) -> u64 {
+    let mut offset = start;
+    while mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, offset)) != 0 {
+        offset = inc(offset);
+        if nth(in p, offset) != k_plus() {
+            break;
+        }
+        offset = inc(offset);
+    }
+    offset
+}
+
+fn at_decl_mode_spec(in p: P, start: u64) -> bool {
+    let end = mode_prefix_end(in p, start);
+    end > start
+        && (!is_mode_kind(nth(in p, start)) || end > inc(start))
+        && is_type_decl_kind(nth(in p, end))
+}
+
+fn at_quotient(in p: P, start: u64) -> bool {
+    let end = mode_prefix_end(in p, start);
+    at_text(in p, end, in "quotient") && nth(in p, inc(end)) == k_upper()
+}
+
+fn quotient_decl(inout p: P) {
+    trivia(inout p);
+    start_node(inout p, NodeKind::QuotientDecl);
+    while mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0)) != 0 {
+        bump(inout p);
+        if !eat(inout p, k_plus()) {
+            break;
+        }
+    }
+    bump(inout p);
+    upper(inout p);
+    let mark = p.binds.len();
+    let rows = p.rows_trail.len();
+    generics(inout p);
+    p.pending.clear();
+    bind_rows(inout p, mark);
+    expect(inout p, k_eq());
+    if at_text(in p, 0, in "repr") {
+        bump(inout p);
+    } else {
+        err(inout p, in "expected 'repr' in a quotient declaration");
+    }
+    ty(inout p);
+    if at_text(in p, 0, in "modulo") {
+        bump(inout p);
+    } else {
+        err(inout p, in "expected 'modulo' in a quotient declaration");
+    }
+    if at_path_root(in p) || at(in p, k_lower()) || at(in p, k_upper()) {
+        qualified_path(inout p);
+    } else {
+        ident(inout p);
+    }
+    expect(inout p, k_l_brace());
+    while at_method(in p) || (at(in p, k_at()) && nth(in p, 1) == k_lower()) {
+        while at(in p, k_at()) && nth(in p, 1) == k_lower() {
+            trivia(inout p);
+            start_node(inout p, NodeKind::QuotientMethodAttribute);
+            bump(inout p);
+            lower(inout p);
+            if at(in p, k_l_paren()) {
+                attr_paren_args(inout p);
+            }
+            finish_node(inout p);
+        }
+        if !at_method(in p) {
+            err(inout p, in "expected a quotient method after its attributes");
+            break;
+        }
+        method(inout p);
+    }
+    expect(inout p, k_r_brace());
+    rows_restore(inout p, rows);
+    finish_node(inout p);
+}
+
 fn generator_keyword(inout p: P) {
     trivia(inout p);
     start_node(inout p, NodeKind::GeneratorKeyword);
@@ -1567,7 +1742,6 @@ const PARAM_OK: u8 = 0;
 const PARAM_CAPTURE: u8 = 1;
 const PARAM_UNTYPED: u8 = 2;
 const GENERATOR_RETURN_DIAGNOSTIC: u8 = 220;
-const YIELD_CONTEXT_DIAGNOSTIC: u8 = 222;
 
 fn generator_diagnostic(inout p: P, code: u8, start: u64, end: u64, in message: String) {
     if diag_open(inout p, start, end) {
@@ -1645,7 +1819,16 @@ fn inline_generator(inout p: P) -> Ex {
 
 // `Parser::function_header`; whether the function is generic.
 fn function_header(inout p: P) -> bool {
-    expect(inout p, k_fn());
+    let measure = at_ghost_measure(in p);
+    if measure {
+        trivia(inout p);
+        start_node(inout p, NodeKind::GhostMeasure);
+        bump(inout p);
+        bump(inout p);
+        finish_node(inout p);
+    } else {
+        expect(inout p, k_fn());
+    }
     lower(inout p);
     let mark = p.binds.len();
     let generic = generic_params(inout p, true);
@@ -1655,16 +1838,34 @@ fn function_header(inout p: P) -> bool {
     p.pending.clear();
     bind_rows(inout p, mark);
     expect(inout p, k_l_paren());
+    if measure && !at(in p, k_in()) {
+        err(inout p, in "expected an 'in' parameter in a ghost measure");
+    }
     params(inout p, k_r_paren());
+    let count = wrapping_sub(p.binds.len(), mark);
     bind_values(inout p, mark);
     expect(inout p, k_r_paren());
-    if eat(inout p, k_arrow()) {
+    if measure {
+        if count != 1 {
+            err(inout p, in "a ghost measure requires exactly one parameter");
+        }
+        expect(inout p, k_arrow());
+        ty(inout p);
+    } else if eat(inout p, k_arrow()) {
+        ghost_signature_type(inout p);
         ty(inout p);
     }
     effects(inout p);
     if at_word(in p, 0, w_where()) {
         p.bounds = inc(p.bounds);
-        where_clauses(inout p);
+        where_clauses(inout p, true);
+    }
+    if at_text(in p, 0, in "ensures") {
+        trivia(inout p);
+        start_node(inout p, NodeKind::EnsuresClause);
+        bump(inout p);
+        restricted(inout p);
+        finish_node(inout p);
     }
     generic
 }
@@ -1775,13 +1976,25 @@ fn params(inout p: P, end: u8) {
         }
         let start = cur_start(in p);
         let uses = p.aliases.len();
+        let next = nth(in p, 1);
+        let ghost = (next == k_lower()
+            || next == k_self_kw()
+            || next == k_in()
+            || next == k_inout()
+            || next == k_out()
+            || next == k_sink())
+            && ghost_type_modifier(inout p);
         let inout_mode = at(in p, k_inout());
         let root_mode = pass(inout p);
         let receiver = at(in p, k_self_kw());
         let name = lower(inout p);
         let sym = tsym(in p, name);
         p.binds.push(sym);
-        let projected = eat(inout p, k_dot());
+        let indexed = !receiver && at(in p, k_l_bracket());
+        if indexed {
+            param_index(inout p);
+        }
+        let projected = !indexed && eat(inout p, k_dot());
         let mut projections = false;
         if projected {
             let (branches_marked, has_leaf) = place_tree(inout p);
@@ -1792,12 +2005,12 @@ fn params(inout p: P, end: u8) {
         }
         let mut untyped = true;
         if eat(inout p, k_colon()) {
-            untyped = ty(inout p) == t_infer();
+            untyped = parameter_type(inout p) == t_infer();
         }
         if header && p.bad_param == PARAM_OK {
-            if inout_mode || projections {
+            if inout_mode || projections || indexed {
                 p.bad_param = PARAM_CAPTURE;
-            } else if untyped && !(receiver && first && p.method_header) {
+            } else if untyped && !ghost && !(receiver && first && p.method_header) {
                 p.bad_param = PARAM_UNTYPED;
                 p.bad_start = start;
                 p.bad_end = last_end(in p);
@@ -1809,13 +2022,33 @@ fn params(inout p: P, end: u8) {
             p.param_notes.push(start);
             p.param_notes.push(last_end(in p));
             p.param_notes.push(name);
-            p.param_notes.push(if projected { 1 } else { 0 });
+            p.param_notes.push(if projected || indexed { 1 } else { 0 });
         }
         first = false;
         if !eat(inout p, k_comma()) {
             return;
         }
     }
+}
+
+fn param_index(inout p: P) {
+    trivia(inout p);
+    start_node(inout p, NodeKind::ParamIndex);
+    bump(inout p);
+    if !at(in p, k_dot_dot()) {
+        dexpr(inout p);
+    }
+    if eat(inout p, k_dot_dot()) {
+        if !at(in p, k_r_bracket()) {
+            dexpr(inout p);
+        }
+    } else {
+        while eat(inout p, k_comma()) {
+            dexpr(inout p);
+        }
+    }
+    expect(inout p, k_r_bracket());
+    finish_node(inout p);
 }
 
 fn place_tree(inout p: P) -> (bool, bool) {
@@ -1859,14 +2092,99 @@ fn place_tree(inout p: P) -> (bool, bool) {
 // ---------------------------------------------------------------- types
 
 fn ty(inout p: P) -> u8 {
+    ty_with_pattern(inout p, true)
+}
+
+fn ty_with_pattern(inout p: P, allow_pattern: bool) -> u8 {
     let previous = p.depth;
     if !enter(inout p) {
         p.leaves = 1;
         return t_infer();
     }
     let shape = ty_inner(inout p);
+    let shape = if allow_pattern && at_text(in p, 0, in "is") {
+        trivia(inout p);
+        start_node(inout p, NodeKind::PatternRefinement);
+        bump(inout p);
+        pattern(inout p);
+        finish_node(inout p);
+        t_named()
+    } else {
+        shape
+    };
+    let shape = if at(in p, k_at())
+        && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 1)) != 0
+    {
+        read_type_mode_spec(inout p);
+        t_named()
+    } else {
+        shape
+    };
     p.depth = previous;
     shape
+}
+
+fn read_type_mode_spec(inout p: P) {
+    trivia(inout p);
+    start_node(inout p, NodeKind::TypeModeSpec);
+    bump(inout p);
+    mode_axes(inout p);
+    finish_node(inout p);
+}
+
+fn mode_axes(inout p: P) {
+    loop {
+        if mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0)) == 0 {
+            err(inout p, in "expected mode qualifier");
+            break;
+        }
+        bump(inout p);
+        if !eat(inout p, k_plus()) {
+            break;
+        }
+    }
+}
+
+const MODE_COPY_BIT: u64 = 1;
+const MODE_AFFINE_BIT: u64 = 2;
+const MODE_LINEAR_BIT: u64 = 4;
+const MODE_PORTABLE_BIT: u64 = 8;
+const MODE_PINNED_BIT: u64 = 16;
+const MODE_UNCONTENDED_BIT: u64 = 32;
+const MODE_CONTENDED_BIT: u64 = 64;
+const MODE_UNORDERED_BIT: u64 = 128;
+const MODE_LIFO_BIT: u64 = 256;
+
+fn extended_mode_spec(in p: P, marker: u8) -> bool {
+    at(in p, marker)
+        && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 1)) != 0
+        && (!is_mode_kind(nth(in p, 1)) || nth(in p, 2) == k_plus())
+}
+
+pub fn mode_axis_bit_at(in source: Slice[u8], in tokens: Tokens, index: u64) -> u64 {
+    let start = w32(in tokens.start, index);
+    let length = wrapping_sub(token_end(in tokens, index), start);
+    if token_text_is(in source, start, length, in "copy".as_bytes()) {
+        MODE_COPY_BIT
+    } else if token_text_is(in source, start, length, in "affine".as_bytes()) {
+        MODE_AFFINE_BIT
+    } else if token_text_is(in source, start, length, in "linear".as_bytes()) {
+        MODE_LINEAR_BIT
+    } else if token_text_is(in source, start, length, in "portable".as_bytes()) {
+        MODE_PORTABLE_BIT
+    } else if token_text_is(in source, start, length, in "pinned".as_bytes()) {
+        MODE_PINNED_BIT
+    } else if token_text_is(in source, start, length, in "uncontended".as_bytes()) {
+        MODE_UNCONTENDED_BIT
+    } else if token_text_is(in source, start, length, in "contended".as_bytes()) {
+        MODE_CONTENDED_BIT
+    } else if token_text_is(in source, start, length, in "unordered".as_bytes()) {
+        MODE_UNORDERED_BIT
+    } else if token_text_is(in source, start, length, in "lifo".as_bytes()) {
+        MODE_LIFO_BIT
+    } else {
+        0
+    }
 }
 
 // The kinds of `[...]` type (`Parser::bracket_type_ahead`). The variants
@@ -1967,6 +2285,50 @@ fn u8_at_slice(in b: Slice[u8], i: u64) -> u8 {
     }
 }
 
+fn ghost_type_modifier(inout p: P) -> bool {
+    if !at_lower(in p, 0, in "ghost") {
+        return false;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::GhostTypeModifier);
+    bump(inout p);
+    finish_node(inout p);
+    true
+}
+
+fn ghost_signature_type(inout p: P) {
+    let next = nth(in p, 1);
+    if next == k_upper()
+        || next == k_lower()
+        || next == k_l_paren()
+        || next == k_l_bracket()
+        || next == k_lt()
+        || next == k_fn()
+        || is_mode_kind(next)
+        || next == k_at()
+        || next == k_self_kw()
+        || next == k_in()
+        || next == k_inout()
+        || next == k_out()
+        || next == k_sink()
+    {
+        ghost_type_modifier(inout p);
+    }
+}
+
+fn parameter_type(inout p: P) -> u8 {
+    let before = ty(inout p);
+    if at(in p, k_strong_update()) {
+        trivia(inout p);
+        start_node(inout p, NodeKind::StrongUpdate);
+        bump(inout p);
+        ty(inout p);
+        finish_node(inout p);
+        return t_named();
+    }
+    before
+}
+
 // `Parser::function_signature`: `(pass T, ..) -> R eff [E]` of a function
 // type or a `dyn Fn` object.
 fn signature(inout p: P) {
@@ -1975,14 +2337,16 @@ fn signature(inout p: P) {
         if at(in p, k_r_paren()) || at(in p, k_eof()) {
             break;
         }
+        ghost_signature_type(inout p);
         pass(inout p);
-        ty(inout p);
+        parameter_type(inout p);
         if !eat(inout p, k_comma()) {
             break;
         }
     }
     expect(inout p, k_r_paren());
     if eat(inout p, k_arrow()) {
+        ghost_signature_type(inout p);
         ty(inout p);
     }
     effects(inout p);
@@ -1996,15 +2360,30 @@ fn ty_inner(inout p: P) -> u8 {
     if leading {
         bump(inout p);
     }
-    let shape = if eat(inout p, k_fn()) {
-        if eat(inout p, k_at()) {
+    let shape = if at(in p, k_l_brace()) && nth(in p, 1) == k_lower() && nth(in p, 2) == k_colon() {
+        trivia(inout p);
+        start_node(inout p, NodeKind::SubsetRefinement);
+        bump(inout p);
+        lower(inout p);
+        expect(inout p, k_colon());
+        ty(inout p);
+        expect(inout p, k_pipe());
+        dexpr(inout p);
+        expect(inout p, k_r_brace());
+        finish_node(inout p);
+        t_named()
+    } else if eat(inout p, k_fn()) {
+        let modes = extended_mode_spec(in p, k_at());
+        if modes {
+            read_type_mode_spec(inout p);
+        } else if eat(inout p, k_at()) {
             if leading {
                 err(inout p, in "duplicate function type modality");
             }
             mode(inout p);
         }
         signature(inout p);
-        t_function()
+        if modes { t_named() } else { t_function() }
     } else if eat(inout p, k_l_paren()) {
         let mut sum: u64 = 0;
         loop {
@@ -2076,6 +2455,21 @@ fn ty_inner(inout p: P) -> u8 {
             }
         }
         expect(inout p, k_r_bracket());
+        t_named()
+    } else if at(in p, k_upper())
+        && at_text(in p, 0, in "Later")
+        && nth(in p, 1) == k_l_bracket()
+        && nth(in p, 2) == k_lower()
+    {
+        trivia(inout p);
+        start_node(inout p, NodeKind::ClockIndexedType);
+        bump(inout p);
+        expect(inout p, k_l_bracket());
+        lower(inout p);
+        expect(inout p, k_comma());
+        ty(inout p);
+        expect(inout p, k_r_bracket());
+        finish_node(inout p);
         t_named()
     } else if at_word(in p, 0, w_dyn()) && dyn_trait_start(nth(in p, 1), nth(in p, 2)) {
         bump(inout p);
@@ -2240,13 +2634,30 @@ fn trait_ref(inout p: P) {
     type_args(inout p);
 }
 
-fn where_clauses(inout p: P) {
+fn where_clauses(inout p: P, predicates: bool) {
     bump(inout p);
     loop {
-        ty(inout p);
-        expect(inout p, k_colon());
-        trait_ref(inout p);
-        if !eat(inout p, k_comma()) || at(in p, k_l_brace()) || at(in p, k_semi()) {
+        let next = nth(in p, 1);
+        if predicates
+            && !at(in p, k_l_bracket())
+            && next != k_colon()
+            && next != k_colon_colon()
+            && !(at(in p, k_upper()) && next == k_l_bracket())
+        {
+            trivia(inout p);
+            start_node(inout p, NodeKind::WherePredicate);
+            restricted(inout p);
+            finish_node(inout p);
+        } else {
+            ty(inout p);
+            expect(inout p, k_colon());
+            trait_ref(inout p);
+        }
+        if !eat(inout p, k_comma())
+            || at(in p, k_l_brace())
+            || at(in p, k_semi())
+            || (predicates && at_text(in p, 0, in "ensures"))
+        {
             return;
         }
     }
@@ -2334,7 +2745,7 @@ fn model_decl(inout p: P) {
 fn conformance_rest(inout p: P) {
     ty(inout p);
     if at_word(in p, 0, w_where()) {
-        where_clauses(inout p);
+        where_clauses(inout p, false);
     }
     expect(inout p, k_l_brace());
     loop {
@@ -2398,6 +2809,14 @@ fn type_args_inner(inout p: P) {
                     lower(inout p);
                 }
             }
+        } else if at(in p, k_at()) && nth(in p, 1) == k_l_paren() {
+            trivia(inout p);
+            start_node(inout p, NodeKind::GhostIndexArgument);
+            bump(inout p);
+            bump(inout p);
+            dexpr(inout p);
+            expect(inout p, k_r_paren());
+            finish_node(inout p);
         } else if at(in p, k_int()) || value_type_arg(kind(in p), nth(in p, 1), nth(in p, 2)) {
             start_node(inout p, NodeKind::TypeNode);
             eat(inout p, k_at());
@@ -2474,6 +2893,20 @@ fn effect_row(inout p: P) {
         let flag = labeled || at(in p, k_l_bracket()) && nth(in p, 1) != k_r_bracket();
         alias_record(inout p, ALIAS_USE, flag, name, 0, 0);
         type_args(inout p);
+        if at(in p, k_at()) {
+            trivia(inout p);
+            start_node(inout p, NodeKind::EffectGrade);
+            bump(inout p);
+            if at_text(in p, 0, in "exact") {
+                bump(inout p);
+            } else if eat(inout p, k_le()) || eat(inout p, k_eq_eq()) {
+                // An unparenthesized `|` begins the row tail.
+                binary(inout p, 14);
+            } else {
+                err(inout p, in "expected an effect grade after '@'");
+            }
+            finish_node(inout p);
+        }
         if !eat(inout p, k_comma()) && !at(in p, k_pipe()) {
             break;
         }
@@ -2540,6 +2973,13 @@ fn block_inner(inout p: P) -> Ex {
             continue;
         }
         if eat(inout p, k_let()) {
+            let ghost_binding = at_lower(in p, 0, in "ghost") && ghost_let_pattern(nth(in p, 1));
+            if ghost_binding {
+                trivia(inout p);
+                start_node(inout p, NodeKind::GhostLetModifier);
+                bump(inout p);
+                finish_node(inout p);
+            }
             if at_word(in p, 0, w_mut()) && nth(in p, 1) != k_colon() {
                 bump(inout p);
             }
@@ -2552,6 +2992,9 @@ fn block_inner(inout p: P) -> Ex {
             };
             expect(inout p, k_eq());
             let mut value_h = expr(inout p).h;
+            if ghost_binding {
+                value_h = wrapping_add(value_h, 1);
+            }
             if eat(inout p, k_else()) {
                 let fallback = block(inout p);
                 let scrutinee_h = if annotated {
@@ -3054,7 +3497,10 @@ fn closure(inout p: P) -> Ex {
         params(inout p, k_pipe());
         expect(inout p, k_pipe());
     }
-    if eat(inout p, k_at()) {
+    let modes = extended_mode_spec(in p, k_at());
+    if modes {
+        read_type_mode_spec(inout p);
+    } else if eat(inout p, k_at()) {
         mode(inout p);
     }
     if eat(inout p, k_arrow()) {
@@ -3072,7 +3518,11 @@ fn closure(inout p: P) -> Ex {
     let body = expr(inout p);
     p.in_generator = saved;
     vals_restore(inout p, outer);
-    ex(x_closure(), start, last_end(in p), body.h)
+    if modes {
+        ex(x_binary(), start, last_end(in p), wrapping_add(body.h, 1))
+    } else {
+        ex(x_closure(), start, last_end(in p), body.h)
+    }
 }
 
 fn handler_head(inout p: P, start: u64, inout marks: ChunkSeq[u64]) -> (u64, u32) {
@@ -3640,9 +4090,20 @@ fn args(inout p: P, pipe: bool) -> u32 {
         if at(in p, k_r_paren()) || at(in p, k_eof()) {
             return h;
         }
+        let next = nth(in p, 1);
+        let ghost_argument = ghost_expression_starts(in p)
+            || (at_lower(in p, 0, in "ghost")
+                && (next == k_in() || next == k_inout() || next == k_out() || next == k_sink()));
+        if ghost_argument {
+            trivia(inout p);
+            start_node(inout p, NodeKind::GhostArgModifier);
+            bump(inout p);
+            finish_node(inout p);
+        }
         let consuming = at(in p, k_sink());
         let explicit = pass(inout p);
         let a = if pipe
+            && !ghost_argument
             && !explicit
             && at_word(in p, 0, w_underscore())
             && (nth(in p, 1) == k_comma() || nth(in p, 1) == k_r_paren())
@@ -3664,7 +4125,14 @@ fn args(inout p: P, pipe: bool) -> u32 {
                 err(inout p, in "a projected argument must use in or inout");
             }
         }
-        h = hmax(h, a.h);
+        h = hmax(
+            h,
+            if ghost_argument {
+                wrapping_add(a.h, 1)
+            } else {
+                a.h
+            }
+        );
         if !eat(inout p, k_comma()) {
             return h;
         }
@@ -3685,6 +4153,14 @@ fn primary_inner(inout p: P) -> Ex {
     let start = cur_start(in p);
     if at_generator_expression(in p) {
         return inline_generator(inout p);
+    }
+    if ghost_expression_starts(in p) {
+        trivia(inout p);
+        start_node(inout p, NodeKind::GhostExpression);
+        bump(inout p);
+        let operand = primary(inout p);
+        finish_node(inout p);
+        return ex(x_unary(), start, last_end(in p), operand.h);
     }
     let k = kind(in p);
     let (lit, _) = literal(inout p);
@@ -3858,6 +4334,48 @@ fn primary_inner(inout p: P) -> Ex {
         }
     }
     ex(x_tuple(), start, last_end(in p), 0)
+}
+
+fn ghost_expression_starts(in p: P) -> bool {
+    at_lower(in p, 0, in "ghost")
+        && tend(in p, idx(in p, 0)) < tstart(in p, idx(in p, 1))
+        && !(p.no_struct && nth(in p, 1) == k_l_brace())
+        && ghost_operand(nth(in p, 1))
+}
+
+fn ghost_operand(k: u8) -> bool {
+    k == k_lower()
+        || k == k_upper()
+        || k == k_self_kw()
+        || k == k_l_paren()
+        || k == k_l_brace()
+        || k == k_l_bracket()
+        || k == k_int()
+        || k == k_float()
+        || k == k_string()
+        || k == k_byte_string()
+        || k == k_character()
+        || k == k_byte()
+        || k == k_suffixed_int()
+        || k == k_suffixed_float()
+        || k == k_true()
+        || k == k_false()
+        || k == k_if()
+        || k == k_match()
+}
+
+fn ghost_let_pattern(k: u8) -> bool {
+    k == k_lower()
+        || k == k_upper()
+        || k == k_l_paren()
+        || k == k_l_bracket()
+        || k == k_int()
+        || k == k_suffixed_int()
+        || k == k_character()
+        || k == k_byte()
+        || k == k_true()
+        || k == k_false()
+        || k == k_minus()
 }
 
 // `Parser::array_literal`: `[a, b, c]` or `[x; N]`, both the tuple of
@@ -4613,6 +5131,7 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
             || k == k_dot_dot_eq()
             || k == k_question()
             || k == k_tilde()
+            || k == k_strong_update()
             || k == k_bang()
             || k == k_fat_arrow()
             || k == k_arrow()

@@ -1335,6 +1335,7 @@ fn pass_name(pass: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Out => "out",
     }
 }
 
@@ -1855,6 +1856,7 @@ fn instance_wrappers(
                 Pass::In => ("in ", "in "),
                 Pass::Inout => ("inout ", "inout "),
                 Pass::Sink => ("sink ", "sink "),
+                Pass::Out => unreachable!("out destinations cannot reach native export"),
             };
             params.push(format!("{declared}{}: {ty}", p.name));
             args.push(format!("{passed}{}", p.name));
