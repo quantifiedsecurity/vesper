@@ -896,6 +896,18 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-verify-inventory",
         "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
     ),
+    (
+        "vesper-aura-swiftui",
+        "@vesper/aura-swiftui, Aura's macOS SwiftUI backend over the `AuraSwiftHost` vsys (manuscript 40.3): needs the Swift host, so its checks are the native probe in packages/vesper-aura-swiftui/probe on the macOS runners",
+    ),
+    (
+        "vesper-build-viz",
+        "@vesper/build-viz, the ANSI build visualizer of `vesper build` (#7221), built under Stage 2 as a dependency of @vesper/cli",
+    ),
+    (
+        "vesper-cli-progress",
+        "@vesper/cli-progress, the terminal progress hooks of `vesper build` over the `CodegenProgress` vsys and a C object (#7221), built under Stage 2 as a dependency of @vesper/cli",
+    ),
 ];
 
 pub fn compiler_package_probe(
