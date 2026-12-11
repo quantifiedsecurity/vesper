@@ -1,0 +1,238 @@
+// Drives @vesper/aura-swiftui against real SwiftUI (an NSHostingView in an
+// NSWindow) on the process's main thread, as `aspect ci test-swiftui-anvil`
+// runs it. Prints SUCCESS_MARKER only if every check passed.
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper/aura-swiftui::{
+    EVENT_CHANGED, EVENT_CLICK, KIND_BUTTON, KIND_CONTAINER, KIND_INPUT, KIND_TEXT, PROP_TEXT,
+    PROP_VALUE, SwiftUi, TAG_TEXT, UiFault, activate, audit, body_count, close, event_text,
+    live_widgets, next_event, open, present, render, settle
+};
+
+const SUCCESS_MARKER: Str = "SwiftUI mount, slot invalidation, reorder, events and unmount passed\n";
+const SESSION: u64 = 1;
+
+// @vesper/aura's default limits: nodes, children, depth, properties,
+// subscriptions, text bytes, total text bytes, patches.
+const MAX_NODES: u64 = 4096;
+const MAX_CHILDREN: u64 = 1024;
+const MAX_DEPTH: u64 = 64;
+const MAX_PROPERTIES: u64 = 5;
+const MAX_SUBSCRIPTIONS: u64 = 3;
+const MAX_TEXT_BYTES: u64 = 4096;
+const MAX_TOTAL_TEXT_BYTES: u64 = 1048576;
+const MAX_PATCHES: u64 = 100000;
+
+const ROOT: u64 = 1;
+const LABEL: u64 = 10;
+const BUTTON: u64 = 11;
+const FIELD: u64 = 12;
+const CLICK_HANDLER: u64 = 7;
+const CHANGE_HANDLER: u64 = 8;
+const TYPED: Str = "typed";
+
+struct TreeBuf {
+    words: ChunkSeq[u64],
+    text: ChunkSeq[u8]
+}
+
+fn failure(in detail: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in detail.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    };
+    false
+}
+
+fn node(inout b: TreeBuf, key: u64, kind: u64, props: u64, subs: u64, kids: u64) {
+    b.words.push(key);
+    b.words.push(kind);
+    b.words.push(props);
+    b.words.push(subs);
+    b.words.push(kids);
+}
+
+fn text_prop(inout b: TreeBuf, property: u64, in s: Str) {
+    b.words.push(property);
+    b.words.push(TAG_TEXT);
+    b.words.push(0);
+    b.words.push(b.text.len());
+    b.words.push(s.as_bytes().len());
+    b.text.extend(in s.as_bytes());
+}
+
+fn sub(inout b: TreeBuf, event: u64, handler: u64) {
+    b.words.push(event);
+    b.words.push(handler);
+}
+
+// A container of a label, a button and a text field, in the given order.
+fn tree(in label: Str, first: u64, second: u64, third: u64) -> TreeBuf {
+    let mut b = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    b.words.push(ROOT);
+    b.words.push(4);
+    node(inout b, ROOT, KIND_CONTAINER, 0, 0, 3);
+    b.words.push(first);
+    b.words.push(second);
+    b.words.push(third);
+    node(inout b, LABEL, KIND_TEXT, 1, 0, 0);
+    text_prop(inout b, PROP_TEXT, in label);
+    node(inout b, BUTTON, KIND_BUTTON, 1, 1, 0);
+    text_prop(inout b, PROP_TEXT, in "Go");
+    sub(inout b, EVENT_CLICK, CLICK_HANDLER);
+    node(inout b, FIELD, KIND_INPUT, 2, 1, 0);
+    text_prop(inout b, PROP_TEXT, in "Name");
+    text_prop(inout b, PROP_VALUE, in "");
+    sub(inout b, EVENT_CHANGED, CHANGE_HANDLER);
+    b
+}
+
+fn mount(inout ui: SwiftUi, in b: TreeBuf) -> bool eff [Ffi[AuraSwiftHost]] {
+    match render(inout ui, true, in b.words.as_slice(), in b.text.as_slice()) {
+        Result::Ok(_) => {
+            settle(in ui);
+            audit(in ui, in b.words.as_slice())
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Changing only the label's text re-evaluates only the label's body.
+fn check_slot_invalidation(inout ui: SwiftUi) -> bool eff [Ffi[AuraSwiftHost], Ffi[StdFs]] {
+    let root = body_count(in ui, ROOT);
+    let label = body_count(in ui, LABEL);
+    let button = body_count(in ui, BUTTON);
+    let field = body_count(in ui, FIELD);
+    if label == 0 || button == 0 {
+        return failure(in "SwiftUI did not evaluate the mounted views");
+    }
+    let changed = tree(in "world", LABEL, BUTTON, FIELD);
+    if !mount(inout ui, in changed) {
+        return failure(in "the label update did not apply");
+    }
+    if body_count(in ui, LABEL) <= label {
+        return failure(in "the label's body was not re-evaluated after its slot changed");
+    }
+    if body_count(in ui, ROOT) != root
+        || body_count(in ui, BUTTON) != button
+        || body_count(in ui, FIELD) != field
+    {
+        return failure(in "a slot write re-evaluated views that do not read it");
+    }
+    true
+}
+
+fn check_events(inout ui: SwiftUi) -> bool eff [Ffi[AuraSwiftHost], Ffi[StdFs]] {
+    if !activate(in ui, BUTTON, EVENT_CLICK, in "".as_bytes())
+        || !activate(in ui, FIELD, EVENT_CHANGED, in TYPED.as_bytes())
+    {
+        return failure(in "the host refused a gesture");
+    }
+    match next_event(in ui) {
+        Option::Some(e) => {
+            if e.handler != CLICK_HANDLER {
+                return failure(in "the click reached the wrong handler");
+            }
+        },
+        Option::None => return failure(in "the click was not routed"),
+    }
+    match next_event(in ui) {
+        Option::Some(e) => {
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(e.text_len, 0);
+            let copied = event_text(in ui, inout buf);
+            if e.handler != CHANGE_HANDLER
+                || copied != e.text_len
+                || !buf.as_slice().eq(in TYPED.as_bytes())
+            {
+                return failure(in "the edit reached the wrong handler or lost its text");
+            }
+        },
+        Option::None => return failure(in "the edit was not routed"),
+    }
+    match next_event(in ui) {
+        Option::Some(_) => failure(in "an extra event was routed"),
+        Option::None => true,
+    }
+}
+
+// A tree with a duplicate key is rejected before anything native changes.
+fn check_rejection(
+    inout ui: SwiftUi,
+    in mounted: TreeBuf
+) -> bool eff [Ffi[AuraSwiftHost], Ffi[StdFs]] {
+    let mut bad = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    bad.words.push(ROOT);
+    bad.words.push(2);
+    node(inout bad, ROOT, KIND_CONTAINER, 0, 0, 0);
+    node(inout bad, ROOT, KIND_CONTAINER, 0, 0, 0);
+    match render(inout ui, true, in bad.words.as_slice(), in bad.text.as_slice()) {
+        Result::Err(UiFault::View(_)) => (),
+        _ => return failure(in "a duplicate key was not rejected as a view fault"),
+    }
+    if !audit(in ui, in mounted.words.as_slice()) {
+        return failure(in "a rejected update changed the native tree");
+    }
+    true
+}
+
+fn scenario(inout ui: SwiftUi) -> bool eff [Ffi[AuraSwiftHost], Ffi[StdFs]] {
+    present(in ui);
+    let first = tree(in "hello", LABEL, BUTTON, FIELD);
+    if !mount(inout ui, in first) {
+        return failure(in "the first mount does not match the plan");
+    }
+    if !check_slot_invalidation(inout ui) {
+        return false;
+    }
+    let reordered = tree(in "world", FIELD, LABEL, BUTTON);
+    if !mount(inout ui, in reordered) {
+        return failure(in "the reorder does not match the plan");
+    }
+    if !check_events(inout ui) || !check_rejection(inout ui, in reordered) {
+        return false;
+    }
+    let empty: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match render(inout ui, false, in empty.as_slice(), in none.as_slice()) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return failure(in "unmount failed"),
+    }
+    if live_widgets(in ui) != 0 {
+        return failure(in "unmount left widgets in the host");
+    }
+    true
+}
+
+fn main() -> i64 eff [Ffi[AuraSwiftHost], Ffi[StdFs]] {
+    let mut limits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    limits.push(MAX_NODES);
+    limits.push(MAX_CHILDREN);
+    limits.push(MAX_DEPTH);
+    limits.push(MAX_PROPERTIES);
+    limits.push(MAX_SUBSCRIPTIONS);
+    limits.push(MAX_TEXT_BYTES);
+    limits.push(MAX_TOTAL_TEXT_BYTES);
+    limits.push(MAX_PATCHES);
+    let mut ui = match open(SESSION, in limits.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => {
+            let _ = failure(in "the limits were rejected");
+            return 1;
+        },
+    };
+    let passed = scenario(inout ui);
+    close(sink ui);
+    if !passed {
+        return 1;
+    }
+    handle Fail[IoError] in {
+        write_stdout(in SUCCESS_MARKER.as_bytes());
+        0
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}

@@ -1,0 +1,479 @@
+// The macOS SwiftUI backend of Aura (manuscript §40.3, `AuraSwiftUi`).
+//
+// A `SwiftUi` owns one AuraSwiftHost (swift/AuraSwiftHost.swift), the
+// @vesper/aura reconciler for its session, and a shadow recorder. `render`
+// plans the update with the reconciler, stages the whole plan on the shadow
+// (all or nothing), and replays it into the Swift host only once the shadow
+// accepted it, so a rejected update leaves the native tree untouched. The
+// Swift host keeps every bound slot in an @Observable object: a SetSlot
+// writes one value in place and SwiftUI re-evaluates only the views that
+// read it. A nonzero host status during replay means the host and the
+// shadow disagree (a bug, not an input error): the session is poisoned and
+// rejects every later call.
+//
+// AppKit requires the process's main thread. Every call here must run
+// there; the Swift host traps otherwise (MainActor.assumeIsolated).
+//
+// Trees use the @vesper/aura word encoding: root key, node count, then per
+// node its key, kind, property count, subscription count and child count,
+// five words per property (code, value tag, payload, text start, text
+// length), two per subscription (event, handler) and the child keys.
+use @vesper/aura::{
+    BackendFault, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid, prepared_fault,
+    prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check, reconciler_new,
+    reconciler_prepare, reconciler_reserve, reconciler_widget, recorder_apply, recorder_dispatch,
+    recorder_new
+};
+
+// Codes shared with @vesper/aura (crates/vesper-aura/vesper/src/codes.ves).
+pub const KIND_CONTAINER: u64 = 0;
+pub const KIND_TEXT: u64 = 1;
+pub const KIND_BUTTON: u64 = 2;
+pub const KIND_INPUT: u64 = 3;
+pub const PROP_TEXT: u64 = 0;
+pub const PROP_VALUE: u64 = 1;
+pub const PROP_ENABLED: u64 = 2;
+pub const PROP_VISIBLE: u64 = 3;
+pub const PROP_WIDTH: u64 = 4;
+pub const EVENT_CLICK: u64 = 0;
+pub const EVENT_CHANGED: u64 = 1;
+pub const EVENT_FOCUSED: u64 = 2;
+pub const TAG_TEXT: u64 = 0;
+pub const TAG_BOOL: u64 = 1;
+pub const TAG_INT: u64 = 2;
+
+// Patch tags (OpTag in codes.ves).
+const OP_SET_ROOT: u64 = 0;
+const OP_CREATE: u64 = 1;
+const OP_DESTROY: u64 = 2;
+const OP_BIND_SLOT: u64 = 3;
+const OP_SET_SLOT: u64 = 4;
+const OP_UNBIND_SLOT: u64 = 5;
+const OP_SUBSCRIBE: u64 = 6;
+const OP_DISCONNECT: u64 = 7;
+const OP_REMOVE_CHILD: u64 = 8;
+const OP_INSERT_CHILD: u64 = 9;
+
+// reconciler_commit_check answers.
+const COMMIT_OK: u64 = 0;
+const COMMIT_FOREIGN: u64 = 1;
+const COMMIT_STALE: u64 = 2;
+
+// The recorder's patch encoding: ten words per patch (apply.ves).
+const PATCH_WORDS: u64 = 10;
+// The tree encoding: a two-word header, then per node a five-word header,
+// five words per property and two per subscription.
+const TREE_HEADER: u64 = 2;
+const NODE_HEADER: u64 = 5;
+const PROP_WORDS: u64 = 5;
+const SUB_WORDS: u64 = 2;
+// Word offsets in the tree header, a node header and a property.
+const TREE_ROOT: u64 = 0;
+const TREE_COUNT: u64 = 1;
+const NODE_KIND: u64 = 1;
+const NODE_PROPS: u64 = 2;
+const NODE_SUBS: u64 = 3;
+const NODE_KIDS: u64 = 4;
+const PROP_TAG: u64 = 1;
+const PROP_PAYLOAD: u64 = 2;
+const PROP_START: u64 = 3;
+const PROP_LEN: u64 = 4;
+// SetRoot's `a` word when a root is present.
+const ROOT_PRESENT: u64 = 1;
+const HOST_OK: i32 = 0;
+// AuraSwiftHost answers for an absent widget, and reports the root and a
+// polled subscription as their serial plus ROOT_BIAS (0 means none).
+const NO_WIDGET: u64 = 18446744073709551615;
+const NO_EVENT: u64 = 0;
+const ROOT_BIAS: u64 = 1;
+
+pub copy enum UiFault {
+    BadLimits,
+    View(ViewFault),
+    ForeignPlan,
+    StalePlan,
+    SessionClosed,
+    Backend(BackendFault),
+    // The host disagreed with the shadow at this patch; now poisoned.
+    Desynchronized(u64),
+    Poisoned
+}
+
+// One routed user gesture: the live subscription, its handler, and the
+// length of the text it carries (an Input's text for Changed).
+pub copy struct UiEvent {
+    subscription: u64,
+    handler: u64,
+    text_len: u64
+}
+
+// Must be released with `close`.
+pub linear struct SwiftUi {
+    host: u64,
+    session: u64,
+    core: Reconciler,
+    shadow: Recorder,
+    poisoned: bool
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// A backend for `session` bounded by the eight @vesper/aura limit words.
+pub fn open(
+    session: u64,
+    in limits: Slice[u64]
+) -> Result[SwiftUi, UiFault] eff [Ffi[AuraSwiftHost]] {
+    if !limits_valid(in limits) {
+        return Result::Err(UiFault::BadLimits);
+    }
+    Result::Ok(SwiftUi {
+        host: AuraSwiftHost::aura_swift_host_new(),
+        session: session,
+        core: reconciler_new(session, in limits),
+        shadow: recorder_new(in limits),
+        poisoned: false
+    })
+}
+
+// Release the host, its window and every native object it still holds.
+pub fn close(sink ui: SwiftUi) eff [Ffi[AuraSwiftHost]] {
+    let SwiftUi { host, session, core, shadow, poisoned } = ui;
+    AuraSwiftHost::aura_swift_host_free(host);
+}
+
+// Put the root in an NSHostingView inside an NSWindow.
+pub fn present(in ui: SwiftUi) eff [Ffi[AuraSwiftHost]] {
+    AuraSwiftHost::aura_swift_present(ui.host);
+}
+
+// Run the main run loop briefly and lay the hosting view out, so SwiftUI
+// evaluates the bodies a change invalidated.
+pub fn settle(in ui: SwiftUi) eff [Ffi[AuraSwiftHost]] {
+    AuraSwiftHost::aura_swift_settle(ui.host);
+}
+
+// The word index of each node's header in an encoded tree.
+fn node_offsets(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let count = word(in words, TREE_COUNT);
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut at = TREE_HEADER;
+    for _ in 0..count {
+        offsets.push(at);
+        let kids = word(in words, wrapping_add(at, NODE_KIDS));
+        at = wrapping_add(children_at(in words, at), kids);
+    }
+    offsets
+}
+
+// The word index of the first child key of the node whose header is at `at`.
+fn children_at(in words: Slice[u64], at: u64) -> u64 {
+    let props = wrapping_mul(word(in words, wrapping_add(at, NODE_PROPS)), PROP_WORDS);
+    let subs = wrapping_mul(word(in words, wrapping_add(at, NODE_SUBS)), SUB_WORDS);
+    wrapping_add(wrapping_add(at, NODE_HEADER), wrapping_add(props, subs))
+}
+
+// The value words (tag, payload, text start, text length) of `property` on
+// input node `node`.
+fn value_of(
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64],
+    node: u64,
+    property: u64
+) -> (u64, u64, u64, u64) {
+    let at = match offsets.try_get(node) {
+        Option::Some(at) => at,
+        Option::None => return (TAG_BOOL, 0, 0, 0),
+    };
+    let first = wrapping_add(at, NODE_HEADER);
+    for k in 0..word(in words, wrapping_add(at, NODE_PROPS)) {
+        let p = wrapping_add(first, wrapping_mul(k, PROP_WORDS));
+        if word(in words, p) == property {
+            return (
+                word(in words, wrapping_add(p, PROP_TAG)),
+                word(in words, wrapping_add(p, PROP_PAYLOAD)),
+                word(in words, wrapping_add(p, PROP_START)),
+                word(in words, wrapping_add(p, PROP_LEN))
+            );
+        }
+    }
+    (TAG_BOOL, 0, 0, 0)
+}
+
+fn push10(
+    inout w: ChunkSeq[u64],
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    w4: u64,
+    w5: u64,
+    w6: u64,
+    w7: u64,
+    w8: u64,
+    w9: u64
+) {
+    w.push(w0);
+    w.push(w1);
+    w.push(w2);
+    w.push(w3);
+    w.push(w4);
+    w.push(w5);
+    w.push(w6);
+    w.push(w7);
+    w.push(w8);
+    w.push(w9);
+}
+
+// One plan op as the recorder's ten patch words.
+fn encode(
+    inout w: ChunkSeq[u64],
+    session: u64,
+    o: Op,
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64]
+) {
+    let s = session;
+    if o.tag == OP_SET_ROOT && o.a == ROOT_PRESENT {
+        return push10(inout w, OP_SET_ROOT, ROOT_PRESENT, s, o.b, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_SET_ROOT {
+        return push10(inout w, OP_SET_ROOT, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_CREATE {
+        return push10(inout w, OP_CREATE, s, o.a, o.b, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_DESTROY || o.tag == OP_DISCONNECT {
+        return push10(inout w, o.tag, s, o.a, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if o.tag == OP_BIND_SLOT {
+        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        return push10(inout w, OP_BIND_SLOT, s, o.a, o.b, s, o.c, tag, payload, start, len);
+    }
+    if o.tag == OP_SET_SLOT {
+        let (tag, payload, start, len) = value_of(in words, in offsets, o.d, o.b);
+        return push10(inout w, OP_SET_SLOT, s, o.a, tag, payload, start, len, 0, 0, 0);
+    }
+    if o.tag == OP_UNBIND_SLOT {
+        return push10(inout w, OP_UNBIND_SLOT, s, o.a, o.b, s, o.c, 0, 0, 0, 0);
+    }
+    if o.tag == OP_SUBSCRIBE {
+        return push10(inout w, OP_SUBSCRIBE, s, o.a, o.b, o.c, s, o.d, 0, 0, 0);
+    }
+    if o.tag == OP_REMOVE_CHILD || o.tag == OP_INSERT_CHILD {
+        return push10(inout w, o.tag, s, o.a, s, o.b, o.c, 0, 0, 0, 0);
+    }
+    push10(inout w, o.tag, s, o.a, s, o.b, o.c, o.d, 0, 0, 0);
+}
+
+fn write_value(
+    host: u64,
+    slot: u64,
+    value: (u64, u64, u64, u64),
+    in text: Slice[u8]
+) -> i32 eff [Ffi[AuraSwiftHost]] {
+    let (tag, payload, start, len) = value;
+    if tag == TAG_TEXT {
+        let end = wrapping_add(start, len);
+        return AuraSwiftHost::aura_swift_write_utf8_slot(host, slot, in text[start..end]);
+    }
+    if tag == TAG_BOOL {
+        return AuraSwiftHost::aura_swift_write_bool_slot(host, slot, payload);
+    }
+    AuraSwiftHost::aura_swift_write_i64_slot(host, slot, payload)
+}
+
+// Apply one accepted op to the Swift host; returns its HostStatus.
+fn replay(
+    host: u64,
+    o: Op,
+    in words: Slice[u64],
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8]
+) -> i32 eff [Ffi[AuraSwiftHost]] {
+    if o.tag == OP_SET_ROOT {
+        return AuraSwiftHost::aura_swift_set_root(host, o.a, o.b);
+    }
+    if o.tag == OP_CREATE {
+        return AuraSwiftHost::aura_swift_create(host, o.a, o.b);
+    }
+    if o.tag == OP_DESTROY {
+        return AuraSwiftHost::aura_swift_destroy(host, o.a);
+    }
+    if o.tag == OP_BIND_SLOT {
+        let bound = AuraSwiftHost::aura_swift_bind_slot(host, o.a, o.b, o.c);
+        if bound != HOST_OK {
+            return bound;
+        }
+        return write_value(host, o.c, value_of(in words, in offsets, o.d, o.b), in text);
+    }
+    if o.tag == OP_SET_SLOT {
+        return write_value(host, o.a, value_of(in words, in offsets, o.d, o.b), in text);
+    }
+    if o.tag == OP_UNBIND_SLOT {
+        return AuraSwiftHost::aura_swift_unbind_slot(host, o.c);
+    }
+    if o.tag == OP_SUBSCRIBE {
+        return AuraSwiftHost::aura_swift_subscribe(host, o.a, o.b, o.d);
+    }
+    if o.tag == OP_DISCONNECT {
+        return AuraSwiftHost::aura_swift_disconnect(host, o.a);
+    }
+    if o.tag == OP_REMOVE_CHILD {
+        return AuraSwiftHost::aura_swift_remove_child(host, o.a, o.b, o.c);
+    }
+    if o.tag == OP_INSERT_CHILD {
+        return AuraSwiftHost::aura_swift_insert_child(host, o.a, o.b, o.c);
+    }
+    AuraSwiftHost::aura_swift_move_child(host, o.a, o.b, o.c, o.d)
+}
+
+// Mount `words`/`text` (or, without `has_tree`, unmount) and return the new
+// revision. On any error before replay nothing native changed.
+pub fn render(
+    inout ui: SwiftUi,
+    has_tree: bool,
+    in words: Slice[u64],
+    in text: Slice[u8]
+) -> Result[u64, UiFault] eff [Ffi[AuraSwiftHost]] {
+    if ui.poisoned {
+        return Result::Err(UiFault::Poisoned);
+    }
+    let p = reconciler_prepare(in ui.core, has_tree, in words, in text);
+    reconciler_reserve(inout ui.core, in p);
+    match prepared_fault(in p) {
+        Option::Some(f) => return Result::Err(UiFault::View(f)),
+        Option::None => (),
+    }
+    let check = reconciler_commit_check(in ui.core, in p);
+    if check == COMMIT_FOREIGN {
+        return Result::Err(UiFault::ForeignPlan);
+    }
+    if check == COMMIT_STALE {
+        return Result::Err(UiFault::StalePlan);
+    }
+    if check != COMMIT_OK {
+        return Result::Err(UiFault::SessionClosed);
+    }
+    let (session, base, next) = prepared_header(in p);
+    let ops = prepared_ops(in p);
+    let offsets = node_offsets(in words);
+    let mut patch: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
+        ops.len(),
+        PATCH_WORDS
+    ));
+    for o in ops.as_slice() {
+        encode(inout patch, session, o, in words, in offsets);
+    }
+    match recorder_apply(inout ui.shadow, session, base, next, in patch.as_slice(), in text) {
+        Option::Some(f) => return Result::Err(UiFault::Backend(f)),
+        Option::None => (),
+    }
+    let mut i: u64 = 0;
+    for o in ops.as_slice() {
+        if replay(ui.host, o, in words, in offsets, in text) != HOST_OK {
+            ui.poisoned = true;
+            return Result::Err(UiFault::Desynchronized(i));
+        }
+        i = wrapping_add(i, 1);
+    }
+    reconciler_adopt(inout ui.core, in p);
+    Result::Ok(next)
+}
+
+// The next routed gesture of a live subscription, if any. Its text stays
+// readable through `event_text` until the next call.
+pub fn next_event(in ui: SwiftUi) -> Option[UiEvent] eff [Ffi[AuraSwiftHost]] {
+    let polled = AuraSwiftHost::aura_swift_poll_event(ui.host);
+    if polled == NO_EVENT {
+        return Option::None;
+    }
+    let subscription = wrapping_sub(polled, ROOT_BIAS);
+    match recorder_dispatch(in ui.shadow, ui.session, subscription) {
+        Result::Ok(handler) =>
+            Option::Some(UiEvent {
+                subscription: subscription,
+                handler: handler,
+                text_len: AuraSwiftHost::aura_swift_event_text_len(ui.host)
+            }),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Copy the current event's text into `out`; returns the bytes copied.
+pub fn event_text(in ui: SwiftUi, inout buf: ChunkSeq[u8]) -> u64 eff [Ffi[AuraSwiftHost]] {
+    let n = buf.len();
+    AuraSwiftHost::aura_swift_event_text_copy(ui.host, inout buf[0..n])
+}
+
+// Run the action a user gesture on the widget mounted for `key` runs (see
+// aura_swift_activate). False if no such widget or gesture.
+pub fn activate(
+    in ui: SwiftUi,
+    key: u64,
+    event: u64,
+    in text: Slice[u8]
+) -> bool eff [Ffi[AuraSwiftHost]] {
+    match reconciler_widget(in ui.core, key) {
+        Option::Some(w) =>
+            AuraSwiftHost::aura_swift_activate(ui.host, w, event, in text) == HOST_OK,
+        Option::None => false,
+    }
+}
+
+// How many times SwiftUI evaluated the body of the widget mounted for `key`.
+pub fn body_count(in ui: SwiftUi, key: u64) -> u64 eff [Ffi[AuraSwiftHost]] {
+    match reconciler_widget(in ui.core, key) {
+        Option::Some(w) => AuraSwiftHost::aura_swift_body_count(ui.host, w),
+        Option::None => 0,
+    }
+}
+
+pub fn live_widgets(in ui: SwiftUi) -> u64 eff [Ffi[AuraSwiftHost]] {
+    AuraSwiftHost::aura_swift_live_widgets(ui.host)
+}
+
+// Read the Swift host's retained tree back and check it is the mounted
+// tree `words`: same root, kinds, child order and widget count.
+pub fn audit(in ui: SwiftUi, in words: Slice[u64]) -> bool eff [Ffi[AuraSwiftHost]] {
+    let host = ui.host;
+    let count = word(in words, TREE_COUNT);
+    let root = match reconciler_widget(in ui.core, word(in words, TREE_ROOT)) {
+        Option::Some(w) => w,
+        Option::None => return false,
+    };
+    if AuraSwiftHost::aura_swift_root(host) != wrapping_add(root, ROOT_BIAS)
+        || AuraSwiftHost::aura_swift_live_widgets(host) != count
+    {
+        return false;
+    }
+    let offsets = node_offsets(in words);
+    for at in offsets.as_slice() {
+        let w = match reconciler_widget(in ui.core, word(in words, at)) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let kids = word(in words, wrapping_add(at, NODE_KIDS));
+        if AuraSwiftHost::aura_swift_kind(host, w) != word(in words, wrapping_add(at, NODE_KIND))
+            || AuraSwiftHost::aura_swift_child_count(host, w) != kids
+        {
+            return false;
+        }
+        let first = children_at(in words, at);
+        for k in 0..kids {
+            let child = word(in words, wrapping_add(first, k));
+            let expected = match reconciler_widget(in ui.core, child) {
+                Option::Some(c) => c,
+                Option::None => NO_WIDGET,
+            };
+            if AuraSwiftHost::aura_swift_child_at(host, w, k) != expected {
+                return false;
+            }
+        }
+    }
+    true
+}

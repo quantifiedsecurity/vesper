@@ -117,4 +117,4 @@ its accessible name. `GtkBackend::screenshot` renders the root through the
 window's GSK renderer to RGBA8; `image::compare` checks it against a golden
 PNG under a stated `Tolerance`.
 
-WinUI 3 and SwiftUI backends remain deferred.
+The SwiftUI backend is the Vesper package [`@vesper/aura-swiftui`](../../packages/vesper-aura-swiftui/README.md); WinUI 3 remains deferred.
