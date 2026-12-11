@@ -27,13 +27,11 @@ pub mod attest;
 pub mod bench;
 pub mod compiler;
 pub mod fuzz;
-pub mod highlight;
 pub mod migrate;
 pub mod native_kernel;
 pub mod proof_gate;
 pub mod publish;
 pub mod sbom;
-pub mod shot;
 pub mod top;
 
 use std::process;
@@ -79,13 +77,11 @@ mod compiler_free {
         ("bench.rs", include_str!("bench.rs"), false),
         ("compiler.rs", include_str!("compiler.rs"), false),
         ("fuzz.rs", include_str!("fuzz.rs"), false),
-        ("highlight.rs", include_str!("highlight.rs"), false),
         ("migrate.rs", include_str!("migrate.rs"), false),
         ("native_kernel.rs", include_str!("native_kernel.rs"), false),
         ("proof_gate.rs", include_str!("proof_gate.rs"), false),
         ("publish.rs", include_str!("publish.rs"), false),
         ("sbom.rs", include_str!("sbom.rs"), false),
-        ("shot.rs", include_str!("shot.rs"), false),
         ("top.rs", include_str!("top.rs"), false),
     ];
 
