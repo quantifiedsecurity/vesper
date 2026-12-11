@@ -50,8 +50,8 @@
 use @vesper/ast::lower::{lower_source};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{
-    AdtNode, Ast, EffectNode, EffectsNode, ListRef, TypeNode, ast_clone_in_heap, expr_at, none,
-    type_at
+    AdtNode, Ast, EffectNode, EffectsNode, ListRef, ParamNode, TypeNode, ast_clone_in_heap, expr_at,
+    none, pat_at, type_at
 };
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
@@ -2243,6 +2243,8 @@ const AST_TYPE_ROW: u8 = 4;
 const AST_STMT_LET: u8 = 1;
 // `@vesper/ast` expression kinds, and the reserved wrapping intrinsics.
 const AST_EXPR_NAME: u8 = 2;
+// `@vesper/ast` pattern kind of a binding.
+const AST_PAT_BIND: u8 = 2;
 const AST_EXPR_CALL: u8 = 6;
 const WRAPPING_ADD: Str = "wrapping_add";
 const WRAPPING_SUB: Str = "wrapping_sub";
@@ -2416,6 +2418,34 @@ fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
     id.raw()
 }
 
+// Whether `ast` binds the name `name` as a pattern binding or a parameter.
+fn binds_name(in ast: Ast, name: u32) -> bool {
+    for i in 0..ast.pats.len() {
+        let pat = pat_at(in ast, wrapping_u32(i));
+        if pat.kind == AST_PAT_BIND && pat.a == name {
+            return true;
+        }
+    }
+    for i in 0..ast.params.len() {
+        let param = ast.params.get_or(
+            idx_from_raw[ParamNode](wrapping_u32(i)),
+            ParamNode {
+                name: none(),
+                pass: 0,
+                projections: 0,
+                projection_passes: 0,
+                ty: none(),
+                start: 0,
+                end: 0
+            }
+        );
+        if param.name == name {
+            return true;
+        }
+    }
+    false
+}
+
 // The rows of `ctx`'s expression types that are the callee names of
 // `wrapping_add`, `wrapping_sub` and `wrapping_mul` calls of `ast`.
 fn intrinsic_callee_rows(
@@ -2431,6 +2461,12 @@ fn intrinsic_callee_rows(
     let wadd = ast.names.intern(in WRAPPING_ADD).id();
     let wsub = ast.names.intern(in WRAPPING_SUB).id();
     let wmul = ast.names.intern(in WRAPPING_MUL).id();
+    // A name the module binds (`let wrapping_add = |a, b| ..`, a parameter) is
+    // a local callee, which the Rust checker types: its row stays so that the
+    // optimizer does not fold the call as the intrinsic.
+    let bound_add = binds_name(in ast, wadd);
+    let bound_sub = binds_name(in ast, wsub);
+    let bound_mul = binds_name(in ast, wmul);
     for i in 0..ast.exprs.len() {
         let node = match ast.exprs.at(i) {
             Option::Some(n) => n,
@@ -2442,6 +2478,9 @@ fn intrinsic_callee_rows(
         let callee = expr_at(in ast, node.a);
         if callee.kind != AST_EXPR_NAME
             || (callee.a != wadd && callee.a != wsub && callee.a != wmul)
+            || (callee.a == wadd && bound_add)
+            || (callee.a == wsub && bound_sub)
+            || (callee.a == wmul && bound_mul)
         {
             continue;
         }
