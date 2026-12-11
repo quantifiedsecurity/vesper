@@ -3275,8 +3275,16 @@ fn checked_lowered(
     // Pact reports declaration failures first, whether or not the rest of the
     // module is one core typing can take (unused trait declarations are).
     let builtins = builtin_from != NO_BUILTINS;
-    if standalone && rejected_pact_declarations(in source, in a, builtins, inout d) {
-        return ChunkSeq::new[u8]();
+    if standalone {
+        let from = stage2_heap_mark();
+        if rejected_pact_declarations(in source, in a, builtins, inout d) {
+            return ChunkSeq::new[u8]();
+        }
+        // The check kept nothing: its input words, session and answers are
+        // garbage (a compiler package's holds hundreds of MiB).
+        if from != NO_HEAP_MARK {
+            stage2_heap_reset(from);
+        }
     }
     // Plain conformances are `impl` blocks of their types for core typing.
     if standalone && !builtins {
@@ -3781,6 +3789,7 @@ fn typed_first(
     resolving: bool,
     inout d: Diags
 ) -> FirstRun {
+    let from = stage2_heap_mark();
     let words = if plain {
         plain_conformance_input_words_of(in source, in a)
     } else {
@@ -3798,6 +3807,9 @@ fn typed_first(
         }
         return FirstRun::Finished(reason_text(in REASON_FRONTEND));
     }
+    // The words are all the input lowering leaves; the rest of what it
+    // allocated (of the order of 35 bytes per source byte) is garbage.
+    let words = compact_words(from, in words);
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut answers = ChunkSeq::new[u64]();
     let mut texts = ChunkSeq::new[u8]();
@@ -4007,6 +4019,24 @@ fn scout_words(
     }
     words.push(SCOUT_KEEP);
     words
+}
+
+// `words` with the heap above `from` (the mark taken before they were built)
+// freed: they are copied past the garbage, the heap reset, and the copy made
+// again, as `scouted_tries` does. A heap that does not move (`NO_HEAP_MARK`),
+// or one the copy would overlap, keeps the garbage.
+fn compact_words(from: u64, in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    if from == NO_HEAP_MARK {
+        return copy_words(in words);
+    }
+    let top = stage2_heap_mark();
+    let high = copy_words(in words);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    copy_words(in high)
 }
 
 fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
