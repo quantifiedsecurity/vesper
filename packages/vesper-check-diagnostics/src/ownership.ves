@@ -166,7 +166,7 @@ fn param_pass(in ck: Ck, f: u32, i: u64) -> u8 {
 
 // Whether the symbol `name` is the vtable stub of the trait method `method`
 // (`vtable$Trait$method`): a call on a boxed object resolves to it.
-fn names_vtable_method(inout ck: Ck, name: u32, method: u32) -> bool {
+fn names_vtable_method(in ck: Ck, name: u32, method: u32) -> bool {
     let mut full = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout full);
     let mut prefix = ChunkSeq::new[u8]();
@@ -191,6 +191,28 @@ fn names_vtable_method(inout ck: Ck, name: u32, method: u32) -> bool {
     true
 }
 
+// Whether function `f` is a method named `method` whose receiver is `receiver`.
+// It takes the checker `in`: Stage 2 frees what a function with no `inout`
+// parameter allocates when it returns, so the signature record read here does
+// not pile up over a scan of every function (this ran per method call).
+fn takes_receiver(in ck: Ck, f: u32, method: u32, receiver: u32) -> bool {
+    let sig = ck.fsig(f);
+    names_method(in ck, sig.name, method)
+        && sig.param_count != 0
+        && ck.param(widen_u64(sig.param_start)).ty == receiver
+}
+
+// Whether function `f` is a callee candidate of `method`: one taking the
+// receiver when some method does (`typed`), otherwise any method of that name
+// or the vtable stub of one.
+fn method_candidate(in ck: Ck, f: u32, method: u32, receiver: u32, typed: bool) -> bool {
+    if typed {
+        return takes_receiver(in ck, f, method, receiver);
+    }
+    let sig = ck.fsig(f);
+    names_method(in ck, sig.name, method) || names_vtable_method(in ck, sig.name, method)
+}
+
 // The pass of parameter `i` of every method named `method`: Sink when one
 // takes it by value or none is known, Inout when one lends it `inout`.
 //
@@ -198,15 +220,11 @@ fn names_vtable_method(inout ck: Ck, name: u32, method: u32) -> bool {
 // that name has it (a same-named method of another type, such as
 // `Enc::op(inout self)` beside `Program::op(in self)`, is not the callee);
 // otherwise over every method of that name.
-fn method_pass_on(inout ck: Ck, method: u32, i: u64, receiver: u32) -> u8 {
+fn method_pass_on(in ck: Ck, method: u32, i: u64, receiver: u32) -> u8 {
     let mut typed = false;
     if receiver != NONE32 {
         for f in 0..ck.fns.len() {
-            let sig = ck.fsig(wrapping_u32(f));
-            if names_method(inout ck, sig.name, method)
-                && sig.param_count != 0
-                && ck.param(widen_u64(sig.param_start)).ty == receiver
-            {
+            if takes_receiver(in ck, wrapping_u32(f), method, receiver) {
                 typed = true;
             }
         }
@@ -214,17 +232,7 @@ fn method_pass_on(inout ck: Ck, method: u32, i: u64, receiver: u32) -> u8 {
     let mut found = false;
     let mut pass = P_IN;
     for f in 0..ck.fns.len() {
-        let sig = ck.fsig(wrapping_u32(f));
-        if typed {
-            if !names_method(inout ck, sig.name, method)
-                || sig.param_count == 0
-                || ck.param(widen_u64(sig.param_start)).ty != receiver
-            {
-                continue;
-            }
-        } else if !names_method(inout ck, sig.name, method)
-            && !names_vtable_method(inout ck, sig.name, method)
-        {
+        if !method_candidate(in ck, wrapping_u32(f), method, receiver, typed) {
             continue;
         }
         found = true;
@@ -279,7 +287,7 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
         return P_IN;
     }
     if callee.kind == E_FIELD {
-        return method_pass_on(inout ck, callee.y, wrapping_add(i, 1), ex_type(in ck, callee.x));
+        return method_pass_on(in ck, callee.y, wrapping_add(i, 1), ex_type(in ck, callee.x));
     }
     if callee.kind == E_NAME {
         let mut f = fn_index(in ck, callee.x);
@@ -405,7 +413,7 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                     }
                     let ty = ex_type(in ck, at);
                     return shared_builtin_read(inout ck, ty, p.y, ck.ex(c))
-                        || method_pass_on(inout ck, p.y, 0, ty) == P_IN;
+                        || method_pass_on(in ck, p.y, 0, ty) == P_IN;
                 }
                 let field_ty = ex_type(in ck, parent);
                 if field_ty == NONE32 {
@@ -1137,13 +1145,14 @@ fn names_outside_views(
     i: u64
 ) -> bool {
     for k in 0..ck.exs.len() {
-        if ck.ex_kind(wrapping_u32(k)) != E_NAME {
+        if ck.ex_kind(wrapping_u32(k)) != E_NAME
+            || ck.ex_x(wrapping_u32(k)) != root
+            || ck.ex_start(wrapping_u32(k)) < start
+            || ck.ex_end(wrapping_u32(k)) > end
+        {
             continue;
         }
         let name = ck.ex(wrapping_u32(k));
-        if name.kind != E_NAME || name.x != root || name.start < start || name.end > end {
-            continue;
-        }
         let mut covered = false;
         for j in 0..widen_u64(call.n) {
             if j == i {
@@ -1185,14 +1194,14 @@ fn receiver_pass(inout ck: Ck, e: u32, ex: Ex, callee: Ex) -> u8 {
     } else if answered_diagnostic(in ck, ex.start, ex.end) {
         P_IN
     } else {
-        method_pass_on(inout ck, callee.y, 0, ex_type(in ck, callee.x))
+        method_pass_on(in ck, callee.y, 0, ex_type(in ck, callee.x))
     };
     let ty = ex_type(in ck, callee.x);
     if ck.shared_view_args.try_get(widen_u64(e)).unwrap_or(false)
         || shared_builtin_read(inout ck, ty, callee.y, ex)
     {
         pass = P_IN;
-    } else if pass == P_SINK && builtin_receiver(inout ck, ty) {
+    } else if pass == P_SINK && builtin_receiver(in ck, ty) {
         // Conservatively count other builtin loans as writes.
         pass = P_INOUT;
     }
