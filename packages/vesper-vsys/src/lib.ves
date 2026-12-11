@@ -1233,6 +1233,22 @@ const CODE_CFG_KEY: u32 = 621;
 const CODE_CFG_DUPLICATE: u32 = 622;
 const CODE_LINK_ATTRIBUTE: u32 = 623;
 const CODE_DUPLICATE_DECLARATION: u32 = 624;
+// A `nocapture`/`retain` parameter names no callback type.
+const CODE_NOT_A_CALLBACK: u32 = 625;
+// A callback type's call takes a function parameter.
+const CODE_CALLBACK_TAKES_FUNCTION: u32 = 626;
+// A handle parameter with no mode.
+const CODE_HANDLE_NEEDS_MODE: u32 = 627;
+// More float arguments than RISC-V LP64D passes in registers.
+const CODE_LP64D_FLOAT_ARGUMENTS: u32 = 628;
+const LINEARITY_CALLBACK: u8 = 3;
+const KIND_VALUE: u8 = 1;
+const KIND_FUNCTION: u8 = 8;
+const TAG_FLOAT: u8 = 3;
+const TAG_HANDLE: u8 = 8;
+// The float registers `fa0`-`fa7` of RISC-V LP64D.
+const LP64D_FLOAT_ARGUMENT_REGISTERS: u64 = 8;
+const ABI_LP64D: Str = "lp64d";
 const ACCESS_OUT: u8 = 3;
 const COMMA: u8 = 44;
 const RPAREN: u8 = 41;
@@ -2235,13 +2251,14 @@ pub fn parse_library(
             Option::Some(v) => v,
             Option::None => continue,
         };
+        let mut float_arguments: u64 = 0;
         for param_pos in 0..func.param_count {
             let param_index = wrapping_add(func.param_start, param_pos);
             let mut param = match pars.try_get(param_index) {
                 Option::Some(v) => v,
                 Option::None => continue,
             };
-            if param.kind == 1 {
+            if param.kind == KIND_VALUE {
                 param
                     .val_ty = resolve_val_ty(
                         in param.val_ty,
@@ -2249,6 +2266,34 @@ pub fn parse_library(
                         in externs.as_slice(),
                         in parser.arena.as_slice()
                     );
+                if param.val_ty.tag == TAG_HANDLE {
+                    return fail_vsys(err_unsupported(), 0, 0, CODE_HANDLE_NEEDS_MODE);
+                }
+                if param.val_ty.tag == TAG_FLOAT {
+                    float_arguments = wrapping_add(float_arguments, 1);
+                }
+            } else if param.kind == KIND_FUNCTION {
+                // `nocapture f: T` and `retain f: T` take a function: `T`
+                // must be a declared callback type, and a callback type's
+                // own call cannot take one.
+                let is_callback = match find_extern(
+                    in externs.as_slice(),
+                    in parser.arena.as_slice(),
+                    param.pointee_start,
+                    param.pointee_end
+                ) {
+                    Option::Some(at) => match externs.try_get(at) {
+                        Option::Some(t) => t.linearity == LINEARITY_CALLBACK,
+                        Option::None => false,
+                    },
+                    Option::None => false,
+                };
+                if !is_callback {
+                    return fail_vsys(err_unsupported(), 0, 0, CODE_NOT_A_CALLBACK);
+                }
+                if func.indirect {
+                    return fail_vsys(err_unsupported(), 0, 0, CODE_CALLBACK_TAKES_FUNCTION);
+                }
             } else if param.kind == 2 && param.is_struct {
                 match find_wire(
                     in wires.as_slice(),
@@ -2297,6 +2342,13 @@ pub fn parse_library(
                 }
             }
             pars.try_set(param_index, param);
+        }
+        // LP64D spills a ninth float argument into an integer register,
+        // where the native backend puts it on the stack: refuse it.
+        if eq_bytes(in expected_abi.as_bytes(), in ABI_LP64D.as_bytes())
+            && float_arguments > LP64D_FLOAT_ARGUMENT_REGISTERS
+        {
+            return fail_vsys(err_unsupported(), 0, 0, CODE_LP64D_FLOAT_ARGUMENTS);
         }
         if func.result.tag == 9 || func.result.tag == 10 {
             match find_extern(
