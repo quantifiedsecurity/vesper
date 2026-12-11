@@ -9,6 +9,8 @@
 //!
 //! `ANVIL_GRAPH_SPEED=1` runs the ABBA timing of the ignored test.
 
+#[path = "common/frozen_rust.rs"]
+mod frozen_rust;
 #[path = "common/anvil_graph_words.rs"]
 mod words;
 
@@ -202,7 +204,7 @@ fn corpus() -> &'static [Source] {
             let Ok(text) = std::fs::read_to_string(&f) else {
                 continue;
             };
-            if text.len() > MAX_SOURCE_BYTES {
+            if text.len() > MAX_SOURCE_BYTES || frozen_rust::frozen_rust_gap(&text) {
                 continue;
             }
             let label = f

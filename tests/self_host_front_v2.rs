@@ -12,6 +12,9 @@
 //! token and source-size limits) and a fuzzed corpus of edited repository
 //! sources and token soup from a fixed seed. `parse_tables_with_limits` is
 //! compared with `parse_with_limits` under explicit limits.
+#[path = "common/frozen_rust.rs"]
+mod frozen_rust;
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use vesper::{check, native, packages};
@@ -359,6 +362,11 @@ fn repository_sources() -> Vec<PathBuf> {
     }
     let mut out = vec![];
     walk(&root(), &mut out);
+    // The frozen Rust parser reads neither the generator forms nor the value
+    // enum members as Vesper's does (common/frozen_rust.rs).
+    out.retain(|path| {
+        !std::fs::read_to_string(path).is_ok_and(|text| frozen_rust::frozen_rust_gap(&text))
+    });
     out.sort();
     out
 }

@@ -21,6 +21,8 @@ use vesper_syntax::parser;
 
 #[path = "common/ast_words.rs"]
 mod ast_words;
+#[path = "common/frozen_rust.rs"]
+mod frozen_rust;
 
 #[path = "common/parse_words.rs"]
 mod parse_words;
@@ -1037,6 +1039,9 @@ fn repository_sources_match_the_rust_ast() {
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };
+        if frozen_rust::frozen_rust_gap(&source) {
+            continue;
+        }
         if let Some(d) = compare(&source) {
             failures.push(format!(
                 "{}: {d}",
@@ -2520,6 +2525,9 @@ fn template_scopes_match_the_rust_ast_on_repository_sources() {
         let Ok(source) = std::fs::read_to_string(&path) else {
             continue;
         };
+        if frozen_rust::frozen_rust_gap(&source) {
+            continue;
+        }
         if let Some(d) = compare_template(&source) {
             failures.push(format!("{}: {}", path.display(), &d[..d.len().min(3000)]));
             if failures.len() >= 5 {

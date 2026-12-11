@@ -13,6 +13,8 @@
 
 #[path = "common/flip_gate.rs"]
 mod flip_gate;
+#[path = "common/frozen_rust.rs"]
+mod frozen_rust;
 #[path = "common/doctest_generate_words.rs"]
 mod words;
 
@@ -221,7 +223,7 @@ fn corpus() -> &'static [Snippet] {
             let Ok(text) = std::fs::read_to_string(f) else {
                 continue;
             };
-            if text.len() > MAX_SOURCE_BYTES {
+            if text.len() > MAX_SOURCE_BYTES || frozen_rust::frozen_rust_gap(&text) {
                 continue;
             }
             let label = f

@@ -25,6 +25,8 @@ use vesper::{dyn_fn, dyn_trait, native};
 
 #[path = "common/check_harness.rs"]
 mod check_harness;
+#[path = "common/frozen_rust.rs"]
+mod frozen_rust;
 use check_harness::*;
 
 const PACKAGE: &str = "packages/vesper-check-dyn";
@@ -863,6 +865,11 @@ fn repository_sources() -> Vec<PathBuf> {
     }
     let mut out = vec![];
     walk(&root(), &mut out);
+    // The Rust checker reads neither the generator forms nor the value enum
+    // members as Vesper's does (common/frozen_rust.rs).
+    out.retain(|path| {
+        !std::fs::read_to_string(path).is_ok_and(|text| frozen_rust::frozen_rust_gap(&text))
+    });
     out.sort();
     out
 }
