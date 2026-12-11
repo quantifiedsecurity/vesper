@@ -71,7 +71,11 @@ fn compare(source: &str, limits: Limits, handed: &mut usize) -> Option<String> {
         }
         Some(raw) => raw,
     };
-    if port == seed || (seed.starts_with("Err(Syntax") && has_macro_definition(source)) {
+    let seed_refused = seed.starts_with("Err(Syntax");
+    if port == seed
+        || (seed_refused && has_macro_definition(source))
+        || (seed_refused && has_generator_function(source))
+    {
         return None;
     }
     let cut = |s: &str| s.chars().take(300).collect::<String>();
@@ -112,6 +116,22 @@ fn has_macro_definition(source: &str) -> bool {
     words.any(|t| {
         let found = previous_is_macro && t.kind == K::Lower;
         previous_is_macro = &source[t.span.clone()] == "macro";
+        found
+    })
+}
+
+/// A `gen fn` item. The seed's parser predates the generator forms the port
+/// reads: `linear gen fn`, an `inout` generator parameter and `yield from
+/// inout`. It refuses them (`Syntax`) where the port formats them or, after a
+/// fuzzed edit, refuses them at another offset.
+fn has_generator_function(source: &str) -> bool {
+    let (tokens, _) = vesper_syntax::lexer::lex(source);
+    let mut words = tokens.iter().filter(|t| !t.kind.trivia());
+    let mut previous_is_gen = false;
+    words.any(|t| {
+        let text = &source[t.span.clone()];
+        let found = previous_is_gen && text == "fn";
+        previous_is_gen = text == "gen";
         found
     })
 }
