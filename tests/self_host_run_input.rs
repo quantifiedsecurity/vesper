@@ -363,3 +363,25 @@ fn differential() {
     assert!(diffs.is_empty(), "{} differences", diffs.len());
     assert!(programs_ran > 0, "no program ran in Vesper");
 }
+
+/// A struct update's `$struct_base` marker is not a field: the lowering
+/// declines such a program rather than build a value without the base's
+/// fields (Rust lowers the module its checker rewrote).
+const STRUCT_UPDATE_PROGRAMS: &[&str] = &[
+    "copy struct Pair[T: copy] { first: T, second: T }\n\
+     fn main() -> u64 { let p = Pair { first: 1u64, second: 2u64 }; let v = Pair { first: 5u64, ..p }; v.first +% v.second }\n",
+    "copy struct Cell[T: copy] { value: T }\n\
+     fn main() -> u64 { let v = Cell { value: 1 +% 2, ..{ Cell { value: 42u8 } } }; widen_u64(v.value) }\n",
+];
+
+#[test]
+fn run_input_declines_struct_updates() {
+    on_compiler_stack(|| {
+        for source in STRUCT_UPDATE_PROGRAMS {
+            assert!(
+                matches!(vesper_answer(source, DEFAULT_FUEL), Answer::Declined(_)),
+                "a struct update must decline in the run lowering: {source}"
+            );
+        }
+    });
+}

@@ -641,6 +641,20 @@ pub struct Ck {
     // Rust rewrites the module to a destructuring `let` and a plain
     // construction, and checks that again.
     struct_updates: ChunkSeq[u64],
+    // Rust's speculative typing of a struct update's base, kept across the
+    // runs of a function: pairs of the base expression and the type it
+    // fixed (`UPDATE_REJECTED` when the probe was dropped).
+    update_hints: ChunkSeq[u64],
+    // A probe was recorded, so the function is typed again with its hint.
+    update_stale: bool,
+    // Whether the expression being typed is in a function body run, which
+    // can be repeated.
+    rerunnable: bool,
+    // How many probes are open (Rust's shared budget of nested probes).
+    update_depth: u64,
+    // Probes left in the shared budget of the outermost probe being typed
+    // (`Checker::struct_update_probes`): none is returned on the way out.
+    update_budget: u64,
     // `inout` arguments of the calls being checked whose loans are open: a
     // `return` (the rewrite of `?`) inside a later argument crosses one (E0402).
     inout_loans: u64,
@@ -867,6 +881,11 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         option_tries: ChunkSeq::new[u64](),
         clause_returns: ChunkSeq::new[u64](),
         struct_updates: ChunkSeq::new[u64](),
+        update_hints: ChunkSeq::new[u64](),
+        update_stale: false,
+        rerunnable: false,
+        update_depth: 0,
+        update_budget: 0,
         inout_loans: 0,
         loop_floor: 0,
         floor_kind: FLOOR_CLOSURE,
@@ -2960,6 +2979,83 @@ fn bind_arguments(
     }
 }
 
+// `STRUCT_UPDATE_PROBE_LIMIT`: Rust's budget of speculative typings for one
+// outermost update, shared by every probe nested in it.
+const STRUCT_UPDATE_PROBE_LIMIT: u64 = 64;
+// A record of `Ck.update_hints`: the base expression, then what its probe found.
+const UPDATE_HINT_WIDTH: u64 = 2;
+const UPDATE_HINT_TYPE: u64 = 1;
+// No probe of the base has run yet.
+const UPDATE_UNKNOWN: u64 = 18446744073709551615;
+// The probe found nothing (or a diagnostic): the base fixes no generic.
+const UPDATE_REJECTED: u64 = 4294967295;
+
+// What the probe of the update whose base is the expression `base` found: a
+// type id, `UPDATE_REJECTED`, or `UPDATE_UNKNOWN`.
+fn update_hint(in ck: Ck, base: u32) -> u64 {
+    let mut i: u64 = 0;
+    while i < ck.update_hints.len() {
+        if u64_at(in ck.update_hints, i) == widen_u64(base) {
+            return u64_at(in ck.update_hints, wrapping_add(i, UPDATE_HINT_TYPE));
+        }
+        i = wrapping_add(i, UPDATE_HINT_WIDTH);
+    }
+    UPDATE_UNKNOWN
+}
+
+// Rust's speculative typing of a struct update's base (`Checker::construct`):
+// the base first, under the type the update expects, then each replacement
+// under the arguments the base's type gives. The type of the base, or the
+// hole when either raises a diagnostic. Its effects are left to the run it is
+// in, which is dropped.
+fn probe_update(
+    inout ck: Ck,
+    base: u32,
+    in fields: ChunkSeq[u32],
+    in values: ChunkSeq[u32],
+    count: u64,
+    adt: Adt,
+    variant: Variant,
+    in generics: ChunkSeq[u32],
+    in vars: Vars,
+    expected: u32
+) -> u32 {
+    let hole = ck.ctx.types.infer;
+    ck.update_depth = wrapping_add(ck.update_depth, 1);
+    let rows_before = ck.r#out.len();
+    let base_ty = expr_expected(inout ck, base, expected);
+    let mut found = base_ty;
+    if ck.skip || ck.update_budget == 0 || ck.r#out.len() != rows_before {
+        found = hole;
+    } else if is_named(in ck, base_ty, adt.name) {
+        let mut seeded = vars_new();
+        for i in 0..generics.len() {
+            let name = u32_at(in generics, i);
+            let bound = vars.get(name);
+            if bound != NONE32 && bound != hole {
+                seeded.set(name, bound);
+            }
+        }
+        bind_arguments(inout ck, base_ty, adt, in generics, inout seeded, false);
+        let context_vars = with_infer(in ck, in seeded, in generics);
+        for i in 0..count {
+            let field_index = ck.ctx.world.find_field(variant, u32_at(in fields, i));
+            if field_index == NONE32 {
+                continue;
+            }
+            let field = ck.ctx.world.field(w(field_index));
+            let target = substitute(inout ck.ctx.types, field.ty, in context_vars);
+            expr_expected(inout ck, u32_at(in values, i), target);
+            if ck.skip || ck.update_budget == 0 || ck.r#out.len() != rows_before {
+                found = hole;
+                break;
+            }
+        }
+    }
+    ck.update_depth = wrapping_sub(ck.update_depth, 1);
+    found
+}
+
 // `Checker::construct`.
 fn construct(
     inout ck: Ck,
@@ -3023,15 +3119,71 @@ fn construct(
             // Rust types the base speculatively in a copy of the checker, then
             // each replacement under the arguments that gives, to learn what
             // the base fixes; a diagnostic in either drops the base's type.
-            // Here the base's type is its static one (a call of a function
-            // that is not generic), and the replacements below are the
-            // check: any diagnostic they raise declines the function.
-            peeked = receiver_type(inout ck, base);
-            if ck.skip || peeked == hole {
-                ck.skip = true;
-                return hole;
+            // The probe runs here once, in a run of the function that is
+            // dropped (`update_stale`); the run after it reads its result.
+            // Only an update outside every probe keeps what it found: one in
+            // a probe is typed again in the real run, with a budget of its own.
+            let outermost = ck.update_depth == 0;
+            let hint = if outermost {
+                update_hint(in ck, base)
+            } else {
+                UPDATE_UNKNOWN
+            };
+            if hint != UPDATE_UNKNOWN {
+                peeked = if hint == UPDATE_REJECTED {
+                    hole
+                } else {
+                    n32(hint)
+                };
+            } else if ck.rerunnable {
+                let budget = if outermost {
+                    STRUCT_UPDATE_PROBE_LIMIT
+                } else {
+                    ck.update_budget
+                };
+                // With the budget spent Rust does not probe: the base keeps
+                // the hole.
+                if budget != 0 {
+                    ck.update_budget = wrapping_sub(budget, 1);
+                    peeked = probe_update(
+                        inout ck,
+                        base,
+                        in fields,
+                        in values,
+                        count,
+                        adt,
+                        variant,
+                        in generics,
+                        in vars,
+                        expected
+                    );
+                    if ck.skip {
+                        return hole;
+                    }
+                    if outermost {
+                        ck.update_hints.push(widen_u64(base));
+                        ck.update_hints.push(
+                            if peeked == hole {
+                                UPDATE_REJECTED
+                            } else {
+                                widen_u64(peeked)
+                            }
+                        );
+                        ck.update_stale = true;
+                    }
+                }
+            } else {
+                // Not in a body run (nothing to type again). Here the base's
+                // type is its static one (a call of a function that is not
+                // generic), and the replacements below are the check: any
+                // diagnostic they raise declines the function.
+                peeked = receiver_type(inout ck, base);
+                if ck.skip || peeked == hole {
+                    ck.skip = true;
+                    return hole;
+                }
+                probed = true;
             }
-            probed = true;
         }
         bind_arguments(inout ck, peeked, adt, in generics, inout vars, false);
     }
@@ -8560,6 +8712,28 @@ fn run_body(
     in hints: ChunkSeq[u32],
     probe: bool
 ) {
+    let prior = ck.rerunnable;
+    ck.rerunnable = true;
+    // What a probe found holds for the bindings' types it ran with: a run
+    // with other literal hints probes again.
+    ck.update_hints.truncate(0);
+    run_body_once(inout ck, sig_index, body, first, body_mark, in hints, probe);
+    ck.rerunnable = prior;
+}
+
+fn run_body_once(
+    inout ck: Ck,
+    sig_index: u32,
+    body: u32,
+    first: u32,
+    body_mark: u64,
+    in hints: ChunkSeq[u32],
+    probe: bool
+) {
+    // What this run records of the module: a run typed again records it again.
+    let tries_mark = ck.option_tries.len();
+    let updates_mark = ck.struct_updates.len();
+    ck.update_stale = false;
     ck.skip = sig_index == NONE32;
     ck.inout_loans = 0;
     begin_run(inout ck.facts, body);
@@ -8638,8 +8812,14 @@ fn run_body(
     if ordered {
         ck.inline_failures = true;
     }
-    if stale || ordered {
-        run_body(inout ck, sig_index, body, first, body_mark, in hints, probe);
+    // A struct update probed its base: the run is dropped, the next reads
+    // what the probe found.
+    let probed = ck.update_stale;
+    ck.update_stale = false;
+    if stale || ordered || probed {
+        ck.option_tries.truncate(tries_mark);
+        ck.struct_updates.truncate(updates_mark);
+        run_body_once(inout ck, sig_index, body, first, body_mark, in hints, probe);
     }
 }
 

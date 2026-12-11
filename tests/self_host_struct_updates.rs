@@ -283,6 +283,26 @@ fn main() -> u64 {
     c.first +% c.second
 }";
 
+const PROBE_REJECTED: &str = "copy struct Cell[T: copy] { first: T, second: T }
+fn make[T: copy](x: T) -> Cell[T] { Cell { first: x, second: x } }
+fn main() -> u64 {
+    let c = Cell { first: 5u16, ..make(1u64) };
+    widen_u64(c.first)
+}";
+
+const BLOCK_BASE: &str = "copy struct Cell[T: copy] { first: T, second: T }
+fn main() -> u64 {
+    let c = Cell { first: 7, ..{ let inner = Cell { first: 1u8, second: 2u8 }; inner } };
+    widen_u64(c.first) +% widen_u64(c.second)
+}";
+
+const NESTED_PROBES: &str = "copy struct Cell[T: copy] { first: T, second: T }
+fn make[T: copy](x: T) -> Cell[T] { Cell { first: x, second: x } }
+fn main() -> u64 {
+    let c = Cell { first: 4u64, ..Cell { second: 9, ..make(3u64) } };
+    c.first +% c.second
+}";
+
 const WRONG_BASE_TYPE: &str = "copy struct Cell { value: u64 }
 copy struct Other { value: u64 }
 fn main() -> u64 {
@@ -304,11 +324,14 @@ const CASES: &[(&str, &str, bool)] = &[
     ("plain_linear", PLAIN_LINEAR, false),
     ("in_methods", IN_METHODS, true),
     ("base_field_of_call", BASE_FIELD_OF_CALL, true),
-    ("generic_call_base", GENERIC_CALL_BASE, false),
+    ("generic_call_base", GENERIC_CALL_BASE, true),
+    ("probe_rejected", PROBE_REJECTED, true),
+    ("block_base", BLOCK_BASE, true),
+    ("nested_probes", NESTED_PROBES, true),
     ("wrong_base_type", WRONG_BASE_TYPE, true),
     ("partial_base_field_use", PARTIAL_BASE_FIELD_USE, true),
     ("ordered", ORDERED, true),
-    ("arbitrary_bases", ARBITRARY_BASES, false),
+    ("arbitrary_bases", ARBITRARY_BASES, true),
     ("linear", LINEAR, true),
     ("linear_base_reused", LINEAR_BASE_REUSED, true),
     ("linear_result_dropped", LINEAR_RESULT_DROPPED, true),
@@ -350,3 +373,69 @@ fn struct_updates_match_rust() {
     assert!(differ.is_empty(), "differ:\n{}", differ.join("\n"));
     assert!(declined.is_empty(), "declined:\n{}", declined.join("\n"));
 }
+
+/// Rust's probes share one budget per outermost update and never return it:
+/// many sibling or nested updates inside a base exhaust it and the outer
+/// update loses the type its base would have given. A probe's result is also
+/// not kept across a rerun that types the bindings differently.
+#[test]
+fn struct_update_probe_budget_and_reruns_match_rust() {
+    const HEADER: &str = "copy struct Cell[T: copy] { first: T, second: T }
+fn make[T: copy](x: T) -> Cell[T] { Cell { first: x, second: x } }
+";
+    // Sibling updates in one base block: each needs its own probe.
+    let mut siblings = String::from(HEADER);
+    siblings.push_str("fn main() -> u64 {\n    let c = Cell { first: 1 +% 2, ..{\n");
+    for n in 0..PROBE_SIBLINGS {
+        siblings.push_str(&format!(
+            "        let s{n} = Cell {{ first: 1u8, ..make(2u8) }};\n"
+        ));
+    }
+    siblings.push_str("        make(1u8)\n    } };\n    widen_u64(c.first)\n}\n");
+    // Nested updates deep enough that the probes of one outermost update
+    // alone spend the budget.
+    let mut nested = String::from(HEADER);
+    nested.push_str("fn main() -> u64 {\n    let c = ");
+    for _ in 0..PROBE_NESTING {
+        nested.push_str("Cell { first: 1 +% 2, ..");
+    }
+    nested.push_str("make(1u8)");
+    nested.push_str(&" }".repeat(PROBE_NESTING));
+    nested.push_str(";\n    widen_u64(c.first)\n}\n");
+    // A literal binding later fixed to `u8`: the rerun that annotates it
+    // probes the base again.
+    let mut literal = String::from(HEADER);
+    literal.push_str(
+        "fn main() -> u64 {
+    let x = 1;
+    let c = Cell { first: 2, ..make(x) };
+    let y: u8 = x;
+    widen_u64(c.first) +% widen_u64(y)
+}
+",
+    );
+    let mut differ = vec![];
+    let mut declined = vec![];
+    // Rust's rows for `siblings` are its E0200 mismatch, whose message the
+    // chain declines; it must not answer them as clean.
+    for (name, source, must_answer) in [
+        ("siblings", siblings, false),
+        ("nested", nested, true),
+        ("literal_rerun", literal, true),
+    ] {
+        let (want, rows) = rust(&source);
+        match vesper(&source) {
+            Ok(got) if got == want => println!("match    {name} ({rows} rows)"),
+            Ok(_) => differ.push(format!("{name}: the rows differ from Rust's {rows}")),
+            Err(reason) if must_answer => declined.push(format!("{name}: {reason}")),
+            Err(reason) => println!("declined {name}: {reason} (rust {rows} rows)"),
+        }
+    }
+    assert!(differ.is_empty(), "differ:\n{}", differ.join("\n"));
+    assert!(declined.is_empty(), "declined:\n{}", declined.join("\n"));
+}
+
+/// Sibling updates in the base: past Rust's budget of 64 probes.
+const PROBE_SIBLINGS: usize = 70;
+/// Nested updates: the probes of each level type the levels below twice.
+const PROBE_NESTING: usize = 9;
