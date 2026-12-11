@@ -5,9 +5,9 @@
 //
 // Every test is reported on the `evaluator` engine and without a fallback
 // reason: the Rust-free vesper has no JIT (Matt, 2026-12-08), which the
-// differential masks. What this engine does not run yet is a decline: a
-// package or directory target, `@case` rows, expect-error, property,
-// SimPulse and budget-gate tests, `--mutate`, `--doc`, `--engines all`,
+// differential masks (`--engines all` runs the evaluator alone). What this
+// engine does not run yet is a decline: `@case` rows, expect-error, property,
+// SimPulse and budget-gate tests, `--mutate`, `--doc`,
 // `--link-search`, a source sugar expands or that is not UTF-8, a module
 // the Vesper checker or the evaluator does not answer.
 //
@@ -27,12 +27,17 @@ use self::evaluate::{
 };
 use self::options::{Options, parse_options};
 use self::report::{
-    Case, FileReport, all_passed, error_json, report_json, report_text, total_cases, total_failed,
-    total_file_errors
+    Case, FileReport, all_passed, error_json, keep_report, kept_cases, kept_errors, kept_failed,
+    kept_json, kept_passed, kept_text, new_tally, report_json, report_text, total_cases,
+    total_failed, total_file_errors
 };
-use self::source::{Probe, Source, manifest_name, probe, probe_dir, read_source};
+use self::source::{
+    Probe, Source, manifest_name, probe, probe_dir, read_source, source_display, source_path,
+    walk_sources
+};
 use self::tests::{Discovery, ROW_WORDS, discover_unit};
 use @vesper-std/fs::{is_dir_path};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver-front::assemble::assembled_words_from;
 use @vesper/driver-front::load::{GraphRead, read_graph};
 use @vesper/driver-front::host::{
@@ -563,6 +568,102 @@ fn display_in(in root: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
     shown
 }
 
+// The most the kept report text and the kept JSON of a directory run hold,
+// each: their storage is reserved before the first file runs, so giving a
+// file's heap back never takes it.
+const KEPT_REPORT_BYTES: u64 = 33554432;
+
+// The sources under a directory no package owns, each run as the standalone
+// file it is (`collect_files`, src/test_runner.rs). A file's heap is given
+// back once its report is kept, so the whole directory runs in the memory
+// of its largest file.
+fn run_directory(in o: Options) -> Run eff [Ffi[StdFs]] {
+    let start = o.path.as_slice();
+    let found = walk_sources(in start);
+    if found.declined {
+        return declined_run();
+    }
+    let mut packed: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](KEPT_REPORT_BYTES);
+    let mut json: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](KEPT_REPORT_BYTES);
+    let mut tally = new_tally();
+    let mut discovered: u64 = 0;
+    for k in 0..found.ends.len() {
+        let mark = stage2_heap_mark();
+        let full = source_path(in start, in found, k);
+        let display = source_display(in found, k);
+        let text = match read_source(in full.as_slice()) {
+            Source::SourceText(t) => t,
+            Source::SourceFailed(_) => return declined_run(),
+            Source::SourceNotUtf8 => return declined_run(),
+        };
+        match file_step(
+            in o,
+            in display.as_slice(),
+            in text.as_str(),
+            false,
+            in host_session_new(),
+            in "".as_bytes()
+        ) {
+            FileStep::StepDeclined => return declined_run(),
+            FileStep::StepSkipped(n) => discovered = wrapping_add(discovered, n),
+            FileStep::StepReported(report, n) => {
+                discovered = wrapping_add(discovered, n);
+                if !keep_report(
+                    inout tally,
+                    inout packed,
+                    inout json,
+                    in report,
+                    KEPT_REPORT_BYTES
+                ) {
+                    return declined_run();
+                }
+            },
+        };
+        if mark != 0 {
+            stage2_heap_reset(mark);
+        }
+    }
+    conclude_kept(in o, in tally, in packed.as_slice(), in json.as_slice(), discovered)
+}
+
+// `conclude` over the kept reports of a directory run.
+fn conclude_kept(
+    in o: Options,
+    in tally: ChunkSeq[u64],
+    in packed: Slice[u8],
+    in json: Slice[u8],
+    discovered: u64
+) -> Run {
+    let passed = kept_passed(in tally);
+    if passed {
+        if discovered == 0 {
+            let mut message = text_of(in "no Vesper unit tests found in ");
+            message.extend(in o.path.as_slice());
+            return failed_run(in o, in message.as_slice());
+        }
+        if o.has_filter && kept_cases(in tally) == 0 {
+            let mut message = text_of(in "no Vesper unit tests matched filter '");
+            message.extend(in o.filter.as_slice());
+            message.push(39);
+            return failed_run(in o, in message.as_slice());
+        }
+    }
+    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.json {
+        stdout.extend(in kept_json(in tally, in json).as_slice());
+    } else {
+        stdout.extend(in kept_text(in tally, in packed).as_slice());
+    }
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !passed {
+        push_decimal(inout error, kept_failed(in tally));
+        error.extend(in " test(s) failed (".as_bytes());
+        push_decimal(inout error, kept_errors(in tally));
+        error.extend(in " file error(s))".as_bytes());
+    }
+    Run { declined: false, stdout: stdout, error: error }
+}
+
 // `vesper test` over the packed arguments `@vesper/cli-engine-commands`
 // validated.
 pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
@@ -576,7 +677,7 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
         return match probe_dir(in o.path.as_slice()) {
             Probe::ProbeFailed(message) => failed_run(in o, in message.as_slice()),
             Probe::ProbePackaged(root) => run_package(in o, in root.as_slice(), true),
-            Probe::ProbeStandalone => declined_run(),
+            Probe::ProbeStandalone => run_directory(in o),
         };
     }
     match probe(in o.path.as_slice()) {

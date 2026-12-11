@@ -3,9 +3,10 @@
 
 use @vesper/loom-calculus::loader::{parse_manifest};
 use @vesper-std/fs::{
-    IoError, canonicalize_path, error_text, is_dir_path, is_file_path, kind_file, metadata_path,
-    read_path_limit
+    IoError, canonicalize_path, error_text, is_dir_path, is_file_path, kind_dir, kind_file,
+    metadata_path, read_path_limit
 };
+use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 
 // `MAX_SOURCE_BYTES` and `SourceLimits::default().max_ancestors`.
 const MAX_SOURCE_BYTES: u64 = 524288;
@@ -13,6 +14,13 @@ const MAX_ANCESTORS: u64 = 256;
 const SLASH: u8 = 47;
 const MANIFEST: Str = "Loom.toml";
 const SOURCE_DIR: Str = "src";
+const SOURCE_SUFFIX: Str = ".ves";
+const SKIPPED_TARGET: Str = "target";
+const SKIPPED_BAZEL_PREFIX: Str = "bazel-";
+// `SourceLimits::default()` (src/tooling/doc/sources.rs).
+const MAX_SOURCE_FILES: u64 = 1024;
+const MAX_SOURCE_ENTRIES: u64 = 65536;
+const MAX_SOURCE_DEPTH: u64 = 64;
 const PARENT_DIR: Str = "..";
 
 // What `PackageTarget::discover` makes of a file target.
@@ -322,4 +330,249 @@ pub fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
         Option::Some(text) => Source::SourceText(text),
         Option::None => Source::SourceNotUtf8,
     }
+}
+
+// The `.ves` sources `discover` finds under a directory no manifest owns
+// (src/tooling/doc/sources.rs): paths relative to it, in Rust's order.
+pub struct Sources {
+    // The walk is Rust's: no sources, a limit, a manifest above or an
+    // unreadable entry.
+    pub declined: bool,
+    pub bytes: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64]
+}
+
+fn no_sources() -> Sources {
+    Sources { declined: true, bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
+}
+
+// Whether a manifest is in `start` or an ancestor of it (`package_root`).
+fn manifest_above(in start: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    dir.extend(in start);
+    for _ in 0..MAX_ANCESTORS {
+        let manifest = join(in dir.as_slice(), in MANIFEST);
+        if is_dir_path(in dir.as_slice()) && is_file_path(in manifest.as_slice()) {
+            return true;
+        }
+        match up_of(in dir.as_slice()) {
+            Option::Some(up) => dir = up,
+            Option::None => break,
+        };
+    }
+    false
+}
+
+// Whether `path[from..to]` is a name `discover` skips.
+fn skipped_name(in path: Slice[u8], from: u64, to: u64) -> bool {
+    let name = path[from..to];
+    name.try_get(0).unwrap_or(0) == DOT
+        || is_text(in name, in SKIPPED_TARGET)
+        || has_prefix_bytes(in name, in SKIPPED_BAZEL_PREFIX)
+}
+
+fn has_prefix_bytes(in path: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if path.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if path.try_get(i).unwrap_or(0) != p.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// `Path` order of two relative paths: component by component, which is byte
+// order with the separator below every other byte.
+fn path_before(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x == y {
+            continue;
+        }
+        if x == SLASH {
+            return true;
+        }
+        if y == SLASH {
+            return false;
+        }
+        return x < y;
+    }
+    a.len() < b.len()
+}
+
+// The names in the directory `path`, or none when it cannot be read.
+fn readable_level(in path: Slice[u8]) -> Option[Entries] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(list_dir_path(in path))
+    } with {
+        return v => v,
+        raise(e, _) => Option::None,
+    }
+}
+
+// The sources of `discover` over the directory `start`, when no manifest
+// owns it: every regular `.ves` file below it, not under a hidden, `target`,
+// `bazel-*` or nested-package directory (those are not entered), sorted by
+// `Path` order.
+pub fn walk_sources(in start: Slice[u8]) -> Sources eff [Ffi[StdFs]] {
+    if manifest_above(in start) {
+        return no_sources();
+    }
+    // The directories to visit, relative to `start`, breadth first: the root
+    // is the empty path.
+    let mut dirs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut dir_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut dir_depths: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    dir_ends.push(0);
+    dir_depths.push(0);
+    let mut listed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut listed_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut seen: u64 = 0;
+    for visit in 0..MAX_SOURCE_ENTRIES {
+        if visit >= dir_ends.len() {
+            break;
+        }
+        let from = if visit == 0 {
+            0
+        } else {
+            dir_ends.try_get(wrapping_sub(visit, 1)).unwrap_or(0)
+        };
+        let mut rel: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        rel.extend(in dirs.as_slice()[from..dir_ends.try_get(visit).unwrap_or(0)]);
+        let depth = dir_depths.try_get(visit).unwrap_or(0);
+        if depth > MAX_SOURCE_DEPTH {
+            return no_sources();
+        }
+        let here = if rel.len() == 0 {
+            let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            root.extend(in start);
+            root
+        } else {
+            join_bytes(in start, in rel.as_slice())
+        };
+        let level = match readable_level(in here.as_slice()) {
+            Option::Some(l) => l,
+            Option::None => return no_sources(),
+        };
+        for i in 0..entry_count(in level) {
+            seen = wrapping_add(seen, 1);
+            if seen > MAX_SOURCE_ENTRIES {
+                return no_sources();
+            }
+            let name = level.bytes.as_slice()[entry_start(in level, i)..entry_end(in level, i)];
+            if skipped_name(in name, 0, name.len()) {
+                continue;
+            }
+            let child = join_bytes(in rel.as_slice(), in name);
+            let kind = entry_kind(in level, i);
+            if kind == kind_dir() {
+                let at = join_bytes(in start, in child.as_slice());
+                let manifest = join(in at.as_slice(), in MANIFEST);
+                if is_file_path(in manifest.as_slice()) {
+                    continue;
+                }
+                dirs.extend(in child.as_slice());
+                dir_ends.push(dirs.len());
+                dir_depths.push(wrapping_add(depth, 1));
+            } else if kind == kind_file() && has_suffix(in name, in SOURCE_SUFFIX) {
+                listed.extend(in child.as_slice());
+                listed_ends.push(listed.len());
+                if listed_ends.len() > MAX_SOURCE_FILES {
+                    return no_sources();
+                }
+            }
+        }
+    }
+    if listed_ends.len() == 0 {
+        return no_sources();
+    }
+    // Insertion keeps `order` (indices into `listed`) in `Path` order.
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..listed_ends.len() {
+        let path = listed_path(in listed.as_slice(), in listed_ends.as_slice(), i);
+        let mut place = order.len();
+        for k in 0..order.len() {
+            let other = order.try_get(k).unwrap_or(0);
+            if path_before(
+                in path,
+                in listed_path(in listed.as_slice(), in listed_ends.as_slice(), other)
+            ) {
+                place = k;
+                break;
+            }
+        }
+        let mut shifted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..order.len() {
+            if k == place {
+                shifted.push(i);
+            }
+            shifted.push(order.try_get(k).unwrap_or(0));
+        }
+        if place == order.len() {
+            shifted.push(i);
+        }
+        order = shifted;
+    }
+    let mut found = Sources {
+        declined: false,
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64]()
+    };
+    for k in 0..order.len() {
+        let i = order.try_get(k).unwrap_or(0);
+        found.bytes.extend(in listed_path(in listed.as_slice(), in listed_ends.as_slice(), i));
+        found.ends.push(found.bytes.len());
+    }
+    found
+}
+
+// Path `i` of the concatenated paths `bytes`, which end at `ends`.
+fn listed_path(in bytes: Slice[u8], in ends: Slice[u64], i: u64) -> Slice[u8] {
+    let from = if i == 0 {
+        0
+    } else {
+        ends.try_get(wrapping_sub(i, 1)).unwrap_or(0)
+    };
+    bytes[from..ends.try_get(i).unwrap_or(0)]
+}
+
+// The relative path `k` of `found`, joined onto `start`.
+pub fn source_path(in start: Slice[u8], in found: Sources, k: u64) -> ChunkSeq[u8] {
+    let from = if k == 0 {
+        0
+    } else {
+        found.ends.try_get(wrapping_sub(k, 1)).unwrap_or(0)
+    };
+    let to = found.ends.try_get(k).unwrap_or(0);
+    join_bytes(in start, in found.bytes[from..to])
+}
+
+// The display of source `k` of `found`.
+pub fn source_display(in found: Sources, k: u64) -> ChunkSeq[u8] {
+    let from = if k == 0 {
+        0
+    } else {
+        found.ends.try_get(wrapping_sub(k, 1)).unwrap_or(0)
+    };
+    let to = found.ends.try_get(k).unwrap_or(0);
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    shown.extend(in found.bytes[from..to]);
+    shown
+}
+
+fn join_bytes(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !is_text(in dir, in ".") {
+        path.extend(in dir);
+        if dir.len() != 0 && dir.try_get(wrapping_sub(dir.len(), 1)).unwrap_or(0) != SLASH {
+            path.push(SLASH);
+        }
+    }
+    path.extend(in name);
+    path
 }

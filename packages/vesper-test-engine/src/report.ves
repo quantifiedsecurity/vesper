@@ -255,3 +255,111 @@ pub fn error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
     r#out.push(LINE_FEED);
     r#out
 }
+
+// What a directory run keeps of each file's report once the file's heap is
+// given back: the counts (words of one reserved sequence, set in place), the
+// packed `unit_text` input and the JSON of the files so far.
+pub const TALLY_WORDS: u64 = 4;
+const TALLY_FILES: u64 = 0;
+const TALLY_CASES: u64 = 1;
+const TALLY_FAILED: u64 = 2;
+const TALLY_ERRORS: u64 = 3;
+
+pub fn new_tally() -> ChunkSeq[u64] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](TALLY_WORDS);
+    for _ in 0..TALLY_WORDS {
+        words.push(0);
+    }
+    words
+}
+
+fn tally_of(in tally: ChunkSeq[u64], at: u64) -> u64 {
+    tally.try_get(at).unwrap_or(0)
+}
+
+fn tally_add(inout tally: ChunkSeq[u64], at: u64, by: u64) {
+    tally.try_set(at, wrapping_add(tally_of(in tally, at), by));
+}
+
+pub fn kept_cases(in tally: ChunkSeq[u64]) -> u64 {
+    tally_of(in tally, TALLY_CASES)
+}
+
+pub fn kept_failed(in tally: ChunkSeq[u64]) -> u64 {
+    tally_of(in tally, TALLY_FAILED)
+}
+
+pub fn kept_errors(in tally: ChunkSeq[u64]) -> u64 {
+    tally_of(in tally, TALLY_ERRORS)
+}
+
+// Appends `file` to the kept text and JSON, which must not grow past `room`
+// bytes each (their storage is reserved before the file's heap is given
+// back). False when it does not fit.
+pub fn keep_report(
+    inout tally: ChunkSeq[u64],
+    inout packed: ChunkSeq[u8],
+    inout json: ChunkSeq[u8],
+    in file: FileReport,
+    room: u64
+) -> bool {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_file(inout text, in file);
+    let mut piece: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tally_of(in tally, TALLY_FILES) != 0 {
+        piece.push(COMMA);
+    }
+    json_file(inout piece, in file);
+    if wrapping_add(packed.len(), text.len()) > room
+        || wrapping_add(json.len(), piece.len()) > room
+    {
+        return false;
+    }
+    packed.extend(in text.as_slice());
+    json.extend(in piece.as_slice());
+    tally_add(inout tally, TALLY_FILES, 1);
+    tally_add(inout tally, TALLY_CASES, file.cases.len());
+    tally_add(inout tally, TALLY_FAILED, failed_tests(in file));
+    if file.has_error {
+        tally_add(inout tally, TALLY_ERRORS, 1);
+    }
+    true
+}
+
+pub fn kept_passed(in tally: ChunkSeq[u64]) -> bool {
+    kept_failed(in tally) == 0 && kept_errors(in tally) == 0
+}
+
+// `report_text` over the kept files.
+pub fn kept_text(in tally: ChunkSeq[u64], in packed: Slice[u8]) -> ChunkSeq[u8] {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_word(inout input, tally_of(in tally, TALLY_FILES));
+    input.extend(in packed);
+    let result = unit_text(in input.as_slice());
+    let mut c = cursor_new(sink result);
+    match status_error(inout c) {
+        Option::Some(message) => message,
+        Option::None => next_text(inout c),
+    }
+}
+
+// `report_json` over the kept files.
+pub fn kept_json(in tally: ChunkSeq[u64], in json: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "failed", true);
+    json_number(inout r#out, kept_failed(in tally));
+    json_key(inout r#out, in "files", false);
+    r#out.push(LEFT_BRACKET);
+    r#out.extend(in json);
+    r#out.push(RIGHT_BRACKET);
+    json_key(inout r#out, in "mode", false);
+    json_string(inout r#out, in "unit".as_bytes());
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, kept_passed(in tally));
+    json_key(inout r#out, in "total", false);
+    json_number(inout r#out, kept_cases(in tally));
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+    r#out
+}
