@@ -7,15 +7,20 @@
 //
 // Kinds answered: `publish` (the parse and check error counts, every
 // function's effect instances and the interface JSON the release records),
-// `chroma` and `shot`, and `lint` (the checked facts `vesper lint` analyzes,
-// tool_facts_lint.ves).
-use @vesper/driver::{Args, args_count, eq};
+// `top` (the same counts, the entry's refusals, and the evaluator's run of a
+// program that has no linear struct to trace), `chroma` and `shot`, and
+// `lint` (the checked facts `vesper lint` analyzes, tool_facts_lint.ves).
+use @vesper/driver::{Args, args_count, args_new, args_push, eq, parse, parsed_ok};
 use @vesper/driver-front::{error_word, is_failure, text, world_decls};
 use @vesper/driver-front::check::{check};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
-use @vesper/driver-front::host::{HostSession, dh_close, dh_open, dh_parsed, host_session_new};
+use @vesper/driver-front::host::{
+    HostSession, dh_close, dh_open, dh_open_args, dh_parsed, dh_run_value, host_session_new
+};
 use @vesper/driver-front::interface::{interface_json};
-use @vesper/driver-front::world::{effect_instances_json, interface_stream, world_of};
+use @vesper/driver-front::world::{
+    effect_instances_json, function, has_effects, interface_stream, is_none, param_count, world_of
+};
 use @vesper/cli-commands::{
     PrintFailed, arg, byte_at, delegate, fail, io_error_text, json_string, utf8
 };
@@ -29,6 +34,8 @@ use @vesper/lsp-features::{callout_session};
 use @vesper/loom-calculus::{lock_graph_focus_error};
 use self::tool_facts_lint::{lint_facts_document};
 use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper-std/process::{monotonic_nanos};
+use self::frontmatter::{contains, starts_with};
 
 // The schema every facts document carries.
 const SCHEMA: Str = "vesper.tool-facts/1";
@@ -40,6 +47,20 @@ const KIND_LINT: Str = "lint";
 const KIND_CHROMA: Str = "chroma";
 const KIND_SHOT: Str = "shot";
 const KIND_FUZZ_SERVE: Str = "fuzz-serve";
+// The compile command whose session runs a `top` entry, and the name its
+// options give the source (the session is handed the source's text itself).
+const COMMAND_RUN: Str = "run";
+const TOP_SESSION_SOURCE: Str = "top.ves";
+// A source that names a linear type may need the resource trace, which the
+// evaluator does not keep (`top` declines it).
+const LINEAR_WORD: Str = "linear";
+// The messages of a run the session did not answer: a pass the Rust-free
+// vesper has no engine for (`NOT_YET` of the host, `RUN_DECLINED_PREFIX`).
+const SESSION_NOT_YET: Str = "not yet in the Rust-free vesper";
+const SESSION_RUN_DECLINED: Str = "the Vesper run evaluator declined this program: ";
+// The entry refusals of `top` (src/tool_facts.rs).
+const ENTRY_TAKES_ARGUMENTS: Str = "entry function must take no arguments";
+const ENTRY_HAS_EFFECTS: Str = "entry function must handle all effects";
 // The options.
 const OPTION_OUT: Str = "--out";
 const OPTION_SOURCE: Str = "--source";
@@ -288,12 +309,131 @@ fn publish(
     Facts::FactsDocument(document)
 }
 
+// The document of a `top` that ends in an error (Rust's `Err`): the
+// message under `error`.
+fn refusal(in message: Slice[u8]) -> Facts {
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    document.extend(in "{\"error\":".as_bytes());
+    json_string(inout document, in message);
+    document.extend(in ",\"kind\":".as_bytes());
+    json_string(inout document, in KIND_TOP.as_bytes());
+    document.extend(in ",\"schema\":".as_bytes());
+    json_string(inout document, in SCHEMA.as_bytes());
+    document.extend(in "}".as_bytes());
+    Facts::FactsDocument(document)
+}
+
+// `top` of src/tool_facts.rs: the parse and check error counts, the entry's
+// refusals, else the facts of one run of `entry` under `fuel`. A program
+// that may declare a linear struct is declined: Rust traces those through
+// the resource observer, which the evaluator does not have.
+fn top(
+    in source: ChunkSeq[u8],
+    in entry: Slice[u8],
+    fuel: u64
+) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
+    let source_text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Facts::FactsDeclined,
+    };
+    let words = parse_for(in source_text.as_str(), false);
+    let syntax = diagnostic_count(in words);
+    if syntax != 0 {
+        return Facts::FactsDocument(count_document(in KIND_TOP, in "syntax_errors", syntax));
+    }
+    // The session runs `entry` for `fuel` as `vesper run --entry --fuel` does.
+    let mut fuel_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_decimal(inout fuel_text, fuel);
+    let mut session_args = args_new();
+    args_push(inout session_args, in COMMAND_RUN.as_bytes());
+    args_push(inout session_args, in TOP_SESSION_SOURCE.as_bytes());
+    args_push(inout session_args, in OPTION_ENTRY.as_bytes());
+    args_push(inout session_args, in entry);
+    args_push(inout session_args, in OPTION_FUEL.as_bytes());
+    args_push(inout session_args, in fuel_text.as_slice());
+    if parse(in session_args).status != parsed_ok() {
+        return Facts::FactsDeclined;
+    }
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in session_args) {
+        return Facts::FactsDeclined;
+    }
+    let facts = top_in_session(inout s, in source, in words, in entry);
+    dh_close(inout s);
+    facts
+}
+
+fn top_in_session(
+    inout s: HostSession,
+    in source: ChunkSeq[u8],
+    in words: ChunkSeq[u64],
+    in entry: Slice[u8]
+) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
+    let parsed = dh_parsed(inout s, in words.as_slice(), in source.as_slice());
+    if is_failure(parsed) {
+        return Facts::FactsDeclined;
+    }
+    let checked = check(inout s);
+    if is_failure(checked) {
+        return Facts::FactsDeclined;
+    }
+    if checked > 0 {
+        return Facts::FactsDocument(count_document(
+            in KIND_TOP,
+            in "semantic_errors",
+            wrapping_u64(checked)
+        ));
+    }
+    let decls = world_decls(inout s, in source.as_slice(), true);
+    if is_failure(decls) {
+        return Facts::FactsDeclined;
+    }
+    let world = world_of(text(in s));
+    let found = function(in world, in entry);
+    if is_none(found) {
+        return refusal(in message_of("missing entry function '", in entry, "'").as_slice());
+    }
+    if param_count(in world, found) != 0 {
+        return refusal(in ENTRY_TAKES_ARGUMENTS.as_bytes());
+    }
+    if has_effects(in world, found) {
+        return refusal(in ENTRY_HAS_EFFECTS.as_bytes());
+    }
+    if contains(in source.as_slice(), in LINEAR_WORD) {
+        return Facts::FactsDeclined;
+    }
+    let started = monotonic_nanos().unwrap_or(0);
+    let ran = dh_run_value(inout s);
+    let finished = monotonic_nanos().unwrap_or(started);
+    if is_failure(ran) {
+        // The session's text is the run's error, or says the run was declined.
+        let message = text(in s);
+        if starts_with(in message.as_slice(), in SESSION_NOT_YET)
+            || starts_with(in message.as_slice(), in SESSION_RUN_DECLINED)
+        {
+            return Facts::FactsDeclined;
+        }
+        return refusal(in message.as_slice());
+    }
+    // No resource is traced, so no obligation is live and no effect is open
+    // once the entry returns.
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    document.extend(in "{\"effect_stack\":[],\"elapsed_ns\":".as_bytes());
+    append_decimal(inout document, wrapping_sub(finished, started));
+    document.extend(in ",\"kind\":".as_bytes());
+    json_string(inout document, in KIND_TOP.as_bytes());
+    document.extend(in ",\"obligations\":[],\"observer_truncated\":false,\"schema\":".as_bytes());
+    json_string(inout document, in SCHEMA.as_bytes());
+    document.extend(in "}".as_bytes());
+    Facts::FactsDocument(document)
+}
+
 // The exit code of `vesper tool-facts ...` (`args`: the command, then the
 // kind and its options), or `delegate()` for a kind this build does not
 // answer yet.
 pub fn run_tool_facts(
     in args: Args
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Fail[PrintFailed]] {
     let n = args_count(in args);
     if n <= ARG_KIND {
         return fail(in "tool-facts requires a kind".as_bytes());
@@ -309,6 +449,10 @@ pub fn run_tool_facts(
     let mut has_source = false;
     let mut package: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_package = false;
+    let mut entry: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_entry = false;
+    let mut fuel: u64 = 0;
+    let mut has_fuel = false;
     let mut has_doctest = false;
     let mut span_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut span_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -348,12 +492,19 @@ pub fn run_tool_facts(
         } else if eq(in name, in OPTION_PACKAGE) {
             package = value;
             has_package = true;
+        } else if eq(in name, in OPTION_ENTRY) {
+            entry = value;
+            has_entry = true;
         } else if eq(in name, in OPTION_FUEL) || eq(in name, in OPTION_STEPS) {
             let parsed = parse_u64(in value.as_slice());
             if parsed.message.len() != 0 {
                 let mut line = message_of("", in name, ": ");
                 line.extend(in parsed.message.as_bytes());
                 return fail(in line.as_slice());
+            }
+            if eq(in name, in OPTION_FUEL) {
+                fuel = parsed.value;
+                has_fuel = true;
             }
         } else if eq(in name, in OPTION_DOCTEST) {
             has_doctest = true;
@@ -385,6 +536,14 @@ pub fn run_tool_facts(
             return fail(in "publish facts require --package".as_bytes());
         }
         publish(in source, in package.as_slice())
+    } else if eq(in kind.as_slice(), in KIND_TOP) {
+        if !has_entry {
+            return fail(in "top facts require --entry".as_bytes());
+        }
+        if !has_fuel {
+            return fail(in "top facts require --fuel".as_bytes());
+        }
+        top(in source, in entry.as_slice(), fuel)
     } else if eq(in kind.as_slice(), in KIND_LINT) {
         match lint_facts_document(in source.as_slice()) {
             Option::Some(document) => Facts::FactsDocument(document),
@@ -425,7 +584,7 @@ pub fn run_tool_facts(
 // Whether `kind` is one the Rust command answers (and this build does not
 // yet).
 fn known_kind(in kind: Slice[u8]) -> bool {
-    eq(in kind, in KIND_TOP) || eq(in kind, in KIND_BENCH)
+    eq(in kind, in KIND_BENCH)
 }
 
 // Chroma's Tier 1 facts of a snippet that does not parse or check: the

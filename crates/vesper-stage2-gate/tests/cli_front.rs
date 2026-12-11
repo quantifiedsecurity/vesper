@@ -1274,6 +1274,8 @@ const FAMILY_CALL_MODES: &str = "helper-call-modes";
 const FAMILY_TOOL_FACTS: &str = "helper-tool-facts";
 /// The `chroma` cases whose facts hold a budget fallback (rows with no
 /// answer: only the keys matter).
+/// The answers of `tool-facts top` (#7073).
+const FAMILY_TOOL_FACTS_TOP: &str = "helper-tool-facts-top";
 const FAMILY_TOOL_FACTS_REFUSALS: &str = "helper-tool-facts-refusals";
 /// A `build --target T` family is this prefix and T.
 const FAMILY_BUILD_PREFIX: &str = "helper-build-";
@@ -3227,6 +3229,364 @@ fn check_tool_facts(judge: &mut Judge) {
     judge.assert_family("tool-facts", FAMILY_TOOL_FACTS, MIN_TOOL_FACTS_ANSWERS);
 }
 
+/// The sources `tool-facts top` runs: each name and text.
+const TOP_FIXTURES: &[(&str, &str)] = &[
+    ("top-ok.ves", "fn main() -> u64 {\n    7\n}\n"),
+    (
+        "top-two.ves",
+        "fn go() -> u64 {\n    1\n}\nfn main() -> u64 {\n    2\n}\n",
+    ),
+    ("top-args.ves", "fn main(x: u64) -> u64 {\n    x\n}\n"),
+    (
+        "top-effect.ves",
+        "effect Tick { fn tick() -> u64; }\nfn main() -> u64 eff [Tick] {\n    Tick::tick()\n}\n",
+    ),
+    (
+        "top-handled.ves",
+        "effect Tick { fn tick() -> u64; }\nfn main() -> u64 {\n    handle Tick in {\n        Tick::tick()\n    } with {\n        return v => v,\n        tick(resume) => resume(4),\n    }\n}\n",
+    ),
+    (
+        "top-linear.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    Ticket {}\n}\n",
+    ),
+    ("top-loop.ves", "fn main() -> u64 {\n    main()\n}\n"),
+    (
+        "top-sum.ves",
+        "fn main() -> u64 {\n    let mut i: u64 = 0;\n    let mut total: u64 = 0;\n    while i < 50 {\n        total = wrapping_add(total, i);\n        i = wrapping_add(i, 1);\n    }\n    total\n}\n",
+    ),
+];
+
+/// The `tool-facts top` cases: the arguments after `tool-facts`.
+const TOP_CASES: &[&[&str]] = &[
+    &["top"],
+    &["top", "--out", "{out}", "--source", "{dir}/top-ok.ves"],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "abc",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "18446744073709551616",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "+100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "0",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "nope",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "--fuel",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-two.ves",
+        "--entry",
+        "go",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-two.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-args.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-args.ves",
+        "--entry",
+        "go",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-effect.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-handled.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-loop.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-sum.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-sum.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "40",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/broken.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/not-utf8.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/missing.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{dir}/no-such-dir/facts.json",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-linear.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-linear.ves",
+        "--entry",
+        "go",
+        "--fuel",
+        "100",
+    ],
+];
+/// At least this many `tool-facts top` cases must answer (not decline).
+const MIN_TOOL_FACTS_TOP_ANSWERS: usize = 20;
+
+/// `vesper tool-facts top` answers as recorded: the status, both streams and
+/// the facts file with its measured time masked.
+fn check_tool_facts_top(judge: &mut Judge) {
+    let dir = judge.dir;
+    let fixtures = dir.join("tool-facts-top");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    tool_facts_fixtures(&fixtures);
+    for (name, source) in TOP_FIXTURES {
+        std::fs::write(fixtures.join(name), source).unwrap();
+    }
+    let fixtures_text = fixtures.to_string_lossy().into_owned();
+    let out = dir.join("top-facts.json");
+    for case in TOP_CASES {
+        let _ = std::fs::remove_file(&out);
+        let template: Vec<String> = std::iter::once("tool-facts")
+            .chain(case.iter().copied())
+            .map(String::from)
+            .collect();
+        let args: Vec<String> = template
+            .iter()
+            .map(|a| {
+                a.replace("{out}", &out.to_string_lossy())
+                    .replace("{dir}", &fixtures_text)
+            })
+            .collect();
+        let settle = Settle {
+            outputs: vec![out.clone()],
+            key: Some(template.join(" ")),
+            tokens: vec![
+                (out.to_string_lossy().into_owned(), "{out}"),
+                (fixtures_text.clone(), "{dir}"),
+            ],
+            ..Settle::default()
+        };
+        judge.run(FAMILY_TOOL_FACTS_TOP, &args, dir, &settle);
+    }
+    eprintln!(
+        "tool-facts top: {} answered, {} declined",
+        judge.answered(FAMILY_TOOL_FACTS_TOP),
+        judge
+            .declined
+            .get(FAMILY_TOOL_FACTS_TOP)
+            .copied()
+            .unwrap_or(0)
+    );
+    judge.assert_family(
+        "tool-facts top",
+        FAMILY_TOOL_FACTS_TOP,
+        MIN_TOOL_FACTS_TOP_ANSWERS,
+    );
+}
+
 /// What a helper check settles each command against: the Rust-free `vesper`
 /// and the recorded answers (check), or the reference compiler that the
 /// answers are recorded from (record), or a second run of the reference that
@@ -3272,6 +3632,30 @@ const ROOT_DIR: &str = "$DIR";
 /// Separates stdout from the bytes of an output file in a row.
 const OUTPUT_MARK: &[u8] = b"\n--- output file\n";
 const OUTPUT_MISSING: &[u8] = b"<not written>";
+
+/// The key of a run's measured time in a `top` facts document.
+const ELAPSED_KEY: &[u8] = b"\"elapsed_ns\":";
+
+/// `bytes` with each measured time (`"elapsed_ns":<digits>`) written as 0: it
+/// differs on every run.
+fn mask_elapsed(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(ELAPSED_KEY) {
+            out.extend_from_slice(ELAPSED_KEY);
+            out.push(b'0');
+            at += ELAPSED_KEY.len();
+            while at < bytes.len() && bytes[at].is_ascii_digit() {
+                at += 1;
+            }
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    out
+}
 
 fn replace_bytes(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     if needle.is_empty() {
@@ -3326,7 +3710,7 @@ impl<'a> Judge<'a> {
         for (root, token) in [(self.dir, ROOT_DIR), (self.repo, ROOT_REPO)] {
             out = replace_bytes(&out, root.to_string_lossy().as_bytes(), token.as_bytes());
         }
-        out
+        mask_elapsed(&out)
     }
 
     /// Runs `args` in `cwd` on this judge's side and settles the answer with
@@ -3551,6 +3935,7 @@ fn run_helpers(judge: &mut Judge) {
     check_forge_programs(judge);
     check_doc_json(judge);
     check_tool_facts(judge);
+    check_tool_facts_top(judge);
 }
 
 /// The key of a plain `check` of a corpus source: the one command whose
