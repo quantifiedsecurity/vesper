@@ -1356,6 +1356,41 @@ fn at64(in s: ChunkSeq[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
+// The words of `s` from `from` on.
+fn tail_u64(in s: ChunkSeq[u64], from: u64) -> ChunkSeq[u64] {
+    let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in from..s.len() {
+        tail.push(at64(in s, k));
+    }
+    tail
+}
+
+fn tail_u32(in s: ChunkSeq[u32], from: u64) -> ChunkSeq[u32] {
+    let mut tail: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for k in from..s.len() {
+        tail.push(at32(in s, k));
+    }
+    tail
+}
+
+// The handler stack's entries from one handler up (`Body::set_aside_handlers`),
+// field for field the `h*` stacks of `Body`.
+struct AsideHandlers {
+    exit: ChunkSeq[u32],
+    dispatch: ChunkSeq[u32],
+    kind: ChunkSeq[u64],
+    err: ChunkSeq[u64],
+    cont: ChunkSeq[u64],
+    clause: ChunkSeq[u64],
+    base: ChunkSeq[u64],
+    cap_a: ChunkSeq[u64],
+    cap_n: ChunkSeq[u64],
+    sel: ChunkSeq[u32],
+    state: ChunkSeq[u32],
+    id: ChunkSeq[u64],
+    ops_at: ChunkSeq[u64],
+}
+
 // The words a register result of `size` bytes returns in
 // (`Layout::size.div_ceil(8)`, `register_result_words`).
 fn register_words(size: u64) -> u64 {
@@ -3447,8 +3482,13 @@ impl Body {
                         let native = at64(in offsets, i);
                         let at = wrapping_mul(i, element_bytes);
                         if kind == SLICE_SCALAR {
-                            let word =
-                                ins_load(inout b, ty_i64(), PLAIN, payload, wrapping_i32(native));
+                            let word = ins_load(
+                                inout b,
+                                ty_i64(),
+                                PLAIN,
+                                payload,
+                                wrapping_i32(native)
+                            );
                             let narrowed = if foreign_bits(element_scalar) == WORD_BITS {
                                 word
                             } else {
@@ -10037,7 +10077,12 @@ impl Body {
         }
         let back = w.at;
         w.at = at64(in self.hclause, depth);
+        // The clause was planned with the handlers outside this one in scope
+        // (`body_handle`): a handler inside it is `depth` deeper than
+        // the outside ones, whatever this raise stands under.
+        let aside = self.set_aside_handlers(depth);
         let r#out = self.nested(inout b, inout m, inout w);
+        self.restore_handlers(in aside);
         w.at = back;
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
@@ -10051,6 +10096,57 @@ impl Body {
         ins_jump(inout b, Block { id: at32(in self.hdispatch, depth) }, in args.as_slice());
         switch_to_block(inout b, entry);
         resumed
+    }
+
+    // The handlers from `depth` up, taken off the handler stack while the
+    // clause of the handler at `depth` is emitted: the clause's own handlers
+    // stand on the handlers outside it. `restore_handlers` puts them back.
+    fn set_aside_handlers(inout self, depth: u64) -> AsideHandlers {
+        let aside = AsideHandlers {
+            exit: tail_u32(in self.hexit, depth),
+            dispatch: tail_u32(in self.hdispatch, depth),
+            kind: tail_u64(in self.hkind, depth),
+            err: tail_u64(in self.herr, depth),
+            cont: tail_u64(in self.hcont, depth),
+            clause: tail_u64(in self.hclause, depth),
+            base: tail_u64(in self.hbase, depth),
+            cap_a: tail_u64(in self.hcap_a, depth),
+            cap_n: tail_u64(in self.hcap_n, depth),
+            sel: tail_u32(in self.hsel, depth),
+            state: tail_u32(in self.hstate, depth),
+            id: tail_u64(in self.hid, depth),
+            ops_at: tail_u64(in self.hops_at, depth),
+        };
+        self.hexit.truncate(depth);
+        self.hdispatch.truncate(depth);
+        self.hkind.truncate(depth);
+        self.herr.truncate(depth);
+        self.hcont.truncate(depth);
+        self.hclause.truncate(depth);
+        self.hbase.truncate(depth);
+        self.hcap_a.truncate(depth);
+        self.hcap_n.truncate(depth);
+        self.hsel.truncate(depth);
+        self.hstate.truncate(depth);
+        self.hid.truncate(depth);
+        self.hops_at.truncate(depth);
+        aside
+    }
+
+    fn restore_handlers(inout self, in aside: AsideHandlers) {
+        self.hexit.extend(in aside.exit.as_slice());
+        self.hdispatch.extend(in aside.dispatch.as_slice());
+        self.hkind.extend(in aside.kind.as_slice());
+        self.herr.extend(in aside.err.as_slice());
+        self.hcont.extend(in aside.cont.as_slice());
+        self.hclause.extend(in aside.clause.as_slice());
+        self.hbase.extend(in aside.base.as_slice());
+        self.hcap_a.extend(in aside.cap_a.as_slice());
+        self.hcap_n.extend(in aside.cap_n.as_slice());
+        self.hsel.extend(in aside.sel.as_slice());
+        self.hstate.extend(in aside.state.as_slice());
+        self.hid.extend(in aside.id.as_slice());
+        self.hops_at.extend(in aside.ops_at.as_slice());
     }
 
     // A handler of `Fail` on the handler stack, with no selector, state or
