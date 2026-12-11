@@ -318,8 +318,52 @@ fn main() -> u64 {
     c.value +% base.value +% base.missing
 }";
 
+const PACT_CONFORMANCE: &str = "trait Get { fn get(in self) -> u64; }
+copy struct Cell { first: u64, second: u64 }
+impl Get for Cell { fn get(in self) -> u64 { self.first } }
+fn main() -> u64 {
+    let base = Cell { first: 1, second: 2 };
+    let c = Cell { second: 7, ..base };
+    c.get() +% c.second
+}";
+
+const PACT_BOUNDED: &str = "trait Get { fn get(in self) -> u64; }
+copy struct Cell { first: u64, second: u64 }
+impl Get for Cell { fn get(in self) -> u64 { self.first } }
+fn total[T: Get](x: T, other: Cell) -> u64 {
+    let moved = Cell { second: 5, ..other };
+    x.get() +% moved.second
+}
+fn main() -> u64 {
+    let base = Cell { first: 1, second: 2 };
+    let c = Cell { second: 7, ..base };
+    total(c, base)
+}";
+
+const PACT_WRONG_FIELD_TYPE: &str = "trait Get { fn get(in self) -> u64; }
+copy struct Cell { first: u64, second: u64 }
+impl Get for Cell { fn get(in self) -> u64 { self.first } }
+fn main() -> u64 {
+    let base = Cell { first: 1, second: 2 };
+    let c = Cell { second: true, ..base };
+    c.get()
+}";
+
+const PACT_AFFINE_REUSE: &str = "trait Size { fn size(in self) -> u64; }
+struct Named { label: String, size: u64 }
+impl Size for Named { fn size(in self) -> u64 { self.size } }
+fn main() -> u64 {
+    let base = Named { label: String::new(), size: 1 };
+    let bigger = Named { size: 9, ..base };
+    base.size() +% bigger.size()
+}";
+
 /// Every source: whether the chain must answer it (not decline).
 const CASES: &[(&str, &str, bool)] = &[
+    ("pact_conformance", PACT_CONFORMANCE, true),
+    ("pact_bounded", PACT_BOUNDED, true),
+    ("pact_wrong_field_type", PACT_WRONG_FIELD_TYPE, true),
+    ("pact_affine_reuse", PACT_AFFINE_REUSE, false),
     ("plain_affine_reuse", PLAIN_AFFINE_REUSE, true),
     ("plain_linear", PLAIN_LINEAR, false),
     ("in_methods", IN_METHODS, true),

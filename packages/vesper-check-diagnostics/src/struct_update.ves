@@ -87,16 +87,30 @@ fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     b.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: list, c: 0, d: 0 }).raw()
 }
 
-// The expression of `ck` spanning `start..end` that is a struct literal, or
-// NONE32.
-fn update_expr(in ck: Ck, start: u64, end: u64) -> u32 {
+// The struct literal expression of `ck` of each update of `ck.struct_updates`
+// (the first spanning its `start..end`), NONE32 for one with none. One pass
+// over the expressions: each read copies a record, and a package's checker
+// holds millions.
+fn update_exprs(in ck: Ck) -> ChunkSeq[u32] {
+    let count = ck.struct_updates.len() / SPAN_WIDTH;
+    let mut found = ChunkSeq::new[u32]();
+    for _ in 0..count {
+        found.push(NONE32);
+    }
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
-        if ex.kind == E_STRUCT && ex.start == start && ex.end == end {
-            return wrapping_u32(i);
+        if ex.kind != E_STRUCT {
+            continue;
+        }
+        for u in 0..count {
+            let start = ck.struct_updates.try_get(wrapping_mul(u, SPAN_WIDTH)).unwrap_or(0);
+            let end = ck.struct_updates.try_get(add(wrapping_mul(u, SPAN_WIDTH), 1)).unwrap_or(0);
+            if ex.start == start && ex.end == end && u32_at(in found, u) == NONE32 {
+                let _ = found.try_set(u, wrapping_u32(i));
+            }
         }
     }
-    NONE32
+    found
 }
 
 // The module Rust checks in place of `a`, where core typing recorded struct
@@ -107,10 +121,11 @@ pub fn struct_update_module(in a: Ast, inout ck: Ck, after: u64, inout why: u8) 
     let mut scratch = String::new();
     let mut ast = ast_clone_in_heap(in a, inout scratch);
     let mut plan = ChunkSeq::new[u64]();
+    let exprs = update_exprs(in ck);
     for u in 0..ck.struct_updates.len() / SPAN_WIDTH {
         let start = ck.struct_updates.try_get(wrapping_mul(u, SPAN_WIDTH)).unwrap_or(0);
         let end = ck.struct_updates.try_get(add(wrapping_mul(u, SPAN_WIDTH), 1)).unwrap_or(0);
-        let e = update_expr(in ck, start, end);
+        let e = u32_at(in exprs, u);
         if e == NONE32 {
             why = WHY_NO_EXPRESSION;
             return Option::None;

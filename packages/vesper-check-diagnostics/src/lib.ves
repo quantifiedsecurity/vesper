@@ -61,7 +61,7 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, STRUCT_BASE};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{
     add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
@@ -3774,6 +3774,102 @@ const SCOUT_WORDS: u64 = 2;
 // `stage2_heap_mark` where Stage 2's heap is not in use.
 const NO_HEAP_MARK: u64 = 0;
 
+// The `Struct` expression kind of `@vesper/ast`: `b` is its list of
+// (field name, value) pairs.
+const AST_EX_STRUCT: u8 = 4;
+const AST_STRUCT_PAIR_WORDS: u64 = 2;
+
+// Whether `a` holds a struct update: a struct literal whose last field is the
+// `$struct_base` marker (the rewrite takes them out).
+fn has_struct_update(in a: Ast) -> bool {
+    let marker = match a.names.lookup(in STRUCT_BASE) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => return false,
+    };
+    for i in 0..a.exprs.len() {
+        match a.exprs.at(i) {
+            Option::Some(node) => {
+                if node.kind == AST_EX_STRUCT {
+                    let len = list_len(in a, node.b);
+                    if len >= AST_STRUCT_PAIR_WORDS
+                        && list_at(in a, node.b, wrapping_sub(len, AST_STRUCT_PAIR_WORDS)) == marker
+                    {
+                        return true;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// The module Rust checks in place of `a` (with the first span past it), where
+// the first typing run of `a` answers no row but records struct updates; none
+// otherwise. The run's heap is freed again: the module is copied past it,
+// the heap reset, and the copy made again below (as `scouted_tries` does its
+// words).
+fn struct_update_scout(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> (Option[Ast], u64) {
+    let mut scratch = String::new();
+    let from = stage2_heap_mark();
+    let (found, after) = scout_struct_update(in source, in a, plain, in original, resolving);
+    let rewritten = match found {
+        Option::Some(rewritten) => rewritten,
+        Option::None => {
+            if from != NO_HEAP_MARK {
+                stage2_heap_reset(from);
+            }
+            return (Option::None, after);
+        },
+    };
+    let top = stage2_heap_mark();
+    let high = ast_clone_in_heap(in rewritten, inout scratch);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+        return (Option::Some(high), after);
+    }
+    stage2_heap_reset(from);
+    (Option::Some(ast_clone_in_heap(in high, inout scratch)), after)
+}
+
+fn scout_struct_update(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> (Option[Ast], u64) {
+    let mut scratch = diags_new();
+    match typed_first(in source, in a, plain, in original, resolving, inout scratch) {
+        FirstRun::Built(first, _) => {
+            let mut ck = first;
+            if ck.struct_updates.len() == 0 || !marked_receivers_supported(in a, inout ck) {
+                return (Option::None, 0);
+            }
+            let world = collected_of(in a);
+            if world.c.diags.len() != 0 {
+                return (Option::None, 0);
+            }
+            if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) {
+                return (Option::None, 0);
+            }
+            if scratch.rows.len() != 0 {
+                return (Option::None, 0);
+            }
+            let after = option_try_after(in a, in ck);
+            let mut why = WHY_NONE;
+            (struct_update_module(in a, inout ck, after, inout why), after)
+        },
+        FirstRun::Finished(_) => (Option::None, 0),
+    }
+}
+
 // The verdict and tries of the first typing run of `a`, with the heap the run
 // held freed again: the rewrite re-checks the whole module, and both runs
 // would not fit the heap of a large package. Nothing the run did survives but
@@ -3896,6 +3992,50 @@ fn checked_typed(
             );
         }
     }
+    // Rust checks the module again with each struct update as a destructuring
+    // `let` and a construction. The first typing run is scouted first, with
+    // the heap it held freed again: both runs would not fit the heap of a
+    // large package. A Pact module's rewrite goes on under the same session
+    // (`original` names its declarations, which the rewrite does not touch),
+    // as the `?` rewrite does.
+    if !second && has_struct_update(in a) {
+        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
+        match found {
+            Option::Some(rewritten) => {
+                d.synthetic_from = after;
+                let loops = if loops_after != NONE64 {
+                    loops_after
+                } else {
+                    after
+                };
+                if !plain && !resolving {
+                    return checked_typed(
+                        in source,
+                        in rewritten,
+                        false,
+                        in rewritten,
+                        false,
+                        scan_len,
+                        false,
+                        loops,
+                        inout d
+                    );
+                }
+                return checked_typed(
+                    in source,
+                    in rewritten,
+                    plain,
+                    in original,
+                    resolving,
+                    scan_len,
+                    false,
+                    loops,
+                    inout d
+                );
+            },
+            Option::None => (),
+        }
+    }
     let (first, input_types) = match typed_first(
         in source,
         in a,
@@ -3927,31 +4067,12 @@ fn checked_typed(
     if ck.struct_updates.len() != 0 && d.rows.len() == 0 {
         // Typed without a diagnostic: Rust checks the module again with each
         // update as a destructuring `let` and a construction, and its rows
-        // are that second round's. With a diagnostic they are this round's.
-        if plain || resolving || second {
-            return reason_text(in REASON_STRUCT_UPDATE);
-        }
+        // are that second round's (`struct_update_scout` answers those
+        // modules before the first run; this one has no rewrite to give).
         let after = option_try_after(in a, in ck);
         let mut why = WHY_NONE;
-        d.synthetic_from = after;
         match struct_update_module(in a, inout ck, after, inout why) {
-            Option::Some(rewritten) => {
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    false,
-                    in rewritten,
-                    false,
-                    scan_len,
-                    false,
-                    if loops_after != NONE64 {
-                        loops_after
-                    } else {
-                        after
-                    },
-                    inout d
-                );
-            },
+            Option::Some(_) => return reason_text(in REASON_STRUCT_UPDATE),
             Option::None => {
                 let mut text = reason_text(in REASON_STRUCT_UPDATE);
                 text.extend(in "-".as_bytes());
