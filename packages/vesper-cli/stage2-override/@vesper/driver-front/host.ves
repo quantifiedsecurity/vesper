@@ -7,8 +7,10 @@
 // loader never reads it.
 use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::triple::{vsys_target_abi};
-use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower};
+use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower, decline_name};
 use @vesper/driver::cli::{cli_help};
+use @vesper-std/env::{var_bytes};
+use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-diagnostics::callbacks::{callback_source};
@@ -44,6 +46,58 @@ use self::front::{expanded_source, expansion_map, report_of_colored, report_of_m
 
 // A pass the Rust-free vesper does not run yet.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
+// Set (non-empty), `check` and the other passes print why they declined after
+// `NOT_YET`: the explanation of a decline for a survey, not part of its answer.
+const DECLINE_WHY_VARIABLE: Str = "VESPER_DECLINE_WHY";
+const DECLINE_WHY_SEPARATOR: Str = ": ";
+const DECLINE_NAME_SEPARATOR: Str = ", ";
+// Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
+const WHY_STEP_NOT_RUN: Str = "step not run in the Rust-free vesper: ";
+const WHY_CHECK_TESTS_INCLUDED: Str = "check: tests are included";
+const WHY_CHECK_EXPANSION_CLEAN: Str = "check: a sugar expansion with no diagnostics";
+const WHY_CHECK_SOURCE_NOT_UTF8: Str = "check: the source is not UTF-8";
+const WHY_CHECK_STANDALONE_DECLINED: Str = "check: the checker declined the source";
+const WHY_REPORT_SOURCE_NOT_UTF8: Str = "check report: the source is not UTF-8";
+const WHY_WORLD_NO_DECLARATIONS: Str = "world declarations: the collector declined the module";
+const WHY_WORLD_GENERATORS: Str = "world declarations: the module has generators";
+const WHY_HIR_SUGAR_OR_TESTS: Str = "hir input: the source is a sugar expansion or includes tests";
+const WHY_HIR_NO_SESSION_TEXT: Str = "hir input: the session has no source text";
+const WHY_HIR_PARSE_DECLINED: Str = "hir input: the source did not parse into an Ast";
+const WHY_HIR_GENERATORS: Str = "hir input: the module has generators";
+const WHY_HIR_OPTIMIZER_DECLINED: Str = "hir input: the Ast optimizer declined the module";
+const WHY_HIR_TENSOR_UNSUPPORTED: Str = "hir input: the tensor module is unsupported";
+const WHY_HIR_UNTYPED_LET: Str = "hir input: a let has no declared type";
+const WHY_IR_LOWERING_DECLINED: Str = "emit ir: the lowering declined the module";
+const WHY_IR_INPUT_NOT_PRODUCED: Str = "emit ir: the lowering input was not produced";
+const WHY_LEAN_NOT_LOWER_INPUT: Str = "emit lean: the argument is not the lowering input request";
+const WHY_LEAN_PACT_DECLINED: Str = "emit lean: the Pact words were declined";
+const WHY_LEAN_LOWERING_DECLINED: Str = "emit lean: the lowering declined the module";
+const WHY_LEAN_INPUT_NOT_PRODUCED: Str = "emit lean: the lowering input was not produced";
+const WHY_RUN_LOWERING_DECLINED: Str = "run: the lowering declined the module";
+const WHY_RUN_PURE_EFFECTS: Str = "run: a pure run has effects in its world";
+const WHY_RUN_PURE_NO_WORLD: Str = "run: a pure run has no world";
+const WHY_RUN_INPUT_NOT_PRODUCED: Str = "run: the lowering input was not produced";
+const WHY_RUN_SOURCE_MATCHES: Str = "run: the source matches could not be expanded";
+const WHY_RUN_LOWER_SKIPPED: Str = "run: a function was skipped by the lowering or the IR optimizer declined";
+const WHY_RUN_ENTRY_NOT_UTF8: Str = "run: the entry name is not UTF-8";
+const WHY_PACKAGE_TESTS_INCLUDED: Str = "package check: tests are included";
+const WHY_PACKAGE_TEXT_NOT_UTF8: Str = "package check: the joined source is not UTF-8";
+const WHY_PACKAGE_NOT_MERGED: Str = "package check: the package has no merged Ast";
+const WHY_PACKAGE_CHECK_DECLINED: Str = "package check: the checker declined the package";
+const WHY_VSYS_NOT_A_CHECK: Str = "vsys check: not a plain package check";
+const WHY_VSYS_NO_SOURCES: Str = "vsys check: the .vsys sources could not be read";
+const WHY_VSYS_NO_ROOT: Str = "vsys check: the package root has no name";
+const WHY_VSYS_BRIDGE_DECLINED: Str = "vsys check: the Bridge lowering declined the libraries";
+const WHY_VSYS_NOT_MERGED: Str = "vsys check: the package has no merged Ast";
+const WHY_VSYS_TEXT_NOT_UTF8: Str = "vsys check: the joined source is not UTF-8";
+const WHY_VSYS_LOWER_DECLINED: Str = "vsys check: the Bridge lowering declined the module";
+const WHY_VSYS_DIAGNOSTICS: Str = "vsys check: the lowered module has diagnostics";
+const WHY_VSYS_CHECK_DECLINED: Str = "vsys check: the checker declined the lowered module";
+const WHY_REPORT_FILE_NOT_UTF8: Str = "package report: a file is not UTF-8";
+const WHY_ASSEMBLED_FORMAT_MISMATCH: Str = "assembled graph: the format or version word differs";
+const WHY_ASSEMBLED_NAME_NOT_UTF8: Str = "assembled graph: a name is not UTF-8";
+const WHY_ASSEMBLED_FILE_MISSING: Str = "assembled graph: a file is missing from the graph";
+const WHY_ASSEMBLED_TEXT_NOT_UTF8: Str = "assembled graph: a file is not UTF-8";
 // `dh_print`'s stream for stdout (`stdout_stream` of lib.ves).
 const STREAM_STDOUT: u32 = 1;
 // A pass's answers: done (no count), failed with the session's text.
@@ -121,7 +175,9 @@ pub struct HostSession {
     // package (@vesper/test-engine) words them its own way.
     quiet: bool,
     // The first package diagnostic, as `code: message`, of a quiet load.
-    first: ChunkSeq[u8]
+    first: ChunkSeq[u8],
+    // Decline messages say why (`VESPER_DECLINE_WHY`).
+    explain: bool
 }
 
 // An empty session.
@@ -150,7 +206,8 @@ pub fn host_session_new() -> HostSession {
         command: 0,
         exclusive: false,
         quiet: false,
-        first: ChunkSeq::new[u8]()
+        first: ChunkSeq::new[u8](),
+        explain: false
     }
 }
 
@@ -210,6 +267,7 @@ pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdE
         Option::Some(a) => a,
         Option::None => return false,
     };
+    s.explain = decline_why_requested();
     dh_open_args(inout s, in args)
 }
 
@@ -245,6 +303,44 @@ fn not_yet(inout s: HostSession) -> i64 {
     PASS_FAILED
 }
 
+// `not_yet` that says why when the session asked for it (`s.explain`).
+fn declined(inout s: HostSession, in why: Str) -> i64 {
+    let answer = not_yet(inout s);
+    if s.explain {
+        s.text.extend(in DECLINE_WHY_SEPARATOR.as_bytes());
+        s.text.extend(in why.as_bytes());
+    }
+    answer
+}
+
+// `declined` with the Bridge decline `code`, as its name, after `why`.
+fn declined_code(inout s: HostSession, in why: Str, code: u64) -> i64 {
+    let answer = declined(inout s, why);
+    if s.explain {
+        s.text.extend(in DECLINE_NAME_SEPARATOR.as_bytes());
+        s.text.extend(in decline_name(code).as_bytes());
+    }
+    answer
+}
+
+// `declined` with the checker's own reason after `why`.
+fn declined_with(inout s: HostSession, in why: Str, in reason: Slice[u8]) -> i64 {
+    let answer = declined(inout s, why);
+    if s.explain {
+        s.text.extend(in DECLINE_WHY_SEPARATOR.as_bytes());
+        s.text.extend(in reason);
+    }
+    answer
+}
+
+// Whether `VESPER_DECLINE_WHY` is set to anything.
+fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in DECLINE_WHY_VARIABLE) {
+        Option::Some(named) => named.len() != 0,
+        Option::None => false,
+    }
+}
+
 // The check's diagnostics of the session's standalone source, from the
 // Vesper checker (@vesper/check-diagnostics, then the post-checks of
 // @vesper/check-lower-input for a clean front end); `NOT_YET` when it declines
@@ -255,7 +351,7 @@ fn check_frontend(inout s: HostSession) -> i64 {
         return check_package(inout s);
     }
     if s.include_tests {
-        return not_yet(inout s);
+        return declined(inout s, WHY_CHECK_TESTS_INCLUDED);
     }
     let expanded = expanded_source(in s.expansion);
     let source = if s.expansion.len() != 0 {
@@ -265,18 +361,19 @@ fn check_frontend(inout s: HostSession) -> i64 {
     };
     let text = match String::from_utf8(in source) {
         Option::Some(t) => t,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
     match checked_all(in text.as_str()) {
         CheckedFields::Fields(count, fields) => {
             if s.expansion.len() != 0 && count == 0 {
-                return not_yet(inout s);
+                return declined(inout s, WHY_CHECK_EXPANSION_CLEAN);
             }
             s.count = count;
             s.fields = fields;
             PASS_DONE
         },
-        CheckedFields::Declined(_) => not_yet(inout s),
+        CheckedFields::Declined(reason) =>
+            declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice()),
     }
 }
 
@@ -291,7 +388,7 @@ fn check_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
         Option::Some(t) => t,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_REPORT_SOURCE_NOT_UTF8),
     };
     let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
     fields.extend(in s.fields.as_slice());
@@ -322,12 +419,12 @@ fn check_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
 // Rust session would encode its checked world).
 fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if arg.len() == 0 {
-        return not_yet(inout s);
+        return declined(inout s, WHY_WORLD_NO_DECLARATIONS);
     }
     // Rust lowers generator frames differently: the check answers a module
     // with generators, the world the lowering passes read does not.
     if session_has_generator(in s) {
-        return not_yet(inout s);
+        return declined(inout s, WHY_WORLD_GENERATORS);
     }
     s.text.clear();
     s.text.extend(in arg);
@@ -419,32 +516,33 @@ fn push_word_bytes(inout bytes: ChunkSeq[u8], in words: ChunkSeq[u64], from: u64
 // test blocks. Without the optimizer the parse is written as it is.
 fn hir_input(inout s: HostSession) -> i64 {
     if s.expansion.len() != 0 || s.include_tests {
-        return not_yet(inout s);
+        return declined(inout s, WHY_HIR_SUGAR_OR_TESTS);
     }
     let text = match session_text(in s) {
         Option::Some(t) => t,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_HIR_NO_SESSION_TEXT),
     };
     let parsed = match session_ast(in s, in text.as_str()) {
         Option::Some(a) => a,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_HIR_PARSE_DECLINED),
     };
     if has_generator(in parsed) {
         // Rust lowers generator frames differently: the check answers such a
         // module, the lowering passes decline it.
-        return not_yet(inout s);
+        return declined(inout s, WHY_HIR_GENERATORS);
     }
     let ast = if s.ast_optimize {
         let (a, changed) = match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some(result) => result,
-            Option::None => return not_yet(inout s),
+            Option::None => return declined(inout s, WHY_HIR_OPTIMIZER_DECLINED),
         };
         // A rewritten tensor module is checked again, as `lowering_module` does.
         if changed && !s.packaged {
             match tensor_module_of(in a) {
                 TensorModule::NotTensor => {},
                 TensorModule::TensorElaborated(_) => {},
-                TensorModule::TensorUnsupported => return not_yet(inout s),
+                TensorModule::TensorUnsupported =>
+                    return declined(inout s, WHY_HIR_TENSOR_UNSUPPORTED),
                 TensorModule::TensorInvalid(found) => {
                     let mut message = ChunkSeq::new[u8]();
                     message.extend(in OPTIMIZER_VALIDATION_FAILED.as_bytes());
@@ -470,7 +568,7 @@ fn hir_input(inout s: HostSession) -> i64 {
             if st.kind == STMT_LET
                 && (st.ty == none() || type_at(in ast, st.ty).kind == TYPE_INFER)
             {
-                return not_yet(inout s);
+                return declined(inout s, WHY_HIR_UNTYPED_LET);
             }
         }
     }
@@ -653,7 +751,7 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
     let (text, parsed) = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-        Lowering::LowerDeclined => return not_yet(inout s),
+        Lowering::LowerDeclined => return declined(inout s, WHY_IR_LOWERING_DECLINED),
     };
     let words = emit_ir_input_words_of(in text.as_str(), in parsed);
     let first = match words.try_get(0) {
@@ -661,7 +759,7 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
         Option::None => 0,
     };
     if first != INPUT_PRODUCED {
-        return not_yet(inout s);
+        return declined(inout s, WHY_IR_INPUT_NOT_PRODUCED);
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words, 1);
@@ -675,11 +773,11 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
 // host does not have.
 fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if arg.try_get(0).unwrap_or(0) != EMIT_LEAN_LOWER_INPUT {
-        return not_yet(inout s);
+        return declined(inout s, WHY_LEAN_NOT_LOWER_INPUT);
     }
     match pact_lean_words(in s) {
         PactLean::PactNone => {},
-        PactLean::PactDeclined => return not_yet(inout s),
+        PactLean::PactDeclined => return declined(inout s, WHY_LEAN_PACT_DECLINED),
         PactLean::PactWords(words) => {
             s.text.clear();
             push_word_bytes(inout s.text, in words, 1);
@@ -689,7 +787,7 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     let (text, parsed) = match lowering_module_of(in s, true) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-        Lowering::LowerDeclined => return not_yet(inout s),
+        Lowering::LowerDeclined => return declined(inout s, WHY_LEAN_LOWERING_DECLINED),
     };
     let generators = has_generator(in parsed);
     // A linear generator's frame holds its owned values in `Option` captures
@@ -701,7 +799,7 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
         lean_lower_input_words_of(in text.as_str(), in parsed)
     };
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
-        return not_yet(inout s);
+        return declined(inout s, WHY_LEAN_INPUT_NOT_PRODUCED);
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words, 1);
@@ -870,7 +968,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [F
     let (text, parsed) = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-        Lowering::LowerDeclined => return not_yet(inout s),
+        Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
     };
     let words = run_lower_input_words_of(in text.as_str(), in parsed);
     // The collected world gives the entry's error; a module it declines (an
@@ -880,7 +978,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [F
         Option::Some(d) => {
             let w = world_of(sink d);
             if pure && any_effects(in w) {
-                return not_yet(inout s);
+                return declined(inout s, WHY_RUN_PURE_EFFECTS);
             }
             let message = run_entry_error(in w, in s.entry.as_slice());
             if message.len() != 0 {
@@ -892,12 +990,12 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [F
         },
         Option::None => {
             if pure {
-                return not_yet(inout s);
+                return declined(inout s, WHY_RUN_PURE_NO_WORLD);
             }
         },
     }
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
-        return not_yet(inout s);
+        return declined(inout s, WHY_RUN_INPUT_NOT_PRODUCED);
     }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_word_bytes(inout bytes, in words, 1);
@@ -905,16 +1003,16 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [F
     let ctx = read_ctx(inout reader, in bytes.as_slice());
     let mut ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
     if !expand_source_matches(inout ast, in ctx.names) {
-        return not_yet(inout s);
+        return declined(inout s, WHY_RUN_SOURCE_MATCHES);
     }
     let mut l = l_new(sink ctx, sink ast);
     lower_all(inout l);
     if l.skipped != 0 || (s.ir_optimize && optimize_program(inout l) != IrStatus::Ok) {
-        return not_yet(inout s);
+        return declined(inout s, WHY_RUN_LOWER_SKIPPED);
     }
     let entry = match String::from_utf8(in s.entry.as_slice()) {
         Option::Some(name) => name,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_RUN_ENTRY_NOT_UTF8),
     };
     if !entry_checked {
         let message = lowered_entry_error(in l, in entry.as_str());
@@ -977,7 +1075,20 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
     if which == step_vsys_run() {
         return vsys_run(inout s);
     }
-    not_yet(inout s)
+    declined_step(inout s, which)
+}
+
+// A pass `dh_step` does not run: `which`, as a number after the reason.
+fn declined_step(inout s: HostSession, which: u32) -> i64 {
+    let answer = declined(inout s, WHY_STEP_NOT_RUN);
+    if s.explain {
+        let number = fmt{
+            new;
+            write_u64(wrapping_u64(which))
+        };
+        s.text.extend(in number.as_slice());
+    }
+    answer
 }
 
 // The session's text.
@@ -1567,24 +1678,26 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
 // `NOT_YET` when the checker declines the module.
 fn check_package(inout s: HostSession) -> i64 {
     if s.include_tests {
-        return not_yet(inout s);
+        return declined(inout s, WHY_PACKAGE_TESTS_INCLUDED);
     }
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     let text = match String::from_utf8(in joined.as_slice()) {
         Option::Some(t) => t,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_PACKAGE_TEXT_NOT_UTF8),
     };
     let fields = match s.merged.try_get(0) {
-        Option::Some(merged) => checked_package_fields(in text.as_str(), in merged),
-        Option::None => return not_yet(inout s),
+        Option::Some(merged) => checked_all_of(in text.as_str(), in merged),
+        Option::None => return declined(inout s, WHY_PACKAGE_NOT_MERGED),
     };
     match fields {
-        Option::Some((count, fields)) => {
+        CheckedFields::Fields(count, fields) => {
             s.count = count;
             s.fields = fields;
             PASS_DONE
         },
-        Option::None => not_yet(inout s),
+        CheckedFields::Declined(reason) => {
+            declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
+        },
     }
 }
 
@@ -1775,42 +1888,47 @@ pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
 // ported, a rewrite or collision error, diagnostics), is `NOT_YET`.
 fn vsys_run(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     if s.command != cmd_check() || s.exclusive || s.include_tests || !s.packaged {
-        return not_yet(inout s);
+        return declined(inout s, WHY_VSYS_NOT_A_CHECK);
     }
     let texts = match graph_vsys_sources(in s.graph.as_slice()) {
         Option::Some(t) => t,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
     };
     let name = match graph_root_name(in s.graph.as_slice()) {
         Option::Some(n) => n,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_VSYS_NO_ROOT),
     };
-    if bridge_declined(in texts) != 0 {
-        return not_yet(inout s);
+    let bridge_reason = bridge_declined(in texts);
+    if bridge_reason != 0 {
+        return declined_code(inout s, WHY_VSYS_BRIDGE_DECLINED, bridge_reason);
     }
     // The rewrite takes a copy: the session keeps the module for the checks
     // the Rust path would run next.
     let mut scratch = String::new();
     let copy = match s.merged.try_get(0) {
         Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_VSYS_NOT_MERGED),
     };
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     let source = match String::from_utf8(in joined.as_slice()) {
         Option::Some(t) => t,
-        Option::None => return not_yet(inout s),
+        Option::None => return declined(inout s, WHY_VSYS_TEXT_NOT_UTF8),
     };
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => a,
-        BridgeLowered::BridgeDeclined(_reason) => return not_yet(inout s),
+        BridgeLowered::BridgeDeclined(code) => {
+            return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code);
+        },
     };
-    match checked_package_fields(in source.as_str(), in lowered) {
-        Option::Some((count, _fields)) => {
+    match checked_all_of(in source.as_str(), in lowered) {
+        CheckedFields::Fields(count, _fields) => {
             if count != 0 {
-                return not_yet(inout s);
+                return declined(inout s, WHY_VSYS_DIAGNOSTICS);
             }
         },
-        Option::None => return not_yet(inout s),
+        CheckedFields::Declined(reason) => {
+            return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
+        },
     }
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if s.json {
@@ -1888,7 +2006,7 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         }
         let text = match graph_text_of(in files.as_slice(), in display) {
             Option::Some(t) => t,
-            Option::None => return not_yet(inout s),
+            Option::None => return declined(inout s, WHY_REPORT_FILE_NOT_UTF8),
         };
         let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_u64(inout fields, ONE_DIAGNOSTIC);
@@ -1943,7 +2061,7 @@ pub fn dh_assembled(
     let bytes = bytes_seq.as_slice();
     let mut r = word_reader();
     if r.word(in bytes) != ASSEMBLED_FORMAT || r.word(in bytes) != ASSEMBLED_HERE {
-        return not_yet(inout s);
+        return declined(inout s, WHY_ASSEMBLED_FORMAT_MISMATCH);
     }
     let modules = r.word(in bytes);
     let mut asts: ChunkSeq[Ast] = ChunkSeq::new[Ast]();
@@ -1989,7 +2107,7 @@ pub fn dh_assembled(
         let (start, end) = read_range(in bytes, inout r.pos);
         let name = match String::from_utf8(in bytes[start..end]) {
             Option::Some(name) => name,
-            Option::None => return not_yet(inout s),
+            Option::None => return declined(inout s, WHY_ASSEMBLED_NAME_NOT_UTF8),
         };
         let id = merged.names.intern(in name.as_str()).id();
         merged.m_public.push(id);
@@ -2040,7 +2158,7 @@ pub fn dh_assembled(
         }
         let located = graph_file(in s.graph.as_slice(), file);
         if !located.found {
-            return not_yet(inout s);
+            return declined(inout s, WHY_ASSEMBLED_FILE_MISSING);
         }
         let fields = diagnostic_fields(
             in code.as_slice(),
@@ -2064,7 +2182,7 @@ pub fn dh_assembled(
         } else {
             let text = match String::from_utf8(in located.text.as_slice()) {
                 Option::Some(t) => t,
-                Option::None => return not_yet(inout s),
+                Option::None => return declined(inout s, WHY_ASSEMBLED_TEXT_NOT_UTF8),
             };
             let report = report_of_colored(
                 in text.as_str(),

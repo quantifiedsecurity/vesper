@@ -490,7 +490,7 @@ fn cli_test_engine_answers_as_recorded() {
         let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
-            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
 

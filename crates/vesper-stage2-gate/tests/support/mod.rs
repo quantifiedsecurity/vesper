@@ -584,6 +584,19 @@ impl Compiler {
         self.build_as(dir, args, out, Output::Core)
     }
 
+    /// Like `build`, giving the built program a 64-bit heap of
+    /// [`WIDE_HEAP_PAGES`] pages, as `//:cli_wasm` has. A program on the
+    /// default heap traps on a 4 GiB grow, which `check packages/<x>` over a
+    /// large compiler package needs.
+    pub fn build_wide(
+        &self,
+        dir: &Path,
+        args: &[&'static str],
+        out: &Path,
+    ) -> Result<Vec<u8>, String> {
+        self.build_with_heap(dir, args, out, Output::Component, Some(WIDE_HEAP_PAGES))
+    }
+
     fn build_as(
         &self,
         dir: &Path,
