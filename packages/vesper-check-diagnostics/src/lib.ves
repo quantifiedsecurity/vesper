@@ -1613,8 +1613,30 @@ fn place_root(in ck: Ck, e: u32) -> u32 {
 
 // A typed place may resolve to a mutable binding which happens to share a
 // name with an unrelated frozen binding. Unknown places retain the guard.
-fn possibly_frozen(in ck: Ck, in frozen: ChunkSeq[u32], e: u32) -> bool {
-    frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE && contains32(in frozen, place_root(in ck, e))
+fn possibly_frozen(in ck: Ck, in frozen: ChunkSeq[u32], in binders: ChunkSeq[u64], e: u32) -> bool {
+    frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE
+        && contains32(in frozen, place_root(in ck, e))
+        && !bound_elsewhere(in ck, in binders, e)
+}
+
+// Whether the place `e` is rooted at a binding core typing resolved to a
+// site that is no `let` without `mut` binder (a parameter, a `mut` binding,
+// a pattern variable): it only shares its name with a frozen binding.
+fn bound_elsewhere(in ck: Ck, in binders: ChunkSeq[u64], e: u32) -> bool {
+    let root = root_expr(in ck, e);
+    if root == NONE32 {
+        return false;
+    }
+    let site = ex_site(in ck, root);
+    if site == NONE64 {
+        return false;
+    }
+    for k in 0..span_count(in binders) {
+        if span_start(in binders, k) == site {
+            return false;
+        }
+    }
+    true
 }
 
 fn arg_at(in ck: Ck, i: u64) -> Arg {
@@ -1720,7 +1742,12 @@ fn seq_method_may_lend(inout ck: Ck, ex: Ex, callee: Ex) -> bool {
 
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
-fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
+fn call_borrows_frozen(
+    inout ck: Ck,
+    ex: Ex,
+    in frozen: ChunkSeq[u32],
+    in binders: ChunkSeq[u64]
+) -> bool {
     if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE
         || frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE
     {
@@ -1759,7 +1786,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             // its slice, through an explicit `inout`.
             for i in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-                if arg.pass == PASS_INOUT && possibly_frozen(in ck, in frozen, arg.expr) {
+                if arg.pass == PASS_INOUT
+                    && possibly_frozen(in ck, in frozen, in binders, arg.expr)
+                {
                     return true;
                 }
             }
@@ -1778,7 +1807,7 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     }
     if method
         && !capability
-        && possibly_frozen(in ck, in frozen, callee.x)
+        && possibly_frozen(in ck, in frozen, in binders, callee.x)
         && (method_param_inout(inout ck, callee.y, 0, ex_type(in ck, callee.x))
             || seq_method_may_lend(inout ck, ex, callee))
     {
@@ -1786,7 +1815,7 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     }
     for i in 0..widen_u64(ex.n) {
         let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-        if !possibly_frozen(in ck, in frozen, arg.expr) {
+        if !possibly_frozen(in ck, in frozen, in binders, arg.expr) {
             continue;
         }
         if arg.pass == PASS_INOUT || capability {
@@ -1831,7 +1860,7 @@ fn borrows_frozen(
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
-            if possibly_frozen(in ck, in frozen, ex.x) {
+            if possibly_frozen(in ck, in frozen, in binders, ex.x) {
                 let place = ck.ex(ex.x);
                 match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
                     Option::Some(finding) => found.push(finding),
@@ -1845,10 +1874,10 @@ fn borrows_frozen(
                 f = fn_index(in ck, callee.x);
             }
             let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
-            let mut other = f == NONE32 || possibly_frozen(in ck, in frozen, ex.x);
+            let mut other = f == NONE32 || possibly_frozen(in ck, in frozen, in binders, ex.x);
             for k in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), k));
-                if !possibly_frozen(in ck, in frozen, arg.expr) {
+                if !possibly_frozen(in ck, in frozen, in binders, arg.expr) {
                     continue;
                 }
                 if extra_argument(in ck, f, k) {
@@ -1885,7 +1914,7 @@ fn borrows_frozen(
             }
             if direct.len() != 0 && !other {
                 found.extend(in direct.as_slice());
-            } else if call_borrows_frozen(inout ck, ex, in frozen) {
+            } else if call_borrows_frozen(inout ck, ex, in frozen, in binders) {
                 return true;
             }
         }

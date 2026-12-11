@@ -301,6 +301,10 @@ const INST_EXIT_SRET: u64 = 124;
 const INST_EXIT_WORDS: u64 = 125;
 // `codegen_scalar::body::INST_EXIT_MEMORY` (#2893).
 const INST_EXIT_MEMORY: u64 = 126;
+// The first word of every exit instruction (`EXIT_OWN` of
+// `codegen_scalar::body`): the graph's own `return` goes to its join in a
+// nested graph; the other leaves the enclosing native function.
+const EXIT_OWN: u64 = 1;
 // `==` or `!=` of two structs or enums kept in memory (#3033): whether it
 // is `!=`, the operands' size, then the type's shape (`SHAPE_*`, the
 // planner's `body_equal_shape`).
@@ -8323,20 +8327,38 @@ impl Body {
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_EXIT {
-            // `exit_to`: the drop slots freed, then the value returned.
-            self.drop_all(inout b, inout m);
+            // `exit_to`: the drop slots freed, then the value returned, or
+            // jumped to the join of the nested graph it leaves.
+            let own = w.next() == EXIT_OWN;
             let default_lane = w.next();
             let out_val = if default_lane != 0 {
                 zero_of(inout b, default_lane)
             } else {
                 x
             };
-            self.emit_return_value(inout b, out_val);
+            if own && self.join != invalid() {
+                self.drop_exit(inout b, inout m);
+                let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                args.push(out_val.id);
+                // A closure returned through the join is still that closure.
+                let returned = self.tag_record(out_val.id);
+                if returned != 0 && self.join_tag == 0 {
+                    self.join_tag = returned;
+                }
+                ins_jump(inout b, Block { id: self.join }, in args.as_slice());
+            } else {
+                self.drop_all(inout b, inout m);
+                self.emit_return_value(inout b, out_val);
+            }
             let dead = create_block(inout b);
             switch_to_block(inout b, dead);
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_EXIT_SRET {
             // `exit_to` of a struct result, then a block nothing reaches.
+            let own = w.next() == EXIT_OWN;
+            if own && self.join != invalid() {
+                return false;
+            }
             self.drop_all(inout b, inout m);
             let size = w.next();
             let shape_words = w.next();
@@ -8363,6 +8385,10 @@ impl Body {
             // `exit_to` of a small enum result kept in memory, by a
             // function that returns its words in registers: the words read
             // by its shape and returned, then a block nothing reaches.
+            let own = w.next() == EXIT_OWN;
+            if own && self.join != invalid() {
+                return false;
+            }
             let nw = w.next();
             let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
             for k in 0..nw {
@@ -8381,6 +8407,10 @@ impl Body {
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_EXIT_WORDS {
             // `exit_to` of a small enum's words (`return_words`).
+            let own = w.next() == EXIT_OWN;
+            if own && self.join != invalid() {
+                return false;
+            }
             self.drop_all(inout b, inout m);
             let nw = w.next();
             self.return_words(inout b, inout w, nw);
