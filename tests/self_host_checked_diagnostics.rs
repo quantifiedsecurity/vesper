@@ -8826,3 +8826,49 @@ fn lent_loops_beside_later_rewrites_match_rust() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+/// Wrong answers of the Rust-free `check` on tests/reject fixtures (#7212):
+/// the text of E0210 for a `for` over a sequence, an array or a slice (the
+/// rewritten `let`'s, but the range form keeps the `for`'s). The bool is
+/// whether the answer must be Rust's rows exactly.
+const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f() -> u64 { let mut q: ChunkSeq[Option[u64]] = ChunkSeq::new(); q.push(Option::None); for Option::Some(x) in q {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let a: [Option[u64]; 2] = [Option::None, Option::None]; for Option::Some(x) in a {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f(in s: Slice[Option[u64]]) -> u64 { for Option::Some(x) in s {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { for Option::Some(x) in 0..3 {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+];
+
+#[test]
+fn loop_rejections_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    for (i, (source, exact)) in LOOP_REJECT_SOURCES.iter().enumerate() {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "loop reject {i}: Rust accepts {source}");
+        let answer = vesper(source);
+        if *exact {
+            assert_eq!(
+                answer,
+                Answer::Rows(rows_of(&rows)),
+                "loop reject {i}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(&answer, Answer::Declined(reason) if reason != CERTIFIED)
+                    || answer == Answer::Rows(rows_of(&rows)),
+                "loop reject {i}: {answer:?} for {source}"
+            );
+        }
+    }
+}
