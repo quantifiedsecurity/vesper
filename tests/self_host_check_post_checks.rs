@@ -1279,3 +1279,15 @@ fn function_object_calls_need_no_markers() {
         }
     }
 }
+
+// Rust records the move after reporting E0301, so a later use of the consumed
+// sequence adds E0303; the walk declines instead of answering the loan alone.
+#[test]
+fn argument_loan_beside_a_later_use_of_the_moved_binding_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn take(sink s: ChunkSeq[u32]) -> u64 { 0 }\nfn f(sink s: ChunkSeq[u32]) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u32, 4](in s, take(sink s));\n    s.len()\n}";
+    let rows = rust(source).expect("rejected");
+    let codes: Vec<&str> = rows.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["E0301", "E0303"]);
+    assert!(all(source).is_err(), "answered an incomplete row set");
+}
