@@ -1,10 +1,13 @@
-//! Host kernel backends: userfaultfd lazy restore and KVM execution.
+//! Host kernel backends: userfaultfd lazy restore, KVM and WHPX execution.
 //!
-//! The ioctls live in one gated module (`linux_host`, the crate's only unsafe
-//! code), built on Linux x86_64/AArch64 with the `uffd` and/or `kvm` features.
+//! Linux ioctls and Windows hypervisor calls live in platform-gated modules.
 //! Everywhere else, and wherever the kernel or privileges refuse, these calls
 //! return [`Unavailable`] with the reason; nothing here claims a feature ran
 //! unless it actually did.
+//!
+//! On x86_64 Windows, enable the Cargo feature `whpx` to use [`probe_whpx`]
+//! and [`run_whpx_port_write_guest`]. The guest run creates a single-vCPU
+//! partition and stops at the first port I/O exit.
 
 use crate::Error;
 use crate::slot_plan::{PlanError, VerifiedKvmSlotPlan};
@@ -12,7 +15,7 @@ use crate::slot_plan::{PlanError, VerifiedKvmSlotPlan};
 /// Why a host backend cannot be used here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unavailable {
-    /// Not Linux, or an architecture whose ioctl encoding is not supported.
+    /// The backend does not support this operating system or architecture.
     UnsupportedPlatform,
     /// The crate was built without this Cargo feature.
     FeatureDisabled(&'static str),
@@ -33,6 +36,11 @@ pub enum Unavailable {
     },
     /// The kernel lacks a required userfaultfd ioctl or KVM capability.
     MissingFeature(&'static str),
+    /// A Windows Hypervisor Platform capability query failed.
+    WhpxRefused {
+        op: &'static str,
+        hresult: i32,
+    },
     /// 2 MiB huge pages are not usable: no hugetlbfs, or the pool
     /// (`vm.nr_hugepages`) has too few free pages; `free` is
     /// `HugePages_Free` when readable.
@@ -257,6 +265,45 @@ mod no_kvm {
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "kvm")))]
 pub use no_kvm::*;
+
+/// I/O observed during the WHPX guest run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhpxGuestRun {
+    pub port: u16,
+    pub value: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhpxError {
+    Unavailable(Unavailable),
+    Api { op: &'static str, hresult: i32 },
+    UnexpectedExit(i32),
+    UnexpectedPortAccess { port: u16, access_info: u32 },
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "whpx"))]
+pub use crate::windows_host::{probe_whpx, run_whpx_port_write_guest};
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", feature = "whpx")))]
+fn whpx_unavailable() -> Unavailable {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Unavailable::FeatureDisabled("whpx")
+    } else {
+        Unavailable::UnsupportedPlatform
+    }
+}
+
+/// Query Windows Hypervisor Platform availability.
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", feature = "whpx")))]
+pub fn probe_whpx() -> Result<(), Unavailable> {
+    Err(whpx_unavailable())
+}
+
+/// Run a fixed guest until it writes a byte to the test port.
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", feature = "whpx")))]
+pub fn run_whpx_port_write_guest(_value: u8) -> Result<WhpxGuestRun, WhpxError> {
+    Err(WhpxError::Unavailable(whpx_unavailable()))
+}
 
 #[cfg(not(all(
     target_os = "linux",

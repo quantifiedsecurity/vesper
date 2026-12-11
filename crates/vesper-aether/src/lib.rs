@@ -3,8 +3,8 @@
 //! HVA interval checks do not prove physical/EPT isolation. [`SnapshotMap`]
 //! actions are plans; [`slot_plan`] turns them into verified KVM memory-slot
 //! plans, [`fork`] models copy-on-write snapshot forks with per-clone nonce
-//! reseeding, and [`host`] executes userfaultfd lazy restore and a gated KVM
-//! guest where the kernel allows it (reporting `Unavailable` otherwise).
+//! reseeding, and [`host`] executes userfaultfd lazy restore and gated KVM
+//! and Windows WHPX guests where the host supports them.
 //! Wave seven adds zero-copy `UFFDIO_CONTINUE` over a sealed shared memfd and
 //! hot-set prefetch ([`hotset`]), fork clones that remap the snapshot
 //! `MAP_PRIVATE` (`mapped_fork`, Linux) with hardware-plus-OS clone entropy
@@ -58,6 +58,8 @@ pub mod hotset_store;
     all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
 ))]
 mod hw_rng;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "whpx"))]
+mod windows_host;
 #[cfg(not(any(
     target_arch = "x86_64",
     all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
