@@ -23,6 +23,7 @@ use self::report::{error, fail};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
 use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
 use self::floats::{float_to_integer};
+use self::intrinsics::{paths_overlap};
 use self::opfacts::{mark_narrow, mark_partial};
 
 const NONE32: u32 = 4294967295;
@@ -993,6 +994,36 @@ fn seq_source_arg(op: SeqOp, i: u64) -> bool {
         || (c == SEQ_COPY_FROM && i == 1)
 }
 
+// `seq::check`'s E0301: the source operand `source` of a sequence operation
+// reads (an implicit view of, or a view of) the sequence `receiver` the
+// operation writes. Comparisons only read both.
+fn source_overlaps_receiver(
+    in ck: Ck,
+    op: SeqOp,
+    receiver: u32,
+    source: u32,
+    source_ty: u32
+) -> bool {
+    let c = op.code;
+    if c == SEQ_BYTES_EQ || c == SEQ_BYTES_CMP || c == SEQ_EQ_IGNORE_ASCII_CASE {
+        return false;
+    }
+    let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let written_root = place_of(in ck, receiver, inout written);
+    if written_root == NONE32 {
+        return false;
+    }
+    let viewed = view_base(in ck, source);
+    // Only a view expression or a `ChunkSeq` undergoing the implicit view
+    // conversion reads the receiver: an existing `Slice` binding does not.
+    if viewed == NONE32 && !is_seq(in ck, source_ty) {
+        return false;
+    }
+    let target = if viewed != NONE32 { viewed } else { source };
+    let mut read: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    place_of(in ck, target, inout read) == written_root && paths_overlap(in read, in written)
+}
+
 // The base of a view `e` (`s.as_slice()`, `s.as_slice_mut()`,
 // `s.as_bytes()` or `s[a..b]`), or NONE32.
 pub fn view_base(in ck: Ck, e: u32) -> u32 {
@@ -1229,8 +1260,28 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             let ty = expr(inout ck, arg.expr);
             if !ck.skip {
                 let want = slice_of(inout ck, elem_ty);
-                let ty = shared_sequence_view(inout ck, arg.expr, ty, want);
+                let overlaps = source_overlaps_receiver(in ck, op, base, arg.expr, ty);
+                // Rust reports the overlap where it checks the implicit view
+                // and rewrites no view in that call.
+                let ty = if overlaps && is_seq(in ck, ty) {
+                    want
+                } else {
+                    shared_sequence_view(inout ck, arg.expr, ty, want)
+                };
                 expect_type(inout ck, want, ty, arg_ex.start, arg_ex.end);
+                if overlaps {
+                    ck.self_sources.push(arg_ex.start);
+                    ck.self_sources.push(arg_ex.end);
+                    fail(
+                        inout ck,
+                        "E0301 $n cannot read from the sequence it writes",
+                        w(callee.y),
+                        0,
+                        0,
+                        arg_ex.start,
+                        arg_ex.end
+                    );
+                }
                 if !arg.explicit || arg.pass == P_IN {
                     mark_shared_view_operand(inout ck, arg.expr, ty);
                 }

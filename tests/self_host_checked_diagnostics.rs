@@ -1610,8 +1610,9 @@ fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
     let overlap = format!(
         "{fields} fn append_end(inout args: Args) {{ args.ends.extend(in args.ends.as_slice()); }}"
     );
-    assert!(rust(&overlap).unwrap().iter().any(|d| d.code == "E0301"));
-    assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
+    let rows = rust(&overlap).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0301"));
+    assert_eq!(vesper_fields(&overlap), Ok(hybrid_fields(&rows)));
 }
 
 #[test]
@@ -1703,21 +1704,26 @@ fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
         assert_eq!(vesper_fields(&good), Err("post-checks".into()), "{good}");
     }
 
-    for (bad, code, reason) in [
-        (
-            "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }",
-            "E0301",
-            "ownership-call",
-        ),
-        (
-            "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }",
-            "E0307",
-            "ownership-shared",
-        ),
-    ] {
-        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
-        assert_eq!(vesper_fields(bad), Err(reason.into()), "{bad}");
-    }
+    // `s.extend(s)`: core typing's E0301 row is Rust's whole answer.
+    let extend_self = "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }";
+    let rows = rust(extend_self).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0301"), "{extend_self}");
+    assert_eq!(
+        vesper_fields(extend_self),
+        Ok(hybrid_fields(&rows)),
+        "{extend_self}"
+    );
+
+    let shared = "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }";
+    assert!(
+        rust(shared).unwrap().iter().any(|d| d.code == "E0307"),
+        "{shared}"
+    );
+    assert_eq!(
+        vesper_fields(shared),
+        Err("ownership-shared".into()),
+        "{shared}"
+    );
 }
 
 #[test]
@@ -1982,7 +1988,7 @@ const LINEAR_ACCEPTED: &[&str] = &[
 ];
 
 /// How many of `LINEAR_REJECTED` match Rust's rows exactly.
-const LINEAR_REJECTED_MATCHED: usize = 3;
+const LINEAR_REJECTED_MATCHED: usize = 5;
 
 /// How many of `LINEAR_ACCEPTED` the linear proof follows to a match.
 const LINEAR_MIN_MATCHED: usize = 11;
@@ -1997,8 +2003,8 @@ fn linear_sources_match_or_decline() {
     rejected.report("linear rule broken");
     assert_eq!(rejected.unparsed, 0);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
-    // Only sources whose every row is core typing's own (the lent linear
-    // temporary) answer; the rest decline.
+    // Sources whose rows are core typing's own (the lent linear temporary)
+    // or moved uses placed among them answer; the rest decline.
     assert_eq!(rejected.matched, LINEAR_REJECTED_MATCHED);
     let mut accepted = Tally::default();
     for (i, source) in LINEAR_ACCEPTED.iter().enumerate() {
@@ -4389,7 +4395,7 @@ const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
                  take(sink token);
              }
          }",
-        false,
+        true,
     ),
     // The same binding as two arguments of one call (E0301 first).
     (
