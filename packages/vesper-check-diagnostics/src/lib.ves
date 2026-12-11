@@ -43,7 +43,7 @@ use @vesper/ast::{
     ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
-use @vesper/ast::try_option::{desugar_option_tries, functions_end};
+use @vesper/ast::try_option::{desugar_option_tries, desugar_view_args, functions_end};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
     word32
@@ -1086,6 +1086,27 @@ pub fn struct_update_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
     struct_update_module(in a, inout ck, after, inout why)
 }
 
+// The module Rust lowers in place of `a`, where a `ChunkSeq` place is passed
+// where a shared `Slice` is expected (`Checker::view_args`): each such place as
+// `place.as_slice()`, spans from the first one past the module. None when `a`
+// has no such place, or has another rewrite pending.
+pub fn view_args_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
+    let words = checked_typing_input_words_of(in source, in a);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return Option::None;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let answers = ChunkSeq::new[u64]();
+    let texts = ChunkSeq::new[u8]();
+    let (typed, _) = typed_run(in bytes, in answers, in texts);
+    let mut ck = typed;
+    if ck.view_sites.len() == 0 || !view_rewrite_alone(inout ck) {
+        return Option::None;
+    }
+    let after = option_try_after(in a, in ck);
+    desugar_view_args(in a, in ck.view_sites, after)
+}
+
 // The first span past every function and typed expression of `a`, where the
 // spans of Rust's `for_sequences::desugar` start, for a module whose loops
 // are lowered before any other rewrite. NONE64 for a module with a rewrite
@@ -1099,6 +1120,15 @@ fn lent_loop_after(in a: Ast, in ck: Ck, loops_after: u64) -> u64 {
         return loops_after;
     }
     option_try_after(in a, in ck)
+}
+
+// Whether the view rewrite is the only one the first typing run asks for.
+fn view_rewrite_alone(inout ck: Ck) -> bool {
+    ck.option_tries.len() == 0
+        && !ck.early_try
+        && ck.struct_updates.len() == 0
+        && ck.box_coercions.len() == 0
+        && !rewrites_element_paths(in ck)
 }
 
 // Whether Rust rewrites the `?` core typing recorded: a view rewrite comes
@@ -3679,8 +3709,10 @@ fn diagnostic_past_source(in d: Diags, length: u64) -> bool {
 }
 
 // The most core typing runs the resolver loop makes: a chained trait call's
-// receiver type needs the answers of the calls before it, one run each.
-const MAX_RESOLVE_RUNS: u64 = 8;
+// receiver type needs the answers of the calls before it, one run each, and
+// a function stops at its first unanswered call, so a derived `Eq`/`Ord` of
+// a struct with many fields (one trait call per field) needs a run per field.
+const MAX_RESOLVE_RUNS: u64 = 64;
 
 // One run of core typing over the stream `bytes`, with `answers` for its
 // trait calls, and the number of types the input held.
@@ -4404,6 +4436,61 @@ fn checked_typed(
                 text.extend(in why_text(why).as_bytes());
                 return text;
             },
+        }
+    }
+    // A `ChunkSeq` place passed where a shared `Slice` is expected: Rust checks
+    // the module again with the place as `place.as_slice()` (`view_args`), and
+    // its rows are that second round's. The round runs into fresh rows, which
+    // replace this first round's (clean, and no other rewrite is pending).
+    if ck.view_sites.len() != 0 && !second && d.rows.len() == 0 && view_rewrite_alone(inout ck) {
+        let after = option_try_after(in a, in ck);
+        match desugar_view_args(in a, in ck.view_sites, after) {
+            Option::Some(rewritten) => {
+                let loops = if loops_after != NONE64 {
+                    loops_after
+                } else {
+                    after
+                };
+                let mut next = diags_new();
+                next.defer_world = d.defer_world;
+                next.tensor_lowered = d.tensor_lowered;
+                // The forwarded `dyn` arguments dyn lowering found before this
+                // chain: the second round checks them once pass 1 is clean.
+                next.dyn_forwards.extend(in d.dyn_forwards.as_slice());
+                next.synthetic_from = if d.synthetic_from != NONE64 {
+                    d.synthetic_from
+                } else {
+                    after
+                };
+                let answer = if !plain && !resolving {
+                    checked_typed(
+                        in source,
+                        in rewritten,
+                        false,
+                        in rewritten,
+                        false,
+                        scan_len,
+                        false,
+                        loops,
+                        inout next
+                    )
+                } else {
+                    checked_typed(
+                        in source,
+                        in rewritten,
+                        plain,
+                        in original,
+                        resolving,
+                        scan_len,
+                        false,
+                        loops,
+                        inout next
+                    )
+                };
+                let first_round = replace(inout d, sink next);
+                return answer;
+            },
+            Option::None => (),
         }
     }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check

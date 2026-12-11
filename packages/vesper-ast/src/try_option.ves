@@ -98,6 +98,8 @@ const UPDATE_FIELDS: u64 = 2;
 // followed by the start of the span the rewrite gave it.
 const UPDATE_PREFIX: Str = "$update";
 
+// The method that borrows a whole shared view of a sequence place.
+const VIEW_METHOD: Str = "as_slice";
 const OPTION_SOME: Str = "Option::Some";
 const OPTION_NONE: Str = "Option::None";
 const RESULT_OK: Str = "Result::Ok";
@@ -113,6 +115,9 @@ struct Rewrite {
     ast: Ast,
     tries: ChunkSeq[u64],
     updates: ChunkSeq[u64],
+    // The `start, end` pairs of the places `desugar_view_args` views.
+    views: ChunkSeq[u64],
+    as_slice: u32,
     next: u64,
     count: u64,
     some: u32,
@@ -538,6 +543,47 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
             rewrite_update(inout r, id, node, plan);
         }
     }
+    if r.views.len() != 0 && viewed(in r, node.start, node.end) {
+        rewrite_view(inout r, id, node);
+    }
+}
+
+// Whether the place spanning `start..end` is one of `r.views`.
+fn viewed(in r: Rewrite, start: u32, end: u32) -> bool {
+    let mut at: u64 = 0;
+    for _ in 0..r.views.len() {
+        if at >= r.views.len() {
+            break;
+        }
+        if u64_at(in r.views, at) == widen_u64(start)
+            && u64_at(in r.views, wrapping_add(at, 1)) == widen_u64(end)
+        {
+            return true;
+        }
+        at = wrapping_add(at, PAIR_WORDS);
+    }
+    false
+}
+
+// The shared whole view of the place `node` (`place.as_slice()`): the place
+// keeps its span, the call and its callee take fresh ones
+// (`script_ops::lower_view_args`).
+fn rewrite_view(inout r: Rewrite, id: u32, node: ExprNode) {
+    let receiver = r.ast.exprs.alloc(node).raw();
+    let at = fresh(inout r);
+    let callee = alloc_expr(inout r, EX_FIELD, at, at, receiver, r.as_slice, none());
+    let call = ExprNode {
+        kind: EX_CALL,
+        start: n32(at),
+        end: n32(wrapping_add(at, FRESH_WIDTH)),
+        a: callee,
+        b: 0,
+        c: 0,
+        d: none(),
+        e: none()
+    };
+    let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), call);
+    r.count = wrapping_add(r.count, 1);
 }
 
 // `update_plan` found no plan for the expression.
@@ -755,6 +801,8 @@ pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> A
         ast: ast,
         tries: copied,
         updates: ChunkSeq::new[u64](),
+        views: ChunkSeq::new[u64](),
+        as_slice: 0,
         next: after,
         count: 0,
         some: some,
@@ -779,6 +827,8 @@ pub fn desugar_struct_updates(sink ast: Ast, in plan: ChunkSeq[u64], after: u64)
         ast: ast,
         tries: ChunkSeq::new[u64](),
         updates: copied,
+        views: ChunkSeq::new[u64](),
+        as_slice: 0,
         next: after,
         count: 0,
         some: field,
@@ -789,6 +839,37 @@ pub fn desugar_struct_updates(sink ast: Ast, in plan: ChunkSeq[u64], after: u64)
     };
     rewrite_module(inout r);
     r.ast
+}
+
+// A copy of `a` in which every place whose span is in `views` (start and end
+// pairs, `Checker::view_args`) is `place.as_slice()`, or none when no
+// expression matches. `after` is past every span the module's checked world
+// uses.
+pub fn desugar_view_args(in a: Ast, in views: ChunkSeq[u64], after: u64) -> Option[Ast] {
+    let mut scratch = String::new();
+    let mut ast = ast_clone_in_heap(in a, inout scratch);
+    let as_slice = ast.names.intern(in VIEW_METHOD).id();
+    let mut copied = ChunkSeq::new[u64]();
+    copied.extend(in views.as_slice());
+    let mut r = Rewrite {
+        ast: ast,
+        tries: ChunkSeq::new[u64](),
+        updates: ChunkSeq::new[u64](),
+        views: copied,
+        as_slice: as_slice,
+        next: after,
+        count: 0,
+        some: as_slice,
+        absent: as_slice,
+        ok: as_slice,
+        err: as_slice,
+        field: as_slice
+    };
+    rewrite_module(inout r);
+    if r.count == 0 {
+        return Option::None;
+    }
+    Option::Some(sink r.ast)
 }
 
 fn method_ends(in a: Ast, list: u32, from: u64) -> u64 {
