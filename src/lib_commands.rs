@@ -72,7 +72,7 @@ impl LibFlags {
         optimize: bool,
         json: bool,
         exclusive: bool,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let job = self.job(command, input, output, target, optimize, exclusive)?;
         let library = export::compile_package_module(
             input,
@@ -84,7 +84,8 @@ impl LibFlags {
             Some(public),
         )
         .map_err(|e| e.to_string())?;
-        job.finish(&library, json)
+        job.finish(&library, json)?;
+        Ok(library.interface.functions.len())
     }
 
     fn job<'t>(

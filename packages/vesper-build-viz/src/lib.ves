@@ -1,0 +1,794 @@
+use @vesper/chroma-kit::palette::{
+    DAWN_COMMENT_SLATE, DAWN_EFFECT_IRIS, DAWN_FG_DEFAULT, DAWN_INOUT_CYAN, DAWN_KEYWORD_ROSE,
+    DAWN_LINEAR_AMBER, DAWN_WIRE_EMERALD, DUSK_COMMENT_SLATE, DUSK_EFFECT_IRIS, DUSK_FG_DEFAULT,
+    DUSK_INOUT_CYAN, DUSK_KEYWORD_ROSE, DUSK_LINEAR_AMBER, DUSK_WIRE_EMERALD
+};
+
+pub enum UiMode {
+    VizSilent,
+    VizStencil,
+    VizStream,
+    VizLive
+}
+
+pub enum Event {
+    BuildVizStart,
+    BuildVizGraph,
+    BuildVizParse,
+    BuildVizCheck,
+    BuildVizExport,
+    BuildVizOptimize,
+    BuildVizNoOptimize,
+    BuildVizCodegen,
+    BuildVizVerify,
+    BuildVizLink,
+    BuildVizComplete,
+    BuildVizFailed
+}
+
+pub enum ColorDepth {
+    VizBasic,
+    VizIndexed,
+    VizTrueColor
+}
+
+const SIMPLE: Str = "simple";
+const LIVE: Str = "live";
+const ANSI: Str = "ansi";
+const DUMB: Str = "dumb";
+const SYNC_START: Str = "\x1b[?2026h";
+const SYNC_END: Str = "\x1b[?2026l";
+const CLEAR_TO_EOL: Str = "\x1b[K";
+const METRIC_PREFIX_COLUMNS: u64 = 46;
+const LABEL_COLUMNS: u64 = 19;
+const HEADER_COLUMNS: u64 = 22;
+const PRISM_COLUMNS: u64 = 4;
+const DETAIL_PREFIX_COLUMNS: u64 = 28;
+const MAX_LIVE_METRIC_BYTES: u64 = 64;
+const NO_OPTIMIZATION: Str = "[NO-OPT]";
+const TAB_PROGRESS: Str = "\x1b]9;4;1;";
+const TAB_CLEAR: Str = "\x1b]9;4;0\x07";
+const TAB_END: Str = "\x07";
+const WIDE_COLUMNS: u64 = 120;
+const STANDARD_COLUMNS: u64 = 80;
+const COMPACT_BAR_COLUMNS: u64 = 26;
+const TOTAL_PHASES: u64 = 7;
+const PERCENT: u64 = 100;
+const RESET: Str = "\x1b[0m";
+const SGR: Str = "\x1b[";
+const SGR_INDEXED: Str = "\x1b[38;5;";
+const SGR_RGB: Str = "\x1b[38;2;";
+const RGB_RED_SHIFT: u64 = 16;
+const RGB_GREEN_SHIFT: u64 = 8;
+const CHANNEL_MASK: u64 = 255;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+const BACKGROUND_SEPARATOR: u8 = 59;
+const DIGIT_NINE: u64 = 57;
+const FIRST_LIGHT_INDEX: u64 = 7;
+const DARK_GRAY_INDEX: u64 = 8;
+const MAX_PALETTE_INDEX: u64 = 255;
+
+fn eq(in bytes: Slice[u8], in text: Str) -> bool {
+    let other = text.as_bytes();
+    if bytes.len() != other.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) != other.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn resolve_ui_mode(
+    in cli_flag: Slice[u8],
+    in env_ui: Slice[u8],
+    no_color: bool,
+    in term: Slice[u8],
+    stderr_is_tty: bool,
+    json: bool
+) -> UiMode {
+    if json || eq(in cli_flag, in SIMPLE) || eq(in env_ui, in SIMPLE) {
+        return UiMode::VizSilent;
+    }
+    if no_color || eq(in term, in DUMB) {
+        return UiMode::VizStencil;
+    }
+    let ansi = if cli_flag.len() != 0 {
+        eq(in cli_flag, in ANSI)
+    } else {
+        eq(in env_ui, in ANSI)
+    };
+    let live = if cli_flag.len() != 0 {
+        eq(in cli_flag, in LIVE)
+    } else {
+        eq(in env_ui, in LIVE)
+    };
+    if !ansi && (stderr_is_tty || live) {
+        return UiMode::VizLive;
+    }
+    UiMode::VizStream
+}
+
+pub fn color_depth(in term: Slice[u8], in colorterm: Slice[u8], tty: bool) -> ColorDepth {
+    if tty && (eq(in term, in "linux") || eq(in term, in "xterm-color")) {
+        return ColorDepth::VizBasic;
+    }
+    if tty && !eq(in colorterm, in "truecolor") && !eq(in colorterm, in "24bit") {
+        return ColorDepth::VizIndexed;
+    }
+    ColorDepth::VizTrueColor
+}
+
+pub fn light_background(in colorfgbg: Slice[u8]) -> bool {
+    let mut number = 0;
+    let mut valid = false;
+    for i in 0..colorfgbg.len() {
+        let byte = colorfgbg.try_get(i).unwrap_or(0);
+        if byte == BACKGROUND_SEPARATOR {
+            number = 0;
+            valid = false;
+        } else if widen_u64(byte) >= DIGIT_ZERO
+            && widen_u64(byte) <= DIGIT_NINE
+            && number <= MAX_PALETTE_INDEX
+        {
+            number = wrapping_add(
+                wrapping_mul(number, DECIMAL_BASE),
+                wrapping_sub(widen_u64(byte), DIGIT_ZERO)
+            );
+            valid = true;
+        } else {
+            number = wrapping_add(MAX_PALETTE_INDEX, 1);
+        }
+    }
+    valid && number >= FIRST_LIGHT_INDEX && number != DARK_GRAY_INDEX && number <= MAX_PALETTE_INDEX
+}
+
+fn push_dec(inout buf: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_dec(inout buf, value / DECIMAL_BASE);
+    }
+    buf.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+struct Swatch {
+    dusk: u64,
+    dawn: u64,
+    indexed: u64,
+    basic: u64
+}
+
+const PRIMARY: Swatch = Swatch {
+    dusk: DUSK_FG_DEFAULT,
+    dawn: DAWN_FG_DEFAULT,
+    indexed: 254,
+    basic: 37
+};
+const SLATE: Swatch = Swatch {
+    dusk: DUSK_COMMENT_SLATE,
+    dawn: DAWN_COMMENT_SLATE,
+    indexed: 103,
+    basic: 90
+};
+const AMBER: Swatch = Swatch {
+    dusk: DUSK_LINEAR_AMBER,
+    dawn: DAWN_LINEAR_AMBER,
+    indexed: 215,
+    basic: 33
+};
+const CYAN: Swatch = Swatch {
+    dusk: DUSK_INOUT_CYAN,
+    dawn: DAWN_INOUT_CYAN,
+    indexed: 80,
+    basic: 36
+};
+const IRIS: Swatch = Swatch {
+    dusk: DUSK_EFFECT_IRIS,
+    dawn: DAWN_EFFECT_IRIS,
+    indexed: 183,
+    basic: 35
+};
+const EMERALD: Swatch = Swatch {
+    dusk: DUSK_WIRE_EMERALD,
+    dawn: DAWN_WIRE_EMERALD,
+    indexed: 85,
+    basic: 32
+};
+const ROSE: Swatch = Swatch {
+    dusk: DUSK_KEYWORD_ROSE,
+    dawn: DAWN_KEYWORD_ROSE,
+    indexed: 211,
+    basic: 31
+};
+
+fn paint(
+    inout buf: ChunkSeq[u8],
+    in text: Str,
+    in swatch: Swatch,
+    mode: UiMode,
+    depth: ColorDepth,
+    dawn: bool
+) {
+    if let UiMode::VizStencil = mode {
+        buf.extend(in text.as_bytes());
+        return;
+    }
+    match depth {
+        ColorDepth::VizBasic => {
+            buf.extend(in SGR.as_bytes());
+            push_dec(inout buf, swatch.basic);
+        },
+        ColorDepth::VizIndexed => {
+            buf.extend(in SGR_INDEXED.as_bytes());
+            push_dec(inout buf, swatch.indexed);
+        },
+        ColorDepth::VizTrueColor => {
+            let hex = if dawn { swatch.dawn } else { swatch.dusk };
+            buf.extend(in SGR_RGB.as_bytes());
+            push_dec(inout buf, (hex >> RGB_RED_SHIFT) & CHANNEL_MASK);
+            buf.extend(in ";".as_bytes());
+            push_dec(inout buf, (hex >> RGB_GREEN_SHIFT) & CHANNEL_MASK);
+            buf.extend(in ";".as_bytes());
+            push_dec(inout buf, hex & CHANNEL_MASK);
+        },
+    }
+    buf.extend(in "m".as_bytes());
+    buf.extend(in text.as_bytes());
+    buf.extend(in RESET.as_bytes());
+}
+
+pub fn render_frame(
+    event: Event,
+    mode: UiMode,
+    depth: ColorDepth,
+    dawn: bool,
+    inout buf: ChunkSeq[u8]
+) {
+    render_snapshot(event, mode, depth, dawn, STANDARD_COLUMNS, 0, in "", inout buf);
+}
+
+fn phase_label(event: Event) -> Str {
+    match event {
+        Event::BuildVizGraph => "loom·graph",
+        Event::BuildVizParse => "forge·parse",
+        Event::BuildVizCheck => "check·place",
+        Event::BuildVizExport => "export·abi",
+        Event::BuildVizOptimize | Event::BuildVizNoOptimize => "fusion·opt",
+        Event::BuildVizCodegen => "codegen·isa",
+        Event::BuildVizVerify => "verify·s5",
+        Event::BuildVizLink => "link·seal",
+        _ => "",
+    }
+}
+
+fn phase_index(event: Event) -> u64 {
+    match event {
+        Event::BuildVizGraph => 1,
+        Event::BuildVizParse => 2,
+        Event::BuildVizCheck => 3,
+        Event::BuildVizExport => 4,
+        Event::BuildVizOptimize | Event::BuildVizNoOptimize => 4,
+        Event::BuildVizCodegen => 5,
+        Event::BuildVizVerify => 6,
+        Event::BuildVizLink => TOTAL_PHASES,
+        _ => 0,
+    }
+}
+
+fn progress_bar(inout buf: ChunkSeq[u8], index: u64, mode: UiMode, depth: ColorDepth, dawn: bool) {
+    for slot in 0..TOTAL_PHASES {
+        if slot < index {
+            paint(inout buf, in "━", in CYAN, mode, depth, dawn);
+        } else {
+            paint(inout buf, in "─", in SLATE, mode, depth, dawn);
+        }
+    }
+}
+
+// The renderer tracks which phases actually ran and how many rows may be
+// repainted. Hosts park the frame when another writer can print to stderr.
+pub struct HudState {
+    rows: u64,
+    seen: u64,
+    latest: u64,
+    exports: bool,
+    details: String,
+    last: String
+}
+
+pub fn new_hud() -> HudState {
+    HudState {
+        rows: 0,
+        seen: 0,
+        latest: 0,
+        exports: false,
+        details: String::new(),
+        last: String::new()
+    }
+}
+
+pub fn park_hud(inout hud: HudState) {
+    hud.rows = 0;
+}
+
+fn event_at(index: u64, exports: bool) -> Event {
+    match index {
+        1 => Event::BuildVizGraph,
+        2 => Event::BuildVizParse,
+        3 => Event::BuildVizCheck,
+        4 => if exports {
+            Event::BuildVizExport
+        } else {
+            Event::BuildVizOptimize
+        },
+        5 => Event::BuildVizCodegen,
+        6 => Event::BuildVizVerify,
+        _ => Event::BuildVizLink,
+    }
+}
+
+fn short_label(event: Event) -> Str {
+    match event {
+        Event::BuildVizGraph => "graph",
+        Event::BuildVizParse => "parse",
+        Event::BuildVizCheck => "check",
+        Event::BuildVizExport => "ABI",
+        Event::BuildVizOptimize => "opt",
+        Event::BuildVizCodegen => "ISA",
+        Event::BuildVizVerify => "S5",
+        _ => "link",
+    }
+}
+
+fn phase_rail(
+    inout buf: ChunkSeq[u8],
+    in hud: HudState,
+    wide: bool,
+    depth: ColorDepth,
+    dawn: bool
+) {
+    for index in 1..wrapping_add(TOTAL_PHASES, 1) {
+        let event = event_at(index, hud.exports);
+        let name = if wide {
+            phase_label(event)
+        } else {
+            short_label(event)
+        };
+        buf.extend(in "  ".as_bytes());
+        if index == hud.latest {
+            paint(inout buf, in "▸", in AMBER, UiMode::VizLive, depth, dawn);
+        } else if (hud.seen & phase_bit(index)) != 0 {
+            paint(inout buf, in "●", in EMERALD, UiMode::VizLive, depth, dawn);
+        } else {
+            paint(inout buf, in "○", in SLATE, UiMode::VizLive, depth, dawn);
+        }
+        buf.extend(in " ".as_bytes());
+        buf.extend(in name.as_bytes());
+    }
+}
+
+fn furthest_phase(in hud: HudState) -> u64 {
+    let mut index = TOTAL_PHASES;
+    while index != 0 && (hud.seen & phase_bit(index)) == 0 {
+        index = wrapping_sub(index, 1);
+    }
+    index
+}
+
+fn phase_bit(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
+}
+
+fn move_up(inout buf: ChunkSeq[u8], rows: u64) {
+    if rows != 0 {
+        buf.extend(in SGR.as_bytes());
+        push_dec(inout buf, rows);
+        buf.extend(in "A\r".as_bytes());
+    }
+}
+
+fn remember_metric(inout hud: HudState, columns: u64, count: u64, in units: Str) {
+    let label = units.as_bytes();
+    if columns < WIDE_COLUMNS || label.len() == 0 || label.len() > MAX_LIVE_METRIC_BYTES {
+        return;
+    }
+    let mut next: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_dec(inout next, count);
+    next.extend(in " ".as_bytes());
+    next.extend(in label);
+    if eq(in next.as_slice(), in hud.last.as_str()) {
+        return;
+    }
+    if hud.last.len() != 0 {
+        let details = {
+            let mut details: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let last = hud.last.as_str();
+            let earlier = hud.details.as_str();
+            let separator = "  ".as_bytes();
+            let bytes = wrapping_add(wrapping_add(earlier.len(), last.len()), separator.len());
+            if earlier.len() != 0 && bytes < wrapping_sub(columns, DETAIL_PREFIX_COLUMNS) {
+                details.extend(in earlier.as_bytes());
+                details.extend(in separator);
+            }
+            details.extend(in last.as_bytes());
+            as_string(in details.as_slice())
+        };
+        hud.details = details;
+    }
+    hud.last = as_string(in next.as_slice());
+}
+
+fn as_string(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
+fn phase_line(
+    inout buf: ChunkSeq[u8],
+    event: Event,
+    mode: UiMode,
+    depth: ColorDepth,
+    dawn: bool,
+    columns: u64,
+    count: u64,
+    in units: Str
+) {
+    let live = if let UiMode::VizLive = mode {
+        true
+    } else {
+        false
+    };
+    let compact = live && columns < STANDARD_COLUMNS;
+    if !live || columns >= LABEL_COLUMNS {
+        buf.extend(in "  ".as_bytes());
+    }
+    match event {
+        Event::BuildVizStart => {
+            if !live || columns >= PRISM_COLUMNS {
+                paint(inout buf, in "\\\\", in AMBER, mode, depth, dawn);
+                paint(inout buf, in "|", in CYAN, mode, depth, dawn);
+            } else {
+                paint(inout buf, in "▸", in AMBER, mode, depth, dawn);
+            }
+            if !live || columns >= HEADER_COLUMNS {
+                paint(inout buf, in "//", in IRIS, mode, depth, dawn);
+                paint(inout buf, in "  vesper build", in PRIMARY, mode, depth, dawn);
+            }
+        },
+        Event::BuildVizComplete => {
+            paint(inout buf, in "●", in EMERALD, mode, depth, dawn);
+            if !live || columns >= LABEL_COLUMNS {
+                buf.extend(in " Build complete".as_bytes());
+            }
+        },
+        Event::BuildVizFailed => {
+            paint(inout buf, in "◆", in ROSE, mode, depth, dawn);
+            if !live || columns >= LABEL_COLUMNS {
+                buf.extend(in " Build failed".as_bytes());
+            }
+        },
+        phase => {
+            paint(inout buf, in "▸", in AMBER, mode, depth, dawn);
+            if !live || columns >= LABEL_COLUMNS {
+                let name = phase_label(phase);
+                buf.extend(in " ".as_bytes());
+                paint(inout buf, in name, in PRIMARY, mode, depth, dawn);
+            }
+            if let Event::BuildVizNoOptimize = phase {
+                if !compact {
+                    buf.extend(in "  ".as_bytes());
+                    paint(inout buf, in NO_OPTIMIZATION, in SLATE, mode, depth, dawn);
+                }
+            }
+            // Count bytes conservatively for metrics. The fixed part of the
+            // row reserves space for the phase label and a full u64 count.
+            let bytes = units.as_bytes();
+            if !compact
+                && bytes.len() != 0
+                && (!live || bytes.len() < wrapping_sub(columns, METRIC_PREFIX_COLUMNS))
+            {
+                buf.extend(in "  ".as_bytes());
+                push_dec(inout buf, count);
+                buf.extend(in " ".as_bytes());
+                buf.extend(in bytes);
+            }
+            if compact && columns >= COMPACT_BAR_COLUMNS {
+                buf.extend(in "  ".as_bytes());
+                progress_bar(inout buf, phase_index(phase), mode, depth, dawn);
+            }
+        },
+    }
+}
+
+pub fn render_snapshot(
+    event: Event,
+    mode: UiMode,
+    depth: ColorDepth,
+    dawn: bool,
+    columns: u64,
+    count: u64,
+    in units: Str,
+    inout buf: ChunkSeq[u8]
+) {
+    let mut hud = new_hud();
+    render_update(inout hud, event, mode, depth, dawn, columns, count, in units, inout buf);
+}
+
+pub fn render_update(
+    inout hud: HudState,
+    event: Event,
+    mode: UiMode,
+    depth: ColorDepth,
+    dawn: bool,
+    columns: u64,
+    count: u64,
+    in units: Str,
+    inout buf: ChunkSeq[u8]
+) {
+    render_in_place(inout hud, event, mode, depth, dawn, columns, count, in units, true, inout buf);
+}
+
+fn render_in_place(
+    inout hud: HudState,
+    event: Event,
+    mode: UiMode,
+    depth: ColorDepth,
+    dawn: bool,
+    columns: u64,
+    count: u64,
+    in units: Str,
+    persist_metric: bool,
+    inout buf: ChunkSeq[u8]
+) {
+    if let UiMode::VizSilent = mode {
+        return;
+    }
+    if let UiMode::VizLive = mode {
+        render_live(
+            inout hud,
+            event,
+            depth,
+            dawn,
+            columns,
+            count,
+            in units,
+            persist_metric,
+            inout buf
+        );
+    } else {
+        phase_line(inout buf, event, mode, depth, dawn, columns, count, in units);
+        buf.extend(in "\n".as_bytes());
+    }
+}
+
+fn render_live(
+    inout hud: HudState,
+    event: Event,
+    depth: ColorDepth,
+    dawn: bool,
+    columns: u64,
+    count: u64,
+    in units: Str,
+    persist_metric: bool,
+    inout buf: ChunkSeq[u8]
+) {
+    let complete = if let Event::BuildVizComplete = event {
+        true
+    } else {
+        false
+    };
+    let failed = if let Event::BuildVizFailed = event {
+        true
+    } else {
+        false
+    };
+    let wide = columns >= WIDE_COLUMNS;
+    let rows = if wide {
+        3
+    } else if columns >= STANDARD_COLUMNS {
+        2
+    } else {
+        1
+    };
+    // A resize can reflow the previous frame. Leave that frame intact.
+    let replace = !failed && hud.rows == rows;
+    if let Event::BuildVizStart = event {
+        hud.seen = 0;
+        hud.latest = 0;
+        hud.exports = false;
+    }
+    if let Event::BuildVizExport = event {
+        hud.exports = true;
+    }
+    let index = phase_index(event);
+    if hud.latest != index && !complete && !failed {
+        hud.details = String::new();
+        hud.last = String::new();
+    }
+    if index != 0 {
+        hud.seen = hud.seen | phase_bit(index);
+        hud.latest = index;
+        if persist_metric {
+            remember_metric(inout hud, columns, count, in units);
+        }
+    }
+    let furthest = furthest_phase(in hud);
+    buf.extend(in SYNC_START.as_bytes());
+    if replace {
+        move_up(inout buf, rows);
+    }
+    if columns > 1 {
+        phase_line(inout buf, event, UiMode::VizLive, depth, dawn, columns, count, in units);
+    }
+    if complete || failed {
+        if failed && hud.latest != 0 && columns >= STANDARD_COLUMNS {
+            let stopped = phase_label(event_at(hud.latest, hud.exports));
+            buf.extend(in " during ".as_bytes());
+            paint(inout buf, in stopped, in ROSE, UiMode::VizLive, depth, dawn);
+        }
+        if replace {
+            buf.extend(in CLEAR_TO_EOL.as_bytes());
+            for _ in 1..rows {
+                buf.extend(in "\n\r".as_bytes());
+                buf.extend(in CLEAR_TO_EOL.as_bytes());
+            }
+            move_up(inout buf, wrapping_sub(rows, 1));
+        }
+        hud.rows = 0;
+    } else {
+        buf.extend(in CLEAR_TO_EOL.as_bytes());
+        if rows > 1 {
+            buf.extend(in "\n  │ ".as_bytes());
+            progress_bar(inout buf, furthest, UiMode::VizLive, depth, dawn);
+            if wide {
+                buf.extend(in "  phase ".as_bytes());
+                push_dec(inout buf, furthest);
+                buf.extend(in "/".as_bytes());
+                push_dec(inout buf, TOTAL_PHASES);
+                if hud.details.len() != 0
+                    && hud.details.len() < wrapping_sub(columns, DETAIL_PREFIX_COLUMNS)
+                {
+                    buf.extend(in "  ".as_bytes());
+                    paint(
+                        inout buf,
+                        in hud.details.as_str(),
+                        in SLATE,
+                        UiMode::VizLive,
+                        depth,
+                        dawn
+                    );
+                }
+                buf.extend(in CLEAR_TO_EOL.as_bytes());
+                buf.extend(in "\n  │".as_bytes());
+            }
+            phase_rail(inout buf, in hud, wide, depth, dawn);
+            buf.extend(in CLEAR_TO_EOL.as_bytes());
+        }
+        hud.rows = rows;
+    }
+    buf.extend(in SYNC_END.as_bytes());
+    if complete || failed {
+        buf.extend(in TAB_CLEAR.as_bytes());
+    } else {
+        buf.extend(in TAB_PROGRESS.as_bytes());
+        push_dec(inout buf, wrapping_mul(furthest, PERCENT) / TOTAL_PHASES);
+        buf.extend(in TAB_END.as_bytes());
+    }
+    buf.extend(in "\n".as_bytes());
+}
+
+// A timer can select a narrow frame without entering the Vesper runtime.
+pub fn render_codegen_frames(
+    inout hud: HudState,
+    depth: ColorDepth,
+    dawn: bool,
+    inout packet: ChunkSeq[u8]
+) {
+    let active_rows = hud.rows;
+    for columns in [1u64, LABEL_COLUMNS, COMPACT_BAR_COLUMNS, STANDARD_COLUMNS, WIDE_COLUMNS] {
+        park_hud(inout hud);
+        packet.push(wrapping_u8(columns));
+        packet.push(
+            if columns >= WIDE_COLUMNS {
+                3
+            } else if columns >= STANDARD_COLUMNS {
+                2
+            } else {
+                1
+            }
+        );
+        render_update(
+            inout hud,
+            Event::BuildVizCodegen,
+            UiMode::VizLive,
+            depth,
+            dawn,
+            columns,
+            0,
+            in "",
+            inout packet
+        );
+        packet.push(0);
+    }
+    hud.rows = active_rows;
+}
+
+pub fn hud_rows(in hud: HudState) -> u64 {
+    hud.rows
+}
+
+pub fn resume_hud(inout hud: HudState, rows: u64) {
+    hud.rows = rows;
+}
+
+// Scalar bridge for the reference CLI's evaluator. The shipped CLI uses
+// the typed entry above.
+pub fn render_reference(
+    event_index: u64,
+    mode_index: u64,
+    depth_index: u64,
+    dawn: bool,
+    columns: u64,
+    count: u64,
+    in units: Str,
+    previous_rows: u64,
+    seen: u64,
+    latest: u64,
+    exports: bool,
+    sink details: String,
+    sink last: String,
+    persist_metric: bool
+) -> (String, u64, u64, u64, bool, String, String) {
+    let event = match event_index {
+        0 => Event::BuildVizStart,
+        1 => Event::BuildVizGraph,
+        2 => Event::BuildVizParse,
+        3 => Event::BuildVizCheck,
+        4 => Event::BuildVizExport,
+        5 => Event::BuildVizOptimize,
+        6 => Event::BuildVizCodegen,
+        7 => Event::BuildVizVerify,
+        8 => Event::BuildVizLink,
+        9 => Event::BuildVizComplete,
+        11 => Event::BuildVizNoOptimize,
+        _ => Event::BuildVizFailed,
+    };
+    let mode = match mode_index {
+        1 => UiMode::VizStencil,
+        2 => UiMode::VizStream,
+        3 => UiMode::VizLive,
+        _ => UiMode::VizSilent,
+    };
+    let depth = match depth_index {
+        0 => ColorDepth::VizBasic,
+        1 => ColorDepth::VizIndexed,
+        _ => ColorDepth::VizTrueColor,
+    };
+    let mut frame: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut hud = HudState {
+        rows: previous_rows,
+        seen: seen,
+        latest: latest,
+        exports: exports,
+        details: details,
+        last: last
+    };
+    render_in_place(
+        inout hud,
+        event,
+        mode,
+        depth,
+        dawn,
+        columns,
+        count,
+        in units,
+        persist_metric,
+        inout frame
+    );
+    let result = as_string(in frame.as_slice());
+    (result, hud.rows, hud.seen, hud.latest, hud.exports, hud.details, hud.last)
+}

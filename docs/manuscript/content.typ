@@ -3503,6 +3503,10 @@ The current command list and flags are defined by `vesper --help` and the per-co
 
 *Direct script invocation.* `vesper SCRIPT.ves [ARGS...]` launches a script, as does an extensionless path with a shebang. Use `vesper run --aot SCRIPT.ves -- ARGS...` to select the native tier explicitly. The same entry accepts `--jit` and `--sandbox`. Arguments after `--` go to the script. Existing package invocations use `vesper run`, `vesper jit`, or `vesper build` with a `Loom.toml` directory.
 
+*Build progress.* `vesper build` writes progress to standard error. With redirected standard error, including typical CI runs, the default is an append-only 24-bit ANSI stream. On an interactive terminal, `auto` uses synchronized updates and selects 24-bit color when `COLORTERM=truecolor` or `COLORTERM=24bit`, with indexed color as the fallback. `TERM=linux` and `TERM=xterm-color` select basic color. A nonempty `NO_COLOR` or `TERM=dumb` selects a monochrome stream. The default palette is Vesper Dusk. Set `VESPER_THEME=dawn` to use Vesper Dawn.
+
+`--ui=ansi` selects append-only output, and `--ui=live` selects synchronized updates. `VESPER_BUILD_UI` supplies the mode when no flag is given. `--simple`, `--ui=simple`, `VESPER_BUILD_UI=simple`, and `--json` suppress all visualizer output. The progress rows name stages reached by the build, and the closing row reports success or failure. Build summaries stay on standard output, and the selected UI mode leaves diagnostics and exit statuses intact. See #link(<app-b-7>)[Appendix B.7] for the terminal rendering and pipeline phase names.
+
 === 11.5 Confinement, WASI Sandbox, and `redb` Store (`crates/vesper-loom-*`)
 <ch-10-5>
 
@@ -15742,5 +15746,27 @@ pub fn emit_favicon_16_svg(palette: &ChromaPalette) -> String {
     )
 }
 ```
+=== B.7 Terminal Build Visualizer
+<app-b-7>
+
+The terminal header uses the linear amber, projection cyan, and effect iris of the Disjoint Field-Tree Prism. Active phases use a triangular marker, completion uses an emerald circle, and failure uses a rose diamond. The monochrome rendering preserves those shapes. A terminal that reports a light background through the last index of `COLORFGBG` uses the Dawn palette. The TrueColor renderer uses the sRGB values of the Chroma swatches in its SGR parameters and resets the style after each colored span.
+
+The phase names correspond to work in the selected build path. `loom·graph` covers package loading, `forge·parse` covers the front end, and `check·place` covers semantic checking. A library export uses `export·abi`, while an optimizing build can report `fusion·opt`. `codegen·isa` identifies target code generation, `verify·s5` identifies native verification, and `link·seal` identifies a separate link step. A build reports the phases its driver reaches.
+
+The reference and self-hosted drivers render phase frames with the same Vesper renderer. Live mode displays a compact row below 80 terminal columns, with an inline progress strip from 26 columns. From 80 columns the second row carries the progress strip and abbreviated phase labels. At 120 columns the frame includes a phase count and a third row with the full phase labels. The drivers use the terminal width when the host provides it, then `COLUMNS` or an 88-column default.
+
+Phase updates repaint the frame in place between paired DEC synchronized-update sequences. The drivers preserve its last frame before another writer can send output to standard error. OSC 9;4 reports progress in the terminal tab on the primary screen. Completion or a reported build failure clears tab progress. On Unix both drivers also clear tab progress and restore the cursor on interruption when the signal has its default disposition. The self-hosted Windows driver does the same on console interruption and lets normal control handling continue. Append-only mode emits no cursor or tab controls.
+
+The drivers can report source size for a standalone file, object size after code generation, artifact size after linking, and exported function counts for libraries. The optimization phase marks a disabled optimizer with a slate badge. The self-hosted driver reports CST tokens, use of Forge expansion, and checked functions for supported standalone builds. Its Cranelift path counts emitted functions, optimized functions, vectorized loops, and generated cold helpers. Link-plan telemetry counts Bridge libraries and object inputs. The direct verified code generator can report instruction count, code size, and successful range certificate validation.
+
+The reference driver also reports loaded source files, Bridge declarations, parsed items, checked functions, accepted AST rewrites, and verifier results where those counts are available. It reports the number of objects loaded from the package build cache and the resolved Unix linker driver for hosted builds. The reference driver reports Cranelift cache hits against the number of compiled functions in both live and append-only modes. Its live view samples up to four active workers every 50 milliseconds during a parallel function batch. At standard and wide widths it redraws the phase and worker counters together. From 120 columns the worker strip shows each active worker's one-based position in its assigned chunk. The self-hosted native CLI samples terminal width and completed serial Cranelift function definitions every 50 milliseconds during code generation. Its phase updates also recheck terminal width.
+
+In TrueColor modes, the build uses the selected Chroma palette for available source excerpts in terminal diagnostics. The diagnostic messages and their source positions retain the regular terminal layout. Both drivers use mapped compiler spans to place curly underlines for ownership diagnostics. The self-hosted driver maps spans through Forge expansion before marking the original excerpt. For a standalone source file, the self-hosted driver shows the original declaration when the native backend identifies a function that resolves uniquely in that file. Errors without a source location retain the plain diagnostic message. Simple, monochrome, and JSON modes retain their uncolored diagnostic output.
+
+==== Proposed Pipeline Telemetry
+
+Proposed additions include package capability ceilings, schema-step derivation keys, parse recovery counts, discharged linear obligations, and verified disjoint projections. Other proposed metrics cover interface and binding generation, inlining and bounds hoisting, component composition, and the TDX RTMR or Arm CCA REM digest.
+
+The self-hosted Cranelift driver uses serial code generation. Worker cache counters and Stage-5 machine-verifier results in the current display describe the reference driver.
 ]
 ]

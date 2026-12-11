@@ -66,16 +66,17 @@ impl FunctionCache {
         isa: &dyn TargetIsa,
         ctx: &mut Context,
         ctrl: &mut ControlPlane,
-    ) -> ModuleResult<()> {
+    ) -> ModuleResult<bool> {
         match self.0.get_or_init(open_store) {
             Some(store) => {
-                ctx.compile_with_cache(isa, &mut Stencils(store), ctrl)?;
+                let (_, hit) = ctx.compile_with_cache(isa, &mut Stencils(store), ctrl)?;
+                Ok(hit)
             }
             None => {
                 ctx.compile(isa, ctrl)?;
+                Ok(false)
             }
         }
-        Ok(())
     }
 
     #[expect(
@@ -89,7 +90,7 @@ impl FunctionCache {
         ctx: &mut Context,
         ctrl: &mut ControlPlane,
     ) -> ModuleResult<()> {
-        self.compile(module.isa(), ctx, ctrl)?;
+        let cache_hit = self.compile(module.isa(), ctx, ctrl)?;
         let buffer = &ctx
             .compiled_code()
             .expect("runtime helper was compiled")
@@ -99,6 +100,8 @@ impl FunctionCache {
             .iter()
             .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id))
             .collect::<Vec<_>>();
-        module.define_function_bytes(id, u64::from(buffer.alignment), buffer.data(), &relocs)
+        module.define_function_bytes(id, u64::from(buffer.alignment), buffer.data(), &relocs)?;
+        super::parallel::record_serial_function(cache_hit);
+        Ok(())
     }
 }

@@ -43,6 +43,7 @@ pub struct Command<'a> {
     pub linker: &'a str,
     pub link_search: &'a [PathBuf],
     pub json: bool,
+    pub ui: &'a crate::build_viz::BuildUi,
     /// `--verify`, `--verify-policy`, `--tee` or `--codegen` was given.
     pub exclusive: bool,
 }
@@ -83,7 +84,7 @@ pub fn run(c: Command<'_>) -> Result<(), String> {
                 return Err(error.to_string());
             }
             let localized: Vec<_> = ds.iter().map(|d| c.package.sources.localize(d)).collect();
-            crate::package_diagnostics(c.package, &localized, c.json);
+            crate::package_diagnostics(c.package, &localized, c.json, c.ui.diagnostic_dawn());
             return Err(format!("{} semantic error(s)", localized.len()));
         }
     };
@@ -110,7 +111,10 @@ pub fn run(c: Command<'_>) -> Result<(), String> {
             println!("{value}");
             Ok(())
         }
-        "build" if wasm => build_wasm(&c, &checked),
+        "build" if wasm => {
+            c.ui.phase(crate::build_viz::Phase::Codegen);
+            build_wasm(&c, &checked)
+        }
         "build" => {
             println!("built {}", build(&c, &checked, &imports)?.display());
             Ok(())
@@ -426,6 +430,7 @@ pub(crate) fn build_with_objects(
     let path = c.output.clone().unwrap_or_else(|| PathBuf::from("a.out"));
     // `native_code` runs the verifiers that capability effects
     // (`ConstTime`, `Realtime`, `DetFloat`) imply, as for any executable.
+    c.ui.phase(crate::build_viz::Phase::Codegen);
     let (bytes, _) = checked
         .with_lowering(c.target, |world| {
             crate::native_code(
@@ -435,7 +440,7 @@ pub(crate) fn build_with_objects(
                 (c.optimize, crate::NativeArtifact::Executable),
                 &Default::default(),
                 None,
-                (&c.package.package, || ""),
+                (&c.package.package, || "", c.ui),
             )
         })
         .map_err(|e| e.to_string())?;
@@ -457,13 +462,20 @@ pub(crate) fn link_objects<'a>(
     let (names, used) = link_inputs(checked, imports);
     let mut objects = match prepared {
         Some(objects) => objects.to_vec(),
-        None => package_objects(c, &scratch.0, &used)?,
+        None => {
+            if !used.is_empty() {
+                c.ui.park();
+            }
+            package_objects(c, &scratch.0, &used)?
+        }
     };
     for (index, bytes) in dependencies.into_iter().enumerate() {
         let dependency_object = scratch.0.join(format!("vesper-dependencies-{index}.o"));
         fs::write(&dependency_object, bytes).map_err(|e| e.to_string())?;
         objects.push(dependency_object);
     }
+    c.ui.phase(crate::build_viz::Phase::Link);
+    c.ui.park();
     link_executable(c, &object, &objects, path, &names)
 }
 

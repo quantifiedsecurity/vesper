@@ -178,25 +178,38 @@ fn install_proposal(
 
 /// Returns whether a rewrite or an inferred let annotation changed the module.
 pub fn optimize(module: &mut Module, types: &TypeMap) -> bool {
-    let mut changed = false;
+    let stats = optimize_with_stats(module, types);
+    stats.rewrites != 0 || stats.annotations != 0
+}
+
+#[derive(Default)]
+pub struct OptimizeStats {
+    /// Distinct expressions replaced by an accepted, verified rewrite.
+    pub rewrites: u64,
+    /// Let annotations added from the checked type map.
+    pub annotations: u64,
+}
+
+pub fn optimize_with_stats(module: &mut Module, types: &TypeMap) -> OptimizeStats {
+    let mut stats = OptimizeStats::default();
     for item in &mut module.items {
         match item {
             Item::Function(f) => {
                 if let Some(e) = &mut f.body {
-                    visit(e, types, &mut changed);
+                    visit(e, types, &mut stats);
                 }
             }
             Item::Impl { methods, .. } => {
                 for f in methods {
                     if let Some(e) = &mut f.body {
-                        visit(e, types, &mut changed);
+                        visit(e, types, &mut stats);
                     }
                 }
             }
             _ => {}
         }
     }
-    changed
+    stats
 }
 /// An installed producer's step at `e`: true when `e` is done (installed,
 /// unchanged or refused), false at a barrier.
@@ -205,7 +218,7 @@ fn installed_step(
     types: &TypeMap,
     table: &OptimizeTable,
     propose: ProposeFn,
-    changed: &mut bool,
+    stats: &mut OptimizeStats,
 ) -> bool {
     match propose(e, types, WitnessLimits::default()) {
         Ok(Proposal::Candidate(p)) => {
@@ -216,7 +229,7 @@ fn installed_step(
                 mut spent,
             } = *p;
             if (table.verify)(e, &candidate, types, &certificate, limits, &mut spent).is_ok() {
-                *changed |= *e != candidate;
+                stats.rewrites += u64::from(*e != candidate);
                 *e = candidate;
             }
             true
@@ -226,40 +239,41 @@ fn installed_step(
     }
 }
 
-fn visit(e: &mut Expr, types: &TypeMap, changed: &mut bool) {
+fn visit(e: &mut Expr, types: &TypeMap, stats: &mut OptimizeStats) {
     // Admit maximal islands before child edits so type/callee origins still
     // refer to the checked source. Refusal never retries an admitted island's
     // children; only a true unsupported barrier permits ordinary traversal.
     if let Some(table) = OPTIMIZE.get()
         && let Some(propose) = table.propose
     {
-        if installed_step(e, types, table, propose, changed) {
+        if installed_step(e, types, table, propose, stats) {
             return;
         }
     } else {
         match certificate::propose_rewrite(e, types, WitnessLimits::default()) {
             Ok(RewriteOutcome::Candidate(proposal)) => {
                 let differs = *e != proposal.candidate;
-                *changed |= install_proposal(e, types, proposal).is_ok() && differs;
+                stats.rewrites +=
+                    u64::from(install_proposal(e, types, proposal).is_ok() && differs);
                 return;
             }
             Ok(RewriteOutcome::Unchanged) | Err(_) => return,
             Ok(RewriteOutcome::Barrier) => {}
         }
     }
-    visit_children(e, types, changed);
+    visit_children(e, types, stats);
 }
 
-fn visit_children(e: &mut Expr, types: &TypeMap, changed: &mut bool) {
+fn visit_children(e: &mut Expr, types: &TypeMap, stats: &mut OptimizeStats) {
     match &mut e.kind {
         ExprKind::Tuple(es) => {
             for e in es {
-                visit(e, types, changed)
+                visit(e, types, stats)
             }
         }
         ExprKind::Struct { fields, .. } => {
             for (_, e) in fields {
-                visit(e, types, changed)
+                visit(e, types, stats)
             }
         }
         ExprKind::Block { statements, tail } => {
@@ -270,49 +284,47 @@ fn visit_children(e: &mut Expr, types: &TypeMap, changed: &mut bool) {
                             && let Some(t) = types.get(&(value.span.start, value.span.end))
                         {
                             let inferred = crate::numeric::default_type(t);
-                            *changed |= *ty != inferred;
+                            stats.annotations += u64::from(*ty != inferred);
                             *ty = inferred;
                         }
-                        visit(value, types, changed)
+                        visit(value, types, stats)
                     }
-                    Statement::Expr(e) => visit(e, types, changed),
+                    Statement::Expr(e) => visit(e, types, stats),
                 }
             }
             if let Some(e) = tail {
-                visit(e, types, changed)
+                visit(e, types, stats)
             }
         }
         ExprKind::Call { callee, args, .. } => {
-            visit(callee, types, changed);
+            visit(callee, types, stats);
             for a in args {
-                visit(&mut a.expr, types, changed)
+                visit(&mut a.expr, types, stats)
             }
         }
-        ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Unary(_, e) => {
-            visit(e, types, changed)
-        }
+        ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Unary(_, e) => visit(e, types, stats),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Assign(_, a, b) => {
-            visit(a, types, changed);
-            visit(b, types, changed)
+            visit(a, types, stats);
+            visit(b, types, stats)
         }
         ExprKind::If {
             condition,
             then,
             otherwise,
         } => {
-            visit(condition, types, changed);
-            visit(then, types, changed);
+            visit(condition, types, stats);
+            visit(then, types, stats);
             if let Some(e) = otherwise {
-                visit(e, types, changed)
+                visit(e, types, stats)
             }
         }
         ExprKind::Match { value, arms } => {
-            visit(value, types, changed);
+            visit(value, types, stats);
             for (_, e) in arms {
-                visit(e, types, changed)
+                visit(e, types, stats)
             }
         }
-        ExprKind::Closure { body, .. } => visit(body, types, changed),
+        ExprKind::Closure { body, .. } => visit(body, types, stats),
         ExprKind::Handle {
             state,
             body,
@@ -321,12 +333,12 @@ fn visit_children(e: &mut Expr, types: &TypeMap, changed: &mut bool) {
             ..
         } => {
             if let Some((_, e)) = state {
-                visit(e, types, changed)
+                visit(e, types, stats)
             }
-            visit(body, types, changed);
-            visit(&mut ret.body, types, changed);
+            visit(body, types, stats);
+            visit(&mut ret.body, types, stats);
             for c in ops {
-                visit(&mut c.body, types, changed)
+                visit(&mut c.body, types, stats)
             }
         }
         k @ (ExprKind::Loop(_)
@@ -336,7 +348,7 @@ fn visit_children(e: &mut Expr, types: &TypeMap, changed: &mut bool) {
         | ExprKind::Continue
         | ExprKind::Return(_)) => {
             for c in k.control_children_mut().into_iter().flatten() {
-                visit(c, types, changed)
+                visit(c, types, stats)
             }
         }
         _ => {}

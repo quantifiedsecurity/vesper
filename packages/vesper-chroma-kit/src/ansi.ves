@@ -1,0 +1,339 @@
+// Terminal rendering shared by the highlighter and compiler diagnostics.
+use self::model::{
+    CLASS_EFFECT_ABORTABLE, CLASS_WHITESPACE, Highlight, TIER_LOSSLESS, no_fallback, tier0_highlight
+};
+use self::palette::{THEME_DAWN, THEME_DUSK, swatch_hex};
+use @vesper/tool-kit::{push_decimal};
+
+const SET_FOREGROUND: Str = "\x1b[38;2;";
+const RESET: Str = "\x1b[0m";
+const UNDERLINE: Str = "\x1b[4m";
+const CURLY_UNDERLINE: Str = "\x1b[4:3m";
+const ITALIC: Str = "\x1b[3m";
+const GREEN_SHIFT: u64 = 8;
+const RED_SHIFT: u64 = 16;
+const BYTE_MASK: u64 = 255;
+const SGR_DELIMITER: u8 = 59;
+const SGR_END: u8 = 109;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const CONTROL_END: u8 = 127;
+const SOURCE_GUTTER: Str = " │ ";
+const OVERLAPPING_LOAN: Str = "[E0301]";
+const UNCONSUMED_LINEAR: Str = "[E0302]";
+const LEFT_BRACKET: u8 = 91;
+const ERROR_HEADER_TAIL: Str = "] Error:";
+const DECIMAL_BASE: u64 = 10;
+// Match the diagnostic renderer's source budget.
+const MAX_RENDERED_DIAGNOSTIC: u64 = 1048576;
+const MAX_HIGHLIGHTED_ROW: u64 = 4096;
+
+pub copy struct DiagnosticSpan {
+    pub report: u64,
+    pub start: u64,
+    pub end: u64
+}
+
+fn push_sgr_color(inout output: ChunkSeq[u8], hex: u64) {
+    output.extend(in SET_FOREGROUND.as_bytes());
+    push_decimal(inout output, (hex >> RED_SHIFT) & BYTE_MASK);
+    output.push(SGR_DELIMITER);
+    push_decimal(inout output, (hex >> GREEN_SHIFT) & BYTE_MASK);
+    output.push(SGR_DELIMITER);
+    push_decimal(inout output, hex & BYTE_MASK);
+    output.push(SGR_END);
+}
+
+pub fn render_ansi(in text: Slice[u8], in h: Highlight, theme: u64) -> ChunkSeq[u8] {
+    let mut output: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    render_into(in text, in h, theme, false, inout output);
+    output
+}
+
+fn render_into(
+    in text: Slice[u8],
+    in h: Highlight,
+    theme: u64,
+    curly: bool,
+    inout output: ChunkSeq[u8]
+) {
+    for i in 0..h.starts.len() {
+        let start = h.starts.try_get(i).unwrap_or(0);
+        let end = h.ends.try_get(i).unwrap_or(0);
+        let class = h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE);
+        if class == CLASS_WHITESPACE {
+            output.extend(in text[start..end]);
+            continue;
+        }
+        push_sgr_color(inout output, swatch_hex(theme, class));
+        if h.live.try_get(i).unwrap_or(false) {
+            let style = if curly { CURLY_UNDERLINE } else { UNDERLINE };
+            output.extend(in style.as_bytes());
+        }
+        if class == CLASS_EFFECT_ABORTABLE {
+            output.extend(in ITALIC.as_bytes());
+        }
+        output.extend(in text[start..end]);
+        output.extend(in RESET.as_bytes());
+    }
+}
+
+fn begins_with(in bytes: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if bytes.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Ariadne's Unicode source rows start with a right-aligned line number,
+// unlike the surrounding labels and headers.
+fn excerpt_start(in row: Slice[u8]) -> Option[(u64, u64)] {
+    let mut i = 0;
+    while row.try_get(i).unwrap_or(0) == SPACE {
+        i = wrapping_add(i, 1);
+    }
+    let start = i;
+    let mut number = 0;
+    while i < row.len() {
+        let digit = row.try_get(i).unwrap_or(0);
+        if digit < DIGIT_ZERO || digit > DIGIT_NINE {
+            break;
+        }
+        if number > MAX_RENDERED_DIAGNOSTIC {
+            return Option::None;
+        }
+        number = wrapping_add(
+            wrapping_mul(number, DECIMAL_BASE),
+            widen_u64(wrapping_sub(digit, DIGIT_ZERO))
+        );
+        i = wrapping_add(i, 1);
+    }
+    if i == start
+        || number == 0
+        || !begins_with(in row[i..row.len()], in SOURCE_GUTTER.as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some((wrapping_add(i, SOURCE_GUTTER.len()), wrapping_sub(number, 1)))
+}
+
+fn paint_diagnostic_row(
+    in row: Slice[u8],
+    theme: u64,
+    ownership: bool,
+    in original: Slice[u8],
+    in line_starts: ChunkSeq[u64],
+    in spans: Slice[DiagnosticSpan],
+    inout output: ChunkSeq[u8]
+) {
+    let (gutter, line) = match excerpt_start(in row) {
+        Option::Some(place) => place,
+        Option::None => {
+            output.extend(in row);
+            return;
+        },
+    };
+    let (start, origin) = if ownership && spans.len() != 0 {
+        locate_excerpt(in row, gutter, line, in original, in line_starts)
+    } else {
+        (gutter, Option::None)
+    };
+    let source = row[start..row.len()];
+    if source.len() > MAX_HIGHLIGHTED_ROW {
+        output.extend(in row);
+        return;
+    }
+    for i in 0..source.len() {
+        let b = source.try_get(i).unwrap_or(0);
+        if b < SPACE || b == CONTROL_END {
+            output.extend(in row);
+            return;
+        }
+    }
+    match String::from_utf8(in source) {
+        Option::Some(text) => {
+            match tier0_highlight(in text.as_str(), TIER_LOSSLESS, sink no_fallback()) {
+                Option::Some(h) => {
+                    let mut highlighted = h;
+                    let curly = match origin {
+                        Option::Some(offset) => {
+                            underline_spans(inout highlighted, offset, in spans);
+                            true
+                        },
+                        Option::None => false,
+                    };
+                    output.extend(in row[0..start]);
+                    render_into(in source, in highlighted, theme, curly, inout output);
+                },
+                Option::None => output.extend(in row),
+            }
+        },
+        Option::None => output.extend(in row),
+    };
+}
+
+fn locate_excerpt(
+    in row: Slice[u8],
+    gutter: u64,
+    line: u64,
+    in original: Slice[u8],
+    in line_starts: ChunkSeq[u64]
+) -> (u64, Option[u64]) {
+    let start = match line_starts.try_get(line) {
+        Option::Some(start) => start,
+        Option::None => return (gutter, Option::None),
+    };
+    let mut end = line_starts.try_get(wrapping_add(line, 1)).unwrap_or(original.len());
+    while end > start {
+        let byte = original.try_get(wrapping_sub(end, 1)).unwrap_or(0);
+        if byte != LINE_FEED && byte != CARRIAGE_RETURN {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    let len = wrapping_sub(end, start);
+    if len > wrapping_sub(row.len(), gutter) {
+        return (gutter, Option::None);
+    }
+    // Multiline labels may insert an extra drawing gutter. Match the source
+    // at the end of the row so those bars never move a compiler span.
+    let at = wrapping_sub(row.len(), len);
+    if begins_with(in row[at..row.len()], in original[start..end]) {
+        return (at, Option::Some(start));
+    }
+    // Tabs or other display transformations can change the source bytes.
+    (gutter, Option::None)
+}
+
+fn underline_spans(inout h: Highlight, offset: u64, in spans: Slice[DiagnosticSpan]) {
+    for i in 0..h.starts.len() {
+        let start = wrapping_add(offset, h.starts.try_get(i).unwrap_or(0));
+        let end = wrapping_add(offset, h.ends.try_get(i).unwrap_or(0));
+        let mut marked = false;
+        for j in 0..spans.len() {
+            if let Option::Some(span) = spans.try_get(j) {
+                if span.start < end && start < span.end {
+                    marked = true;
+                    break;
+                }
+            }
+        }
+        let _set = h.live.try_set(i, marked);
+    }
+}
+
+fn source_line_starts(in source: Slice[u8]) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(0);
+    for i in 0..source.len() {
+        let byte = source.try_get(i).unwrap_or(0);
+        let next = wrapping_add(i, 1);
+        if byte == LINE_FEED
+            || (byte == CARRIAGE_RETURN && source.try_get(next).unwrap_or(0) != LINE_FEED)
+        {
+            starts.push(next);
+        }
+    }
+    starts
+}
+
+fn is_error_header(in row: Slice[u8]) -> bool {
+    if row.try_get(0).unwrap_or(0) != LEFT_BRACKET {
+        return false;
+    }
+    for i in 1..row.len() {
+        if begins_with(in row[i..row.len()], in ERROR_HEADER_TAIL.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Preserve the diagnostic layout, labels, and line endings. Only numbered
+// source excerpts are passed through Chroma's bounded lexical highlighter.
+pub fn color_diagnostic(in report: Slice[u8], dawn: bool) -> ChunkSeq[u8] {
+    let no_spans = ChunkSeq::new[DiagnosticSpan]();
+    color_diagnostic_mapped(in report, in "".as_bytes(), in no_spans.as_slice(), dawn)
+}
+
+pub fn color_diagnostic_mapped(
+    in report: Slice[u8],
+    in source: Slice[u8],
+    in spans: Slice[DiagnosticSpan],
+    dawn: bool
+) -> ChunkSeq[u8] {
+    let mut output: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if report.len() > MAX_RENDERED_DIAGNOSTIC {
+        output.extend(in report);
+        return output;
+    }
+    let theme = if dawn { THEME_DAWN } else { THEME_DUSK };
+    let starts = source_line_starts(in source);
+    let mut ownership = false;
+    let mut next_report = 0;
+    let mut span_start = 0;
+    let mut span_end = 0;
+    let mut start = 0;
+    for i in 0..report.len() {
+        if output.len() > MAX_RENDERED_DIAGNOSTIC {
+            let mut original = ChunkSeq::new[u8]();
+            original.extend(in report);
+            return original;
+        }
+        if report.try_get(i).unwrap_or(0) == LINE_FEED {
+            let row = report[start..i];
+            if is_error_header(in row) {
+                span_start = span_end;
+                while span_end < spans.len() {
+                    if let Option::Some(span) = spans.try_get(span_end) {
+                        if span.report != next_report {
+                            break;
+                        }
+                    }
+                    span_end = wrapping_add(span_end, 1);
+                }
+                next_report = wrapping_add(next_report, 1);
+            }
+            if row.try_get(0).unwrap_or(0) != SPACE {
+                ownership = begins_with(in row, in OVERLAPPING_LOAN.as_bytes())
+                    || begins_with(in row, in UNCONSUMED_LINEAR.as_bytes());
+            }
+            paint_diagnostic_row(
+                in row,
+                theme,
+                ownership,
+                in source,
+                in starts,
+                in spans[span_start..span_end],
+                inout output
+            );
+            output.push(LINE_FEED);
+            start = wrapping_add(i, 1);
+        }
+    }
+    if start < report.len() {
+        paint_diagnostic_row(
+            in report[start..report.len()],
+            theme,
+            ownership,
+            in source,
+            in starts,
+            in spans[span_start..span_end],
+            inout output
+        );
+    }
+    if output.len() > MAX_RENDERED_DIAGNOSTIC {
+        let mut original = ChunkSeq::new[u8]();
+        original.extend(in report);
+        return original;
+    }
+    output
+}

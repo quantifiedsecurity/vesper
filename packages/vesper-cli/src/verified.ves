@@ -7,15 +7,18 @@
 use @vesper/driver::{Options, eq, has, is, slot_codegen, slot_entry, slot_input, slot_output};
 use @vesper/driver::{slot_policy, slot_target};
 use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/build-viz::{Event};
+use super::build::{BuildUi, build_function_diagnostic, build_metric, park_build_frame};
 use @vesper/verified-input::{
     INPUT_BUILT, INPUT_CODEGEN_ERROR, PROTOCOL_EXIT_STATUS, PROTOCOL_WORDS, verified_executable
 };
 use @vesper/verified-input::target::{
     NO_TARGET, TARGET_ARCH_STRIDE, VERIFIED_AARCH64, VERIFIED_LINUX, VERIFIED_MACOS,
-    VERIFIED_WINDOWS, VERIFIED_X86_64, arch_name, error_message, host_target, os_name, triple_target
+    VERIFIED_WINDOWS, VERIFIED_X86_64, arch_name, error_function, error_message, host_target,
+    os_name, triple_target
 };
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
-use @vesper-std/fmt::{fmt, write_bytes, write_str};
+use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str};
 use @vesper-std/fs::{
     IoError, arch, arch_aarch64, arch_x86_64, is_dir_path, set_permissions, unsupported, write_path
 };
@@ -34,6 +37,46 @@ const DEFAULT_OUTPUT: Str = "a.out";
 const EXECUTABLE_MODE: u32 = 493;
 // The message of a host-side write or permission failure.
 const SEPARATOR: Str = ": ";
+const SUMMARY_INSTRUCTIONS: Str = "instructions ";
+const SUMMARY_CERTIFICATE_OK: Str = "ok";
+const SUMMARY_CERTIFICATE_ROW: u64 = 3;
+const NEWLINE: u8 = 10;
+
+fn report_verified_metrics(
+    inout ui: BuildUi,
+    in summary: Slice[u8],
+    in code_size: Slice[u8],
+    artifact_size: u64
+) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+    if let Result::Ok(n) = parse_u64(in code_size) {
+        build_metric(inout ui, Event::BuildVizCodegen, n, in "verified code bytes");
+    }
+    let mut start: u64 = 0;
+    let mut row: u64 = 0;
+    let prefix = SUMMARY_INSTRUCTIONS.as_bytes();
+    for at in 0..summary.len() {
+        if summary.try_get(at).unwrap_or(0) != NEWLINE {
+            continue;
+        }
+        if row == 1
+            && at >= wrapping_add(start, prefix.len())
+            && eq(in summary[start..wrapping_add(start, prefix.len())], in SUMMARY_INSTRUCTIONS)
+        {
+            if let Result::Ok(n) = parse_u64(in summary[wrapping_add(start, prefix.len())..at]) {
+                build_metric(inout ui, Event::BuildVizCodegen, n, in "verified code instructions");
+            }
+        }
+        if row == SUMMARY_CERTIFICATE_ROW {
+            if eq(in summary[start..at], in SUMMARY_CERTIFICATE_OK) {
+                build_metric(inout ui, Event::BuildVizVerify, 1, in "validated range certificate");
+            }
+            break;
+        }
+        start = wrapping_add(at, 1);
+        row = wrapping_add(row, 1);
+    }
+    build_metric(inout ui, Event::BuildVizLink, artifact_size, in "artifact bytes");
+}
 
 fn path_error(
     in path: Slice[u8],
@@ -96,8 +139,9 @@ fn result_protocol() -> u64 eff [Ffi[StdEnv]] {
 // or `None` when the caller answers it.
 pub fn build_verified(
     in o: Options,
-    in source: Slice[u8]
-) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    in source: Slice[u8],
+    inout ui: BuildUi
+) -> Option[i64] eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[HybridDriver]] {
     if !is(in o, slot_codegen(), in CODEGEN_VERIFIED) {
         return Option::Some(error(in "--codegen accepts only 'verified'".as_bytes()));
     }
@@ -151,6 +195,16 @@ pub fn build_verified(
     );
     if status == INPUT_CODEGEN_ERROR {
         let message = error_message(in summary.as_slice());
+        let origin = error_function(in message.as_slice());
+        if build_function_diagnostic(
+            inout ui,
+            in input.as_slice(),
+            in source,
+            in origin.as_slice(),
+            in message.as_slice()
+        ) {
+            return Option::Some(1);
+        }
         return Option::Some(error(in message.as_slice()));
     }
     if status != INPUT_BUILT {
@@ -197,6 +251,7 @@ pub fn build_verified(
             return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
         }
     }
+    report_verified_metrics(inout ui, in summary.as_slice(), in code_size.as_slice(), object.len());
     let line = fmt{
         new;
         write_str(in "built "),
@@ -209,6 +264,7 @@ pub fn build_verified(
         write_bytes(in code_size.as_slice()),
         write_str(in " bytes of code)\n")
     };
+    park_build_frame(inout ui);
     print(stdout_stream(), in line.as_slice());
     Option::Some(0)
 }

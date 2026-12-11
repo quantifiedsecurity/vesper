@@ -347,7 +347,7 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
     )
     .map_err(|error| format!("{}: {error}", path.display()))?;
     if !script.package.ok() {
-        package_diagnostics(&script.package, &script.package.diagnostics, false);
+        package_diagnostics(&script.package, &script.package.diagnostics, false, None);
         return Err("script package failed to load".into());
     }
     let imports = script.package.imports(None)?;
@@ -358,7 +358,7 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                 .iter()
                 .map(|d| script.package.sources.localize(d))
                 .collect();
-            package_diagnostics(&script.package, &localized, false);
+            package_diagnostics(&script.package, &localized, false, None);
             error.to_string()
         })?;
     verify_effects(&script, &checked)?;
@@ -402,6 +402,7 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                 linker: "cc",
                 link_search: &[],
                 json: false,
+                ui: &crate::build_viz::BuildUi::default(),
                 exclusive: false,
             };
             let cache = ArtifactCache::open(cache_root()?)?;
@@ -482,7 +483,7 @@ fn resolve_embed(path: &Path) -> Result<(), String> {
             )
         }
         Err(package) => {
-            package_diagnostics(&package, &package.diagnostics, false);
+            package_diagnostics(&package, &package.diagnostics, false, None);
             Err("script package failed to resolve".into())
         }
     }
@@ -533,7 +534,7 @@ pub(crate) fn check(script: &Script, json: bool, target: Option<&str>) -> Result
                 .iter()
                 .map(|d| script.package.sources.localize(d))
                 .collect();
-            package_diagnostics(&script.package, &localized, json);
+            package_diagnostics(&script.package, &localized, json, None);
             error.to_string()
         })?;
     verify_effects(script, &checked)

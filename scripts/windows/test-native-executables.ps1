@@ -3,8 +3,10 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $toolRoot = Resolve-Path (Join-Path $PSScriptRoot '../..')
 $root = if ($env:PLATFORM_WORKSPACE) { Resolve-Path -LiteralPath $env:PLATFORM_WORKSPACE } else { $toolRoot }
+$previousBuildUi = $env:VESPER_BUILD_UI
 Push-Location $root
 try {
+    $env:VESPER_BUILD_UI = 'simple'
     if (!$env:VESPER_NATIVE_BINARY) {
         throw 'Set VESPER_NATIVE_BINARY to the compiler executable.'
     }
@@ -44,6 +46,7 @@ try {
         $artifacts.Delete($true)
     }
 } finally {
+    $env:VESPER_BUILD_UI = $previousBuildUi
     Pop-Location
 }
 exit 0

@@ -1,3 +1,5 @@
+mod build_diagnostic;
+mod build_viz;
 mod doc_commands;
 mod doctest_commands;
 mod ebpf_commands;
@@ -22,6 +24,7 @@ mod verify_commands;
 mod vsys_commands;
 
 const DEFAULT_C_DRIVER: &str = "cc";
+use build_viz::{BuildUi, Phase};
 use std::{
     env, fs, io,
     path::PathBuf,
@@ -31,7 +34,7 @@ use vesper::{
     ast::Diagnostic, check, lean, lsp, native, optimize, parser, proof_commands, runtime::Runtime,
 };
 
-const HELP: &str = "Vesper — modal ownership and lexical effects\n\nUsage: vesper <command> [FILE|DIR] [options]   (most commands take one .ves file; check/run/jit/build/emit also take a package directory with a Loom.toml; see vesper <command> --help)\n\nCommands:\n  forge   Check and expand explicit source Expr macros (forge --help)\n  grammar Validate canonical protocol bytes and Arrow IPC\n  verify  Kernel-check formatter document models (--format), or refute a contract (--refute)\n  fuzz    Crucible fuzzing of a source function (fuzz --help)\n  migrate Lift C/Rust signatures or migrate Vesper modes (--call-modes, --usage-modes)\n  replay  Verify and replay a Chrono .vchrono bundle (replay --help)\n  ebpf    Pre-flight verify an eBPF program (ebpf check --help)\n  fmt     Format supported source without changing tokens/comments\n  highlight  Chroma semantic highlighting: --html, --ansi, --json, --css (highlight --help)\n  shot    Render an SVG or 1x-4x PNG code card (shot --help)\n  lint    Analyze checked source and validate supported fixes\n  doc     Generate checked API docs, heatmaps and a search bundle (doc --help)\n  test    Run unit tests, or run doctests with --doc\n  bench   Measure finite scalar source kernels (bench --help)\n  check   Check types, effects, ownership, and places\n  run     Execute with the one-shot effect stack machine\n  jit     Execute native code in process\n  build   Compile and link a native executable (-o <path>), or a C-ABI library (--lib)\n  emit    Emit cst, hir, ir, clif, object, lean, or interface (--emit <kind>)\n  resolve Resolve or validate a locked local Loom catalog\n  graph   Inspect a solution snapshot (see graph --help)\n  sbom    Emit a CycloneDX snapshot inventory (see sbom --help)\n  audit   Audit declared dependencies against local policies (see audit --help)\n  top     Inspect Pulse fiber telemetry and linear obligations (top --help)\n  publish Run offline release gates and publish to a local CAS (publish --help)\n  json    Validate bounded JSON documents (see json --help)\n  traceparent  Validate W3C TraceContext v00 (see traceparent --help)\n  simd    Run the native byte scanner (see simd --help)\n  proof-audit  Kernel-replay local Lean artifacts (see proof-audit --help)\n  attest  Verify and import configured-key signed artifacts (see attest --help)\n  cas     Ingest, verify and materialize local content (see cas --help)\n  semver  Compare baseline and candidate interface JSON files\n  lsp     Serve incremental diagnostics over stdio\n\nOptions:\n  -o <path>       Output file (stdout for textual output by default)\n  --emit <kind>   Output format (default: ir)\n  --package <id>  Interface namespace (@org/name or std/name)\n  --entry <name>  Entry function (default: main)\n  --include-tests  check/run/jit: enable test-only declarations\n  --fuel <steps>  Evaluation step limit (default: 10000000)\n  --target <triple>  Object/executable target (default: host)\n  --target-features <list>  With --target: CPU features to use, as Rust's names (ssse3,avx2,...; cargo's CARGO_CFG_TARGET_FEATURE)\n  --linker <path>    Linker for build (default: cc)\n  --link-search <dir>  build: a directory the linker searches for .vsys libraries (repeatable)\n  --codegen verified  build: direct verified code generator (scalar subset, no Cranelift)\n  --no-opt       Disable equality saturation (both optimizers)\n  --no-ast-opt   run/jit/emit: disable only the AST optimizer\n  --no-ir-opt    run/jit/emit: disable only the IR optimizer\n  --verify=<list>    Run Stage-5 verifiers on emitted Cranelift (const-time,stack,realtime,detfloat,all)\n  --verify-<name>    One verifier (--verify-const-time, --verify-stack, ...)\n  --verify-policy <file>  Verifier policy JSON (vesper.native-verifiers/1)\n  --lib          build: a C-ABI library object (--lib-name, --interface, --rust-binding, --rust-types, --instance f[T])\n  --tee          build: write the TDX RTMR / CCA REM measurement of the executable\n  --json         Machine-readable diagnostics\n  -h, --help     Show help\n  -V, --version  Show version\n";
+const HELP: &str = "Vesper — modal ownership and lexical effects\n\nUsage: vesper <command> [FILE|DIR] [options]   (most commands take one .ves file; check/run/jit/build/emit also take a package directory with a Loom.toml; see vesper <command> --help)\n\nCommands:\n  forge   Check and expand explicit source Expr macros (forge --help)\n  grammar Validate canonical protocol bytes and Arrow IPC\n  verify  Kernel-check formatter document models (--format), or refute a contract (--refute)\n  fuzz    Crucible fuzzing of a source function (fuzz --help)\n  migrate Lift C/Rust signatures or migrate Vesper modes (--call-modes, --usage-modes)\n  replay  Verify and replay a Chrono .vchrono bundle (replay --help)\n  ebpf    Pre-flight verify an eBPF program (ebpf check --help)\n  fmt     Format supported source without changing tokens/comments\n  highlight  Chroma semantic highlighting: --html, --ansi, --json, --css (highlight --help)\n  shot    Render an SVG or 1x-4x PNG code card (shot --help)\n  lint    Analyze checked source and validate supported fixes\n  doc     Generate checked API docs, heatmaps and a search bundle (doc --help)\n  test    Run unit tests, or run doctests with --doc\n  bench   Measure finite scalar source kernels (bench --help)\n  check   Check types, effects, ownership, and places\n  run     Execute with the one-shot effect stack machine\n  jit     Execute native code in process\n  build   Compile and link a native executable (-o <path>), or a C-ABI library (--lib)\n  emit    Emit cst, hir, ir, clif, object, lean, or interface (--emit <kind>)\n  resolve Resolve or validate a locked local Loom catalog\n  graph   Inspect a solution snapshot (see graph --help)\n  sbom    Emit a CycloneDX snapshot inventory (see sbom --help)\n  audit   Audit declared dependencies against local policies (see audit --help)\n  top     Inspect Pulse fiber telemetry and linear obligations (top --help)\n  publish Run offline release gates and publish to a local CAS (publish --help)\n  json    Validate bounded JSON documents (see json --help)\n  traceparent  Validate W3C TraceContext v00 (see traceparent --help)\n  simd    Run the native byte scanner (see simd --help)\n  proof-audit  Kernel-replay local Lean artifacts (see proof-audit --help)\n  attest  Verify and import configured-key signed artifacts (see attest --help)\n  cas     Ingest, verify and materialize local content (see cas --help)\n  semver  Compare baseline and candidate interface JSON files\n  lsp     Serve incremental diagnostics over stdio\n\nOptions:\n  -o <path>       Output file (stdout for textual output by default)\n  --emit <kind>   Output format (default: ir)\n  --package <id>  Interface namespace (@org/name or std/name)\n  --entry <name>  Entry function (default: main)\n  --include-tests  check/run/jit: enable test-only declarations\n  --fuel <steps>  Evaluation step limit (default: 10000000)\n  --target <triple>  Object/executable target (default: host)\n  --target-features <list>  With --target: CPU features to use, as Rust's names (ssse3,avx2,...; cargo's CARGO_CFG_TARGET_FEATURE)\n  --linker <path>    Linker for build (default: cc)\n  --link-search <dir>  build: a directory the linker searches for .vsys libraries (repeatable)\n  --codegen verified  build: direct verified code generator (scalar subset, no Cranelift)\n  --no-opt       Disable equality saturation (both optimizers)\n  --no-ast-opt   run/jit/emit: disable only the AST optimizer\n  --no-ir-opt    run/jit/emit: disable only the IR optimizer\n  --verify=<list>    Run Stage-5 verifiers on emitted Cranelift (const-time,stack,realtime,detfloat,all)\n  --verify-<name>    One verifier (--verify-const-time, --verify-stack, ...)\n  --verify-policy <file>  Verifier policy JSON (vesper.native-verifiers/1)\n  --lib          build: a C-ABI library object (--lib-name, --interface, --rust-binding, --rust-types, --instance f[T])\n  --tee          build: write the TDX RTMR / CCA REM measurement of the executable\n  --ui <mode>    build: auto, live, ansi, or simple (default: auto)\n  --simple       build: suppress progress output\n  --json         Machine-readable diagnostics\n  -h, --help     Show help\n  -V, --version  Show version\n";
 const SCRIPT_HELP: &str = "\nScripts:\n  vesper [--aot | --jit | --sandbox] SCRIPT.ves [ARGS...]\n  vesper run [--aot | --jit | --sandbox] [--locked]\n             [--capability-ceiling LIST] SCRIPT.ves [-- ARGS...]\n  Sandbox options: --allow-read DIR, --allow-write DIR, --allow-env NAME, --fuel STEPS\n";
 /// Stack for the CLI thread. The checker, parser and lowering recurse over
 /// expression depth (bounded by their own budgets), and debug builds use large
@@ -142,6 +145,13 @@ fn format_version_banner() -> String {
 }
 
 fn cli() -> Result<(), String> {
+    let mut ui = BuildUi::default();
+    let result = cli_with_build_ui(&mut ui);
+    ui.finish(result.is_ok());
+    result
+}
+
+fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
     let raw_args: Vec<_> = env::args_os().skip(1).collect();
     if script_commands::uses_script_entry(&raw_args)
         && let Some(code) = script_commands::execute(&raw_args)?
@@ -218,6 +228,8 @@ fn cli() -> Result<(), String> {
     let mut include_tests = false;
     let mut fuel = DEFAULT_FUEL;
     let mut json = false;
+    let mut build_ui = None;
+    let mut simple_build_ui = false;
     // `opt` is the IR optimizer (evaluator, JIT and backends); `ast_opt` the
     // AST optimizer that runs before them. `--no-opt` turns off both.
     let mut opt = true;
@@ -242,6 +254,12 @@ fn cli() -> Result<(), String> {
             verifiers.extend(vesper::native_verifiers::parse_verifier_list(list)?);
             continue;
         }
+        if let Some(mode) = a.strip_prefix("--ui=") {
+            if build_ui.as_deref() != Some("simple") {
+                build_ui = Some(mode.to_owned());
+            }
+            continue;
+        }
         match a.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or("-o requires a path")?)),
             "--emit" => format = args.next().ok_or("--emit requires a format")?,
@@ -255,6 +273,13 @@ fn cli() -> Result<(), String> {
                     .map_err(|_| "invalid fuel value")?
             }
             "--json" => json = true,
+            "--simple" => simple_build_ui = true,
+            "--ui" => {
+                let mode = args.next().ok_or(build_viz::INVALID_UI)?;
+                if build_ui.as_deref() != Some("simple") {
+                    build_ui = Some(mode);
+                }
+            }
             "--no-opt" => {
                 opt = false;
                 ast_opt = false;
@@ -323,6 +348,19 @@ fn cli() -> Result<(), String> {
         }
         vesper::native::set_target_features(features);
     }
+    let build_ui = if simple_build_ui {
+        Some("simple")
+    } else {
+        build_ui.as_deref()
+    };
+    if let Some(mode) = build_ui {
+        if command != "build" {
+            return Err("--ui and --simple require build".into());
+        }
+        if !matches!(mode, "auto" | "live" | "ansi" | "simple") {
+            return Err(build_viz::INVALID_UI.into());
+        }
+    }
     let native_output =
         command == "build" || command == "emit" && matches!(format.as_str(), "object" | "clif");
     if (!verifiers.is_empty() || verifier_policy.is_some()) && !native_output {
@@ -341,6 +379,11 @@ fn cli() -> Result<(), String> {
         return Err("--package requires emit --emit interface".into());
     }
     let input = input.ok_or("missing source file; see --help")?;
+    if command == "build" {
+        *ui = BuildUi::new(build_ui, json);
+        ui.start();
+        ui.phase(Phase::Graph);
+    }
     // Lane F0: a directory with a Loom.toml is a package; its modules and
     // path dependencies are assembled into one module (`vesper::packages`).
     let input_path = std::path::Path::new(&input);
@@ -371,11 +414,37 @@ fn cli() -> Result<(), String> {
         }
         let assembled = loading.assemble();
         if !assembled.ok() {
-            package_diagnostics(&assembled, &assembled.diagnostics, json);
+            package_diagnostics(
+                &assembled,
+                &assembled.diagnostics,
+                json,
+                ui.diagnostic_dawn(),
+            );
             return Err(format!(
                 "{} package error(s)",
                 assembled.diagnostics.len() + assembled.manifest_errors.len()
             ));
+        }
+        if ui.enabled() {
+            let packages: std::collections::BTreeSet<_> = assembled
+                .sources
+                .files
+                .iter()
+                .filter_map(|file| file.id.as_ref().map(|id| id.package.as_str()))
+                .collect();
+            let files = assembled.sources.files.len();
+            ui.metric(
+                Phase::Graph,
+                packages.len() as u64,
+                &format!("packages, {files} source files"),
+            );
+        }
+        if !assembled.vsys.is_empty() {
+            ui.metric(
+                Phase::Graph,
+                assembled.vsys.len() as u64,
+                "Bridge declarations",
+            );
         }
         Some(assembled)
     } else {
@@ -398,7 +467,12 @@ fn cli() -> Result<(), String> {
             )
             .map_err(|e| format!("{input}: {e}"))?;
             if !script.package.ok() {
-                package_diagnostics(&script.package, &script.package.diagnostics, json);
+                package_diagnostics(
+                    &script.package,
+                    &script.package.diagnostics,
+                    json,
+                    ui.diagnostic_dawn(),
+                );
                 return Err("script package failed to load".into());
             }
             script_commands::check(&script, json, target.as_deref())?;
@@ -415,11 +489,17 @@ fn cli() -> Result<(), String> {
         None => script_source.expect("source was read for a single file"),
     });
     if command == "build" && target.as_deref() == Some("bpf") {
+        ui.phase(Phase::Codegen);
         // Compiler eBPF target (§27): verified BPF ELF object with BTF.
         let summary =
             vesper::ebpf_backend::build_command(&input, &original, &entry, output.as_deref())?;
         print!("{summary}");
         return Ok(());
+    }
+    if ui.enabled() && package_module.is_none() {
+        ui.metric(Phase::Parse, original.len() as u64, "source bytes");
+    } else {
+        ui.phase(Phase::Parse);
     }
     let (expanded, mut module, source_map) = match package_module {
         Some(module) => (None, module, Vec::new()),
@@ -433,7 +513,13 @@ fn cli() -> Result<(), String> {
             {
                 surface.syntax()
             } else {
-                diagnostics(&input, &original, &core.diagnostics, json);
+                diagnostics(
+                    &input,
+                    &original,
+                    &core.diagnostics,
+                    json,
+                    ui.diagnostic_dawn(),
+                );
                 core.syntax()
             };
             return write(output, format!("{syntax:#?}\n").as_bytes());
@@ -442,12 +528,25 @@ fn cli() -> Result<(), String> {
             let (source, parsed, source_map) =
                 vesper::forge_frontend::parse_compiler_ast(&original, include_tests).map_err(
                     |diagnostic| {
-                        diagnostics(&input, &original, std::slice::from_ref(&diagnostic), json);
+                        diagnostics(
+                            &input,
+                            &original,
+                            std::slice::from_ref(&diagnostic),
+                            json,
+                            ui.diagnostic_dawn(),
+                        );
                         format!("{}: {}", diagnostic.code, diagnostic.message)
                     },
                 )?;
             if !parsed.diagnostics.is_empty() {
-                compiler_diagnostics(&input, &original, &parsed.diagnostics, &source_map, json);
+                compiler_diagnostics(
+                    &input,
+                    &original,
+                    &parsed.diagnostics,
+                    &source_map,
+                    json,
+                    ui.diagnostic_dawn(),
+                );
                 return Err(format!("{} syntax error(s)", parsed.diagnostics.len()));
             }
             (Some(source), parsed.module, source_map)
@@ -456,10 +555,12 @@ fn cli() -> Result<(), String> {
     let source = || expanded.as_deref().unwrap_or_else(|| original.as_str());
     // `.vsys` libraries the loaded packages carry (`[package] vsys`).
     let package_vsys = loaded.as_ref().map_or(&[][..], |p| &p.vsys[..]);
+    ui.metric(Phase::Parse, module.items.len() as u64, "parsed items");
     if !package_vsys.is_empty() && !(lib.enabled || lib.any_option()) {
         // Programs over package-carried imports check and run only through
         // the Bridge lowering (#1150).
         let p = loaded.as_ref().expect("package_vsys comes from a package");
+        ui.phase(Phase::Check);
         return vsys_commands::run(vsys_commands::Command {
             command: &command,
             format: &format,
@@ -472,6 +573,7 @@ fn cli() -> Result<(), String> {
             linker: &linker,
             link_search: &link_search,
             json,
+            ui,
             exclusive: !verifiers.is_empty()
                 || verifier_policy.is_some()
                 || tee_measure
@@ -490,7 +592,13 @@ fn cli() -> Result<(), String> {
         })
     }) {
         let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
-        link_native_executable(&objects.paths, &path, &linker, None)?;
+        ui.metric(
+            Phase::Graph,
+            objects.paths.len() as u64,
+            "objects from package build cache",
+        );
+        link_native_executable(&objects.paths, &path, &linker, None, ui)?;
+        ui.artifact(&path);
         println!("built {}", path.display());
         return Ok(());
     }
@@ -513,6 +621,7 @@ fn cli() -> Result<(), String> {
     }
     let retain_ir = command == "emit" && matches!(format.as_str(), "ir" | "object" | "clif")
         || command == "build" && codegen.is_none() && !lib.enabled && !lib.any_option();
+    ui.phase(Phase::Check);
     let mut checked = check::CheckedCompilation::new(&module, retain_ir);
     // A library with `.vsys` imports checks only through the Bridge
     // lowering, which the export path below runs.
@@ -530,15 +639,21 @@ fn cli() -> Result<(), String> {
                     .iter()
                     .map(|d| p.sources.localize(d))
                     .collect();
-                package_diagnostics(p, &localized, json);
+                package_diagnostics(p, &localized, json, ui.diagnostic_dawn());
             }
-            None => {
-                compiler_diagnostics(&input, &original, &checked.diagnostics, &source_map, json)
-            }
+            None => compiler_diagnostics(
+                &input,
+                &original,
+                &checked.diagnostics,
+                &source_map,
+                json,
+                ui.diagnostic_dawn(),
+            ),
         }
         return Err(format!("{} semantic error(s)", checked.diagnostics.len()));
     }
     if lib.enabled || lib.any_option() {
+        ui.phase(Phase::Export);
         // Export checks its own module with the native ABI directives.
         drop(checked);
         // Exports are the root module's `pub` functions. Items of package
@@ -589,7 +704,7 @@ fn cli() -> Result<(), String> {
             && let Some(ds) =
                 foreign_package_diagnostics(p, &module, &directives_source, target.as_deref())
         {
-            package_diagnostics(p, &ds, json);
+            package_diagnostics(p, &ds, json, ui.diagnostic_dawn());
             // The Bridge re-check runs on the unchecked module, so it can
             // report a type it never computed (`unknown type`) instead of
             // the failure the export path hit (a native body decline, #5717).
@@ -599,8 +714,15 @@ fn cli() -> Result<(), String> {
                 ds.len()
             ));
         }
-        return built;
+        let exported = built?;
+        ui.metric(Phase::Export, exported as u64, "exported functions");
+        return Ok(());
     }
+    ui.metric(
+        Phase::Check,
+        checked.world.functions.len() as u64,
+        "checked functions",
+    );
     if command == "check" {
         if let Some(cache) = check_cache {
             cache.record();
@@ -620,15 +742,24 @@ fn cli() -> Result<(), String> {
             write(None, &bytes)
         };
     }
-    if ast_opt && optimize::optimize(&mut module, &checked.expression_types) {
-        checked = check::CheckedCompilation::new(&module, retain_ir);
-        if !checked.diagnostics.is_empty() {
-            return Err(format!(
-                "optimizer validation failed: {:?}",
-                checked.diagnostics
-            ));
+    if !ast_opt && !opt {
+        ui.no_optimization();
+    }
+    if ast_opt {
+        ui.phase(Phase::Optimize);
+        let stats = optimize::optimize_with_stats(&mut module, &checked.expression_types);
+        ui.metric(Phase::Optimize, stats.rewrites, "accepted rewrites");
+        if stats.rewrites != 0 || stats.annotations != 0 {
+            checked = check::CheckedCompilation::new(&module, retain_ir);
+            if !checked.diagnostics.is_empty() {
+                return Err(format!(
+                    "optimizer validation failed: {:?}",
+                    checked.diagnostics
+                ));
+            }
         }
     }
+
     match command.as_str() {
         "run" => {
             let f = checked
@@ -650,6 +781,7 @@ fn cli() -> Result<(), String> {
         "jit" => println!("{}", native::jit_with_options(&checked.world, &entry, opt)?),
         // Wave-eight lane 2: the direct verified code generator (§42).
         "build" if codegen.is_some() => {
+            ui.phase(Phase::Codegen);
             if codegen.as_deref() != Some(vesper::verified_codegen::CODEGEN) {
                 return Err("--codegen accepts only 'verified'".into());
             }
@@ -659,20 +791,21 @@ fn cli() -> Result<(), String> {
             vesper::dyn_trait::refuse(&checked.world, "verified code generator")
                 .map_err(|d| format!("{}: {}", d.code, d.message))?;
             let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
-            println!(
-                "{}",
-                vesper::verified_codegen::build_command(
-                    &checked.world,
-                    &entry,
-                    target.as_deref(),
-                    opt,
-                    &linker,
-                    &path,
-                )?
-            );
+            ui.park();
+            let summary = vesper::verified_codegen::build_command(
+                &checked.world,
+                &entry,
+                target.as_deref(),
+                opt,
+                &linker,
+                &path,
+            )?;
+            ui.artifact(&path);
+            println!("{summary}");
         }
         // Wave-seven lane 25: `--target wasm32-wasip2` builds a component.
         "build" if target.as_deref() == Some(vesper::wasm_backend::TARGET) => {
+            ui.phase(Phase::Codegen);
             if !verifiers.is_empty() || verifier_policy.is_some() || tee_measure {
                 return Err("--verify and --tee apply to native targets only".into());
             }
@@ -686,6 +819,7 @@ fn cli() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let path = output.unwrap_or_else(|| PathBuf::from("a.wasm"));
             artifact.write_component(&path, opt)?;
+            ui.artifact(&path);
             println!(
                 "built {} ({} component)",
                 path.display(),
@@ -698,6 +832,7 @@ fn cli() -> Result<(), String> {
                 .as_deref()
                 .is_some_and(native::freestanding::command::is_target) =>
         {
+            ui.phase(Phase::Codegen);
             if !verifiers.is_empty()
                 || verifier_policy.is_some()
                 || tee_measure
@@ -708,6 +843,7 @@ fn cli() -> Result<(), String> {
                 return Err(native::freestanding::command::UNUSED_FLAGS.into());
             }
             let triple = target.as_deref().unwrap_or_default();
+            ui.park();
             let summary = native::freestanding::command::build_command(
                 &checked.world,
                 &entry,
@@ -715,9 +851,13 @@ fn cli() -> Result<(), String> {
                 opt,
                 output.as_deref(),
             )?;
+            ui.artifact(output.as_deref().unwrap_or_else(|| {
+                std::path::Path::new(native::freestanding::command::DEFAULT_OUTPUT)
+            }));
             println!("{summary}");
         }
         "build" => {
+            ui.phase(Phase::Codegen);
             if entry != "main" {
                 return Err("build currently requires entry 'main'".into());
             }
@@ -746,7 +886,7 @@ fn cli() -> Result<(), String> {
             if let Some(objects) = partition.as_ref().and_then(|p| {
                 script_commands::package_link_objects(p, &checked.world, previous_build.as_ref())
             }) {
-                link_native_executable(&objects.paths, &path, &linker, None)?;
+                link_native_executable(&objects.paths, &path, &linker, None, ui)?;
             } else {
                 let object = path.with_extension("vesper.o");
                 let (bytes, _) = native_code(
@@ -756,17 +896,20 @@ fn cli() -> Result<(), String> {
                     (opt, NativeArtifact::Executable),
                     &verifiers,
                     verifier_policy.as_deref(),
-                    (&input, source),
+                    (&input, source, ui),
                 )?;
+                ui.metric(Phase::Codegen, bytes.len() as u64, "object bytes");
                 fs::write(&object, bytes).map_err(|e| e.to_string())?;
                 link_native_executable(
                     std::slice::from_ref(&object),
                     &path,
                     &linker,
                     target.as_deref(),
+                    ui,
                 )?;
                 fs::remove_file(&object).map_err(|e| e.to_string())?;
             }
+            ui.artifact(&path);
             println!("built {}", path.display());
             if tee_measure {
                 measure_tee(&path)?;
@@ -795,7 +938,7 @@ fn cli() -> Result<(), String> {
                     (opt, NativeArtifact::Object),
                     &verifiers,
                     verifier_policy.as_deref(),
-                    (&input, source),
+                    (&input, source, ui),
                 )?;
                 fs::write(path, bytes).map_err(|e| e.to_string())?;
             }
@@ -807,7 +950,7 @@ fn cli() -> Result<(), String> {
                     (opt, NativeArtifact::Clif),
                     &verifiers,
                     verifier_policy.as_deref(),
-                    (&input, source),
+                    (&input, source, ui),
                 )?;
                 write(output, clif.as_bytes())?;
             }
@@ -832,7 +975,7 @@ fn native_code<'a>(
     (opt, artifact): (bool, NativeArtifact),
     verifiers: &std::collections::BTreeSet<vesper::native_verifiers::NativeVerifier>,
     policy: Option<&std::path::Path>,
-    (file, source): (&str, impl FnOnce() -> &'a str),
+    (file, source, ui): (&str, impl FnOnce() -> &'a str, &BuildUi),
 ) -> Result<(Vec<u8>, String), String> {
     // Capability effects (`eff [ConstTime]`, ...) imply their verifiers
     // even without a flag (lane 24).
@@ -843,8 +986,11 @@ fn native_code<'a>(
     };
     let world = input.world();
     if verifiers.is_empty() && vesper::native_verifiers::capability_verifiers(world).is_empty() {
-        return native::object_from_input(input, entry, target, opt, None, None, options);
+        return ui.watch_workers(|| {
+            native::object_from_input(input, entry, target, opt, None, None, options)
+        });
     }
+    ui.phase(Phase::Verify);
     let policy = match policy {
         Some(path) => vesper::native_verifiers::NativeVerifierPolicy::parse(
             &fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -857,17 +1003,44 @@ fn native_code<'a>(
     let (bytes, clif, report) = vesper::native_verifiers::verify_native_with_options(
         world, entry, target, opt, verifiers, &policy, options,
     )?;
-    eprint!(
-        "{}",
-        vesper::native_verifiers::render(&report, file, source())
-    );
+    let source = source();
+    let dawn = ui.diagnostic_dawn();
+    let rendered =
+        vesper::native_verifiers::render_with_excerpts(&report, file, source, |offset| {
+            dawn.and_then(|light| build_diagnostic::verifier_excerpt(source, offset, light))
+        });
+    if !rendered.is_empty() {
+        ui.park();
+        eprint!("{rendered}");
+    }
+    if ui.enabled() {
+        for verifier in &report.verifiers {
+            let findings = report
+                .findings
+                .iter()
+                .filter(|finding| finding.verifier == *verifier)
+                .count();
+            ui.metric(
+                Phase::Verify,
+                findings as u64,
+                &format!("{} findings", verifier.name()),
+            );
+        }
+    }
     if !report.accepted() {
+        ui.metric(
+            Phase::Verify,
+            report.findings.len() as u64,
+            "verifier findings",
+        );
         return Err(format!(
             "{} native verifier finding(s)",
             report.findings.len()
         ));
     }
     let names: Vec<_> = report.verifiers.iter().map(|v| v.name()).collect();
+    ui.metric(Phase::Verify, report.functions as u64, "verified functions");
+    ui.park();
     eprintln!(
         "verified {} emitted function(s): {}",
         report.functions,
@@ -880,13 +1053,31 @@ fn link_native_executable(
     path: &std::path::Path,
     linker: &str,
     target: Option<&str>,
+    ui: &BuildUi,
 ) -> Result<(), String> {
     if native::windows::is_windows_target(target) {
         let explicit = (linker != DEFAULT_C_DRIVER).then(|| std::path::Path::new(linker));
+        ui.phase(Phase::Link);
+        ui.park();
         native::windows::link(objects, path, explicit).map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let status = host_linker(linker)
+    let mut command = host_linker(linker);
+    let driver = if linker == DEFAULT_C_DRIVER {
+        command
+            .get_args()
+            .find_map(|arg| arg.to_str()?.strip_prefix("-fuse-ld="))
+            .unwrap_or(DEFAULT_C_DRIVER)
+    } else {
+        "configured linker"
+    };
+    ui.metric(
+        Phase::Link,
+        objects.len() as u64,
+        &format!("objects via {driver}"),
+    );
+    ui.park();
+    let status = command
         .args(objects)
         .arg("-o")
         .arg(path)
@@ -949,6 +1140,7 @@ fn package_diagnostics(
     package: &vesper::packages::Assembled,
     ds: &[vesper::packages::PackageDiagnostic],
     json: bool,
+    dawn: Option<bool>,
 ) {
     let files = &package.sources.files;
     let file_name = |d: &vesper::packages::PackageDiagnostic| {
@@ -981,6 +1173,7 @@ fn package_diagnostics(
                 &files[f].text,
                 std::slice::from_ref(&d.diagnostic),
                 false,
+                dawn,
             ),
             None => eprintln!("error[{}]: {}", d.diagnostic.code, d.diagnostic.message),
         }
@@ -992,20 +1185,21 @@ fn compiler_diagnostics(
     errors: &[Diagnostic],
     map: &[vesper::forge_frontend::SourceMapSegment],
     json: bool,
+    dawn: Option<bool>,
 ) {
     if map.is_empty() {
-        diagnostics(file, source, errors, json);
+        diagnostics(file, source, errors, json, dawn);
     } else {
         let mapped: Vec<_> = errors
             .iter()
             .cloned()
             .map(|d| vesper::forge_frontend::original_diagnostic(map, d))
             .collect();
-        diagnostics(file, source, &mapped, json);
+        diagnostics(file, source, &mapped, json, dawn);
     }
 }
 
-fn diagnostics(file: &str, source: &str, ds: &[Diagnostic], json: bool) {
+fn diagnostics(file: &str, source: &str, ds: &[Diagnostic], json: bool, dawn: Option<bool>) {
     if json {
         println!("{}", serde_json::to_string(ds).unwrap());
         return;
@@ -1024,7 +1218,11 @@ fn diagnostics(file: &str, source: &str, ds: &[Diagnostic], json: bool) {
     match rendered {
         Ok(bytes) => {
             use io::Write;
-            let _ = io::stderr().lock().write_all(&bytes);
+            let styled = dawn
+                .and_then(|light| build_diagnostic::color_diagnostic(&bytes, source, ds, light));
+            let _ = io::stderr()
+                .lock()
+                .write_all(styled.as_deref().unwrap_or(&bytes));
         }
         Err(reason) => {
             // Compiler errors remain errors when source presentation is outside

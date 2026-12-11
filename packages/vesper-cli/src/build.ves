@@ -36,22 +36,28 @@
 // `wasm32-wasip2` and the freestanding triples
 // (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
 // flags and `--codegen`.
+use @vesper/cli-progress::{observe_codegen, stop_observing_codegen};
 use @vesper/driver::{
     Args, Options, cmd_build, eq, format_windows_linker_failed, has, item_count, lib_default_name,
     lib_instance_directives, lib_job_checks, lib_mode, list_instance, list_link_search, parse,
     parsed_help, parsed_ok, slot_codegen, slot_entry, slot_input, slot_interface, slot_lib_name,
     slot_linker, slot_output, slot_policy, slot_rust_binding, slot_rust_types, slot_target,
-    slot_target_features, value_end, value_start, windows_link_args_subsystem_nul,
+    slot_target_features, slot_ui, value_end, value_start, windows_link_args_subsystem_nul,
     windows_linker_flavor, with_extension, WindowsSubsystem
 };
 use @vesper-std/toml::{parse as parse_toml};
+use @vesper/build-viz::{
+    ColorDepth, Event, HudState, UiMode, color_depth, light_background, new_hud, park_hud, hud_rows,
+    resume_hud, render_codegen_frames, render_update, resolve_ui_mode
+};
 use @vesper/ast::{Ast};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-lower-input::{
     TensorModule, optimizer_types, tensor_diagnostics_lines, tensor_module_of
 };
-use @vesper/driver-front::front::{source_has_pub_fn};
+use @vesper/driver-front::check::{report_text};
+use @vesper/driver-front::front::{report_function_failure, source_has_pub_fn};
 use @vesper/optimize::{optimize_checked};
 use @vesper/codegen-export::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
@@ -61,15 +67,15 @@ use @vesper/export-build::request_isa::{
     feature_flags, host_triple_of, request_for_host_cpu, request_with_flags
 };
 use @vesper/port-builder::steps::{
-    EXPORT_IO, OBJECT_NO_CALLS, export_step, object_step, parked_interface, parked_refusal,
-    request_step_tensor, request_step_shared
+    EXPORT_IO, OBJECT_NO_CALLS, export_step, object_step_with_origin, parked_interface,
+    parked_refusal, request_step_tensor, request_step_shared
 };
 use @vesper/driver::cli::cli_help;
 use @vesper/cli-commands::tool::{measure_tee};
 use @vesper/driver::triple::{is_freestanding, is_windows};
 use @vesper/exe-builder::object::{
-    LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request_optimized,
-    parked_text
+    BuildStats, LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, build_stats,
+    object_from_request_with_origin, park_request_optimized, parked_text
 };
 use @vesper-std/env::{os_name, var_bytes};
 use @vesper/msvc::{
@@ -78,8 +84,12 @@ use @vesper/msvc::{
 };
 use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
-    IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_path, write_stderr,
-    write_stdout
+    IoError, arch_name, error_text, is_file_path, metadata_path, read_path, remove_file,
+    stderr_accepts_ansi, write_path, write_stderr, write_stdout
+};
+use @vesper-std/fmt::{parse_u64};
+use @vesper-std/terminal::{
+    clear_progress_on_interrupt, start_progress, stderr_columns, stop_progress
 };
 use @vesper-std/process::{
     ProcCommand, arg_bytes, capture, command_path, release, spawn, stderr as child_stderr,
@@ -96,6 +106,262 @@ const ERROR_PREFIX: Str = "vesper: ";
 const NOT_YET: Str = ": not yet in the Rust-free vesper (#2918)\n";
 const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
+
+const BUILD_UI_ENV: Str = "VESPER_BUILD_UI";
+const THEME_ENV: Str = "VESPER_THEME";
+const DAWN: Str = "dawn";
+const NO_COLOR: Str = "NO_COLOR";
+const TERM: Str = "TERM";
+const COLOR_TERM: Str = "COLORTERM";
+const COLOR_FG_BG: Str = "COLORFGBG";
+const COLUMNS: Str = "COLUMNS";
+const DEFAULT_COLUMNS: u64 = 88;
+
+pub struct BuildUi {
+    mode: UiMode,
+    depth: ColorDepth,
+    dawn: bool,
+    columns: u64,
+    hud: HudState
+}
+
+fn env_value(in name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match var_bytes(in name) {
+        Option::Some(value) => value,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdTerminal]] {
+    if o.command != cmd_build() || o.json {
+        return BuildUi {
+            mode: UiMode::VizSilent,
+            depth: ColorDepth::VizTrueColor,
+            dawn: false,
+            columns: DEFAULT_COLUMNS,
+            hud: new_hud()
+        };
+    }
+    let cli = value(in o, slot_ui());
+    let configured = env_value(in BUILD_UI_ENV);
+    let no_color = env_value(in NO_COLOR);
+    let term = env_value(in TERM);
+    let colorterm = env_value(in COLOR_TERM);
+    let theme = env_value(in THEME_ENV);
+    let tty = stderr_accepts_ansi();
+    let background = env_value(in COLOR_FG_BG);
+    let mode = resolve_ui_mode(
+        in cli.as_slice(),
+        in configured.as_slice(),
+        no_color.len() != 0,
+        in term.as_slice(),
+        tty,
+        o.json
+    );
+    let terminal_width = if let UiMode::VizLive = mode {
+        clear_progress_on_interrupt();
+        stderr_columns()
+    } else {
+        0
+    };
+    let columns_env = env_value(in COLUMNS);
+    let columns = if terminal_width != 0 {
+        terminal_width
+    } else {
+        match parse_u64(in columns_env.as_slice()) {
+            Result::Ok(n) => if n == 0 { DEFAULT_COLUMNS } else { n },
+            Result::Err(_) => DEFAULT_COLUMNS,
+        }
+    };
+    BuildUi {
+        mode: mode,
+        depth: color_depth(in term.as_slice(), in colorterm.as_slice(), tty),
+        dawn: eq(in theme.as_slice(), in DAWN)
+            || (tty && light_background(in background.as_slice())),
+        columns: columns,
+        hud: new_hud(),
+    }
+}
+
+pub fn build_progress(inout ui: BuildUi, event: Event) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+    build_metric(inout ui, event, 0, in "");
+}
+
+pub fn build_metric(
+    inout ui: BuildUi,
+    event: Event,
+    count: u64,
+    in units: Str
+) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+    if let UiMode::VizSilent = ui.mode {
+        return;
+    }
+    if let UiMode::VizLive = ui.mode {
+        let columns = stderr_columns();
+        if columns != 0 && columns != ui.columns {
+            park_build_frame(inout ui);
+            ui.columns = columns;
+        }
+    }
+    let mut frame: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    render_update(
+        inout ui.hud,
+        event,
+        ui.mode,
+        ui.depth,
+        ui.dawn,
+        ui.columns,
+        count,
+        in units,
+        inout frame
+    );
+    let written = handle Fail[IoError] in {
+        write_stderr(in frame.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !written {
+        park_build_frame(inout ui);
+    }
+}
+
+pub fn park_build_frame(inout ui: BuildUi) {
+    park_hud(inout ui.hud);
+}
+
+// Join the redraw before the caller can report an error or spawn a linker.
+fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [Ffi[StdTerminal], Ffi[CodegenProgress]] {
+    if let UiMode::VizLive = ui.mode {
+        let mut packet: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        render_codegen_frames(inout ui.hud, ui.depth, ui.dawn, inout packet);
+        if start_progress(in packet.as_slice(), ui.columns, hud_rows(in ui.hud)) {
+            observe_codegen();
+            return true;
+        }
+    }
+    false
+}
+
+fn end_codegen_progress(
+    inout ui: BuildUi,
+    started: bool
+) eff [Ffi[StdTerminal], Ffi[CodegenProgress]] {
+    if started {
+        stop_observing_codegen();
+        let cursor = stop_progress();
+        if cursor != 0 {
+            ui.columns = cursor / 8;
+            resume_hud(inout ui.hud, cursor % 8);
+        }
+    }
+}
+
+pub fn build_enabled(in ui: BuildUi) -> bool {
+    match ui.mode {
+        UiMode::VizSilent => false,
+        _ => true
+    }
+}
+
+pub fn build_diagnostic_palette(in ui: BuildUi) -> Option[bool] {
+    match ui.mode {
+        UiMode::VizLive | UiMode::VizStream => match ui.depth {
+            ColorDepth::VizTrueColor => Option::Some(ui.dawn),
+            _ => Option::None,
+        },
+        _ => Option::None,
+    }
+}
+
+// A source exemplar belongs to a concrete backend definition. File- and
+// tool-level failures keep the existing stderr message.
+pub fn build_function_diagnostic(
+    inout ui: BuildUi,
+    in file: Slice[u8],
+    in source: Slice[u8],
+    in origin: Slice[u8],
+    in message: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let dawn = match build_diagnostic_palette(in ui) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let text = match String::from_utf8(in source) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let report = report_function_failure(in text.as_str(), in file, in origin, in message, dawn);
+    if report.len() == 0 {
+        return false;
+    }
+    park_build_frame(inout ui);
+    let rendered = report_text(in report.as_slice());
+    handle Fail[IoError] in {
+        write_stderr(in rendered.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+fn build_codegen_metrics(
+    inout ui: BuildUi,
+    in stats: BuildStats
+) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+    let event = Event::BuildVizCodegen;
+    build_metric(inout ui, event, stats.emitted_functions, in "emitted functions");
+    if stats.optimized_functions != 0 {
+        build_metric(inout ui, event, stats.optimized_functions, in "optimized functions");
+        build_metric(inout ui, event, stats.vectorized_loops, in "vectorized loops");
+        build_metric(inout ui, event, stats.outlined_helpers, in "outlined helpers");
+    }
+}
+
+fn build_bridge_metrics(inout ui: BuildUi, in plan: Slice[u8]) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+    if !build_enabled(in ui) || plan.len() == 0 {
+        return;
+    }
+    let mut at = 0;
+    let mut libraries = 0;
+    let mut objects = 0;
+    loop {
+        if at >= plan.len() {
+            break;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = wrapping_add(end, 1);
+        if starts_with(in line, in PLAN_LIB) {
+            libraries = wrapping_add(libraries, 1);
+        } else if starts_with(in line, in PLAN_OBJECT) {
+            objects = wrapping_add(objects, 1);
+        }
+    }
+    let event = Event::BuildVizLink;
+    build_metric(inout ui, event, libraries, in "bridge libraries");
+    build_metric(inout ui, event, objects, in "bridge object inputs");
+}
+
+pub fn build_file_size(
+    inout ui: BuildUi,
+    event: Event,
+    in path: Slice[u8],
+    in units: Str
+) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+    if let UiMode::VizSilent = ui.mode {
+        return;
+    }
+    handle Fail[IoError] in {
+        let artifact = metadata_path(in path);
+        build_metric(inout ui, event, artifact.size, in units);
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}
 
 // `vesper build`'s defaults: the executable's path, and the object's
 // extension beside it.
@@ -1208,7 +1474,15 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 // `vesper build` with `args` (the command first). The exit status.
 pub fn run_build(
     in args: Args
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdEnv],
+    Ffi[StdProcess],
+    Ffi[StdTerminal],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     let parsed = parse(in args);
     if parsed.status == parsed_help() {
         write_stdout(in cli_help().as_bytes());
@@ -1221,8 +1495,45 @@ pub fn run_build(
     if o.command != cmd_build() {
         return not_yet_str(in NOT_YET_COMMAND);
     }
+    let mut ui = build_ui(in o);
+    build_progress(inout ui, Event::BuildVizStart);
+    build_progress(inout ui, Event::BuildVizGraph);
+    let (status, failed_io, kind, os) = handle Fail[IoError] in {
+        build_package(in o, inout ui)
+    } with {
+        return v => (v, false, 0u32, 0u32),
+        raise(error, _) => (EXIT_FAILED, true, error.kind, error.os),
+    };
+    if failed_io {
+        build_progress(inout ui, Event::BuildVizFailed);
+        Fail::raise(IoError { kind: kind, os: os });
+    }
+    build_progress(
+        inout ui,
+        if status == EXIT_OK {
+            Event::BuildVizComplete
+        } else {
+            Event::BuildVizFailed
+        }
+    );
+    status
+}
+
+fn build_package(
+    in o: Options,
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[StdProcess],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     if lib_mode(in o) {
-        return build_lib(in o);
+        build_progress(inout ui, Event::BuildVizExport);
+        return build_lib(in o, inout ui);
     }
     let what = declined(in o);
     if what.len() != 0 {
@@ -1239,7 +1550,15 @@ pub fn run_build(
         // `build_single` builds it.
         return not_yet_str(in NOT_YET_FILE);
     }
-    build_executable(in o, in input.as_slice(), has_schema_steps(in input.as_slice()), true)
+    build_progress(inout ui, Event::BuildVizCheck);
+    build_executable(
+        in o,
+        in input.as_slice(),
+        has_schema_steps(in input.as_slice()),
+        true,
+        in "".as_bytes(),
+        inout ui
+    )
 }
 
 // Whether `args` are a `vesper build` of one readable source file (not a
@@ -1264,8 +1583,17 @@ pub fn is_single_file_build(in args: Args) -> bool eff [Ffi[StdFs]] {
 pub fn build_single(
     in o: Options,
     in source: Slice[u8],
-    in scratch: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
+    in scratch: Slice[u8],
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[StdProcess],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     let what = declined(in o);
     if what.len() != 0 {
         return not_yet(in what.as_slice());
@@ -1274,7 +1602,7 @@ pub fn build_single(
         Option::Some(r) => r,
         Option::None => return not_yet_str(in NOT_YET_FILE),
     };
-    let status = build_executable(in o, in root.as_slice(), false, false);
+    let status = build_executable(in o, in root.as_slice(), false, false, in source, inout ui);
     package_remove(in root.as_slice());
     status
 }
@@ -1286,8 +1614,18 @@ fn build_executable(
     in o: Options,
     in root: Slice[u8],
     schema: bool,
-    package: bool
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
+    package: bool,
+    in single_source: Slice[u8],
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[StdProcess],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     let entry = value(in o, slot_entry());
     if !eq(in entry.as_slice(), in ENTRY) {
         return error(in ENTRY_REQUIRED.as_bytes());
@@ -1327,6 +1665,11 @@ fn build_executable(
     // A schema program's request is the optimized build's.
     if schema && !optimized {
         return not_yet_str(in NOT_YET_NO_OPT);
+    }
+    if optimized {
+        build_progress(inout ui, Event::BuildVizOptimize);
+    } else {
+        build_progress(inout ui, Event::BuildVizNoOptimize);
     }
     let reason = if schema {
         park_schema_request(in root, in triple.as_slice(), in object.as_slice())
@@ -1370,7 +1713,11 @@ fn build_executable(
         remove_quietly(in object.as_slice());
         return not_yet_str(in NOT_YET_FEATURES);
     }
-    let built = object_from_request(in object.as_slice());
+    build_progress(inout ui, Event::BuildVizCodegen);
+    let mut stats = build_stats();
+    let progress = begin_codegen_progress(inout ui);
+    let (built, origin) = object_from_request_with_origin(in object.as_slice(), inout stats);
+    end_codegen_progress(inout ui, progress);
     if built.reason != OBJECT_BUILT {
         remove_quietly(in object.as_slice());
         if built.reason == STEP_IO {
@@ -1379,8 +1726,22 @@ fn build_executable(
             m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
             return error(in m.as_slice());
         }
+        if !package && origin.len() != 0 {
+            let file = value(in o, slot_input());
+            if build_function_diagnostic(
+                inout ui,
+                in file.as_slice(),
+                in single_source,
+                in origin.as_slice(),
+                in built.error.as_slice()
+            ) {
+                return EXIT_FAILED;
+            }
+        }
         return error(in built.error.as_slice());
     }
+    build_codegen_metrics(inout ui, in stats);
+    build_file_size(inout ui, Event::BuildVizCodegen, in object.as_slice(), in "object bytes");
     // The host decides how a static library links, as `link_executable`'s
     // `cfg!(target_os = "macos")` does, even for another target.
     let macos = eq(in host.as_bytes(), in OS_MACOS_NAME);
@@ -1393,6 +1754,10 @@ fn build_executable(
             mode = LINK_MODE_MACOS_SIGNED;
         }
     }
+    build_progress(inout ui, Event::BuildVizLink);
+    build_bridge_metrics(inout ui, in plan.as_slice());
+    // Child linkers can write directly to the terminal.
+    park_build_frame(inout ui);
     let linked = if windows_target {
         link_windows(
             in linker.as_slice(),
@@ -1421,10 +1786,12 @@ fn build_executable(
     if removed != EXIT_OK {
         return removed;
     }
+    build_file_size(inout ui, Event::BuildVizLink, in path.as_slice(), in "artifact bytes");
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in BUILT.as_bytes());
     line.extend(in path.as_slice());
     line.push(NEWLINE);
+    park_build_frame(inout ui);
     write_stdout(in line.as_slice());
     if o.tee {
         // `build --tee`: the executable's measurement, with this process's
@@ -1537,7 +1904,17 @@ fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
 }
 
 // `vesper build --lib` with the parsed options `o`. The exit status.
-fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+fn build_lib(
+    in o: Options,
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     // The Rust CLI loads the input before it checks the library flags.
     let input = value(in o, slot_input());
     if !is_package(in input.as_slice()) {
@@ -1552,7 +1929,14 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     if !is_package(in input.as_slice()) {
         return not_yet_str(in NOT_YET_LIB_FILE);
     }
-    build_lib_at(in o, in input.as_slice(), in input.as_slice(), in NO_TENSOR_SOURCE.as_bytes())
+    build_lib_at(
+        in o,
+        in input.as_slice(),
+        in input.as_slice(),
+        in NO_TENSOR_SOURCE.as_bytes(),
+        in "".as_bytes(),
+        inout ui
+    )
 }
 
 // `vesper build --lib` of a source that writes tensor types.
@@ -1572,15 +1956,23 @@ pub fn lib_tensor(
     in text: Str,
     in input: Slice[u8],
     instances: bool,
-    in scratch: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    in scratch: Slice[u8],
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     if o.optimize != o.ast_optimize {
         return lib_tensor_declined();
     }
     let parsed = lower_source(in text).ast;
     if !o.optimize {
         // `--no-opt`: no optimizer runs, so there is no recheck either.
-        return lib_tensor_unoptimized(in o, in text, instances, in scratch, sink parsed);
+        return lib_tensor_unoptimized(in o, in text, instances, in scratch, sink parsed, inout ui);
     }
     let typed = match optimizer_types(in text, sink parsed) {
         Option::Some(t) => t,
@@ -1618,7 +2010,7 @@ pub fn lib_tensor(
         TensorModule::TensorInvalid(_) => return lib_tensor_declined(),
         TensorModule::NotTensor => return lib_tensor_declined(),
     }
-    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes())
+    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes(), inout ui)
 }
 
 // `lib_tensor` of `--no-opt`: Rust checks the module once and compiles it
@@ -1629,8 +2021,16 @@ fn lib_tensor_unoptimized(
     in text: Str,
     instances: bool,
     in scratch: Slice[u8],
-    sink parsed: Ast
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    sink parsed: Ast,
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     match tensor_module_of(in parsed) {
         TensorModule::TensorElaborated(_) => {},
         TensorModule::TensorUnsupported => return lib_tensor_declined(),
@@ -1643,7 +2043,7 @@ fn lib_tensor_unoptimized(
         }
         return lib_no_exports();
     }
-    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes())
+    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes(), inout ui)
 }
 
 // `vesper build --lib` of a source that declares no `pub fn`.
@@ -1657,9 +2057,17 @@ pub fn lib_no_exports() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 pub fn build_lib_single(
     in o: Options,
     in source: Slice[u8],
-    in scratch: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
-    build_lib_single_with(in o, in source, in scratch, in NO_TENSOR_SOURCE.as_bytes())
+    in scratch: Slice[u8],
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
+    build_lib_single_with(in o, in source, in scratch, in NO_TENSOR_SOURCE.as_bytes(), inout ui)
 }
 
 // No tensor source: the library's root module is parsed.
@@ -1671,8 +2079,16 @@ fn build_lib_single_with(
     in o: Options,
     in source: Slice[u8],
     in scratch: Slice[u8],
-    in tensor_source: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    in tensor_source: Slice[u8],
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     if let Option::Some(status) = lib_refused(in o) {
         return status;
     }
@@ -1681,7 +2097,14 @@ fn build_lib_single_with(
         Option::None => return not_yet_str(in NOT_YET_LIB_FILE),
     };
     let input = value(in o, slot_input());
-    let status = build_lib_at(in o, in root.as_slice(), in input.as_slice(), in tensor_source);
+    let status = build_lib_at(
+        in o,
+        in root.as_slice(),
+        in input.as_slice(),
+        in tensor_source,
+        in source,
+        inout ui
+    );
     package_remove(in root.as_slice());
     status
 }
@@ -1692,8 +2115,17 @@ fn build_lib_at(
     in o: Options,
     in input: Slice[u8],
     in named: Slice[u8],
-    in tensor_source: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    in tensor_source: Slice[u8],
+    in single_source: Slice[u8],
+    inout ui: BuildUi
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdTerminal],
+    Ffi[StdEnv],
+    Ffi[Cranelift],
+    Ffi[CodegenProgress],
+    Fail[IoError]
+] {
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
     } else {
@@ -1778,6 +2210,7 @@ fn build_lib_at(
             return lib_error(in LIB_NO_INTERFACE.as_bytes());
         },
     };
+    build_metric(inout ui, Event::BuildVizExport, functions, in "exported functions");
     // Step 2: native-lib's request, parked at the object's path.
     let requested = if retained {
         match reuse.front {
@@ -1820,12 +2253,27 @@ fn build_lib_at(
         return not_yet_str(in NOT_YET_FEATURES);
     }
     // Step 3: the object, over the request.
-    let built = object_step(in object.as_slice());
+    build_progress(inout ui, Event::BuildVizCodegen);
+    let mut stats = build_stats();
+    let progress = begin_codegen_progress(inout ui);
+    let (built, origin) = object_step_with_origin(in object.as_slice(), inout stats);
+    end_codegen_progress(inout ui, progress);
     if built != OBJECT_BUILT {
         let text = parked_text(in object.as_slice());
         remove_lib_outputs(in o);
+        if build_function_diagnostic(
+            inout ui,
+            in named,
+            in single_source,
+            in origin.as_slice(),
+            in text.as_slice()
+        ) {
+            return EXIT_FAILED;
+        }
         return lib_error(in text.as_slice());
     }
+    build_codegen_metrics(inout ui, in stats);
+    build_file_size(inout ui, Event::BuildVizCodegen, in object.as_slice(), in "object bytes");
     if !o.json {
         let mut line = str_bytes(in BUILT);
         line.extend(in object.as_slice());
@@ -1835,6 +2283,7 @@ fn build_lib_at(
         line.extend(in abi_tag(abi).as_bytes());
         line.extend(in LIB_SUMMARY_END.as_bytes());
         line.push(NEWLINE);
+        park_build_frame(inout ui);
         write_stdout(in line.as_slice());
     }
     EXIT_OK

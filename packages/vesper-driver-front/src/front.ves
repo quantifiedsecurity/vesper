@@ -7,7 +7,9 @@
 // parses its modules.
 use @vesper/parse-words::{parse_words, parse_words_tests};
 use @vesper/ast::lower::{lower_source};
-use @vesper/ast::{none};
+use @vesper/ast::{FnNode, none};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{
@@ -19,7 +21,9 @@ use @vesper-std/fmt::{fmt, write_str, write_u64};
 use @vesper-std/toml::debug::{put_debug_str};
 use @vesper/sugar::driver::{expand_words, imports_none};
 use @vesper/driver::{remap_diagnostics_stream};
+use @vesper/driver::diagnostics::{diagnostic_map_coverage};
 use @vesper/diagnostics::{prepare_check, terminal, Caps, Failure, Res, Sizes, Totals};
+use @vesper/chroma-kit::ansi::{DiagnosticSpan, color_diagnostic_mapped};
 
 // Whether `source` declares a `pub fn`: a public name that is also the
 // name of a function. `vesper build --lib` of a source without one stops
@@ -64,6 +68,28 @@ fn word_at(in w: ChunkSeq[u64], i: u64) -> u64 {
 pub fn diagnostic_count(in w: ChunkSeq[u64]) -> u64 {
     let events = word_at(in w, 1);
     word_at(in w, wrapping_add(events, 2))
+}
+
+// CST-builder event tags in `@vesper/parse-words`: token events
+// have both of the high tag bits clear.
+const CST_EVENT_COUNT_WORD: u64 = 1;
+const CST_FIRST_EVENT_WORD: u64 = 2;
+const CST_FIRST_NODE_TAG: u64 = 4611686018427387904;
+
+pub fn cst_token_count(in words: ChunkSeq[u64]) -> u64 {
+    let events = word_at(in words, CST_EVENT_COUNT_WORD);
+    if words.len() < CST_FIRST_EVENT_WORD
+        || events > wrapping_sub(words.len(), CST_FIRST_EVENT_WORD)
+    {
+        return 0;
+    }
+    let mut tokens = 0;
+    for i in CST_FIRST_EVENT_WORD..wrapping_add(CST_FIRST_EVENT_WORD, events) {
+        if word_at(in words, i) < CST_FIRST_NODE_TAG {
+            tokens = wrapping_add(tokens, 1);
+        }
+    }
+    tokens
 }
 
 fn u32_at(in s: ChunkSeq[u32], i: u64) -> u64 {
@@ -411,9 +437,7 @@ fn parse_expansion(
     json: bool,
     include_tests: bool
 ) -> FrontParse {
-    let mut at: u64 = 1;
-    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_word_bytes(inout source, in expanded, inout at);
+    let source = expanded_source(in expanded);
     let expanded_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return FrontParse::ParseInvalid,
@@ -556,7 +580,7 @@ fn skip_word_text(in w: ChunkSeq[u64], inout at: u64) {
 
 // The expansion's source map from `expand_words`: its mappings (expanded
 // span, original span, copied) as `SourceMapSegment`s.
-fn expansion_map(in w: ChunkSeq[u64]) -> ChunkSeq[u64] {
+pub fn expansion_map(in w: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut at: u64 = 1;
     skip_word_text(in w, inout at);
     skip_word_text(in w, inout at);
@@ -598,6 +622,45 @@ pub fn report_of(
     in fields: ChunkSeq[u8],
     json: bool
 ) -> ChunkSeq[u8] {
+    report_of_colored(in text, in file, in fields, json, Option::None)
+}
+
+pub fn report_of_colored(
+    in text: Str,
+    in file: Slice[u8],
+    in fields: ChunkSeq[u8],
+    json: bool,
+    dawn: Option[bool]
+) -> ChunkSeq[u8] {
+    let original = ChunkSeq::new[bool]();
+    report_of_trusted(in text, in file, in fields, in original.as_slice(), json, dawn)
+}
+
+pub fn report_of_mapped(
+    in text: Str,
+    in file: Slice[u8],
+    in fields: ChunkSeq[u8],
+    in map: Slice[u64],
+    json: bool,
+    dawn: Option[bool]
+) -> ChunkSeq[u8] {
+    let mapped = remap_diagnostics_stream(in map, in fields.as_slice());
+    let covered = if let Option::Some(_) = dawn {
+        diagnostic_map_coverage(in map, in fields.as_slice())
+    } else {
+        ChunkSeq::new[bool]()
+    };
+    report_of_trusted(in text, in file, in mapped, in covered.as_slice(), json, dawn)
+}
+
+fn report_of_trusted(
+    in text: Str,
+    in file: Slice[u8],
+    in fields: ChunkSeq[u8],
+    in covered: Slice[bool],
+    json: bool,
+    dawn: Option[bool]
+) -> ChunkSeq[u8] {
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if json {
         report.push(DIAG_JSON_SINGLE);
@@ -618,12 +681,72 @@ pub fn report_of(
         Option::Some(n) => n,
         Option::None => return raw_stream(in refusal_reason(Failure::Name), in fields),
     };
-    let (rendered, r#out) = terminal_report(in text, in name, in fields.as_slice());
+    let (rendered, r#out) = terminal_report(
+        in text,
+        in name,
+        in fields.as_slice(),
+        in covered,
+        dawn
+    );
     if rendered {
         text_stream(in r#out)
     } else {
         raw_stream(in r#out, in fields)
     }
+}
+
+const BACKEND_DIAGNOSTIC_CODE: Str = "E-NATIVE";
+
+// The backend knows which definition it was lowering, but may lack the
+// failing instruction's source span. Point to the compiler-identified
+// declaration only when its name identifies one declaration in this source.
+pub fn report_function_failure(
+    in source: Str,
+    in file: Slice[u8],
+    in function_name: Slice[u8],
+    in message: Slice[u8],
+    dawn: bool
+) -> ChunkSeq[u8] {
+    let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if function_name.len() == 0 || source.len() > HARD_SOURCE_BYTES {
+        return fields;
+    }
+    let ast = lower_source(in source).ast;
+    let mut origin = source.len();
+    for i in 0..ast.fns.len() {
+        if let Option::Some(function) = ast.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
+            let (start, end) = ast.names.span(symbol_from_id(function.name));
+            if wrapping_sub(end, start) != function_name.len() {
+                continue;
+            }
+            let mut same = true;
+            for byte in 0..function_name.len() {
+                if ast.names.text_byte(wrapping_add(start, byte)) != function_name.try_get(byte) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                if origin < source.len() {
+                    return fields;
+                }
+                origin = widen_u64(function.start);
+            }
+        }
+    }
+    if origin >= source.len() {
+        return fields;
+    }
+    put_u64_le(inout fields, 1);
+    put_u64_le(inout fields, BACKEND_DIAGNOSTIC_CODE.len());
+    fields.extend(in BACKEND_DIAGNOSTIC_CODE.as_bytes());
+    put_u64_le(inout fields, message.len());
+    fields.extend(in message);
+    put_u64_le(inout fields, origin);
+    put_u64_le(inout fields, origin);
+    put_u64_le(inout fields, 0);
+    put_u64_le(inout fields, 0);
+    report_of_colored(in source, in file, in fields, false, Option::Some(dawn))
 }
 
 // A `DIAG_TEXT_STREAM` report of one raw chunk: the renderer's refusal
@@ -852,6 +975,13 @@ fn put_word_bytes(inout r#out: ChunkSeq[u8], in w: ChunkSeq[u64], inout at: u64)
         r#out.push(wrapping_u8(word_at(in w, wrapping_add(at, i)) & BYTE_MASK));
     }
     at = wrapping_add(at, len);
+}
+
+pub fn expanded_source(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut at: u64 = 1;
+    let mut source = ChunkSeq::new[u8]();
+    put_word_bytes(inout source, in words, inout at);
+    source
 }
 
 fn next_word(in w: ChunkSeq[u64], inout at: u64) -> u64 {
@@ -1087,7 +1217,13 @@ fn read_text(in b: Slice[u8], inout r: Reader) -> FieldText {
 // raw fallback. `prepare_check` passing implies every check of
 // `LineIndex::new` and `Diagnostics::new` for a source within
 // `HARD_SOURCE_BYTES`.
-fn terminal_report(in text: Str, in file: Str, in fields: Slice[u8]) -> (bool, ChunkSeq[u8]) {
+fn terminal_report(
+    in text: Str,
+    in file: Str,
+    in fields: Slice[u8],
+    in covered: Slice[bool],
+    dawn: Option[bool]
+) -> (bool, ChunkSeq[u8]) {
     // `prepare_check`'s input: seven words per diagnostic and three per
     // related label. The model: five words per diagnostic and three per
     // label, the primary label first with no message, and the pool of the
@@ -1095,19 +1231,35 @@ fn terminal_report(in text: Str, in file: Str, in fields: Slice[u8]) -> (bool, C
     let mut input: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut model: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut spans = ChunkSeq::new[DiagnosticSpan]();
     let mut r = Reader { pos: 0 };
+    let mut next_span = 0;
     let count = read_u64(in fields, inout r);
-    for _ in 0..count {
+    for report in 0..count {
         let code = read_text(in fields, inout r);
         let message = read_text(in fields, inout r);
         let start = read_u64(in fields, inout r);
         let end = read_u64(in fields, inout r);
+        if let Option::Some(_) = dawn {
+            if covered.try_get(next_span).unwrap_or(true) {
+                spans.push(DiagnosticSpan { report: report, start: start, end: end });
+            }
+            next_span = wrapping_add(next_span, 1);
+        }
         let related = read_u64(in fields, inout r);
         let mut labels: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut label_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         for _ in 0..related {
-            labels.push(read_u64(in fields, inout r));
-            labels.push(read_u64(in fields, inout r));
+            let start = read_u64(in fields, inout r);
+            let end = read_u64(in fields, inout r);
+            labels.push(start);
+            labels.push(end);
+            if let Option::Some(_) = dawn {
+                if covered.try_get(next_span).unwrap_or(true) {
+                    spans.push(DiagnosticSpan { report: report, start: start, end: end });
+                }
+                next_span = wrapping_add(next_span, 1);
+            }
             let label = read_text(in fields, inout r);
             labels.push(label.len);
             label_text.extend(in fields[label.at..text_end(label)]);
@@ -1162,7 +1314,7 @@ fn terminal_report(in text: Str, in file: Str, in fields: Slice[u8]) -> (bool, C
             return (false, reason);
         },
     };
-    handle Fail[Failure] in {
+    let (ok, r#out) = handle Fail[Failure] in {
         rendered_ok(terminal(
             in text,
             in model.as_slice(),
@@ -1178,7 +1330,21 @@ fn terminal_report(in text: Str, in file: Str, in fields: Slice[u8]) -> (bool, C
     } with {
         return v => v,
         raise(f, resume) => rendered_refused(f),
+    };
+    if let Option::Some(light) = dawn {
+        if ok {
+            return (
+                true,
+                color_diagnostic_mapped(
+                    in r#out.as_slice(),
+                    in text.as_bytes(),
+                    in spans.as_slice(),
+                    light
+                )
+            );
+        }
     }
+    (ok, r#out)
 }
 
 // `parse(source, include_tests)` of src/forge_frontend/sugar.rs as a

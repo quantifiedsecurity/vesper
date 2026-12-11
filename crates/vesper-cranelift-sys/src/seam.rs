@@ -229,6 +229,23 @@ pub unsafe extern "C" fn vcl_cold_helper_func(b: *const Builder) -> u32 {
         .unwrap_or(crate::INVALID)
 }
 
+#[cfg(not(target_family = "wasm"))]
+type ProgressObserver = extern "C" fn(u64);
+
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    static PROGRESS_OBSERVER: std::cell::Cell<(Option<ProgressObserver>, u64)> =
+        const { std::cell::Cell::new((None, 0)) };
+}
+
+/// Set a same-thread observer for completed function definitions, resetting
+/// the count. A null callback removes the observer.
+#[cfg(not(target_family = "wasm"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn vcl_set_progress_observer(observer: Option<ProgressObserver>) {
+    PROGRESS_OBSERVER.set((observer, 0));
+}
+
 /// Define `func` in `m` from builder `b` (as `vcl_define_function`), then
 /// each cold helper `vcl_outline_cold` left on `b`, in outline order, as
 /// src/native.rs does: the object bytes depend on that order, and a Vesper
@@ -277,6 +294,12 @@ pub unsafe extern "C" fn vcl_define_with_cold_helpers(
                 m.clif.push('\n');
             }
         }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let (Some(observer), completed) = PROGRESS_OBSERVER.get() {
+        let completed = completed + 1;
+        PROGRESS_OBSERVER.set((Some(observer), completed));
+        observer(completed);
     }
     STATUS_OK
 }

@@ -142,6 +142,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 fn run(command: &mut Command) -> Result<std::process::Output, String> {
+    command.env("VESPER_BUILD_UI", "simple");
     command.output().map_err(|e| format!("{command:?}: {e}"))
 }
 
@@ -1820,6 +1821,7 @@ fn stage2_cli(
         .arg(format!("{}::{GUEST_ROOT}", scratch.display()))
         .arg("--env")
         .arg(format!("TMPDIR={GUEST_ROOT}/{GUEST_TEMP}"))
+        .args(["--env", "VESPER_BUILD_UI=simple"])
         .args(["--argv0", "vesper"])
         .arg(cli)
         .args(args))

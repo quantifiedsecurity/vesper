@@ -82,7 +82,7 @@ impl Drop for Scratch {
 }
 
 fn vesper_in(dir: &Path) -> Command {
-    let mut command = Command::new(support::vesper_path());
+    let mut command = support::command(&support::vesper_path());
     command.current_dir(dir);
     command
 }

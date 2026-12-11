@@ -67,6 +67,7 @@ impl Drop for Scratch {
 fn vesper(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_vesper"))
         .current_dir(dir)
+        .env("VESPER_BUILD_UI", "simple")
         .args(args)
         .output()
         .unwrap()

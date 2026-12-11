@@ -27,8 +27,8 @@ use @vesper/export-build::native_request::{
 };
 use @vesper/native-lib::{
     executable_inline_checkpoint, executable_inline_input, executable_inline_words, executable_main,
-    library_facts, library_instance_batch, library_object_batched, library_object_bytes,
-    library_walk, library_walk_hoist
+    BuildStats, build_stats, library_facts, library_instance_batch,
+    library_object_batched_with_stats, object_bytes_with_origin, library_walk, library_walk_hoist
 };
 use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
 
@@ -311,18 +311,42 @@ fn request_step_lowered(
 // over it: `OBJECT_BUILT`, or `OBJECT_FAILED` with native-lib's error
 // written there instead, or `EXPORT_IO`.
 pub fn object_step(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let mut stats = build_stats();
+    object_step_with_stats(in object, inout stats)
+}
+
+pub fn object_step_with_stats(
+    in object: Slice[u8],
+    inout stats: BuildStats
+) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let (status, _) = object_step_with_origin(in object, inout stats);
+    status
+}
+
+pub fn object_step_with_origin(
+    in object: Slice[u8],
+    inout stats: BuildStats
+) -> (u64, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[Cranelift]] {
     if request_needs_phases(in object) {
-        return object_step_phased(in object);
+        return (phased_step(in object, true, inout stats), ChunkSeq::new[u8]());
     }
     handle Fail[IoError] in {
         let req = read_path(in object);
         // A refused object's path holds native-lib's error instead.
-        let (built, bytes) = library_object_bytes(in req.as_slice());
+        let (built, bytes, origin) = object_bytes_with_origin(
+            in req.as_slice(),
+            false,
+            inout stats
+        );
         write_path(in object, in bytes.as_slice());
-        if built { OBJECT_BUILT } else { OBJECT_FAILED }
+        if built {
+            (OBJECT_BUILT, ChunkSeq::new[u8]())
+        } else {
+            (OBJECT_FAILED, origin)
+        }
     } with {
         return v => v,
-        raise(_e, _k) => EXPORT_IO,
+        raise(_e, _k) => (EXPORT_IO, ChunkSeq::new[u8]()),
     }
 }
 
@@ -428,10 +452,6 @@ fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
     (status == ANSWER_OK, ANSWER_HEADER_BYTES, end)
 }
 
-fn object_step_phased(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
-    phased_step(in object, true)
-}
-
 // `object_step`, except that a request run as phases stops before the
 // object's phase: `OBJECT_PHASES_PENDING`, the phases' files left beside the
 // object for `object_step_last`. The Cranelift component's memory grows only
@@ -441,7 +461,8 @@ fn object_step_phased(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelif
 // builds its object as `object_step` does.
 pub fn object_step_before_object(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     if request_needs_phases(in object) {
-        return phased_step(in object, false);
+        let mut stats = build_stats();
+        return phased_step(in object, false, inout stats);
     }
     object_step(in object)
 }
@@ -450,11 +471,13 @@ pub fn object_step_before_object(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], F
 // the request at `object` (`OBJECT_BUILT`, `OBJECT_FAILED` or `EXPORT_IO`).
 pub fn object_step_last(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     let files = phase_files(in object);
+    let mut stats = build_stats();
     let status = phase_object(
         in object,
         in files.walk.as_slice(),
         in files.main.as_slice(),
-        in files.instances.as_slice()
+        in files.instances.as_slice(),
+        inout stats
     );
     remove_phase_files(in files);
     status
@@ -484,10 +507,14 @@ fn remove_phase_files(in files: PhaseFiles) eff [Ffi[StdFs]] {
 
 // The phases, with the object's too when `with_object`; without it, the
 // files stay for `object_step_last` unless a phase failed.
-fn phased_step(in object: Slice[u8], with_object: bool) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+fn phased_step(
+    in object: Slice[u8],
+    with_object: bool,
+    inout stats: BuildStats
+) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     let files = phase_files(in object);
     let mark = stage2_heap_mark();
-    let status = phases_run(in object, in files, mark, with_object);
+    let status = phases_run(in object, in files, mark, with_object, inout stats);
     if !with_object && status == PHASE_DONE {
         return OBJECT_PHASES_PENDING;
     }
@@ -511,7 +538,8 @@ fn phases_run(
     in object: Slice[u8],
     in files: PhaseFiles,
     mark: u64,
-    with_object: bool
+    with_object: bool,
+    inout stats: BuildStats
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     let walked = phase_walk(in object, in files.walk.as_slice());
     stage2_heap_reset(mark);
@@ -546,7 +574,7 @@ fn phases_run(
     if hoisted != PHASE_DONE {
         return hoisted;
     }
-    phases_plan(in object, in files, mark, with_object)
+    phases_plan(in object, in files, mark, with_object, inout stats)
 }
 
 // The body planning and the object, from the walk file the hoisting left.
@@ -554,7 +582,8 @@ fn phases_plan(
     in object: Slice[u8],
     in files: PhaseFiles,
     mark: u64,
-    with_object: bool
+    with_object: bool,
+    inout stats: BuildStats
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     let (facts, facts_len) = phase_facts(
         in object,
@@ -592,7 +621,8 @@ fn phases_plan(
         in object,
         in files.walk.as_slice(),
         in files.main.as_slice(),
-        in files.instances.as_slice()
+        in files.instances.as_slice(),
+        inout stats
     )
 }
 
@@ -910,18 +940,20 @@ fn phase_object(
     in object: Slice[u8],
     in walk_path: Slice[u8],
     in main_path: Slice[u8],
-    in instances_path: Slice[u8]
+    in instances_path: Slice[u8],
+    inout stats: BuildStats
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     handle Fail[IoError] in {
         let req = read_path(in object);
         let walk = read_path(in walk_path);
         let main = read_path(in main_path);
         let instances = read_path(in instances_path);
-        let (built, bytes) = library_object_batched(
+        let (built, bytes) = library_object_batched_with_stats(
             in req.as_slice(),
             in walk.as_slice(),
             in main.as_slice(),
-            in instances.as_slice()
+            in instances.as_slice(),
+            inout stats
         );
         write_path(in object, in bytes.as_slice());
         if built { OBJECT_BUILT } else { OBJECT_FAILED }

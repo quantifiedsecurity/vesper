@@ -214,6 +214,7 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         fn strstr(haystack: *const c_char, needle: *const c_char) -> *mut c_char;
         fn open(path: *const c_char, flags: i32, ...) -> i32;
         fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
+        fn isatty(fd: i32) -> i32;
         fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
         fn pread(fd: i32, buf: *mut c_void, n: usize, offset: i64) -> isize;
         fn pwrite(fd: i32, buf: *const c_void, n: usize, offset: i64) -> isize;
@@ -333,6 +334,7 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
     let mut syms = vec![
         ("open", open as *const u8),
         ("read", read as *const u8),
+        ("isatty", isatty as *const u8),
         ("write", write as *const u8),
         ("fsync", fsync as *const u8),
         ("fcntl", fcntl as *const u8),
@@ -557,6 +559,7 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         ) -> i32;
         fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
         fn GetStdHandle(n_std_handle: i32) -> *mut c_void;
+        fn GetConsoleMode(h_console_handle: u64, lp_mode: *mut u32) -> i32;
         fn GetFinalPathNameByHandleW(h_file: u64, path: *mut u16, n: u32, flags: u32) -> u32;
         fn GetModuleFileNameW(h_module: *mut c_void, name: *mut u16, n: u32) -> u32;
         fn CreateProcessW(
@@ -721,6 +724,7 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         ("CreatePipe", CreatePipe as *const u8),
         ("SetHandleInformation", SetHandleInformation as *const u8),
         ("GetStdHandle", GetStdHandle as *const u8),
+        ("GetConsoleMode", GetConsoleMode as *const u8),
         (
             "GetFinalPathNameByHandleW",
             GetFinalPathNameByHandleW as *const u8,

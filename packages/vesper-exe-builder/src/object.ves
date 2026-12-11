@@ -19,9 +19,10 @@ use @vesper/export-build::calls_input::{
     stage2_entry_calls_input, stage2_entry_calls_input_lowered,
     stage2_entry_calls_input_with_optimizers
 };
+pub use @vesper/native-lib::{BuildStats, build_stats};
 use @vesper/native-lib::{
-    executable_clif_text_or_error, executable_inline_checkpoint, executable_inline_input,
-    executable_inline_words, executable_object, executable_facts, executable_main,
+    object_bytes_with_origin, executable_clif_text_or_error, executable_inline_checkpoint,
+    executable_inline_input, executable_inline_words, executable_facts, executable_main,
     executable_object_walked, executable_walk, executable_walk_hoist, executable_instance_batch,
     executable_object_batched, executable_plans_probe
 };
@@ -381,50 +382,59 @@ pub fn park_front_error(in object: Slice[u8], in diagnostic: Slice[u8]) -> u64 e
     park(in object, in diagnostic, OBJECT_NO_CALLS)
 }
 
-// @vesper/native-lib's answer to `req`: whether it built the object, and
-// the object's bytes or the error text.
-fn object_of(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
-    let answer = executable_object(in req);
-    let status = answer.as_slice().try_read_u64_le(0).unwrap_or(ANSWER_FAILED);
-    let len = answer.as_slice().try_read_u64_le(WORD_BYTES).unwrap_or(0);
-    let start = wrapping_add(WORD_BYTES, WORD_BYTES);
-    let end = wrapping_add(start, len);
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if end < start || end > answer.len() {
-        return (false, bytes);
-    }
-    bytes.extend(in answer[start..end]);
-    (status == ANSWER_OK, bytes)
-}
-
 // The object for the request `park_request` parked at `object`, written
 // over it: `OBJECT_BUILT`, or `OBJECT_FAILED` with native-lib's error and
 // an empty file, or `STEP_IO`.
 pub fn object_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let mut stats = build_stats();
+    object_from_request_with_stats(in object, inout stats)
+}
+
+pub fn object_from_request_with_stats(
+    in object: Slice[u8],
+    inout stats: BuildStats
+) -> Built eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let (built, _) = object_from_request_with_origin(in object, inout stats);
+    built
+}
+
+pub fn object_from_request_with_origin(
+    in object: Slice[u8],
+    inout stats: BuildStats
+) -> (Built, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[Cranelift]] {
     handle Fail[IoError] in {
         let req = read_path(in object);
-        let (built, bytes) = object_of(in req.as_slice());
+        let (built, bytes, origin) = object_bytes_with_origin(in req.as_slice(), true, inout stats);
         if built {
             write_path(in object, in bytes.as_slice());
-            Built {
-                reason: OBJECT_BUILT,
-                error: ChunkSeq::new[u8](),
-            }
+            (
+                Built {
+                    reason: OBJECT_BUILT,
+                    error: ChunkSeq::new[u8](),
+                },
+                ChunkSeq::new[u8]()
+            )
         } else {
             let empty: ChunkSeq[u8] = ChunkSeq::new[u8]();
             write_path(in object, in empty.as_slice());
-            Built {
-                reason: OBJECT_FAILED,
-                error: bytes,
-            }
+            (
+                Built {
+                    reason: OBJECT_FAILED,
+                    error: bytes,
+                },
+                origin
+            )
         }
     } with {
         return v => v,
         raise(_e, _k) =>
-            Built {
-                reason: STEP_IO,
-                error: ChunkSeq::new[u8](),
-            },
+            (
+                Built {
+                    reason: STEP_IO,
+                    error: ChunkSeq::new[u8](),
+                },
+                ChunkSeq::new[u8]()
+            ),
     }
 }
 

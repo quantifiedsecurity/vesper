@@ -446,10 +446,12 @@ fn at_word(in w: Slice[u64], i: u64) -> u64 {
 
 // `vesper::forge_frontend::provenance::origin_of` span remapping.
 pub fn remap_diagnostic_span(in map_words: Slice[u64], start: u64, end: u64) -> ByteSpan {
+    try_remap_diagnostic_span(in map_words, start, end)
+        .unwrap_or(ByteSpan { start: start, end: end })
+}
+
+fn try_remap_diagnostic_span(in map_words: Slice[u64], start: u64, end: u64) -> Option[ByteSpan] {
     let segs = map_words.len() / MAP_SEG_WORDS;
-    if segs == 0 {
-        return ByteSpan { start, end };
-    }
     // 1. Overlapping `MapKind::Generated` segment takes priority.
     for i in 0..segs {
         let base = wrapping_mul(i, MAP_SEG_WORDS);
@@ -462,10 +464,10 @@ pub fn remap_diagnostic_span(in map_words: Slice[u64], start: u64, end: u64) -> 
                 a < end && start < b
             };
             if overlaps {
-                return ByteSpan {
+                return Option::Some(ByteSpan {
                     start: at_word(in map_words, wrapping_add(base, MAP_OFF_ORIG_START)),
                     end: at_word(in map_words, wrapping_add(base, MAP_OFF_ORIG_END)),
-                };
+                });
             }
         }
     }
@@ -491,10 +493,10 @@ pub fn remap_diagnostic_span(in map_words: Slice[u64], start: u64, end: u64) -> 
                 } else {
                     new_start
                 };
-                return ByteSpan {
+                return Option::Some(ByteSpan {
                     start: new_start,
                     end: new_end,
-                };
+                });
             }
         }
     }
@@ -520,14 +522,49 @@ pub fn remap_diagnostic_span(in map_words: Slice[u64], start: u64, end: u64) -> 
                 } else {
                     new_start
                 };
-                return ByteSpan {
+                return Option::Some(ByteSpan {
                     start: new_start,
                     end: new_end,
-                };
+                });
             }
         }
     }
-    ByteSpan { start, end }
+    Option::None
+}
+
+// One entry per primary or related span. An uncovered offset can still be
+// shown by the legacy diagnostic renderer but must not receive emphasis.
+pub fn diagnostic_map_coverage(in map_words: Slice[u64], in stream: Slice[u8]) -> ChunkSeq[bool] {
+    let mut covered = ChunkSeq::new[bool]();
+    let mut at = 0;
+    let count = read_u64(in stream, inout at);
+    for _ in 0..count {
+        let code = read_span_slice(in stream, inout at);
+        let original = is_sugar_rejection_code(in stream[code.start..code.end]);
+        let _message = read_span_slice(in stream, inout at);
+        let start = read_u64(in stream, inout at);
+        let end = read_u64(in stream, inout at);
+        covered.push(original || has_span_origin(in map_words, start, end));
+        let related = read_u64(in stream, inout at);
+        for _ in 0..related {
+            let start = read_u64(in stream, inout at);
+            let end = read_u64(in stream, inout at);
+            covered.push(original || has_span_origin(in map_words, start, end));
+            let _label = read_span_slice(in stream, inout at);
+        }
+        if read_u64(in stream, inout at) != 0 {
+            let _help = read_span_slice(in stream, inout at);
+        }
+    }
+    covered
+}
+
+fn has_span_origin(in map_words: Slice[u64], start: u64, end: u64) -> bool {
+    if let Option::Some(_) = try_remap_diagnostic_span(in map_words, start, end) {
+        true
+    } else {
+        false
+    }
 }
 
 // `vesper::forge_frontend::original_diagnostic` over a diagnostic stream.

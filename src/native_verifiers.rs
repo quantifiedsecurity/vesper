@@ -815,6 +815,17 @@ pub fn verify_emitted(
 
 /// Render findings with `file:line:col` locations.
 pub fn render(report: &NativeVerifierReport, file: &str, source: &str) -> String {
+    render_with_excerpts(report, file, source, |_| None)
+}
+
+/// Render findings and append a caller-supplied source excerpt for each finding
+/// that identifies a source location.
+pub fn render_with_excerpts(
+    report: &NativeVerifierReport,
+    file: &str,
+    source: &str,
+    mut excerpt: impl FnMut(usize) -> Option<String>,
+) -> String {
     let mut out = String::new();
     for note in &report.notes {
         out.push_str(&format!("note: {note}\n"));
@@ -823,7 +834,7 @@ pub fn render(report: &NativeVerifierReport, file: &str, source: &str) -> String
         out.push_str(&stack_bound::render(stack));
     }
     for f in &report.findings {
-        let at = |offset: usize| {
+        let locate = |offset: usize| {
             let start = offset.min(source.len());
             let start = (0..=start)
                 .rev()
@@ -832,12 +843,12 @@ pub fn render(report: &NativeVerifierReport, file: &str, source: &str) -> String
             let before = &source[..start];
             let line = before.matches('\n').count() + 1;
             let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-            format!("{file}:{line}:{column}: ")
+            (start, format!("{file}:{line}:{column}: "))
         };
         let location = if let Some(offset) = f.location {
-            at(offset)
+            Some(locate(offset))
         } else {
-            f.span.map_or_else(String::new, |(start, end)| {
+            f.span.map(|(start, end)| {
                 // Function spans include leading comments; point at the item.
                 let mut start = start.min(source.len());
                 let end = end.min(source.len()).max(start);
@@ -851,17 +862,25 @@ pub fn render(report: &NativeVerifierReport, file: &str, source: &str) -> String
                         break;
                     }
                 }
-                at(start)
+                locate(start)
             })
         };
         let inst = f.inst.map_or_else(String::new, |i| format!(" (inst {i})"));
+        let prefix = location.as_ref().map_or("", |(_, prefix)| prefix.as_str());
         out.push_str(&format!(
-            "{location}error[{}/{}]: {}{inst}: {}\n",
+            "{prefix}error[{}/{}]: {}{inst}: {}\n",
             f.verifier.name(),
             f.rule,
             f.function,
             f.message
         ));
+        if let Some((offset, _)) = location
+            && let Some(excerpt) = excerpt(offset)
+        {
+            out.push_str("    │ ");
+            out.push_str(&excerpt);
+            out.push('\n');
+        }
     }
     out
 }

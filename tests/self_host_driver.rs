@@ -95,6 +95,7 @@ fn record_fields(record: &[u8]) -> (u64, u64, Option<String>) {
 fn rust_cli(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_vesper"))
         .current_dir(dir)
+        .env("VESPER_BUILD_UI", "simple")
         .args(args)
         .output()
         .expect("run vesper");
@@ -128,6 +129,11 @@ const ATOMS: &[&[&str]] = &[
     &["--fuel", "18446744073709551616"],
     &["--fuel"],
     &["--json"],
+    &["--simple"],
+    &["--ui=ansi"],
+    &["--ui=unknown"],
+    &["--ui", "live"],
+    &["--ui"],
     &["--no-opt"],
     &["--verify-policy", "p.json"],
     &["--verify-policy"],

@@ -41,11 +41,11 @@ use self::load::{GraphRead, read_graph};
 // The checked world's declarations from the Vesper collector (#2024).
 use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
-use self::front::{FrontParse, parse_front, cst_text};
+use self::front::{FrontParse, cst_text, cst_token_count, parse_front};
 use self::interface::{interface_json};
 // `vesper emit --emit ir` in Vesper (#1894).
 use self::ir::{IrStatus, emit_ir_json};
-use self::check::{CH_LF, check, emit_diagnostics, emit_report};
+use self::check::{CH_LF, check, emit_diagnostics, emit_report, emit_report_colored};
 // The checked world the driver holds (#2024).
 use self::world::{world_of, interface_stream};
 
@@ -623,6 +623,35 @@ pub fn drive_front(
     inout s: HostSession,
     in o: Options
 ) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    drive_front_colored(inout s, in o, Option::None)
+}
+
+pub fn drive_front_colored(
+    inout s: HostSession,
+    in o: Options,
+    diagnostic_dawn: Option[bool]
+) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut stats = front_stats(false);
+    drive_front_measured(inout s, in o, diagnostic_dawn, inout stats)
+}
+
+pub copy struct FrontStats {
+    enabled: bool,
+    pub tokens: Option[u64],
+    pub expanded_parse: bool,
+    pub checked: bool
+}
+
+pub fn front_stats(enabled: bool) -> FrontStats {
+    FrontStats { enabled: enabled, tokens: Option::None, expanded_parse: false, checked: false }
+}
+
+pub fn drive_front_measured(
+    inout s: HostSession,
+    in o: Options,
+    diagnostic_dawn: Option[bool],
+    inout stats: FrontStats
+) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let c = o.command;
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
@@ -658,6 +687,9 @@ pub fn drive_front(
                 if is_failure(r) {
                     return FrontEnd::FrontDone(pass_failed(in s, r));
                 }
+                if stats.enabled {
+                    stats.tokens = Option::Some(cst_token_count(in words));
+                }
             },
             // The module is the expansion's parse, not `source`'s.
             FrontParse::ParsedSugar(words, expansion) => {
@@ -671,16 +703,20 @@ pub fn drive_front(
                     return FrontEnd::FrontDone(pass_failed(in s, r));
                 }
                 sugared = true;
+                if stats.enabled {
+                    stats.tokens = Option::Some(cst_token_count(in words));
+                    stats.expanded_parse = true;
+                }
             },
             // The syntax errors' report, without the session's `Parse`.
             FrontParse::SyntaxErrors(n, report) => {
-                emit_report(in report.as_slice());
+                emit_report_colored(in report.as_slice(), diagnostic_dawn);
                 return FrontEnd::FrontDone(count_error(wrapping_i64(n), in "syntax error(s)"));
             },
             // The `Parse` pass's failure: the expansion's diagnostic, then
             // its message as the error.
             FrontParse::ExpansionError(report, message) => {
-                emit_report(in report.as_slice());
+                emit_report_colored(in report.as_slice(), diagnostic_dawn);
                 return FrontEnd::FrontDone(error(in message.as_slice()));
             },
             FrontParse::ParseInvalid => {
@@ -714,9 +750,11 @@ pub fn drive_front(
         return FrontEnd::FrontDone(pass_failed(in s, r));
     }
     if r > 0 {
-        emit_diagnostics(in s);
+        let report = text(in s);
+        emit_report(in report.as_slice());
         return FrontEnd::FrontDone(count_error(r, in "semantic error(s)"));
     }
+    stats.checked = true;
     if lib {
         return FrontEnd::FrontLib(package);
     }

@@ -61,6 +61,7 @@ pub fn vesper() -> Command {
 pub fn command(path: &Path) -> Command {
     let mut command = Command::new(path);
     command.current_dir(repo_root());
+    command.env("VESPER_BUILD_UI", "simple");
     command
 }
 
