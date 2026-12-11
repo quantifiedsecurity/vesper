@@ -5,6 +5,13 @@
 // the shipped compiler's `tool-facts publish` (@vesper/tool-facts), the
 // release bump by @vesper/semver-core, and the receipt is written the way
 // serde_json writes a `json!` value: object keys sorted, two-space indent.
+use @vesper/audit-core::{
+    OUTCOME_CLEAN, OUTCOME_FINDINGS, audit_catalog, audit_policy, audit_run, audit_snapshot
+};
+use @vesper/loom-calculus::lock_publish::{
+    PUBLISH_BAD_LOCKFILE, PUBLISH_ERROR, PUBLISH_INVALID, PUBLISH_OK, PUBLISH_ROOT_MISMATCH,
+    publish_solution
+};
 use @vesper/loom-calculus::seed_json::{SEED_NONE};
 use @vesper/manifest-core::json_text::{
     NONE, compact, decode_string, elements, member_start, render, string_end
@@ -879,6 +886,177 @@ fn class_debug(class: u64) -> ChunkSeq[u8] {
 
 // ------------------------------------------------------------------- run
 
+// ----------------------------------------------------------- solution gates
+
+const JSON_NULL: Str = "null";
+// `Outcome`'s `Debug`.
+const OUTCOME_DEBUG_FINDINGS: Str = "Findings";
+const OUTCOME_DEBUG_UNKNOWN: Str = "Unknown";
+
+// What the solution options add to the receipt: the SBOM and the audit report
+// as compact JSON (`null` without them).
+struct SolutionGates {
+    sbom: ChunkSeq[u8],
+    audit: ChunkSeq[u8],
+}
+
+// `path: text`, the message of a failed read of an input.
+fn labelled(in path: Slice[u8], in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut m = copy_of(path);
+    put(inout m, in ": ");
+    m.extend(in text);
+    m
+}
+
+// The audit of the solution against the catalog and the policy. True with the
+// compact report; false with the exit code of the failure in `code`.
+fn audit_gate(
+    in o: Options,
+    in lock: Slice[u8],
+    inout report: ChunkSeq[u8],
+    inout code: u64
+) -> bool eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let snapshot = match audit_snapshot(in lock, inout text) {
+        Option::Some(s) => s,
+        Option::None => {
+            let m = labelled(in o.solution.text.as_slice(), in text.as_slice());
+            code = error_exit(in m.as_slice());
+            return false;
+        },
+    };
+    let mut catalog_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_binary(
+        in o.advisories.text.as_slice(),
+        MAX_SMALL_JSON_BYTES,
+        in "advisories",
+        inout catalog_bytes,
+        inout message
+    ) {
+        code = error_exit(in message.as_slice());
+        return false;
+    }
+    let catalog = match audit_catalog(in catalog_bytes.as_slice(), inout text) {
+        Option::Some(c) => c,
+        Option::None => {
+            let m = labelled(in o.advisories.text.as_slice(), in text.as_slice());
+            code = error_exit(in m.as_slice());
+            return false;
+        },
+    };
+    let mut policy_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_binary(
+        in o.audit_policy.text.as_slice(),
+        MAX_SMALL_JSON_BYTES,
+        in "audit policy",
+        inout policy_bytes,
+        inout message
+    ) {
+        code = error_exit(in message.as_slice());
+        return false;
+    }
+    let policy = match audit_policy(in policy_bytes.as_slice(), inout text) {
+        Option::Some(p) => p,
+        Option::None => {
+            let m = labelled(in o.audit_policy.text.as_slice(), in text.as_slice());
+            code = error_exit(in m.as_slice());
+            return false;
+        },
+    };
+    let mut pretty: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut outcome: u64 = 0;
+    if !audit_run(in snapshot, in catalog, in policy, inout pretty, inout outcome, inout message) {
+        code = error_exit(in message.as_slice());
+        return false;
+    }
+    report = compact(in pretty.as_slice());
+    if outcome != OUTCOME_CLEAN {
+        let mut text = message_of(in "reachable OSV dependency audit rejected publication (");
+        if outcome == OUTCOME_FINDINGS {
+            put(inout text, in OUTCOME_DEBUG_FINDINGS);
+        } else {
+            put(inout text, in OUTCOME_DEBUG_UNKNOWN);
+        }
+        text.push(CLOSE_PAREN);
+        code = reject(o.json, in "audit_rejected", in text.as_slice(), in report.as_slice());
+        return false;
+    }
+    true
+}
+
+// The solution, the SBOM and the audit. True with `gates`; false with the
+// exit code of the failure in `code`.
+fn solution_gates(
+    in o: Options,
+    in manifest: Release,
+    in manifest_json: Slice[u8],
+    inout gates: SolutionGates,
+    inout code: u64
+) -> bool eff [Ffi[StdFs]] {
+    gates.sbom.extend(in JSON_NULL.as_bytes());
+    gates.audit.extend(in JSON_NULL.as_bytes());
+    if !o.solution.set {
+        return true;
+    }
+    let path = o.solution.text.as_slice();
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_binary(in path, MAX_SMALL_JSON_BYTES, in "solution", inout lock, inout message) {
+        code = error_exit(in message.as_slice());
+        return false;
+    }
+    let run = publish_solution(
+        in lock.as_slice(),
+        in manifest.name.as_slice(),
+        in manifest.version.as_slice(),
+        in manifest_json
+    );
+    if run.status == PUBLISH_BAD_LOCKFILE {
+        message.extend(in path);
+        put(inout message, in ": invalid solution snapshot: ");
+        message.extend(in run.err.as_slice());
+        code = error_exit(in message.as_slice());
+        return false;
+    }
+    if run.status == PUBLISH_INVALID {
+        message.extend(in path);
+        put(inout message, in ": solution snapshot validation failed");
+        code = reject(
+            o.json,
+            in "solution_invalid",
+            in message.as_slice(),
+            in run.details.as_slice()
+        );
+        return false;
+    }
+    if run.status == PUBLISH_ROOT_MISMATCH {
+        message.extend(in path);
+        put(inout message, in ": root manifest does not match release manifest ");
+        message.extend(in manifest.name.as_slice());
+        message.push(SPACE);
+        message.extend(in manifest.version.as_slice());
+        code = reject(o.json, in "solution_root_mismatch", in message.as_slice(), in "".as_bytes());
+        return false;
+    }
+    if run.status != PUBLISH_OK {
+        code = error_exit(in run.err.as_slice());
+        return false;
+    }
+    gates.sbom.clear();
+    let inventory = compact(in run.sbom.as_slice());
+    gates.sbom.extend(in inventory.as_slice());
+    if o.advisories.set {
+        let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !audit_gate(in o, in lock.as_slice(), inout report, inout code) {
+            return false;
+        }
+        gates.audit.clear();
+        gates.audit.extend(in report.as_slice());
+    }
+    true
+}
+
 fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let manifest_path = if o.manifest.set {
@@ -1153,7 +1331,18 @@ fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] 
         semver_gate = report_compact;
     }
 
-    if o.solution.set || o.olean_root.set || o.expected.set || o.store.set {
+    let mut gates = SolutionGates { sbom: ChunkSeq::new[u8](), audit: ChunkSeq::new[u8]() };
+    let mut gate_code: u64 = 0;
+    if !solution_gates(
+        in o,
+        in manifest,
+        in manifest_json.as_slice(),
+        inout gates,
+        inout gate_code
+    ) {
+        return gate_code;
+    }
+    if o.olean_root.set || o.expected.set || o.store.set {
         return error_exit(in "publish: this gate is not yet in the Vesper port".as_bytes());
     }
 
@@ -1177,10 +1366,11 @@ fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] 
     json_bool(inout receipt, manifest.forbid_unsafe_ffi);
     put(inout receipt, in ",\"gates\":{\"semver\":");
     receipt.extend(in semver_gate.as_slice());
-    put(
-        inout receipt,
-        in ",\"sbom\":null,\"audit\":null,\"proof_audit\":null,\"attestation\":null},\"cas\":null}"
-    );
+    put(inout receipt, in ",\"sbom\":");
+    receipt.extend(in gates.sbom.as_slice());
+    put(inout receipt, in ",\"audit\":");
+    receipt.extend(in gates.audit.as_slice());
+    put(inout receipt, in ",\"proof_audit\":null,\"attestation\":null},\"cas\":null}");
 
     if o.output.set {
         let pretty = pretty_sorted(in receipt.as_slice());

@@ -1,0 +1,97 @@
+// Module lock_publish of @vesper/loom-calculus (see lib.ves): the solution
+// gate of `vesper publish` (crates/vesper-tools/src/publish.rs): read the
+// Loom.lock JSON, validate it, check that its root is the release manifest,
+// and write the CycloneDX inventory of the graph.
+use self::util::{gnode, man, sw};
+use self::lock_json::{solution_from_json};
+use self::lock_words::{selection_manifest};
+use self::lock_sbom::{compact_diagnostics, sbom_run};
+use self::lock_graph::{GRAPH_OK, put_ver, same_bytes, snap, solve_lock, sorted};
+
+// `PublishSolution::status`.
+pub const PUBLISH_OK: u64 = 0;
+// `err` is serde_json's message of the lock (the caller adds the path).
+pub const PUBLISH_BAD_LOCKFILE: u64 = 1;
+// `details` is the compact JSON of the validation diagnostics.
+pub const PUBLISH_INVALID: u64 = 2;
+// The lock's root is not the release manifest.
+pub const PUBLISH_ROOT_MISMATCH: u64 = 3;
+// `err` is a plain message (the tool's `vesper: ` error).
+pub const PUBLISH_ERROR: u64 = 4;
+
+const ERROR_NO_GRAPH: Str = "solution validation produced no graph";
+
+pub struct PublishSolution {
+    pub status: u64,
+    pub err: ChunkSeq[u8],
+    pub details: ChunkSeq[u8],
+    pub sbom: ChunkSeq[u8]
+}
+
+// The gate of one release: `name` and `version` are the release manifest's,
+// `manifest` its canonical JSON (`serde_json::to_string` of the parsed
+// manifest).
+pub fn publish_solution(
+    in lock: Slice[u8],
+    in name: Slice[u8],
+    in version: Slice[u8],
+    in manifest: Slice[u8]
+) -> PublishSolution {
+    let mut run = PublishSolution {
+        status: PUBLISH_OK,
+        err: ChunkSeq::new[u8](),
+        details: ChunkSeq::new[u8](),
+        sbom: ChunkSeq::new[u8]()
+    };
+    let (ok, canonical) = solution_from_json(in lock);
+    if !ok {
+        run.status = PUBLISH_BAD_LOCKFILE;
+        run.err.extend(in canonical.as_slice());
+        return run;
+    }
+    let (l, _roots) = solve_lock(in canonical.as_slice());
+    let s = snap(in l);
+    if s.diag_n != 0 {
+        run.status = PUBLISH_INVALID;
+        compact_diagnostics(inout run.details, in l, s.diag_at, s.diag_n);
+        return run;
+    }
+    if !s.graph {
+        run.status = PUBLISH_ERROR;
+        run.err.extend(in ERROR_NO_GRAPH.as_bytes());
+        return run;
+    }
+    let mut is_root = false;
+    let roots = sorted(in l.gl, s.root_at, s.root_n);
+    for i in 0..roots.len() {
+        if same_bytes(in l, sw(in roots, i), in name) {
+            is_root = true;
+        }
+    }
+    let selected = selection_manifest(in canonical.as_slice(), in name);
+    let mut same_manifest = false;
+    if selected.found {
+        same_manifest = canonical[selected.start..selected.end].eq(in manifest);
+    }
+    let mut same_version = false;
+    for i in 0..s.node_n {
+        let n = gnode(in l, wrapping_add(s.node_at, i));
+        if same_bytes(in l, n.name, in name) {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_ver(inout text, in l, man(in l, n.man).ver);
+            same_version = text.as_slice().eq(in version);
+        }
+    }
+    if !is_root || !same_manifest || !same_version {
+        run.status = PUBLISH_ROOT_MISMATCH;
+        return run;
+    }
+    let inventory = sbom_run(in lock);
+    if inventory.status != GRAPH_OK {
+        run.status = PUBLISH_ERROR;
+        run.err.extend(in inventory.err.as_slice());
+        return run;
+    }
+    run.sbom.extend(in inventory.r#out.as_slice());
+    run
+}
