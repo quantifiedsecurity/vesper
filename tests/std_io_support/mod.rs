@@ -663,6 +663,7 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
             lp_return_size: *mut usize,
         ) -> i32;
         fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn GetSystemTimePreciseAsFileTime(lp_system_time_as_file_time: *mut u64);
         fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
         fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
         fn SetInformationJobObject(
@@ -773,6 +774,10 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "DeleteProcThreadAttributeList",
             DeleteProcThreadAttributeList as *const u8,
+        ),
+        (
+            "GetSystemTimePreciseAsFileTime",
+            GetSystemTimePreciseAsFileTime as *const u8,
         ),
         (
             "QueryPerformanceCounter",
