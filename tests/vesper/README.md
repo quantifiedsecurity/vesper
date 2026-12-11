@@ -11,8 +11,10 @@ Run it from the repository root:
 vesper test tests/vesper --engines all --no-cache --fuel 200000000
 ```
 
-`crates/vesper-cli-tests/tests/vesper_suite.rs` runs the same command under `cargo test` and
-`bazel test`, so every CI platform runs it.
+`vesper test DIR` takes at most 1,024 `.ves` sources per directory, and the suite is past that, so
+run one family at a time (`vesper test tests/vesper/arrays ...`).
+`crates/vesper-cli-tests/tests/vesper_suite.rs` runs that command for every family under
+`cargo test` and `bazel test`, so every CI platform runs it.
 
 ## Layout
 

@@ -57,6 +57,17 @@ impl Drop for Scratch {
 pub struct Diagnostic {
     pub code: String,
     pub message: String,
+    /// The source text the diagnostic points at.
+    pub at: String,
+}
+
+/// The part of `source` a diagnostic's `span` covers ("" for a missing or bad span).
+fn span_text(source: &str, span: &Value) -> String {
+    let bound = |key: &str| span[key].as_u64().map(|n| n as usize);
+    match (bound("start"), bound("end")) {
+        (Some(start), Some(end)) => source.get(start..end).unwrap_or_default().to_string(),
+        _ => String::new(),
+    }
 }
 
 /// `vesper check --json` on `source`: whether it succeeded and what it reported.
@@ -84,6 +95,7 @@ pub fn check(name: &str, source: &str) -> (bool, Vec<Diagnostic>) {
         .map(|row| Diagnostic {
             code: row["code"].as_str().unwrap_or_default().to_string(),
             message: row["message"].as_str().unwrap_or_default().to_string(),
+            at: span_text(source, &row["span"]),
         })
         .collect();
     (out.status.success(), diagnostics)
@@ -128,6 +140,38 @@ pub struct Rejected {
 pub fn assert_all_rejected(cases: &[Rejected]) {
     for case in cases {
         assert_rejected(case.name, case.source, case.code, case.needle);
+    }
+}
+
+/// A program the checker rejects, with the text its diagnostic points at.
+pub struct RejectedAt {
+    pub name: &'static str,
+    pub code: &'static str,
+    /// The source text of the diagnostic's span. A span that stops before the
+    /// closing `)` of `at` also counts, as the Rust checker's does.
+    pub at: &'static str,
+    pub source: &'static str,
+}
+
+/// Every case is rejected with its code at its text.
+pub fn assert_all_rejected_at(cases: &[RejectedAt]) {
+    for case in cases {
+        let (success, diagnostics) = check(case.name, case.source);
+        assert!(!success, "{}: the program was accepted", case.name);
+        let tolerated = case.at.trim_end_matches(')');
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == case.code && (d.at == case.at || d.at == tolerated)),
+            "{}: expected {} at {:?}, got {:?}",
+            case.name,
+            case.code,
+            case.at,
+            diagnostics
+                .iter()
+                .map(|d| format!("{} at {:?}", d.code, d.at))
+                .collect::<Vec<_>>()
+        );
     }
 }
 
@@ -269,6 +313,48 @@ pub fn assert_build_refused(name: &str, source: &str, target: &str, needles: &[&
         "{name}: {stderr}"
     );
     assert!(!output.exists(), "{name}: wrote an object");
+}
+
+/// `vesper build --lib` builds `source` into an object.
+pub fn assert_library_builds(name: &str, source: &str) {
+    let scratch = Scratch::new("library");
+    let file = scratch.source(name, source);
+    let object = scratch.0.join(format!("{name}.o"));
+    let out = crate::support::vesper()
+        .args(["build", "--lib"])
+        .arg(&file)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{name}: vesper build --lib failed\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(object.exists(), "{name}: wrote no object");
+}
+
+/// `vesper build --target <target>` builds `source`.
+pub fn assert_build_ok(name: &str, source: &str, target: &str) {
+    let scratch = Scratch::new("build");
+    let file = scratch.source(name, source);
+    let output = scratch.0.join(format!("{name}.out"));
+    let out = crate::support::vesper()
+        .args(["build", "--target", target])
+        .arg(&file)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{name}: vesper build --target {target} failed\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(output.exists(), "{name}: wrote no output");
 }
 
 /// An executable of `source` exits with the low byte of `expected`.
