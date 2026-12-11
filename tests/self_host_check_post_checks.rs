@@ -1513,6 +1513,69 @@ fn line(in b: Slice[u8], at: u64, end: u64) -> u64 {
 }
 fn main() -> u64 { 0 }
 "#,
+    // A `for` over a view of non-copy elements of an immutable `let` is bound
+    // and lends (Rust's `bind_view`).
+    r#"struct Node { id: u64, kids: ChunkSeq[u64] }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1, kids: ChunkSeq::new[u64]() });
+    v
+}
+fn total() -> u64 {
+    let rows = make();
+    let mut t: u64 = 0;
+    for row in rows.as_slice() {
+        t = wrapping_add(t, row.id);
+    }
+    t
+}
+fn main() -> u64 { total() }
+"#,
+    // The view of a lent element, passed `in`, only borrows it.
+    r#"struct Node { name: ChunkSeq[u8], id: u64 }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { name: ChunkSeq::new[u8](), id: 1 });
+    v
+}
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool { a.len() == b.len() }
+fn has(in key: Slice[u8]) -> bool {
+    let rows = make();
+    for row in rows.as_slice() {
+        if same(row.name.as_slice(), key) {
+            return true;
+        }
+    }
+    false
+}
+fn main() -> u64 {
+    let key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if has(key.as_slice()) { 1 } else { 0 }
+}
+"#,
+    // Whole views of disjoint fields lent in one call (blake3 `compress_block`).
+    r#"struct Hasher { cv: ChunkSeq[u32], words: ChunkSeq[u32], r#out: ChunkSeq[u32], chunk: u64 }
+fn compress(in cv: Slice[u32], in m: Slice[u32], counter: u64, block_len: u32, inout r#out: Slice[u32]) {
+    r#out.try_set(0, 1);
+}
+impl Hasher {
+    fn block(inout self) {
+        compress(
+            in self.cv.as_slice(),
+            in self.words.as_slice(),
+            self.chunk,
+            64,
+            inout self.r#out.as_slice_mut()
+        );
+    }
+}
+fn main() -> u64 {
+    let mut h = Hasher { cv: ChunkSeq::new[u32](), words: ChunkSeq::new[u32](), r#out: ChunkSeq::new[u32](), chunk: 0 };
+    h.r#out.push(0);
+    h.block();
+    0
+}
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1579,6 +1642,66 @@ fn main() -> i64 { 0 }
     o.len()
 }
 fn main() -> u64 { 0 }
+"#,
+    // The same view of a `let mut` place is not bound: E0213.
+    r#"struct Node { id: u64, kids: ChunkSeq[u64] }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1, kids: ChunkSeq::new[u64]() });
+    v
+}
+fn total() -> u64 {
+    let mut rows = make();
+    let mut t: u64 = 0;
+    for row in rows.as_slice() {
+        t = wrapping_add(t, row.id);
+    }
+    rows.push(Node { id: 2, kids: ChunkSeq::new[u64]() });
+    t
+}
+fn main() -> u64 { total() }
+"#,
+    // Moving a field of a lent element is rejected (Rust E0305).
+    r#"struct Node { name: ChunkSeq[u8], id: u64 }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { name: ChunkSeq::new[u8](), id: 1 });
+    v
+}
+fn eat(sink a: ChunkSeq[u8]) -> bool { a.len() == 0 }
+fn has() -> bool {
+    let rows = make();
+    for row in rows.as_slice() {
+        if eat(sink row.name) {
+            return true;
+        }
+    }
+    false
+}
+fn main() -> u64 { if has() { 1 } else { 0 } }
+"#,
+    // A view of the field the call also lends `inout`: E0301.
+    r#"struct Hasher { cv: ChunkSeq[u32], words: ChunkSeq[u32], r#out: ChunkSeq[u32], chunk: u64 }
+fn compress(in cv: Slice[u32], in m: Slice[u32], counter: u64, block_len: u32, inout r#out: Slice[u32]) {
+    r#out.try_set(0, 1);
+}
+impl Hasher {
+    fn block(inout self) {
+        compress(
+            in self.r#out.as_slice(),
+            in self.words.as_slice(),
+            self.chunk,
+            64,
+            inout self.r#out.as_slice_mut()
+        );
+    }
+}
+fn main() -> u64 {
+    let mut h = Hasher { cv: ChunkSeq::new[u32](), words: ChunkSeq::new[u32](), r#out: ChunkSeq::new[u32](), chunk: 0 };
+    h.r#out.push(0);
+    h.block();
+    0
+}
 "#,
 ];
 

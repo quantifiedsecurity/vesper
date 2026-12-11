@@ -15,7 +15,7 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic, is_vector_store};
 use @vesper/check-core-typing::methods::{
-    is_method, is_seq_or_slice, is_text, seq_elem, sequence_view_pass
+    is_method, is_seq_or_slice, is_text, seq_elem, sequence_view_pass, shared_view_base
 };
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
 use @vesper/check-data::types::{TyKind, TyMode};
@@ -396,6 +396,13 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
             if p.kind == E_FIELD && p.x == at {
                 let c = call_of_callee(in ck, parent);
                 if c != NONE32 {
+                    // A shared view of the element (`field.name.as_slice()`)
+                    // borrows it for as long as the view lives: it is a
+                    // borrow when the view itself is only borrowed.
+                    if shared_view_base(in ck, c) == at {
+                        next = c;
+                        break;
+                    }
                     let ty = ex_type(in ck, at);
                     return shared_builtin_read(inout ck, ty, p.y, ck.ex(c))
                         || method_pass_on(inout ck, p.y, 0, ty) == P_IN;
@@ -922,6 +929,30 @@ fn place_path(in base: ChunkSeq[u32], in proj: Projections, p: u64, k: u64) -> C
     full
 }
 
+// The place a whole sequence view argument (`self.cv.as_slice()`,
+// `self.out.as_slice_mut()`) lends, or the expression itself.
+fn view_place(in ck: Ck, e: u32) -> u32 {
+    if widen_u64(e) >= ck.exs.len() {
+        return e;
+    }
+    let ex = ck.ex(e);
+    if ex.kind != E_CALL {
+        return e;
+    }
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_FIELD {
+        return e;
+    }
+    let ty = ex_type(in ck, callee.x);
+    if ty == NONE32 {
+        return e;
+    }
+    match sequence_view_pass(in ck, ex, callee, ty) {
+        Option::Some(_) => callee.x,
+        Option::None => e,
+    }
+}
+
 // Whether the places arguments `i` and `j` of `call` lend may overlap: a
 // place that is not a field chain of a local, bindings that may differ, or a
 // path of one that is a prefix of a path of the other. A parameter with
@@ -936,9 +967,18 @@ fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u6
     let mut base_a: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut base_b: ChunkSeq[u32] = ChunkSeq::new[u32]();
     // An interval view (`s.f[lo..hi]`) loans its base place plus a segment
-    // (`seq_view_place`): another field path of the binding stays free.
-    let root_a = field_chain(in ck, interval_base(in ck, first.expr), inout base_a);
-    let root_b = field_chain(in ck, interval_base(in ck, second.expr), inout base_b);
+    // (`seq_view_place`), and a whole sequence view (`s.f.as_slice()`) loans
+    // the field it is called on: another field path of the binding stays free.
+    let root_a = field_chain(
+        in ck,
+        view_place(in ck, interval_base(in ck, first.expr)),
+        inout base_a
+    );
+    let root_b = field_chain(
+        in ck,
+        view_place(in ck, interval_base(in ck, second.expr)),
+        inout base_b
+    );
     if root_a == NONE32 || root_b == NONE32 {
         return true;
     }
