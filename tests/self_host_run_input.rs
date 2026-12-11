@@ -364,24 +364,36 @@ fn differential() {
     assert!(programs_ran > 0, "no program ran in Vesper");
 }
 
-/// A struct update's `$struct_base` marker is not a field: the lowering
-/// declines such a program rather than build a value without the base's
-/// fields (Rust lowers the module its checker rewrote).
+/// Struct updates run as Rust runs them: the lowering reads the module the
+/// checker rewrote (`struct_updates::desugar`), not the `$struct_base` marker.
+/// Each program has an update whose value needs fields from its base.
 const STRUCT_UPDATE_PROGRAMS: &[&str] = &[
+    // A place base.
     "copy struct Pair[T: copy] { first: T, second: T }\n\
      fn main() -> u64 { let p = Pair { first: 1u64, second: 2u64 }; let v = Pair { first: 5u64, ..p }; v.first +% v.second }\n",
+    // A block base, arithmetic from the base's type.
     "copy struct Cell[T: copy] { value: T }\n\
      fn main() -> u64 { let v = Cell { value: 1 +% 2, ..{ Cell { value: 42u8 } } }; widen_u64(v.value) }\n",
+    // No written field.
+    "copy struct Cell[T: copy] { value: T }\n\
+     fn main() -> u64 { let v = Cell { ..{ Cell { value: 42u8 } } }; widen_u64(v.value) }\n",
+    // A generic call base.
+    "copy struct Pair[T: copy] { first: T, second: T }\n\
+     fn make[T: copy](x: T) -> Pair[T] { Pair { first: x, second: x } }\n\
+     fn main() -> u64 { let v = Pair { first: 5u64, ..make(1u64) }; v.first +% v.second }\n",
+    // Nested updates.
+    "copy struct Cell[T: copy] { value: T }\n\
+     fn main() -> u64 { let v = Cell { value: 1 +% 2, ..{ Cell { value: 3 +% 4, ..{ Cell { value: 42u8 } } } } }; widen_u64(v.value) }\n",
 ];
 
 #[test]
-fn run_input_declines_struct_updates() {
+fn run_input_struct_updates_match_rust() {
     on_compiler_stack(|| {
         for source in STRUCT_UPDATE_PROGRAMS {
-            assert!(
-                matches!(vesper_answer(source, DEFAULT_FUEL), Answer::Declined(_)),
-                "a struct update must decline in the run lowering: {source}"
-            );
+            let world = checked(source).expect("the program checks");
+            let ours = vesper_answer(source, DEFAULT_FUEL);
+            assert!(!matches!(ours, Answer::Declined(_)), "declined: {source}");
+            assert_eq!(ours, rust_answer(&world, false, DEFAULT_FUEL), "{source}");
         }
     });
 }

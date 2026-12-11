@@ -71,7 +71,8 @@ use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
     checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
     injected_answers, names_beacon_types, option_try_module, source_params,
-    telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
+    struct_update_lowering_module, telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE,
+    USE_OUTSIDE_PACKAGE
 };
 use @vesper/check-diagnostics::linear::{
     HandlerMoves, handler_moves_find, handler_moves_names, handler_moves_new, handler_moves_of,
@@ -525,7 +526,7 @@ fn typed_for_lowering(
     let w = checked_collected(in source);
     let answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
-    typed_from(
+    let t = typed_from(
         sink w,
         in typing,
         verification,
@@ -533,7 +534,12 @@ fn typed_for_lowering(
         in answers,
         in answer_texts,
         inout code
-    )
+    )?;
+    if t.ck.struct_updates.len() == 0 || verification || verification_regions {
+        return Option::Some(t);
+    }
+    let a = lower_source(in source).ast;
+    typed_lowering_of(in source, in a, inout code)
 }
 
 // The lowered world of `source` (the module `a` the caller parsed) with the
@@ -730,6 +736,21 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
     typed_of_kind(in source, in a, false, inout code)
 }
 
+// `typed_of` for a module that is lowered: Rust lowers the module its
+// checker rewrote for struct updates (`struct_updates::desugar`), so the
+// typed world is that module's. Where the rewrite is not taken the world
+// keeps its updates and `lowered_world` declines it.
+fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
+    let t = typed_of(in source, in a, inout code)?;
+    if t.ck.struct_updates.len() == 0 {
+        return Option::Some(t);
+    }
+    match struct_update_lowering_module(in source, in a) {
+        Option::Some(rewritten) => typed_of(in source, in rewritten, inout code),
+        Option::None => Option::Some(t),
+    }
+}
+
 // `typed_of`, for a module whose generators were lowered when `generators`.
 fn typed_of_kind(in source: Str, in a: Ast, generators: bool, inout code: u64) -> Option[Typed] {
     let typing = if generators {
@@ -845,7 +866,7 @@ fn lower_input(in source: Str) -> LowerInput {
 
 fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
     let mut code = PRODUCED;
-    let mut t = match typed_of(in source, in a, inout code) {
+    let mut t = match typed_lowering_of(in source, in a, inout code) {
         Option::Some(t) => t,
         Option::None => return declined(code),
     };
@@ -2129,7 +2150,7 @@ pub fn lowered_from_source(in source: Str, inout code: u64) -> Option[L] {
 // backend inputs' start (@vesper/ebpf-input), or None with the decline code
 // in `code`.
 pub fn lowered_of(in source: Str, in a: Ast, inout code: u64) -> Option[L] {
-    let mut t = typed_of(in source, in a, inout code)?;
+    let mut t = typed_lowering_of(in source, in a, inout code)?;
     lowered_world(inout t, false, false, inout code)
 }
 
@@ -2142,7 +2163,7 @@ pub fn lowered_with_calls(
     inout code: u64,
     inout calls: ChunkSeq[u64]
 ) -> Option[L] {
-    let mut t = typed_of(in source, in a, inout code)?;
+    let mut t = typed_lowering_of(in source, in a, inout code)?;
     let l = lowered_world(inout t, false, false, inout code)?;
     let section = calls_words(in t.ck.calls, in t.ck.call_vars);
     calls.extend(in section.as_slice());
