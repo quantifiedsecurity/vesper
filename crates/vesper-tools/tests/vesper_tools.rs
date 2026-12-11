@@ -4396,6 +4396,29 @@ fn shot_limit_sources() -> Vec<&'static [u8]> {
 }
 
 /// Each way of drawing a card that works from any source.
+/// Cards whose text HarfBuzz normalizes, reorders or hides: combining marks
+/// and the letters they compose, default-ignorable characters, the fixed-width
+/// spaces and the fraction slash.
+const SHOT_SHAPING: &[&[u8]] = &[
+    "fn main() {\n    // e\u{301} a\u{300}\u{323} o\u{308} \u{1d5} \u{1e69} x\u{34f}\u{301} \u{0301}\n}\n"
+        .as_bytes(),
+    "fn \u{c5}\u{c7}\u{f1}() {\n    let s = \"A\u{30a} C\u{327} n\u{303} \u{1d6} \u{1ea5} \u{1ea1}\u{302}\u{301}\";\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // a\u{200b}b c\u{200c}d e\u{200d}f g\u{ad}h i\u{2060}j k\u{fe0f}l\n    let x = 1; //^! n\u{200b}ote\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // a\u{2000}b\u{2001}c\u{2002}d\u{2003}e\u{2004}f\u{2005}g\u{2006}h\u{2007}i\u{2008}j\u{2009}k\u{200a}l\u{a0}m\u{202f}n\u{205f}o\u{3000}p\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // 1\u{2044}2 12\u{2044}34 a\u{2044}b 5\u{2044} \u{2044}6 7\u{2044}8\u{2044}9\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // -\u{ad}> =\u{200b}= <\u{34f}= !\u{301}= -> => == != <= >= :: ..\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // \u{1f468}\u{200d}\u{1f469} \u{1f44d}\u{1f3fb} \u{1f1e6}\u{1f1e7} 2\u{fe0f}\u{20e3} \u{2764}\u{fe0f} \u{e0020}\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // \u{3b1}\u{301} \u{3b9}\u{308}\u{301} \u{43a}\u{306} \u{438}\u{306} \u{4e2d}\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // \u{ac00}\u{d55c} \u{3131} \u{d55c}\u{ae00} a\u{c548}\u{b155}\n}\n".as_bytes(),
+];
+
 const SHOT_FORMATS: &[&[&str]] = &[
     &["--no-cache"],
     &["--no-cache", "--json"],
@@ -4469,6 +4492,11 @@ const SHOT_PNG_SOURCES: &[&[u8]] = &[
     SHOT_BLANKS,
 ];
 
+/// The shaping cards drawn as PNG files too.
+/// How many of the PNG formats the shaping cards use.
+const SHOT_SHAPING_PNG_FORMATS: usize = 3;
+const SHOT_SHAPING_PNG: &[usize] = &[0, 1, 2, 3, 4, 7, 8];
+
 /// The cases that vary in the source: each format over the sources that
 /// render, and the sources that do not.
 fn shot_generated() -> Vec<Case> {
@@ -4509,6 +4537,25 @@ fn shot_generated() -> Vec<Case> {
             args.extend([SHOT_FILE, "-o", SHOT_PNG_OUTPUT]);
             let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
             cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+        }
+    }
+    // Cards that need HarfBuzz's normalization, mark placement and spaces.
+    for (n, &source) in SHOT_SHAPING.iter().enumerate() {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for format in SHOT_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.extend([SHOT_FILE, "-o", SHOT_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_OUTPUT]));
+        }
+        if SHOT_SHAPING_PNG.contains(&n) {
+            for format in SHOT_PNG_FORMATS.iter().take(SHOT_SHAPING_PNG_FORMATS) {
+                let mut args: Vec<&'static str> = format.to_vec();
+                args.extend([SHOT_FILE, "-o", SHOT_PNG_OUTPUT]);
+                let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+                cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+            }
         }
     }
     // A card wider than the 8191 device pixels a pixmap is filled in one go.

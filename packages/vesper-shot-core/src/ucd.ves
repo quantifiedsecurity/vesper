@@ -1,0 +1,293 @@
+// The Unicode facts HarfBuzz's default shaper reads (rustybuzz 0.20.1): the
+// general category class, the modified combining class, the one-step
+// canonical decompositions and compositions, and which scripts take another
+// shaper. The tables in `data/ucd-*.txt` were written from the same crates
+// rustybuzz uses (unicode-properties 0.1.5, unicode-ccc 0.4.0 with
+// rustybuzz's `modified_combining_class`, rustybuzz's `unicode_norm` tables,
+// unicode-script 0.5.9), so the answers are its answers. Each file is
+// decimal numbers separated by white space: ranges as `first last value`,
+// decompositions as `char first second` (second 0 for a singleton),
+// compositions as `first second composed`; the property tables are ranges
+// whose value 1 marks the members.
+use self::text::{NO_OFFSET, decode_char};
+
+const THIRD: u64 = 2;
+const TRIPLE: u64 = 3;
+const DECIMAL_BASE: u64 = 10;
+const ZERO_DIGIT: u64 = 48;
+const NINE_DIGIT: u64 = 57;
+const HALF_SHIFT: u32 = 1;
+
+// General category classes (`classes` values; 0 is every other category).
+pub const GC_OTHER: u64 = 0;
+pub const GC_MARK: u64 = 1;
+pub const GC_SPACE: u64 = 2;
+pub const GC_DIGIT: u64 = 3;
+pub const GC_LETTER: u64 = 4;
+pub const GC_MODIFIER_LETTER: u64 = 5;
+pub const GC_MODIFIER_SYMBOL: u64 = 6;
+
+// Hangul syllable arithmetic (Unicode 3.12).
+const S_BASE: u64 = 44032;
+const L_BASE: u64 = 4352;
+const V_BASE: u64 = 4449;
+const T_BASE: u64 = 4519;
+const L_COUNT: u64 = 19;
+const V_COUNT: u64 = 21;
+const T_COUNT: u64 = 28;
+const N_COUNT: u64 = 588;
+const S_COUNT: u64 = 11172;
+
+// Space types (`hb_unicode_funcs_t`): an em fraction is the divisor.
+pub const NOT_SPACE: u64 = 0;
+pub const SPACE_EM: u64 = 1;
+pub const SPACE_EM_2: u64 = 2;
+pub const SPACE_EM_3: u64 = 3;
+pub const SPACE_EM_4: u64 = 4;
+pub const SPACE_EM_5: u64 = 5;
+pub const SPACE_EM_6: u64 = 6;
+pub const SPACE_EM_16: u64 = 16;
+pub const SPACE_4_EM_18: u64 = 17;
+pub const SPACE_FULL: u64 = 18;
+pub const SPACE_FIGURE: u64 = 19;
+pub const SPACE_PUNCTUATION: u64 = 20;
+pub const SPACE_NARROW: u64 = 21;
+
+pub struct Ucd {
+    pub classes: ChunkSeq[u64],
+    pub ccc: ChunkSeq[u64],
+    pub decompositions: ChunkSeq[u64],
+    pub compositions: ChunkSeq[u64],
+    pub unshaped: ChunkSeq[u64],
+    pub neutral: ChunkSeq[u64],
+    pub hangul: ChunkSeq[u64],
+    pub ignorable: ChunkSeq[u64],
+    pub spaces: ChunkSeq[u64],
+    pub pictographic: ChunkSeq[u64],
+}
+
+fn numbers(in text: Str) -> ChunkSeq[u64] {
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let bytes = text.as_bytes();
+    let mut value: u64 = 0;
+    let mut in_number = false;
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        let c = match bytes.try_get(at) {
+            Option::Some(b) => widen_u64(b),
+            Option::None => 0,
+        };
+        if c >= ZERO_DIGIT && c <= NINE_DIGIT {
+            value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), wrapping_sub(c, ZERO_DIGIT));
+            in_number = true;
+        } else if in_number {
+            table.push(value);
+            value = 0;
+            in_number = false;
+        }
+        at = wrapping_add(at, 1);
+    }
+    if in_number {
+        table.push(value);
+    }
+    table
+}
+
+pub fn ucd_new() -> Ucd {
+    Ucd {
+        classes: numbers(include_str("data/ucd-classes.txt")),
+        ccc: numbers(include_str("data/ucd-ccc.txt")),
+        decompositions: numbers(include_str("data/ucd-decompose.txt")),
+        compositions: numbers(include_str("data/ucd-compose.txt")),
+        unshaped: numbers(include_str("data/ucd-unshaped-scripts.txt")),
+        neutral: numbers(include_str("data/ucd-script-neutral.txt")),
+        hangul: numbers(include_str("data/ucd-script-hangul.txt")),
+        ignorable: numbers(include_str("data/ucd-ignorable.txt")),
+        spaces: numbers(include_str("data/ucd-space.txt")),
+        pictographic: numbers(include_str("data/ucd-pictographic.txt")),
+    }
+}
+
+pub fn ucd_empty() -> Ucd {
+    Ucd {
+        classes: ChunkSeq::new[u64](),
+        ccc: ChunkSeq::new[u64](),
+        decompositions: ChunkSeq::new[u64](),
+        compositions: ChunkSeq::new[u64](),
+        unshaped: ChunkSeq::new[u64](),
+        neutral: ChunkSeq::new[u64](),
+        hangul: ChunkSeq::new[u64](),
+        ignorable: ChunkSeq::new[u64](),
+        spaces: ChunkSeq::new[u64](),
+        pictographic: ChunkSeq::new[u64](),
+    }
+}
+
+fn at_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// The value of the range of `table` (triples `first last value`, ascending)
+// holding `c`, or 0.
+fn range_value(in table: ChunkSeq[u64], c: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = table.len() / TRIPLE;
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_shr_u64(wrapping_sub(hi, lo), HALF_SHIFT));
+        let at = wrapping_mul(mid, TRIPLE);
+        if c < at_u64(in table, at) {
+            hi = mid;
+        } else if c > at_u64(in table, wrapping_add(at, 1)) {
+            lo = wrapping_add(mid, 1);
+        } else {
+            return at_u64(in table, wrapping_add(at, THIRD));
+        }
+    }
+    0
+}
+
+pub fn gc_class(in u: Ucd, c: u64) -> u64 {
+    range_value(in u.classes, c)
+}
+
+// `modified_combining_class`.
+pub fn mccc(in u: Ucd, c: u64) -> u64 {
+    range_value(in u.ccc, c)
+}
+
+// Whether `c` belongs to a script this shaper leaves to HarfBuzz's complex
+// shapers (or to a right-to-left run).
+pub fn is_unshaped_script(in u: Ucd, c: u64) -> bool {
+    range_value(in u.unshaped, c) != 0
+}
+
+// The first character of `text` this shaper cannot yet shape the way
+// HarfBuzz does, or `NO_OFFSET`: a character of a script in `unshaped`.
+pub fn first_unshaped(in u: Ucd, in text: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let mut length: u64 = 1;
+        let c = decode_char(in text, at, inout length);
+        if is_unshaped_script(in u, c) {
+            return c;
+        }
+        at = wrapping_add(at, length);
+    }
+    NO_OFFSET
+}
+
+// Whether the script of the text is Hangul: the first character that is not
+// Common, Inherited or Unknown is one (`guess_segment_properties`). The
+// Hangul shaper turns `calt` off and neither composes nor zeroes marks.
+pub fn is_hangul_text(in u: Ucd, in unis: ChunkSeq[u64]) -> bool {
+    let mut i: u64 = 0;
+    while i < unis.len() {
+        let c = at_u64(in unis, i);
+        if range_value(in u.neutral, c) == 0 {
+            return range_value(in u.hangul, c) != 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+
+// `unicode::decompose`: the one-step canonical decomposition of `c` into
+// `first` and `second` (0 for none), or false.
+pub fn decompose(in u: Ucd, c: u64, inout first: u64, inout second: u64) -> bool {
+    let si = wrapping_sub(c, S_BASE);
+    if c >= S_BASE && si < S_COUNT {
+        let t = si % T_COUNT;
+        if t != 0 {
+            first = wrapping_sub(c, t);
+            second = wrapping_add(T_BASE, t);
+        } else {
+            first = wrapping_add(L_BASE, si / N_COUNT);
+            second = wrapping_add(V_BASE, (si % N_COUNT) / T_COUNT);
+        }
+        return true;
+    }
+    let mut lo: u64 = 0;
+    let mut hi: u64 = u.decompositions.len() / TRIPLE;
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_shr_u64(wrapping_sub(hi, lo), HALF_SHIFT));
+        let at = wrapping_mul(mid, TRIPLE);
+        let key = at_u64(in u.decompositions, at);
+        if c < key {
+            hi = mid;
+        } else if c > key {
+            lo = wrapping_add(mid, 1);
+        } else {
+            first = at_u64(in u.decompositions, wrapping_add(at, 1));
+            second = at_u64(in u.decompositions, wrapping_add(at, THIRD));
+            return true;
+        }
+    }
+    false
+}
+
+// `unicode::compose`: the character `a` and `b` compose to, or `NO_OFFSET`.
+pub fn compose(in u: Ucd, a: u64, b: u64) -> u64 {
+    if a >= L_BASE
+        && a < wrapping_add(L_BASE, L_COUNT)
+        && b >= V_BASE
+        && b < wrapping_add(V_BASE, V_COUNT)
+    {
+        return wrapping_add(
+            S_BASE,
+            wrapping_add(
+                wrapping_mul(wrapping_sub(a, L_BASE), N_COUNT),
+                wrapping_mul(wrapping_sub(b, V_BASE), T_COUNT)
+            )
+        );
+    }
+    if a >= S_BASE
+        && a <= wrapping_add(S_BASE, wrapping_sub(S_COUNT, T_COUNT))
+        && b >= T_BASE
+        && b < wrapping_add(T_BASE, T_COUNT)
+        && wrapping_sub(a, S_BASE) % T_COUNT == 0
+    {
+        return wrapping_add(a, wrapping_sub(b, T_BASE));
+    }
+    let mut lo: u64 = 0;
+    let mut hi: u64 = u.compositions.len() / TRIPLE;
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_shr_u64(wrapping_sub(hi, lo), HALF_SHIFT));
+        let at = wrapping_mul(mid, TRIPLE);
+        let first = at_u64(in u.compositions, at);
+        let second = at_u64(in u.compositions, wrapping_add(at, 1));
+        if a < first || (a == first && b < second) {
+            hi = mid;
+        } else if a > first || b > second {
+            lo = wrapping_add(mid, 1);
+        } else {
+            return at_u64(in u.compositions, wrapping_add(at, THIRD));
+        }
+    }
+    NO_OFFSET
+}
+
+// `CharExt::is_default_ignorable`.
+pub fn is_default_ignorable(in u: Ucd, c: u64) -> bool {
+    range_value(in u.ignorable, c) != 0
+}
+
+const VARIATION_SELECTOR_FIRST: u64 = 65024;
+const VARIATION_SELECTOR_LAST: u64 = 65039;
+const VARIATION_SELECTOR_SUPPLEMENT_FIRST: u64 = 917760;
+const VARIATION_SELECTOR_SUPPLEMENT_LAST: u64 = 917999;
+
+// `CharExt::is_variation_selector`.
+pub fn is_variation_selector(c: u64) -> bool {
+    (c >= VARIATION_SELECTOR_FIRST && c <= VARIATION_SELECTOR_LAST)
+        || (c >= VARIATION_SELECTOR_SUPPLEMENT_FIRST && c <= VARIATION_SELECTOR_SUPPLEMENT_LAST)
+}
+
+// `CharExt::space_fallback` of a character: its space type or `NOT_SPACE`.
+pub fn space_fallback(in u: Ucd, c: u64) -> u64 {
+    range_value(in u.spaces, c)
+}
+
+// `CharExt::is_emoji_extended_pictographic`.
+pub fn is_extended_pictographic(in u: Ucd, c: u64) -> bool {
+    range_value(in u.pictographic, c) != 0
+}

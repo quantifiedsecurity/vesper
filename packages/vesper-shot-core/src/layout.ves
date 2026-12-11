@@ -1,0 +1,954 @@
+// GSUB and GPOS lookups applied to a shaped run as HarfBuzz applies them:
+// in lookup order over the whole run, each lookup trying its subtables at
+// every glyph whose feature mask it wants, matching context with the
+// skipping iterator (default-ignorable characters are skipped unless they
+// match).
+//
+// GSUB: single (1), ligature (4) and chaining-context (6) substitutions, the
+// lookup types this font's `calt`, `ccmp` and `frac` use, all with lookup
+// flags 0. GPOS: mark-to-base (4) and mark-to-mark (6) attachment, the types
+// of its `mark` and `mkmk`; mark-to-mark lookups use a mark filtering set.
+use self::font::{
+    CHAIN_FORMAT_CLASSES, CHAIN_FORMAT_COVERAGE, CHAIN_FORMAT_GLYPHS, EXTENSION_OFFSET_AT,
+    EXTENSION_TYPE_AT, FIELD_1, FIELD_2, FIELD_3, FIELD_4, FIELD_5, FIELD_6, Font, GLYPH_CLASS_MARK,
+    GLYPH_MODULUS_SIGNED, LOOKUP_FLAGS_AT, LOOKUP_RECORD_BYTES, LOOKUP_SUBTABLES_AT,
+    LOOKUP_SUBTABLE_COUNT_AT, LOOKUP_TYPE_CHAIN, LOOKUP_TYPE_EXTENSION, LOOKUP_TYPE_LIGATURE,
+    LOOKUP_TYPE_SINGLE, MATCH_LIMIT, NONE, SINGLE_FORMAT_DELTA, Shaped, U16_BYTES, at_seq, class_of,
+    coverage_index, i16_at, u16_at, u32_at
+};
+use self::props::{
+    PROP_HIDDEN, PROP_LIGATED, PROP_SUBSTITUTED, PROP_ZWJ, PROP_ZWNJ, has_prop,
+    is_default_ignorable_glyph
+};
+
+// A cluster span of fewer glyphs has nothing to merge.
+const MIN_MERGE_SPAN: u64 = 2;
+const GPOS_TYPE_MARK_BASE: u64 = 4;
+const GPOS_TYPE_MARK_MARK: u64 = 6;
+const GPOS_TYPE_EXTENSION: u64 = 9;
+// Lookup flag bits.
+const FLAG_IGNORE_ALL: u64 = 14;
+const FLAG_IGNORE_MARKS: u64 = 8;
+const FLAG_USE_MARK_FILTERING_SET: u64 = 16;
+const FLAG_MARK_ATTACHMENT_MASK: u64 = 65280;
+// MarkGlyphSetsDef: u16 format, u16 count, then u32 offsets to coverages.
+const MARK_SETS_OFFSETS_AT: u64 = 4;
+const U32_BYTES: u64 = 4;
+// Mark attachment subtables (format 1 of both): u16 format, then the
+// offsets of the first coverage, the second coverage, the class count, the
+// mark array and the base (or second mark) array.
+const ATTACH_COVERAGE_1_AT: u64 = 2;
+const ATTACH_COVERAGE_2_AT: u64 = 4;
+const ATTACH_CLASS_COUNT_AT: u64 = 6;
+const ATTACH_MARKS_AT: u64 = 8;
+const ATTACH_BASES_AT: u64 = 10;
+// A mark record: u16 class, u16 anchor offset from the mark array.
+const MARK_RECORD_BYTES: u64 = 4;
+const ANCHOR_X_AT: u64 = 2;
+const ANCHOR_Y_AT: u64 = 4;
+const HALF_SHIFT: u32 = 1;
+const NO_ATTACHMENT: i64 = 0;
+
+// ------------------------------------------------------------ lookups
+
+// The lookup `index` of the list at `list`, or 0.
+fn lookup_at(in b: Slice[u8], list: u64, index: u64) -> u64 {
+    if list == 0 || index >= u16_at(in b, list) {
+        return 0;
+    }
+    wrapping_add(
+        list,
+        u16_at(in b, wrapping_add(wrapping_add(list, FIELD_1), wrapping_mul(index, U16_BYTES)))
+    )
+}
+
+// The subtable `i` of the lookup at `lookup`, its kind resolved through an
+// extension of type `extension`: (offset, type).
+fn subtable_of(
+    in b: Slice[u8],
+    lookup: u64,
+    i: u64,
+    kind: u64,
+    extension: u64,
+    inout sub_type: u64
+) -> u64 {
+    let at = u16_at(
+        in b,
+        wrapping_add(wrapping_add(lookup, LOOKUP_SUBTABLES_AT), wrapping_mul(i, U16_BYTES))
+    );
+    let sub = wrapping_add(lookup, at);
+    if kind == extension {
+        sub_type = u16_at(in b, wrapping_add(sub, EXTENSION_TYPE_AT));
+        return wrapping_add(sub, u32_at(in b, wrapping_add(sub, EXTENSION_OFFSET_AT)));
+    }
+    sub_type = kind;
+    sub
+}
+
+fn at_i64(in s: ChunkSeq[i64], i: u64) -> i64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// ------------------------------------------------------------ clusters
+
+// `hb_buffer_t::merge_clusters` of the glyphs `start..end`, while the
+// current glyph is `idx` (rustybuzz's version, which never extends the
+// start).
+pub fn merge_clusters(inout s: Shaped, idx: u64, start: u64, end_in: u64) {
+    let mut end = end_in;
+    if wrapping_sub(end, start) < MIN_MERGE_SPAN {
+        return;
+    }
+    let mut cluster = at_seq(in s.clusters, start);
+    let mut i: u64 = wrapping_add(start, 1);
+    while i < end {
+        let c = at_seq(in s.clusters, i);
+        if c < cluster {
+            cluster = c;
+        }
+        i = wrapping_add(i, 1);
+    }
+    let total = s.clusters.len();
+    if cluster != at_seq(in s.clusters, wrapping_sub(end, 1)) {
+        while end < total
+            && at_seq(in s.clusters, wrapping_sub(end, 1)) == at_seq(in s.clusters, end)
+        {
+            end = wrapping_add(end, 1);
+        }
+    }
+    if idx == start && at_seq(in s.clusters, start) != cluster {
+        let old = at_seq(in s.clusters, start);
+        let mut back = start;
+        while back > 0 && at_seq(in s.clusters, wrapping_sub(back, 1)) == old {
+            s.clusters.try_set(wrapping_sub(back, 1), cluster);
+            back = wrapping_sub(back, 1);
+        }
+    }
+    let mut k = start;
+    while k < end {
+        s.clusters.try_set(k, cluster);
+        k = wrapping_add(k, 1);
+    }
+}
+
+// ------------------------------------------------------------ skipping
+
+// Whether the glyph with `props` is default-ignorable in a way the skipping
+// iterator may skip: GSUB context matching skips ZWNJ and ZWJ and not
+// hidden ones; GPOS skips ZWNJ and hidden ones and not ZWJ.
+fn may_skip(props: u64, gpos: bool, context_match: bool) -> bool {
+    if !is_default_ignorable_glyph(props) {
+        return false;
+    }
+    if gpos {
+        return !has_prop(props, PROP_ZWJ);
+    }
+    if has_prop(props, PROP_HIDDEN) {
+        return false;
+    }
+    context_match || !has_prop(props, PROP_ZWNJ)
+}
+
+// Whether the glyph `element` of a rule's sequence (the u16 at `want_at`)
+// matches `glyph` under the rule format `mode`.
+fn element_matches(
+    in font: Font,
+    mode: u64,
+    base: u64,
+    def: u64,
+    want_at: u64,
+    glyph: u64
+) -> bool {
+    let b = font.bytes.as_slice();
+    if mode == CHAIN_FORMAT_COVERAGE {
+        let cov = wrapping_add(base, u16_at(in b, want_at));
+        return coverage_index(in b, cov, glyph) != NONE;
+    }
+    if mode == CHAIN_FORMAT_GLYPHS {
+        return glyph == u16_at(in b, want_at);
+    }
+    class_of(in b, def, glyph) == u16_at(in b, want_at)
+}
+
+// The index of the next glyph after `from` that matches the sequence element
+// at `want_at`, skipping the glyphs the iterator may skip; `NONE` if a
+// glyph that cannot be skipped does not match or the run ends.
+fn next_match(
+    in font: Font,
+    in s: Shaped,
+    from: u64,
+    imask: u64,
+    context_match: bool,
+    mode: u64,
+    base: u64,
+    def: u64,
+    want_at: u64
+) -> u64 {
+    let total = s.glyphs.len();
+    let mut j = wrapping_add(from, 1);
+    while j < total {
+        let props = at_seq(in s.props, j);
+        let wanted = (at_seq(in s.masks, j) & imask) != 0
+            && element_matches(in font, mode, base, def, want_at, at_seq(in s.glyphs, j));
+        if wanted {
+            return j;
+        }
+        if !may_skip(props, false, context_match) {
+            return NONE;
+        }
+        j = wrapping_add(j, 1);
+    }
+    NONE
+}
+
+// The same going backwards from `from`.
+fn prev_match(
+    in font: Font,
+    in s: Shaped,
+    from: u64,
+    imask: u64,
+    mode: u64,
+    base: u64,
+    def: u64,
+    want_at: u64
+) -> u64 {
+    let mut j = from;
+    while j > 0 {
+        j = wrapping_sub(j, 1);
+        let props = at_seq(in s.props, j);
+        let wanted = (at_seq(in s.masks, j) & imask) != 0
+            && element_matches(in font, mode, base, def, want_at, at_seq(in s.glyphs, j));
+        if wanted {
+            return j;
+        }
+        if !may_skip(props, false, true) {
+            return NONE;
+        }
+    }
+    NONE
+}
+
+// ------------------------------------------------------------ GSUB
+
+// Applies the single substitution subtable `sub` to the glyph at `pos`.
+fn single_apply(in b: Slice[u8], sub: u64, inout s: Shaped, pos: u64) -> bool {
+    let glyph = at_seq(in s.glyphs, pos);
+    let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
+    let index = coverage_index(in b, cov, glyph);
+    if index == NONE {
+        return false;
+    }
+    let format = u16_at(in b, sub);
+    if format == SINGLE_FORMAT_DELTA {
+        let delta = i16_at(in b, wrapping_add(sub, FIELD_2));
+        let moved = wrapping_add(widen_i64(wrapping_u32(glyph)), delta);
+        s.glyphs.try_set(
+            pos,
+            widen_u64(wrapping_u32(
+                wrapping_add(moved, GLYPH_MODULUS_SIGNED) % GLYPH_MODULUS_SIGNED
+            ))
+        );
+    } else {
+        s.glyphs.try_set(
+            pos,
+            u16_at(in b, wrapping_add(wrapping_add(sub, FIELD_3), wrapping_mul(index, U16_BYTES)))
+        );
+    }
+    s.props.try_set(pos, at_seq(in s.props, pos) | PROP_SUBSTITUTED);
+    true
+}
+
+// Applies one nested lookup (single substitution) at `pos`.
+fn apply_nested(in font: Font, index: u64, inout s: Shaped, pos: u64) {
+    let b = font.bytes.as_slice();
+    let lookup = lookup_at(in b, font.lookup_list, index);
+    if lookup == 0 {
+        return;
+    }
+    let kind = u16_at(in b, lookup);
+    let count = u16_at(in b, wrapping_add(lookup, LOOKUP_SUBTABLE_COUNT_AT));
+    let mut i: u64 = 0;
+    while i < count {
+        let mut sub_type: u64 = 0;
+        let sub = subtable_of(in b, lookup, i, kind, LOOKUP_TYPE_EXTENSION, inout sub_type);
+        if sub_type == LOOKUP_TYPE_SINGLE && single_apply(in b, sub, inout s, pos) {
+            return;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Matches the backtrack, input and lookahead sequences of one chain rule at
+// `pos` and applies its lookup records. `mode` is the table format: with
+// format 1 the sequences hold glyphs, with 2 classes (of `back_def`,
+// `input_def`, `ahead_def`), with 3 offsets of coverage tables from `base`.
+// Returns the glyphs from `pos` to the end of the input (the skipped ones
+// included), or 0 for no match. `rule` starts at the backtrack count; for
+// format 3 it is the subtable itself.
+fn chain_match(
+    in font: Font,
+    mode: u64,
+    base: u64,
+    rule: u64,
+    back_def: u64,
+    input_def: u64,
+    ahead_def: u64,
+    mask: u64,
+    inout s: Shaped,
+    pos: u64
+) -> u64 {
+    let b = font.bytes.as_slice();
+    let back_count = u16_at(in b, rule);
+    let back_at = wrapping_add(rule, FIELD_1);
+    let input_count_at = wrapping_add(back_at, wrapping_mul(back_count, U16_BYTES));
+    let input_count = u16_at(in b, input_count_at);
+    // Format 1 and 2 rules store the input without its first glyph.
+    let input_at = wrapping_add(input_count_at, FIELD_1);
+    let mut input_skip: u64 = 0;
+    if mode != CHAIN_FORMAT_COVERAGE {
+        input_skip = 1;
+    }
+    let stored = wrapping_sub(input_count, input_skip);
+    let ahead_count_at = wrapping_add(input_at, wrapping_mul(stored, U16_BYTES));
+    let ahead_count = u16_at(in b, ahead_count_at);
+    let ahead_at = wrapping_add(ahead_count_at, FIELD_1);
+    let records_at = wrapping_add(ahead_at, wrapping_mul(ahead_count, U16_BYTES));
+    if input_count == 0 || input_count > MATCH_LIMIT {
+        return 0;
+    }
+    // Input: the glyphs matched, each after the last, skipping what may be
+    // skipped. Format 3 also tests the first against its coverage.
+    let mut positions = ChunkSeq::new[u64]();
+    positions.push(pos);
+    if mode == CHAIN_FORMAT_COVERAGE
+        && !element_matches(in font, mode, base, 0, input_at, at_seq(in s.glyphs, pos))
+    {
+        return 0;
+    }
+    let mut last = pos;
+    let mut i: u64 = 1;
+    while i < input_count {
+        let mut want_at = wrapping_add(
+            input_at,
+            wrapping_mul(wrapping_sub(i, input_skip), U16_BYTES)
+        );
+        if mode == CHAIN_FORMAT_COVERAGE {
+            want_at = wrapping_add(input_at, wrapping_mul(i, U16_BYTES));
+        }
+        let found = next_match(in font, in s, last, mask, false, mode, base, input_def, want_at);
+        if found == NONE {
+            return 0;
+        }
+        positions.push(found);
+        last = found;
+        i = wrapping_add(i, 1);
+    }
+    let end = wrapping_add(last, 1);
+    // Lookahead, from the end of the input.
+    let mut ahead_from = last;
+    let mut j: u64 = 0;
+    while j < ahead_count {
+        let want_at = wrapping_add(ahead_at, wrapping_mul(j, U16_BYTES));
+        let found = next_match(
+            in font,
+            in s,
+            ahead_from,
+            NONE,
+            true,
+            mode,
+            base,
+            ahead_def,
+            want_at
+        );
+        if found == NONE {
+            return 0;
+        }
+        ahead_from = found;
+        j = wrapping_add(j, 1);
+    }
+    // Backtrack: nearest glyph first.
+    let mut back_from = pos;
+    let mut k: u64 = 0;
+    while k < back_count {
+        let want_at = wrapping_add(back_at, wrapping_mul(k, U16_BYTES));
+        let found = prev_match(in font, in s, back_from, NONE, mode, base, back_def, want_at);
+        if found == NONE {
+            return 0;
+        }
+        back_from = found;
+        k = wrapping_add(k, 1);
+    }
+    let record_count = u16_at(in b, records_at);
+    let mut r: u64 = 0;
+    while r < record_count {
+        let record = wrapping_add(
+            wrapping_add(records_at, FIELD_1),
+            wrapping_mul(r, LOOKUP_RECORD_BYTES)
+        );
+        let sequence = u16_at(in b, record);
+        let target = u16_at(in b, wrapping_add(record, FIELD_1));
+        if sequence < input_count {
+            apply_nested(in font, target, inout s, at_seq(in positions, sequence));
+        }
+        r = wrapping_add(r, 1);
+    }
+    wrapping_sub(end, pos)
+}
+
+// Applies the chain-context subtable `sub` at `pos`; the glyphs consumed
+// from `pos`, or 0.
+fn chain_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) -> u64 {
+    let b = font.bytes.as_slice();
+    let format = u16_at(in b, sub);
+    if format == CHAIN_FORMAT_COVERAGE {
+        return chain_match(
+            in font,
+            format,
+            sub,
+            wrapping_add(sub, FIELD_1),
+            0,
+            0,
+            0,
+            mask,
+            inout s,
+            pos
+        );
+    }
+    let glyph = at_seq(in s.glyphs, pos);
+    let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
+    let index = coverage_index(in b, cov, glyph);
+    if index == NONE {
+        return 0;
+    }
+    if format == CHAIN_FORMAT_GLYPHS {
+        let sets = u16_at(in b, wrapping_add(sub, FIELD_2));
+        if index >= sets {
+            return 0;
+        }
+        let set_at = u16_at(
+            in b,
+            wrapping_add(wrapping_add(sub, FIELD_3), wrapping_mul(index, U16_BYTES))
+        );
+        if set_at == 0 {
+            return 0;
+        }
+        let set = wrapping_add(sub, set_at);
+        let rules = u16_at(in b, set);
+        let mut r: u64 = 0;
+        while r < rules {
+            let rule = wrapping_add(
+                set,
+                u16_at(in b, wrapping_add(wrapping_add(set, FIELD_1), wrapping_mul(r, U16_BYTES)))
+            );
+            let used = chain_match(in font, format, sub, rule, 0, 0, 0, mask, inout s, pos);
+            if used > 0 {
+                return used;
+            }
+            r = wrapping_add(r, 1);
+        }
+        return 0;
+    }
+    if format == CHAIN_FORMAT_CLASSES {
+        let back_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_2)));
+        let input_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_3)));
+        let ahead_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_4)));
+        let sets = u16_at(in b, wrapping_add(sub, FIELD_5));
+        let class = class_of(in b, input_def, glyph);
+        if class >= sets {
+            return 0;
+        }
+        let set_at = u16_at(
+            in b,
+            wrapping_add(wrapping_add(sub, FIELD_6), wrapping_mul(class, U16_BYTES))
+        );
+        if set_at == 0 {
+            return 0;
+        }
+        let set = wrapping_add(sub, set_at);
+        let rules = u16_at(in b, set);
+        let mut r: u64 = 0;
+        while r < rules {
+            let rule = wrapping_add(
+                set,
+                u16_at(in b, wrapping_add(wrapping_add(set, FIELD_1), wrapping_mul(r, U16_BYTES)))
+            );
+            let used = chain_match(
+                in font,
+                format,
+                sub,
+                rule,
+                back_def,
+                input_def,
+                ahead_def,
+                mask,
+                inout s,
+                pos
+            );
+            if used > 0 {
+                return used;
+            }
+            r = wrapping_add(r, 1);
+        }
+    }
+    0
+}
+
+// Removes the glyph at `at` from every parallel array of `s`.
+fn remove_glyph(inout s: Shaped, at: u64) {
+    let total = s.glyphs.len();
+    let mut i = at;
+    while wrapping_add(i, 1) < total {
+        let next = wrapping_add(i, 1);
+        s.glyphs.try_set(i, at_seq(in s.glyphs, next));
+        s.clusters.try_set(i, at_seq(in s.clusters, next));
+        s.unis.try_set(i, at_seq(in s.unis, next));
+        s.props.try_set(i, at_seq(in s.props, next));
+        s.masks.try_set(i, at_seq(in s.masks, next));
+        i = next;
+    }
+    s.glyphs.pop();
+    s.clusters.pop();
+    s.unis.pop();
+    s.props.pop();
+    s.masks.pop();
+}
+
+// Applies the ligature subtable `sub` at `pos`: replaces the components by
+// the ligature glyph, keeping the glyphs skipped between them after it.
+// Returns how far to move on from `pos` (the ligature and the glyphs kept
+// after it), or 0.
+fn ligature_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) -> u64 {
+    let b = font.bytes.as_slice();
+    let glyph = at_seq(in s.glyphs, pos);
+    let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
+    let index = coverage_index(in b, cov, glyph);
+    if index == NONE {
+        return 0;
+    }
+    let sets = u16_at(in b, wrapping_add(sub, FIELD_2));
+    if index >= sets {
+        return 0;
+    }
+    let set = wrapping_add(
+        sub,
+        u16_at(in b, wrapping_add(wrapping_add(sub, FIELD_3), wrapping_mul(index, U16_BYTES)))
+    );
+    let count = u16_at(in b, set);
+    let mut n: u64 = 0;
+    while n < count {
+        let lig = wrapping_add(
+            set,
+            u16_at(in b, wrapping_add(wrapping_add(set, FIELD_1), wrapping_mul(n, U16_BYTES)))
+        );
+        let ligature = u16_at(in b, lig);
+        let components = u16_at(in b, wrapping_add(lig, FIELD_1));
+        n = wrapping_add(n, 1);
+        if components == 0 {
+            continue;
+        }
+        let mut positions = ChunkSeq::new[u64]();
+        positions.push(pos);
+        let mut last = pos;
+        let mut i: u64 = 1;
+        let mut ok = true;
+        while ok && i < components {
+            let want_at = wrapping_add(wrapping_add(lig, FIELD_1), wrapping_mul(i, U16_BYTES));
+            let found = next_match(
+                in font,
+                in s,
+                last,
+                mask,
+                false,
+                CHAIN_FORMAT_GLYPHS,
+                0,
+                0,
+                want_at
+            );
+            if found == NONE {
+                ok = false;
+            } else {
+                positions.push(found);
+                last = found;
+            }
+            i = wrapping_add(i, 1);
+        }
+        if !ok {
+            continue;
+        }
+        let end = wrapping_add(last, 1);
+        merge_clusters(inout s, pos, pos, end);
+        s.glyphs.try_set(pos, ligature);
+        s.props.try_set(pos, at_seq(in s.props, pos) | PROP_SUBSTITUTED | ligated_flag(components));
+        // Drop the other components, last first so the earlier indices stay.
+        let mut c = wrapping_sub(components, 1);
+        while c > 0 {
+            remove_glyph(inout s, at_seq(in positions, c));
+            c = wrapping_sub(c, 1);
+        }
+        // The glyphs between the components stay, after the ligature.
+        let kept = wrapping_sub(wrapping_sub(end, pos), components);
+        return wrapping_add(1, kept);
+    }
+    0
+}
+
+// The `ligated` bit for a ligature of `components` glyphs: a ligature of one
+// glyph is a plain replacement.
+fn ligated_flag(components: u64) -> u64 {
+    if components > 1 {
+        return PROP_LIGATED;
+    }
+    0
+}
+
+// Runs the GSUB lookup `index` over the whole run for the glyphs whose mask
+// has a bit of `mask`.
+pub fn gsub_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
+    let b = font.bytes.as_slice();
+    let lookup = lookup_at(in b, font.lookup_list, index);
+    if lookup == 0 {
+        return;
+    }
+    let kind = u16_at(in b, lookup);
+    let flags = u16_at(in b, wrapping_add(lookup, LOOKUP_FLAGS_AT));
+    if flags != 0 {
+        return;
+    }
+    let count = u16_at(in b, wrapping_add(lookup, LOOKUP_SUBTABLE_COUNT_AT));
+    let mut pos: u64 = 0;
+    while pos < s.glyphs.len() {
+        let mut used: u64 = 0;
+        if (at_seq(in s.masks, pos) & mask) != 0 {
+            let mut i: u64 = 0;
+            while i < count && used == 0 {
+                let mut sub_type: u64 = 0;
+                let sub = subtable_of(in b, lookup, i, kind, LOOKUP_TYPE_EXTENSION, inout sub_type);
+                if sub_type == LOOKUP_TYPE_SINGLE {
+                    if single_apply(in b, sub, inout s, pos) {
+                        used = 1;
+                    }
+                } else if sub_type == LOOKUP_TYPE_CHAIN {
+                    used = chain_apply(in font, sub, mask, inout s, pos);
+                } else if sub_type == LOOKUP_TYPE_LIGATURE {
+                    used = ligature_apply(in font, sub, mask, inout s, pos);
+                }
+                i = wrapping_add(i, 1);
+            }
+        }
+        if used == 0 {
+            used = 1;
+        }
+        pos = wrapping_add(pos, used);
+    }
+}
+
+// ------------------------------------------------------------ GPOS
+
+// Whether the GDEF mark glyph set `set` holds `glyph`.
+fn in_mark_set(in font: Font, set: u64, glyph: u64) -> bool {
+    if font.mark_sets == 0 {
+        return false;
+    }
+    let b = font.bytes.as_slice();
+    if set >= u16_at(in b, wrapping_add(font.mark_sets, FIELD_1)) {
+        return false;
+    }
+    let cov = wrapping_add(
+        font.mark_sets,
+        u32_at(
+            in b,
+            wrapping_add(
+                wrapping_add(font.mark_sets, MARK_SETS_OFFSETS_AT),
+                wrapping_mul(set, U32_BYTES)
+            )
+        )
+    );
+    coverage_index(in b, cov, glyph) != NONE
+}
+
+// `check_glyph_property`: whether a glyph passes the lookup's flags and
+// mark filtering set (`filter`).
+fn passes(in font: Font, glyph: u64, flags: u64, filter: u64) -> bool {
+    let b = font.bytes.as_slice();
+    let class = class_of(in b, font.class_def, glyph);
+    if class != GLYPH_CLASS_MARK {
+        return true;
+    }
+    if (flags & FLAG_IGNORE_MARKS) != 0 {
+        return false;
+    }
+    if (flags & FLAG_USE_MARK_FILTERING_SET) != 0 {
+        return in_mark_set(in font, filter, glyph);
+    }
+    if (flags & FLAG_MARK_ATTACHMENT_MASK) != 0 {
+        // The font's GDEF has no mark attachment classes.
+        return (flags & FLAG_MARK_ATTACHMENT_MASK) == 0;
+    }
+    true
+}
+
+// The anchor of the mark array record `index` at `array` (class and the
+// anchor's x, y), false when there is none.
+fn mark_anchor(
+    in b: Slice[u8],
+    array: u64,
+    index: u64,
+    inout class: u64,
+    inout x: i64,
+    inout y: i64
+) -> bool {
+    if index >= u16_at(in b, array) {
+        return false;
+    }
+    let record = wrapping_add(wrapping_add(array, FIELD_1), wrapping_mul(index, MARK_RECORD_BYTES));
+    class = u16_at(in b, record);
+    let anchor = wrapping_add(array, u16_at(in b, wrapping_add(record, FIELD_1)));
+    x = i16_at(in b, wrapping_add(anchor, ANCHOR_X_AT));
+    y = i16_at(in b, wrapping_add(anchor, ANCHOR_Y_AT));
+    true
+}
+
+// The anchor of row `row` and column `class` of the base (or second mark)
+// array at `array`, false when there is none.
+fn base_anchor(
+    in b: Slice[u8],
+    array: u64,
+    classes: u64,
+    row: u64,
+    class: u64,
+    inout x: i64,
+    inout y: i64
+) -> bool {
+    if row >= u16_at(in b, array) || class >= classes {
+        return false;
+    }
+    let at = wrapping_add(
+        wrapping_add(array, FIELD_1),
+        wrapping_mul(wrapping_add(wrapping_mul(row, classes), class), U16_BYTES)
+    );
+    let offset = u16_at(in b, at);
+    if offset == 0 {
+        return false;
+    }
+    let anchor = wrapping_add(array, offset);
+    x = i16_at(in b, wrapping_add(anchor, ANCHOR_X_AT));
+    y = i16_at(in b, wrapping_add(anchor, ANCHOR_Y_AT));
+    true
+}
+
+// Attaches the mark at `pos` to the glyph at `base_pos`: offsets so that its
+// anchor lands on the base's, and the link `propagate_attachments` follows.
+fn attach(
+    inout s: Shaped,
+    pos: u64,
+    base_pos: u64,
+    base_x: i64,
+    base_y: i64,
+    mark_x: i64,
+    mark_y: i64
+) {
+    s.xoffs.try_set(pos, wrapping_sub(base_x, mark_x));
+    s.yoffs.try_set(pos, wrapping_sub(base_y, mark_y));
+    s.attach.try_set(pos, wrapping_sub(wrapping_i64(base_pos), wrapping_i64(pos)));
+}
+
+// Mark-to-base attachment (format 1) of the mark at `pos`.
+fn mark_base_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) -> bool {
+    let b = font.bytes.as_slice();
+    let mark_glyph = at_seq(in s.glyphs, pos);
+    let mark_index = coverage_index(
+        in b,
+        wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_COVERAGE_1_AT))),
+        mark_glyph
+    );
+    if mark_index == NONE {
+        return false;
+    }
+    // The nearest glyph before that is not a mark (marks and skippable
+    // ignorables are passed over; so are glyphs the lookup does not run on).
+    let mut found = NONE;
+    let mut j = pos;
+    while j > 0 && found == NONE {
+        j = wrapping_sub(j, 1);
+        let glyph = at_seq(in s.glyphs, j);
+        let props = at_seq(in s.props, j);
+        let is_mark = class_of(in b, font.class_def, glyph) == GLYPH_CLASS_MARK;
+        if !is_mark && !may_skip(props, true, false) && (at_seq(in s.masks, j) & mask) != 0 {
+            found = j;
+        }
+    }
+    if found == NONE {
+        return false;
+    }
+    let base_index = coverage_index(
+        in b,
+        wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_COVERAGE_2_AT))),
+        at_seq(in s.glyphs, found)
+    );
+    if base_index == NONE {
+        return false;
+    }
+    let classes = u16_at(in b, wrapping_add(sub, ATTACH_CLASS_COUNT_AT));
+    let marks = wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_MARKS_AT)));
+    let bases = wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_BASES_AT)));
+    let mut class: u64 = 0;
+    let mut mark_x: i64 = 0;
+    let mut mark_y: i64 = 0;
+    if !mark_anchor(in b, marks, mark_index, inout class, inout mark_x, inout mark_y) {
+        return false;
+    }
+    let mut base_x: i64 = 0;
+    let mut base_y: i64 = 0;
+    if !base_anchor(in b, bases, classes, base_index, class, inout base_x, inout base_y) {
+        return false;
+    }
+    attach(inout s, pos, found, base_x, base_y, mark_x, mark_y);
+    true
+}
+
+// Mark-to-mark attachment (format 1) of the mark at `pos`, `flags` and
+// `filter` being the lookup's.
+fn mark_mark_apply(
+    in font: Font,
+    sub: u64,
+    mask: u64,
+    flags: u64,
+    filter: u64,
+    inout s: Shaped,
+    pos: u64
+) -> bool {
+    let b = font.bytes.as_slice();
+    let mark_glyph = at_seq(in s.glyphs, pos);
+    let mark1_index = coverage_index(
+        in b,
+        wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_COVERAGE_1_AT))),
+        mark_glyph
+    );
+    if mark1_index == NONE {
+        return false;
+    }
+    // The nearest glyph before that passes the lookup's filter (ignoring the
+    // base/ligature/mark flags), skipping ignorables; it must be a mark.
+    let keep = (flags | FLAG_IGNORE_ALL) ^ FLAG_IGNORE_ALL;
+    let mut found = NONE;
+    let mut stop = false;
+    let mut j = pos;
+    while j > 0 && found == NONE && !stop {
+        j = wrapping_sub(j, 1);
+        let glyph = at_seq(in s.glyphs, j);
+        if passes(in font, glyph, keep, filter) {
+            let skippable = may_skip(at_seq(in s.props, j), true, false);
+            if (at_seq(in s.masks, j) & mask) != 0 && !skippable {
+                found = j;
+            } else if !skippable {
+                stop = true;
+            }
+        }
+    }
+    if found == NONE {
+        return false;
+    }
+    if class_of(in b, font.class_def, at_seq(in s.glyphs, found)) != GLYPH_CLASS_MARK {
+        return false;
+    }
+    let mark2_index = coverage_index(
+        in b,
+        wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_COVERAGE_2_AT))),
+        at_seq(in s.glyphs, found)
+    );
+    if mark2_index == NONE {
+        return false;
+    }
+    let classes = u16_at(in b, wrapping_add(sub, ATTACH_CLASS_COUNT_AT));
+    let marks = wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_MARKS_AT)));
+    let bases = wrapping_add(sub, u16_at(in b, wrapping_add(sub, ATTACH_BASES_AT)));
+    let mut class: u64 = 0;
+    let mut mark_x: i64 = 0;
+    let mut mark_y: i64 = 0;
+    if !mark_anchor(in b, marks, mark1_index, inout class, inout mark_x, inout mark_y) {
+        return false;
+    }
+    let mut base_x: i64 = 0;
+    let mut base_y: i64 = 0;
+    if !base_anchor(in b, bases, classes, mark2_index, class, inout base_x, inout base_y) {
+        return false;
+    }
+    attach(inout s, pos, found, base_x, base_y, mark_x, mark_y);
+    true
+}
+
+// Runs the GPOS lookup `index` over the whole run.
+pub fn gpos_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
+    let b = font.bytes.as_slice();
+    let lookup = lookup_at(in b, font.gpos_lookup_list, index);
+    if lookup == 0 {
+        return;
+    }
+    let kind = u16_at(in b, lookup);
+    let flags = u16_at(in b, wrapping_add(lookup, LOOKUP_FLAGS_AT));
+    let count = u16_at(in b, wrapping_add(lookup, LOOKUP_SUBTABLE_COUNT_AT));
+    let mut filter: u64 = 0;
+    if (flags & FLAG_USE_MARK_FILTERING_SET) != 0 {
+        filter = u16_at(
+            in b,
+            wrapping_add(wrapping_add(lookup, LOOKUP_SUBTABLES_AT), wrapping_mul(count, U16_BYTES))
+        );
+    }
+    let mut pos: u64 = 0;
+    while pos < s.glyphs.len() {
+        let glyph = at_seq(in s.glyphs, pos);
+        if (at_seq(in s.masks, pos) & mask) != 0 && passes(in font, glyph, flags, filter) {
+            let mut done = false;
+            let mut i: u64 = 0;
+            while i < count && !done {
+                let mut sub_type: u64 = 0;
+                let sub = subtable_of(in b, lookup, i, kind, GPOS_TYPE_EXTENSION, inout sub_type);
+                if sub_type == GPOS_TYPE_MARK_BASE {
+                    done = mark_base_apply(in font, sub, mask, inout s, pos);
+                } else if sub_type == GPOS_TYPE_MARK_MARK {
+                    done = mark_mark_apply(in font, sub, mask, flags, filter, inout s, pos);
+                }
+                i = wrapping_add(i, 1);
+            }
+        }
+        pos = wrapping_add(pos, 1);
+    }
+}
+
+// `propagate_attachment_offsets` for every glyph: an attached mark takes its
+// base's offsets and moves back over the advances between them.
+pub fn propagate_attachments(inout s: Shaped) {
+    let total = s.glyphs.len();
+    let mut i: u64 = 0;
+    while i < total {
+        propagate_one(inout s, total, i);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn propagate_one(inout s: Shaped, total: u64, i: u64) {
+    let chain = at_i64(in s.attach, i);
+    if chain == NO_ATTACHMENT {
+        return;
+    }
+    s.attach.try_set(i, NO_ATTACHMENT);
+    let target = wrapping_add(wrapping_i64(i), chain);
+    if target < 0 {
+        return;
+    }
+    let j = wrapping_u64(target);
+    if j >= total {
+        return;
+    }
+    propagate_one(inout s, total, j);
+    s.xoffs.try_set(i, wrapping_add(at_i64(in s.xoffs, i), at_i64(in s.xoffs, j)));
+    s.yoffs.try_set(i, wrapping_add(at_i64(in s.yoffs, i), at_i64(in s.yoffs, j)));
+    let mut k = j;
+    while k < i {
+        s.xoffs.try_set(
+            i,
+            wrapping_sub(at_i64(in s.xoffs, i), wrapping_i64(at_seq(in s.advances, k)))
+        );
+        k = wrapping_add(k, 1);
+    }
+}

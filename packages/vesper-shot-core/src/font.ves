@@ -1,38 +1,30 @@
 // The card font (crates/vesper-highlight/src/shot/font.rs): an OpenType
-// (TrueType outlines) face read from its bytes, the `cmap`, `hmtx`, `name` and
-// `GDEF` facts the card needs, and the text shaper. Shaping follows
-// HarfBuzz's default (non-complex) shaper for a left-to-right run: every
-// character takes its nominal glyph, then the GSUB lookups of the global
-// features run in lookup order, then advances come from `hmtx`.
-//
-// Read: single, ligature and chaining-context substitutions (the lookup
-// types this font's `ccmp` and `calt` use). Not read: GPOS (only mark
-// positioning, which moves glyphs and not advances), lookup flags and mark
-// filtering sets (every lookup of this font has flags 0), and the Unicode
-// normalisation and default-ignorable skipping HarfBuzz does for marks and
-// format characters.
-use self::text::decode_char;
+// (TrueType outlines) face read from its bytes, the `cmap`, `hmtx`, `name`,
+// `GDEF`, `GSUB` and `GPOS` facts the card needs. Shaping itself (the
+// HarfBuzz default shaper's normalisation, GSUB and GPOS passes) is in
+// shaper.ves and layout.ves; this file opens the face and reads its tables.
+use self::ucd::{Ucd, ucd_empty, ucd_new};
 
 pub const NONE: u64 = 18446744073709551615;
 // Sizes and positions fixed by the OpenType and Unicode specifications.
-const U16_BYTES: u64 = 2;
-const BYTE_BITS: u32 = 8;
+pub const U16_BYTES: u64 = 2;
+pub const BYTE_BITS: u32 = 8;
 const WORD_BITS: u32 = 16;
-const HALF_SHIFT: u32 = 1;
+pub const HALF_SHIFT: u32 = 1;
 const I16_SIGN: u64 = 32768;
 // The byte offset of the n-th u16 field of a table whose fields are u16 (or
 // of a u32 that starts at one of them).
-const FIELD_1: u64 = 2;
-const FIELD_2: u64 = 4;
-const FIELD_3: u64 = 6;
-const FIELD_4: u64 = 8;
-const FIELD_5: u64 = 10;
-const FIELD_6: u64 = 12;
+pub const FIELD_1: u64 = 2;
+pub const FIELD_2: u64 = 4;
+pub const FIELD_3: u64 = 6;
+pub const FIELD_4: u64 = 8;
+pub const FIELD_5: u64 = 10;
+pub const FIELD_6: u64 = 12;
 // A range record (start, end, value) of a coverage or class table.
 const CMAP_ENTRY_WORDS: u64 = 2;
-const RANGE_RECORD_BYTES: u64 = 6;
+pub const RANGE_RECORD_BYTES: u64 = 6;
 // A sequence-lookup record (sequence index, lookup index).
-const LOOKUP_RECORD_BYTES: u64 = 4;
+pub const LOOKUP_RECORD_BYTES: u64 = 4;
 // UTF-16 surrogates and the UTF-8 encoding.
 const HIGH_SURROGATE_FIRST: u64 = 55296;
 const LOW_SURROGATE_FIRST: u64 = 56320;
@@ -66,6 +58,7 @@ const TAG_MAXP: Str = "maxp";
 const TAG_CMAP: Str = "cmap";
 const TAG_NAME: Str = "name";
 const TAG_GSUB: Str = "GSUB";
+const TAG_GPOS: Str = "GPOS";
 const TAG_GDEF: Str = "GDEF";
 const TAG_OS2: Str = "OS/2";
 // head, hhea, maxp, OS/2 fields.
@@ -99,7 +92,7 @@ const CMAP_GROUPS_AT: u64 = 16;
 const CMAP_GROUP_BYTES: u64 = 12;
 const BMP_LAST: u64 = 65535;
 const GLYPH_MODULUS: u64 = 65536;
-const GLYPH_MODULUS_SIGNED: i64 = 65536;
+pub const GLYPH_MODULUS_SIGNED: i64 = 65536;
 // name.
 const NAME_COUNT_AT: u64 = 2;
 const NAME_STRINGS_AT: u64 = 4;
@@ -109,7 +102,10 @@ const NAME_ID_FAMILY: u64 = 1;
 const NAME_ID_TYPOGRAPHIC_FAMILY: u64 = 16;
 // GDEF and GSUB.
 const GDEF_CLASS_DEF_AT: u64 = 4;
-const GLYPH_CLASS_MARK: u64 = 3;
+const GDEF_VERSION_MINOR_AT: u64 = 2;
+const GDEF_MARK_SETS_AT: u64 = 12;
+const GDEF_MARK_SETS_MINOR: u64 = 2;
+pub const GLYPH_CLASS_MARK: u64 = 3;
 const GSUB_SCRIPTS_AT: u64 = 4;
 const GSUB_FEATURES_AT: u64 = 6;
 const GSUB_LOOKUPS_AT: u64 = 8;
@@ -118,19 +114,19 @@ const TAG_DFLT: Str = "DFLT";
 const NO_REQUIRED_FEATURE: u64 = 65535;
 const SCRIPT_RECORD_BYTES: u64 = 6;
 const FEATURE_RECORD_BYTES: u64 = 6;
-const LOOKUP_TYPE_SINGLE: u64 = 1;
-const LOOKUP_TYPE_LIGATURE: u64 = 4;
-const LOOKUP_TYPE_CHAIN: u64 = 6;
-const LOOKUP_TYPE_EXTENSION: u64 = 7;
-const EXTENSION_TYPE_AT: u64 = 2;
-const EXTENSION_OFFSET_AT: u64 = 4;
-const LOOKUP_FLAGS_AT: u64 = 2;
-const LOOKUP_SUBTABLE_COUNT_AT: u64 = 4;
-const LOOKUP_SUBTABLES_AT: u64 = 6;
-const CHAIN_FORMAT_GLYPHS: u64 = 1;
-const CHAIN_FORMAT_CLASSES: u64 = 2;
-const CHAIN_FORMAT_COVERAGE: u64 = 3;
-const SINGLE_FORMAT_DELTA: u64 = 1;
+pub const LOOKUP_TYPE_SINGLE: u64 = 1;
+pub const LOOKUP_TYPE_LIGATURE: u64 = 4;
+pub const LOOKUP_TYPE_CHAIN: u64 = 6;
+pub const LOOKUP_TYPE_EXTENSION: u64 = 7;
+pub const EXTENSION_TYPE_AT: u64 = 2;
+pub const EXTENSION_OFFSET_AT: u64 = 4;
+pub const LOOKUP_FLAGS_AT: u64 = 2;
+pub const LOOKUP_SUBTABLE_COUNT_AT: u64 = 4;
+pub const LOOKUP_SUBTABLES_AT: u64 = 6;
+pub const CHAIN_FORMAT_GLYPHS: u64 = 1;
+pub const CHAIN_FORMAT_CLASSES: u64 = 2;
+pub const CHAIN_FORMAT_COVERAGE: u64 = 3;
+pub const SINGLE_FORMAT_DELTA: u64 = 1;
 const COVERAGE_FORMAT_LIST: u64 = 1;
 const COVERAGE_FORMAT_RANGES: u64 = 2;
 const CLASS_FORMAT_ARRAY: u64 = 1;
@@ -138,10 +134,21 @@ const CLASS_FORMAT_RANGES: u64 = 2;
 // Features HarfBuzz runs for a left-to-right run with the default shaper.
 // `rvrn` runs alone first, the rest merge into one stage.
 const FEATURE_RVRN: Str = "rvrn";
+const FEATURE_FRAC: Str = "frac";
+const FEATURE_CALT: Str = "calt";
+const FEATURE_NUMR: Str = "numr";
+const FEATURE_DNOM: Str = "dnom";
+// The feature mask bits of a glyph: the features enabled everywhere, and the
+// fraction features set on the digits around a fraction slash.
+pub const MASK_GLOBAL: u64 = 1;
+pub const MASK_FRAC: u64 = 2;
+pub const MASK_NUMR: u64 = 4;
+pub const MASK_DNOM: u64 = 8;
+const PAIR: u64 = 2;
 // A chain rule matches at most this many glyphs of input, so a corrupt
 // table cannot make the matcher run away.
-const MATCH_LIMIT: u64 = 64;
-const SPACE: u64 = 32;
+pub const MATCH_LIMIT: u64 = 64;
+pub const SPACE: u64 = 32;
 
 pub struct Font {
     pub bytes: ChunkSeq[u8],
@@ -165,6 +172,20 @@ pub struct Font {
     // stage, then the rest, each sorted by index.
     pub first_stage: ChunkSeq[u64],
     pub second_stage: ChunkSeq[u64],
+    // The second stage without `calt`, which the Hangul shaper turns off.
+    pub hangul_stage: ChunkSeq[u64],
+    // The GPOS lookup list and the lookups of its features, each as a pair
+    // (index, mask), sorted by index.
+    pub gpos_lookup_list: u64,
+    pub gpos_stage: ChunkSeq[u64],
+    // GDEF's MarkGlyphSetsDef, or 0.
+    pub mark_sets: u64,
+    // The mask bits of the features that run on part of a run (`frac`,
+    // `numr`, `dnom`); 0 when the font has no such feature.
+    pub frac_mask: u64,
+    pub numr_mask: u64,
+    pub dnom_mask: u64,
+    pub ucd: Ucd,
 }
 
 // What shaping produced: parallel arrays, one entry per glyph.
@@ -175,6 +196,17 @@ pub struct Shaped {
     pub advances: ChunkSeq[u64],
     // The character the glyph's cluster starts with.
     pub chars: ChunkSeq[u64],
+    // While shaping: the character each glyph stands for.
+    pub unis: ChunkSeq[u64],
+    // The offsets GPOS gave the glyph.
+    pub xoffs: ChunkSeq[i64],
+    pub yoffs: ChunkSeq[i64],
+    // While shaping: `PROP_*` bits (the Unicode facts of the glyph's
+    // character), the feature mask bits, and how GPOS attached the glyph
+    // (the distance back to its base, 0 for none).
+    pub props: ChunkSeq[u64],
+    pub masks: ChunkSeq[u64],
+    pub attach: ChunkSeq[i64],
 }
 
 pub fn shaped_new() -> Shaped {
@@ -183,6 +215,12 @@ pub fn shaped_new() -> Shaped {
         clusters: ChunkSeq::new[u64](),
         advances: ChunkSeq::new[u64](),
         chars: ChunkSeq::new[u64](),
+        unis: ChunkSeq::new[u64](),
+        xoffs: ChunkSeq::new[i64](),
+        yoffs: ChunkSeq::new[i64](),
+        props: ChunkSeq::new[u64](),
+        masks: ChunkSeq::new[u64](),
+        attach: ChunkSeq::new[i64](),
     }
 }
 
@@ -212,7 +250,7 @@ pub fn u32_at(in b: Slice[u8], at: u64) -> u64 {
     )
 }
 
-fn tag_at(in b: Slice[u8], at: u64) -> u64 {
+pub fn tag_at(in b: Slice[u8], at: u64) -> u64 {
     u32_at(in b, at)
 }
 
@@ -330,7 +368,7 @@ pub fn at_seq(in s: ChunkSeq[u64], i: u64) -> u64 {
 
 // ---------------------------------------------------------------- hmtx
 
-fn advance_of(in font: Font, glyph: u64) -> u64 {
+pub fn advance_of(in font: Font, glyph: u64) -> u64 {
     let b = font.bytes.as_slice();
     if font.metric_count == 0 {
         return 0;
@@ -344,7 +382,7 @@ fn advance_of(in font: Font, glyph: u64) -> u64 {
 
 // ---------------------------------------------------------------- GDEF
 
-fn class_of(in b: Slice[u8], class_def: u64, glyph: u64) -> u64 {
+pub fn class_of(in b: Slice[u8], class_def: u64, glyph: u64) -> u64 {
     if class_def == 0 {
         return 0;
     }
@@ -383,7 +421,7 @@ fn class_of(in b: Slice[u8], class_def: u64, glyph: u64) -> u64 {
 // ---------------------------------------------------------------- coverage
 
 // The coverage index of `glyph` in the table at `cov`, or `NONE`.
-fn coverage_index(in b: Slice[u8], cov: u64, glyph: u64) -> u64 {
+pub fn coverage_index(in b: Slice[u8], cov: u64, glyph: u64) -> u64 {
     let format = u16_at(in b, cov);
     let count = u16_at(in b, wrapping_add(cov, FIELD_1));
     if format == COVERAGE_FORMAT_LIST {
@@ -427,490 +465,6 @@ fn coverage_index(in b: Slice[u8], cov: u64, glyph: u64) -> u64 {
         }
     }
     NONE
-}
-
-// ---------------------------------------------------------------- lookups
-
-// The subtable `i` of the lookup at `lookup`, its kind resolved through an
-// extension: (offset, type).
-fn subtable_of(in b: Slice[u8], lookup: u64, i: u64, kind: u64, inout sub_type: u64) -> u64 {
-    let at = u16_at(
-        in b,
-        wrapping_add(wrapping_add(lookup, LOOKUP_SUBTABLES_AT), wrapping_mul(i, U16_BYTES))
-    );
-    let sub = wrapping_add(lookup, at);
-    if kind == LOOKUP_TYPE_EXTENSION {
-        sub_type = u16_at(in b, wrapping_add(sub, EXTENSION_TYPE_AT));
-        return wrapping_add(sub, u32_at(in b, wrapping_add(sub, EXTENSION_OFFSET_AT)));
-    }
-    sub_type = kind;
-    sub
-}
-
-fn lookup_offset(in font: Font, index: u64) -> u64 {
-    let b = font.bytes.as_slice();
-    if font.lookup_list == 0 || index >= u16_at(in b, font.lookup_list) {
-        return 0;
-    }
-    wrapping_add(
-        font.lookup_list,
-        u16_at(
-            in b,
-            wrapping_add(wrapping_add(font.lookup_list, FIELD_1), wrapping_mul(index, U16_BYTES))
-        )
-    )
-}
-
-// Applies the single substitution subtable `sub` to the glyph at `pos`.
-fn single_apply(in b: Slice[u8], sub: u64, inout glyphs: ChunkSeq[u64], pos: u64) -> bool {
-    let glyph = at_seq(in glyphs, pos);
-    let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
-    let index = coverage_index(in b, cov, glyph);
-    if index == NONE {
-        return false;
-    }
-    let format = u16_at(in b, sub);
-    if format == SINGLE_FORMAT_DELTA {
-        let delta = i16_at(in b, wrapping_add(sub, FIELD_2));
-        let moved = wrapping_add(widen_i64(wrapping_u32(glyph)), delta);
-        glyphs.try_set(
-            pos,
-            widen_u64(wrapping_u32(
-                wrapping_add(moved, GLYPH_MODULUS_SIGNED) % GLYPH_MODULUS_SIGNED
-            ))
-        );
-        return true;
-    }
-    glyphs.try_set(
-        pos,
-        u16_at(in b, wrapping_add(wrapping_add(sub, FIELD_3), wrapping_mul(index, U16_BYTES)))
-    );
-    true
-}
-
-// Applies one nested lookup (single substitution) at `pos`.
-fn apply_nested(in font: Font, index: u64, inout glyphs: ChunkSeq[u64], pos: u64) {
-    let b = font.bytes.as_slice();
-    let lookup = lookup_offset(in font, index);
-    if lookup == 0 {
-        return;
-    }
-    let kind = u16_at(in b, lookup);
-    let count = u16_at(in b, wrapping_add(lookup, LOOKUP_SUBTABLE_COUNT_AT));
-    let mut i: u64 = 0;
-    while i < count {
-        let mut sub_type: u64 = 0;
-        let sub = subtable_of(in b, lookup, i, kind, inout sub_type);
-        if sub_type == LOOKUP_TYPE_SINGLE && single_apply(in b, sub, inout glyphs, pos) {
-            return;
-        }
-        i = wrapping_add(i, 1);
-    }
-}
-
-// The glyph class a chain-context table gives `glyph` in `class_def`.
-fn context_class(in b: Slice[u8], class_def: u64, glyph: u64) -> u64 {
-    class_of(in b, class_def, glyph)
-}
-
-// Matches the backtrack, input and lookahead sequences of one chain rule at
-// `pos` and applies its lookup records. `mode` is the table format: with
-// format 1 the sequences hold glyphs, with 2 classes (of `back_defs`,
-// `input_def`, `ahead_def`), with 3 offsets of coverage tables from `base`.
-// Returns the glyphs of input consumed, or 0 for no match. `rule` starts at
-// the backtrack count; for format 3 it is the subtable itself.
-fn chain_match(
-    in font: Font,
-    mode: u64,
-    base: u64,
-    rule: u64,
-    back_def: u64,
-    input_def: u64,
-    ahead_def: u64,
-    inout glyphs: ChunkSeq[u64],
-    pos: u64
-) -> u64 {
-    let b = font.bytes.as_slice();
-    let total = glyphs.len();
-    let back_count = u16_at(in b, rule);
-    let back_at = wrapping_add(rule, FIELD_1);
-    let input_count_at = wrapping_add(back_at, wrapping_mul(back_count, U16_BYTES));
-    let input_count = u16_at(in b, input_count_at);
-    // Format 1 and 2 rules store the input without its first glyph.
-    let input_at = wrapping_add(input_count_at, FIELD_1);
-    let mut input_len = input_count;
-    let mut input_skip: u64 = 0;
-    if mode != CHAIN_FORMAT_COVERAGE {
-        input_skip = 1;
-    }
-    let stored = wrapping_sub(input_count, input_skip);
-    let ahead_count_at = wrapping_add(input_at, wrapping_mul(stored, U16_BYTES));
-    let ahead_count = u16_at(in b, ahead_count_at);
-    let ahead_at = wrapping_add(ahead_count_at, FIELD_1);
-    let records_at = wrapping_add(ahead_at, wrapping_mul(ahead_count, U16_BYTES));
-    if input_count == 0 || input_count > MATCH_LIMIT {
-        return 0;
-    }
-    if wrapping_add(pos, input_len) > total {
-        return 0;
-    }
-    if back_count > pos {
-        return 0;
-    }
-    if wrapping_add(wrapping_add(pos, input_len), ahead_count) > total {
-        return 0;
-    }
-    // Input.
-    let mut i: u64 = 0;
-    while i < input_len {
-        let glyph = at_seq(in glyphs, wrapping_add(pos, i));
-        if mode == CHAIN_FORMAT_COVERAGE {
-            let cov = wrapping_add(
-                base,
-                u16_at(in b, wrapping_add(input_at, wrapping_mul(i, U16_BYTES)))
-            );
-            if coverage_index(in b, cov, glyph) == NONE {
-                return 0;
-            }
-        } else if i > 0 {
-            let want = u16_at(
-                in b,
-                wrapping_add(input_at, wrapping_mul(wrapping_sub(i, 1), U16_BYTES))
-            );
-            if mode == CHAIN_FORMAT_GLYPHS {
-                if glyph != want {
-                    return 0;
-                }
-            } else if context_class(in b, input_def, glyph) != want {
-                return 0;
-            }
-        }
-        i = wrapping_add(i, 1);
-    }
-    // Backtrack: nearest glyph first.
-    let mut k: u64 = 0;
-    while k < back_count {
-        let glyph = at_seq(in glyphs, wrapping_sub(wrapping_sub(pos, k), 1));
-        let want_at = wrapping_add(back_at, wrapping_mul(k, U16_BYTES));
-        if mode == CHAIN_FORMAT_COVERAGE {
-            let cov = wrapping_add(base, u16_at(in b, want_at));
-            if coverage_index(in b, cov, glyph) == NONE {
-                return 0;
-            }
-        } else if mode == CHAIN_FORMAT_GLYPHS {
-            if glyph != u16_at(in b, want_at) {
-                return 0;
-            }
-        } else if context_class(in b, back_def, glyph) != u16_at(in b, want_at) {
-            return 0;
-        }
-        k = wrapping_add(k, 1);
-    }
-    // Lookahead.
-    let mut j: u64 = 0;
-    while j < ahead_count {
-        let glyph = at_seq(in glyphs, wrapping_add(wrapping_add(pos, input_len), j));
-        let want_at = wrapping_add(ahead_at, wrapping_mul(j, U16_BYTES));
-        if mode == CHAIN_FORMAT_COVERAGE {
-            let cov = wrapping_add(base, u16_at(in b, want_at));
-            if coverage_index(in b, cov, glyph) == NONE {
-                return 0;
-            }
-        } else if mode == CHAIN_FORMAT_GLYPHS {
-            if glyph != u16_at(in b, want_at) {
-                return 0;
-            }
-        } else if context_class(in b, ahead_def, glyph) != u16_at(in b, want_at) {
-            return 0;
-        }
-        j = wrapping_add(j, 1);
-    }
-    let record_count = u16_at(in b, records_at);
-    let mut r: u64 = 0;
-    while r < record_count {
-        let record = wrapping_add(
-            wrapping_add(records_at, FIELD_1),
-            wrapping_mul(r, LOOKUP_RECORD_BYTES)
-        );
-        let sequence = u16_at(in b, record);
-        let target = u16_at(in b, wrapping_add(record, FIELD_1));
-        if sequence < input_len {
-            apply_nested(in font, target, inout glyphs, wrapping_add(pos, sequence));
-        }
-        r = wrapping_add(r, 1);
-    }
-    input_len
-}
-
-// Applies the chain-context subtable `sub` at `pos`; the glyphs of input
-// consumed, or 0.
-fn chain_apply(in font: Font, sub: u64, inout glyphs: ChunkSeq[u64], pos: u64) -> u64 {
-    let b = font.bytes.as_slice();
-    let format = u16_at(in b, sub);
-    if format == CHAIN_FORMAT_COVERAGE {
-        return chain_match(
-            in font,
-            format,
-            sub,
-            wrapping_add(sub, FIELD_1),
-            0,
-            0,
-            0,
-            inout glyphs,
-            pos
-        );
-    }
-    let glyph = at_seq(in glyphs, pos);
-    let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
-    let index = coverage_index(in b, cov, glyph);
-    if index == NONE {
-        return 0;
-    }
-    if format == CHAIN_FORMAT_GLYPHS {
-        let sets = u16_at(in b, wrapping_add(sub, FIELD_2));
-        if index >= sets {
-            return 0;
-        }
-        let set_at = u16_at(
-            in b,
-            wrapping_add(wrapping_add(sub, FIELD_3), wrapping_mul(index, U16_BYTES))
-        );
-        if set_at == 0 {
-            return 0;
-        }
-        let set = wrapping_add(sub, set_at);
-        let rules = u16_at(in b, set);
-        let mut r: u64 = 0;
-        while r < rules {
-            let rule = wrapping_add(
-                set,
-                u16_at(in b, wrapping_add(wrapping_add(set, FIELD_1), wrapping_mul(r, U16_BYTES)))
-            );
-            let used = chain_match(in font, format, sub, rule, 0, 0, 0, inout glyphs, pos);
-            if used > 0 {
-                return used;
-            }
-            r = wrapping_add(r, 1);
-        }
-        return 0;
-    }
-    if format == CHAIN_FORMAT_CLASSES {
-        let back_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_2)));
-        let input_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_3)));
-        let ahead_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_4)));
-        let sets = u16_at(in b, wrapping_add(sub, FIELD_5));
-        let class = class_of(in b, input_def, glyph);
-        if class >= sets {
-            return 0;
-        }
-        let set_at = u16_at(
-            in b,
-            wrapping_add(wrapping_add(sub, FIELD_6), wrapping_mul(class, U16_BYTES))
-        );
-        if set_at == 0 {
-            return 0;
-        }
-        let set = wrapping_add(sub, set_at);
-        let rules = u16_at(in b, set);
-        let mut r: u64 = 0;
-        while r < rules {
-            let rule = wrapping_add(
-                set,
-                u16_at(in b, wrapping_add(wrapping_add(set, FIELD_1), wrapping_mul(r, U16_BYTES)))
-            );
-            let used = chain_match(
-                in font,
-                format,
-                sub,
-                rule,
-                back_def,
-                input_def,
-                ahead_def,
-                inout glyphs,
-                pos
-            );
-            if used > 0 {
-                return used;
-            }
-            r = wrapping_add(r, 1);
-        }
-    }
-    0
-}
-
-// Applies the ligature subtable `sub` at `pos`: replaces the components by
-// the ligature glyph. The glyphs and clusters shrink; returns the components
-// replaced, or 0.
-fn ligature_apply(
-    in b: Slice[u8],
-    sub: u64,
-    inout glyphs: ChunkSeq[u64],
-    inout clusters: ChunkSeq[u64],
-    inout chars: ChunkSeq[u64],
-    pos: u64
-) -> u64 {
-    let total = glyphs.len();
-    let glyph = at_seq(in glyphs, pos);
-    let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
-    let index = coverage_index(in b, cov, glyph);
-    if index == NONE {
-        return 0;
-    }
-    let sets = u16_at(in b, wrapping_add(sub, FIELD_2));
-    if index >= sets {
-        return 0;
-    }
-    let set = wrapping_add(
-        sub,
-        u16_at(in b, wrapping_add(wrapping_add(sub, FIELD_3), wrapping_mul(index, U16_BYTES)))
-    );
-    let count = u16_at(in b, set);
-    let mut n: u64 = 0;
-    while n < count {
-        let lig = wrapping_add(
-            set,
-            u16_at(in b, wrapping_add(wrapping_add(set, FIELD_1), wrapping_mul(n, U16_BYTES)))
-        );
-        let ligature = u16_at(in b, lig);
-        let components = u16_at(in b, wrapping_add(lig, FIELD_1));
-        let mut ok = components >= 1 && wrapping_add(pos, components) <= total;
-        let mut i: u64 = 1;
-        while ok && i < components {
-            let want = u16_at(
-                in b,
-                wrapping_add(wrapping_add(lig, FIELD_1), wrapping_mul(i, U16_BYTES))
-            );
-            if at_seq(in glyphs, wrapping_add(pos, i)) != want {
-                ok = false;
-            }
-            i = wrapping_add(i, 1);
-        }
-        if ok {
-            glyphs.try_set(pos, ligature);
-            let mut rest = wrapping_add(pos, components);
-            let mut put = wrapping_add(pos, 1);
-            while rest < total {
-                glyphs.try_set(put, at_seq(in glyphs, rest));
-                clusters.try_set(put, at_seq(in clusters, rest));
-                chars.try_set(put, at_seq(in chars, rest));
-                rest = wrapping_add(rest, 1);
-                put = wrapping_add(put, 1);
-            }
-            let mut drop = wrapping_sub(components, 1);
-            while drop > 0 {
-                glyphs.pop();
-                clusters.pop();
-                chars.pop();
-                drop = wrapping_sub(drop, 1);
-            }
-            return components;
-        }
-        n = wrapping_add(n, 1);
-    }
-    0
-}
-
-// Runs the lookup `index` over the whole run.
-fn run_lookup(in font: Font, index: u64, inout s: Shaped) {
-    let b = font.bytes.as_slice();
-    let lookup = lookup_offset(in font, index);
-    if lookup == 0 {
-        return;
-    }
-    let kind = u16_at(in b, lookup);
-    let flags = u16_at(in b, wrapping_add(lookup, LOOKUP_FLAGS_AT));
-    if flags != 0 {
-        return;
-    }
-    let count = u16_at(in b, wrapping_add(lookup, LOOKUP_SUBTABLE_COUNT_AT));
-    let mut pos: u64 = 0;
-    while pos < s.glyphs.len() {
-        let mut used: u64 = 0;
-        let mut i: u64 = 0;
-        while i < count && used == 0 {
-            let mut sub_type: u64 = 0;
-            let sub = subtable_of(in b, lookup, i, kind, inout sub_type);
-            if sub_type == LOOKUP_TYPE_SINGLE {
-                if single_apply(in b, sub, inout s.glyphs, pos) {
-                    used = 1;
-                }
-            } else if sub_type == LOOKUP_TYPE_CHAIN {
-                used = chain_apply(in font, sub, inout s.glyphs, pos);
-            } else if sub_type == LOOKUP_TYPE_LIGATURE {
-                let made = ligature_apply(
-                    in b,
-                    sub,
-                    inout s.glyphs,
-                    inout s.clusters,
-                    inout s.chars,
-                    pos
-                );
-                if made > 0 {
-                    used = 1;
-                }
-            }
-            i = wrapping_add(i, 1);
-        }
-        if used == 0 {
-            used = 1;
-        }
-        pos = wrapping_add(pos, used);
-    }
-}
-
-// ---------------------------------------------------------------- text
-
-// Whether `glyph` is a mark by the font's GDEF (HarfBuzz zeroes its advance).
-fn is_mark(in font: Font, glyph: u64) -> bool {
-    let b = font.bytes.as_slice();
-    class_of(in b, font.class_def, glyph) == GLYPH_CLASS_MARK
-}
-
-// Shapes `text` (UTF-8, one line) into `s`.
-pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
-    let mut at: u64 = 0;
-    let n = text.len();
-    while at < n {
-        let mut length: u64 = 1;
-        let c = decode_char(in text, at, inout length);
-        let nominal = nominal_glyph(in font, c);
-        let mut glyph: u64 = 0;
-        if nominal != NONE {
-            glyph = nominal;
-        }
-        s.glyphs.push(glyph);
-        s.clusters.push(at);
-        s.chars.push(c);
-        at = wrapping_add(at, length);
-    }
-    let mut i: u64 = 0;
-    while i < font.first_stage.len() {
-        run_lookup(in font, at_seq(in font.first_stage, i), inout s);
-        i = wrapping_add(i, 1);
-    }
-    let mut k: u64 = 0;
-    while k < font.second_stage.len() {
-        run_lookup(in font, at_seq(in font.second_stage, k), inout s);
-        k = wrapping_add(k, 1);
-    }
-    let mut g: u64 = 0;
-    while g < s.glyphs.len() {
-        let glyph = at_seq(in s.glyphs, g);
-        let mut advance = advance_of(in font, glyph);
-        if is_mark(in font, glyph) {
-            advance = 0;
-        }
-        s.advances.push(advance);
-        g = wrapping_add(g, 1);
-    }
-}
-
-// Whether shaping replaced the nominal glyph of the glyph's character (a
-// `liga`/`calt` substitution), as `substituted` of scene.rs asks.
-pub fn is_substituted(in font: Font, in s: Shaped, i: u64) -> bool {
-    let c = at_seq(in s.chars, i);
-    let nominal = nominal_glyph(in font, c);
-    nominal != at_seq(in s.glyphs, i)
 }
 
 // ---------------------------------------------------------------- opening
@@ -1018,20 +572,27 @@ fn family_of(in b: Slice[u8], name: u64, inout family: ChunkSeq[u8]) -> bool {
     have_fallback
 }
 
-// The lookups of the features whose tags are `rvrn` (first stage) or the
-// merged second stage, of the default language system of `latn`, else
-// `DFLT`, sorted by index.
+// The lookups of the features of the default language system of `latn`, else
+// `DFLT`, of the table at `table` (GSUB or GPOS, whose headers agree), as
+// pairs (index, mask) sorted by index. A feature `rvrn` goes to `first`, the
+// others HarfBuzz runs by default to `second`; a lookup's mask is the bits of
+// the features that list it. `frac`, `numr` and `dnom` are found in the font
+// when it lists them.
 fn collect_lookups(
     in b: Slice[u8],
-    gsub: u64,
+    table: u64,
     inout first: ChunkSeq[u64],
-    inout second: ChunkSeq[u64]
+    inout second: ChunkSeq[u64],
+    inout frac_mask: u64,
+    inout numr_mask: u64,
+    inout dnom_mask: u64,
+    without_calt: bool
 ) {
-    if gsub == 0 {
+    if table == 0 {
         return;
     }
-    let scripts = wrapping_add(gsub, u16_at(in b, wrapping_add(gsub, GSUB_SCRIPTS_AT)));
-    let features = wrapping_add(gsub, u16_at(in b, wrapping_add(gsub, GSUB_FEATURES_AT)));
+    let scripts = wrapping_add(table, u16_at(in b, wrapping_add(table, GSUB_SCRIPTS_AT)));
+    let features = wrapping_add(table, u16_at(in b, wrapping_add(table, GSUB_FEATURES_AT)));
     let script_count = u16_at(in b, scripts);
     let mut script: u64 = 0;
     let mut found = false;
@@ -1078,7 +639,18 @@ fn collect_lookups(
         );
         let tag = tag_at(in b, record);
         let feature = wrapping_add(features, u16_at(in b, wrapping_add(record, FIELD_2)));
-        if !stage_feature(tag) {
+        if without_calt && tag == tag_of(in FEATURE_CALT) {
+            continue;
+        }
+        let mut mask = feature_mask(tag);
+        if tag == tag_of(in FEATURE_FRAC) {
+            frac_mask = MASK_FRAC;
+        } else if tag == tag_of(in FEATURE_NUMR) {
+            numr_mask = MASK_NUMR;
+        } else if tag == tag_of(in FEATURE_DNOM) {
+            dnom_mask = MASK_DNOM;
+        }
+        if mask == 0 {
             continue;
         }
         let count = u16_at(in b, wrapping_add(feature, FIELD_1));
@@ -1089,35 +661,40 @@ fn collect_lookups(
                 wrapping_add(wrapping_add(feature, FIELD_2), wrapping_mul(k, U16_BYTES))
             );
             if tag == tag_of(in FEATURE_RVRN) {
-                insert_sorted(inout first, lookup);
+                insert_sorted(inout first, lookup, mask);
             } else {
-                insert_sorted(inout second, lookup);
+                insert_sorted(inout second, lookup, mask);
             }
             k = wrapping_add(k, 1);
         }
     }
 }
 
-fn insert_sorted(inout s: ChunkSeq[u64], v: u64) {
+// Adds the pair (`lookup`, `mask`) to `s`, keeping it sorted by lookup: a
+// lookup already there gets the bits of `mask` too.
+fn insert_sorted(inout s: ChunkSeq[u64], lookup: u64, mask: u64) {
     let mut i: u64 = 0;
     while i < s.len() {
         let at = at_seq(in s, i);
-        if at == v {
+        if at == lookup {
+            s.try_set(wrapping_add(i, 1), at_seq(in s, wrapping_add(i, 1)) | mask);
             return;
         }
-        if at > v {
+        if at > lookup {
             break;
         }
-        i = wrapping_add(i, 1);
+        i = wrapping_add(i, PAIR);
     }
-    // Insert before `i`: push and rotate down.
-    s.push(v);
+    // Insert before `i`: push two and shift the rest up.
+    s.push(0);
+    s.push(0);
     let mut j = wrapping_sub(s.len(), 1);
-    while j > i {
-        s.try_set(j, at_seq(in s, wrapping_sub(j, 1)));
+    while j > wrapping_add(i, 1) {
+        s.try_set(j, at_seq(in s, wrapping_sub(j, PAIR)));
         j = wrapping_sub(j, 1);
     }
-    s.try_set(i, v);
+    s.try_set(i, lookup);
+    s.try_set(wrapping_add(i, 1), mask);
 }
 
 // The feature tags of HarfBuzz's default plan for a left-to-right run: the
@@ -1125,19 +702,31 @@ fn insert_sorted(inout s: ChunkSeq[u64], v: u64) {
 // features and the always-on `Harf`/`HARF`/`Buzz`/`BUZZ`, four bytes each.
 const STAGE_TAGS: Str = "ltraltrmabvmblwmccmploclmarkmkmkrligcaltcligcursdistkernligarcltHarfHARFBuzzBUZZ";
 
-fn stage_feature(tag: u64) -> bool {
+// The mask bits of a feature's lookups: the global bit for the features the
+// plan enables everywhere (`rvrn` too), one bit of its own for `frac`,
+// `numr` and `dnom`, 0 for the rest.
+fn feature_mask(tag: u64) -> u64 {
     if tag == tag_of(in FEATURE_RVRN) {
-        return true;
+        return MASK_GLOBAL;
+    }
+    if tag == tag_of(in FEATURE_FRAC) {
+        return MASK_FRAC;
+    }
+    if tag == tag_of(in FEATURE_NUMR) {
+        return MASK_NUMR;
+    }
+    if tag == tag_of(in FEATURE_DNOM) {
+        return MASK_DNOM;
     }
     let tags = STAGE_TAGS.as_bytes();
     let mut at: u64 = 0;
     while at < tags.len() {
         if u32_at(in tags, at) == tag {
-            return true;
+            return MASK_GLOBAL;
         }
         at = wrapping_add(at, SFNT_TAG_BYTES);
     }
-    false
+    0
 }
 
 // The tag `text` (four bytes) names, as the u32 the tables store.
@@ -1209,7 +798,63 @@ pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
     }
     let mut first = ChunkSeq::new[u64]();
     let mut second = ChunkSeq::new[u64]();
-    collect_lookups(in b, gsub, inout first, inout second);
+    let mut frac_mask: u64 = 0;
+    let mut numr_mask: u64 = 0;
+    let mut dnom_mask: u64 = 0;
+    collect_lookups(
+        in b,
+        gsub,
+        inout first,
+        inout second,
+        inout frac_mask,
+        inout numr_mask,
+        inout dnom_mask,
+        false
+    );
+    let mut hangul_first = ChunkSeq::new[u64]();
+    let mut hangul_second = ChunkSeq::new[u64]();
+    let mut hangul_frac: u64 = 0;
+    let mut hangul_numr: u64 = 0;
+    let mut hangul_dnom: u64 = 0;
+    collect_lookups(
+        in b,
+        gsub,
+        inout hangul_first,
+        inout hangul_second,
+        inout hangul_frac,
+        inout hangul_numr,
+        inout hangul_dnom,
+        true
+    );
+    let gpos = table(in b, tag_of(in TAG_GPOS));
+    let mut gpos_lookup_list: u64 = 0;
+    if gpos != 0 {
+        gpos_lookup_list = wrapping_add(gpos, u16_at(in b, wrapping_add(gpos, GSUB_LOOKUPS_AT)));
+    }
+    let mut gpos_stage = ChunkSeq::new[u64]();
+    let mut gpos_unused = ChunkSeq::new[u64]();
+    let mut gpos_frac: u64 = 0;
+    let mut gpos_numr: u64 = 0;
+    let mut gpos_dnom: u64 = 0;
+    collect_lookups(
+        in b,
+        gpos,
+        inout gpos_unused,
+        inout gpos_stage,
+        inout gpos_frac,
+        inout gpos_numr,
+        inout gpos_dnom,
+        false
+    );
+    let mut mark_sets: u64 = 0;
+    if gdef != 0
+        && u16_at(in b, wrapping_add(gdef, GDEF_VERSION_MINOR_AT)) >= GDEF_MARK_SETS_MINOR
+    {
+        let at = u16_at(in b, wrapping_add(gdef, GDEF_MARK_SETS_AT));
+        if at != 0 {
+            mark_sets = wrapping_add(gdef, at);
+        }
+    }
     font.glyf = table(in b, tag_of(in TAG_GLYF));
     font.loca = table(in b, tag_of(in TAG_LOCA));
     font.loca_long = i16_at(in b, wrapping_add(head, HEAD_LOCA_FORMAT_AT)) != 0;
@@ -1225,6 +870,14 @@ pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
     font.class_def = class_def;
     font.first_stage = first;
     font.second_stage = second;
+    font.hangul_stage = hangul_second;
+    font.gpos_lookup_list = gpos_lookup_list;
+    font.gpos_stage = gpos_stage;
+    font.mark_sets = mark_sets;
+    font.frac_mask = frac_mask;
+    font.numr_mask = numr_mask;
+    font.dnom_mask = dnom_mask;
+    font.ucd = ucd_new();
     font.bytes.extend(in b);
     ""
 }
@@ -1248,5 +901,13 @@ pub fn font_empty() -> Font {
         loca_long: false,
         first_stage: ChunkSeq::new[u64](),
         second_stage: ChunkSeq::new[u64](),
+        hangul_stage: ChunkSeq::new[u64](),
+        gpos_lookup_list: 0,
+        gpos_stage: ChunkSeq::new[u64](),
+        mark_sets: 0,
+        frac_mask: 0,
+        numr_mask: 0,
+        dnom_mask: 0,
+        ucd: ucd_empty(),
     }
 }

@@ -1,0 +1,168 @@
+// What shaping remembers about each glyph besides its id (the Unicode
+// properties HarfBuzz keeps in `hb_glyph_info_t::unicode_props`), packed in
+// one word: the general category class of the character, flags, the space
+// fallback type and the modified combining class.
+use self::ucd::{GC_MARK, GC_SPACE, Ucd, gc_class, is_default_ignorable, mccc, space_fallback};
+
+const GC_BITS: u64 = 7;
+pub const PROP_IGNORABLE: u64 = 16;
+pub const PROP_HIDDEN: u64 = 32;
+pub const PROP_CONTINUATION: u64 = 64;
+pub const PROP_ZWJ: u64 = 128;
+pub const PROP_ZWNJ: u64 = 256;
+pub const PROP_SUBSTITUTED: u64 = 512;
+pub const PROP_LIGATED: u64 = 1024;
+const SPACE_SHIFT: u32 = 12;
+const SPACE_BITS: u64 = 31;
+const CCC_SHIFT: u32 = 24;
+const CCC_BITS: u64 = 255;
+
+const ZWNJ: u64 = 8204;
+const ZWJ: u64 = 8205;
+const MONGOLIAN_VS_FIRST: u64 = 6155;
+const MONGOLIAN_VS_THIRD: u64 = 6157;
+const MONGOLIAN_VS_FOURTH: u64 = 6159;
+const TAG_FIRST: u64 = 917536;
+const TAG_LAST: u64 = 917631;
+pub const CGJ: u64 = 847;
+const ASCII_LIMIT: u64 = 128;
+const REGIONAL_INDICATOR_FIRST: u64 = 127462;
+const REGIONAL_INDICATOR_LAST: u64 = 127487;
+const EMOJI_MODIFIER_FIRST: u64 = 127995;
+const EMOJI_MODIFIER_LAST: u64 = 127999;
+const HALFWIDTH_VOICED_MARK: u64 = 65438;
+const HALFWIDTH_SEMIVOICED_MARK: u64 = 65439;
+
+// The scratch flags `init_props` raises (`HB_BUFFER_SCRATCH_FLAG_*`).
+pub struct Scratch {
+    pub non_ascii: bool,
+    pub ignorables: bool,
+    pub space_fallback: bool,
+    pub cgj: bool,
+}
+
+pub fn scratch_new() -> Scratch {
+    Scratch { non_ascii: false, ignorables: false, space_fallback: false, cgj: false }
+}
+
+// `init_unicode_props` of the character `c`.
+pub fn init_props(in u: Ucd, c: u64, inout flags: Scratch) -> u64 {
+    let gc = gc_class(in u, c);
+    let mut props = gc;
+    if c >= ASCII_LIMIT {
+        flags.non_ascii = true;
+        if is_default_ignorable(in u, c) {
+            props = props | PROP_IGNORABLE;
+            flags.ignorables = true;
+            if c == ZWNJ {
+                props = props | PROP_ZWNJ;
+            } else if c == ZWJ {
+                props = props | PROP_ZWJ;
+            } else if (c >= MONGOLIAN_VS_FIRST && c <= MONGOLIAN_VS_THIRD)
+                || c == MONGOLIAN_VS_FOURTH
+            {
+                props = props | PROP_HIDDEN;
+            } else if c >= TAG_FIRST && c <= TAG_LAST {
+                props = props | PROP_HIDDEN;
+            } else if c == CGJ {
+                props = props | PROP_HIDDEN;
+                flags.cgj = true;
+            }
+        }
+        if gc == GC_MARK {
+            props = props | PROP_CONTINUATION;
+            props = props | wrapping_shl_u64(mccc(in u, c), CCC_SHIFT);
+        }
+    }
+    props
+}
+
+pub fn gc_of(props: u64) -> u64 {
+    props & GC_BITS
+}
+
+pub fn is_unicode_mark(props: u64) -> bool {
+    gc_of(props) == GC_MARK
+}
+
+pub fn is_unicode_space(props: u64) -> bool {
+    gc_of(props) == GC_SPACE
+}
+
+// The modified combining class of a mark, else 0.
+pub fn combining_class(props: u64) -> u64 {
+    if is_unicode_mark(props) {
+        return wrapping_shr_u64(props, CCC_SHIFT) & CCC_BITS;
+    }
+    0
+}
+
+pub fn has_prop(props: u64, flag: u64) -> bool {
+    (props & flag) != 0
+}
+
+// `_hb_glyph_info_is_default_ignorable`: ignorable and not substituted.
+pub fn is_default_ignorable_glyph(props: u64) -> bool {
+    has_prop(props, PROP_IGNORABLE) && !has_prop(props, PROP_SUBSTITUTED)
+}
+
+pub fn space_type(props: u64) -> u64 {
+    wrapping_shr_u64(props, SPACE_SHIFT) & SPACE_BITS
+}
+
+// `_hb_glyph_info_set_unicode_space_fallback_type`.
+pub fn with_space_type(props: u64, kind: u64) -> u64 {
+    if !is_unicode_space(props) {
+        return props;
+    }
+    let bits = wrapping_shl_u64(SPACE_BITS, SPACE_SHIFT);
+    ((props | bits) ^ bits) | wrapping_shl_u64(kind, SPACE_SHIFT)
+}
+
+pub fn is_continuation(props: u64) -> bool {
+    has_prop(props, PROP_CONTINUATION)
+}
+
+pub fn is_regional_indicator(c: u64) -> bool {
+    c >= REGIONAL_INDICATOR_FIRST && c <= REGIONAL_INDICATOR_LAST
+}
+
+pub fn is_emoji_modifier(c: u64) -> bool {
+    c >= EMOJI_MODIFIER_FIRST && c <= EMOJI_MODIFIER_LAST
+}
+
+pub fn is_other_grapheme_extend(c: u64) -> bool {
+    c == HALFWIDTH_VOICED_MARK
+        || c == HALFWIDTH_SEMIVOICED_MARK
+        || (c >= TAG_FIRST && c <= TAG_LAST)
+}
+
+pub fn is_zwj_char(c: u64) -> bool {
+    c == ZWJ
+}
+
+pub fn space_fallback_type(in u: Ucd, c: u64) -> u64 {
+    space_fallback(in u, c)
+}
+
+pub fn scratch_copy(in f: Scratch) -> Scratch {
+    Scratch {
+        non_ascii: f.non_ascii,
+        ignorables: f.ignorables,
+        space_fallback: f.space_fallback,
+        cgj: f.cgj,
+    }
+}
+
+// `a / b`; 0 for a zero divisor.
+pub fn udiv(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    handle Fail[ArithOverflow] in {
+        a / b
+    } with {
+        return q => q,
+        raise(e, k) => 0,
+    }
+}
