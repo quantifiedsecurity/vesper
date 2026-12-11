@@ -34,7 +34,8 @@ use @vesper-std/fs::{
 };
 use @vesper-std/hash::blake3::{blake3_derive_key, blake3_new_derive_key, digest_bytes};
 use @vesper-std/process::{ProcCommand, arg_bytes, command_path, output, success, unix_seconds};
-use @vesper/cas-store::report::{name_reason, push_debug};
+use @vesper/cas-store::report::{error_text_of, name_reason, push_debug, push_id};
+use @vesper/cas-store::{is_ok, store_open, store_put_blob};
 use @vesper/cas-store::tree::{tree_encode_into};
 use @vesper/loom-admission::json_out::{json_out};
 use @vesper/loom-admission::trust_json::{parse_bundle, parse_identity, parse_policy};
@@ -1684,7 +1685,9 @@ fn attestation_gate(
 
 const ARTIFACT_BLOB_PREFIX: Str = "b3v1:artifact:blob:";
 
-fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto]] {
+fn execute(
+    in o: Options
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let manifest_path = if o.manifest.set {
         copy_of(in o.manifest.text.as_slice())
@@ -1993,8 +1996,18 @@ fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], 
             return gate_code;
         }
     }
+    let mut cas_report: ChunkSeq[u8] = message_of(in JSON_NULL);
     if o.store.set {
-        return error_exit(in "publish: this gate is not yet in the Vesper port".as_bytes());
+        cas_report.clear();
+        if !cas_ingest(
+            in o.store.text.as_slice(),
+            in source.as_slice(),
+            in interface_text.as_slice(),
+            inout cas_report,
+            inout gate_code
+        ) {
+            return gate_code;
+        }
     }
 
     let mut receipt: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2025,7 +2038,9 @@ fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], 
     receipt.extend(in proof_report.as_slice());
     put(inout receipt, in ",\"attestation\":");
     receipt.extend(in attestation_report.as_slice());
-    put(inout receipt, in "},\"cas\":null}");
+    put(inout receipt, in "},\"cas\":");
+    receipt.extend(in cas_report.as_slice());
+    receipt.push(OBJECT_END);
 
     if o.output.set {
         let pretty = pretty_sorted(in receipt.as_slice());
@@ -2050,6 +2065,11 @@ fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], 
         put(inout line, in "\n  interface: ");
         line.extend(in interface_id.as_slice());
         line.push(LINE_FEED);
+        if o.store.set {
+            put(inout line, in CAS_STORE_LINE);
+            line.extend(in o.store.text.as_slice());
+            line.push(LINE_FEED);
+        }
         if !print(in line.as_slice()) {
             return EXIT_PANIC;
         }
@@ -2059,7 +2079,74 @@ fn execute(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], 
 
 const SPACE: u8 = 32;
 
-fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto]] {
+// The ingestion into the local CAS (`--store`): both blobs, after every gate
+// has passed. `report` is the receipt's `cas` object.
+const STORE_DOMAIN_SOURCE: u8 = 1;
+const STORE_DOMAIN_INTERFACE: u8 = 2;
+const STORE_ID_BYTES: u64 = 34;
+const STORE_WORD_BYTES: u64 = 8;
+const STORE_NEWLY_STORED: u8 = 1;
+const STORE_DURABLE: bool = true;
+const CAS_STORE_LINE: Str = "  cas store: ";
+
+fn store_newly(in reply: Slice[u8]) -> bool {
+    let at = wrapping_add(STORE_ID_BYTES, STORE_WORD_BYTES);
+    match reply.try_get(at) {
+        Option::Some(flag) => flag == STORE_NEWLY_STORED,
+        Option::None => false,
+    }
+}
+
+fn cas_member(inout report: ChunkSeq[u8], in name: Str, in reply: Slice[u8]) {
+    let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_id(inout id, in reply[0..STORE_ID_BYTES]);
+    put(inout report, in ",\"");
+    put(inout report, in name);
+    put(inout report, in "_id\":");
+    json_text(inout report, in id.as_slice());
+    put(inout report, in ",\"");
+    put(inout report, in name);
+    put(inout report, in "_newly_stored\":");
+    json_bool(inout report, store_newly(in reply));
+}
+
+fn cas_ingest(
+    in store: Slice[u8],
+    in source: Slice[u8],
+    in interface: Slice[u8],
+    inout report: ChunkSeq[u8],
+    inout code: u64
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let opened = store_open(in store, STORE_DURABLE);
+    if !is_ok(in opened.as_slice()) {
+        let text = error_text_of(in opened.as_slice());
+        code = error_exit(in text.as_slice());
+        return false;
+    }
+    let root = opened[0..wrapping_sub(opened.len(), 1)];
+    let src = store_put_blob(in root, STORE_DURABLE, STORE_DOMAIN_SOURCE, in source);
+    if !is_ok(in src.as_slice()) {
+        let text = error_text_of(in src.as_slice());
+        code = error_exit(in text.as_slice());
+        return false;
+    }
+    let iface = store_put_blob(in root, STORE_DURABLE, STORE_DOMAIN_INTERFACE, in interface);
+    if !is_ok(in iface.as_slice()) {
+        let text = error_text_of(in iface.as_slice());
+        code = error_exit(in text.as_slice());
+        return false;
+    }
+    put(inout report, in "{\"store\":");
+    json_text(inout report, in store);
+    cas_member(inout report, in "source", in src.as_slice());
+    cas_member(inout report, in "interface", in iface.as_slice());
+    report.push(OBJECT_END);
+    true
+}
+
+fn run(
+    in args: Arguments
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     let mut o = new_options();
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match parse_options(in args, inout o, inout message) {
@@ -2078,7 +2165,8 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess],
     execute(in o)
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto]] {
+pub fn main()
+    -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     let args = arguments();
     run(in args)
 }
