@@ -156,7 +156,13 @@ const MIN_SAME_FUNCTIONS: usize = 136;
 /// opens the tuple's bound literals like a plain `let`, so their later uses
 /// settle their kinds; `tuple_join_open` (136 functions in the small
 /// libraries) covers it.
-const MIN_SAME_PORT_FUNCTIONS: usize = 18212;
+///
+/// Lowered to 16184 (#7302): crates/vesper-hybrid was deleted (#6955), and
+/// its four port libraries (`hybrid_layout`, `hybrid_parse`,
+/// `hybrid_check_layout`, `hybrid_ir_check`) left `ports::PORTS` with it, and
+/// with them the functions of their dependencies that no other port reads.
+/// The 49 libraries that remain lower 16184 functions as Rust does, 0 differ.
+const MIN_SAME_PORT_FUNCTIONS: usize = 16184;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
