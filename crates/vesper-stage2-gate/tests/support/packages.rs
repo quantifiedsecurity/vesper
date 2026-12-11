@@ -698,7 +698,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-publish",
-        "@vesper/tool-publish, `vesper-publish` in Vesper (#7073, part of #6647): the manifest, source and capability gates, the SemVer release gate and the publication receipt over @vesper/manifest-core, @vesper/tool-facts and @vesper/semver-core; built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; the solution, audit, proof, attestation and CAS gates are the next slices",
+        "@vesper/tool-publish, `vesper-publish` in Vesper (#7073, part of #6647): the manifest, source and capability gates, the SemVer release gate and the publication receipt over @vesper/manifest-core, @vesper/tool-facts and @vesper/semver-core; built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; the solution, audit, proof, attestation and CAS gates; shipped by //:shipped_tool_publish, which links the crypto library",
     ),
     (
         "vesper-tool-semver",
