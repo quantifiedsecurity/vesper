@@ -264,6 +264,143 @@ fn main() -> u64 {
     });
 }
 
+/// A field path through a sequence element (`xs[i].f = v`, `xs[i].f.push(t)`,
+/// `g(inout xs[i].f)`) is a view of that element (#7224): each form writes in
+/// place, the value operands that read the sequence run first, and an index
+/// past the end raises `IndexOutOfBounds`. The answer is the sum of the four
+/// calls: 123 + 125 + the handler's 4000 + 236.
+#[test]
+fn element_paths_run_like_the_evaluator() {
+    with_large_stack(|| {
+        let source = r#"
+pub struct Stats {
+    hits: u64,
+}
+pub struct W {
+    ticks: u64,
+    own: ChunkSeq[u64],
+    stats: Stats,
+}
+pub struct P {
+    ws: ChunkSeq[W],
+    base: u64,
+}
+fn bump(inout s: Stats, by: u64) {
+    s.hits = wrapping_add(s.hits, by);
+}
+fn drain(inout v: ChunkSeq[u64]) -> u64 {
+    let mut t: u64 = 0;
+    loop {
+        match v.pop() {
+            Option::Some(x) => t = wrapping_add(t, x),
+            Option::None => break,
+        }
+    }
+    t
+}
+fn work(inout p: P, i: u64) -> u64 eff [Fail[RuntimeError]] {
+    p.ws[i].ticks = wrapping_add(p.ws[i].ticks, 5);
+    p.ws[i].own.push(7);
+    p.ws[i].own.push(wrapping_add(p.ws[i].ticks, 1));
+    bump(inout p.ws[i].stats, 3);
+    p.ws[i].stats.hits = wrapping_add(p.ws[i].stats.hits, p.base);
+    let r = drain(inout p.ws[i].own);
+    wrapping_add(wrapping_add(r, p.ws[i].ticks), p.ws[i].stats.hits)
+}
+fn main() -> u64 {
+    let mut p = P { ws: ChunkSeq::new(), base: 100 };
+    let mut k: u64 = 0;
+    loop {
+        if k >= 3 { break; }
+        p.ws.push(W { ticks: k, own: ChunkSeq::new(), stats: Stats { hits: 0 } });
+        k = wrapping_add(k, 1);
+    }
+    let a = handle Fail[RuntimeError] in { work(inout p, 1) } with { return x => x, raise(e, k) => 1000 };
+    let b = handle Fail[RuntimeError] in { work(inout p, 2) } with { return x => x, raise(e, k) => 2000 };
+    let c = handle Fail[RuntimeError] in { work(inout p, 9) } with { return x => x, raise(e, k) => 4000 };
+    let d = handle Fail[RuntimeError] in { work(inout p, 1) } with { return x => x, raise(e, k) => 8000 };
+    wrapping_add(wrapping_add(a, b), wrapping_add(c, d))
+}
+"#;
+        check_answers("element-paths", &[source], &["4484"], &[]);
+    });
+}
+
+/// A value operand that mentions the viewed sequence runs before the view
+/// lends it, as in Rust's `element_paths`: `xs[0].ticks = add_first(inout xs)`
+/// on an empty `xs` adds the element first. 41 + (5 + 2).
+#[test]
+fn element_path_operands_that_mention_the_sequence_run_first() {
+    with_large_stack(|| {
+        let source = r#"
+pub struct W {
+    ticks: u64,
+}
+fn add_first(inout v: ChunkSeq[W]) -> u64 {
+    v.push(W { ticks: 0 });
+    41
+}
+fn put_one(inout v: ChunkSeq[W], t: u64) -> u64 {
+    v.push(W { ticks: t });
+    t
+}
+fn hoist(inout xs: ChunkSeq[W]) -> u64 eff [Fail[RuntimeError]] {
+    xs[0].ticks = add_first(inout xs);
+    xs[0].ticks
+}
+fn hoist_call(inout xs: ChunkSeq[W]) -> u64 eff [Fail[RuntimeError]] {
+    xs[1].ticks = wrapping_add(put_one(inout xs, 5), xs[0].ticks);
+    xs[1].ticks
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[W] = ChunkSeq::new();
+    let a = handle Fail[RuntimeError] in { hoist(inout xs) } with { return x => x, raise(e, k) => 1000 };
+    let mut ys: ChunkSeq[W] = ChunkSeq::new();
+    ys.push(W { ticks: 2 });
+    let b = handle Fail[RuntimeError] in { hoist_call(inout ys) } with { return x => x, raise(e, k) => 2000 };
+    wrapping_add(a, b)
+}
+"#;
+        check_answers("element-path-operands", &[source], &["48"], &[]);
+    });
+}
+
+/// Every index a call borrows through is evaluated before its other operands,
+/// as in Rust's `element_paths`: `ys[j]` names element 0 though `bump` then
+/// sets `j` to 1. The element writes are 9 and 10, so the answer is 10.
+#[test]
+fn element_path_indices_are_evaluated_before_the_operands() {
+    with_large_stack(|| {
+        let source = r#"
+pub struct W {
+    ticks: u64,
+}
+fn bump(inout j: u64) -> u64 {
+    j = 1;
+    9
+}
+fn set_both(inout a: W, inout b: W, v: u64) {
+    a.ticks = v;
+    b.ticks = wrapping_add(v, 1);
+}
+fn two(inout xs: ChunkSeq[W], inout ys: ChunkSeq[W], inout j: u64) -> u64 eff [Fail[RuntimeError]] {
+    set_both(inout xs[0], inout ys[j], bump(inout j));
+    wrapping_add(ys[0].ticks, wrapping_mul(ys[1].ticks, 100))
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[W] = ChunkSeq::new();
+    xs.push(W { ticks: 0 });
+    let mut ys: ChunkSeq[W] = ChunkSeq::new();
+    ys.push(W { ticks: 0 });
+    ys.push(W { ticks: 0 });
+    let mut j: u64 = 0;
+    handle Fail[RuntimeError] in { two(inout xs, inout ys, inout j) } with { return x => x, raise(e, k) => 5000 }
+}
+"#;
+        check_answers("element-path-indices", &[source], &["10"], &[]);
+    });
+}
+
 /// Narrow integers: wrapping, bit, rotate and checked arithmetic.
 const NARROW_PROGRAMS: &[&str] = &[
     r#"fn main() -> u64 {
