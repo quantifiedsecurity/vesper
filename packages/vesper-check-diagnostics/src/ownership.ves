@@ -55,7 +55,9 @@ const VTABLE_SEPARATOR: u8 = 36;
 const E_INT: u8 = 1;
 const E_BINARY: u8 = 12;
 const E_NAME: u8 = 5;
+const E_TUPLE: u8 = 6;
 const E_STRUCT: u8 = 7;
+const E_UNARY: u8 = 11;
 const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
@@ -121,7 +123,9 @@ copy struct Write {
     start: u64,
     end: u64,
     // A move of the place, not a write or an `inout` loan.
-    moved: bool
+    moved: bool,
+    // The binder start of the written binding, or NONE64 when unresolved.
+    site: u64
 }
 
 // A sequence place (a name or a field path) a `for` iterates, whose body
@@ -188,12 +192,36 @@ fn names_vtable_method(inout ck: Ck, name: u32, method: u32) -> bool {
 
 // The pass of parameter `i` of every method named `method`: Sink when one
 // takes it by value or none is known, Inout when one lends it `inout`.
-fn method_pass(inout ck: Ck, method: u32, i: u64) -> u8 {
+//
+// Over the methods whose receiver type is `receiver`, when some method of
+// that name has it (a same-named method of another type, such as
+// `Enc::op(inout self)` beside `Program::op(in self)`, is not the callee);
+// otherwise over every method of that name.
+fn method_pass_on(inout ck: Ck, method: u32, i: u64, receiver: u32) -> u8 {
+    let mut typed = false;
+    if receiver != NONE32 {
+        for f in 0..ck.fns.len() {
+            let sig = ck.fsig(wrapping_u32(f));
+            if names_method(inout ck, sig.name, method)
+                && sig.param_count != 0
+                && ck.param(widen_u64(sig.param_start)).ty == receiver
+            {
+                typed = true;
+            }
+        }
+    }
     let mut found = false;
     let mut pass = P_IN;
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if !names_method(inout ck, sig.name, method)
+        if typed {
+            if !names_method(inout ck, sig.name, method)
+                || sig.param_count == 0
+                || ck.param(widen_u64(sig.param_start)).ty != receiver
+            {
+                continue;
+            }
+        } else if !names_method(inout ck, sig.name, method)
             && !names_vtable_method(inout ck, sig.name, method)
         {
             continue;
@@ -247,7 +275,7 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
         return P_IN;
     }
     if callee.kind == E_FIELD {
-        return method_pass(inout ck, callee.y, wrapping_add(i, 1));
+        return method_pass_on(inout ck, callee.y, wrapping_add(i, 1), ex_type(in ck, callee.x));
     }
     if callee.kind == E_NAME {
         let mut f = fn_index(in ck, callee.x);
@@ -363,7 +391,7 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                 if c != NONE32 {
                     let ty = ex_type(in ck, at);
                     return shared_builtin_read(inout ck, ty, p.y, ck.ex(c))
-                        || method_pass(inout ck, p.y, 0) == P_IN;
+                        || method_pass_on(inout ck, p.y, 0, ty) == P_IN;
                 }
                 let field_ty = ex_type(in ck, parent);
                 if field_ty == NONE32 {
@@ -678,7 +706,7 @@ fn wide_read(in ck: Ck, method: u32) -> bool {
 // Builtin queries which take a shared receiver and return an independent
 // value. A non-copy element view and mutable element access keep their
 // conservative loan checks.
-fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
+pub fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
     if ty == NONE32 {
         return false;
     }
@@ -707,6 +735,16 @@ fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
     }
     // `seq::Wide` reads of a byte sequence or slice return an integer.
     if seq && ex.n == 1 && wide_read(in ck, method) {
+        return true;
+    }
+    // The searches of a byte sequence or slice return an independent position.
+    if seq
+        && ex.n != 0
+        && (is_method(in ck, method, "find_byte")
+            || is_method(in ck, method, "find_either")
+            || is_method(in ck, method, "find_not_in")
+            || is_method(in ck, method, "eq_ignore_ascii_case"))
+    {
         return true;
     }
     // `a.cmp(in b)` and `a.eq(in b)` of byte sequences or slices read both
@@ -910,19 +948,78 @@ fn disjoint_args(
 
 // Whether evaluating the expression `e` only reads `root`: every call on the
 // way to a mention passes it `in` (a place, or a nested expression with the
-// same property). Rust reserves the loan of an `inout` argument, so a later
-// argument that only reads the place does not conflict with it; a move, an
-// `inout` lend or a method receiver does, and answers false.
+// same property), a method call's receiver included. Rust reserves the loan
+// of an `inout` argument, so a later argument that only reads the place does
+// not conflict with it; a move, an `inout` lend or a `sink`/`inout` method
+// receiver does, and answers false.
 fn reads_only(inout ck: Ck, root: u32, e: u32) -> bool {
+    reads_only_in(inout ck, root, e, false)
+}
+
+// `reads_only`; `temporary`: the expression is an argument of a call whose
+// result keeps no view, so a view it makes dies within that call.
+// `check::is_scalar_type`: a value every backend passes as one word.
+fn scalar_value(inout ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Lit || node.kind == TyKind::Infer {
+        return true;
+    }
+    node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name)
+}
+
+fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
     let ex = ck.ex(e);
     if !names_inside(in ck, root, ex.start, ex.end) {
         return true;
+    }
+    if ex.kind == E_BINARY {
+        return reads_only_in(inout ck, root, ex.x, temporary)
+            && reads_only_in(inout ck, root, ex.z, temporary);
+    }
+    if ex.kind == E_STRUCT {
+        for k in 0..widen_u64(ex.n) {
+            if !reads_only_in(inout ck, root, ck.kid(wrapping_add(widen_u64(ex.a), k)), temporary) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ex.kind == E_FIELD {
+        // A scalar field read (Rust's two-phase exemption is `is_scalar_type`:
+        // a copy aggregate may stay borrowed by address), of a place or of an
+        // expression that only reads.
+        if !scalar_value(inout ck, ex_type(in ck, e)) {
+            return false;
+        }
+        let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        return field_chain(in ck, e, inout path) != NONE32
+            || reads_only_in(inout ck, root, ex.x, temporary);
     }
     if ex.kind != E_CALL {
         return false;
     }
     let callee = ck.ex(ex.x);
-    if callee.kind != E_NAME || names_inside(in ck, root, callee.start, callee.end) {
+    let copy_result = mode_at(inout ck, ex_type(in ck, e), ex.start) == TyMode::Copy;
+    let scalar = copy_result && !borrows_view(in ck, e);
+    if callee.kind == E_FIELD {
+        // A method call: its receiver is read when the method takes it `in`
+        // and its result keeps no view of it.
+        if receiver_pass(inout ck, e, ex, callee) != P_IN {
+            return false;
+        }
+        if !temporary && (borrows_view(in ck, e) || !copy_result) {
+            return false;
+        }
+        let mut receiver: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        if field_chain(in ck, callee.x, inout receiver) == NONE32
+            && !reads_only_in(inout ck, root, callee.x, true)
+        {
+            return false;
+        }
+    } else if callee.kind != E_NAME || names_inside(in ck, root, callee.start, callee.end) {
         return false;
     }
     for k in 0..widen_u64(ex.n) {
@@ -934,12 +1031,14 @@ fn reads_only(inout ck: Ck, root: u32, e: u32) -> bool {
         if !names_inside(in ck, root, a.start, a.end) {
             continue;
         }
-        if arg_pass(inout ck, ex, k, arg) != P_IN {
+        // A `copy` value passed `sink` is read, not moved.
+        let pass = arg_pass(inout ck, ex, k, arg);
+        if pass != P_IN && !(pass == P_SINK && scalar_value(inout ck, ex_type(in ck, arg.expr))) {
             return false;
         }
         let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
         if field_chain(in ck, arg.expr, inout chain) == NONE32
-            && !reads_only(inout ck, root, arg.expr)
+            && !reads_only_in(inout ck, root, arg.expr, scalar)
         {
             return false;
         }
@@ -975,10 +1074,14 @@ fn names_outside_views(
                 continue;
             }
             let inside = ck.ex(arg.expr);
+            // Rust exempts a scalar read only after the reserved `inout` loan
+            // (argument order), and not an `inout` argument itself.
             if name.start >= inside.start
                 && name.end <= inside.end
                 && (disjoint_args(inout ck, in proj, call, call_id, i, j)
-                    || reads_only(inout ck, root, arg.expr))
+                    || (j > i
+                        && arg_pass(inout ck, call, j, arg) != P_INOUT
+                        && reads_only(inout ck, root, arg.expr)))
             {
                 covered = true;
             }
@@ -1002,7 +1105,7 @@ fn receiver_pass(inout ck: Ck, e: u32, ex: Ex, callee: Ex) -> u8 {
     } else if answered_diagnostic(in ck, ex.start, ex.end) {
         P_IN
     } else {
-        method_pass(inout ck, callee.y, 0)
+        method_pass_on(inout ck, callee.y, 0, ex_type(in ck, callee.x))
     };
     let ty = ex_type(in ck, callee.x);
     if ck.shared_view_args.try_get(widen_u64(e)).unwrap_or(false)
@@ -1029,7 +1132,8 @@ fn borrows_view(in ck: Ck, e: u32) -> bool {
 // writes). Every mention is a field path read, an `in` method receiver or an
 // `in` argument, or reads a copy value; nothing assigns, lends `inout`, moves
 // or captures it, and the argument holds nothing but calls, names, fields,
-// integers and binary operators.
+// integers, struct literals, tuples, conditionals, blocks and unary and binary
+// operators.
 fn span_reads_only(inout ck: Ck, root: u32, lo: u64, hi: u64) -> bool {
     let count = ck.exs.len();
     let mut ok: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1067,7 +1171,15 @@ fn span_reads_only(inout ck: Ck, root: u32, lo: u64, hi: u64) -> bool {
                     return false;
                 }
             }
-        } else if x.kind != E_NAME && x.kind != E_INT && x.kind != E_BINARY {
+        } else if x.kind != E_NAME
+            && x.kind != E_INT
+            && x.kind != E_BINARY
+            && x.kind != E_STRUCT
+            && x.kind != E_TUPLE
+            && x.kind != E_UNARY
+            && x.kind != E_IF
+            && x.kind != E_BLOCK
+        {
             return false;
         }
     }
@@ -1141,7 +1253,9 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
         }
         place_id = arg.x;
         let root = place_root(in ck, receiver_id);
-        if bound_names(in ck, arg.z, root) || bound_names(in ck, arg.b, root) {
+        if bound_names(in ck, arg.z, root) && !reads_only(inout ck, root, arg.z)
+            || bound_names(in ck, arg.b, root) && !reads_only(inout ck, root, arg.b)
+        {
             return false;
         }
     }
@@ -1160,6 +1274,35 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
         return false;
     }
     ! paths_overlap(in receiver_path, in arg_path)
+}
+
+// Whether the argument `arg` (`arg_id`) of a method call on the field place
+// `receiver_id` is a method call whose `in` receiver is a field place disjoint
+// from it (`self.out.extend(in self.section.as_slice())`) and whose own
+// arguments do not name the binding.
+fn disjoint_method_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> bool {
+    if arg.kind != E_CALL {
+        return false;
+    }
+    let callee = ck.ex(arg.x);
+    if callee.kind != E_FIELD || receiver_pass(inout ck, arg_id, arg, callee) != P_IN {
+        return false;
+    }
+    let root = place_root(in ck, receiver_id);
+    if root == NONE32 {
+        return false;
+    }
+    for k in 0..widen_u64(arg.n) {
+        let inner = arg_at(in ck, wrapping_add(widen_u64(arg.a), k));
+        if widen_u64(inner.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(inner.expr);
+        if names_inside(in ck, root, x.start, x.end) {
+            return false;
+        }
+    }
+    disjoint_field_arg(inout ck, receiver_id, ck.ex(callee.x), callee.x)
 }
 
 fn call_conflicts(
@@ -1190,7 +1333,13 @@ fn call_conflicts(
         }
         if pass == P_INOUT {
             let root = place_root(in ck, callee.x);
-            writes.push(Write { root: root, start: ex.start, end: ex.end, moved: false });
+            writes.push(Write {
+                root: root,
+                start: ex.start,
+                end: ex.end,
+                moved: false,
+                site: root_site(in ck, callee.x)
+            });
             if root != NONE32 {
                 let receiver = ck.ex(callee.x);
                 for i in 0..widen_u64(ex.n) {
@@ -1200,6 +1349,9 @@ fn call_conflicts(
                         if names_inside(in ck, root, a.start, a.end)
                             && !sibling_field_query(inout ck, callee.x, a)
                             && !disjoint_field_arg(inout ck, callee.x, a, arg.expr)
+                            && !disjoint_method_arg(inout ck, callee.x, a, arg.expr)
+                            && !(arg_pass(inout ck, ex, i, arg) != P_INOUT
+                                && reads_only(inout ck, root, arg.expr))
                             && !(place_root(in ck, arg.expr) == NONE32
                                 && !borrows_view(in ck, arg.expr)
                                 && span_reads_only(inout ck, root, a.start, a.end))
@@ -1241,19 +1393,31 @@ fn call_conflicts(
             continue;
         }
         let mut root = place_root(in ck, arg.expr);
+        let mut site = root_site(in ck, arg.expr);
         if root == NONE32 && a.kind == E_CALL {
             let view = ck.ex(a.x);
             let ty = ex_type(in ck, view.x);
             if let Option::Some(_) = sequence_view_pass(in ck, a, view, ty) {
                 root = place_root(in ck, view.x);
+                site = root_site(in ck, view.x);
             }
         }
-        writes.push(Write { root: root, start: a.start, end: a.end, moved: false });
+        writes.push(Write { root: root, start: a.start, end: a.end, moved: false, site: site });
         if root == NONE32 {
             continue;
         }
-        // Another argument, or the receiver, naming the lent binding.
-        if !pair && names_outside_views(inout ck, in proj, root, lo, a.start, ex, e, i)
+        // Another argument, or the receiver, naming the lent binding; the
+        // receiver of a method that reads it `in` from a disjoint field place
+        // is not another loan.
+        let mut scan_lo = lo;
+        if callee.kind == E_FIELD
+            && lo == ex.start
+            && receiver_pass(inout ck, e, ex, callee) == P_IN
+            && disjoint_field_arg(inout ck, arg.expr, ck.ex(callee.x), callee.x)
+        {
+            scan_lo = ck.ex(callee.x).end;
+        }
+        if !pair && names_outside_views(inout ck, in proj, root, scan_lo, a.start, ex, e, i)
             || !pair && names_outside_views(inout ck, in proj, root, a.end, hi, ex, e, i)
         {
             return true;
@@ -2265,11 +2429,97 @@ fn move_conflicts(
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let site = root_site(in ck, e);
-    if !terminal && names_binding_overlapping(in ck, root, site, moved.end, end, moved, e) {
+    let reach = reach_end(inout ck, e, end);
+    if !terminal && names_binding_overlapping(in ck, root, site, moved.end, reach, moved, e) {
         return true;
     }
     let (scope, _) = function_at(in spans, moved.start);
     move_blocked(inout ck, e, root, terminal, scope)
+}
+
+// The end of the code a move `e` can still reach before its function returns,
+// no further than `end`: the move inside a `return`'s operand reaches only
+// that operand, and a move followed by a `return` in its innermost block
+// reaches only up to that `return`. A move inside a closure or a handler
+// keeps `end`.
+fn reach_end(inout ck: Ck, e: u32, end: u64) -> u64 {
+    let bound = reach_bound(inout ck, e, end);
+    if bound == end {
+        return end;
+    }
+    // A `break` or `continue` between the move and that bound can bypass it
+    // (the code after its loop is reachable from the move).
+    let moved = ck.ex(e);
+    for i in 0..ck.exs.len() {
+        let x = ck.ex(wrapping_u32(i));
+        if (x.kind == E_BREAK || x.kind == E_CONTINUE) && x.start >= moved.end && x.end <= bound {
+            return end;
+        }
+    }
+    bound
+}
+
+fn reach_bound(inout ck: Ck, e: u32, end: u64) -> u64 {
+    let moved = ck.ex(e);
+    let mut bound = end;
+    let mut block = NONE32;
+    let mut width = NONE64;
+    for i in 0..ck.exs.len() {
+        let x = ck.ex(wrapping_u32(i));
+        if x.start > moved.start || x.end < moved.end || wrapping_u32(i) == e {
+            continue;
+        }
+        if x.kind == E_CLOSURE || x.kind == E_HANDLE {
+            return end;
+        }
+        if x.kind == E_RETURN && x.end < bound {
+            bound = x.end;
+        }
+        let span = wrapping_sub(x.end, x.start);
+        if x.kind == E_BLOCK && span < width {
+            width = span;
+            block = wrapping_u32(i);
+        }
+    }
+    if block == NONE32 {
+        return bound;
+    }
+    let blk = ck.ex(block);
+    let count = widen_u64(blk.n);
+    let mut at = NONE64;
+    for j in 0..count {
+        let stmt = match ck.stmts.try_get(wrapping_add(widen_u64(blk.a), j)) {
+            Option::Some(x) => x,
+            Option::None => return bound,
+        };
+        let v = ck.ex(stmt.value);
+        if v.start <= moved.start && moved.end <= v.end {
+            at = j;
+        }
+    }
+    if at == NONE64 {
+        return bound;
+    }
+    for j in wrapping_add(at, 1)..count {
+        let stmt = match ck.stmts.try_get(wrapping_add(widen_u64(blk.a), j)) {
+            Option::Some(x) => x,
+            Option::None => return bound,
+        };
+        let v = ck.ex(stmt.value);
+        if v.kind == E_RETURN {
+            if v.end < bound {
+                bound = v.end;
+            }
+            return bound;
+        }
+    }
+    if blk.x != NONE32 {
+        let tail = ck.ex(blk.x);
+        if tail.kind == E_RETURN && tail.end < bound {
+            bound = tail.end;
+        }
+    }
+    bound
 }
 
 // The conflicts of a move other than a later access of the binding: an
@@ -2953,7 +3203,8 @@ pub fn maybe_ownership_error(
                     root: place_root(in ck, ex.x),
                     start: ex.start,
                     end: target.end,
-                    moved: false
+                    moved: false,
+                    site: root_site(in ck, ex.x)
                 });
             }
         } else if ex.kind == E_BINARY && ex.y >= B_EQ && ex.y <= B_GE {
@@ -3129,7 +3380,13 @@ pub fn maybe_ownership_error(
                 ex.start
             );
         if !matched && !proven {
-            writes.push(Write { root: root, start: ex.start, end: ex.end, moved: true });
+            writes.push(Write {
+                root: root,
+                start: ex.start,
+                end: ex.end,
+                moved: true,
+                site: root_site(in ck, e)
+            });
         }
     }
     // A bound view of a place keeps it from being written or moved while the
@@ -3207,7 +3464,10 @@ pub fn maybe_ownership_error(
         if wr.root == NONE32 {
             continue;
         }
-        if borrowed_param(inout ck, in user, in spans, wr.start, wr.root, false, false) {
+        // A local that shadows a parameter's name is no write of the parameter.
+        if (wr.site == NONE64 || is_param_site(in ck, wr.root, wr.site))
+            && borrowed_param(inout ck, in user, in spans, wr.start, wr.root, false, false)
+        {
             return OWNERSHIP_SHARED;
         }
         for k in 0..count {

@@ -120,7 +120,9 @@ use self::linear::{
     FINDING_VIEW_SOURCE, FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start,
     wrapping_intrinsic
 };
-use self::ownership::{MOVE_CAUSE_WIDTH, maybe_ownership_error, sorted_by_start};
+use self::ownership::{
+    MOVE_CAUSE_WIDTH, maybe_ownership_error, shared_builtin_read, sorted_by_start
+};
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
     INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
@@ -1666,11 +1668,31 @@ fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
     from == 0 || byte_at(in f, wrapping_sub(from, 1)) != COLON
 }
 
-// Whether parameter `i` of some method named `method` is `inout`.
-fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
+// Whether parameter `i` of some method named `method` is `inout`: of the
+// methods of the receiver's type when it has one of that name (another type's
+// `inout` method of the same name is not the callee), else of any.
+fn method_param_inout(inout ck: Ck, method: u32, i: u64, receiver: u32) -> bool {
+    let mut typed = false;
+    if receiver != NONE32 {
+        for f in 0..ck.fns.len() {
+            let sig = ck.fsig(wrapping_u32(f));
+            if names_method(inout ck, sig.name, method)
+                && sig.param_count != 0
+                && ck.param(widen_u64(sig.param_start)).ty == receiver
+            {
+                typed = true;
+            }
+        }
+    }
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if names_method(inout ck, sig.name, method) && param_inout(in ck, wrapping_u32(f), i) {
+        if !names_method(inout ck, sig.name, method) {
+            continue;
+        }
+        if typed && (sig.param_count == 0 || ck.param(widen_u64(sig.param_start)).ty != receiver) {
+            continue;
+        }
+        if param_inout(in ck, wrapping_u32(f), i) {
             return true;
         }
     }
@@ -1679,9 +1701,12 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
 
 // Whether the method `callee` of a sequence or slice receiver may lend it
 // `inout`: every builtin method but the known readers.
-fn seq_method_may_lend(in ck: Ck, callee: Ex) -> bool {
+fn seq_method_may_lend(inout ck: Ck, ex: Ex, callee: Ex) -> bool {
     let receiver = ex_type(in ck, callee.x);
     if receiver == NONE32 || !is_seq_or_slice(in ck, receiver) {
+        return false;
+    }
+    if shared_builtin_read(inout ck, receiver, callee.y, ex) {
         return false;
     }
     !(
@@ -1754,7 +1779,8 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     if method
         && !capability
         && possibly_frozen(in ck, in frozen, callee.x)
-        && (method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee))
+        && (method_param_inout(inout ck, callee.y, 0, ex_type(in ck, callee.x))
+            || seq_method_may_lend(inout ck, ex, callee))
     {
         return true;
     }
@@ -1767,7 +1793,12 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             return true;
         }
         if method {
-            if method_param_inout(inout ck, callee.y, wrapping_add(i, 1)) {
+            if method_param_inout(
+                inout ck,
+                callee.y,
+                wrapping_add(i, 1),
+                ex_type(in ck, callee.x)
+            ) {
                 return true;
             }
         } else if fn_ty != NONE32 {
