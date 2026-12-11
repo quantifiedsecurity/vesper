@@ -1172,14 +1172,17 @@ const REJECT_FIXTURES: &[&str] = &[
 ];
 
 /// Sources a clean front end used to accept: an effect operation called
-/// where the function's row (or no row at all) does not declare it, and
-/// arguments that need `inout` or `sink` markers.
+/// where the function's row (or no row at all) does not declare it,
+/// arguments that need `inout` or `sink` markers, and a trait impl whose
+/// parameter mode differs from the trait's (E0603) in a module with constants.
 const WHOLE_PROGRAM_SOURCES: &[&str] = &[
     "effect Log {\n    fn note(v: i64) -> i64;\n}\nfn g(x: i64) -> i64 { Log::note(x) }\nfn main() -> i64 { 0 }\n",
     "linear effect Log {\n    fn note(v: i64) -> i64;\n}\nfn g(x: i64) -> i64 eff [] { Log::note(x) }\nfn main() -> i64 { g(1) }\n",
     "linear effect Log {\n    fn note(v: i64) -> i64;\n}\nstruct S { k: i64 }\ntrait Cb { fn call(in self, x: i64) -> i64 eff [Log]; }\nimpl Cb for S {\n    fn call(in self, x: i64) -> i64 eff [] { Log::note(x) }\n}\nfn main() -> i64 { 0 }\n",
     "fn bump(inout n: u64) { n = n + 1; }\nfn main() -> u64 { let mut x: u64 = 1; bump(x); x }\n",
     "affine struct P { a: u64 }\nfn take(sink p: P) -> u64 { p.a }\nfn main() -> u64 { let p = P { a: 1 }; take(p) }\n",
+    "struct C { n: i64 }\ntrait Next { fn next(inout self) -> i64; }\nimpl Next for C { fn next(in self) -> i64 { self.n } }\nconst LIMIT: u64 = 7;\nfn main() -> i64 { 0 }\n",
+    "struct C { n: i64 }\ntrait Next { fn next(inout self) -> i64; }\nimpl Next for C { fn next(in self) -> i64 { self.n } }\nstruct Shared { x: u64 }\nconst Shared: u64 = 1;\nfn main() -> i64 { 0 }\n",
 ];
 
 #[test]
