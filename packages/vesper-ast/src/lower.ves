@@ -21,8 +21,8 @@
 
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::names::{
-    ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION,
-    OR_PATTERN, PATTERN_REST, STRUCT_BASE
+    ARRAY_EXPANSION_LIMIT, ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD,
+    HANDLER_SELECTION, OR_PATTERN, PATTERN_REST, STRUCT_BASE
 };
 use @vesper/check-data::types::{TyPass};
 use self::{
@@ -6492,6 +6492,52 @@ pub fn lower_source(in source: Str) -> L {
 }
 
 test {
+    // The array types still written as an unexpanded `$array_length[T, N]`.
+    fn unexpanded_arrays(in l: L) -> u64 {
+        let marker = match l.ast.names.lookup(in ARRAY_LENGTH_MARKER) {
+            Option::Some(found) => found.id(),
+            Option::None => return 0,
+        };
+        let mut count: u64 = 0;
+        for id in 0..l.ast.types.len() {
+            let node = type_at(in l.ast, n32(id));
+            if node.kind == TYPE_NAMED && node.a == marker {
+                count = wrapping_add(count, 1);
+            }
+        }
+        count
+    }
+
+    fn test_a_constant_length_expands_to_its_tuple() -> bool {
+        let lowered = lower_source(in "const WIDTH: u64 = 2; fn f(in xs: [u8; WIDTH]) {}");
+        unexpanded_arrays(in lowered) == 0
+    }
+
+    fn test_a_nested_constant_length_expands_both_arrays() -> bool {
+        let lowered = lower_source(in "const ROWS: u64 = 2; fn f(in g: [[u8; ROWS]; 3]) {}");
+        unexpanded_arrays(in lowered) == 0
+    }
+
+    fn test_a_missing_constant_length_stays_unexpanded() -> bool {
+        let lowered = lower_source(in "fn f(in xs: [u8; MISSING]) {}");
+        unexpanded_arrays(in lowered) == 1
+    }
+
+    fn test_a_boolean_constant_length_stays_unexpanded() -> bool {
+        let lowered = lower_source(in "const BAD: bool = true; fn f(in xs: [u8; BAD]) {}");
+        unexpanded_arrays(in lowered) == 1
+    }
+
+    fn test_a_negative_constant_length_stays_unexpanded() -> bool {
+        let lowered = lower_source(in "const BAD: i64 = -1; fn f(in xs: [u8; BAD]) {}");
+        unexpanded_arrays(in lowered) == 1
+    }
+
+    fn test_a_constant_length_over_the_limit_stays_unexpanded() -> bool {
+        let lowered = lower_source(in "const LONG: u64 = 70000; fn f(in xs: [u8; LONG]) {}");
+        unexpanded_arrays(in lowered) == 1
+    }
+
     fn test_standalone_generator_lowers_constructor_and_next() -> bool {
         let source = "pub gen fn items(first: i64) -> i64 { let mut value: i64 = first; yield value; value = 22; yield value; }";
         let lowered = lower_source(in source);
@@ -6900,6 +6946,7 @@ fn run(inout l: L) {
         // definition scopes. Standalone AST consumers use the legacy calls.
         if l.constant_lowering == ConstantLowering::Standalone {
             lower_const_uses(inout l);
+            expand_constant_array_types(inout l);
         }
         if l.aliases.len() != 0 && (l.p.d.code.len() == 0 || l.p.alias_reported) {
             expand_effect_aliases(inout l);
@@ -7153,4 +7200,67 @@ fn surface_macro_call(inout l: L, start: u64) -> u32 {
     let end = l.last;
     let values = list_from(inout l, m);
     mk(inout l, 3, start, end, values, none(), none())
+}
+
+// The unexpanded array types (`unexpanded_array`) of a standalone module whose
+// length is a constant the module declares (or a literal beside one): each
+// becomes the tuple of its element, as the package renamer
+// (`resolve_array_type` of @vesper/check-names-packages) writes it. A length
+// that is not a plain unsigned integer constant, or an array over the
+// element or expansion limit, stays a marker; those carry E0221 there.
+fn expand_constant_array_types(inout l: L) {
+    let marker = match l.ast.names.lookup(in ARRAY_LENGTH_MARKER) {
+        Option::Some(found) => found.id(),
+        Option::None => return,
+    };
+    let mut lit_of = ChunkSeq::new[u32]();
+    lit_of.resize(l.ast.names.len(), none());
+    for i in 0..l.ast.constants.len() {
+        let declaration = constant_at(in l, i);
+        lit_of.try_set(w(declaration.name), declaration.literal);
+    }
+    let mut remaining = ARRAY_EXPANSION_LIMIT;
+    // A type's operands have smaller ids, so a nested array is expanded
+    // before the array that holds it.
+    for id in 0..l.ast.types.len() {
+        let node = type_at(in l.ast, n32(id));
+        if node.kind != TYPE_NAMED || node.a != marker || list_len(in l.ast, node.b) != 2 {
+            continue;
+        }
+        let element = list_at(in l.ast, node.b, 0);
+        if has_symbolic_array(in l.ast, element, marker) {
+            continue;
+        }
+        let length_ref = type_at(in l.ast, list_at(in l.ast, node.b, 1));
+        let literal = if length_ref.kind == TYPE_INT_LITERAL {
+            length_ref.a
+        } else if length_ref.kind == TYPE_NAMED && list_len(in l.ast, length_ref.b) == 0 {
+            match lit_of.try_get(w(length_ref.a)) {
+                Option::Some(found) => found,
+                Option::None => none(),
+            }
+        } else {
+            none()
+        };
+        if literal == none() {
+            continue;
+        }
+        let value = lit_at(in l.ast, literal);
+        if value.kind != LIT_INT || value.neg || value.hi != 0 || value.bits == 0 {
+            continue;
+        }
+        let length = value.bits;
+        let elements = saturating_mul_u64(type_leaves(in l.ast, element), length);
+        if length > max_array_length() || elements > max_array_length() || length > remaining {
+            continue;
+        }
+        remaining = wrapping_sub(remaining, length);
+        let first = n32(l.ast.pool.len());
+        for _ in 0..length {
+            l.ast.pool.push(element);
+        }
+        let list = l.ast.lists.alloc(ListRef { first: first, len: n32(length) }).raw();
+        let expanded = TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 };
+        l.ast.types.set(idx_from_raw[TypeNode](n32(id)), expanded);
+    }
 }
