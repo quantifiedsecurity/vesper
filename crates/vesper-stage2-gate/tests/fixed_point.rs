@@ -70,7 +70,7 @@ fn stage2_self_compilation_fixed_point() {
                     precompile_stage2_wasmtime_cli(cli, &last_path, &cwasm);
                 }
                 let out = dir.join(name);
-                run_stage2_wasmtime_cli(
+                run_stage2_wasmtime_cli_with_heap(
                     cli,
                     &artifact,
                     precompiled,
@@ -78,6 +78,7 @@ fn stage2_self_compilation_fixed_point() {
                     &dir,
                     STAGE2_PACKAGE,
                     &out,
+                    Some(WIDE_HEAP_PAGES),
                 );
                 let got = std::fs::read(&out).expect("read the CLI's stage 3");
                 assert!(

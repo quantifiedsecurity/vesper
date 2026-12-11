@@ -312,6 +312,33 @@ pub fn run_stage2_wasmtime_cli(
     pkg_dir: &str,
     out_wasm: &Path,
 ) {
+    run_stage2_wasmtime_cli_with_heap(
+        cli,
+        stage2_artifact,
+        allow_precompiled,
+        workspace_dir,
+        out_dir,
+        pkg_dir,
+        out_wasm,
+        None,
+    );
+}
+
+/// [`run_stage2_wasmtime_cli`], giving the built program a heap of
+/// `heap_pages` Wasm pages (`VESPER_STAGE2_HEAP_PAGES`). A compiler's heap is
+/// fixed when it is built, so the CLI fixed point builds Stage 2 with the
+/// [`WIDE_HEAP_PAGES`] that [`Compiler::next`] gives each stage of the chain.
+#[allow(clippy::too_many_arguments)]
+pub fn run_stage2_wasmtime_cli_with_heap(
+    cli: &Path,
+    stage2_artifact: &Path,
+    allow_precompiled: bool,
+    workspace_dir: &Path,
+    out_dir: &Path,
+    pkg_dir: &str,
+    out_wasm: &Path,
+    heap_pages: Option<&str>,
+) {
     let ver = std::process::Command::new(cli)
         .arg("--version")
         .output()
@@ -350,6 +377,12 @@ pub fn run_stage2_wasmtime_cli(
         .arg("--dir")
         .arg(format!("{}::/out", out_dir.display()))
         .args(["--env", "VESPER_STAGE2_SYMS=1"])
+        .args(
+            heap_pages
+                .map(|pages| ["--env".to_string(), format!("{HEAP_PAGES_ENV}={pages}")])
+                .into_iter()
+                .flatten(),
+        )
         .args(["--argv0", "stage2"])
         .arg(stage2_artifact)
         .args([pkg_dir, &format!("/out/{out_name}"), "main"])
