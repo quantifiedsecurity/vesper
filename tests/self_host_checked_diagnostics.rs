@@ -8829,9 +8829,15 @@ fn lent_loops_beside_later_rewrites_match_rust() {
 
 /// Wrong answers of the Rust-free `check` on tests/reject fixtures (#7212):
 /// the text of E0210 for a `for` over a sequence, an array or a slice (the
-/// rewritten `let`'s, but the range form keeps the `for`'s). The bool is
-/// whether the answer must be Rust's rows exactly.
+/// rewritten `let`'s, but the range form keeps the `for`'s), and a generator
+/// that takes a borrowed non-copy parameter (E0320, E0305), which Stage 2
+/// would inline at its calls but must not accept. The bool is whether the
+/// answer must be Rust's rows exactly.
 const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
+    (
+        "gen fn lengths(in items: ChunkSeq[u64]) -> u64 { yield items.len(); } fn main() -> u64 { 0 }",
+        false,
+    ),
     (
         "fn f() -> u64 { let mut q: ChunkSeq[Option[u64]] = ChunkSeq::new(); q.push(Option::None); for Option::Some(x) in q {} 0 } fn main() -> u64 { 0 }",
         true,
