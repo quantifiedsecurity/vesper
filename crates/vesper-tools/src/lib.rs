@@ -18,21 +18,15 @@
 //! moved `highlight` and `shot`, so vesper-highlight (with its rasterizer)
 //! left too.
 //!
-//! The tools that are Vesper packages (`audit`, `cas`, `grammar`, `highlight`,
-//! `json`, `replay`, `resolve`, `sbom`, `semver`, `simd`, `tee` and `traceparent`, #6647) have no Rust
-//! binary any more: `tests/vesper_tools.rs` checks each package against the
+//! The tools that are Vesper packages (`attest`, `audit`, `cas`, `grammar`,
+//! `highlight`, `json`, `publish`, `replay`, `resolve`, `sbom`, `semver`, `simd`, `tee`,
+//! `top` and `traceparent`, #6647) have no Rust binary any more: `tests/vesper_tools.rs` checks each package against the
 //! recorded answers of its Rust twin (`goldens/`).
-pub mod atomic_file;
-pub mod attest;
 pub mod bench;
 pub mod compiler;
 pub mod fuzz;
 pub mod migrate;
 pub mod native_kernel;
-pub mod proof_gate;
-pub mod publish;
-pub mod sbom;
-pub mod top;
 
 use std::process;
 
@@ -72,17 +66,11 @@ mod compiler_free {
     /// Every source file of this crate, with whether it may still link the
     /// compiler library.
     const SOURCES: &[(&str, &str, bool)] = &[
-        ("atomic_file.rs", include_str!("atomic_file.rs"), false),
-        ("attest.rs", include_str!("attest.rs"), false),
         ("bench.rs", include_str!("bench.rs"), false),
         ("compiler.rs", include_str!("compiler.rs"), false),
         ("fuzz.rs", include_str!("fuzz.rs"), false),
         ("migrate.rs", include_str!("migrate.rs"), false),
         ("native_kernel.rs", include_str!("native_kernel.rs"), false),
-        ("proof_gate.rs", include_str!("proof_gate.rs"), false),
-        ("publish.rs", include_str!("publish.rs"), false),
-        ("sbom.rs", include_str!("sbom.rs"), false),
-        ("top.rs", include_str!("top.rs"), false),
     ];
 
     /// Whether `source` names the compiler library: `vesper::` not preceded
