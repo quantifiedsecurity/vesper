@@ -525,7 +525,7 @@ const EXE_FACTS_SUFFIX: &str = ".facts";
 const EXE_INSTANCE_CURSOR_SUFFIX: &str = ".instance-cursor";
 const EXE_INSTANCE_BATCH_SUFFIX: &str = ".instance-batch";
 const EXE_INSTANCES_SUFFIX: &str = ".instances";
-const INSTANCE_BATCH_HEADER_WORDS: usize = 5;
+const INSTANCE_BATCH_HEADER_WORDS: usize = 6;
 const INSTANCE_BATCH_ROW_WORDS: u64 = 4;
 const INSTANCE_WORD_BYTES: usize = size_of::<u64>();
 
@@ -812,7 +812,7 @@ fn run_exe_instance_batches(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
         {
             *field = u64::from_le_bytes(*word);
         }
-        let [total, start, next, plan_words, view_words] = fields;
+        let [total, start, next, plan_words, view_words, nested_words] = fields;
         if start != first
             || next < start
             || next > total
@@ -825,6 +825,7 @@ fn run_exe_instance_batches(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
             .checked_mul(INSTANCE_BATCH_ROW_WORDS)
             .and_then(|words| words.checked_add(plan_words))
             .and_then(|words| words.checked_add(view_words))
+            .and_then(|words| words.checked_add(nested_words))
             .and_then(|words| words.checked_mul(INSTANCE_WORD_BYTES as u64))
             .ok_or_else(invalid)?;
         let len = source
