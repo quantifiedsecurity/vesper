@@ -18,8 +18,8 @@
 //! moved `highlight` and `shot`, so vesper-highlight (with its rasterizer)
 //! left too.
 //!
-//! The tools that are Vesper packages (`audit`, `cas`, `grammar`, `json`, `replay`,
-//! `resolve`, `sbom`, `semver`, `simd`, `tee` and `traceparent`, #6647) have no Rust
+//! The tools that are Vesper packages (`audit`, `cas`, `grammar`, `highlight`,
+//! `json`, `replay`, `resolve`, `sbom`, `semver`, `simd`, `tee` and `traceparent`, #6647) have no Rust
 //! binary any more: `tests/vesper_tools.rs` checks each package against the
 //! recorded answers of its Rust twin (`goldens/`).
 pub mod atomic_file;
