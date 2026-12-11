@@ -1,0 +1,104 @@
+use @vesper-test/aura-winui-probe::application::{
+    activation_factory, new_application, new_message_host
+};
+use @vesper-test/aura-winui-probe::constants::{
+    APPLICATION_CALLBACK_IID_HIGH, APPLICATION_CALLBACK_IID_LOW, APPLICATION_CLASS,
+    APPLICATION_CREATION_FAILED, APPLICATION_EXIT_FAILED, APPLICATION_EXIT_OFFSET,
+    APPLICATION_START_FAILED, APPLICATION_START_OFFSET, APPLICATION_STATICS_IID_HIGH,
+    APPLICATION_STATICS_IID_LOW, DELEGATE_PENDING_OFFSET, DELEGATE_SUBSCRIPTION_OFFSET, NULL,
+    PROBE_TIMER_DELAY_MS
+};
+use @vesper-test/aura-winui-probe::delegates::{delegate_release, new_delegate};
+use @vesper-test/aura-winui-probe::interop::{
+    call_action, call_pointer, read_pointer, release_if_present, write_word
+};
+use self::demo::{run_demo};
+
+fn report(delegate: u64, status: i64) eff [Ffi[AuraPackageGraph]] {
+    write_word(wrapping_add(delegate, DELEGATE_PENDING_OFFSET), wrapping_u64(status));
+}
+
+fn run_after_start(
+    host: u64,
+    _message: u32,
+    delegate: u64,
+    _time: u32
+) eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let _ = AuraPackageGraph::KillTimer(host, delegate);
+    let _ = AuraPackageGraph::DestroyWindow(host);
+    let app = read_pointer(wrapping_add(delegate, DELEGATE_SUBSCRIPTION_OFFSET));
+    let status = run_demo();
+    let exited = call_action(app, APPLICATION_EXIT_OFFSET);
+    release_if_present(app);
+    report(
+        delegate,
+        if status == 0 && !exited {
+            APPLICATION_EXIT_FAILED
+        } else {
+            status
+        }
+    );
+    if !exited {
+        AuraPackageGraph::PostQuitMessage(0);
+    }
+}
+
+fn initialized(
+    delegate: u64,
+    _args: u64
+) -> i32 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let app = new_application();
+    if app == NULL {
+        report(delegate, APPLICATION_CREATION_FAILED);
+        AuraPackageGraph::PostQuitMessage(0);
+        return 0;
+    }
+    let host = new_message_host();
+    if host != NULL {
+        write_word(wrapping_add(delegate, DELEGATE_SUBSCRIPTION_OFFSET), app);
+        // Open the window after WinUI returns from its initialization callback.
+        if AuraPackageGraph::SetTimer(host, delegate, PROBE_TIMER_DELAY_MS, run_after_start)
+            != NULL
+        {
+            return 0;
+        }
+        let _ = AuraPackageGraph::DestroyWindow(host);
+    }
+    let _ = call_action(app, APPLICATION_EXIT_OFFSET);
+    release_if_present(app);
+    AuraPackageGraph::PostQuitMessage(0);
+    0
+}
+
+pub fn start_demo() -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let factory = activation_factory(
+        in APPLICATION_CLASS,
+        APPLICATION_STATICS_IID_LOW,
+        APPLICATION_STATICS_IID_HIGH
+    );
+    if factory == NULL {
+        return APPLICATION_START_FAILED;
+    }
+    let callback = AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInitialization(
+        initialized
+    ));
+    let iid = InterfaceId {
+        first: APPLICATION_CALLBACK_IID_LOW,
+        second: APPLICATION_CALLBACK_IID_HIGH
+    };
+    let delegate = new_delegate(NULL, iid, callback);
+    if delegate == NULL {
+        release_if_present(factory);
+        return APPLICATION_START_FAILED;
+    }
+    report(delegate, APPLICATION_START_FAILED);
+    let started = call_pointer(factory, APPLICATION_START_OFFSET, delegate);
+    let status = wrapping_i64(read_pointer(wrapping_add(delegate, DELEGATE_PENDING_OFFSET)));
+    let _ = delegate_release(delegate);
+    release_if_present(factory);
+    if started {
+        status
+    } else {
+        APPLICATION_START_FAILED
+    }
+}

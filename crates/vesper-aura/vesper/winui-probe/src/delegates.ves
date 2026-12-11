@@ -1,0 +1,95 @@
+use self::constants::{
+    DEFAULT_OPTIONS, DELEGATE_IID_HIGH_OFFSET, DELEGATE_IID_LOW_OFFSET,
+    DELEGATE_OWNER_THREAD_OFFSET, DELEGATE_PENDING_OFFSET, DELEGATE_REFS_OFFSET,
+    DELEGATE_SUBSCRIPTION_OFFSET, DELEGATE_VTABLE_OFFSET, E_NOINTERFACE, E_POINTER,
+    EVENT_DELEGATE_SIZE, HEAP_ZERO_MEMORY, IUNKNOWN_IID_HIGH, NULL, RPC_WRONG_THREAD, WORD_BYTES
+};
+use self::interop::{query_interface, read_pointer, write_word};
+
+pub fn delegate_add_ref(object: u64) -> u32 eff [Ffi[AuraPackageGraph]] {
+    let address = wrapping_add(object, DELEGATE_REFS_OFFSET);
+    let refs = wrapping_add(read_pointer(address), 1);
+    write_word(address, refs);
+    wrapping_u32(refs)
+}
+
+pub fn delegate_release(object: u64) -> u32 eff [Ffi[AuraPackageGraph]] {
+    let address = wrapping_add(object, DELEGATE_REFS_OFFSET);
+    let refs = wrapping_sub(read_pointer(address), 1);
+    if refs == 0 {
+        let _ = AuraPackageGraph::HeapFree(
+            AuraPackageGraph::GetProcessHeap(),
+            DEFAULT_OPTIONS,
+            object
+        );
+    } else {
+        write_word(address, refs);
+    }
+    wrapping_u32(refs)
+}
+
+fn delegate_query(object: u64, iid: u64, output: u64) -> i32 eff [Ffi[AuraPackageGraph]] {
+    if output == NULL || iid == NULL {
+        return E_POINTER;
+    }
+    let first = read_pointer(iid);
+    let second = read_pointer(wrapping_add(iid, WORD_BYTES));
+    if (first == 0 && second == IUNKNOWN_IID_HIGH)
+        || (first == read_pointer(wrapping_add(object, DELEGATE_IID_LOW_OFFSET))
+            && second == read_pointer(wrapping_add(object, DELEGATE_IID_HIGH_OFFSET)))
+    {
+        let _ = delegate_add_ref(object);
+        write_word(output, object);
+        0
+    } else {
+        write_word(output, NULL);
+        E_NOINTERFACE
+    }
+}
+
+pub fn delegate_invoke(object: u64, _sender: u64, _args: u64) -> i32 eff [Ffi[AuraPackageGraph]] {
+    let owner = read_pointer(wrapping_add(object, DELEGATE_OWNER_THREAD_OFFSET));
+    if owner != widen_u64(AuraPackageGraph::GetCurrentThreadId()) {
+        return RPC_WRONG_THREAD;
+    }
+    let subscription = read_pointer(wrapping_add(object, DELEGATE_SUBSCRIPTION_OFFSET));
+    write_word(wrapping_add(object, DELEGATE_PENDING_OFFSET), subscription);
+    0
+}
+
+pub fn new_event_delegate(subscription: u64, iid: InterfaceId) -> u64 eff [Ffi[AuraPackageGraph]] {
+    let invoke = AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInvoke(delegate_invoke));
+    new_delegate(subscription, iid, invoke)
+}
+
+pub fn new_delegate(
+    subscription: u64,
+    iid: InterfaceId,
+    invoke: u64
+) -> u64 eff [Ffi[AuraPackageGraph]] {
+    let memory = AuraPackageGraph::HeapAlloc(
+        AuraPackageGraph::GetProcessHeap(),
+        HEAP_ZERO_MEMORY,
+        EVENT_DELEGATE_SIZE
+    );
+    if memory == NULL {
+        return NULL;
+    }
+    let layout = DelegateLayout {
+        vtable: wrapping_add(memory, DELEGATE_VTABLE_OFFSET),
+        refs: 1,
+        pending: 0,
+        subscription,
+        query_interface: AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeQuery(
+            delegate_query
+        )),
+        add_ref: AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeRef(delegate_add_ref)),
+        release: AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeRef(delegate_release)),
+        invoke,
+        event_iid_low: iid.first,
+        event_iid_high: iid.second,
+        owner_thread: widen_u64(AuraPackageGraph::GetCurrentThreadId())
+    };
+    AuraPackageGraph::CopyDelegate(memory, in layout, EVENT_DELEGATE_SIZE);
+    memory
+}

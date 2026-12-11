@@ -1,0 +1,281 @@
+use self::constants::{
+    ABI_I32_BYTES, APPLICATION_CLASS, APPLICATION_CREATE_OFFSET, APPLICATION_FACTORY_IID_HIGH,
+    APPLICATION_FACTORY_IID_LOW, CALLCONV_STDCALL, DEFAULT_OPTIONS, DELEGATE_REFS_OFFSET, E_FAIL,
+    E_NOINTERFACE, HWND_MESSAGE_ONLY, E_POINTER, HEAP_ZERO_MEMORY, HRESULT_FAILURE,
+    IINSPECTABLE_IID_HIGH, IINSPECTABLE_IID_LOW, INSPECTABLE_GET_IIDS_OFFSET, IUNKNOWN_IID_HIGH,
+    NULL, VARIANT_BYTES, VARIANT_I4, VARIANT_UI8, WORD_BYTES, XAML_METADATA_PROVIDER_IID_HIGH,
+    XAML_METADATA_PROVIDER_IID_LOW, XAML_OUTER_INNER, XAML_OUTER_PROVIDER, XAML_OUTER_SIZE,
+    XAML_OUTER_VTABLE, XAML_TYPE_BY_NAME_OFFSET, XAML_TYPE_BY_TYPENAME_OFFSET,
+    XAML_XMLNS_DEFINITIONS_OFFSET
+};
+use self::delegates::{delegate_add_ref};
+use self::interop::{
+    activate, ascii_wide, call_two_words, class_string, query_interface, read_pointer,
+    release_if_present, store_argument, write_word
+};
+
+pub fn activation_factory(in name: Str, first: u64, second: u64) -> u64 eff [Ffi[AuraWinRt]] {
+    let class_name = match class_string(in name, wrapping_u32(name.as_bytes().len())) {
+        Option::Some(value) => value,
+        Option::None => return NULL,
+    };
+    let iid = ActivationFactoryId { first, second };
+    let mut factory = NULL;
+    let status = AuraWinRt::RoGetActivationFactory(class_name, in iid, inout factory);
+    let _ = AuraWinRt::WindowsDeleteString(class_name);
+    if status >= 0 { factory } else { NULL }
+}
+
+pub fn create_composable(
+    factory: u64,
+    offset: u64,
+    outer: u64
+) -> u64 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if factory == NULL {
+        return NULL;
+    }
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let args_bytes = wrapping_mul(3, VARIANT_BYTES);
+    let base = AuraPackageGraph::HeapAlloc(
+        heap,
+        HEAP_ZERO_MEMORY,
+        wrapping_add(args_bytes, wrapping_mul(2, WORD_BYTES))
+    );
+    if base == NULL {
+        release_if_present(factory);
+        return NULL;
+    }
+    let second = wrapping_add(base, VARIANT_BYTES);
+    let third = wrapping_add(second, VARIANT_BYTES);
+    let inner = wrapping_add(base, args_bytes);
+    let output = wrapping_add(inner, WORD_BYTES);
+    store_argument(base, outer);
+    store_argument(second, inner);
+    store_argument(third, output);
+    let types = ThreeArgumentTypes { first: VARIANT_UI8, second: VARIANT_UI8, third: VARIANT_UI8 };
+    let addresses = ThreeArgumentAddresses { first: base, second, third };
+    let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
+    let call = AuraCom::CallWithThreePointers(
+        factory,
+        offset,
+        CALLCONV_STDCALL,
+        VARIANT_I4,
+        3,
+        in types,
+        in addresses,
+        inout result
+    );
+    let app = if call >= 0 && (result.value & HRESULT_FAILURE) == 0 {
+        read_pointer(output)
+    } else {
+        NULL
+    };
+    let nondelegating = read_pointer(inner);
+    if outer != NULL && app != NULL {
+        write_word(wrapping_add(outer, XAML_OUTER_INNER), nondelegating);
+    } else {
+        release_if_present(nondelegating);
+    }
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, base);
+    release_if_present(factory);
+    app
+}
+
+pub fn xaml_outer_release(object: u64) -> u32 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let address = wrapping_add(object, DELEGATE_REFS_OFFSET);
+    let count = read_pointer(address);
+    let next = wrapping_sub(count, 1);
+    write_word(address, next);
+    if next == 0 {
+        release_if_present(read_pointer(wrapping_add(object, XAML_OUTER_INNER)));
+        release_if_present(read_pointer(wrapping_add(object, XAML_OUTER_PROVIDER)));
+        let _ = AuraPackageGraph::HeapFree(
+            AuraPackageGraph::GetProcessHeap(),
+            DEFAULT_OPTIONS,
+            object
+        );
+    }
+    wrapping_u32(next)
+}
+
+fn xaml_outer_query(
+    object: u64,
+    iid: u64,
+    output: u64
+) -> i32 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if output == NULL || iid == NULL {
+        return E_POINTER;
+    }
+    let first = read_pointer(iid);
+    let second = read_pointer(wrapping_add(iid, WORD_BYTES));
+    if (first == 0 && second == IUNKNOWN_IID_HIGH)
+        || (first == IINSPECTABLE_IID_LOW && second == IINSPECTABLE_IID_HIGH)
+        || (first == XAML_METADATA_PROVIDER_IID_LOW && second == XAML_METADATA_PROVIDER_IID_HIGH)
+    {
+        let _ = delegate_add_ref(object);
+        write_word(output, object);
+        return 0;
+    }
+    let inner = read_pointer(wrapping_add(object, XAML_OUTER_INNER));
+    let result = if inner == NULL {
+        NULL
+    } else {
+        query_interface(inner, InterfaceId { first, second })
+    };
+    write_word(output, result);
+    if result == NULL { E_NOINTERFACE } else { 0 }
+}
+
+fn xaml_outer_get_iids(
+    object: u64,
+    count: u64,
+    output: u64
+) -> i32 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if count == NULL || output == NULL {
+        return E_POINTER;
+    }
+    xaml_outer_forward(object, INSPECTABLE_GET_IIDS_OFFSET, count, output)
+}
+
+fn xaml_outer_class_name(_object: u64, output: u64) -> i32 eff [Ffi[AuraPackageGraph]] {
+    if output == NULL {
+        return E_POINTER;
+    }
+    write_word(output, NULL);
+    0
+}
+
+fn xaml_outer_trust(_object: u64, output: u64) -> i32 eff [Ffi[AuraPackageGraph]] {
+    if output == NULL {
+        return E_POINTER;
+    }
+    AuraPackageGraph::CopyWord(output, in 0, ABI_I32_BYTES);
+    0
+}
+
+fn xaml_outer_forward(
+    object: u64,
+    offset: u64,
+    first: u64,
+    second: u64
+) -> i32 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let provider = read_pointer(wrapping_add(object, XAML_OUTER_PROVIDER));
+    if call_two_words(provider, offset, first, second) {
+        0
+    } else {
+        E_FAIL
+    }
+}
+
+fn xaml_outer_type(
+    object: u64,
+    name: u64,
+    output: u64
+) -> i32 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    xaml_outer_forward(object, XAML_TYPE_BY_TYPENAME_OFFSET, name, output)
+}
+
+fn xaml_outer_name(
+    object: u64,
+    name: u64,
+    output: u64
+) -> i32 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    xaml_outer_forward(object, XAML_TYPE_BY_NAME_OFFSET, name, output)
+}
+
+fn xaml_outer_xmlns(
+    object: u64,
+    count: u64,
+    output: u64
+) -> i32 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    xaml_outer_forward(object, XAML_XMLNS_DEFINITIONS_OFFSET, count, output)
+}
+
+pub fn new_xaml_outer() -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    // WinUI asks the outer Application for template types such as the TextBox's
+    // editing flyouts.
+    let instance = activate(in "Microsoft.UI.Xaml.XamlTypeInfo.XamlControlsXamlMetaDataProvider");
+    if instance == NULL {
+        return NULL;
+    }
+    let provider = query_interface(
+        instance,
+        InterfaceId {
+            first: XAML_METADATA_PROVIDER_IID_LOW,
+            second: XAML_METADATA_PROVIDER_IID_HIGH
+        }
+    );
+    release_if_present(instance);
+    if provider == NULL {
+        return NULL;
+    }
+    let outer = AuraPackageGraph::HeapAlloc(
+        AuraPackageGraph::GetProcessHeap(),
+        HEAP_ZERO_MEMORY,
+        XAML_OUTER_SIZE
+    );
+    if outer == NULL {
+        release_if_present(provider);
+        return NULL;
+    }
+    let vtable = wrapping_add(outer, XAML_OUTER_VTABLE);
+    write_word(outer, vtable);
+    write_word(wrapping_add(outer, DELEGATE_REFS_OFFSET), 1);
+    write_word(wrapping_add(outer, XAML_OUTER_PROVIDER), provider);
+    let methods = [
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeQuery(xaml_outer_query)),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeRef(delegate_add_ref)),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeRef(xaml_outer_release)),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInvoke(xaml_outer_get_iids)),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInitialization(
+            xaml_outer_class_name
+        )),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInitialization(xaml_outer_trust)),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInvoke(xaml_outer_type)),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInvoke(xaml_outer_name)),
+        AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInvoke(xaml_outer_xmlns))
+    ];
+    for i in 0..methods.len() {
+        write_word(wrapping_add(vtable, wrapping_mul(wrapping_u64(i), WORD_BYTES)), methods[i]);
+    }
+    outer
+}
+
+pub fn new_application() -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let outer = new_xaml_outer();
+    let app = create_composable(
+        activation_factory(
+            in APPLICATION_CLASS,
+            APPLICATION_FACTORY_IID_LOW,
+            APPLICATION_FACTORY_IID_HIGH
+        ),
+        APPLICATION_CREATE_OFFSET,
+        outer
+    );
+    if outer != NULL {
+        let _ = xaml_outer_release(outer);
+    }
+    app
+}
+
+pub fn new_message_host() -> u64 eff [Ffi[AuraPackageGraph]] {
+    let class_name = ascii_wide(in "STATIC");
+    let title = ascii_wide(in "");
+    match AuraPackageGraph::CreateWindowExW(
+        DEFAULT_OPTIONS,
+        in class_name.as_slice(),
+        in title.as_slice(),
+        DEFAULT_OPTIONS,
+        0,
+        0,
+        0,
+        0,
+        HWND_MESSAGE_ONLY,
+        NULL,
+        NULL,
+        NULL
+    ) {
+        Result::Ok(handle) => handle,
+        Result::Err(_) => NULL,
+    }
+}

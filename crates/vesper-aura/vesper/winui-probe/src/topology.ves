@@ -1,0 +1,319 @@
+use @vesper/aura::{Prepared, Recorder};
+use @vesper/aura::winui::{
+    WinUiChildEdit, WinUiControl, WinUiWidgetEdit, winui_child, winui_class_name, winui_widget_edits
+};
+use self::constants::{
+    DEFAULT_OPTIONS, ELEMENT_COLLECTION_MOVE_OFFSET, ELEMENT_VECTOR_GET_AT_OFFSET,
+    ELEMENT_VECTOR_GET_SIZE_OFFSET, ELEMENT_VECTOR_INSERT_OFFSET, ELEMENT_VECTOR_REMOVE_OFFSET,
+    HEAP_ZERO_MEMORY, IPANEL_IID_HIGH, IPANEL_IID_LOW, IUIELEMENT_IID_HIGH, IUIELEMENT_IID_LOW,
+    NULL, PANEL_CHILDREN_OFFSET, SMOKE_INPUT_INDEX, SMOKE_SESSION, UIELEMENT_COLLECTION_IID_HIGH,
+    UIELEMENT_COLLECTION_IID_LOW, UIELEMENT_VECTOR_IID_HIGH, UIELEMENT_VECTOR_IID_LOW, VARIANT_UI4,
+    WORD_BYTES
+};
+use self::counter::{CounterControls};
+use self::interop::{
+    activate, call_out_pointer, call_out_value, call_scalar, call_two_words, query_interface,
+    read_pointer, release_if_present, release_interface
+};
+
+pub copy struct NativeTreeNode {
+    pub serial: u64,
+    pub control: WinUiControl,
+    pub object: u64,
+    pub element: u64,
+    pub collection: u64,
+    pub vector: u64
+}
+
+pub fn native_child_is(
+    vector: u64,
+    index: u64,
+    expected: u64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let output = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, WORD_BYTES);
+    if output == NULL {
+        return false;
+    }
+    let read = call_two_words(vector, ELEMENT_VECTOR_GET_AT_OFFSET, index, output);
+    let actual = if read { read_pointer(output) } else { NULL };
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, output);
+    if actual == NULL {
+        return false;
+    }
+    let released = release_interface(actual);
+    actual == expected && released
+}
+
+pub fn native_order(
+    controls: CounterControls,
+    reversed: bool
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let first = if reversed {
+        controls.button
+    } else {
+        controls.label
+    };
+    let second = if reversed {
+        controls.label
+    } else {
+        controls.button
+    };
+    native_child_is(controls.vector, 0, first)
+        && native_child_is(controls.vector, 1, second)
+        && native_child_is(controls.vector, SMOKE_INPUT_INDEX, controls.input)
+}
+
+fn move_child(
+    collection: u64,
+    from: u64,
+    to: u64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let interface = query_interface(
+        collection,
+        InterfaceId { first: UIELEMENT_COLLECTION_IID_LOW, second: UIELEMENT_COLLECTION_IID_HIGH }
+    );
+    if interface == NULL {
+        return false;
+    }
+    let moved = call_two_words(interface, ELEMENT_COLLECTION_MOVE_OFFSET, from, to);
+    let released = release_interface(interface);
+    moved && released
+}
+
+fn release_native_node(node: NativeTreeNode) eff [Ffi[AuraCom]] {
+    release_if_present(node.vector);
+    release_if_present(node.collection);
+    release_if_present(node.element);
+    release_if_present(node.object);
+}
+
+pub fn release_native_tail(inout nodes: ChunkSeq[NativeTreeNode], retain: u64) eff [Ffi[AuraCom]] {
+    while nodes.len() > retain {
+        let index = wrapping_sub(nodes.len(), 1);
+        match nodes.try_get(index) {
+            Option::Some(node) => release_native_node(node),
+            Option::None => (),
+        }
+        nodes.truncate(index);
+    }
+}
+
+fn create_native_node(
+    serial: u64,
+    control: WinUiControl
+) -> Option[NativeTreeNode] eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let object = activate(in winui_class_name(control));
+    if object == NULL {
+        return Option::None;
+    }
+    let element = query_interface(
+        object,
+        InterfaceId { first: IUIELEMENT_IID_LOW, second: IUIELEMENT_IID_HIGH }
+    );
+    if element == NULL {
+        release_if_present(object);
+        return Option::None;
+    }
+    match control {
+        WinUiControl::StackPanel => {
+            let panel = query_interface(
+                object,
+                InterfaceId { first: IPANEL_IID_LOW, second: IPANEL_IID_HIGH }
+            );
+            let collection = if panel != NULL {
+                call_out_pointer(panel, PANEL_CHILDREN_OFFSET)
+            } else {
+                NULL
+            };
+            release_if_present(panel);
+            let vector = if collection != NULL {
+                query_interface(
+                    collection,
+                    InterfaceId {
+                        first: UIELEMENT_VECTOR_IID_LOW,
+                        second: UIELEMENT_VECTOR_IID_HIGH
+                    }
+                )
+            } else {
+                NULL
+            };
+            let node = NativeTreeNode { serial, control, object, element, collection, vector };
+            if vector == NULL {
+                release_native_node(node);
+                Option::None
+            } else {
+                Option::Some(node)
+            }
+        },
+        _ =>
+            Option::Some(NativeTreeNode {
+                serial,
+                control,
+                object,
+                element,
+                collection: NULL,
+                vector: NULL
+            }),
+    }
+}
+
+pub fn prepare_native_creates(
+    inout nodes: ChunkSeq[NativeTreeNode],
+    in prepared: Prepared
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let retain = nodes.len();
+    let edits = winui_widget_edits(in prepared);
+    for i in 0..edits.len() {
+        match edits.try_get(i) {
+            Option::Some(WinUiWidgetEdit::Create { serial, control }) => {
+                match create_native_node(serial, control) {
+                    Option::Some(node) => nodes.push(node),
+                    Option::None => {
+                        release_native_tail(inout nodes, retain);
+                        return false;
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+pub fn publish_native_destroys(
+    inout nodes: ChunkSeq[NativeTreeNode],
+    in prepared: Prepared
+) eff [Ffi[AuraCom]] {
+    let edits = winui_widget_edits(in prepared);
+    for i in 0..edits.len() {
+        match edits.try_get(i) {
+            Option::Some(WinUiWidgetEdit::Destroy(serial)) => {
+                for j in 0..nodes.len() {
+                    match nodes.try_get(j) {
+                        Option::Some(node) => {
+                            if node.serial == serial {
+                                release_native_node(node);
+                                let last = wrapping_sub(nodes.len(), 1);
+                                match nodes.try_get(last) {
+                                    Option::Some(tail) => {
+                                        let _ = nodes.try_set(j, tail);
+                                    },
+                                    Option::None => (),
+                                }
+                                nodes.truncate(last);
+                                break;
+                            }
+                        },
+                        Option::None => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn find_native_node(in nodes: ChunkSeq[NativeTreeNode], serial: u64) -> Option[NativeTreeNode] {
+    for i in 0..nodes.len() {
+        match nodes.try_get(i) {
+            Option::Some(node) => {
+                if node.serial == serial {
+                    return Option::Some(node);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+fn apply_child_edit(
+    in nodes: ChunkSeq[NativeTreeNode],
+    edit: WinUiChildEdit,
+    reverse: bool
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let (parent_id, child_id, from, to, insert, move) = match edit {
+        WinUiChildEdit::Insert { parent, child, index } =>
+            (parent, child, index, index, !reverse, false),
+        WinUiChildEdit::Remove { parent, child, index } =>
+            (parent, child, index, index, reverse, false),
+        WinUiChildEdit::Move { parent, child, from, to } =>
+            (
+                parent,
+                child,
+                if reverse { to } else { from },
+                if reverse { from } else { to },
+                false,
+                true
+            ),
+    };
+    let parent = match find_native_node(in nodes, parent_id) {
+        Option::Some(node) => node,
+        Option::None => return false,
+    };
+    let child = match find_native_node(in nodes, child_id) {
+        Option::Some(node) => node,
+        Option::None => return false,
+    };
+    if parent.vector == NULL || child.element == NULL {
+        return false;
+    }
+    if insert {
+        call_two_words(parent.vector, ELEMENT_VECTOR_INSERT_OFFSET, to, child.element)
+    } else if !native_child_is(parent.vector, from, child.element) {
+        false
+    } else if move {
+        parent.collection != NULL && move_child(parent.collection, from, to)
+    } else {
+        call_scalar(parent.vector, ELEMENT_VECTOR_REMOVE_OFFSET, from, VARIANT_UI4)
+    }
+}
+
+pub fn apply_child_edits(
+    in nodes: ChunkSeq[NativeTreeNode],
+    in edits: ChunkSeq[WinUiChildEdit]
+) -> u64 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    for i in 0..edits.len() {
+        match edits.try_get(i) {
+            Option::Some(edit) => {
+                if !apply_child_edit(in nodes, edit, false) {
+                    return i;
+                }
+            },
+            Option::None => return i,
+        }
+    }
+    edits.len()
+}
+
+pub fn undo_child_edits(
+    in nodes: ChunkSeq[NativeTreeNode],
+    in edits: ChunkSeq[WinUiChildEdit],
+    applied: u64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut remaining = applied;
+    let mut restored = true;
+    while remaining != 0 {
+        remaining = wrapping_sub(remaining, 1);
+        match edits.try_get(remaining) {
+            Option::Some(edit) => {
+                let undone = apply_child_edit(in nodes, edit, true);
+                restored = restored && undone;
+            },
+            Option::None => return false,
+        }
+    }
+    restored
+}
+
+pub fn native_children_empty(vector: u64) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    call_out_value(vector, ELEMENT_VECTOR_GET_SIZE_OFFSET) == Option::Some(0)
+}
+
+pub fn winui_child_serial(in recorder: Recorder, parent: u64, index: u64) -> u64 {
+    match winui_child(in recorder, SMOKE_SESSION, parent, index) {
+        Option::Some(serial) => serial,
+        Option::None => 0,
+    }
+}

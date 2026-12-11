@@ -1,0 +1,149 @@
+use @vesper/aura::{Recorder};
+use self::constants::{SMOKE_SESSION};
+use self::constants::{
+    CLICK_DELIVERY_FAILED, CLICK_INVOKE_FAILED, CLICK_REGISTRATION_FAILED, COUNTER_CLICK_HANDLER,
+    CREATE_PEER_OFFSET, DEFAULT_OPTIONS, DELEGATE_PENDING_OFFSET, FRAMEWORK_PEER_STATICS_IID_HIGH,
+    FRAMEWORK_PEER_STATICS_IID_LOW, INVOKE_OFFSET, INVOKE_PROVIDER_IID_HIGH,
+    INVOKE_PROVIDER_IID_LOW, NULL, RPC_WRONG_THREAD, THREAD_CHECK_TIMEOUT_MS, THREAD_WAIT_INFINITE,
+    THREAD_WAIT_SIGNALED, UIA_ELEMENT_NOT_ENABLED
+};
+use self::delegates::{delegate_invoke};
+use self::interop::{
+    call_action_hresult, call_word_out, class_string, query_interface, read_pointer,
+    release_if_present, release_interface, write_word
+};
+use self::subscriptions::{find_subscription, NativeSubscription, take_native_event};
+
+fn off_thread_event_probe(object: u64) -> u32 eff [Ffi[AuraPackageGraph]] {
+    wrapping_u32(delegate_invoke(object, NULL, NULL))
+}
+
+pub fn verify_event_thread(
+    in subscriptions: ChunkSeq[NativeSubscription],
+    serial: u64
+) -> bool eff [Ffi[AuraPackageGraph]] {
+    let index = match find_subscription(in subscriptions, serial) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let registration = match subscriptions.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let address = wrapping_add(registration.delegate, DELEGATE_PENDING_OFFSET);
+    let before = read_pointer(address);
+    let worker = AuraPackageGraph::CreateThread(
+        NULL,
+        0,
+        off_thread_event_probe,
+        registration.delegate,
+        DEFAULT_OPTIONS,
+        NULL
+    );
+    if worker == NULL {
+        return false;
+    }
+    let waited = AuraPackageGraph::WaitForSingleObject(worker, THREAD_CHECK_TIMEOUT_MS);
+    // Keep the registration alive until the worker has left its callback.
+    if waited != THREAD_WAIT_SIGNALED {
+        let _ = AuraPackageGraph::WaitForSingleObject(worker, THREAD_WAIT_INFINITE);
+    }
+    let mut code: u32 = 0;
+    let read = AuraPackageGraph::GetExitCodeThread(worker, inout code);
+    let closed = AuraPackageGraph::CloseHandle(worker);
+    waited == THREAD_WAIT_SIGNALED
+        && read != 0
+        && closed != 0
+        && code == wrapping_u32(RPC_WRONG_THREAD)
+        && read_pointer(address) == before
+}
+
+fn automation_peer(button: u64) -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let name = "Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer";
+    let class_name = match class_string(in name, wrapping_u32(name.as_bytes().len())) {
+        Option::Some(value) => value,
+        Option::None => return NULL,
+    };
+    let iid = ActivationFactoryId {
+        first: FRAMEWORK_PEER_STATICS_IID_LOW,
+        second: FRAMEWORK_PEER_STATICS_IID_HIGH
+    };
+    let mut factory = NULL;
+    let lookup = AuraWinRt::RoGetActivationFactory(class_name, in iid, inout factory);
+    let _ = AuraWinRt::WindowsDeleteString(class_name);
+    if lookup < 0 || factory == NULL {
+        return NULL;
+    }
+    let peer = call_word_out(factory, CREATE_PEER_OFFSET, button);
+    release_if_present(factory);
+    match peer {
+        Option::Some(value) => value,
+        Option::None => NULL,
+    }
+}
+
+fn invoke_button(
+    button: u64
+) -> Option[u32] eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let peer = automation_peer(button);
+    if peer == NULL {
+        return Option::None;
+    }
+    let provider = query_interface(
+        peer,
+        InterfaceId { first: INVOKE_PROVIDER_IID_LOW, second: INVOKE_PROVIDER_IID_HIGH }
+    );
+    release_if_present(peer);
+    if provider == NULL {
+        return Option::None;
+    }
+    let invoked = call_action_hresult(provider, INVOKE_OFFSET);
+    let released = release_interface(provider);
+    if released { invoked } else { Option::None }
+}
+
+pub fn observe_click(
+    button: u64,
+    in live: Recorder,
+    in subscriptions: ChunkSeq[NativeSubscription],
+    serial: u64,
+    should_click: bool
+) -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let index = match find_subscription(in subscriptions, serial) {
+        Option::Some(value) => value,
+        Option::None => return CLICK_REGISTRATION_FAILED,
+    };
+    let subscription = match subscriptions.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => return CLICK_REGISTRATION_FAILED,
+    };
+    if !subscription.connected {
+        return CLICK_REGISTRATION_FAILED;
+    }
+    let mailbox = wrapping_add(subscription.delegate, DELEGATE_PENDING_OFFSET);
+    write_word(mailbox, 0);
+    let invoked = invoke_button(button);
+    let pending = read_pointer(mailbox);
+    if !should_click {
+        match invoked {
+            Option::Some(UIA_ELEMENT_NOT_ENABLED) => if pending == 0 {
+                0
+            } else {
+                CLICK_DELIVERY_FAILED
+            },
+            _ => CLICK_INVOKE_FAILED,
+        }
+    } else if invoked != Option::Some(0) {
+        CLICK_INVOKE_FAILED
+    } else if pending != serial {
+        CLICK_DELIVERY_FAILED
+    } else {
+        if take_native_event(in subscriptions, in live, SMOKE_SESSION, serial)
+            == Option::Some(COUNTER_CLICK_HANDLER)
+        {
+            0
+        } else {
+            CLICK_DELIVERY_FAILED
+        }
+    }
+}

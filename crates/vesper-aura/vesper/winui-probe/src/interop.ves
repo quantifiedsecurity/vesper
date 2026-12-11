@@ -1,0 +1,323 @@
+use self::constants::{
+    CALLCONV_STDCALL, CREATE_STRING_VALUE_OFFSET, DEFAULT_OPTIONS, GUID_BYTES, HEAP_ZERO_MEMORY,
+    HRESULT_FAILURE, IUNKNOWN_RELEASE_OFFSET_X64, NULL, PROPERTY_VALUE_STATICS_IID_HIGH,
+    PROPERTY_VALUE_STATICS_IID_LOW, VARIANT_BYTES, VARIANT_I4, VARIANT_UI4, VARIANT_UI8, WORD_BYTES
+};
+
+pub fn succeeded(status: Result[i32, ForeignInvalid]) -> bool {
+    match status {
+        Result::Ok(code) => code >= 0,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn ascii_wide(in text: Str) -> ChunkSeq[u16] {
+    let bytes = text.as_bytes();
+    let mut wide = ChunkSeq::new[u16]();
+    for i in 0..bytes.len() {
+        match bytes.try_get(i) {
+            Option::Some(byte) => wide.push(widen_u16(byte)),
+            Option::None => (),
+        };
+    }
+    wide
+}
+
+pub fn class_string(in name: Str, length: u32) -> Option[u64] eff [Ffi[AuraWinRt]] {
+    let wide = ascii_wide(in name);
+    let mut class_name = NULL;
+    if !succeeded(AuraWinRt::WindowsCreateString(in wide.as_slice(), length, inout class_name)) {
+        return Option::None;
+    }
+    Option::Some(class_name)
+}
+
+pub fn release_interface(object: u64) -> bool eff [Ffi[AuraCom]] {
+    let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
+    AuraCom::DispCallFunc(
+        object,
+        IUNKNOWN_RELEASE_OFFSET_X64,
+        CALLCONV_STDCALL,
+        VARIANT_UI4,
+        0,
+        NULL,
+        NULL,
+        inout result
+    )
+        >= 0
+}
+
+pub fn call_action(object: u64, offset: u64) -> bool eff [Ffi[AuraCom]] {
+    match call_action_hresult(object, offset) {
+        Option::Some(status) => (widen_u64(status) & HRESULT_FAILURE) == 0,
+        Option::None => false,
+    }
+}
+
+pub fn call_action_hresult(object: u64, offset: u64) -> Option[u32] eff [Ffi[AuraCom]] {
+    let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
+    let call = AuraCom::DispCallFunc(
+        object,
+        offset,
+        CALLCONV_STDCALL,
+        VARIANT_I4,
+        0,
+        NULL,
+        NULL,
+        inout result
+    );
+    if call >= 0 {
+        Option::Some(wrapping_u32(result.value))
+    } else {
+        Option::None
+    }
+}
+
+pub fn store_argument(address: u64, value: u64) eff [Ffi[AuraPackageGraph]] {
+    let argument = ComArgument { header: widen_u64(VARIANT_UI8), value, record_info: 0 };
+    AuraPackageGraph::RtlMoveMemory(address, in argument, VARIANT_BYTES);
+}
+
+pub fn read_pointer(address: u64) -> u64 eff [Ffi[AuraPackageGraph]] {
+    let mut value = NULL;
+    if AuraPackageGraph::ReadProcessMemory(
+        AuraPackageGraph::GetCurrentProcess(),
+        address,
+        inout value,
+        WORD_BYTES,
+        NULL
+    )
+        == 0
+    {
+        return NULL;
+    }
+    value
+}
+
+pub fn write_word(address: u64, value: u64) eff [Ffi[AuraPackageGraph]] {
+    AuraPackageGraph::CopyWord(address, in value, WORD_BYTES);
+}
+
+pub fn call_two_words(
+    object: u64,
+    offset: u64,
+    first: u64,
+    second: u64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let base = AuraPackageGraph::HeapAlloc(
+        heap,
+        HEAP_ZERO_MEMORY,
+        wrapping_add(VARIANT_BYTES, VARIANT_BYTES)
+    );
+    if base == NULL {
+        return false;
+    }
+    let next = wrapping_add(base, VARIANT_BYTES);
+    store_argument(base, first);
+    store_argument(next, second);
+    let types = ArgumentTypes { first: VARIANT_UI8, second: VARIANT_UI8 };
+    let addresses = ArgumentAddresses { first: base, second: next };
+    let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
+    let call = AuraCom::CallWithTwoPointers(
+        object,
+        offset,
+        CALLCONV_STDCALL,
+        VARIANT_I4,
+        2,
+        in types,
+        in addresses,
+        inout result
+    );
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, base);
+    call >= 0 && (result.value & HRESULT_FAILURE) == 0
+}
+
+pub fn call_word_out(
+    object: u64,
+    offset: u64,
+    input: u64
+) -> Option[u64] eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let output = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, WORD_BYTES);
+    if output == NULL {
+        return Option::None;
+    }
+    let called = call_two_words(object, offset, input, output);
+    let value = if called {
+        Option::Some(read_pointer(output))
+    } else {
+        Option::None
+    };
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, output);
+    value
+}
+
+pub fn query_interface(
+    object: u64,
+    iid: InterfaceId
+) -> u64 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let size = wrapping_add(
+        wrapping_add(VARIANT_BYTES, VARIANT_BYTES),
+        wrapping_add(GUID_BYTES, WORD_BYTES)
+    );
+    let first = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, size);
+    if first == NULL {
+        return NULL;
+    }
+    let second = wrapping_add(first, VARIANT_BYTES);
+    let guid = wrapping_add(second, VARIANT_BYTES);
+    let output = wrapping_add(guid, GUID_BYTES);
+    store_argument(first, guid);
+    store_argument(second, output);
+    AuraPackageGraph::CopyInterfaceId(guid, in iid, GUID_BYTES);
+    let types = ArgumentTypes { first: VARIANT_UI8, second: VARIANT_UI8 };
+    let addresses = ArgumentAddresses { first, second };
+    let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
+    let call = AuraCom::CallWithTwoPointers(
+        object,
+        0,
+        CALLCONV_STDCALL,
+        VARIANT_I4,
+        2,
+        in types,
+        in addresses,
+        inout result
+    );
+    let interface = if call >= 0 && (result.value & HRESULT_FAILURE) == 0 {
+        read_pointer(output)
+    } else {
+        NULL
+    };
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, first);
+    interface
+}
+
+pub fn call_pointer(
+    object: u64,
+    offset: u64,
+    value: u64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    call_scalar(object, offset, value, VARIANT_UI8)
+}
+
+pub fn call_scalar(
+    object: u64,
+    offset: u64,
+    value: u64,
+    argument_type: u16
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let argument = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, VARIANT_BYTES);
+    if argument == NULL {
+        return false;
+    }
+    let variant = ComArgument { header: widen_u64(argument_type), value, record_info: 0 };
+    AuraPackageGraph::RtlMoveMemory(argument, in variant, VARIANT_BYTES);
+    let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
+    let call = AuraCom::CallWithOutPointer(
+        object,
+        offset,
+        CALLCONV_STDCALL,
+        VARIANT_I4,
+        1,
+        in argument_type,
+        in argument,
+        inout result
+    );
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, argument);
+    call >= 0 && (result.value & HRESULT_FAILURE) == 0
+}
+
+// Call a COM method of shape HRESULT (void **). The VARIANT holds the address
+// of an independent pointer-sized output cell for the duration of the call.
+
+pub fn call_out_pointer(object: u64, offset: u64) -> u64 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    match call_out_value(object, offset) {
+        Option::Some(word) => word,
+        Option::None => NULL,
+    }
+}
+
+pub fn call_out_value(
+    object: u64,
+    offset: u64
+) -> Option[u64] eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let argument = AuraPackageGraph::HeapAlloc(
+        heap,
+        HEAP_ZERO_MEMORY,
+        wrapping_add(VARIANT_BYTES, WORD_BYTES)
+    );
+    if argument == NULL {
+        return Option::None;
+    }
+    let output = wrapping_add(argument, VARIANT_BYTES);
+    store_argument(argument, output);
+    let argument_type = VARIANT_UI8;
+    let mut result = Variant64 { header: 0, value: 0, record_info: 0 };
+    let call = AuraCom::CallWithOutPointer(
+        object,
+        offset,
+        CALLCONV_STDCALL,
+        VARIANT_I4,
+        1,
+        in argument_type,
+        in argument,
+        inout result
+    );
+    let instance = if call >= 0 && (result.value & HRESULT_FAILURE) == 0 {
+        Option::Some(read_pointer(output))
+    } else {
+        Option::None
+    };
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, argument);
+    instance
+}
+
+pub fn activate(in name: Str) -> u64 eff [Ffi[AuraWinRt]] {
+    let class_name = match class_string(in name, wrapping_u32(name.as_bytes().len())) {
+        Option::Some(value) => value,
+        Option::None => return NULL,
+    };
+    let mut control = NULL;
+    let status = AuraWinRt::RoActivateInstance(class_name, inout control);
+    let _ = AuraWinRt::WindowsDeleteString(class_name);
+    if status >= 0 { control } else { NULL }
+}
+
+pub fn boxed_string(string: u64) -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let name = "Windows.Foundation.PropertyValue";
+    let class = match class_string(in name, wrapping_u32(name.as_bytes().len())) {
+        Option::Some(value) => value,
+        Option::None => return NULL,
+    };
+    let iid = ActivationFactoryId {
+        first: PROPERTY_VALUE_STATICS_IID_LOW,
+        second: PROPERTY_VALUE_STATICS_IID_HIGH
+    };
+    let mut factory = NULL;
+    let status = AuraWinRt::RoGetActivationFactory(class, in iid, inout factory);
+    let _ = AuraWinRt::WindowsDeleteString(class);
+    if status < 0 || factory == NULL {
+        return NULL;
+    }
+    let boxed = call_word_out(factory, CREATE_STRING_VALUE_OFFSET, string);
+    release_if_present(factory);
+    match boxed {
+        Option::Some(value) => value,
+        Option::None => NULL,
+    }
+}
+
+pub fn same_native_text(first: u64, second: u64) -> bool eff [Ffi[AuraWinRt]] {
+    let mut ordering: i32 = 0;
+    AuraWinRt::WindowsCompareStringOrdinal(first, second, inout ordering) >= 0 && ordering == 0
+}
+
+pub fn release_if_present(object: u64) eff [Ffi[AuraCom]] {
+    if object != NULL {
+        let _ = release_interface(object);
+    }
+}

@@ -1,0 +1,457 @@
+use @vesper/aura::{
+    Prepared, Reconciler, reconciler_adopt, reconciler_new, reconciler_prepare, reconciler_reserve,
+    reconciler_subscription, recorder_dispatch, recorder_new
+};
+use @vesper/aura::codes::{Event, WidgetKind};
+use @vesper/aura::winui::{winui_root, winui_stage_prepared};
+use self::application::{activation_factory, new_application, new_message_host};
+use self::constants::{
+    APPLICATION_CALLBACK_IID_HIGH, APPLICATION_CALLBACK_IID_LOW, APPLICATION_CLASS,
+    APPLICATION_CREATION_FAILED, APPLICATION_EXIT_FAILED, APPLICATION_EXIT_OFFSET,
+    APPLICATION_START_FAILED, APPLICATION_START_OFFSET, APPLICATION_STATICS_IID_HIGH,
+    APPLICATION_STATICS_IID_LOW, AURA_LIMIT_FIELDS, DEFAULT_OPTIONS, DELEGATE_PENDING_OFFSET,
+    DELEGATE_SUBSCRIPTION_OFFSET, HEAP_ZERO_MEMORY, INPUT_ACTUAL_CHANGE, INPUT_ACTUAL_FOCUS,
+    INPUT_APP, INPUT_CHANGE_DELEGATE, INPUT_CHANGE_HANDLER, INPUT_CHANGE_SERIAL, INPUT_CHANGE_TOKEN,
+    INPUT_ELEMENT, INPUT_FOCUS_DELEGATE, INPUT_FOCUS_HANDLER, INPUT_FOCUS_SERIAL, INPUT_FOCUS_TOKEN,
+    INPUT_PHASE, INPUT_POLLS, INPUT_PROBE_BYTES, INPUT_PROBE_DISPATCH_FAILED,
+    INPUT_PROBE_EDIT_PHASE, INPUT_PROBE_EVENT_PHASE, INPUT_PROBE_FOCUS_FAILED,
+    INPUT_PROBE_OPEN_FAILED, INPUT_PROBE_POLL_LIMIT, INPUT_PROBE_READBACK_FAILED,
+    INPUT_PROBE_TEXT_FAILED, INPUT_START_DELEGATE, INPUT_TEXT, INPUT_WINDOW, ITEXTBOX_IID_HIGH,
+    ITEXTBOX_IID_LOW, IUIELEMENT_IID_HIGH, IUIELEMENT_IID_LOW, IWINDOW_ACTIVATE_OFFSET,
+    IWINDOW_CLOSE_OFFSET, IWINDOW_CONTENT_OFFSET, IWINDOW_IID_HIGH, IWINDOW_IID_LOW, NULL,
+    PROBE_TIMER_DELAY_MS, PROGRAMMATIC_FOCUS, REMOVE_GOT_FOCUS_OFFSET, REMOVE_TEXT_CHANGED_OFFSET,
+    SMOKE_INPUT_KEY, SMOKE_LIMIT, TEXTBOX_GET_TEXT_OFFSET, TEXTBOX_PUT_TEXT_OFFSET,
+    UIELEMENT_FOCUS_OFFSET, WINDOW_CLOSE_FAILED
+};
+use self::counter::{probe_window};
+use self::delegates::{delegate_add_ref, delegate_release, new_delegate};
+use self::subscriptions::{NativeSubscription, find_subscription, prune_subscriptions};
+use self::topology::{NativeTreeNode, find_native_node, release_native_tail};
+use self::transaction::{commit_native_update};
+use self::interop::{
+    activate, call_action, call_out_pointer, call_pointer, call_word_out, class_string,
+    query_interface, read_pointer, release_if_present, same_native_text, write_word
+};
+
+const INPUT_SMOKE_SESSION: u64 = 2;
+
+fn probe_word(context: u64, field: u64) -> u64 eff [Ffi[AuraPackageGraph]] {
+    read_pointer(wrapping_add(context, field))
+}
+
+fn set_probe_word(context: u64, field: u64, value: u64) eff [Ffi[AuraPackageGraph]] {
+    write_word(wrapping_add(context, field), value);
+}
+
+fn retain_input_registration(
+    context: u64,
+    in subscriptions: ChunkSeq[NativeSubscription],
+    serial_offset: u64,
+    delegate_offset: u64,
+    token_offset: u64
+) -> bool eff [Ffi[AuraPackageGraph]] {
+    match find_subscription(in subscriptions, probe_word(context, serial_offset)) {
+        Option::Some(index) => match subscriptions.try_get(index) {
+            Option::Some(registration) => {
+                let _ = delegate_add_ref(registration.delegate);
+                set_probe_word(context, delegate_offset, registration.delegate);
+                set_probe_word(context, token_offset, registration.token);
+                true
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn open_input_probe(
+    context: u64
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut limits = ChunkSeq::with_capacity[u64](AURA_LIMIT_FIELDS);
+    for i in 0..AURA_LIMIT_FIELDS {
+        limits.push(SMOKE_LIMIT);
+    }
+    let mut reconciler = reconciler_new(INPUT_SMOKE_SESSION, in limits.as_slice());
+    let mut live = recorder_new(in limits.as_slice());
+    let plan = prepare_input(in reconciler);
+    let mut nodes = ChunkSeq::new[NativeTreeNode]();
+    let mut registrations = ChunkSeq::new[NativeSubscription]();
+    let mounted = commit_native_update(
+        inout reconciler,
+        inout live,
+        inout nodes,
+        inout registrations,
+        in plan,
+        INPUT_SMOKE_SESSION,
+        AuraPackageGraph::GetCurrentThreadId(),
+        false
+    );
+    let attached = if mounted {
+        match winui_root(in live, INPUT_SMOKE_SESSION) {
+            Option::Some(root) => attach_input_window(context, in nodes, in registrations, root),
+            Option::None => false,
+        }
+    } else {
+        false
+    };
+    if attached {
+        // The timer context now owns the references needed to remove both handlers.
+        for i in 0..registrations.len() {
+            if let Option::Some(registration) = registrations.try_get(i) {
+                release_if_present(registration.source);
+                let _ = delegate_release(registration.delegate);
+            }
+        }
+    } else {
+        // Handles retained by an incomplete transfer belong to this branch.
+        for offset in [INPUT_CHANGE_DELEGATE, INPUT_FOCUS_DELEGATE] {
+            let delegate = probe_word(context, offset);
+            if delegate != NULL {
+                let _ = delegate_release(delegate);
+                set_probe_word(context, offset, NULL);
+            }
+        }
+        prune_subscriptions(inout registrations, true);
+    }
+    release_native_tail(inout nodes, 0);
+    attached
+}
+
+fn attach_input_window(
+    context: u64,
+    in nodes: ChunkSeq[NativeTreeNode],
+    in registrations: ChunkSeq[NativeSubscription],
+    root: u64
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let node = match find_native_node(in nodes, root) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let instance = activate(in "Microsoft.UI.Xaml.Window");
+    if instance == NULL {
+        return false;
+    }
+    let window = query_interface(
+        instance,
+        InterfaceId { first: IWINDOW_IID_LOW, second: IWINDOW_IID_HIGH }
+    );
+    release_if_present(instance);
+    if window == NULL {
+        return false;
+    }
+    set_probe_word(context, INPUT_WINDOW, window);
+    let input = query_interface(
+        node.object,
+        InterfaceId { first: IUIELEMENT_IID_LOW, second: IUIELEMENT_IID_HIGH }
+    );
+    let text = query_interface(
+        node.object,
+        InterfaceId { first: ITEXTBOX_IID_LOW, second: ITEXTBOX_IID_HIGH }
+    );
+    set_probe_word(context, INPUT_ELEMENT, input);
+    set_probe_word(context, INPUT_TEXT, text);
+    input != NULL
+        && text != NULL
+        && retain_input_registration(
+            context,
+            in registrations,
+            INPUT_CHANGE_SERIAL,
+            INPUT_CHANGE_DELEGATE,
+            INPUT_CHANGE_TOKEN
+        )
+        && retain_input_registration(
+            context,
+            in registrations,
+            INPUT_FOCUS_SERIAL,
+            INPUT_FOCUS_DELEGATE,
+            INPUT_FOCUS_TOKEN
+        )
+        && call_pointer(window, IWINDOW_CONTENT_OFFSET, input)
+        && call_action(window, IWINDOW_ACTIVATE_OFFSET)
+}
+
+fn close_input_probe(context: u64) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let input = probe_word(context, INPUT_ELEMENT);
+    let text = probe_word(context, INPUT_TEXT);
+    let changed = probe_word(context, INPUT_CHANGE_DELEGATE);
+    let focused = probe_word(context, INPUT_FOCUS_DELEGATE);
+    let change_removed = if changed == NULL {
+        true
+    } else {
+        let removed = call_pointer(
+            text,
+            REMOVE_TEXT_CHANGED_OFFSET,
+            probe_word(context, INPUT_CHANGE_TOKEN)
+        );
+        let _ = delegate_release(changed);
+        removed
+    };
+    let focus_removed = if focused == NULL {
+        true
+    } else {
+        let removed = call_pointer(
+            input,
+            REMOVE_GOT_FOCUS_OFFSET,
+            probe_word(context, INPUT_FOCUS_TOKEN)
+        );
+        let _ = delegate_release(focused);
+        removed
+    };
+    let window = probe_word(context, INPUT_WINDOW);
+    let closed = window == NULL || call_action(window, IWINDOW_CLOSE_OFFSET);
+    release_if_present(window);
+    release_if_present(text);
+    release_if_present(input);
+    change_removed && focus_removed && closed
+}
+
+fn finish_application_probe(
+    timer_window: u64,
+    context: u64,
+    status: i64
+) eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let _ = AuraPackageGraph::KillTimer(timer_window, context);
+    let _ = AuraPackageGraph::DestroyWindow(timer_window);
+    let closed = close_input_probe(context);
+    let app = probe_word(context, INPUT_APP);
+    let stopped = app != NULL && call_action(app, APPLICATION_EXIT_OFFSET);
+    if !stopped {
+        AuraPackageGraph::PostQuitMessage(0);
+    }
+    release_if_present(app);
+    let result = if status != 0 {
+        status
+    } else if !closed {
+        WINDOW_CLOSE_FAILED
+    } else if !stopped {
+        APPLICATION_EXIT_FAILED
+    } else {
+        0
+    };
+    let delegate = probe_word(context, INPUT_START_DELEGATE);
+    write_word(wrapping_add(delegate, DELEGATE_PENDING_OFFSET), wrapping_u64(result));
+}
+
+fn deferred_input_timer(
+    timer_window: u64,
+    _message: u32,
+    context: u64,
+    _time: u32
+) eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let phase = probe_word(context, INPUT_PHASE);
+    let actual_focus = probe_word(
+        probe_word(context, INPUT_FOCUS_DELEGATE),
+        DELEGATE_PENDING_OFFSET
+    );
+    let polls = wrapping_add(probe_word(context, INPUT_POLLS), 1);
+    set_probe_word(context, INPUT_POLLS, polls);
+    if actual_focus == 0 {
+        if polls >= INPUT_PROBE_POLL_LIMIT {
+            finish_application_probe(timer_window, context, INPUT_PROBE_FOCUS_FAILED);
+        } else {
+            let _ = call_word_out(
+                probe_word(context, INPUT_ELEMENT),
+                UIELEMENT_FOCUS_OFFSET,
+                PROGRAMMATIC_FOCUS
+            );
+        }
+        return;
+    }
+    if phase == INPUT_PROBE_EDIT_PHASE {
+        set_probe_word(context, INPUT_PHASE, INPUT_PROBE_EVENT_PHASE);
+        set_probe_word(context, INPUT_POLLS, 0);
+        let value = "edited";
+        let input = probe_word(context, INPUT_TEXT);
+        let written = match class_string(in value, wrapping_u32(value.as_bytes().len())) {
+            Option::Some(text) => {
+                let okay = call_pointer(input, TEXTBOX_PUT_TEXT_OFFSET, text);
+                let actual = call_out_pointer(input, TEXTBOX_GET_TEXT_OFFSET);
+                let matched = okay && same_native_text(text, actual);
+                let _ = AuraWinRt::WindowsDeleteString(actual);
+                let _ = AuraWinRt::WindowsDeleteString(text);
+                matched
+            },
+            Option::None => false,
+        };
+        if !written {
+            finish_application_probe(timer_window, context, INPUT_PROBE_READBACK_FAILED);
+            return;
+        }
+        return;
+    }
+    let actual_change = probe_word(
+        probe_word(context, INPUT_CHANGE_DELEGATE),
+        DELEGATE_PENDING_OFFSET
+    );
+    if actual_change != 0 {
+        set_probe_word(context, INPUT_ACTUAL_CHANGE, actual_change);
+        set_probe_word(context, INPUT_ACTUAL_FOCUS, actual_focus);
+        let status = probe_window();
+        finish_application_probe(timer_window, context, status);
+        return;
+    }
+    if polls >= INPUT_PROBE_POLL_LIMIT {
+        finish_application_probe(timer_window, context, INPUT_PROBE_TEXT_FAILED);
+    }
+}
+
+fn application_probe_timer(
+    window: u64,
+    _message: u32,
+    context: u64,
+    _time: u32
+) eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let _ = AuraPackageGraph::KillTimer(window, context);
+    if !open_input_probe(context)
+        || AuraPackageGraph::SetTimer(window, context, PROBE_TIMER_DELAY_MS, deferred_input_timer)
+            == NULL
+    {
+        finish_application_probe(window, context, INPUT_PROBE_OPEN_FAILED);
+    }
+}
+
+fn application_initialized(
+    object: u64,
+    _args: u64
+) -> i32 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let context = read_pointer(wrapping_add(object, DELEGATE_SUBSCRIPTION_OFFSET));
+    let app = new_application();
+    if app == NULL {
+        write_word(
+            wrapping_add(object, DELEGATE_PENDING_OFFSET),
+            wrapping_u64(APPLICATION_CREATION_FAILED)
+        );
+        AuraPackageGraph::PostQuitMessage(0);
+        return 0;
+    }
+    let host = new_message_host();
+    if host != NULL {
+        set_probe_word(context, INPUT_APP, app);
+        // WinUI must finish its initialization callback before dispatching
+        // messages that can reenter its XAML layout and event machinery.
+        if AuraPackageGraph::SetTimer(host, context, PROBE_TIMER_DELAY_MS, application_probe_timer)
+            != NULL
+        {
+            return 0;
+        }
+        let _ = AuraPackageGraph::DestroyWindow(host);
+    }
+    write_word(
+        wrapping_add(object, DELEGATE_PENDING_OFFSET),
+        wrapping_u64(APPLICATION_START_FAILED)
+    );
+    let _ = call_action(app, APPLICATION_EXIT_OFFSET);
+    release_if_present(app);
+    AuraPackageGraph::PostQuitMessage(0);
+    0
+}
+
+fn prepare_input(in reconciler: Reconciler) -> Prepared {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(SMOKE_INPUT_KEY);
+    words
+        .push(1); // One TextBox with two Aura subscriptions.
+    words.push(SMOKE_INPUT_KEY);
+    words.push(WidgetKind::Input);
+    words.push(0);
+    words.push(2);
+    words.push(0);
+    words.push(Event::Changed);
+    words.push(INPUT_CHANGE_HANDLER);
+    words.push(Event::Focused);
+    words.push(INPUT_FOCUS_HANDLER);
+    let bytes = ChunkSeq::new[u8]();
+    reconciler_prepare(in reconciler, true, in words.as_slice(), in bytes.as_slice())
+}
+
+pub fn run_application() -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut limits = ChunkSeq::with_capacity[u64](AURA_LIMIT_FIELDS);
+    for i in 0..AURA_LIMIT_FIELDS {
+        limits.push(SMOKE_LIMIT);
+    }
+    let mut reconciler = reconciler_new(INPUT_SMOKE_SESSION, in limits.as_slice());
+    let live = recorder_new(in limits.as_slice());
+    let plan = prepare_input(in reconciler);
+    let staged = match winui_stage_prepared(in live, in plan) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return INPUT_PROBE_DISPATCH_FAILED,
+    };
+    reconciler_reserve(inout reconciler, in plan);
+    reconciler_adopt(inout reconciler, in plan);
+    let change = match reconciler_subscription(in reconciler, SMOKE_INPUT_KEY, Event::Changed) {
+        Option::Some(value) => value,
+        Option::None => return INPUT_PROBE_DISPATCH_FAILED,
+    };
+    let focus = match reconciler_subscription(in reconciler, SMOKE_INPUT_KEY, Event::Focused) {
+        Option::Some(value) => value,
+        Option::None => return INPUT_PROBE_DISPATCH_FAILED,
+    };
+    let factory = activation_factory(
+        in APPLICATION_CLASS,
+        APPLICATION_STATICS_IID_LOW,
+        APPLICATION_STATICS_IID_HIGH
+    );
+    if factory == NULL {
+        return APPLICATION_START_FAILED;
+    }
+    let callback = AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInitialization(
+        application_initialized
+    ));
+    let iid = InterfaceId {
+        first: APPLICATION_CALLBACK_IID_LOW,
+        second: APPLICATION_CALLBACK_IID_HIGH
+    };
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let context = AuraPackageGraph::HeapAlloc(heap, HEAP_ZERO_MEMORY, INPUT_PROBE_BYTES);
+    if context == NULL {
+        release_if_present(factory);
+        return APPLICATION_START_FAILED;
+    }
+    let delegate = new_delegate(context, iid, callback);
+    if delegate == NULL {
+        let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, context);
+        release_if_present(factory);
+        return APPLICATION_START_FAILED;
+    }
+    let layout = InputProbeLayout {
+        app: 0,
+        start_delegate: delegate,
+        window: 0,
+        input: 0,
+        text: 0,
+        changed: 0,
+        focused: 0,
+        change_token: 0,
+        focus_token: 0,
+        change_serial: change,
+        focus_serial: focus,
+        actual_change: 0,
+        actual_focus: 0,
+        phase: 0,
+        polls: 0
+    };
+    AuraPackageGraph::CopyInputProbe(context, in layout, INPUT_PROBE_BYTES);
+    let status_address = wrapping_add(delegate, DELEGATE_PENDING_OFFSET);
+    write_word(status_address, wrapping_u64(APPLICATION_START_FAILED));
+    let started = call_pointer(factory, APPLICATION_START_OFFSET, delegate);
+    let status = wrapping_i64(read_pointer(status_address));
+    let actual_change = probe_word(context, INPUT_ACTUAL_CHANGE);
+    let actual_focus = probe_word(context, INPUT_ACTUAL_FOCUS);
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, context);
+    let _ = delegate_release(delegate);
+    release_if_present(factory);
+    if started {
+        if status == 0
+            && (recorder_dispatch(in staged, INPUT_SMOKE_SESSION, actual_change)
+                != Result::Ok(INPUT_CHANGE_HANDLER)
+                || recorder_dispatch(in staged, INPUT_SMOKE_SESSION, actual_focus)
+                    != Result::Ok(INPUT_FOCUS_HANDLER))
+        {
+            INPUT_PROBE_DISPATCH_FAILED
+        } else {
+            status
+        }
+    } else {
+        APPLICATION_START_FAILED
+    }
+}

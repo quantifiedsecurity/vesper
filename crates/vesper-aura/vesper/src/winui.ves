@@ -1,0 +1,697 @@
+// WinUI 3 projection of Aura's validated retained state. Native hosts use
+// Aura serials as control identities and subscription serials for dispatch.
+use self::apply::{PATCH_WORDS};
+use self::codes::{Event, OpTag, Prop, ValueTag, WidgetKind, MAX_U64, NONE_ID};
+use self::plan::{mounted_find, mounted_prop};
+use self::recording::{
+    child_edge, redge, rslot, rsub, rwidget, session_ok, slot_index, sub_index, widget_index,
+    widget_slot
+};
+use self::{
+    BackendFault, MProp, Op, Prepared, RSlot, RState, RSub, Recorder, ViewFault, recorder_apply,
+    recorder_assign, recorder_clone, recorder_new
+};
+use self::{
+    Reconciler, reconciler_adopt, reconciler_new, reconciler_prepare, reconciler_reserve,
+    reconciler_subscription, reconciler_widget, recorder_dispatch
+};
+use self::util::{add, inc, mnode, mprop, tnode};
+use self::sim::{flag_off};
+
+pub copy enum WinUiStageFault {
+    View(ViewFault),
+    Backend(BackendFault)
+}
+
+pub copy enum WinUiChildEdit {
+    Insert {
+        parent: u64,
+        child: u64,
+        index: u64
+    },
+    Remove {
+        parent: u64,
+        child: u64,
+        index: u64
+    },
+    Move {
+        parent: u64,
+        child: u64,
+        from: u64,
+        to: u64
+    }
+}
+
+pub copy enum WinUiWidgetEdit {
+    Create {
+        serial: u64,
+        control: WinUiControl
+    },
+    Destroy(u64)
+}
+
+pub copy enum WinUiSubscriptionEdit {
+    Connect(u64),
+    Disconnect(u64)
+}
+
+pub copy enum WinUiPropertyValue {
+    TextSlot(u64),
+    Scalar(u64),
+    Default
+}
+
+pub copy struct WinUiPropertyEdit {
+    widget: u64,
+    property: WinUiProperty,
+    value: WinUiPropertyValue
+}
+
+fn project_slot(
+    in published: Recorder,
+    in staged: Recorder,
+    session: u64,
+    patch: Op
+) -> Option[WinUiPropertyEdit] {
+    let removing = patch.tag == OpTag::UnbindSlot;
+    let serial = if patch.tag == OpTag::SetSlot {
+        patch.a
+    } else {
+        patch.c
+    };
+    let found = if removing {
+        winui_slot(in published, session, serial)
+    } else {
+        winui_slot(in staged, session, serial)
+    };
+    let slot = match found {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match slot.property {
+        WinUiProperty::IsEnabled | WinUiProperty::SubtreeEnabled => return Option::None,
+        _ => (),
+    }
+    if widget_index(in staged.st, slot.source.widget) == NONE_ID {
+        return Option::None;
+    }
+    let value = if removing {
+        WinUiPropertyValue::Default
+    } else if slot.source.tag == ValueTag::Text {
+        WinUiPropertyValue::TextSlot(serial)
+    } else {
+        WinUiPropertyValue::Scalar(slot.source.payload)
+    };
+    Option::Some(WinUiPropertyEdit { widget: slot.source.widget, property: slot.property, value })
+}
+
+pub fn winui_property_edits(
+    in published: Recorder,
+    in staged: Recorder,
+    in prepared: Prepared
+) -> ChunkSeq[WinUiPropertyEdit] {
+    let mut edits = ChunkSeq::new[WinUiPropertyEdit]();
+    for i in 0..prepared.ops.len() {
+        match prepared.ops.try_get(i) {
+            Option::Some(patch) => {
+                if patch.tag == OpTag::BindSlot
+                    || patch.tag == OpTag::SetSlot
+                    || patch.tag == OpTag::UnbindSlot
+                {
+                    match project_slot(in published, in staged, prepared.session, patch) {
+                        Option::Some(edit) => edits.push(edit),
+                        Option::None => (),
+                    }
+                }
+            },
+            Option::None => (),
+        }
+    }
+    // Enabled is inherited. Compare the effective value even when a control's
+    // own slot stayed the same, since a parent or edge may have changed.
+    for i in 0..staged.st.widgets.len() {
+        let widget = rwidget(in staged.st.widgets, i);
+        if widget.kind == WidgetKind::Button || widget.kind == WidgetKind::Input {
+            match winui_effectively_enabled(in staged, prepared.session, widget.serial) {
+                Option::Some(enabled) => {
+                    let old = winui_effectively_enabled(
+                        in published,
+                        prepared.session,
+                        widget.serial
+                    );
+                    let was_enabled = match old {
+                        Option::Some(value) => value,
+                        Option::None => true
+                    };
+                    if was_enabled != enabled {
+                        edits.push(WinUiPropertyEdit {
+                            widget: widget.serial,
+                            property: WinUiProperty::IsEnabled,
+                            value: WinUiPropertyValue::Scalar(if enabled { 1 } else { 0 })
+                        });
+                    }
+                },
+                Option::None => (),
+            }
+        }
+    }
+    edits
+}
+
+pub fn winui_subscription_edits(in prepared: Prepared) -> ChunkSeq[WinUiSubscriptionEdit] {
+    let mut edits = ChunkSeq::new[WinUiSubscriptionEdit]();
+    for i in 0..prepared.ops.len() {
+        match prepared.ops.try_get(i) {
+            Option::Some(patch) => {
+                if patch.tag == OpTag::Subscribe {
+                    edits.push(WinUiSubscriptionEdit::Connect(patch.d));
+                } else if patch.tag == OpTag::Disconnect {
+                    edits.push(WinUiSubscriptionEdit::Disconnect(patch.a));
+                }
+            },
+            Option::None => (),
+        }
+    }
+    edits
+}
+
+pub fn winui_widget_edits(in prepared: Prepared) -> ChunkSeq[WinUiWidgetEdit] {
+    let mut edits = ChunkSeq::new[WinUiWidgetEdit]();
+    for i in 0..prepared.ops.len() {
+        match prepared.ops.try_get(i) {
+            Option::Some(patch) => {
+                if patch.tag == OpTag::Create {
+                    match control_for_kind(patch.b) {
+                        Option::Some(control) =>
+                            edits.push(WinUiWidgetEdit::Create { serial: patch.a, control }),
+                        Option::None => (),
+                    }
+                } else if patch.tag == OpTag::Destroy {
+                    edits.push(WinUiWidgetEdit::Destroy(patch.a));
+                }
+            },
+            Option::None => (),
+        }
+    }
+    edits
+}
+
+// Keep the planner's order: reparenting removes the old edge before adding
+// the new one, and every position is relative to the preceding edits.
+pub fn winui_child_edits(in prepared: Prepared) -> ChunkSeq[WinUiChildEdit] {
+    let mut edits = ChunkSeq::new[WinUiChildEdit]();
+    for i in 0..prepared.ops.len() {
+        match prepared.ops.try_get(i) {
+            Option::Some(patch) => {
+                if patch.tag == OpTag::InsertChild {
+                    edits.push(WinUiChildEdit::Insert {
+                        parent: patch.a,
+                        child: patch.b,
+                        index: patch.c
+                    });
+                } else if patch.tag == OpTag::RemoveChild {
+                    edits.push(WinUiChildEdit::Remove {
+                        parent: patch.a,
+                        child: patch.b,
+                        index: patch.c
+                    });
+                } else if patch.tag == OpTag::MoveChild {
+                    edits.push(WinUiChildEdit::Move {
+                        parent: patch.a,
+                        child: patch.b,
+                        from: patch.c,
+                        to: patch.d
+                    });
+                }
+            },
+            Option::None => (),
+        }
+    }
+    edits
+}
+
+fn input_property(in prepared: Prepared, patch: Op) -> Option[MProp] {
+    let source = tnode(in prepared.tree.nodes, patch.d);
+    let index = mounted_find(in prepared.m, source.key);
+    if index == NONE_ID {
+        return Option::None;
+    }
+    let index = mounted_prop(in prepared.m, mnode(in prepared.m.nodes, index), patch.b);
+    prepared.m.props.try_get(index)
+}
+
+fn encode_patch(inout words: ChunkSeq[u64], patch: Op, in prepared: Prepared) -> bool {
+    let start = words.len();
+    let session = prepared.session;
+    words.push(patch.tag);
+    if patch.tag == OpTag::SetRoot {
+        words.push(patch.a);
+        words.push(session);
+        words.push(patch.b);
+    } else {
+        words.push(session);
+        words.push(patch.a);
+        if patch.tag == OpTag::Create {
+            words.push(patch.b);
+        } else if patch.tag == OpTag::BindSlot || patch.tag == OpTag::UnbindSlot {
+            words.push(patch.b);
+            words.push(session);
+            words.push(patch.c);
+        } else if patch.tag == OpTag::Subscribe {
+            words.push(patch.b);
+            words.push(patch.c);
+            words.push(session);
+            words.push(patch.d);
+        } else if patch.tag == OpTag::RemoveChild
+            || patch.tag == OpTag::InsertChild
+            || patch.tag == OpTag::MoveChild
+        {
+            words.push(session);
+            words.push(patch.b);
+            words.push(patch.c);
+            if patch.tag == OpTag::MoveChild {
+                words.push(patch.d);
+            }
+        }
+    }
+    if patch.tag == OpTag::BindSlot || patch.tag == OpTag::SetSlot {
+        match input_property(in prepared, patch) {
+            Option::Some(value) => {
+                words.push(value.tag);
+                words.push(value.payload);
+                words.push(value.tstart);
+                words.push(value.tlen);
+            },
+            Option::None => return false,
+        }
+    }
+    while words.len() < add(start, PATCH_WORDS) {
+        words.push(0);
+    }
+    true
+}
+
+pub fn winui_stage_prepared(
+    in published: Recorder,
+    in prepared: Prepared
+) -> Result[Recorder, WinUiStageFault] {
+    match prepared.fault {
+        Option::Some(fault) => return Result::Err(WinUiStageFault::View(fault)),
+        Option::None => (),
+    }
+    let mut words = ChunkSeq::new[u64]();
+    for i in 0..prepared.ops.len() {
+        match prepared.ops.try_get(i) {
+            Option::Some(patch) => {
+                if !encode_patch(inout words, patch, in prepared) {
+                    return Result::Err(WinUiStageFault::View(ViewFault::PropertyType {
+                        key: tnode(in prepared.tree.nodes, patch.d).key,
+                        property: patch.b
+                    }));
+                }
+            },
+            Option::None => (),
+        }
+    }
+    match winui_stage(
+        in published,
+        prepared.session,
+        prepared.base,
+        prepared.next,
+        in words.as_slice(),
+        in prepared.m.text.as_slice()
+    ) {
+        Result::Ok(staged) => Result::Ok(staged),
+        Result::Err(fault) => Result::Err(WinUiStageFault::Backend(fault)),
+    }
+}
+
+pub fn winui_text_bytes(in recorder: Recorder, session: u64, serial: u64) -> Option[ChunkSeq[u8]] {
+    match winui_slot(in recorder, session, serial) {
+        Option::Some(slot) => {
+            let value = slot.source;
+            if value.tag != ValueTag::Text {
+                return Option::None;
+            }
+            let mut bytes = ChunkSeq::with_capacity[u8](value.tlen);
+            bytes.extend(in recorder.st.text[value.tstart..add(value.tstart, value.tlen)]);
+            Option::Some(bytes)
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn winui_root(in recorder: Recorder, session: u64) -> Option[u64] {
+    if session_ok(in recorder.st, session) && recorder.st.has_root {
+        Option::Some(recorder.st.root)
+    } else {
+        Option::None
+    }
+}
+
+pub fn winui_property_slot(
+    in recorder: Recorder,
+    session: u64,
+    widget: u64,
+    property: u64
+) -> Option[u64] {
+    if !session_ok(in recorder.st, session) {
+        return Option::None;
+    }
+    let index = widget_slot(in recorder.st, widget, property);
+    if index == NONE_ID {
+        Option::None
+    } else {
+        Option::Some(rslot(in recorder.st.slots, index).serial)
+    }
+}
+
+// WinUI panels do not expose IsEnabled. Project the Aura ancestor chain
+// into the effective IsEnabled value for each native interactive control.
+pub fn winui_effectively_enabled(in recorder: Recorder, session: u64, serial: u64) -> Option[bool] {
+    if !session_ok(in recorder.st, session) {
+        return Option::None;
+    }
+    let mut current = serial;
+    loop {
+        let index = widget_index(in recorder.st, current);
+        if index == NONE_ID {
+            return Option::None;
+        }
+        if flag_off(in recorder.st, current, Prop::Enabled) {
+            return Option::Some(false);
+        }
+        let widget = rwidget(in recorder.st.widgets, index);
+        if !widget.has_parent {
+            return Option::Some(true);
+        }
+        current = widget.parent;
+    }
+}
+
+pub fn winui_child(in recorder: Recorder, session: u64, parent: u64, index: u64) -> Option[u64] {
+    if !session_ok(in recorder.st, session) {
+        return Option::None;
+    }
+    let edge = child_edge(in recorder.st, parent, index);
+    if edge == NONE_ID {
+        Option::None
+    } else {
+        Option::Some(redge(in recorder.st.edges, edge).child)
+    }
+}
+
+// The host reads the returned recorder to prepare its native update. Live
+// callbacks continue to resolve against the published recorder during staging.
+pub fn winui_stage(
+    in published: Recorder,
+    session: u64,
+    base: u64,
+    next: u64,
+    in words: Slice[u64],
+    in text: Slice[u8]
+) -> Result[Recorder, BackendFault] {
+    let mut staged = recorder_clone(in published);
+    match recorder_apply(inout staged, session, base, next, in words, in text) {
+        Option::Some(fault) => Result::Err(fault),
+        Option::None => Result::Ok(staged),
+    }
+}
+
+// The host publishes only after its native transaction succeeds, while still
+// on the UI thread and before delivering any events collected during replay.
+pub fn winui_publish(inout published: Recorder, in staged: Recorder) -> Option[BackendFault] {
+    if !staged.st.has_session
+        || (published.st.has_session && published.st.session != staged.st.session)
+    {
+        return Option::Some(BackendFault::ForeignSession);
+    }
+    if published.st.revision == MAX_U64 || staged.st.revision != inc(published.st.revision) {
+        return Option::Some(BackendFault::StaleRevision);
+    }
+    recorder_assign(inout published, in staged);
+    Option::None
+}
+
+pub copy enum WinUiControl {
+    StackPanel,
+    TextBlock,
+    Button,
+    TextBox
+}
+
+pub fn winui_class_name(control: WinUiControl) -> Str {
+    match control {
+        WinUiControl::StackPanel => "Microsoft.UI.Xaml.Controls.StackPanel",
+        WinUiControl::TextBlock => "Microsoft.UI.Xaml.Controls.TextBlock",
+        WinUiControl::Button => "Microsoft.UI.Xaml.Controls.Button",
+        WinUiControl::TextBox => "Microsoft.UI.Xaml.Controls.TextBox",
+    }
+}
+
+pub copy enum WinUiProperty {
+    Text,
+    Content,
+    PlaceholderText,
+    IsEnabled,
+    // StackPanel and TextBlock don't derive from Control. The host must
+    // carry the enabled state through the subtree for its interactive controls.
+    SubtreeEnabled,
+    Visibility,
+    Width
+}
+
+pub copy enum WinUiEvent {
+    Click,
+    TextChanged,
+    GotFocus
+}
+
+pub copy struct WinUiSlot {
+    source: RSlot,
+    property: WinUiProperty
+}
+
+pub copy struct WinUiSubscription {
+    source: RSub,
+    event: WinUiEvent
+}
+
+pub fn winui_slot(in recorder: Recorder, session: u64, serial: u64) -> Option[WinUiSlot] {
+    if !session_ok(in recorder.st, session) {
+        return Option::None;
+    }
+    let index = slot_index(in recorder.st, serial);
+    if index == NONE_ID {
+        return Option::None;
+    }
+    let source = rslot(in recorder.st.slots, index);
+    match winui_control_for(in recorder.st, source.widget) {
+        Option::Some(control) => match winui_property(control, source.property) {
+            Option::Some(property) =>
+                Option::Some(WinUiSlot { source: source, property: property }),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn winui_subscription(
+    in recorder: Recorder,
+    session: u64,
+    serial: u64
+) -> Option[WinUiSubscription] {
+    if !session_ok(in recorder.st, session) {
+        return Option::None;
+    }
+    let index = sub_index(in recorder.st, serial);
+    if index == NONE_ID {
+        return Option::None;
+    }
+    let source = rsub(in recorder.st.subs, index);
+    match winui_control_for(in recorder.st, source.widget) {
+        Option::Some(control) => match winui_event(control, source.event) {
+            Option::Some(event) => Option::Some(WinUiSubscription { source: source, event: event }),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn winui_control(in recorder: Recorder, session: u64, serial: u64) -> Option[WinUiControl] {
+    if !session_ok(in recorder.st, session) {
+        return Option::None;
+    }
+    winui_control_for(in recorder.st, serial)
+}
+
+fn winui_control_for(in state: RState, serial: u64) -> Option[WinUiControl] {
+    let index = widget_index(in state, serial);
+    if index == NONE_ID {
+        return Option::None;
+    }
+    control_for_kind(rwidget(in state.widgets, index).kind)
+}
+
+fn control_for_kind(kind: u64) -> Option[WinUiControl] {
+    if kind == WidgetKind::Container {
+        Option::Some(WinUiControl::StackPanel)
+    } else if kind == WidgetKind::Text {
+        Option::Some(WinUiControl::TextBlock)
+    } else if kind == WidgetKind::Button {
+        Option::Some(WinUiControl::Button)
+    } else if kind == WidgetKind::Input {
+        Option::Some(WinUiControl::TextBox)
+    } else {
+        Option::None
+    }
+}
+
+pub fn winui_property(control: WinUiControl, property: u64) -> Option[WinUiProperty] {
+    if property == Prop::Text {
+        match control {
+            WinUiControl::TextBlock => Option::Some(WinUiProperty::Text),
+            WinUiControl::Button => Option::Some(WinUiProperty::Content),
+            WinUiControl::TextBox => Option::Some(WinUiProperty::PlaceholderText),
+            WinUiControl::StackPanel => Option::None,
+        }
+    } else if property == Prop::Value {
+        match control {
+            WinUiControl::TextBox => Option::Some(WinUiProperty::Text),
+            _ => Option::None,
+        }
+    } else if property == Prop::Enabled {
+        match control {
+            WinUiControl::Button => Option::Some(WinUiProperty::IsEnabled),
+            WinUiControl::TextBox => Option::Some(WinUiProperty::IsEnabled),
+            _ => Option::Some(WinUiProperty::SubtreeEnabled),
+        }
+    } else if property == Prop::Visible {
+        Option::Some(WinUiProperty::Visibility)
+    } else if property == Prop::Width {
+        Option::Some(WinUiProperty::Width)
+    } else {
+        Option::None
+    }
+}
+
+pub fn winui_event(control: WinUiControl, event: u64) -> Option[WinUiEvent] {
+    match control {
+        WinUiControl::Button => if event == Event::Click {
+            Option::Some(WinUiEvent::Click)
+        } else if event == Event::Focused {
+            Option::Some(WinUiEvent::GotFocus)
+        } else {
+            Option::None
+        },
+        WinUiControl::TextBox => if event == Event::Changed {
+            Option::Some(WinUiEvent::TextChanged)
+        } else if event == Event::Focused {
+            Option::Some(WinUiEvent::GotFocus)
+        } else {
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
+test {
+    fn input_with_handler(in reconciler: Reconciler, key: u64, handler: u64) -> Prepared {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(key);
+        words.push(1);
+        words.push(key);
+        words.push(WidgetKind::Input);
+        words.push(0);
+        words.push(1);
+        words.push(0);
+        words.push(Event::Changed);
+        words.push(handler);
+        let text = ChunkSeq::new[u8]();
+        reconciler_prepare(in reconciler, true, in words.as_slice(), in text.as_slice())
+    }
+
+    @test
+    fn winui_retains_input_when_replacing_a_subscription() -> bool {
+        let mut limits = ChunkSeq::new[u64]();
+        for i in 0..8 {
+            limits.push(16);
+        }
+        let session = 19;
+        let key = 41;
+        let initial_handler = 2;
+        let replacement_handler = 3;
+        let mut reconciler = reconciler_new(session, in limits.as_slice());
+        let mut live = recorder_new(in limits.as_slice());
+        let initial = input_with_handler(in reconciler, key, initial_handler);
+        let mounted = match winui_stage_prepared(in live, in initial) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        if winui_publish(inout live, in mounted) != Option::None {
+            return false;
+        }
+        reconciler_reserve(inout reconciler, in initial);
+        reconciler_adopt(inout reconciler, in initial);
+        let serial = match reconciler_widget(in reconciler, key) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let old = match reconciler_subscription(in reconciler, key, Event::Changed) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let update = input_with_handler(in reconciler, key, replacement_handler);
+        let staged = match winui_stage_prepared(in live, in update) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        if recorder_dispatch(in live, session, old) != Result::Ok(initial_handler)
+            || winui_root(in staged, session) != Option::Some(serial)
+            || winui_publish(inout live, in staged) != Option::None
+        {
+            return false;
+        }
+        reconciler_reserve(inout reconciler, in update);
+        reconciler_adopt(inout reconciler, in update);
+        match reconciler_subscription(in reconciler, key, Event::Changed) {
+            Option::Some(replacement) =>
+                replacement != old
+                    && recorder_dispatch(in live, session, old)
+                        == Result::Err(BackendFault::StaleSubscription)
+                    && recorder_dispatch(in live, session, replacement)
+                        == Result::Ok(replacement_handler),
+            Option::None => false,
+        }
+    }
+
+    @test
+    fn winui_stages_before_publication_and_rejects_stale_updates() -> bool {
+        let mut limits = ChunkSeq::new[u64]();
+        for i in 0..8 {
+            limits.push(4);
+        }
+        let words = ChunkSeq::new[u64]();
+        let text = ChunkSeq::new[u8]();
+        let mut live = recorder_new(in limits.as_slice());
+        let staged = match winui_stage(in live, 19, 0, 1, in words.as_slice(), in text.as_slice()) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        if live.st.revision != 0 || staged.st.revision != 1 {
+            return false;
+        }
+        match winui_publish(inout live, in staged) {
+            Option::Some(_) => return false,
+            Option::None => (),
+        }
+        match winui_publish(inout live, in staged) {
+            Option::Some(BackendFault::StaleRevision) => (),
+            _ => return false,
+        }
+        match winui_stage(in live, 19, 0, 1, in words.as_slice(), in text.as_slice()) {
+            Result::Err(BackendFault::StaleRevision) => live.st.revision == 1,
+            _ => false,
+        }
+    }
+}

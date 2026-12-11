@@ -1,0 +1,319 @@
+use @vesper/aura::{Recorder, recorder_dispatch};
+use @vesper/aura::winui::{WinUiEvent, WinUiSubscriptionEdit, winui_subscription};
+use self::constants::{
+    ADD_CLICK_OFFSET, ADD_GOT_FOCUS_OFFSET, ADD_TEXT_CHANGED_OFFSET, BUTTON_BASE_IID_HIGH,
+    BUTTON_BASE_IID_LOW, DELEGATE_OWNER_THREAD_OFFSET, DELEGATE_PENDING_OFFSET, ITEXTBOX_IID_HIGH,
+    ITEXTBOX_IID_LOW, IUIELEMENT_IID_HIGH, IUIELEMENT_IID_LOW, NULL, REMOVE_CLICK_OFFSET,
+    REMOVE_GOT_FOCUS_OFFSET, REMOVE_TEXT_CHANGED_OFFSET, ROUTED_HANDLER_IID_HIGH,
+    ROUTED_HANDLER_IID_LOW, TEXT_CHANGED_DELEGATE_IID_HIGH, TEXT_CHANGED_DELEGATE_IID_LOW
+};
+use self::delegates::{delegate_release, new_event_delegate};
+use self::interop::{
+    call_pointer, call_word_out, query_interface, read_pointer, release_if_present, write_word
+};
+use self::topology::{find_native_node, NativeTreeNode};
+
+pub copy struct EventCheckpoint {
+    pub serial: u64,
+    pub pending: u64
+}
+
+pub copy struct NativeSubscription {
+    pub serial: u64,
+    pub source: u64,
+    pub delegate: u64,
+    pub add: u64,
+    pub remove: u64,
+    pub token: u64,
+    pub connected: bool
+}
+
+pub fn capture_pending_events(
+    in subscriptions: ChunkSeq[NativeSubscription]
+) -> ChunkSeq[EventCheckpoint] eff [Ffi[AuraPackageGraph]] {
+    let mut events = ChunkSeq::with_capacity[EventCheckpoint](subscriptions.len());
+    for index in 0..subscriptions.len() {
+        match subscriptions.try_get(index) {
+            Option::Some(subscription) =>
+                events.push(EventCheckpoint {
+                    serial: subscription.serial,
+                    pending: read_pointer(wrapping_add(
+                        subscription.delegate,
+                        DELEGATE_PENDING_OFFSET
+                    ))
+                }),
+            Option::None => (),
+        }
+    }
+    events
+}
+
+pub fn restore_pending_events(
+    in subscriptions: ChunkSeq[NativeSubscription],
+    in events: ChunkSeq[EventCheckpoint]
+) -> bool eff [Ffi[AuraPackageGraph]] {
+    for index in 0..events.len() {
+        let event = match events.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let slot = match find_subscription(in subscriptions, event.serial) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match subscriptions.try_get(slot) {
+            Option::Some(subscription) =>
+                write_word(
+                    wrapping_add(subscription.delegate, DELEGATE_PENDING_OFFSET),
+                    event.pending
+                ),
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+fn create_subscription(
+    in nodes: ChunkSeq[NativeTreeNode],
+    in staged: Recorder,
+    session: u64,
+    serial: u64
+) -> Option[NativeSubscription] eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let subscription = match winui_subscription(in staged, session, serial) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let node = match find_native_node(in nodes, subscription.source.widget) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    connect_native_event(node.object, subscription.event, serial)
+}
+
+fn connect_native_event(
+    object: u64,
+    event: WinUiEvent,
+    serial: u64
+) -> Option[NativeSubscription] eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let (first, second, add, remove) = match event {
+        WinUiEvent::Click =>
+            (BUTTON_BASE_IID_LOW, BUTTON_BASE_IID_HIGH, ADD_CLICK_OFFSET, REMOVE_CLICK_OFFSET),
+        WinUiEvent::TextChanged =>
+            (
+                ITEXTBOX_IID_LOW,
+                ITEXTBOX_IID_HIGH,
+                ADD_TEXT_CHANGED_OFFSET,
+                REMOVE_TEXT_CHANGED_OFFSET
+            ),
+        WinUiEvent::GotFocus =>
+            (
+                IUIELEMENT_IID_LOW,
+                IUIELEMENT_IID_HIGH,
+                ADD_GOT_FOCUS_OFFSET,
+                REMOVE_GOT_FOCUS_OFFSET
+            ),
+    };
+    let delegate_id = match event {
+        WinUiEvent::TextChanged =>
+            InterfaceId {
+                first: TEXT_CHANGED_DELEGATE_IID_LOW,
+                second: TEXT_CHANGED_DELEGATE_IID_HIGH
+            },
+        _ => InterfaceId { first: ROUTED_HANDLER_IID_LOW, second: ROUTED_HANDLER_IID_HIGH },
+    };
+    let source = query_interface(object, InterfaceId { first, second });
+    if source == NULL {
+        return Option::None;
+    }
+    let delegate = new_event_delegate(serial, delegate_id);
+    if delegate == NULL {
+        release_if_present(source);
+        return Option::None;
+    }
+    match call_word_out(source, add, delegate) {
+        Option::Some(token) =>
+            Option::Some(NativeSubscription {
+                serial,
+                source,
+                delegate,
+                add,
+                remove,
+                token,
+                connected: true
+            }),
+        Option::None => {
+            let _ = delegate_release(delegate);
+            release_if_present(source);
+            Option::None
+        },
+    }
+}
+
+pub fn find_subscription(
+    in subscriptions: ChunkSeq[NativeSubscription],
+    serial: u64
+) -> Option[u64] {
+    for index in 0..subscriptions.len() {
+        match subscriptions.try_get(index) {
+            Option::Some(subscription) => {
+                if subscription.serial == serial {
+                    return Option::Some(index);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+pub fn subscription_is_connected(
+    in subscriptions: ChunkSeq[NativeSubscription],
+    serial: u64
+) -> bool {
+    match find_subscription(in subscriptions, serial) {
+        Option::Some(index) => match subscriptions.try_get(index) {
+            Option::Some(value) => value.connected,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+pub fn take_native_event(
+    in subscriptions: ChunkSeq[NativeSubscription],
+    in live: Recorder,
+    session: u64,
+    serial: u64
+) -> Option[u64] eff [Ffi[AuraPackageGraph]] {
+    let index = match find_subscription(in subscriptions, serial) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let registration = match subscriptions.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !registration.connected {
+        return Option::None;
+    }
+    let owner = read_pointer(wrapping_add(registration.delegate, DELEGATE_OWNER_THREAD_OFFSET));
+    if owner != widen_u64(AuraPackageGraph::GetCurrentThreadId()) {
+        return Option::None;
+    }
+    let mailbox = wrapping_add(registration.delegate, DELEGATE_PENDING_OFFSET);
+    let pending = read_pointer(mailbox);
+    if pending != serial {
+        return Option::None;
+    }
+    write_word(mailbox, 0);
+    match recorder_dispatch(in live, session, pending) {
+        Result::Ok(handler) => Option::Some(handler),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn update_subscription(
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    serial: u64,
+    connect: bool
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let index = match find_subscription(in subscriptions, serial) {
+        Option::Some(index) => index,
+        Option::None => return false,
+    };
+    let mut subscription = match subscriptions.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if subscription.connected == connect {
+        return false;
+    }
+    if connect {
+        match call_word_out(subscription.source, subscription.add, subscription.delegate) {
+            Option::Some(token) => subscription.token = token,
+            Option::None => return false,
+        }
+    } else if !call_pointer(subscription.source, subscription.remove, subscription.token) {
+        return false;
+    }
+    subscription.connected = connect;
+    subscriptions.try_set(index, subscription)
+}
+
+pub fn prune_subscriptions(
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    all: bool
+) eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut index: u64 = 0;
+    while index < subscriptions.len() {
+        let subscription = match subscriptions.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return,
+        };
+        if all || !subscription.connected {
+            if subscription.connected {
+                let _ = call_pointer(subscription.source, subscription.remove, subscription.token);
+            }
+            let _ = delegate_release(subscription.delegate);
+            release_if_present(subscription.source);
+            let last = wrapping_sub(subscriptions.len(), 1);
+            match subscriptions.try_get(last) {
+                Option::Some(value) => {
+                    let _ = subscriptions.try_set(index, value);
+                },
+                Option::None => (),
+            }
+            subscriptions.truncate(last);
+        } else {
+            index = wrapping_add(index, 1);
+        }
+    }
+}
+
+pub fn apply_subscription_edits(
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    in nodes: ChunkSeq[NativeTreeNode],
+    in staged: Recorder,
+    session: u64,
+    in edits: ChunkSeq[WinUiSubscriptionEdit]
+) -> u64 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    for index in 0..edits.len() {
+        match edits.try_get(index) {
+            Option::Some(WinUiSubscriptionEdit::Connect(serial)) =>
+                match create_subscription(in nodes, in staged, session, serial)
+            {
+                Option::Some(value) => subscriptions.push(value),
+                Option::None => return index,
+            },
+            Option::Some(WinUiSubscriptionEdit::Disconnect(serial)) => {
+                if !update_subscription(inout subscriptions, serial, false) {
+                    return index;
+                }
+            },
+            Option::None => return index,
+        }
+    }
+    edits.len()
+}
+
+pub fn undo_subscription_edits(
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    in edits: ChunkSeq[WinUiSubscriptionEdit],
+    applied: u64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut index = applied;
+    let mut restored = true;
+    while index != 0 {
+        index = wrapping_sub(index, 1);
+        let undone = match edits.try_get(index) {
+            Option::Some(WinUiSubscriptionEdit::Connect(serial)) =>
+                update_subscription(inout subscriptions, serial, false),
+            Option::Some(WinUiSubscriptionEdit::Disconnect(serial)) =>
+                update_subscription(inout subscriptions, serial, true),
+            Option::None => false,
+        };
+        restored = restored && undone;
+    }
+    prune_subscriptions(inout subscriptions, false);
+    restored
+}

@@ -1,0 +1,540 @@
+use @vesper/aura::{
+    BackendFault, Prepared, Reconciler, Recorder, reconciler_adopt, reconciler_commit_check,
+    reconciler_new, reconciler_prepare, reconciler_reserve, reconciler_revision,
+    reconciler_subscription, recorder_dispatch, recorder_new
+};
+use @vesper/aura::codes::{Event};
+use @vesper/aura::winui::{
+    winui_subscription_edits, winui_child_edits, winui_publish, winui_root, winui_stage_prepared
+};
+use self::constants::{
+    AURA_LIMIT_FIELDS, CONTROL_ACTIVATION_FAILED, ELEMENT_VECTOR_GET_SIZE_OFFSET,
+    INPUT_EVENTS_FAILED, IWINDOW_ACTIVATE_OFFSET, IWINDOW_CLOSE_OFFSET, IWINDOW_CONTENT_OFFSET,
+    IWINDOW_GET_VISIBLE_OFFSET, IWINDOW_IID_HIGH, IWINDOW_IID_LOW, NULL, SMOKE_BUTTON_KEY,
+    SMOKE_EXTRA_INDEX, SMOKE_INPUT_INDEX, SMOKE_INPUT_KEY, SMOKE_LIMIT, SMOKE_SESSION,
+    THREAD_OWNERSHIP_FAILED, UPDATED_COUNTER_CLICK_HANDLER, WIDGET_LIFETIME_FAILED,
+    WINDOW_ACTIVATION_FAILED, WINDOW_CLOSE_FAILED, WINDOW_CONTENT_FAILED, WINDOW_ROLLBACK_FAILED,
+    WINDOW_SUBSCRIPTION_FAILED, WINDOW_TEXT_FAILED
+};
+use self::counter_events::{observe_click, verify_event_thread};
+use self::counter_view::{counter_tree, ExtraLabel};
+use self::interop::{
+    activate, call_action, call_out_pointer, call_out_value, call_pointer, query_interface,
+    release_interface
+};
+use self::subscriptions::{
+    apply_subscription_edits, NativeSubscription, prune_subscriptions, subscription_is_connected,
+    undo_subscription_edits
+};
+use self::topology::{
+    apply_child_edits, find_native_node, native_child_is, native_children_empty, native_order,
+    NativeTreeNode, publish_native_destroys, release_native_tail, undo_child_edits,
+    winui_child_serial
+};
+
+use self::transaction::{commit_native_update};
+use self::constants::{ITEXTBLOCK_GET_TEXT_OFFSET, ITEXTBLOCK_IID_HIGH, ITEXTBLOCK_IID_LOW};
+use self::interop::{class_string, same_native_text};
+
+pub copy struct CounterControls {
+    pub owner_thread: u32,
+    pub vector: u64,
+    pub label: u64,
+    pub button: u64,
+    pub input: u64
+}
+
+fn counter_text_is(
+    label: u64,
+    in expected: Str
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let text = query_interface(
+        label,
+        InterfaceId { first: ITEXTBLOCK_IID_LOW, second: ITEXTBLOCK_IID_HIGH }
+    );
+    if text == NULL {
+        return false;
+    }
+    let actual = call_out_pointer(text, ITEXTBLOCK_GET_TEXT_OFFSET);
+    let _ = release_interface(text);
+    let matched = match class_string(in expected, wrapping_u32(expected.as_bytes().len())) {
+        Option::Some(value) => {
+            let equal = same_native_text(actual, value);
+            let _ = AuraWinRt::WindowsDeleteString(value);
+            equal
+        },
+        Option::None => false,
+    };
+    let _ = AuraWinRt::WindowsDeleteString(actual);
+    matched
+}
+
+fn verify_widget_churn(
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    controls: CounterControls
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let insert = prepare_counter(in reconciler, in "1", true, ExtraLabel::FixedWidth);
+    let retained = nodes.len();
+    let revision = reconciler_revision(in reconciler);
+    if !commit_native_update(
+        inout reconciler,
+        inout live,
+        inout nodes,
+        inout subscriptions,
+        in insert,
+        SMOKE_SESSION,
+        controls.owner_thread,
+        true
+    )
+        || nodes.len() != retained
+        || reconciler_revision(in reconciler) != revision
+        || call_out_value(controls.vector, ELEMENT_VECTOR_GET_SIZE_OFFSET)
+            != Option::Some(SMOKE_EXTRA_INDEX)
+        || !native_order(controls, true)
+        || !commit_native_update(
+            inout reconciler,
+            inout live,
+            inout nodes,
+            inout subscriptions,
+            in insert,
+            SMOKE_SESSION,
+            controls.owner_thread,
+            false
+        )
+    {
+        return false;
+    }
+    let root = match winui_root(in live, SMOKE_SESSION) {
+        Option::Some(root) => root,
+        Option::None => return false,
+    };
+    let serial = winui_child_serial(in live, root, SMOKE_EXTRA_INDEX);
+    let checked = match find_native_node(in nodes, serial) {
+        Option::Some(node) => native_child_is(controls.vector, SMOKE_EXTRA_INDEX, node.element),
+        Option::None => false,
+    };
+    let reset_width = prepare_counter(in reconciler, in "1", true, ExtraLabel::AutomaticWidth);
+    if !checked
+        || !commit_native_update(
+            inout reconciler,
+            inout live,
+            inout nodes,
+            inout subscriptions,
+            in reset_width,
+            SMOKE_SESSION,
+            controls.owner_thread,
+            false
+        )
+    {
+        return false;
+    }
+    let remove = prepare_counter(in reconciler, in "1", true, ExtraLabel::Omitted);
+    if !checked
+        || !commit_native_update(
+            inout reconciler,
+            inout live,
+            inout nodes,
+            inout subscriptions,
+            in remove,
+            SMOKE_SESSION,
+            controls.owner_thread,
+            false
+        )
+    {
+        return false;
+    }
+    match find_native_node(in nodes, serial) {
+        Option::None =>
+            call_out_value(controls.vector, ELEMENT_VECTOR_GET_SIZE_OFFSET)
+                == Option::Some(SMOKE_EXTRA_INDEX)
+                && native_order(controls, true),
+        Option::Some(_) => false,
+    }
+}
+
+fn prepare_counter(
+    in reconciler: Reconciler,
+    in count: Str,
+    reversed: bool,
+    extra: ExtraLabel
+) -> Prepared {
+    let bytes = count.as_bytes();
+    let placeholder = "Counter input — café".as_bytes();
+    let caption = if reversed {
+        "Increment again ✓"
+    } else {
+        "Increment"
+    };
+    let caption_bytes = caption.as_bytes();
+    let tree = counter_tree(bytes.len(), placeholder.len(), caption_bytes.len(), reversed, extra);
+    let mut text_buffer = ChunkSeq::new[u8]();
+    text_buffer.extend(in bytes);
+    text_buffer.extend(in placeholder);
+    text_buffer.extend(in caption_bytes);
+    reconciler_prepare(in reconciler, true, in tree.as_slice(), in text_buffer.as_slice())
+}
+
+fn verify_unmount(
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    window: u64,
+    panel: u64,
+    controls: CounterControls,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription]
+) -> i64 eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let click = match reconciler_subscription(in reconciler, SMOKE_BUTTON_KEY, Event::Click) {
+        Option::Some(serial) => serial,
+        Option::None => return WINDOW_SUBSCRIPTION_FAILED,
+    };
+    match recorder_dispatch(in live, SMOKE_SESSION, click) {
+        Result::Ok(handler) => {
+            if handler != UPDATED_COUNTER_CLICK_HANDLER {
+                return WINDOW_SUBSCRIPTION_FAILED;
+            }
+        },
+        Result::Err(_) => return WINDOW_SUBSCRIPTION_FAILED,
+    }
+    if !unmount_counter(
+        inout reconciler,
+        inout live,
+        window,
+        panel,
+        controls,
+        inout nodes,
+        inout subscriptions
+    ) {
+        return WINDOW_CLOSE_FAILED;
+    }
+    match recorder_dispatch(in live, SMOKE_SESSION, click) {
+        Result::Err(BackendFault::StaleSubscription) => 0,
+        _ => WINDOW_SUBSCRIPTION_FAILED,
+    }
+}
+
+fn unmount_counter(
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    window: u64,
+    panel: u64,
+    controls: CounterControls,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription]
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if controls.owner_thread != AuraPackageGraph::GetCurrentThreadId() {
+        return false;
+    }
+    let words = ChunkSeq::new[u64]();
+    let text = ChunkSeq::new[u8]();
+    let prepared = reconciler_prepare(
+        in reconciler,
+        false,
+        in words.as_slice(),
+        in text.as_slice()
+    );
+    reconciler_reserve(inout reconciler, in prepared);
+    if reconciler_commit_check(in reconciler, in prepared) != 0 {
+        return false;
+    }
+    let staged = match winui_stage_prepared(in live, in prepared) {
+        Result::Ok(recorder) => recorder,
+        Result::Err(_) => return false,
+    };
+    let subscription_edits = winui_subscription_edits(in prepared);
+    let subscription_count = apply_subscription_edits(
+        inout subscriptions,
+        in nodes,
+        in staged,
+        SMOKE_SESSION,
+        in subscription_edits
+    );
+    if subscription_count != subscription_edits.len() {
+        let _ = undo_subscription_edits(
+            inout subscriptions,
+            in subscription_edits,
+            subscription_count
+        );
+        return false;
+    }
+    let edits = winui_child_edits(in prepared);
+    let applied = apply_child_edits(in nodes, in edits);
+    if applied != edits.len()
+        || !native_children_empty(controls.vector)
+        || !call_pointer(window, IWINDOW_CONTENT_OFFSET, NULL)
+    {
+        let _ = undo_child_edits(in nodes, in edits, applied);
+        let _ = undo_subscription_edits(
+            inout subscriptions,
+            in subscription_edits,
+            subscription_count
+        );
+        return false;
+    }
+    match winui_publish(inout live, in staged) {
+        Option::Some(_) => {
+            let _ = undo_child_edits(in nodes, in edits, applied);
+            let _ = call_pointer(window, IWINDOW_CONTENT_OFFSET, panel);
+            let _ = undo_subscription_edits(
+                inout subscriptions,
+                in subscription_edits,
+                subscription_count
+            );
+            false
+        },
+        Option::None => {
+            reconciler_adopt(inout reconciler, in prepared);
+            prune_subscriptions(inout subscriptions, false);
+            publish_native_destroys(inout nodes, in prepared);
+            match winui_root(in live, SMOKE_SESSION) {
+                Option::Some(_) => false,
+                Option::None => nodes.len() == 0 && subscriptions.len() == 0,
+            }
+        },
+    }
+}
+
+fn show_window(window: u64) -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut limits = ChunkSeq::with_capacity[u64](AURA_LIMIT_FIELDS);
+    for i in 0..AURA_LIMIT_FIELDS {
+        limits.push(SMOKE_LIMIT);
+    }
+    let mut reconciler = reconciler_new(SMOKE_SESSION, in limits.as_slice());
+    let mut live = recorder_new(in limits.as_slice());
+    let initial = prepare_counter(in reconciler, in "0", false, ExtraLabel::Omitted);
+    let owner_thread = AuraPackageGraph::GetCurrentThreadId();
+    let mut nodes = ChunkSeq::new[NativeTreeNode]();
+    let mut subscriptions = ChunkSeq::new[NativeSubscription]();
+    let mounted = commit_native_update(
+        inout reconciler,
+        inout live,
+        inout nodes,
+        inout subscriptions,
+        in initial,
+        SMOKE_SESSION,
+        owner_thread,
+        false
+    );
+    let status = if mounted {
+        run_counter(
+            window,
+            inout reconciler,
+            inout live,
+            inout nodes,
+            inout subscriptions,
+            owner_thread
+        )
+    } else {
+        WINDOW_CONTENT_FAILED
+    };
+    prune_subscriptions(inout subscriptions, true);
+    release_native_tail(inout nodes, 0);
+    status
+}
+
+fn run_counter(
+    window: u64,
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    owner_thread: u32
+) -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let root = match winui_root(in live, SMOKE_SESSION) {
+        Option::Some(value) => value,
+        Option::None => return WINDOW_CONTENT_FAILED,
+    };
+    let panel = find_native_node(in nodes, root);
+    let label = find_native_node(in nodes, winui_child_serial(in live, root, 0));
+    let button = find_native_node(in nodes, winui_child_serial(in live, root, 1));
+    let input = find_native_node(in nodes, winui_child_serial(in live, root, SMOKE_INPUT_INDEX));
+    match (panel, label, button, input) {
+        (Option::Some(panel), Option::Some(label), Option::Some(button), Option::Some(input)) =>
+            run_bound_counter(
+                window,
+                inout reconciler,
+                inout live,
+                inout nodes,
+                inout subscriptions,
+                owner_thread,
+                panel,
+                label,
+                button,
+                input
+            ),
+        _ => CONTROL_ACTIVATION_FAILED,
+    }
+}
+
+fn run_bound_counter(
+    window: u64,
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    owner_thread: u32,
+    panel: NativeTreeNode,
+    label: NativeTreeNode,
+    button: NativeTreeNode,
+    input: NativeTreeNode
+) -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let controls = CounterControls {
+        owner_thread,
+        vector: panel.vector,
+        label: label.element,
+        button: button.element,
+        input: input.element
+    };
+    counter_updates(
+        window,
+        panel.element,
+        controls,
+        inout reconciler,
+        inout live,
+        inout nodes,
+        inout subscriptions
+    )
+}
+
+fn counter_updates(
+    window: u64,
+    panel: u64,
+    controls: CounterControls,
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription]
+) -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if !call_pointer(window, IWINDOW_CONTENT_OFFSET, panel) {
+        WINDOW_CONTENT_FAILED
+    } else if !call_action(window, IWINDOW_ACTIVATE_OFFSET)
+        || call_out_pointer(window, IWINDOW_GET_VISIBLE_OFFSET) != 1
+    {
+        WINDOW_ACTIVATION_FAILED
+    } else {
+        let click = match reconciler_subscription(in reconciler, SMOKE_BUTTON_KEY, Event::Click) {
+            Option::Some(serial) => serial,
+            Option::None => return WINDOW_SUBSCRIPTION_FAILED,
+        };
+        if !verify_event_thread(in subscriptions, click) {
+            return THREAD_OWNERSHIP_FAILED;
+        }
+        let status = observe_click(controls.button, in live, in subscriptions, click, true);
+        let update = prepare_counter(in reconciler, in "1", true, ExtraLabel::Omitted);
+        if status != 0 {
+            status
+        } else if !commit_native_update(
+            inout reconciler,
+            inout live,
+            inout nodes,
+            inout subscriptions,
+            in update,
+            SMOKE_SESSION,
+            controls.owner_thread,
+            true
+        ) {
+            WINDOW_ROLLBACK_FAILED
+        } else if !subscription_is_connected(in subscriptions, click)
+            || !native_order(controls, false)
+            || !counter_text_is(controls.label, in "0")
+        {
+            WINDOW_ROLLBACK_FAILED
+        } else if !commit_native_update(
+            inout reconciler,
+            inout live,
+            inout nodes,
+            inout subscriptions,
+            in update,
+            SMOKE_SESSION,
+            controls.owner_thread,
+            false
+        ) {
+            WINDOW_TEXT_FAILED
+        } else {
+            if !counter_text_is(controls.label, in "1") {
+                return WINDOW_TEXT_FAILED;
+            }
+            if !native_order(controls, true)
+                || subscription_is_connected(in subscriptions, click)
+                || recorder_dispatch(in live, SMOKE_SESSION, click)
+                    != Result::Err(BackendFault::StaleSubscription)
+            {
+                return WINDOW_SUBSCRIPTION_FAILED;
+            }
+            let replaced_click = match reconciler_subscription(
+                in reconciler,
+                SMOKE_BUTTON_KEY,
+                Event::Click
+            ) {
+                Option::Some(serial) => serial,
+                Option::None => return WINDOW_SUBSCRIPTION_FAILED,
+            };
+            let blocked = observe_click(
+                controls.button,
+                in live,
+                in subscriptions,
+                replaced_click,
+                false
+            );
+            if blocked != 0 {
+                return blocked;
+            }
+            if !verify_widget_churn(
+                inout reconciler,
+                inout live,
+                inout nodes,
+                inout subscriptions,
+                controls
+            ) {
+                return WIDGET_LIFETIME_FAILED;
+            }
+            let change = reconciler_subscription(in reconciler, SMOKE_INPUT_KEY, Event::Changed);
+            let focus = reconciler_subscription(in reconciler, SMOKE_INPUT_KEY, Event::Focused);
+            match (change, focus) {
+                (Option::Some(change_serial), Option::Some(focus_serial)) => {
+                    if subscription_is_connected(in subscriptions, change_serial)
+                        && subscription_is_connected(in subscriptions, focus_serial)
+                    {
+                        verify_unmount(
+                            inout reconciler,
+                            inout live,
+                            window,
+                            panel,
+                            controls,
+                            inout nodes,
+                            inout subscriptions
+                        )
+                    } else {
+                        INPUT_EVENTS_FAILED
+                    }
+                },
+                _ => WINDOW_SUBSCRIPTION_FAILED,
+            }
+        }
+    }
+}
+
+pub fn probe_window() -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let instance = activate(in "Microsoft.UI.Xaml.Window");
+    if instance == NULL {
+        return WINDOW_ACTIVATION_FAILED;
+    }
+    let window = query_interface(
+        instance,
+        InterfaceId { first: IWINDOW_IID_LOW, second: IWINDOW_IID_HIGH }
+    );
+    let _ = release_interface(instance);
+    if window == NULL {
+        return WINDOW_ACTIVATION_FAILED;
+    }
+    let status = show_window(window);
+    let closed = call_action(window, IWINDOW_CLOSE_OFFSET);
+    let released = release_interface(window);
+    if status == 0 && (!closed || !released) {
+        WINDOW_CLOSE_FAILED
+    } else {
+        status
+    }
+}

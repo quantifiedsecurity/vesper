@@ -1,0 +1,84 @@
+use @vesper/aura::{
+    Prepared, Reconciler, Recorder, reconciler_adopt, reconciler_commit_check, reconciler_reserve,
+    reconciler_revision
+};
+use @vesper/aura::winui::{
+    winui_child_edits, winui_property_edits, winui_publish, winui_stage_prepared,
+    winui_subscription_edits
+};
+use self::properties::{NativePropertyUndo, apply_native_properties, finish_native_properties};
+use self::subscriptions::{
+    NativeSubscription, apply_subscription_edits, capture_pending_events, prune_subscriptions,
+    restore_pending_events, undo_subscription_edits
+};
+use self::topology::{
+    NativeTreeNode, apply_child_edits, prepare_native_creates, publish_native_destroys,
+    release_native_tail, undo_child_edits
+};
+
+// Keep the old native objects and event registrations alive until publication.
+// The smoke test can force rejection after replay to exercise every journal.
+pub fn commit_native_update(
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    in prepared: Prepared,
+    session: u64,
+    owner_thread: u32,
+    reject_after_replay: bool
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if owner_thread != AuraPackageGraph::GetCurrentThreadId() {
+        return false;
+    }
+    let revision = reconciler_revision(in reconciler);
+    reconciler_reserve(inout reconciler, in prepared);
+    if reconciler_commit_check(in reconciler, in prepared) != 0 {
+        return false;
+    }
+    let staged = match winui_stage_prepared(in live, in prepared) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let retained = nodes.len();
+    let pending = capture_pending_events(in subscriptions);
+    if !prepare_native_creates(inout nodes, in prepared) {
+        return false;
+    }
+    let children = winui_child_edits(in prepared);
+    let child_count = apply_child_edits(in nodes, in children);
+    let properties = winui_property_edits(in live, in staged, in prepared);
+    let mut undo = ChunkSeq::new[NativePropertyUndo]();
+    let applied = child_count == children.len()
+        && apply_native_properties(inout undo, in nodes, in staged, session, in properties);
+    let events = winui_subscription_edits(in prepared);
+    let event_count = if applied {
+        apply_subscription_edits(inout subscriptions, in nodes, in staged, session, in events)
+    } else {
+        0
+    };
+    let complete = applied && event_count == events.len();
+    if complete && !reject_after_replay {
+        match winui_publish(inout live, in staged) {
+            Option::None => {
+                reconciler_adopt(inout reconciler, in prepared);
+                prune_subscriptions(inout subscriptions, false);
+                publish_native_destroys(inout nodes, in prepared);
+                return finish_native_properties(inout undo, false);
+            },
+            Option::Some(_) => (),
+        }
+    }
+    let events_restored = undo_subscription_edits(inout subscriptions, in events, event_count);
+    let properties_restored = finish_native_properties(inout undo, true);
+    let children_restored = undo_child_edits(in nodes, in children, child_count);
+    let pending_restored = restore_pending_events(in subscriptions, in pending);
+    release_native_tail(inout nodes, retained);
+    reject_after_replay
+        && complete
+        && events_restored
+        && properties_restored
+        && children_restored
+        && pending_restored
+        && reconciler_revision(in reconciler) == revision
+}

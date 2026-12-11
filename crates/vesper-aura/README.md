@@ -12,9 +12,14 @@ This host library implements a bounded keyed view runtime and
 an executable recording backend. It is an initial library milestone for design
 [manuscript §37.2](../../docs/manuscript/README.md), not a Vesper compiler feature or a native UI toolkit.
 
-`examples/recorded_counter.rs` mounts a tree, dispatches a registered event to
-its trusted handler identity, applies one fine-grained slot change, and consumes
-a close decision to unmount it.
+## Examples
+
+- [Aura Kitchen Sink](vesper/examples/kitchen-sink/README.md) is an interactive
+  Vesper example for Windows. It shows native WinUI 3 controls, retained
+  updates, input events, and a layout that adapts as the window resizes.
+- [Recorded counter](examples/recorded_counter.rs) shows the recording backend.
+  It mounts a tree, dispatches a registered event, updates one slot, and unmounts
+  through a close decision.
 
 ## Accepted declarative data
 

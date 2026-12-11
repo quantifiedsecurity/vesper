@@ -1,0 +1,327 @@
+use @vesper/aura::{Recorder};
+use @vesper/aura::winui::{
+    WinUiPropertyEdit, WinUiPropertyValue, WinUiControl, WinUiProperty, winui_text_bytes
+};
+use self::constants::{
+    AUTO_WIDTH_BITS, CONTENT_CONTROL_IID_HIGH, CONTENT_CONTROL_IID_LOW, CONTROL_IID_HIGH,
+    CONTROL_IID_LOW, DEFAULT_OPTIONS, FRAMEWORK_ELEMENT_IID_HIGH, FRAMEWORK_ELEMENT_IID_LOW,
+    GET_CONTENT_OFFSET, GET_IS_ENABLED_OFFSET, GET_VISIBILITY_OFFSET, GET_WIDTH_OFFSET,
+    ITEXTBLOCK_GET_TEXT_OFFSET, ITEXTBLOCK_IID_HIGH, ITEXTBLOCK_IID_LOW, ITEXTBLOCK_PUT_TEXT_OFFSET,
+    ITEXTBOX_IID_HIGH, ITEXTBOX_IID_LOW, IUIELEMENT_IID_HIGH, IUIELEMENT_IID_LOW, NULL,
+    PUT_CONTENT_OFFSET, PUT_IS_ENABLED_OFFSET, PUT_VISIBILITY_OFFSET, PUT_WIDTH_OFFSET,
+    REJECT_INVALID_UTF8, TEXTBOX_GET_PLACEHOLDER_OFFSET, TEXTBOX_GET_TEXT_OFFSET,
+    TEXTBOX_PUT_PLACEHOLDER_OFFSET, TEXTBOX_PUT_TEXT_OFFSET, UTF16_UNIT_BYTES, UTF8_CODE_PAGE,
+    VARIANT_R8, VARIANT_UI1, VARIANT_UI4, VARIANT_UI8, VISIBILITY_COLLAPSED, VISIBILITY_VISIBLE,
+    WINDOWS_STRING_LIMIT
+};
+use self::interop::{
+    boxed_string, call_out_value, call_scalar, query_interface, release_if_present, same_native_text
+};
+use self::topology::{find_native_node, NativeTreeNode};
+
+copy enum NativePropertyKind {
+    NativeText,
+    NativeContent,
+    NativeVisible,
+    NativeWidth,
+    NativeEnabled
+}
+
+copy struct NativePropertyBinding {
+    target: u64,
+    getter: u64,
+    setter: u64,
+    variant: u16,
+    kind: NativePropertyKind
+}
+
+pub copy struct NativePropertyUndo {
+    pub binding: NativePropertyBinding,
+    pub previous: u64
+}
+
+fn native_property_binding(
+    node: NativeTreeNode,
+    property: WinUiProperty
+) -> Option[NativePropertyBinding] eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let (first, second, getter, setter, variant, kind) = match property {
+        WinUiProperty::Text => match node.control {
+            WinUiControl::TextBlock =>
+                (
+                    ITEXTBLOCK_IID_LOW,
+                    ITEXTBLOCK_IID_HIGH,
+                    ITEXTBLOCK_GET_TEXT_OFFSET,
+                    ITEXTBLOCK_PUT_TEXT_OFFSET,
+                    VARIANT_UI8,
+                    NativePropertyKind::NativeText
+                ),
+            WinUiControl::TextBox =>
+                (
+                    ITEXTBOX_IID_LOW,
+                    ITEXTBOX_IID_HIGH,
+                    TEXTBOX_GET_TEXT_OFFSET,
+                    TEXTBOX_PUT_TEXT_OFFSET,
+                    VARIANT_UI8,
+                    NativePropertyKind::NativeText
+                ),
+            _ => return Option::None,
+        },
+        WinUiProperty::PlaceholderText =>
+            (
+                ITEXTBOX_IID_LOW,
+                ITEXTBOX_IID_HIGH,
+                TEXTBOX_GET_PLACEHOLDER_OFFSET,
+                TEXTBOX_PUT_PLACEHOLDER_OFFSET,
+                VARIANT_UI8,
+                NativePropertyKind::NativeText
+            ),
+        WinUiProperty::Content =>
+            (
+                CONTENT_CONTROL_IID_LOW,
+                CONTENT_CONTROL_IID_HIGH,
+                GET_CONTENT_OFFSET,
+                PUT_CONTENT_OFFSET,
+                VARIANT_UI8,
+                NativePropertyKind::NativeContent
+            ),
+        WinUiProperty::Visibility =>
+            (
+                IUIELEMENT_IID_LOW,
+                IUIELEMENT_IID_HIGH,
+                GET_VISIBILITY_OFFSET,
+                PUT_VISIBILITY_OFFSET,
+                VARIANT_UI4,
+                NativePropertyKind::NativeVisible
+            ),
+        WinUiProperty::Width =>
+            (
+                FRAMEWORK_ELEMENT_IID_LOW,
+                FRAMEWORK_ELEMENT_IID_HIGH,
+                GET_WIDTH_OFFSET,
+                PUT_WIDTH_OFFSET,
+                VARIANT_R8,
+                NativePropertyKind::NativeWidth
+            ),
+        WinUiProperty::IsEnabled =>
+            (
+                CONTROL_IID_LOW,
+                CONTROL_IID_HIGH,
+                GET_IS_ENABLED_OFFSET,
+                PUT_IS_ENABLED_OFFSET,
+                VARIANT_UI1,
+                NativePropertyKind::NativeEnabled
+            ),
+        WinUiProperty::SubtreeEnabled => return Option::None,
+    };
+    let target = query_interface(node.object, InterfaceId { first, second });
+    if target == NULL {
+        Option::None
+    } else {
+        Option::Some(NativePropertyBinding { target, getter, setter, variant, kind })
+    }
+}
+
+fn release_property_value(kind: NativePropertyKind, value: u64) eff [Ffi[AuraWinRt], Ffi[AuraCom]] {
+    match kind {
+        NativePropertyKind::NativeText => {
+            let _ = AuraWinRt::WindowsDeleteString(value);
+        },
+        NativePropertyKind::NativeContent => release_if_present(value),
+        _ => (),
+    }
+}
+
+fn utf8_string(in bytes: ChunkSeq[u8]) -> Option[u64] eff [Ffi[AuraWinRt], Ffi[AuraPackageGraph]] {
+    if bytes.len() == 0 {
+        return Option::Some(NULL);
+    }
+    if bytes.len() > WINDOWS_STRING_LIMIT {
+        return Option::None;
+    }
+    let units = AuraPackageGraph::MultiByteToWideChar(
+        UTF8_CODE_PAGE,
+        REJECT_INVALID_UTF8,
+        in bytes.as_slice(),
+        NULL,
+        0
+    );
+    if units <= 0 {
+        return Option::None;
+    }
+    let heap = AuraPackageGraph::GetProcessHeap();
+    let buffer = AuraPackageGraph::HeapAlloc(
+        heap,
+        DEFAULT_OPTIONS,
+        wrapping_mul(wrapping_u64(units), UTF16_UNIT_BYTES)
+    );
+    if buffer == NULL {
+        return Option::None;
+    }
+    let written = AuraPackageGraph::MultiByteToWideChar(
+        UTF8_CODE_PAGE,
+        REJECT_INVALID_UTF8,
+        in bytes.as_slice(),
+        buffer,
+        units
+    );
+    let mut string = NULL;
+    let ready = written == units
+        && AuraWinRt::WindowsCreateStringFromBuffer(buffer, wrapping_u32(units), inout string) >= 0;
+    let _ = AuraPackageGraph::HeapFree(heap, DEFAULT_OPTIONS, buffer);
+    if ready {
+        Option::Some(string)
+    } else {
+        Option::None
+    }
+}
+
+fn native_property_value(
+    kind: NativePropertyKind,
+    value: WinUiPropertyValue,
+    in staged: Recorder,
+    session: u64
+) -> Option[u64] eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    match value {
+        WinUiPropertyValue::Default =>
+            Option::Some(match kind {
+                NativePropertyKind::NativeVisible => VISIBILITY_VISIBLE,
+                NativePropertyKind::NativeEnabled => 1,
+                NativePropertyKind::NativeWidth => AUTO_WIDTH_BITS,
+                _ => NULL,
+            }),
+        WinUiPropertyValue::Scalar(value) => match kind {
+            NativePropertyKind::NativeVisible =>
+                Option::Some(
+                    if value == 0 {
+                        VISIBILITY_COLLAPSED
+                    } else {
+                        VISIBILITY_VISIBLE
+                    }
+                ),
+            NativePropertyKind::NativeEnabled => Option::Some(value),
+            NativePropertyKind::NativeWidth => Option::Some(to_bits_f64(nearest_f64(value))),
+            _ => Option::None,
+        },
+        WinUiPropertyValue::TextSlot(serial) => {
+            let bytes = match winui_text_bytes(in staged, session, serial) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let text = match utf8_string(in bytes) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            match kind {
+                NativePropertyKind::NativeText => Option::Some(text),
+                NativePropertyKind::NativeContent => {
+                    let boxed = boxed_string(text);
+                    let _ = AuraWinRt::WindowsDeleteString(text);
+                    if boxed == NULL {
+                        Option::None
+                    } else {
+                        Option::Some(boxed)
+                    }
+                },
+                _ => {
+                    let _ = AuraWinRt::WindowsDeleteString(text);
+                    Option::None
+                },
+            }
+        },
+    }
+}
+
+fn native_property_equal(
+    kind: NativePropertyKind,
+    expected: u64,
+    actual: u64
+) -> bool eff [Ffi[AuraWinRt]] {
+    match kind {
+        NativePropertyKind::NativeText => same_native_text(expected, actual),
+        NativePropertyKind::NativeWidth => {
+            let a = from_bits_f64(expected);
+            let b = from_bits_f64(actual);
+            expected == actual || (a != a && b != b)
+        },
+        _ => expected == actual,
+    }
+}
+
+fn write_native_property(
+    binding: NativePropertyBinding,
+    value: u64
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if !call_scalar(binding.target, binding.setter, value, binding.variant) {
+        return false;
+    }
+    match call_out_value(binding.target, binding.getter) {
+        Option::Some(actual) => {
+            let equal = native_property_equal(binding.kind, value, actual);
+            release_property_value(binding.kind, actual);
+            equal
+        },
+        Option::None => false,
+    }
+}
+
+pub fn apply_native_properties(
+    inout undo: ChunkSeq[NativePropertyUndo],
+    in nodes: ChunkSeq[NativeTreeNode],
+    in staged: Recorder,
+    session: u64,
+    in edits: ChunkSeq[WinUiPropertyEdit]
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    for i in 0..edits.len() {
+        let edit = match edits.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let node = match find_native_node(in nodes, edit.widget) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let binding = match native_property_binding(node, edit.property) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let previous = match call_out_value(binding.target, binding.getter) {
+            Option::Some(value) => value,
+            Option::None => {
+                release_if_present(binding.target);
+                return false;
+            },
+        };
+        undo.push(NativePropertyUndo { binding, previous });
+        let value = match native_property_value(binding.kind, edit.value, in staged, session) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let written = write_native_property(binding, value);
+        release_property_value(binding.kind, value);
+        if !written {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn finish_native_properties(
+    inout undo: ChunkSeq[NativePropertyUndo],
+    rollback: bool
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut okay = true;
+    while undo.len() != 0 {
+        let index = wrapping_sub(undo.len(), 1);
+        match undo.try_get(index) {
+            Option::Some(entry) => {
+                let restored = !rollback || write_native_property(entry.binding, entry.previous);
+                release_property_value(entry.binding.kind, entry.previous);
+                release_if_present(entry.binding.target);
+                okay = okay && restored;
+            },
+            Option::None => return false,
+        }
+        undo.truncate(index);
+    }
+    okay
+}

@@ -1,0 +1,307 @@
+use @vesper/aura::{Reconciler, reconciler_widget};
+use @vesper-test/aura-winui-probe::application::{activation_factory};
+use @vesper-test/aura-winui-probe::constants::{
+    CONTENT_CONTROL_IID_HIGH, CONTENT_CONTROL_IID_LOW, FRAMEWORK_ELEMENT_IID_HIGH,
+    FRAMEWORK_ELEMENT_IID_LOW, ITEXTBLOCK_IID_HIGH, ITEXTBLOCK_IID_LOW, IUIELEMENT_IID_HIGH,
+    IUIELEMENT_IID_LOW, IWINDOW_CONTENT_OFFSET, NULL, PUT_CONTENT_OFFSET, VARIANT_R8, VARIANT_UI4
+};
+use self::demo_view::{
+    CLOSE, COUNTER, COUNTER_ACTIONS, HEADING, INCREMENT, INPUT, INPUT_ACTIONS, INTRO, PANEL,
+    REORDER, STATUS, TOGGLE_COUNTER, TOGGLE_DETAILS, TOGGLE_WIDTH
+};
+use @vesper-test/aura-winui-probe::interop::{
+    call_out_value, call_pointer, call_scalar, call_word_out, class_string, query_interface,
+    release_if_present
+};
+use @vesper-test/aura-winui-probe::topology::{NativeTreeNode, find_native_node};
+
+const XAML_READER_IID_LOW: u64 = 0x5aeb435e82a4cd9e;
+const XAML_READER_IID_HIGH: u64 = 0xae5ce4ec0c304f8c;
+const XAML_LOAD_OFFSET: u64 = 48;
+const FIND_NAME_OFFSET: u64 = 616;
+const STACK_PANEL_IID_LOW: u64 = 0x5e4a3a6a493ab00b;
+const STACK_PANEL_IID_HIGH: u64 = 0x067419d57c405294;
+const SET_SPACING_OFFSET: u64 = 168;
+const SET_ORIENTATION_OFFSET: u64 = 72;
+const SET_HORIZONTAL_ALIGNMENT_OFFSET: u64 = 224;
+const GET_ACTUAL_WIDTH_OFFSET: u64 = 104;
+const SET_MAX_WIDTH_OFFSET: u64 = 176;
+const SET_TEXT_WRAPPING_OFFSET: u64 = 168;
+const HORIZONTAL: u64 = 1;
+const VERTICAL: u64 = 0;
+const ALIGN_LEFT: u64 = 0;
+const WRAP: u64 = 2;
+const SET_FONT_SIZE_OFFSET: u64 = 56;
+const CONTROL_SPACING: f64 = 9.0;
+const COUNTER_SPACING: f64 = 5.0;
+const SECTION_FONT_SIZE: f64 = 19.0;
+const COUNTER_FONT_SIZE: f64 = 28.0;
+const STANDARD_FONT_SIZE: f64 = 15.0;
+// Two action buttons and their gap need 353 DIPs.
+const ACTION_ROW_MIN_WIDTH: f64 = 360.0;
+
+const SHELL: Str = r#"<Grid xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' RequestedTheme='Dark'
+       Background='#101722'>
+  <Grid.Resources>
+    <SolidColorBrush x:Key='ButtonBackground' Color='#263C4B'/>
+    <SolidColorBrush x:Key='ButtonBackgroundPointerOver' Color='#365264'/>
+    <SolidColorBrush x:Key='ButtonBackgroundPressed' Color='#213544'/>
+  </Grid.Resources>
+  <ScrollViewer VerticalScrollBarVisibility='Auto' HorizontalScrollMode='Disabled'
+                HorizontalScrollBarVisibility='Disabled'>
+    <StackPanel Margin='20,24,20,32' MaxWidth='540' Spacing='20'>
+      <Border BorderBrush='#31535A' BorderThickness='1'
+              CornerRadius='18' Padding='20,20'>
+        <Border.Background>
+          <LinearGradientBrush StartPoint='0,0' EndPoint='1,1'>
+            <GradientStop Color='#203C45' Offset='0'/>
+            <GradientStop Color='#182834' Offset='1'/>
+          </LinearGradientBrush>
+        </Border.Background>
+        <StackPanel Spacing='7'>
+          <TextBlock Text='Aura' Foreground='#94E6D5' FontSize='15' FontWeight='SemiBold'/>
+          <TextBlock Text='Kitchen Sink' Foreground='#F2F7FA' FontSize='34'
+                     FontWeight='SemiBold' TextWrapping='Wrap'/>
+          <TextBlock Text='Explore live widget updates and input events.'
+                     Foreground='#BACBD5' FontSize='15' TextWrapping='Wrap'/>
+        </StackPanel>
+      </Border>
+      <Border Background='#1A2431' BorderBrush='#344353' BorderThickness='1'
+              CornerRadius='18' Padding='20,20'>
+        <ContentControl x:Name='DemoContent' HorizontalContentAlignment='Stretch'/>
+      </Border>
+    </StackPanel>
+  </ScrollViewer>
+</Grid>"#;
+
+fn call_named(
+    object: u64,
+    offset: u64,
+    in value: Str
+) -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let view = value.as_bytes();
+    match class_string(in value, wrapping_u32(view.len())) {
+        Option::Some(string) => {
+            let result = call_word_out(object, offset, string);
+            let _ = AuraWinRt::WindowsDeleteString(string);
+            result.unwrap_or(NULL)
+        },
+        Option::None => NULL,
+    }
+}
+
+fn load_shell() -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let reader = activation_factory(
+        in "Microsoft.UI.Xaml.Markup.XamlReader",
+        XAML_READER_IID_LOW,
+        XAML_READER_IID_HIGH
+    );
+    if reader == NULL {
+        return NULL;
+    }
+    let shell = call_named(reader, XAML_LOAD_OFFSET, in SHELL);
+    release_if_present(reader);
+    shell
+}
+
+pub fn attach_demo_shell(
+    window: u64,
+    root: u64
+) -> bool eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let shell = load_shell();
+    if shell == NULL {
+        return false;
+    }
+    let element = query_interface(
+        shell,
+        InterfaceId { first: IUIELEMENT_IID_LOW, second: IUIELEMENT_IID_HIGH }
+    );
+    let framework = query_interface(
+        shell,
+        InterfaceId { first: FRAMEWORK_ELEMENT_IID_LOW, second: FRAMEWORK_ELEMENT_IID_HIGH }
+    );
+    let slot = if framework == NULL {
+        NULL
+    } else {
+        call_named(framework, FIND_NAME_OFFSET, in "DemoContent")
+    };
+    let content = if slot == NULL {
+        NULL
+    } else {
+        query_interface(
+            slot,
+            InterfaceId { first: CONTENT_CONTROL_IID_LOW, second: CONTENT_CONTROL_IID_HIGH }
+        )
+    };
+    let attached = element != NULL
+        && content != NULL
+        && call_pointer(content, PUT_CONTENT_OFFSET, root)
+        && call_pointer(window, IWINDOW_CONTENT_OFFSET, element);
+    release_if_present(content);
+    release_if_present(slot);
+    release_if_present(framework);
+    release_if_present(element);
+    release_if_present(shell);
+    attached
+}
+
+fn demo_node(in reconciler: Reconciler, in nodes: ChunkSeq[NativeTreeNode], key: u64) -> u64 {
+    match reconciler_widget(in reconciler, key) {
+        Option::Some(serial) => match find_native_node(in nodes, serial) {
+            Option::Some(node) => node.object,
+            Option::None => NULL,
+        },
+        Option::None => NULL,
+    }
+}
+
+fn style_scalar(
+    object: u64,
+    iid: InterfaceId,
+    setter: u64,
+    value: u64,
+    variant: u16
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    if object == NULL {
+        return false;
+    }
+    let target = query_interface(object, iid);
+    if target == NULL {
+        return false;
+    }
+    let styled = call_scalar(target, setter, value, variant);
+    release_if_present(target);
+    styled
+}
+
+fn style_number(
+    object: u64,
+    iid: InterfaceId,
+    setter: u64,
+    value: f64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    style_scalar(object, iid, setter, to_bits_f64(value), VARIANT_R8)
+}
+
+pub fn style_demo(
+    root: u64,
+    in reconciler: Reconciler,
+    in nodes: ChunkSeq[NativeTreeNode]
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let stack = InterfaceId { first: STACK_PANEL_IID_LOW, second: STACK_PANEL_IID_HIGH };
+    let text = InterfaceId { first: ITEXTBLOCK_IID_LOW, second: ITEXTBLOCK_IID_HIGH };
+    let framework = InterfaceId {
+        first: FRAMEWORK_ELEMENT_IID_LOW,
+        second: FRAMEWORK_ELEMENT_IID_HIGH
+    };
+    for key in [COUNTER_ACTIONS, INPUT_ACTIONS] {
+        let row = demo_node(in reconciler, in nodes, key);
+        if !style_number(row, stack, SET_SPACING_OFFSET, CONTROL_SPACING) {
+            return false;
+        }
+    }
+    for key in [HEADING, INTRO, STATUS] {
+        if !style_scalar(
+            demo_node(in reconciler, in nodes, key),
+            text,
+            SET_TEXT_WRAPPING_OFFSET,
+            WRAP,
+            VARIANT_UI4
+        ) {
+            return false;
+        }
+    }
+    style_number(root, stack, SET_SPACING_OFFSET, CONTROL_SPACING)
+        && style_scalar(
+            demo_node(in reconciler, in nodes, INPUT),
+            framework,
+            SET_HORIZONTAL_ALIGNMENT_OFFSET,
+            ALIGN_LEFT,
+            VARIANT_UI4
+        )
+        && style_number(
+            demo_node(in reconciler, in nodes, PANEL),
+            stack,
+            SET_SPACING_OFFSET,
+            COUNTER_SPACING
+        )
+        && style_number(
+            demo_node(in reconciler, in nodes, COUNTER),
+            text,
+            SET_FONT_SIZE_OFFSET,
+            COUNTER_FONT_SIZE
+        )
+        && style_number(
+            demo_node(in reconciler, in nodes, HEADING),
+            text,
+            SET_FONT_SIZE_OFFSET,
+            SECTION_FONT_SIZE
+        )
+        && style_number(
+            demo_node(in reconciler, in nodes, INTRO),
+            text,
+            SET_FONT_SIZE_OFFSET,
+            STANDARD_FONT_SIZE
+        )
+        && style_number(
+            demo_node(in reconciler, in nodes, STATUS),
+            text,
+            SET_FONT_SIZE_OFFSET,
+            STANDARD_FONT_SIZE
+        )
+}
+
+pub fn reflow_demo(
+    root: u64,
+    in reconciler: Reconciler,
+    in nodes: ChunkSeq[NativeTreeNode],
+    inout previous_width_bits: u64
+) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let framework = InterfaceId {
+        first: FRAMEWORK_ELEMENT_IID_LOW,
+        second: FRAMEWORK_ELEMENT_IID_HIGH
+    };
+    let target = query_interface(root, framework);
+    if target == NULL {
+        return false;
+    }
+    let measured = call_out_value(target, GET_ACTUAL_WIDTH_OFFSET);
+    release_if_present(target);
+    let width_bits = match measured {
+        Option::Some(bits) => bits,
+        Option::None => return false,
+    };
+    let width = from_bits_f64(width_bits);
+    if width <= 0.0 || width_bits == previous_width_bits {
+        return true;
+    }
+    let wide = width >= ACTION_ROW_MIN_WIDTH;
+    if wide != (from_bits_f64(previous_width_bits) >= ACTION_ROW_MIN_WIDTH) {
+        let orientation = if wide { HORIZONTAL } else { VERTICAL };
+        let stack = InterfaceId { first: STACK_PANEL_IID_LOW, second: STACK_PANEL_IID_HIGH };
+        for key in [COUNTER_ACTIONS, INPUT_ACTIONS] {
+            if !style_scalar(
+                demo_node(in reconciler, in nodes, key),
+                stack,
+                SET_ORIENTATION_OFFSET,
+                orientation,
+                VARIANT_UI4
+            ) {
+                return false;
+            }
+        }
+    }
+    for key in [INPUT, INCREMENT, REORDER, TOGGLE_COUNTER, TOGGLE_WIDTH, TOGGLE_DETAILS, CLOSE] {
+        if !style_number(
+            demo_node(in reconciler, in nodes, key),
+            framework,
+            SET_MAX_WIDTH_OFFSET,
+            width
+        ) {
+            return false;
+        }
+    }
+    previous_width_bits = width_bits;
+    true
+}

@@ -1,0 +1,282 @@
+use @vesper/aura::{
+    Reconciler, Recorder, reconciler_new, reconciler_prepare, reconciler_subscription, recorder_new
+};
+use @vesper/aura::codes::{Event};
+use @vesper/aura::winui::{winui_root};
+use @vesper-test/aura-winui-probe::constants::{
+    AURA_LIMIT_FIELDS, IWINDOW_ACTIVATE_OFFSET, IWINDOW_CLOSE_OFFSET, IWINDOW_CONTENT_OFFSET,
+    IWINDOW_GET_VISIBLE_OFFSET, IWINDOW_IID_HIGH, IWINDOW_IID_LOW, NULL
+};
+use self::demo_view::{
+    CLOSE, DemoView, EDIT, FOCUS, INCREMENT, INPUT, REORDER, TOGGLE_COUNTER, TOGGLE_DETAILS,
+    TOGGLE_WIDTH, prepare_demo
+};
+use self::demo_style::{attach_demo_shell, reflow_demo, style_demo};
+use @vesper-test/aura-winui-probe::interop::{
+    activate, call_action, call_out_pointer, call_pointer, class_string, query_interface,
+    release_if_present
+};
+use @vesper-test/aura-winui-probe::subscriptions::{
+    NativeSubscription, prune_subscriptions, take_native_event
+};
+use @vesper-test/aura-winui-probe::topology::{
+    NativeTreeNode, find_native_node, release_native_tail
+};
+use @vesper-test/aura-winui-probe::transaction::{commit_native_update};
+
+const DEMO_TITLE: Str = "Aura Kitchen Sink";
+const DEMO_SESSION: u64 = 3;
+const DEMO_LIMIT: u64 = 4096;
+const SET_TITLE_OFFSET: u64 = 120;
+const DEMO_WINDOW_FAILED: i64 = 80;
+const DEMO_MOUNT_FAILED: i64 = 81;
+const DEMO_UPDATE_FAILED: i64 = 82;
+const DEMO_MESSAGE_FAILED: i64 = 83;
+const DEMO_TEARDOWN_FAILED: i64 = 84;
+const DEMO_STYLE_FAILED: i64 = 85;
+const DEMO_SHELL_FAILED: i64 = 86;
+
+fn demo_window() -> u64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let instance = activate(in "Microsoft.UI.Xaml.Window");
+    if instance == NULL {
+        return NULL;
+    }
+    let window = query_interface(
+        instance,
+        InterfaceId { first: IWINDOW_IID_LOW, second: IWINDOW_IID_HIGH }
+    );
+    release_if_present(instance);
+    if window == NULL {
+        return NULL;
+    }
+    let title = DEMO_TITLE;
+    let titled = match class_string(in title, wrapping_u32(title.as_bytes().len())) {
+        Option::Some(title) => {
+            let set = call_pointer(window, SET_TITLE_OFFSET, title);
+            let _ = AuraWinRt::WindowsDeleteString(title);
+            set
+        },
+        Option::None => false,
+    };
+    if titled {
+        window
+    } else {
+        release_if_present(window);
+        NULL
+    }
+}
+
+fn displayed(window: u64) -> bool eff [Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    call_out_pointer(window, IWINDOW_GET_VISIBLE_OFFSET) == 1
+}
+
+fn dispatch(
+    in reconciler: Reconciler,
+    in live: Recorder,
+    in subscriptions: ChunkSeq[NativeSubscription],
+    key: u64,
+    event: u64
+) -> Option[u64] eff [Ffi[AuraPackageGraph]] {
+    match reconciler_subscription(in reconciler, key, event) {
+        Option::Some(serial) => take_native_event(in subscriptions, in live, DEMO_SESSION, serial),
+        Option::None => Option::None,
+    }
+}
+
+fn update_view(inout view: DemoView, action: u64) {
+    view.last_event = action;
+    match action {
+        INCREMENT => view.count = wrapping_add(view.count, 1),
+        REORDER => view.reversed = !view.reversed,
+        TOGGLE_DETAILS => view.details = !view.details,
+        TOGGLE_COUNTER => view.enabled = !view.enabled,
+        TOGGLE_WIDTH => view.wide = !view.wide,
+        _ => (),
+    }
+}
+
+fn collect_events(
+    inout view: DemoView,
+    in reconciler: Reconciler,
+    in live: Recorder,
+    in subscriptions: ChunkSeq[NativeSubscription]
+) -> bool eff [Ffi[AuraPackageGraph]] {
+    let mut changed = false;
+    for key in [INCREMENT, REORDER, TOGGLE_DETAILS, TOGGLE_COUNTER, TOGGLE_WIDTH] {
+        if let Option::Some(action) = dispatch(
+            in reconciler,
+            in live,
+            in subscriptions,
+            key,
+            Event::Click
+        ) {
+            update_view(inout view, action);
+            changed = true;
+        }
+    }
+    for event in [Event::Focused, Event::Changed] {
+        if let Option::Some(action) = dispatch(
+            in reconciler,
+            in live,
+            in subscriptions,
+            INPUT,
+            event
+        ) {
+            update_view(inout view, action);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn run_demo_loop(
+    window: u64,
+    root: u64,
+    inout reconciler: Reconciler,
+    inout live: Recorder,
+    inout nodes: ChunkSeq[NativeTreeNode],
+    inout subscriptions: ChunkSeq[NativeSubscription],
+    inout view: DemoView,
+    thread: u32
+) -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let mut message = DemoMessage {
+        window: 0,
+        message: 0,
+        reserved: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        x: 0,
+        y: 0,
+        private_data: 0
+    };
+    let mut width = 0;
+    while displayed(window) {
+        let status = AuraPackageGraph::GetMessageW(inout message, NULL, 0, 0);
+        if status < 0 {
+            return DEMO_MESSAGE_FAILED;
+        }
+        if status == 0 {
+            AuraPackageGraph::PostQuitMessage(wrapping_i32(message.wparam));
+            return 0;
+        }
+        let _ = AuraPackageGraph::TranslateMessage(in message);
+        let _ = AuraPackageGraph::DispatchMessageW(in message);
+        if !reflow_demo(root, in reconciler, in nodes, inout width) {
+            return DEMO_STYLE_FAILED;
+        }
+        if dispatch(in reconciler, in live, in subscriptions, CLOSE, Event::Click)
+            == Option::Some(CLOSE)
+        {
+            return 0;
+        }
+        if collect_events(inout view, in reconciler, in live, in subscriptions) {
+            let update = prepare_demo(in reconciler, in view);
+            if !commit_native_update(
+                inout reconciler,
+                inout live,
+                inout nodes,
+                inout subscriptions,
+                in update,
+                DEMO_SESSION,
+                thread,
+                false
+            ) {
+                return DEMO_UPDATE_FAILED;
+            }
+        }
+    }
+    0
+}
+
+pub fn run_demo() -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let window = demo_window();
+    if window == NULL {
+        return DEMO_WINDOW_FAILED;
+    }
+    let mut limits = ChunkSeq::new[u64]();
+    for i in 0..AURA_LIMIT_FIELDS {
+        limits.push(DEMO_LIMIT);
+    }
+    let mut reconciler = reconciler_new(DEMO_SESSION, in limits.as_slice());
+    let mut live = recorder_new(in limits.as_slice());
+    let mut nodes = ChunkSeq::new[NativeTreeNode]();
+    let mut subscriptions = ChunkSeq::new[NativeSubscription]();
+    let mut view = DemoView {
+        count: 0,
+        reversed: false,
+        details: true,
+        enabled: true,
+        wide: false,
+        last_event: 0
+    };
+    let initial = prepare_demo(in reconciler, in view);
+    let thread = AuraPackageGraph::GetCurrentThreadId();
+    let mounted = commit_native_update(
+        inout reconciler,
+        inout live,
+        inout nodes,
+        inout subscriptions,
+        in initial,
+        DEMO_SESSION,
+        thread,
+        false
+    );
+    let root = match winui_root(in live, DEMO_SESSION) {
+        Option::Some(serial) => find_native_node(in nodes, serial),
+        Option::None => Option::None,
+    };
+    let status = match root {
+        Option::Some(node) => {
+            if !mounted {
+                DEMO_MOUNT_FAILED
+            } else if !style_demo(node.object, in reconciler, in nodes) {
+                DEMO_STYLE_FAILED
+            } else if !attach_demo_shell(window, node.element) {
+                DEMO_SHELL_FAILED
+            } else if call_action(window, IWINDOW_ACTIVATE_OFFSET) {
+                run_demo_loop(
+                    window,
+                    node.object,
+                    inout reconciler,
+                    inout live,
+                    inout nodes,
+                    inout subscriptions,
+                    inout view,
+                    thread
+                )
+            } else {
+                DEMO_MOUNT_FAILED
+            }
+        },
+        Option::None => DEMO_MOUNT_FAILED,
+    };
+    let words = ChunkSeq::new[u64]();
+    let bytes = ChunkSeq::new[u8]();
+    let unmount = reconciler_prepare(
+        in reconciler,
+        false,
+        in words.as_slice(),
+        in bytes.as_slice()
+    );
+    let removed = !mounted
+        || commit_native_update(
+            inout reconciler,
+            inout live,
+            inout nodes,
+            inout subscriptions,
+            in unmount,
+            DEMO_SESSION,
+            thread,
+            false
+        );
+    prune_subscriptions(inout subscriptions, true);
+    release_native_tail(inout nodes, 0);
+    let closed = !displayed(window) || call_action(window, IWINDOW_CLOSE_OFFSET);
+    release_if_present(window);
+    if status == 0 && (!removed || !closed) {
+        DEMO_TEARDOWN_FAILED
+    } else {
+        status
+    }
+}
