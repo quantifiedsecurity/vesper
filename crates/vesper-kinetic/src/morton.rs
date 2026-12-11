@@ -11,7 +11,9 @@ pub const AXIS_MAX: u16 = 1023;
 pub const CODE_MASK: u32 = (1 << 30) - 1;
 
 // The masks `arch` needs: an axis value, and bit 3i set for i < 10.
+#[cfg(target_arch = "x86_64")]
 const AXIS_MASK: u32 = AXIS_MAX as u32;
+#[cfg(target_arch = "x86_64")]
 const SPREAD_MASK_2: u32 = 0x0924_9249;
 
 /// Typed rejection of out-of-range Morton inputs.

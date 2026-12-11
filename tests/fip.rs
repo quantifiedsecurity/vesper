@@ -1094,24 +1094,31 @@ fn main() -> i64 {
 "#;
     let c = accepted(source);
 
-    // NativeSession
-    fip::native_runtime::reset_counts();
-    let sess = native::session::NativeSession::compile_with_options(&c.world, "main", &[], true)
-        .expect("NativeSession compile");
-    let exit = sess
-        .fiber()
-        .expect("session fiber")
-        .start()
-        .exited()
-        .expect("pure Box session should exit immediately");
-    let out = sess.decode_exit(&c.world, &exit).expect("decode exit");
-    assert!(
-        matches!(out, native::session::SessionResult::Returned(ref v) if v.to_string() == "42"),
-        "unexpected session result: {out:?}"
-    );
-    assert_eq!(fip::native_runtime::alloc_count(), 1);
-    assert_eq!(fip::native_runtime::free_count(), 1);
-    assert_eq!(fip::native_runtime::live_count(), 0);
+    // NativeSession (Linux hosts only, like native::session::host)
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        fip::native_runtime::reset_counts();
+        let sess =
+            native::session::NativeSession::compile_with_options(&c.world, "main", &[], true)
+                .expect("NativeSession compile");
+        let exit = sess
+            .fiber()
+            .expect("session fiber")
+            .start()
+            .exited()
+            .expect("pure Box session should exit immediately");
+        let out = sess.decode_exit(&c.world, &exit).expect("decode exit");
+        assert!(
+            matches!(out, native::session::SessionResult::Returned(ref v) if v.to_string() == "42"),
+            "unexpected session result: {out:?}"
+        );
+        assert_eq!(fip::native_runtime::alloc_count(), 1);
+        assert_eq!(fip::native_runtime::free_count(), 1);
+        assert_eq!(fip::native_runtime::live_count(), 0);
+    }
 
     // NativeCoverage / InstrumentedJit
     fip::native_runtime::reset_counts();

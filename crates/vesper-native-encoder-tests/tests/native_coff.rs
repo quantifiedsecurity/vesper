@@ -12,8 +12,10 @@ use object::{
 use std::collections::HashMap;
 
 const RELOC_COUNT: usize = 2;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const MACHINE_WORD_BYTES: usize = size_of::<u64>();
 const RAW_SYMBOL_BYTES: usize = pe::IMAGE_SIZEOF_SYMBOL;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub(crate) const TARGET: &str = "x86_64-pc-windows-msvc";
 
 // Copy only section payloads, names, auxiliary data, and semantic fields
@@ -101,6 +103,7 @@ pub(crate) fn candidate(words: &[u64], bytes: &[u8]) -> Vec<u8> {
     binding::x86_64_coff_object(words, bytes)
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn windows_packet(packet: &[u8]) -> (&[u8], &[u8], &[u8]) {
     let (length, body) = packet.split_first_chunk::<MACHINE_WORD_BYTES>().unwrap();
     let (code, rest) = body.split_at(u64::from_le_bytes(*length) as usize);

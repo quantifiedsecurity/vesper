@@ -289,7 +289,8 @@ fn embedded_code_is_the_vesper_backends() {
         assert!(!bytes.is_empty(), "the Vesper backend declined {name}");
     }
     if std::env::var_os("VESPER_SIMD_BLESS").is_some() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/code/bytes.rs");
+        // Tests run in the package directory under Cargo and Bazel.
+        let path = std::path::Path::new("src/code/bytes.rs");
         std::fs::write(path, render_bytes(&fresh)).unwrap();
         return;
     }

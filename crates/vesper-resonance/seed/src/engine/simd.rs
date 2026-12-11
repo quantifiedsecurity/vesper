@@ -7,7 +7,9 @@
 
 use crate::events::RampTile;
 use crate::kernels::{LANES, SvfVoiceTile};
-use crate::simd::{LaneOut, PanLanes, SvfLanes, avx_detected};
+#[cfg(target_arch = "x86_64")]
+use crate::simd::avx_detected;
+use crate::simd::{LaneOut, PanLanes, SvfLanes};
 
 /// `svf_tick`: advance all 16 voices of `t` by one sample of input `v0`.
 pub(crate) fn svf_tick(

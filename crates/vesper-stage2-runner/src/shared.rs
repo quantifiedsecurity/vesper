@@ -156,12 +156,31 @@ impl SharedEnv {
 /// `[ptr, ptr + len)` must be inside a mapping this process owns, page
 /// aligned, and no thread may rely on its contents.
 unsafe fn release_pages(ptr: *mut u8, len: usize) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         // SAFETY: the caller's contract. MADV_DONTNEED on a private
         // anonymous mapping zero-fills the pages on the next touch.
         let rc = unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED) };
         if rc == 0 {
+            return;
+        }
+    }
+    // Elsewhere (macOS) MADV_DONTNEED is only a hint and keeps the contents,
+    // so map fresh anonymous pages over the range instead.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // SAFETY: the caller's contract; MAP_FIXED replaces only this range.
+        let mapped = unsafe {
+            libc::mmap(
+                ptr as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if mapped == ptr as *mut libc::c_void {
             return;
         }
     }

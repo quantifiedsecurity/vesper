@@ -215,7 +215,8 @@ mod tests {
     fn sh7_forbids_a_rust_fallback_only_for_the_compilers_own_objects() {
         let listed = super::super::default_objects();
         let scheduled = super::super::scheduled_objects();
-        assert!(!listed.is_empty() && !scheduled.is_empty());
+        // The scheduled list may be empty (#7046 emptied it).
+        assert!(!listed.is_empty());
         for library in listed.into_iter().chain(scheduled) {
             assert!(Backend::Sh7.forbids_fallback(library), "{library}");
             assert!(!Backend::Cranelift.forbids_fallback(library), "{library}");
