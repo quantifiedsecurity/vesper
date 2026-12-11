@@ -17,6 +17,9 @@ use @vesper/place-ir-lower::ast::{expand_source_matches, has_pattern_rest, read_
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/run::{RUN_DECLINED, RUN_OK};
 use @vesper/run-input::{run_checked};
+use @vesper/test-runner::expect_error::{verify_expect_error};
+use super::tests::{function_name};
+use super::words::{put_flag, put_text, put_word};
 
 // The first word of the lowering input when it was produced
 // (`PRODUCED` of @vesper/check-lower-input).
@@ -83,41 +86,111 @@ pub fn mentions_dyn(in a: Ast) -> bool {
     false
 }
 
-// The checks over the module the front end typed (`checked_all_of`): a
-// module with bounded generics or `dyn` parameters is checked after its
-// instances are planned, which the checks over the parse alone do not do.
-fn typed_module_verdict(in text: Str, in a: Ast) -> Verdict {
-    match checked_all_of(in text, in a) {
-        CheckedFields::Fields(count, fields) => diagnosed(count, in fields),
-        CheckedFields::Declined(_) => Verdict::VerdictUnchecked,
-    }
+// What the Vesper checker answers of a module.
+pub enum ModuleChecks {
+    // The diagnostics: their count and `push_diag_fields`' layout.
+    ModuleAnswered(u64, ChunkSeq[u8]),
+    // The Vesper checker does not answer this module yet.
+    ModuleUnanswered
 }
 
 // `check::check` of the test module `a` of `text`: the Vesper checker's
 // diagnostics as `check_frontend` of the CLI's host answers them.
-pub fn check_module(in text: Str, in a: Ast) -> Verdict {
+pub fn check_fields(in text: Str, in a: Ast) -> ModuleChecks {
     match checked_complete_of(in text, in a) {
-        CheckedFields::Fields(count, fields) => diagnosed(count, in fields),
+        CheckedFields::Fields(count, fields) => ModuleChecks::ModuleAnswered(count, fields),
         CheckedFields::Declined(reason) => {
             if !is_clean_decline(in reason.as_slice()) {
-                return Verdict::VerdictUnchecked;
+                return ModuleChecks::ModuleUnanswered;
             }
             match post_checks_of(in text, in a) {
-                CheckedFields::Fields(count, fields) => diagnosed(count, in fields),
+                CheckedFields::Fields(count, fields) => ModuleChecks::ModuleAnswered(count, fields),
                 CheckedFields::Declined(_) => {
                     if mentions_dyn(in a) {
-                        return Verdict::VerdictUnchecked;
+                        return ModuleChecks::ModuleUnanswered;
                     }
-                    typed_module_verdict(in text, in a)
+                    match checked_all_of(in text, in a) {
+                        CheckedFields::Fields(count, fields) =>
+                            ModuleChecks::ModuleAnswered(count, fields),
+                        CheckedFields::Declined(_) => ModuleChecks::ModuleUnanswered,
+                    }
                 },
             }
         },
     }
 }
 
+// `check_fields` as the verdict the unit-test run needs.
+pub fn check_module(in text: Str, in a: Ast) -> Verdict {
+    match check_fields(in text, in a) {
+        ModuleChecks::ModuleAnswered(count, fields) => diagnosed(count, in fields),
+        ModuleChecks::ModuleUnanswered => Verdict::VerdictUnchecked,
+    }
+}
+
 // The parse of `text` with its test blocks.
 pub fn parse_tests(in text: Str) -> Ast {
     lower_source_tests(in text, false).ast
+}
+
+// No module item: `parse_without` drops nothing for it.
+pub const ITEM_NONE: u64 = 18446744073709551615;
+
+fn is_listed(in list: Slice[u64], value: u64) -> bool {
+    for i in 0..list.len() {
+        if list.try_get(i).unwrap_or(ITEM_NONE) == value {
+            return true;
+        }
+    }
+    false
+}
+
+// The parse of `text` without the module items at the indices of `drop`
+// (the `expect_error` functions, `without_negative_tests`), except the item
+// `keep`, whose name replaces any function of the same name
+// (`check_isolated_item` registers or replaces its function).
+pub fn parse_without(in text: Str, in drop: Slice[u64], keep: u64) -> Ast {
+    let mut a = parse_tests(in text);
+    if drop.len() == 0 {
+        return a;
+    }
+    let kept_name = if keep == ITEM_NONE {
+        ChunkSeq::new[u8]()
+    } else {
+        function_name(in a, keep)
+    };
+    let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let id = a.m_items.try_get(i).unwrap_or(0);
+        if i == keep {
+            items.push(id);
+            continue;
+        }
+        if is_listed(in drop, i) {
+            continue;
+        }
+        if kept_name.len() != 0 {
+            let name = function_name(in a, i);
+            if same_text(in name.as_slice(), in kept_name.as_slice()) {
+                continue;
+            }
+        }
+        items.push(id);
+    }
+    a.m_items = items;
+    a
+}
+
+fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
 }
 
 // The parse after the AST optimizer (`optimize::optimize`), or None when the
@@ -132,8 +205,8 @@ fn optimized(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
 
 // The module `vesper run` lowers: the optimized parse when the optimizer
 // rewrote an expression, else the parse; a tensor module elaborated.
-fn lowered_module(in text: Str) -> Option[Ast] {
-    let parsed = parse_tests(in text);
+fn lowered_module(in text: Str, in drop: Slice[u64]) -> Option[Ast] {
+    let parsed = parse_without(in text, in drop, ITEM_NONE);
     let (rewritten, changed) = match optimized(in text, sink parsed) {
         Option::Some(result) => result,
         Option::None => return Option::None,
@@ -141,7 +214,7 @@ fn lowered_module(in text: Str) -> Option[Ast] {
     let chosen = if changed {
         rewritten
     } else {
-        parse_tests(in text)
+        parse_without(in text, in drop, ITEM_NONE)
     };
     match tensor_module_of(in chosen) {
         TensorModule::NotTensor => Option::Some(chosen),
@@ -166,8 +239,8 @@ fn word_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
 
 // The lowered, optimized program of `text`, or None when this host does not
 // lower it.
-pub fn lowered_program(in text: Str) -> Option[L] {
-    let parsed = lowered_module(in text)?;
+pub fn lowered_program(in text: Str, in drop: Slice[u64]) -> Option[L] {
+    let parsed = lowered_module(in text, in drop)?;
     lowered_program_of(in text, in parsed)
 }
 
@@ -275,4 +348,120 @@ pub fn run_test(in text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
         return Outcome::TestEnded(false, Option::Some(shown), message);
     }
     Outcome::TestEnded(true, Option::Some(shown), text_of(in "ok"))
+}
+
+// How one `expect_error` test ended.
+pub enum Negative {
+    // The expectation was met: the message, `matched CODE`.
+    NegativeMatched(ChunkSeq[u8]),
+    // The Vesper checker does not answer the isolated function.
+    NegativeDeclined
+}
+
+const BYTE_SPACE: u8 = 32;
+const FLAG_SET: u64 = 1;
+// In `push_diag_fields`' layout, after a diagnostic's code and message: the
+// span's start and end, the related count (`DIAGNOSTIC_SPAN_BYTES` in all
+// three words); a related label is its start and end and then its text.
+const SPAN_END_OFFSET: u64 = 8;
+const RELATED_COUNT_OFFSET: u64 = 16;
+const DIAGNOSTIC_SPAN_BYTES: u64 = 24;
+const LABEL_TEXT_OFFSET: u64 = 16;
+// `verify_expect_error`'s first outcome word.
+const OUTCOME_MATCHED: u64 = 0;
+// `verify_expect_error` answers the status word, then the outcome.
+const RESULT_STATUS: u64 = 0;
+const RESULT_OUTCOME: u64 = 1;
+const STATUS_OK: u64 = 0;
+// What a missing result word reads as: neither a success status nor a match.
+const RESULT_MISSING: u64 = 1;
+
+fn push_text(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+// The source text of the span `start..end`, empty when it is not inside
+// `text` (`get(start..end).unwrap_or("")`).
+fn span_text(in text: Slice[u8], start: u64, end: u64) -> Slice[u8] {
+    if start > end || end > text.len() {
+        return text[0..0];
+    }
+    text[start..end]
+}
+
+// The `verify_expect_error` input of the diagnostics `fields` holds for
+// the spec `spec` (the head `discover` planned), as `ObservedDiagnostic`s:
+// each one's code, message, the text at its primary span, and its related
+// labels as `message text`.
+fn verify_input(
+    in text: Slice[u8],
+    in spec: Slice[u8],
+    count: u64,
+    in fields: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    input.extend(in spec);
+    put_word(inout input, count);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let code = read_text(in fields, at);
+        at = wrapping_add(at, wrapping_add(WORD_BYTES, code.len()));
+        let message = read_text(in fields, at);
+        at = wrapping_add(at, wrapping_add(WORD_BYTES, message.len()));
+        let start = read_word(in fields, at);
+        let end = read_word(in fields, wrapping_add(at, SPAN_END_OFFSET));
+        let related = read_word(in fields, wrapping_add(at, RELATED_COUNT_OFFSET));
+        at = wrapping_add(at, DIAGNOSTIC_SPAN_BYTES);
+        put_flag(inout input, true);
+        put_text(inout input, in code.as_slice());
+        put_text(inout input, in message.as_slice());
+        put_text(inout input, in span_text(in text, start, end));
+        put_word(inout input, related);
+        for _ in 0..related {
+            let rel_start = read_word(in fields, at);
+            let rel_end = read_word(in fields, wrapping_add(at, SPAN_END_OFFSET));
+            let label = read_text(in fields, wrapping_add(at, LABEL_TEXT_OFFSET));
+            at = wrapping_add(at, wrapping_add(DIAGNOSTIC_SPAN_BYTES, label.len()));
+            let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            shown.extend(in label.as_slice());
+            shown.push(BYTE_SPACE);
+            shown.extend(in span_text(in text, rel_start, rel_end));
+            put_text(inout input, in shown.as_slice());
+        }
+        // The help text is not observed.
+        let has_help = read_word(in fields, at);
+        at = wrapping_add(at, WORD_BYTES);
+        if has_help == FLAG_SET {
+            let help = read_text(in fields, at);
+            at = wrapping_add(at, wrapping_add(WORD_BYTES, help.len()));
+        }
+    }
+    input
+}
+
+// `check_isolated_item` of the module item `item` and `verify_expect_error`:
+// the module without the `expect_error` functions `drop` lists plus that
+// one, checked, and the diagnostics verified against `spec`.
+pub fn run_negative(in text: Str, in drop: Slice[u64], item: u64, in spec: Slice[u8]) -> Negative {
+    let isolated = parse_without(in text, in drop, item);
+    let (count, fields) = match check_fields(in text, in isolated) {
+        ModuleChecks::ModuleAnswered(count, fields) => (count, fields),
+        ModuleChecks::ModuleUnanswered => return Negative::NegativeDeclined,
+    };
+    let input = verify_input(in text.as_bytes(), in spec, count, in fields.as_slice());
+    let words = verify_expect_error(in input.as_slice());
+    // The status word, then the outcome. A failed expectation is a
+    // difference from the Rust compiler, which recorded every one of these
+    // tests as passing: it is declined like a rule the checker has not
+    // ported, and the shipped compiler answers it.
+    let status = words.try_get(RESULT_STATUS).unwrap_or(RESULT_MISSING);
+    let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
+    if status != STATUS_OK || outcome != OUTCOME_MATCHED {
+        return Negative::NegativeDeclined;
+    }
+    let spec_code = read_text(in spec, 0);
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_text(inout message, in "matched ");
+    message.extend(in spec_code.as_slice());
+    Negative::NegativeMatched(message)
 }

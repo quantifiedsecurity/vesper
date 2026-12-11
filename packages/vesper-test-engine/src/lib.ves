@@ -3,11 +3,15 @@
 // `run` path. A standalone source's `test_*`, `@test` and `test { }`
 // functions run on the Vesper evaluator, one lowered program per file.
 //
-// Every test is reported on the `evaluator` engine and without a fallback
-// reason: the Rust-free vesper has no JIT (Matt, 2026-12-08), which the
-// differential masks (`--engines all` runs the evaluator alone). What this
-// engine does not run yet is a decline: `@case` rows, expect-error, property,
-// SimPulse and budget-gate tests, `--mutate`, `--doc`,
+// Every unit test is reported on the `evaluator` engine and without a
+// fallback reason: the Rust-free vesper has no JIT (Matt, 2026-12-08), which
+// the differential masks (`--engines all` runs the evaluator alone). An
+// `@test(expect_error = ...)` test is not run: the module without its
+// `expect_error` functions must check clean, each such function is checked
+// in isolation against it, and the diagnostics are verified against the spec
+// (the `checker` engine, as in Rust). What this engine does not run yet is a
+// decline: `@case` rows, property, SimPulse and budget-gate tests,
+// `--mutate`, `--doc`,
 // `--link-search`, a source sugar expands or that is not UTF-8, a module
 // the Vesper checker or the evaluator does not answer.
 //
@@ -17,13 +21,14 @@
 // - evaluate.ves: the checks and the evaluator.
 // - report.ves: the text and JSON reports.
 
+use @vesper/ast::{Ast};
 use @vesper/driver-front::front::{SUGAR_NONE, diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::front::{macro_start};
 use @vesper/sugar::driver::{expand_words, imports_none};
 use @vesper/test-runner::util::{location, push_decimal};
 use self::evaluate::{
-    Outcome, Verdict, check_module, lowered_pass_two, lowered_program, lowered_program_of,
-    parse_tests, run_test
+    ITEM_NONE, Negative, Outcome, Verdict, check_module, lowered_pass_two, lowered_program,
+    lowered_program_of, parse_tests, parse_without, run_negative, run_test
 };
 use self::options::{Options, parse_options};
 use self::report::{
@@ -35,7 +40,10 @@ use self::source::{
     Probe, Source, manifest_name, probe, probe_dir, read_source, source_display, source_path,
     walk_sources
 };
-use self::tests::{Discovery, ROW_WORDS, discover_unit};
+use self::tests::{
+    Discovery, ROW_ENTRY_END, ROW_ENTRY_START, ROW_ITEM, ROW_NAME, ROW_NEGATIVE, ROW_SPAN_START,
+    ROW_SPEC_END, ROW_SPEC_START, ROW_WORDS, discover_unit
+};
 use @vesper-std/fs::{is_dir_path};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver-front::assemble::assembled_words_from;
@@ -184,6 +192,51 @@ fn syntax_error(in text: Str, count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u
     )
 }
 
+// The checks of the module `ast` of `text` without its `expect_error`
+// functions (`drop` lists their items).
+fn world_verdict(in text: Str, in ast: Ast, in drop: Slice[u64]) -> Verdict {
+    if drop.len() == 0 {
+        return check_module(in text, in ast);
+    }
+    check_module(in text, in parse_without(in text, in drop, ITEM_NONE))
+}
+
+// The report of the `expect_error` test whose row starts at `at`: the
+// isolated check of its function against the module, verified against its
+// spec. None when the Vesper checker does not answer it.
+fn negative_case(
+    in text: Str,
+    in names: Slice[u8],
+    in rows: ChunkSeq[u64],
+    at: u64,
+    in specs: Slice[u8],
+    in drop: Slice[u64]
+) -> Option[Case] {
+    let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
+    let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
+    let span_start = rows.try_get(wrapping_add(at, ROW_SPAN_START)).unwrap_or(0);
+    let item = rows.try_get(wrapping_add(at, ROW_ITEM)).unwrap_or(ITEM_NONE);
+    let spec_start = rows.try_get(wrapping_add(at, ROW_SPEC_START)).unwrap_or(0);
+    let spec_end = rows.try_get(wrapping_add(at, ROW_SPEC_END)).unwrap_or(0);
+    let message = match run_negative(in text, in drop, item, in specs[spec_start..spec_end]) {
+        Negative::NegativeMatched(message) => message,
+        Negative::NegativeDeclined => return Option::None,
+    };
+    let (line, column) = location(in text.as_bytes(), span_start);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in names[name_start..entry_start]);
+    Option::Some(Case {
+        name: name,
+        line: line,
+        column: column,
+        passed: true,
+        message: message,
+        has_result: false,
+        result: ChunkSeq::new[u8](),
+        negative: true
+    })
+}
+
 // What one file left: nothing to report (its tests are declined), no
 // selected test (how many tests it has), or its report (and how many tests
 // it has).
@@ -229,8 +282,8 @@ fn file_step(
         );
     }
     let ast = parse_tests(in text);
-    let (names, rows) = match discover_unit(in source, in ast) {
-        Discovery::FoundUnit(names, rows) => (names, rows),
+    let (names, rows, specs) = match discover_unit(in source, in ast) {
+        Discovery::FoundUnit(names, rows, specs) => (names, rows, specs),
         Discovery::DiscoverFailed(message) => {
             return FileStep::StepReported(file_error(in display, message), 0);
         },
@@ -240,8 +293,8 @@ fn file_step(
     let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for t in 0..total {
         let at = wrapping_mul(t, ROW_WORDS);
-        let name_start = rows.try_get(at).unwrap_or(0);
-        let entry_start = rows.try_get(wrapping_add(at, 1)).unwrap_or(0);
+        let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
+        let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
         if !o.has_filter
             || contains(in names.as_slice()[name_start..entry_start], in o.filter.as_slice())
         {
@@ -250,6 +303,27 @@ fn file_step(
     }
     if selected.len() == 0 {
         return FileStep::StepSkipped(total);
+    }
+    // The `expect_error` functions leave the module the other tests run in:
+    // intentional checker failures never poison them.
+    let mut negatives: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for t in 0..total {
+        let at = wrapping_mul(t, ROW_WORDS);
+        if rows.try_get(wrapping_add(at, ROW_NEGATIVE)).unwrap_or(0) != 0 {
+            negatives.push(rows.try_get(wrapping_add(at, ROW_ITEM)).unwrap_or(ITEM_NONE));
+        }
+    }
+    // A package's negative tests are not run by this engine yet.
+    if packaged && negatives.len() != 0 {
+        return FileStep::StepDeclined;
+    }
+    let mut units: u64 = 0;
+    for k in 0..selected.len() {
+        let t = selected.try_get(k).unwrap_or(0);
+        let at = wrapping_mul(t, ROW_WORDS);
+        if rows.try_get(wrapping_add(at, ROW_NEGATIVE)).unwrap_or(0) == 0 {
+            units = wrapping_add(units, 1);
+        }
     }
     // The text the program's spans index: the file's own, or a package's
     // joined modules.
@@ -269,8 +343,9 @@ fn file_step(
             Option::None => return FileStep::StepDeclined,
         }
     } else {
-        // `world.diagnostics`: the module must check clean.
-        match check_module(in text, in ast) {
+        // `world.diagnostics`: the module without its `expect_error`
+        // functions must check clean.
+        match world_verdict(in text, in ast, in negatives.as_slice()) {
             Verdict::VerdictClean => {},
             Verdict::VerdictDiagnosed(count, code, message) => {
                 let shown = diagnostic_text(
@@ -283,9 +358,43 @@ fn file_step(
             },
             Verdict::VerdictUnchecked => return FileStep::StepDeclined,
         };
-        match lowered_program(in text) {
+        if units == 0 {
+            // Only `expect_error` tests: nothing to run.
+            let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
+            for k in 0..selected.len() {
+                let t = selected.try_get(k).unwrap_or(0);
+                match negative_case(
+                    in text,
+                    in names.as_slice(),
+                    in rows,
+                    wrapping_mul(t, ROW_WORDS),
+                    in specs.as_slice(),
+                    in negatives.as_slice()
+                ) {
+                    Option::Some(c) => cases.push(sink c),
+                    Option::None => return FileStep::StepDeclined,
+                };
+            }
+            let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            shown.extend(in display);
+            return FileStep::StepReported(
+                FileReport {
+                    display: shown,
+                    has_error: false,
+                    error: ChunkSeq::new[u8](),
+                    cases: cases
+                },
+                total
+            );
+        }
+        match lowered_program(in text, in negatives.as_slice()) {
             Option::Some(l) => l,
-            Option::None => match lowered_pass_two(in text, in ast) {
+            Option::None =>
+                match lowered_pass_two(
+                    in text,
+                    in parse_without(in text, in negatives.as_slice(), ITEM_NONE)
+                )
+            {
                 Option::Some((l, pass_two_text)) => {
                     joined = pass_two_text;
                     l
@@ -303,10 +412,24 @@ fn file_step(
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
         let at = wrapping_mul(t, ROW_WORDS);
-        let name_start = rows.try_get(at).unwrap_or(0);
-        let entry_start = rows.try_get(wrapping_add(at, 1)).unwrap_or(0);
-        let entry_end = rows.try_get(wrapping_add(at, 2)).unwrap_or(0);
-        let span_start = rows.try_get(wrapping_add(at, 3)).unwrap_or(0);
+        if rows.try_get(wrapping_add(at, ROW_NEGATIVE)).unwrap_or(0) != 0 {
+            match negative_case(
+                in text,
+                in names.as_slice(),
+                in rows,
+                at,
+                in specs.as_slice(),
+                in negatives.as_slice()
+            ) {
+                Option::Some(c) => cases.push(sink c),
+                Option::None => return FileStep::StepDeclined,
+            };
+            continue;
+        }
+        let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
+        let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
+        let entry_end = rows.try_get(wrapping_add(at, ROW_ENTRY_END)).unwrap_or(0);
+        let span_start = rows.try_get(wrapping_add(at, ROW_SPAN_START)).unwrap_or(0);
         let entry_name = if entry_prefix.len() == 0 {
             let mut plain: ChunkSeq[u8] = ChunkSeq::new[u8]();
             plain.extend(in names.as_slice()[entry_start..entry_end]);
@@ -342,7 +465,8 @@ fn file_step(
                     passed: passed,
                     message: message,
                     has_result: has_result,
-                    result: shown
+                    result: shown,
+                    negative: false
                 });
             },
         };

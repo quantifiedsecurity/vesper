@@ -18,16 +18,20 @@ use super::words::{
 const ITEM_FUNCTION: u8 = 2;
 // `TestMode` numbers of tests_words (`mode` of tests/common/test_runner_words.rs).
 const MODE_UNIT: u64 = 0;
+const MODE_EXPECT_ERROR: u64 = 4;
 // `FaultProfile` words: none, the three named ones, else a custom text.
 const FAULT_NONE: u64 = 0;
 const FAULT_NAMED_LAST: u64 = 3;
 
 // What discovery found.
 pub enum Discovery {
-    // The unit tests in source order: `names` and `entries` hold each
+    // The unit and expect-error tests in source order: `names` holds each
     // test's display name and function name; `rows` holds, per test, the
-    // start and end of each in those buffers and the span start.
-    FoundUnit(ChunkSeq[u8], ChunkSeq[u64]),
+    // start and end of each in that buffer, the span start, the module item
+    // and the kind of test, and where its expect-error spec is in `specs`
+    // (`ROW_WORDS` words per test); `specs` holds the `verify_expect_error`
+    // input head (code, message, primary, related) of each negative test.
+    FoundUnit(ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[u8]),
     // `discover`'s error message (a test that is generic, bodyless, ...).
     DiscoverFailed(ChunkSeq[u8]),
     // A test of another mode, or a `@test_case` pin: not run by this engine.
@@ -131,9 +135,32 @@ fn skip_flagged_word(inout c: Cursor) {
     }
 }
 
-// One discovered test's plan, read past; false when it is not a plain unit
-// test: another mode, a pin, or an `expect_error` spec.
-fn skip_plan(inout c: Cursor) -> bool {
+// What kind of test a discovered plan is.
+enum PlanKind {
+    // A plain unit test.
+    PlanUnit,
+    // An `expect_error` test: its spec was written to `specs`.
+    PlanNegative,
+    // Any other mode, or a pin: not run by this engine.
+    PlanOther
+}
+
+// A flagged text of the plan (`Option<String>`), written to `specs` as the
+// flag and, when set, the text.
+fn copy_flagged_text(inout c: Cursor, inout specs: ChunkSeq[u8]) {
+    if next_flag(inout c) {
+        put_flag(inout specs, true);
+        let text = next_text(inout c);
+        put_text(inout specs, in text.as_slice());
+    } else {
+        put_flag(inout specs, false);
+    }
+}
+
+// One discovered test's plan, read past, and its kind. An `expect_error`
+// spec goes to `specs` in `verify_expect_error`'s order (the plan has the
+// primary and related texts before the message).
+fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanKind {
     let name = next_text(inout c);
     let mode = next_word(inout c);
     // has_property_params, uses_simpulse
@@ -147,7 +174,17 @@ fn skip_plan(inout c: Cursor) -> bool {
     let realtime = next_flag(inout c);
     let has_expect_error = next_flag(inout c);
     if has_expect_error {
-        return false;
+        let code = next_text(inout c);
+        let mut primary: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        copy_flagged_text(inout c, inout primary);
+        let mut related: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        copy_flagged_text(inout c, inout related);
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        copy_flagged_text(inout c, inout message);
+        put_text(inout specs, in code.as_slice());
+        specs.extend(in message.as_slice());
+        specs.extend(in primary.as_slice());
+        specs.extend(in related.as_slice());
     }
     let property_cases = next_word(inout c);
     let sim_schedules = next_word(inout c);
@@ -158,7 +195,7 @@ fn skip_plan(inout c: Cursor) -> bool {
     let seed = next_word(inout c);
     let pins = next_word(inout c);
     if pins != 0 {
-        return false;
+        return PlanKind::PlanOther;
     }
     // fuel_limit and timeout_ms: a flag, then the value only when set.
     skip_flagged_word(inout c);
@@ -166,7 +203,13 @@ fn skip_plan(inout c: Cursor) -> bool {
     let ignore = next_flag(inout c);
     let nondeterministic = next_flag(inout c);
     let ambient = next_flag(inout c);
-    mode == MODE_UNIT
+    if mode == MODE_UNIT {
+        PlanKind::PlanUnit
+    } else if mode == MODE_EXPECT_ERROR && has_expect_error {
+        PlanKind::PlanNegative
+    } else {
+        PlanKind::PlanOther
+    }
 }
 
 // The `@test_case` rows of a test (`raw_cases`): false when there is one.
@@ -186,12 +229,19 @@ pub fn discover_unit(in source: Slice[u8], in a: Ast) -> Discovery {
     let count = next_word(inout c);
     let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut specs: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for _ in 0..count {
         let index = next_word(inout c);
         let name = next_text(inout c);
         let span_start = next_word(inout c);
         let span_end = next_word(inout c);
-        if !skip_plan(inout c) || !skip_raw_cases(inout c) {
+        let spec_start = specs.len();
+        let negative = match read_plan(inout c, inout specs) {
+            PlanKind::PlanUnit => false,
+            PlanKind::PlanNegative => true,
+            PlanKind::PlanOther => return Discovery::FoundOtherMode,
+        };
+        if !skip_raw_cases(inout c) {
             return Discovery::FoundOtherMode;
         }
         let entry = function_name(in a, index);
@@ -203,9 +253,23 @@ pub fn discover_unit(in source: Slice[u8], in a: Ast) -> Discovery {
         rows.push(entry_start);
         rows.push(names.len());
         rows.push(span_start);
+        rows.push(index);
+        rows.push(if negative { 1 } else { 0 });
+        rows.push(spec_start);
+        rows.push(specs.len());
     }
-    Discovery::FoundUnit(names, rows)
+    Discovery::FoundUnit(names, rows, specs)
 }
 
-// Words of `rows` per test.
-pub const ROW_WORDS: u64 = 4;
+// Words of `rows` per test: the name start, the entry start and end in
+// `names`, the span start, the module item index, whether it is an
+// `expect_error` test, and the start and end of its spec in `specs`.
+pub const ROW_WORDS: u64 = 8;
+pub const ROW_NAME: u64 = 0;
+pub const ROW_ENTRY_START: u64 = 1;
+pub const ROW_ENTRY_END: u64 = 2;
+pub const ROW_SPAN_START: u64 = 3;
+pub const ROW_ITEM: u64 = 4;
+pub const ROW_NEGATIVE: u64 = 5;
+pub const ROW_SPEC_START: u64 = 6;
+pub const ROW_SPEC_END: u64 = 7;
