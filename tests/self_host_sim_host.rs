@@ -37,8 +37,10 @@ const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// Appended to a source to give it a syntax error.
 const SYNTAX_ERROR: &str = "\nfn broken( {\n";
-/// The fewest `load` requests the Vesper host must answer (not decline):
-/// the corpus programs it collects and the sources it rejects.
+/// The fewest `load` requests the Vesper host must answer (not decline)
+/// over the whole corpus: the corpus programs it collects and the sources
+/// it rejects. A run that keeps every n-th source ([`STRIDE_ENV`]) must
+/// answer the n-th part of it.
 const MIN_ANSWERED_LOADS: usize = 1000;
 /// The fewest protocol cases the Vesper host must answer.
 const MIN_ANSWERED_PROTOCOL: usize = 40;
@@ -148,6 +150,15 @@ fn load_request(source: &str) -> Vec<u8> {
     line.into_bytes()
 }
 
+/// Every n-th corpus source is kept: [`STRIDE_ENV`], or 1.
+fn stride() -> usize {
+    std::env::var(STRIDE_ENV)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(1)
+}
+
 /// Every single-file source under the corpus roots, in path order.
 fn corpus_sources(repo: &Path) -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -172,11 +183,7 @@ fn corpus_sources(repo: &Path) -> Vec<(String, String)> {
         walk(&repo.join(root), &mut files);
     }
     files.sort();
-    let stride = std::env::var(STRIDE_ENV)
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(1);
+    let stride = stride();
     files
         .into_iter()
         .enumerate()
@@ -208,9 +215,10 @@ fn programs_load_as_the_rust_host_loads_them() {
             ));
         }
         let (answered, _) = compare("load", &streams);
+        let floor = MIN_ANSWERED_LOADS / stride();
         assert!(
-            answered >= MIN_ANSWERED_LOADS,
-            "{answered} loads answered, fewer than {MIN_ANSWERED_LOADS}"
+            answered >= floor,
+            "{answered} loads answered, fewer than {floor}"
         );
     });
 }
