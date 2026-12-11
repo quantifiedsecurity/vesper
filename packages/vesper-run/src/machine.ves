@@ -46,6 +46,10 @@ use self::wide::{
 use self::vector::{vector_io, vector_op};
 use self::regions::{Rb, Rm, region_end, region_perform, value_layout_size};
 use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
+use self::observe::{
+    MAX_KINDS, Obs, obs_consume, obs_entries, obs_entry_kind, obs_entry_live, obs_mint, obs_new,
+    obs_selects
+};
 use self::bytes::{
     SQ_SUM_BE16, SQ_BYTES_EQ, SQ_BYTES_CMP, SQ_FIND_BYTE, SQ_FIND_EITHER, SQ_FIND_NOT_IN,
     SQ_EQ_IGNORE_CASE, SQ_EXTEND_LOWERCASE, SQ_MAKE_LOWERCASE, SQ_TRY_MAKE_LOWERCASE,
@@ -447,6 +451,8 @@ pub struct M {
     err_sym: u32,
     zero_sym: u32,
     dot_sym: u32,
+    // The resource observer (`observe_begin`), off unless a caller turns it on.
+    obs: Obs,
     // The hidden field of a boxed object that holds its vtable (T_VTAB).
     vtab_sym: u32,
     // Open region blocks (`Regions`): each one's allocator book, with the
@@ -605,6 +611,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         err_sym: 0,
         zero_sym: 0,
         dot_sym: 0,
+        obs: obs_new(),
         vtab_sym: 0,
         books: ChunkSeq::new[Book](),
         book_ids: ChunkSeq::new[u64](),
@@ -3827,6 +3834,298 @@ fn pat_bind(inout machine: M, at: u64, value: Val) {
     }
 }
 
+// ----- the resource observer ---------------------------------------------------
+
+const MODE_LINEAR: u8 = 2;
+// A pattern record: kind, span words, then its body (`Pat`); a constructor's
+// body is its name, its generic count, its field count and the fields.
+const PATTERN_BODY_AT: u64 = 3;
+const CONSTRUCTOR_COUNT_AT: u64 = 2;
+const CONSTRUCTOR_FIELDS_AT: u64 = 3;
+// A `Read` instruction's operands: the root, the path, then its `Pass`.
+const READ_PASS_AT: u64 = 2;
+const PASS_IN: u64 = 0;
+
+// Starts observing the selected structs: the world's linear structs with one
+// variant of their own name and no fields or generics (`top` in
+// src/tool_facts.rs). More than `MAX_KINDS` of them is declined: Rust keeps
+// the first ones in name order.
+pub fn observe_begin(inout machine: M) {
+    machine.obs.on = true;
+    for i in 0..machine.ctx.world.adts.len() {
+        let adt = machine.ctx.world.adt(n32(i));
+        if adt.mode != MODE_LINEAR || adt.is_enum || adt.gn != 0 || adt.vn != 1 {
+            continue;
+        }
+        let variant = machine.ctx.world.variant(w(adt.va));
+        if variant.name != adt.name || variant.fc != 0 {
+            continue;
+        }
+        if machine.obs.kinds.len() >= MAX_KINDS {
+            decline(inout machine, OBS_TOO_MANY_KINDS, NONE32);
+            return;
+        }
+        machine.obs.kinds.push(adt.name);
+    }
+}
+
+// `consume_owned_patterns`: the selected structs an owned pattern binds.
+fn observe_bind(inout machine: M, at: u64, value: Val) {
+    let kind = machine.program.op(at);
+    let body_at = add(at, PATTERN_BODY_AT);
+    if kind == widen_u64(Pat::Tuple) {
+        let aggregate = agg(in machine, value);
+        let n = machine.program.op(body_at);
+        let mut sub_at = inc(body_at);
+        for i in 0..n {
+            observe_bind(inout machine, sub_at, kid(in machine, add(aggregate.kid_start, i)));
+            sub_at = pat_end(in machine, sub_at);
+        }
+    } else if kind == widen_u64(Pat::Constructor) {
+        let aggregate = agg(in machine, value);
+        if obs_selects(in machine.obs, aggregate.ctor) {
+            obs_consume(inout machine.obs, value.payload);
+            return;
+        }
+        let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
+        let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
+        for i in 0..n {
+            let field_pos = field_index(in machine, aggregate, n32(machine.program.op(sub_at)));
+            observe_bind(
+                inout machine,
+                inc(sub_at),
+                kid(in machine, add(aggregate.kid_start, field_pos))
+            );
+            sub_at = pat_end(in machine, inc(sub_at));
+        }
+    }
+}
+
+const PASS_SINK: u64 = 2;
+
+// Whether the value `value_id` that a binding of function `func_index`
+// matches is read from a borrowed place (`fip::borrowed_scrutinees`): matched
+// by a terminator and read from a parameter that is not a `sink` one, or from
+// a name a borrowed binding made. A borrowed value is inspected, not consumed.
+fn borrowed_scrutinee(in machine: M, func_index: u64, value_id: u64) -> bool {
+    let fn_row = machine.program.function(func_index);
+    let fn_info = func(in machine, func_index);
+    let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for bi in 0..fn_row.bc {
+        let block = machine.program.block(add(fn_row.b0, bi));
+        if block.term == Term::Match {
+            matched.push(machine.program.op(block.ta));
+        }
+    }
+    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..fn_info.param_count {
+        match machine.params.try_get(add(fn_info.param_start, i)) {
+            Option::Some(param) => {
+                if param.pass != PASS_SINK {
+                    names.push(param.name);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut borrowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 0..fn_row.bc {
+            let block = machine.program.block(add(fn_row.b0, bi));
+            for ii in 0..block.ic {
+                let inst = machine.program.inst(add(block.i0, ii));
+                if inst.op == Op::Read {
+                    let dest = w(inst.dest);
+                    let read_borrowed = machine.program.op(add(inst.a, READ_PASS_AT)) == PASS_IN
+                        || has_symbol(in names, n32(machine.program.op(inst.a)));
+                    if !has_word(in borrowed, dest) && has_word(in matched, dest) && read_borrowed {
+                        borrowed.push(dest);
+                        changed = true;
+                    }
+                } else if inst.op == Op::Seq {
+                    // An element view (`match s.try_get(i)`) binds the element in
+                    // place: its sequence still owns it.
+                    let dest = w(inst.dest);
+                    let code = u64_at(in machine.aux, add(block.i0, ii));
+                    let is_view = code == SQ_TRY_GET || code == add(SQ_HOISTED, SQ_TRY_GET);
+                    if is_view && !has_word(in borrowed, dest) && has_word(in matched, dest) {
+                        borrowed.push(dest);
+                        changed = true;
+                    }
+                } else if inst.op == Op::Bind
+                    && has_word(in borrowed, machine.program.op(inst.a))
+                    && pattern_names(in machine, inc(inst.a), inout names)
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+    has_word(in borrowed, value_id)
+}
+
+fn has_word(in words: ChunkSeq[u64], word: u64) -> bool {
+    for i in 0..words.len() {
+        if u64_at(in words, i) == word {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_symbol(in symbols: ChunkSeq[u32], symbol: u32) -> bool {
+    for i in 0..symbols.len() {
+        if u32_at(in symbols, i) == symbol {
+            return true;
+        }
+    }
+    false
+}
+
+// Adds the names pattern `at` binds to `names`; whether any was new.
+fn pattern_names(in machine: M, at: u64, inout names: ChunkSeq[u32]) -> bool {
+    let kind = machine.program.op(at);
+    let body_at = add(at, PATTERN_BODY_AT);
+    let mut added = false;
+    if kind == widen_u64(Pat::Bind) {
+        let name = n32(machine.program.op(body_at));
+        if !has_symbol(in names, name) {
+            names.push(name);
+            added = true;
+        }
+    } else if kind == widen_u64(Pat::Tuple) {
+        let n = machine.program.op(body_at);
+        let mut sub_at = inc(body_at);
+        for i in 0..n {
+            if pattern_names(in machine, sub_at, inout names) {
+                added = true;
+            }
+            sub_at = pat_end(in machine, sub_at);
+        }
+    } else if kind == widen_u64(Pat::Constructor) {
+        let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
+        let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
+        for i in 0..n {
+            if pattern_names(in machine, inc(sub_at), inout names) {
+                added = true;
+            }
+            sub_at = pat_end(in machine, inc(sub_at));
+        }
+    }
+    added
+}
+
+// Rust's `validate_values` bounds on the entry's result.
+const MAX_VALUE_NODES: u64 = 65536;
+const MAX_VALUE_DEPTH: u64 = 256;
+
+// Whether the observer can walk a value of this tag without children: the
+// integers Rust keeps as `Int` and `UInt`, floats, booleans and strings. Any
+// other leaf (narrow signed and wide integers, sequences, callables) ends the
+// observation as truncated.
+fn observable_leaf(tag: u8) -> bool {
+    tag == K_I64
+        || tag == K_U8
+        || tag == K_U16
+        || tag == K_U32
+        || tag == K_U64
+        || tag == T_BOOL
+        || tag == T_STR
+        || tag == T_F64
+        || tag == T_F32
+}
+
+// `Runtime::run` validating the result for the observer: a result it cannot
+// walk, or one past the node or depth limits, marks the observation truncated.
+fn observe_result(inout machine: M, value: Val) {
+    let mut pending: ChunkSeq[Val] = ChunkSeq::new[Val]();
+    let mut depths: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    pending.push(value);
+    depths.push(1);
+    let mut visited: u64 = 0;
+    loop {
+        let current = match pending.pop() {
+            Option::Some(found) => found,
+            Option::None => break,
+        };
+        let depth = match depths.pop() {
+            Option::Some(found) => found,
+            Option::None => break,
+        };
+        visited = inc(visited);
+        if visited > MAX_VALUE_NODES || depth > MAX_VALUE_DEPTH {
+            machine.obs.truncated = true;
+            return;
+        }
+        let mut children: u64 = 0;
+        if current.tag == T_TUPLE || current.tag == T_DATA {
+            children = agg(in machine, current).kid_count;
+        } else if !observable_leaf(current.tag) {
+            machine.obs.truncated = true;
+            return;
+        }
+        if add(add(visited, pending.len()), children) > MAX_VALUE_NODES {
+            machine.obs.truncated = true;
+            return;
+        }
+        if children == 0 {
+            continue;
+        }
+        let next_depth = inc(depth);
+        if next_depth > MAX_VALUE_DEPTH {
+            machine.obs.truncated = true;
+            return;
+        }
+        let aggregate = agg(in machine, current);
+        for k in 0..children {
+            pending.push(kid(in machine, add(aggregate.kid_start, k)));
+            depths.push(next_depth);
+        }
+    }
+}
+
+// Whether the observer lost track of a value: it stopped minting at a limit.
+pub fn observed_truncated(in machine: M) -> bool {
+    machine.obs.truncated
+}
+
+// The live obligations as a JSON array of `{"kind":..,"serial":..}` objects
+// in the order they were minted.
+pub fn observed_obligations(in machine: M) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(OBS_OPEN_ARRAY);
+    let mut first = true;
+    for i in 0..obs_entries(in machine.obs) {
+        if !obs_entry_live(in machine.obs, i) {
+            continue;
+        }
+        if !first {
+            r#out.push(OBS_COMMA);
+        }
+        first = false;
+        r#out.extend(in OBS_KIND_KEY.as_bytes());
+        let kind = obs_entry_kind(in machine.obs, i);
+        for j in machine.ctx.names.start(kind)..machine.ctx.names.end(kind) {
+            r#out.push(u8_at(in machine.ctx.names.text, j));
+        }
+        r#out.extend(in OBS_SERIAL_KEY.as_bytes());
+        push_decimal(inout r#out, i);
+        r#out.push(OBS_CLOSE_OBJECT);
+    }
+    r#out.push(OBS_CLOSE_ARRAY);
+    r#out
+}
+
+const OBS_TOO_MANY_KINDS: Str = "the resource observer selects at most 64 linear structs";
+const OBS_OPEN_ARRAY: u8 = 91;
+const OBS_CLOSE_ARRAY: u8 = 93;
+const OBS_CLOSE_OBJECT: u8 = 125;
+const OBS_COMMA: u8 = 44;
+const OBS_KIND_KEY: Str = "{\"kind\":\"";
+const OBS_SERIAL_KEY: Str = "\",\"serial\":";
+
 // ----- operators ---------------------------------------------------------------
 
 pub fn int_val(kind: u8, value: i128) -> Val {
@@ -5054,6 +5353,16 @@ fn step(inout machine: M) {
                 return;
             }
             pat_bind(inout machine, inc(operand_at), value);
+            if machine.obs.on
+                && machine.obs.kinds.len() != 0
+                && !borrowed_scrutinee(
+                    in machine,
+                    machine.frame.func_index,
+                    machine.program.op(operand_at)
+                )
+            {
+                observe_bind(inout machine, inc(operand_at), value);
+            }
         }
         result = unit();
     } else if op == Op::Write {
@@ -5174,7 +5483,16 @@ fn step(inout machine: M) {
         if machine.failed {
             return;
         }
-        result = make(inout machine, T_DATA, n32(wrapping_sub(ctor_code, 1)), kid_start);
+        let ctor = n32(wrapping_sub(ctor_code, 1));
+        result = make(inout machine, T_DATA, ctor, kid_start);
+        if machine.obs.on
+            && n == 0
+            && obs_selects(in machine.obs, ctor)
+            && machine.ctx.types.kind(inst.ty) == TyKind::Named
+            && machine.ctx.types.name(inst.ty) == ctor
+        {
+            obs_mint(inout machine.obs, result.payload, ctor);
+        }
     } else if op == Op::Project {
         let value = get(inout machine, machine.program.op(operand_at));
         if machine.failed {
@@ -5615,6 +5933,9 @@ pub fn finish_entry(inout machine: M) {
     }
     machine.message.clear();
     let value = machine.ret_value;
+    if machine.obs.on && machine.obs.kinds.len() != 0 {
+        observe_result(inout machine, value);
+    }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     display(in machine, value, inout r#out, 0);
     machine.message = r#out;

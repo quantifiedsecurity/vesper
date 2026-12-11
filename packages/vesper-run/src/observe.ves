@@ -1,0 +1,130 @@
+// The evaluator's resource observer: `Runtime::observe_resources` of
+// src/runtime/resource_trace.rs for the empty linear structs `vesper top`
+// selects, in its best-effort mode. A construction of a selected struct
+// mints an entry (its serial is its place in the ledger), an owned
+// constructor pattern that binds it consumes the entry, and the entries
+// still live when the entry function returns are the live obligations.
+//
+// Identity travels in the value: every construction gets its own data row,
+// so the row index names the value for as long as it is copied around, and
+// the ledger keeps the rows of its entries in the order they were minted
+// (ascending), which makes a lookup a binary search.
+//
+// The limits are `ResourceTraceLimits::HARD`: past `MAX_RESOURCES` entries
+// or `MAX_EVENTS` mint and consume events the observer stops minting and
+// reports `truncated`, as the Rust observer does in best-effort mode.
+
+use @vesper/check-data::util::{add, inc, u32_at, u8_at};
+
+// Total minted entries, consumed ones included.
+pub const MAX_RESOURCES: u64 = 4096;
+// Mint and consume events together.
+pub const MAX_EVENTS: u64 = 8192;
+// Selected kinds.
+pub const MAX_KINDS: u64 = 64;
+
+const NOT_FOUND: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+const ENTRY_LIVE: u8 = 1;
+const ENTRY_CONSUMED: u8 = 0;
+
+pub struct Obs {
+    on: bool,
+    // The constructor symbols of the selected structs.
+    kinds: ChunkSeq[u32],
+    // Per ledger entry: its data row, its kind and whether it is live.
+    rows: ChunkSeq[u64],
+    entry_kinds: ChunkSeq[u32],
+    states: ChunkSeq[u8],
+    events: u64,
+    truncated: bool,
+}
+
+pub fn obs_new() -> Obs {
+    Obs {
+        on: false,
+        kinds: ChunkSeq::new[u32](),
+        rows: ChunkSeq::new[u64](),
+        entry_kinds: ChunkSeq::new[u32](),
+        states: ChunkSeq::new[u8](),
+        events: 0,
+        truncated: false,
+    }
+}
+
+// Whether `ctor` is one of the selected structs.
+pub fn obs_selects(in o: Obs, ctor: u32) -> bool {
+    for i in 0..o.kinds.len() {
+        if u32_at(in o.kinds, i) == ctor {
+            return true;
+        }
+    }
+    false
+}
+
+// A construction of the selected struct `kind` in data row `row`.
+pub fn obs_mint(inout o: Obs, row: u64, kind: u32) {
+    if o.truncated {
+        return;
+    }
+    if o.rows.len() >= MAX_RESOURCES || o.events >= MAX_EVENTS {
+        o.truncated = true;
+        return;
+    }
+    o.rows.push(row);
+    o.entry_kinds.push(kind);
+    o.states.push(ENTRY_LIVE);
+    o.events = inc(o.events);
+}
+
+// The ledger entry of data row `row`, or NOT_FOUND.
+fn find(in o: Obs, row: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = o.rows.len();
+    while lo < hi {
+        let mid = add(lo, wrapping_sub(hi, lo) >> 1);
+        let at = match o.rows.try_get(mid) {
+            Option::Some(found) => found,
+            Option::None => return NOT_FOUND,
+        };
+        if at == row {
+            return mid;
+        }
+        if at < row {
+            lo = inc(mid);
+        } else {
+            hi = mid;
+        }
+    }
+    NOT_FOUND
+}
+
+// An owned constructor pattern binds the value in data row `row`.
+pub fn obs_consume(inout o: Obs, row: u64) {
+    let at = find(in o, row);
+    if at == NOT_FOUND {
+        return;
+    }
+    if u8_at(in o.states, at) != ENTRY_LIVE {
+        return;
+    }
+    let marked = o.states.try_set(at, ENTRY_CONSUMED);
+    if o.events >= MAX_EVENTS {
+        o.truncated = true;
+    } else {
+        o.events = inc(o.events);
+    }
+}
+
+// The entries minted so far, and the symbol of one's kind and whether it is
+// live.
+pub fn obs_entries(in o: Obs) -> u64 {
+    o.rows.len()
+}
+
+pub fn obs_entry_kind(in o: Obs, at: u64) -> u32 {
+    u32_at(in o.entry_kinds, at)
+}
+
+pub fn obs_entry_live(in o: Obs, at: u64) -> bool {
+    u8_at(in o.states, at) == ENTRY_LIVE
+}

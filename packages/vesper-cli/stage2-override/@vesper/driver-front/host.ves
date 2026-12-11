@@ -33,7 +33,7 @@ use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
-use @vesper/run-input::{lowered_entry_error, run_checked};
+use @vesper/run-input::{lowered_entry_error, run_checked, run_checked_observed};
 use super::ir::{IrStatus, optimize_program};
 use super::interface::{interface_projections};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
@@ -181,7 +181,12 @@ pub struct HostSession {
     // The first package diagnostic, as `code: message`, of a quiet load.
     first: ChunkSeq[u8],
     // Decline messages say why (`VESPER_DECLINE_WHY`).
-    explain: bool
+    explain: bool,
+    // What the resource observer saw of the last observed run
+    // (`dh_run_observed`): the live obligations as a JSON array, and whether
+    // it stopped tracking at a limit.
+    observed: ChunkSeq[u8],
+    observed_truncated: bool
 }
 
 // An empty session.
@@ -211,7 +216,9 @@ pub fn host_session_new() -> HostSession {
         exclusive: false,
         quiet: false,
         first: ChunkSeq::new[u8](),
-        explain: false
+        explain: false,
+        observed: ChunkSeq::new[u8](),
+        observed_truncated: false
     }
 }
 
@@ -984,24 +991,35 @@ pub fn dh_interface_projections(
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, true, false)
+    run_program_with(inout s, true, false, false)
 }
 
 // The evaluator's answer of the session's entry, without printing it: `Done`
 // with the answer's text in the session's text, or the pass's failure. The
 // script launcher (`vesper script.ves`) exits with the entry's value.
 pub fn dh_run_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, false)
+    run_program_with(inout s, false, false, false)
+}
+
+// `dh_run_value` with the resource observer on: what it saw is `dh_observed`
+// and `dh_observed_truncated` after a run that is `Done`.
+pub fn dh_run_observed(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    run_program_with(inout s, false, false, true)
 }
 
 // `dh_run_value` of a program whose world the collector gives and leaves no
 // effect unhandled in a signature; any other program is `NOT_YET`. A script
 // with dependencies runs here: its capability ceiling excludes effects.
 pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, true)
+    run_program_with(inout s, false, true, false)
 }
 
-fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [Ffi[StdFs]] {
+fn run_program_with(
+    inout s: HostSession,
+    print: bool,
+    pure: bool,
+    observe: bool
+) -> i64 eff [Ffi[StdFs]] {
     let (text, parsed) = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
@@ -1059,22 +1077,41 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [F
             return PASS_FAILED;
         }
     }
+    if observe {
+        let answer = run_checked_observed(in text.as_str(), inout l, in entry.as_str(), s.fuel);
+        s.observed.clear();
+        s.observed.extend(in answer.obligations.as_slice());
+        s.observed_truncated = answer.truncated;
+        return finish_run(inout s, print, answer.status, in answer.message.as_slice());
+    }
     let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), s.fuel);
-    if answer.status == RUN_OK {
+    finish_run(inout s, print, answer.status, in answer.message.as_slice())
+}
+
+// The session's answer of a finished evaluation: its value's text (printed
+// when `print`), or its error or decline as the pass's failure.
+fn finish_run(
+    inout s: HostSession,
+    print: bool,
+    status: u64,
+    in message: Slice[u8]
+) -> i64 eff [Ffi[StdFs]] {
+    if status == RUN_OK {
         if !print {
             s.text.clear();
-            s.text.extend(in answer.message.as_slice());
+            s.text.extend(in message);
             return PASS_DONE;
         }
-        let mut output = answer.message;
+        let mut output: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        output.extend(in message);
         output.push(CH_LF);
         return dh_write(inout s, in output.as_slice());
     }
     s.text.clear();
-    if answer.status == RUN_DECLINED {
+    if status == RUN_DECLINED {
         s.text.extend(in RUN_DECLINED_PREFIX.as_bytes());
     }
-    s.text.extend(in answer.message.as_slice());
+    s.text.extend(in message);
     PASS_FAILED
 }
 
@@ -1126,6 +1163,19 @@ fn declined_step(inout s: HostSession, which: u32) -> i64 {
         s.text.extend(in number.as_slice());
     }
     answer
+}
+
+// The live obligations the resource observer saw in the last observed run, as a
+// JSON array of `{"kind":..,"serial":..}` objects.
+pub fn dh_observed(in s: HostSession) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in s.observed.as_slice());
+    r#out
+}
+
+// Whether the observer of the last observed run stopped tracking at a limit.
+pub fn dh_observed_truncated(in s: HostSession) -> bool {
+    s.observed_truncated
 }
 
 // The session's text.

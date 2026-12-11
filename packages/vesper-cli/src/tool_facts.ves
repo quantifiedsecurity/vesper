@@ -15,7 +15,8 @@ use @vesper/driver-front::{error_word, is_failure, text, world_decls};
 use @vesper/driver-front::check::{check};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_open, dh_open_args, dh_parsed, dh_run_value, host_session_new
+    HostSession, dh_close, dh_open, dh_open_args, dh_parsed, dh_run_observed, dh_observed,
+    dh_observed_truncated, host_session_new
 };
 use @vesper/driver-front::interface::{interface_json};
 use @vesper/driver-front::world::{
@@ -35,7 +36,7 @@ use @vesper/loom-calculus::{lock_graph_focus_error};
 use self::tool_facts_lint::{lint_facts_document};
 use @vesper-std/fs::{IoError, read_path, write_path};
 use @vesper-std/process::{monotonic_nanos};
-use self::frontmatter::{contains, starts_with};
+use self::frontmatter::{starts_with};
 
 // The schema every facts document carries.
 const SCHEMA: Str = "vesper.tool-facts/1";
@@ -53,9 +54,10 @@ const COMMAND_RUN: Str = "run";
 const TOP_SESSION_SOURCE: Str = "top.ves";
 // A source that names a linear type may need the resource trace, which the
 // evaluator does not keep (`top` declines it).
-const LINEAR_WORD: Str = "linear";
 // The messages of a run the session did not answer: a pass the Rust-free
 // vesper has no engine for (`NOT_YET` of the host, `RUN_DECLINED_PREFIX`).
+const JSON_TRUE: Str = "true";
+const JSON_FALSE: Str = "false";
 const SESSION_NOT_YET: Str = "not yet in the Rust-free vesper";
 const SESSION_RUN_DECLINED: Str = "the Vesper run evaluator declined this program: ";
 // The entry refusals of `top` (src/tool_facts.rs).
@@ -399,11 +401,10 @@ fn top_in_session(
     if has_effects(in world, found) {
         return refusal(in ENTRY_HAS_EFFECTS.as_bytes());
     }
-    if contains(in source.as_slice(), in LINEAR_WORD) {
-        return Facts::FactsDeclined;
-    }
+    // `elapsed_ns` spans the host's lowering of the module as well as its run
+    // (`dh_run_observed` does both), so it is an upper bound of Rust's run time.
     let started = monotonic_nanos().unwrap_or(0);
-    let ran = dh_run_value(inout s);
+    let ran = dh_run_observed(inout s);
     let finished = monotonic_nanos().unwrap_or(started);
     if is_failure(ran) {
         // The session's text is the run's error, or says the run was declined.
@@ -415,14 +416,23 @@ fn top_in_session(
         }
         return refusal(in message.as_slice());
     }
-    // No resource is traced, so no obligation is live and no effect is open
-    // once the entry returns.
+    // The entry has returned, so no effect is open; the live obligations are
+    // what the resource observer still held.
+    let obligations = dh_observed(in s);
     let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
     document.extend(in "{\"effect_stack\":[],\"elapsed_ns\":".as_bytes());
     append_decimal(inout document, wrapping_sub(finished, started));
     document.extend(in ",\"kind\":".as_bytes());
     json_string(inout document, in KIND_TOP.as_bytes());
-    document.extend(in ",\"obligations\":[],\"observer_truncated\":false,\"schema\":".as_bytes());
+    document.extend(in ",\"obligations\":".as_bytes());
+    document.extend(in obligations.as_slice());
+    document.extend(in ",\"observer_truncated\":".as_bytes());
+    if dh_observed_truncated(in s) {
+        document.extend(in JSON_TRUE.as_bytes());
+    } else {
+        document.extend(in JSON_FALSE.as_bytes());
+    }
+    document.extend(in ",\"schema\":".as_bytes());
     json_string(inout document, in SCHEMA.as_bytes());
     document.extend(in "}".as_bytes());
     Facts::FactsDocument(document)

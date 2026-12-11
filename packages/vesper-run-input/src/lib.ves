@@ -27,7 +27,7 @@ use self::slot_labels::{put_formal_slot_labels};
 use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
 use @vesper/run::{RUN_DECLINED, run_word_args, run_words, unsigned_division_fault};
-use @vesper/run::{RunOutput, evaluate};
+use @vesper/run::{ObservedOutput, RunOutput, evaluate, evaluate_observed};
 use @vesper/run::{
     AT_LOAD, AT_STORE, AT_SWAP, AT_COMPARE_EXCHANGE, AT_FETCH_ADD, AT_FETCH_SUB, AT_FETCH_AND,
     AT_FETCH_OR, AT_FETCH_XOR
@@ -420,6 +420,28 @@ const MISSING_RUNTIME_ROWS: Str = "run input: atomic or dynamic object metadata"
 // Run the checked module using the driver's optimized IR. Atomics and
 // dynamic objects need interception or vtable rows in the evaluator input.
 pub fn run_checked(in source: Str, inout l: L, in entry: Str, fuel: u64) -> RunOutput {
+    let answer = run_checked_with(in source, inout l, in entry, fuel, false);
+    RunOutput { status: answer.status, message: answer.message }
+}
+
+// `run_checked` with the resource observer on: the live obligations as a
+// JSON array and whether the observer stopped tracking at a limit.
+pub fn run_checked_observed(
+    in source: Str,
+    inout l: L,
+    in entry: Str,
+    fuel: u64
+) -> ObservedOutput {
+    run_checked_with(in source, inout l, in entry, fuel, true)
+}
+
+fn run_checked_with(
+    in source: Str,
+    inout l: L,
+    in entry: Str,
+    fuel: u64,
+    observe: bool
+) -> ObservedOutput {
     let atomic = l.ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
     for i in 0..l.ctx.types.nodes.len() {
         let node = l.ctx.types.node(wrapping_u32(i));
@@ -427,7 +449,7 @@ pub fn run_checked(in source: Str, inout l: L, in entry: Str, fuel: u64) -> RunO
             && node.n != 0
             && (node.name == l.ctx.world.k.dyn_ || node.name == atomic)
         {
-            return declined_output(in MISSING_RUNTIME_ROWS);
+            return declined_observed(in MISSING_RUNTIME_ROWS);
         }
     }
     let mut why = WHY_LOWERING;
@@ -437,16 +459,30 @@ pub fn run_checked(in source: Str, inout l: L, in entry: Str, fuel: u64) -> RunO
             put_empty_runtime_tables(inout words);
             put_formal_slot_labels(in l, inout words);
             let bytes = le_bytes(in words);
-            evaluate(in bytes.as_slice())
+            if observe {
+                return evaluate_observed(in bytes.as_slice());
+            }
+            let answer = evaluate(in bytes.as_slice());
+            ObservedOutput {
+                status: answer.status,
+                message: answer.message,
+                truncated: false,
+                obligations: ChunkSeq::new[u8]()
+            }
         },
-        Option::None => declined_output(in reason(why)),
+        Option::None => declined_observed(in reason(why)),
     }
 }
 
-fn declined_output(in why: Str) -> RunOutput {
+fn declined_observed(in why: Str) -> ObservedOutput {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in why.as_bytes());
-    RunOutput { status: RUN_DECLINED, message: message }
+    ObservedOutput {
+        status: RUN_DECLINED,
+        message: message,
+        truncated: false,
+        obligations: ChunkSeq::new[u8]()
+    }
 }
 
 // Little-endian bytes of `words`.

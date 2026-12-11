@@ -3256,6 +3256,102 @@ const TOP_FIXTURES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Linear sources `tool-facts top` runs with the resource observer: each runs
+/// `main` under `TOP_LINEAR_FUEL`.
+const TOP_LINEAR_FIXTURES: &[(&str, &str)] = &[
+    (
+        "top-lin-one.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-consumed.ves",
+        "linear struct Ticket {}\nfn main() -> i64 {\n    let Ticket {} = Ticket {};\n    0\n}\n",
+    ),
+    (
+        "top-lin-mixed.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    let a = Ticket {};\n    let Ticket {} = a;\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-tuple.ves",
+        "linear struct Ticket {}\nfn main() -> (Ticket, Ticket) {\n    (Ticket {}, Ticket {})\n}\n",
+    ),
+    (
+        "top-lin-sink.ves",
+        "linear struct Ticket {}\nfn eat(sink t: Ticket) -> i64 {\n    let Ticket {} = t;\n    1\n}\nfn main() -> Ticket {\n    let _ = eat(Ticket {});\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-match.ves",
+        "linear struct Ticket {}\nfn main() -> i64 {\n    let t = Ticket {};\n    match t {\n        Ticket {} => 5,\n    }\n}\n",
+    ),
+    (
+        "top-lin-peek.ves",
+        "linear struct Ticket {}\nfn peek(in t: Ticket) -> i64 {\n    match t {\n        Ticket {} => 1,\n    }\n}\nfn main() -> Ticket {\n    let t = Ticket {};\n    let _ = peek(t);\n    t\n}\n",
+    ),
+    (
+        "top-lin-two.ves",
+        "linear struct Ticket {}\nlinear struct Lease {}\nfn main() -> (Lease, Ticket) {\n    let Lease {} = Lease {};\n    (Lease {}, Ticket {})\n}\n",
+    ),
+    (
+        "top-lin-pair.ves",
+        "linear struct Ticket {}\nlinear struct Pair {\n    a: Ticket,\n    b: Ticket\n}\nfn main() -> Ticket {\n    let p = Pair { a: Ticket {}, b: Ticket {} };\n    let Pair { a, b } = p;\n    let Ticket {} = a;\n    b\n}\n",
+    ),
+    (
+        "top-lin-fields.ves",
+        "linear struct Ticket {\n    id: u64\n}\nfn main() -> Ticket {\n    Ticket { id: 1 }\n}\n",
+    ),
+    (
+        "top-lin-peek-pair.ves",
+        "linear struct Ticket {}\nlinear struct Pair {\n    a: Ticket,\n    b: Ticket\n}\nfn look(in p: Pair) -> i64 {\n    match p {\n        Pair { a, b } => match a {\n            Ticket {} => 1,\n        },\n    }\n}\nfn main() -> Pair {\n    let p = Pair { a: Ticket {}, b: Ticket {} };\n    let _ = look(p);\n    p\n}\n",
+    ),
+    (
+        "top-lin-owned-param.ves",
+        "linear struct Ticket {}\nfn eat(sink t: Ticket) -> i64 {\n    match t {\n        Ticket {} => 3,\n    }\n}\nfn main() -> i64 {\n    eat(Ticket {})\n}\n",
+    ),
+    (
+        "top-lin-namespace.ves",
+        "linear struct Ticket {}\ncopy enum Other {\n    Ticket\n}\nfn main() -> Other {\n    Other::Ticket\n}\n",
+    ),
+    (
+        "top-lin-view.ves",
+        "linear struct Ticket {}\nfn main() -> ChunkSeq[Ticket] {\n    let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();\n    s.push(Ticket {});\n    match s.try_get(0) {\n        Option::Some(t) => match t {\n            Ticket {} => (),\n        },\n        Option::None => (),\n    }\n    s\n}\n",
+    ),
+    (
+        "top-lin-wrapper.ves",
+        "linear struct Ticket {}\nlinear enum Wrap {\n    Held { inner: Ticket },\n    Empty\n}\nfn main() -> i64 {\n    let o = Wrap::Held { inner: Ticket {} };\n    match o {\n        Wrap::Held { inner } => {\n            let Ticket {} = inner;\n            1\n        },\n        Wrap::Empty => 0,\n    }\n}\n",
+    ),
+    (
+        "top-lin-guard.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    let t = Ticket {};\n    match t {\n        Ticket {} if false => Ticket {},\n        other => other,\n    }\n}\n",
+    ),
+    (
+        "top-lin-result-seq.ves",
+        "linear struct Ticket {}\nfn main() -> ChunkSeq[u64] {\n    ChunkSeq::new[u64]()\n}\n",
+    ),
+    (
+        "top-lin-result-i32.ves",
+        "linear struct Ticket {}\nfn main() -> i32 {\n    let Ticket {} = Ticket {};\n    let x: i32 = 5;\n    x\n}\n",
+    ),
+    (
+        "top-lin-result-i128.ves",
+        "linear struct Ticket {}\nfn main() -> i128 {\n    let Ticket {} = Ticket {};\n    let x: i128 = 5;\n    x\n}\n",
+    ),
+    (
+        "top-lin-result-u8.ves",
+        "linear struct Ticket {}\nfn main() -> (u8, bool) {\n    let Ticket {} = Ticket {};\n    (7, true)\n}\n",
+    ),
+    (
+        "top-lin-many.ves",
+        "linear struct Ticket {}\nfn b10() -> i64 {\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    0\n}\nfn b100() -> i64 {\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    0\n}\nfn b1000() -> i64 {\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    0\n}\nfn main() -> Ticket {\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b100();\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-exact.ves",
+        "linear struct Ticket {}\nfn b10() -> i64 {\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    0\n}\nfn b100() -> i64 {\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    0\n}\nfn b1000() -> i64 {\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    0\n}\nfn main() -> Ticket {\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    Ticket {}\n}\n",
+    ),
+];
+
+/// The fuel of a linear `tool-facts top` case.
+const TOP_LINEAR_FUEL: &str = "5000000";
+
 /// The `tool-facts top` cases: the arguments after `tool-facts`.
 const TOP_CASES: &[&[&str]] = &[
     &["top"],
@@ -3533,7 +3629,7 @@ const TOP_CASES: &[&[&str]] = &[
     ],
 ];
 /// At least this many `tool-facts top` cases must answer (not decline).
-const MIN_TOOL_FACTS_TOP_ANSWERS: usize = 20;
+const MIN_TOOL_FACTS_TOP_ANSWERS: usize = 35;
 
 /// `vesper tool-facts top` answers as recorded: the status, both streams and
 /// the facts file with its measured time masked.
@@ -3542,16 +3638,36 @@ fn check_tool_facts_top(judge: &mut Judge) {
     let fixtures = dir.join("tool-facts-top");
     std::fs::create_dir_all(&fixtures).unwrap();
     tool_facts_fixtures(&fixtures);
-    for (name, source) in TOP_FIXTURES {
+    for (name, source) in TOP_FIXTURES.iter().chain(TOP_LINEAR_FIXTURES) {
         std::fs::write(fixtures.join(name), source).unwrap();
     }
     let fixtures_text = fixtures.to_string_lossy().into_owned();
     let out = dir.join("top-facts.json");
-    for case in TOP_CASES {
+    let linear_cases: Vec<Vec<String>> = TOP_LINEAR_FIXTURES
+        .iter()
+        .map(|(name, _)| {
+            ["top", "--out", "{out}", "--source"]
+                .iter()
+                .map(|a| a.to_string())
+                .chain([
+                    format!("{{dir}}/{name}"),
+                    "--entry".to_string(),
+                    "main".to_string(),
+                    "--fuel".to_string(),
+                    TOP_LINEAR_FUEL.to_string(),
+                ])
+                .collect()
+        })
+        .collect();
+    let cases: Vec<Vec<String>> = TOP_CASES
+        .iter()
+        .map(|case| case.iter().map(|a| a.to_string()).collect())
+        .chain(linear_cases)
+        .collect();
+    for case in &cases {
         let _ = std::fs::remove_file(&out);
-        let template: Vec<String> = std::iter::once("tool-facts")
-            .chain(case.iter().copied())
-            .map(String::from)
+        let template: Vec<String> = std::iter::once("tool-facts".to_string())
+            .chain(case.iter().cloned())
             .collect();
         let args: Vec<String> = template
             .iter()
