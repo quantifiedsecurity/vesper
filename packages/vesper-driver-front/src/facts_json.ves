@@ -7,8 +7,8 @@
 // integer outside `i64..=u64` is an error (`number out of range`), which
 // `bad` records as `FACTS_JSON_RANGE`.
 use @vesper/ast::{
-    ArgNode, ClauseNode, ExprNode, ParamNode, StmtNode, expr_at, Ast, EffectNode, EffectsNode,
-    list_at, list_len, lit_at, none, pat_at, type_at, FnNode, GenericNode
+    ArgNode, ClauseNode, EffectDeclNode, ExprNode, ParamNode, StmtNode, expr_at, Ast, EffectNode,
+    EffectsNode, list_at, list_len, lit_at, none, pat_at, type_at, FnNode, GenericNode, TypeNode
 };
 use @vesper/serde::json_float::{json_f64};
 use @vesper-std/arena::{idx_from_raw};
@@ -24,7 +24,22 @@ pub const FACTS_JSON_UNSUPPORTED: u64 = 2;
 // The text and the first reason it is not the whole answer.
 pub struct FactsJson {
     text: ChunkSeq[u8],
-    bad: u64
+    bad: u64,
+    // The region labels of the signature being written (`caps`: the label of
+    // each effect instance that is a `Region` one, else none()) and the
+    // function's key. The checker names them `$fncap:<key>:<i>` in the
+    // types of a signature (`regions::normalize`); empty elsewhere.
+    caps: ChunkSeq[u32],
+    cap_key: ChunkSeq[u8]
+}
+
+pub fn facts_json_new() -> FactsJson {
+    FactsJson {
+        text: ChunkSeq::new[u8](),
+        bad: FACTS_JSON_OK,
+        caps: ChunkSeq::new[u32](),
+        cap_key: ChunkSeq::new[u8]()
+    }
 }
 
 const QUOTE: u8 = 34;
@@ -74,6 +89,17 @@ const PAT_BIND: u8 = 2;
 const PAT_LITERAL: u8 = 3;
 const PAT_TUPLE: u8 = 4;
 // `ExprNode` kinds.
+// The region handle types and effect, and no capability index.
+const REGION_BOX: Str = "RegionBox";
+const WATERMARK: Str = "Watermark";
+const TILED_SEQ: Str = "TiledSeq";
+const REGION_EFFECT: Str = "Region";
+// `RegionBox[r, T]` and `Watermark[r]` name the region first; `TiledSeq[T, r]`
+// (two arguments) names it second.
+const FIRST_REGION_POSITION: u64 = 0;
+const TILED_SEQ_REGION_POSITION: u64 = 1;
+const TILED_SEQ_ARITY: u64 = 2;
+const NO_CAPABILITY: u64 = 18446744073709551615;
 // The array methods `lower_world` rewrites.
 const METHOD_LEN: Str = "len";
 const METHOD_SET: Str = "set";
@@ -222,7 +248,10 @@ pub struct ArraySites {
     writes: bool,
     // A `match` whose last arm has a guard: Rust's lowering reads the
     // scrutinee once more where that arm falls through.
-    guarded_tail: bool
+    guarded_tail: bool,
+    // The module declares its own `effect Region`, so the checker does not
+    // name the region labels of signatures.
+    own_region: bool
 }
 
 pub fn facts_array_sites(in a: Ast) -> ArraySites {
@@ -230,8 +259,18 @@ pub fn facts_array_sites(in a: Ast) -> ArraySites {
         starts: ChunkSeq::new[u64](),
         ends: ChunkSeq::new[u64](),
         writes: false,
-        guarded_tail: false
+        guarded_tail: false,
+        own_region: false
     };
+    for i in 0..a.effect_decls.len() {
+        let decl = a.effect_decls.get_or(
+            idx_from_raw[EffectDeclNode](wrapping_u32(i)),
+            EffectDeclNode { name: none(), linear: false, generics: 0, ops: 0, start: 0, end: 0 }
+        );
+        if name_is(in a, decl.name, REGION_EFFECT) {
+            sites.own_region = true;
+        }
+    }
     for i in 0..a.exprs.len() {
         let n = expr_at(in a, wrapping_u32(i));
         if n.kind == EX_ASSIGN {
@@ -382,6 +421,104 @@ fn put_effects(inout j: FactsJson, in a: Ast, id: u32) {
     j.text.push(CLOSE_BRACE);
 }
 
+// The label of a region argument as written: `r` as a bare name or a row of
+// only a tail (`regions::source_name`), else none().
+fn region_source_name(in a: Ast, id: u32) -> u32 {
+    let t = type_at(in a, id);
+    if t.kind == TYPE_NAMED && list_len(in a, t.b) == 0 {
+        t.a
+    } else if t.kind == TYPE_ROW {
+        let row = a.effects
+            .get_or(idx_from_raw[EffectsNode](t.a), EffectsNode { instances: 0, tail: none() });
+        if list_len(in a, row.instances) == 0 {
+            row.tail
+        } else {
+            none()
+        }
+    } else {
+        none()
+    }
+}
+
+// The index of the last `Region` instance of the signature labelled `label`.
+fn capability_index(in j: FactsJson, label: u32) -> u64 {
+    let mut found = NO_CAPABILITY;
+    if label != none() {
+        for i in 0..j.caps.len() {
+            if j.caps.try_get(i).unwrap_or(none()) == label {
+                found = i;
+            }
+        }
+    }
+    found
+}
+
+// The arguments of a `RegionBox`, `Watermark` or `TiledSeq` type of a
+// signature: the region argument is the capability row of the function's own
+// instance (`regions::normalize`).
+fn put_capability_args(inout j: FactsJson, in a: Ast, t: TypeNode) {
+    let count = list_len(in a, t.b);
+    let at = if name_is(in a, t.a, TILED_SEQ) {
+        TILED_SEQ_REGION_POSITION
+    } else {
+        FIRST_REGION_POSITION
+    };
+    j.text.push(OPEN_BRACKET);
+    for i in 0..count {
+        put_comma(inout j, i);
+        let arg = list_at(in a, t.b, i);
+        let idx = if i == at {
+            capability_index(in j, region_source_name(in a, arg))
+        } else {
+            NO_CAPABILITY
+        };
+        if idx == NO_CAPABILITY {
+            put_type(inout j, in a, arg);
+        } else {
+            put(inout j, in "{\"Row\":{\"instances\":[{\"args\":[],\"label\":\"$fncap:");
+            for k in 0..j.cap_key.len() {
+                let byte = j.cap_key.try_get(k).unwrap_or(0);
+                j.text.push(byte);
+            }
+            j.text.push(COLON);
+            put_u64(inout j, idx);
+            put(inout j, in "\",\"name\":\"Region\"}],\"tail\":null}}");
+        }
+    }
+    j.text.push(CLOSE_BRACKET);
+}
+
+// Starts the capability names of the signature of function `n` (key `name`).
+fn set_capabilities(inout j: FactsJson, in a: Ast, n: FnNode, in name: Slice[u8]) {
+    j.caps.truncate(0);
+    j.cap_key.truncate(0);
+    if n.effects == none() {
+        return;
+    }
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](n.effects), EffectsNode { instances: 0, tail: none() });
+    let mut any = false;
+    let mut labels: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, row.instances) {
+        let x = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        if name_is(in a, x.name, REGION_EFFECT) && x.label != none() {
+            labels.push(x.label);
+            any = true;
+        } else {
+            labels.push(none());
+        }
+    }
+    if any {
+        for i in 0..labels.len() {
+            j.caps.push(labels.try_get(i).unwrap_or(none()));
+        }
+        j.cap_key.extend(in name);
+    }
+}
+
 fn put_type(inout j: FactsJson, in a: Ast, id: u32) {
     let t = type_at(in a, id);
     if t.kind == TYPE_INFER {
@@ -394,7 +531,15 @@ fn put_type(inout j: FactsJson, in a: Ast, id: u32) {
         j.text.push(OPEN_BRACKET);
         put_name(inout j, in a, t.a);
         j.text.push(COMMA);
-        put_types(inout j, in a, t.b);
+        if j.caps.len() != 0
+            && (name_is(in a, t.a, REGION_BOX)
+                || name_is(in a, t.a, WATERMARK)
+                || (name_is(in a, t.a, TILED_SEQ) && list_len(in a, t.b) == TILED_SEQ_ARITY))
+        {
+            put_capability_args(inout j, in a, t);
+        } else {
+            put_types(inout j, in a, t.b);
+        }
         j.text.push(CLOSE_BRACKET);
     } else if t.kind == TYPE_TUPLE {
         key(inout j, true, in "Tuple");
@@ -954,6 +1099,23 @@ fn put_param(inout j: FactsJson, in a: Ast, p: ParamNode, self_ty: u32) {
     j.text.push(CLOSE_BRACE);
 }
 
+fn fn_node_at(in a: Ast, id: u32) -> FnNode {
+    a.fns.get_or(
+        idx_from_raw[FnNode](id),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
 fn param_node(in a: Ast, id: u32) -> ParamNode {
     a.params.get_or(
         idx_from_raw[ParamNode](id),
@@ -979,8 +1141,15 @@ fn put_params(inout j: FactsJson, in a: Ast, list: u32) {
 }
 
 // The parameter `id` of a function whose impl type is `self_ty` (or none()).
-pub fn facts_param_json(in a: Ast, id: u32, self_ty: u32) -> FactsJson {
-    let mut j = FactsJson { text: ChunkSeq::new[u8](), bad: FACTS_JSON_OK };
+pub fn facts_param_json(
+    in a: Ast,
+    id: u32,
+    self_ty: u32,
+    fn_id: u32,
+    in name: Slice[u8]
+) -> FactsJson {
+    let mut j = facts_json_new();
+    set_capabilities(inout j, in a, fn_node_at(in a, fn_id), in name);
     put_param(inout j, in a, param_node(in a, id), self_ty);
     j
 }
@@ -1002,21 +1171,8 @@ fn put_generic(inout j: FactsJson, in a: Ast, id: u32) {
 // type's name and `::` first for a method) and with `self` of the impl type
 // `self_ty` when it is written without one.
 pub fn facts_function_json(in a: Ast, id: u32, in name: Slice[u8], self_ty: u32) -> FactsJson {
-    let mut j = FactsJson { text: ChunkSeq::new[u8](), bad: FACTS_JSON_OK };
-    let n = a.fns.get_or(
-        idx_from_raw[FnNode](id),
-        FnNode {
-            name: none(),
-            fip: false,
-            generics: 0,
-            params: 0,
-            result: none(),
-            effects: none(),
-            body: none(),
-            start: 0,
-            end: 0
-        }
-    );
+    let mut j = facts_json_new();
+    let n = fn_node_at(in a, id);
     j.text.push(OPEN_BRACE);
     key(inout j, true, in "body");
     put_optional_expr(inout j, in a, n.body);
@@ -1036,6 +1192,7 @@ pub fn facts_function_json(in a: Ast, id: u32, in name: Slice[u8], self_ty: u32)
     key(inout j, false, in "name");
     put_text(inout j, in name);
     key(inout j, false, in "params");
+    set_capabilities(inout j, in a, n, in name);
     j.text.push(OPEN_BRACKET);
     for i in 0..list_len(in a, n.params) {
         put_comma(inout j, i);
@@ -1044,6 +1201,7 @@ pub fn facts_function_json(in a: Ast, id: u32, in name: Slice[u8], self_ty: u32)
     j.text.push(CLOSE_BRACKET);
     key(inout j, false, in "result");
     put_type(inout j, in a, n.result);
+    j.caps.truncate(0);
     key(inout j, false, in "span");
     put_span(inout j, n.start, n.end);
     j.text.push(CLOSE_BRACE);

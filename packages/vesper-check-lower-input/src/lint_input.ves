@@ -780,6 +780,42 @@ const RESULT_ERROR_ARG: u64 = 1;
 // The `Fail::raise` call at `at` (the prelude effect `Fail[E]`): a `Perform`
 // of `Fail` with the call's `E` as its argument. False when the call is not
 // that or its `E` is not known.
+// The `Perform` of an effect operation without generics, a body or outgoing
+// effects: the capability label after the call's arguments and types, the
+// effect, no arguments.
+fn put_perform_plain(inout f: Facts, in l: L, at: u64, in effect: Slice[u8]) {
+    let nargs = l.program.op(wrapping_add(at, CALL_ARGS));
+    let types_at = wrapping_add(
+        wrapping_add(at, CALL_ARGS),
+        wrapping_add(1, wrapping_mul(nargs, ARG_WORDS))
+    );
+    let ntypes = l.program.op(types_at);
+    let cap = l.program.op(wrapping_add(wrapping_add(types_at, 1), ntypes));
+    f.acts.words.push(ACTION_PERFORM);
+    if cap == 0 {
+        f.acts.words.push(0);
+    } else {
+        f.acts.words.push(1);
+        put_ctx_name(inout f.acts, in l.ctx.names, n32(wrapping_sub(cap, 1)));
+    }
+    put_ctx_name(inout f.acts, in l.ctx.names, l.ctx.names.lookup(in effect));
+    f.acts.words.push(0);
+    count_action(inout f);
+}
+
+// Whether `operation` is one of the built-in `Region` effect's (the region
+// prelude declares them without generics, bodies or outgoing effects).
+fn is_region_operation(in operation: Slice[u8]) -> bool {
+    lint_bytes_eq(in operation, in REGION_BOX.as_bytes())
+        || lint_bytes_eq(in operation, in REGION_GET.as_bytes())
+        || lint_bytes_eq(in operation, in REGION_SET.as_bytes())
+        || lint_bytes_eq(in operation, in REGION_TAKE.as_bytes())
+        || lint_bytes_eq(in operation, in REGION_CHECKPOINT.as_bytes())
+        || lint_bytes_eq(in operation, in REGION_REWIND.as_bytes())
+        || lint_bytes_eq(in operation, in REGION_COMMIT.as_bytes())
+        || lint_bytes_eq(in operation, in REGION_USED.as_bytes())
+}
+
 fn put_fail_raise(
     inout f: Facts,
     in l: L,
@@ -836,6 +872,17 @@ fn put_fail_raise(
 }
 
 const FAIL_NAME: Str = "Fail";
+const REGION_NAME: Str = "Region";
+// The operations of the built-in `Region` effect
+// (packages/vesper-preludes/preludes/regions.ves).
+const REGION_BOX: Str = "box";
+const REGION_GET: Str = "get";
+const REGION_SET: Str = "set";
+const REGION_TAKE: Str = "take";
+const REGION_CHECKPOINT: Str = "checkpoint";
+const REGION_REWIND: Str = "rewind";
+const REGION_COMMIT: Str = "commit";
+const REGION_USED: Str = "used";
 const RAISE_NAME: Str = "raise";
 // The generic parameter of the prelude effect `Fail[E]`.
 const FAIL_GENERIC: Str = "E";
@@ -953,8 +1000,19 @@ fn put_actions(
                             put_opaque(inout f, OPAQUE_QUALIFIED);
                         } else {
                             let decl = effect_decl(in a, in left.as_slice());
+                            if decl == none()
+                                && lint_bytes_eq(in left.as_slice(), in REGION_NAME.as_bytes())
+                            {
+                                if is_region_operation(in right.as_slice()) {
+                                    put_perform_plain(inout f, in l, at, in left.as_slice());
+                                } else {
+                                    put_opaque(inout f, OPAQUE_OPERATION_MISSING);
+                                }
+                                continue;
+                            }
                             if decl == none() {
-                                // A prelude effect: only `Fail::raise` is modeled.
+                                // A prelude effect: `Fail::raise`, and the
+                                // `Region` operations above.
                                 let r = call_row(in calls, in table, span_key(inst.s0, inst.s1));
                                 if !put_fail_raise(
                                     inout f,
@@ -986,33 +1044,7 @@ fn put_actions(
                                 {
                                     put_opaque(inout f, OPAQUE_OPERATION);
                                 } else {
-                                    // The capability label: after the arguments and types.
-                                    let nargs = l.program.op(wrapping_add(at, CALL_ARGS));
-                                    let types_at = wrapping_add(
-                                        wrapping_add(at, CALL_ARGS),
-                                        wrapping_add(1, wrapping_mul(nargs, ARG_WORDS))
-                                    );
-                                    let ntypes = l.program.op(types_at);
-                                    let cap = l.program
-                                        .op(wrapping_add(wrapping_add(types_at, 1), ntypes));
-                                    f.acts.words.push(ACTION_PERFORM);
-                                    if cap == 0 {
-                                        f.acts.words.push(0);
-                                    } else {
-                                        f.acts.words.push(1);
-                                        put_ctx_name(
-                                            inout f.acts,
-                                            in l.ctx.names,
-                                            n32(wrapping_sub(cap, 1))
-                                        );
-                                    }
-                                    put_ctx_name(
-                                        inout f.acts,
-                                        in l.ctx.names,
-                                        l.ctx.names.lookup(in left)
-                                    );
-                                    f.acts.words.push(0);
-                                    count_action(inout f);
+                                    put_perform_plain(inout f, in l, at, in left.as_slice());
                                 }
                             }
                         }
