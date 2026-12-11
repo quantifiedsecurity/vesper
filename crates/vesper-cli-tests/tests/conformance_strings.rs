@@ -109,6 +109,24 @@ fn string_misuse_is_rejected() {
     assert_all_rejected(REJECTED);
 }
 
+/// A bound view freezes its own source only: a local that shadows the
+/// source's name and a read of the viewed place beside a write of a disjoint
+/// field are no write of the source (#7274).
+#[test]
+fn bound_views_freeze_only_their_own_source() {
+    assert_accepted(
+        "shadowing_local",
+        r#"fn f() -> u64 { let mut t = String::new(); let b = t.as_bytes(); { let mut t = String::new(); t.push_str(in "x"); }; b.len() }
+fn main() -> u64 { 0 }"#,
+    );
+    assert_accepted(
+        "disjoint_field_write",
+        r#"struct L { s: String, n: u64 }
+fn g(inout l: L) -> u64 { let b = l.s.as_bytes(); l.n = l.s.len(); b.len() }
+fn main() -> u64 { 0 }"#,
+    );
+}
+
 fn fixture(name: &str) -> String {
     repo_file(&format!("tests/fixtures/strings/{name}.ves"))
 }
