@@ -1257,3 +1257,25 @@ fn argument_loan_beside_a_borrowed_move_declines() {
     assert_eq!(codes, ["E0301", "E0305"]);
     assert!(all(source).is_err(), "answered an incomplete row set");
 }
+
+/// Valid programs whose lowered function objects pass generated places to
+/// calls: those arguments are outside the source and need no marker.
+const FUNCTION_OBJECT_ACCEPT_SOURCES: &[&str] = &[
+    "affine struct Payload { amount: u64 }\nfn run(sink payload: Payload, inout f: dyn FnMut() -> u64) -> u64 { payload.amount +% f() }\nfn main() -> u64 { run(Payload { amount: 40 }, inout || 2) }\n",
+];
+
+#[test]
+fn function_object_calls_need_no_markers() {
+    let _quiet = quiet_panics();
+    for source in FUNCTION_OBJECT_ACCEPT_SOURCES {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            panic!("Rust does not check {source}");
+        };
+        assert!(r.is_empty(), "Rust rejects {source}: {r:?}");
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) => assert_eq!(fields, hybrid_fields(&r), "{source}"),
+            Ok(Err(reason)) => panic!("declined {reason}: {source}"),
+            Err(_) => panic!("the Vesper chain failed: {source}"),
+        }
+    }
+}
