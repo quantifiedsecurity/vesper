@@ -2017,7 +2017,7 @@ fn mix_elem(h_in: u64, in e: EteElementAt) -> u64 {{
             h = mix_u64(h, 10);
             mix_u64(h, widen_u64(mask))
         }}
-        EteElement::Overflow => mix_u64(h, 11),
+        EteElement::StreamOverflow => mix_u64(h, 11),
         EteElement::Discard => mix_u64(h, 12),
     }}
 }}
@@ -2654,7 +2654,7 @@ pub fn main() -> u64 {{
     elems.push(EteElementAt {{ offset: 23, element: EteElement::Timestamp {{ timestamp: 200, cycle_count: Option::None }} }});
     elems.push(EteElementAt {{ offset: 26, element: EteElement::Address {{ address: 0x2000, isa: InstructionSet::Is0 }} }});
     elems.push(EteElementAt {{ offset: 30, element: EteElement::Atom {{ executed: true }} }});
-    elems.push(EteElementAt {{ offset: 31, element: EteElement::Overflow }});
+    elems.push(EteElementAt {{ offset: 31, element: EteElement::StreamOverflow }});
 
     let mut trace = match reconstruct(in elems.as_slice(), in img, in default_flow_limits()) {{
         Result::Ok(v) => v,
