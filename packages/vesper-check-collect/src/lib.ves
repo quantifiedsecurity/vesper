@@ -2152,7 +2152,113 @@ fn has_text(in hay: Slice[u8], in needle: Str) -> bool {
 // export lists `_generator_frame_*::next`), which this collector does not
 // build (#6514).
 pub fn declined(in source: Str, in a: Ast) -> bool {
-    a.m_bounds.len() > 0 || frontend_syntax(in source, in a, false, false) || has_generator(in a)
+    a.m_bounds.len() > 0
+        || frontend_syntax(in source, in a, false, false)
+        || has_generator(in a)
+        || wants_stream_prelude(in a)
+        || passes_region_argument(in a)
+}
+
+const REGION_EFFECT_NAME: Str = "Region";
+
+// Whether a call passes a region argument (`f[a: Region](..)`, the type
+// argument `regions::generics::region_argument` reads): the checked world of
+// such a module holds the region-specialized clones `specialize` makes
+// (`f$region$a`), which this encoding does not.
+fn passes_region_argument(in a: Ast) -> bool {
+    for t in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(t));
+        if n.kind != T_ROW || n.a == none() {
+            continue;
+        }
+        let row = effects_node(in a, n.a);
+        if row.tail != none() || list_len(in a, row.instances) != 1 {
+            continue;
+        }
+        let x = effect_node(in a, list_at(in a, row.instances, 0));
+        if x.label != none()
+            && name_is(in a, x.name, REGION_EFFECT_NAME)
+            && list_len(in a, x.args) == 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The names `stream_effects::with_prelude` brings declarations in for
+// (`NAMES` of src/stream_effects.rs): the checked world of a module that uses
+// one without declaring it carries the streaming prelude's items, which this
+// encoding does not add.
+const STREAM_NAME: Str = "Stream";
+const EFF_STREAM_NAME: Str = "EffStream";
+const TRY_STREAM_NAME: Str = "TryStream";
+const INTO_STREAM_NAME: Str = "IntoStream";
+const SINK_NAME: Str = "Sink";
+const EMIT_NAME: Str = "Emit";
+
+fn stream_prelude_name(in a: Ast, sym: u32) -> bool {
+    sym != none()
+        && (head_is(in a, sym, STREAM_NAME)
+            || head_is(in a, sym, EFF_STREAM_NAME)
+            || head_is(in a, sym, TRY_STREAM_NAME)
+            || head_is(in a, sym, INTO_STREAM_NAME)
+            || head_is(in a, sym, SINK_NAME)
+            || head_is(in a, sym, EMIT_NAME))
+}
+
+fn stream_prelude_declared(in a: Ast, sym: u32) -> bool {
+    name_is(in a, sym, STREAM_NAME)
+        || name_is(in a, sym, EFF_STREAM_NAME)
+        || name_is(in a, sym, TRY_STREAM_NAME)
+        || name_is(in a, sym, INTO_STREAM_NAME)
+        || name_is(in a, sym, SINK_NAME)
+        || name_is(in a, sym, EMIT_NAME)
+}
+
+// Whether `a` names the streaming prelude (the walk of
+// `mentions_tensor_names`) and declares none of it itself.
+fn wants_stream_prelude(in a: Ast) -> bool {
+    let mut mentioned = false;
+    for t in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(t));
+        if n.kind == T_NAMED && stream_prelude_name(in a, n.a) {
+            mentioned = true;
+        }
+    }
+    for e in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(e));
+        if (x.kind == EX_NAME || x.kind == EX_STRUCT) && stream_prelude_name(in a, x.a) {
+            mentioned = true;
+        }
+    }
+    for p in 0..a.pats.len() {
+        let x = pat_at(in a, wrapping_u32(p));
+        if x.kind == AP_CTOR && stream_prelude_name(in a, x.a) {
+            mentioned = true;
+        }
+    }
+    for k in 0..a.effect_nodes.len() {
+        if stream_prelude_name(in a, effect_node(in a, wrapping_u32(k)).name) {
+            mentioned = true;
+        }
+    }
+    if !mentioned {
+        return false;
+    }
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        let mut declared = none();
+        if it.kind == I_ADT {
+            declared = adt_node(in a, it.node).name;
+        } else if it.kind == I_EFFECT {
+            declared = effect_decl_node(in a, it.node).name;
+        }
+        if declared != none() && stream_prelude_declared(in a, declared) {
+            return false;
+        }
+    }
+    true
 }
 
 // `declined` for the core typing input only: unused trait declarations do not
