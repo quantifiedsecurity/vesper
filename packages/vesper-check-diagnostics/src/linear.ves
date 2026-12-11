@@ -2883,14 +2883,69 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     }
 }
 
-// Whether the checked function spanning `lo..hi` has an expression or a
-// parameter (its own or a closure's) that is linear, or a handler.
-pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
+// What `linear_function` reads of the checker, flat: each read of an
+// expression, statement or parameter record copies it, and the question is
+// asked of every checked function over all of them.
+pub struct LinearFacts {
+    ex_starts: ChunkSeq[u64],
+    ex_ends: ChunkSeq[u64],
+    // The value and type of each `let` whose annotation is not left to inference.
+    let_values: ChunkSeq[u32],
+    let_types: ChunkSeq[u32],
+    // Start, end and type of each parameter.
+    params: ChunkSeq[u64],
+}
+
+// The words of one parameter in `LinearFacts::params`.
+const PARAM_FACT_WIDTH: u64 = 3;
+const PARAM_FACT_END: u64 = 1;
+const PARAM_FACT_TYPE: u64 = 2;
+
+pub fn linear_facts(in ck: Ck) -> LinearFacts {
+    let mut ex_starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
+    let mut ex_ends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
-        if ex.start < lo || ex.end > hi {
+        ex_starts.push(ex.start);
+        ex_ends.push(ex.end);
+    }
+    let mut let_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut let_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ck.stmts.len() {
+        let s = match ck.stmts.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if !s.is_let || is_infer(in ck, s.ty) {
             continue;
         }
+        let_values.push(s.value);
+        let_types.push(s.ty);
+    }
+    let mut params: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        params.push(p.start);
+        params.push(p.end);
+        params.push(widen_u64(p.ty));
+    }
+    LinearFacts {
+        ex_starts: ex_starts,
+        ex_ends: ex_ends,
+        let_values: let_values,
+        let_types: let_types,
+        params: params
+    }
+}
+
+// Whether the checked function spanning `lo..hi` has an expression or a
+// parameter (its own or a closure's) that is linear, or a handler.
+pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) -> bool {
+    for i in 0..facts.ex_starts.len() {
+        if u64_at(in facts.ex_starts, i) < lo || u64_at(in facts.ex_ends, i) > hi {
+            continue;
+        }
+        let ex = ck.ex(wrapping_u32(i));
         // A handler binds its continuation, linear for a linear effect. A
         // capability effect has none: `Checker::handle` rejects it (E0701)
         // before it types the body or the clauses.
@@ -2920,22 +2975,32 @@ pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
     }
     // A `let` whose annotation is linear binds a linear value whatever its value
     // is typed (an unknown annotated type, or a mismatched value).
-    for i in 0..ck.stmts.len() {
-        let s = match ck.stmts.try_get(i) {
-            Option::Some(s) => s,
-            Option::None => continue,
+    for j in 0..facts.let_values.len() {
+        // A value outside the expressions reads as an expression at 0..0.
+        let value = widen_u64(u32_at(in facts.let_values, j));
+        let (start, end) = if value < facts.ex_starts.len() {
+            (u64_at(in facts.ex_starts, value), u64_at(in facts.ex_ends, value))
+        } else {
+            (0, 0)
         };
-        if !s.is_let || is_infer(in ck, s.ty) {
-            continue;
-        }
-        let value = ck.ex(s.value);
-        if value.start >= lo && value.end <= hi && lin_of(inout ck, lo, s.ty) == LIN_YES {
+        if start >= lo
+            && end <= hi
+            && lin_of(inout ck, lo, u32_at(in facts.let_types, j)) == LIN_YES
+        {
             return true;
         }
     }
-    for i in 0..ck.params.len() {
-        let p = ck.param(i);
-        if p.start >= lo && p.end <= hi && lin_of(inout ck, lo, p.ty) != LIN_NO {
+    for i in 0..facts.params.len() / PARAM_FACT_WIDTH {
+        let base = wrapping_mul(i, PARAM_FACT_WIDTH);
+        if u64_at(in facts.params, base) >= lo
+            && u64_at(in facts.params, wrapping_add(base, PARAM_FACT_END)) <= hi
+            && lin_of(
+                inout ck,
+                lo,
+                wrapping_u32(u64_at(in facts.params, wrapping_add(base, PARAM_FACT_TYPE)))
+            )
+                != LIN_NO
+        {
             return true;
         }
     }
