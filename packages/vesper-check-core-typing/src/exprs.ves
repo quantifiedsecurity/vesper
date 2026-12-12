@@ -5815,6 +5815,87 @@ pub fn effect_decl(in ck: Ck, name: u32) -> EffDecl {
     EffDecl { name: NONE32, generic_start: 0, generic_count: 0, op_start: 0, op_count: 0 }
 }
 
+// The binder sites recorded during clause typing distinguish captures from
+// clause patterns, local shadows and same-named bindings in other clauses.
+fn captures_outer(in ck: Ck, handler: Ex, bound: Bind) -> bool {
+    for i in 0..ck.exs.len() {
+        let use_site = ck.ex(n32(i));
+        if use_site.kind != E_NAME
+            || use_site.x != bound.name
+            || use_site.y != 0
+            || use_site.start < handler.start
+            || use_site.end > handler.end
+            || ex_site(in ck, n32(i)) != bound.site
+        {
+            continue;
+        }
+        for j in 0..w(handler.n) {
+            let clause = clause_at(in ck, add(w(handler.a), j));
+            let body = ck.ex(clause.body);
+            if body.start <= use_site.start && use_site.end <= body.end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn capture_before(in ck: Ck, a: u32, b: u32) -> bool {
+    let an = ck.ctx.names.size(a);
+    let bn = ck.ctx.names.size(b);
+    for i in 0..an {
+        if i >= bn {
+            return false;
+        }
+        let x = ck.ctx.names.byte(a, i);
+        let y = ck.ctx.names.byte(b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    an < bn
+}
+
+// A mutable borrow cannot become a snapshot, even for a copy type.
+// Check the union of free names once, in the Rust environment's name order.
+pub fn check_clause_borrows(inout ck: Ck, handler: Ex) {
+    let mut captured = ChunkSeq::new[u32]();
+    for i in 0..ck.env.len() {
+        let b = binding(in ck, n32(i));
+        if b.pass == P_SINK
+            || b.pass == P_IN
+            || b.site == NONE64
+            || lookup(in ck, b.name) != n32(i)
+            || !captures_outer(in ck, handler, b)
+        {
+            continue;
+        }
+        let mut pos = captured.len();
+        captured.push(b.name);
+        while pos > 0 {
+            let prev = wrapping_sub(pos, 1);
+            let other = u32_at(in captured, prev);
+            if !capture_before(in ck, b.name, other) {
+                break;
+            }
+            let moved = captured.try_set(pos, other);
+            pos = prev;
+        }
+        let placed = captured.try_set(pos, b.name);
+    }
+    for i in 0..captured.len() {
+        fail(
+            inout ck,
+            "E0404 handler clause capture '$n' must be owned copy; thread unique resources through state",
+            w(u32_at(in captured, i)),
+            0,
+            0,
+            handler.start,
+            handler.end
+        );
+    }
+}
+
 pub fn clause_at(in ck: Ck, i: u64) -> ClauseX {
     match ck.clauses.try_get(i) {
         Option::Some(c) => c,

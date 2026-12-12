@@ -95,29 +95,6 @@ fn main() -> u32 { wrapping_add(wrapping_mul(f(0, 4), 100), f(5, 1)) }",
     );
 }
 
-/// An `inout` parameter is still not a capture: a clause would read a
-/// snapshot of a place the body may change.
-#[test]
-fn handler_clause_still_refuses_an_inout_capture() {
-    let p = parser::parse(
-        "copy struct E { k: u8 }
-fn g(t: u32) -> u32 eff [Fail[E]] { if t == 0 { Fail::raise(E { k: 0 }); } t }
-fn f(inout t: u32) -> u32 {
-    handle Fail[E] in { g(t) } with {
-        return v => v,
-        raise(e, resume) => t,
-    }
-}
-fn main() -> u32 { let mut x: u32 = 1; f(inout x) }",
-    );
-    let c = check::check(&p.module);
-    assert!(
-        c.diagnostics.iter().any(|d| d.code == "E0404"),
-        "{:?}",
-        c.diagnostics
-    );
-}
-
 #[test]
 fn chunk_seq_and_slice_last() {
     agree(
@@ -149,27 +126,6 @@ fn main() -> u64 {
             wrapping_add(wrapping_mul(f, 100000), wrapping_mul(n, 1000000))))
 }",
         "2149910",
-    );
-}
-
-/// `last` copies its element out, so a non-copy element is E1522, as for
-/// `try_get`.
-#[test]
-fn last_refuses_non_copy_elements() {
-    let p = parser::parse(
-        "fn f(in s: ChunkSeq[String]) -> u64 {
-    match s.last() {
-        Option::Some(x) => 1,
-        Option::None => 0,
-    }
-}
-fn main() -> u64 { 0 }",
-    );
-    let c = check::check(&p.module);
-    assert!(
-        c.diagnostics.iter().any(|d| d.code == "E1522"),
-        "{:?}",
-        c.diagnostics
     );
 }
 

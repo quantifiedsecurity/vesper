@@ -95,6 +95,23 @@ fn main() -> u64 { 0 }"#,
     },
 ];
 
+/// From tests/sh5_check_gaps.rs. last copies its element out.
+#[test]
+fn last_refuses_non_copy_elements() {
+    assert_rejected(
+        "last_non_copy",
+        r#"fn f(in s: ChunkSeq[String]) -> u64 {
+    match s.last() {
+        Option::Some(x) => 1,
+        Option::None => 0,
+    }
+}
+fn main() -> u64 { 0 }"#,
+        "E1522",
+        "cannot copy 'String' out of a sequence",
+    );
+}
+
 /// Second-class slices, element modes, bound views and the review findings.
 #[test]
 fn sequence_and_slice_misuse_is_rejected() {

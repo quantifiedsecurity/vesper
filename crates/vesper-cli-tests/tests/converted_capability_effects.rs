@@ -93,6 +93,46 @@ fn accepts(source: &str) {
     );
 }
 
+/// A handler can read the inout parameter in its body, but a clause
+/// must not snapshot it. Shadowed names resolve to their own bindings.
+#[test]
+fn handler_clause_still_refuses_an_inout_capture() {
+    const SOURCE: &str = r#"copy struct E { k: u8 }
+fn g(t: u32) -> u32 eff [Fail[E]] { if t == 0 { Fail::raise(E { k: 0 }); } t }
+fn f(inout t: u32) -> u32 {
+    handle Fail[E] in { g(t) } with {
+        return v => v,
+        raise(e, resume) => t,
+    }
+}
+fn main() -> u32 { let mut x: u32 = 1; f(inout x) }"#;
+    for source in [SOURCE.to_owned(), SOURCE.replace("v => v", "v => t")] {
+        let rows = rejects(
+            &source,
+            "E0404",
+            "handler clause capture 't' must be owned copy",
+            "",
+        );
+        assert_eq!(rows.len(), 1);
+        let span = span_text(&source, &rows[0]);
+        let handler = source
+            .split_once("    handle")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert_eq!(span, format!("handle{handler}"));
+    }
+    accepts(&SOURCE.replace("=> t,", "=> { let t: u32 = 7; t },"));
+    accepts(
+        &SOURCE
+            .replace("v => v", "t => t")
+            .replace("=> t,\n    }", "=> 0,\n    }"),
+    );
+    accepts(&SOURCE.replace("inout t", "in t").replace("inout x", "in x"));
+}
+
 /// From `diagnostics_point_at_the_offending_expression`.
 #[test]
 fn diagnostic_points_at_call() {
