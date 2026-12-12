@@ -66,6 +66,11 @@ const NONE32: u32 = 4294967295;
 // What a `break` or `continue` cannot leave (`ControlFrame` of
 // src/loops/check.rs): a closure or function body, a handled body or a
 // handler clause.
+// A `region_calls` record: the callee's name, the count of region labels
+// written at the call, then those labels.
+pub const REGION_CALL_CALLEE: u64 = 0;
+pub const REGION_CALL_COUNT: u64 = 1;
+pub const REGION_CALL_HEADER: u64 = 2;
 pub const FLOOR_CLOSURE: u8 = 0;
 pub const FLOOR_BODY: u8 = 1;
 pub const FLOOR_CLAUSE: u8 = 2;
@@ -624,6 +629,15 @@ pub struct Ck {
     // labels they name (both symbol + 1), innermost last.
     alias_from: ChunkSeq[u32],
     alias_to: ChunkSeq[u32],
+    // The renaming of a call's explicit region arguments (`f[a: Region](..)`):
+    // the callee's own region labels and the labels written for them, in
+    // force while the call's capabilities are resolved (`enter_regions`).
+    pub region_from: ChunkSeq[u32],
+    region_to: ChunkSeq[u32],
+    // For each such call: its callee's name symbol, the number of region
+    // arguments and their labels (symbol + 1), which the diagnostics check
+    // against the callee's source (`region_capture`).
+    pub region_calls: ChunkSeq[u32],
     handlers: u64,
     // Clauses and region bodies being checked, which a `return` cannot
     // leave (E0213), and handled bodies with handler state, whose linear
@@ -903,6 +917,9 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         catches: ChunkSeq::new[u64](),
         alias_from: ChunkSeq::new[u32](),
         alias_to: ChunkSeq::new[u32](),
+        region_from: ChunkSeq::new[u32](),
+        region_to: ChunkSeq::new[u32](),
+        region_calls: ChunkSeq::new[u32](),
         handlers: 0,
         no_return: 0,
         verification_scalar_handlers: false,
@@ -2619,7 +2636,13 @@ pub fn request_label(inout ck: Ck, label: u32) -> u32 {
     if u8_at(in text, 0) == DOLLAR {
         return label;
     }
-    let alias = lookup_alias(in ck, label);
+    let mut source = label;
+    for i in 0..ck.region_from.len() {
+        if u32_at(in ck.region_from, i) == label {
+            source = u32_at(in ck.region_to, i);
+        }
+    }
+    let alias = lookup_alias(in ck, source);
     if alias == 0 {
         ck.skip = true;
     }
@@ -4906,14 +4929,22 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 param.end
             );
         }
+        // Source region labels in a written type name the capabilities in
+        // scope (`Checker::closure`'s `region_annotation`).
+        if region_active(inout ck) {
+            ty = region_annotation(inout ck, ty);
+        }
         params.push(ty);
         passes.push(param.pass);
     }
-    let result = if sig.result == hole && expects_fn {
+    let mut result = if sig.result == hole && expects_fn {
         expected_node.r
     } else {
         sig.result
     };
+    if region_active(inout ck) {
+        result = region_annotation(inout ck, result);
+    }
     // The captured values' modes (a lent closure's captures are borrows).
     let lent = ck.lent_closure == ex.start;
     closure_moves(inout ck, ex, lent);
@@ -8410,13 +8441,24 @@ fn apply_specialized(
             vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
         }
     }
-    let types = explicit_types(in ck, ex);
+    let types = if receiver == NONE32 {
+        generic_types(in ck, ex, sig)
+    } else {
+        explicit_types(in ck, ex)
+    };
+    // The region arguments' renaming is checked once, here.
+    enter_regions(inout ck, sig, ex, true);
+    leave_regions(inout ck);
+    if ck.skip {
+        return hole;
+    }
     let result_ty = apply_args(inout ck, sig, ex, receiver, in types, inout vars);
     unknown_result(inout ck, sig);
     if ck.skip {
         return hole;
     }
     set_request(inout ck, ex);
+    enter_regions(inout ck, sig, ex, false);
     if ck.frames.len() != 0 || handler_observing(in ck) {
         ck.effect_start = ex.start;
         ck.effect_end = ex.end;
@@ -8439,6 +8481,7 @@ fn apply_specialized(
     }
     let substituted = substitute(inout ck.ctx.types, sig.inferred, in vars);
     if sig.inst_count == 0 || !has_row_type(in ck, substituted) {
+        leave_regions(inout ck);
         return substituted;
     }
     // `rename_capabilities(result, labels)`: the callee's capabilities in a
@@ -8461,11 +8504,13 @@ fn apply_specialized(
         };
         let label = resolve_label(inout ck, request, in args);
         if ck.skip {
+            leave_regions(inout ck);
             return hole;
         }
         from.push(function_capability(inout ck, sig.name, i));
         to.push(label);
     }
+    leave_regions(inout ck);
     relabel(inout ck, substituted, sig, RELABEL_RENAME, in from, in to)
 }
 
@@ -8495,6 +8540,128 @@ fn explicit_types(in ck: Ck, ex: Ex) -> ChunkSeq[u32] {
         types.push(u32_at(in ck.targs, add(w(ex.b), i)));
     }
     types
+}
+
+// The label (symbol + 1) a written type argument passes as a region
+// (`l: Region`: a closed row of the one unlabeled-argument `Region`
+// instance), or 0 (`regions::generics::region_argument`).
+fn region_argument(in ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Row {
+        return 0;
+    }
+    let row = ck.ctx.types.row(node.r2);
+    if row.n != 1 || row.tail != 0 {
+        return 0;
+    }
+    let eff = ck.ctx.types.effect_at(w(row.a));
+    if eff.n != 0 || !is_qualified(in ck, eff.name, REGION_EFFECT) {
+        return 0;
+    }
+    eff.label
+}
+
+// Whether `sig` takes region arguments: it has a region capability with a
+// label and no effect-row generic (`regions::generics::region_labels`).
+fn regional(in ck: Ck, sig: FnSig) -> bool {
+    if sig.row_tail != 0 {
+        return false;
+    }
+    // Any effect-row generic keeps the function's written arguments for itself.
+    for i in 0..w(sig.generic_count) {
+        if ck.gen(add(w(sig.generic_start), i)).row {
+            return false;
+        }
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if inst.label != 0 && is_qualified(in ck, inst.name, REGION_EFFECT) {
+            return true;
+        }
+    }
+    false
+}
+
+// The written type arguments that are not region arguments of a call to a
+// function that takes them (`Specializer::calls` takes those out first).
+fn generic_types(in ck: Ck, ex: Ex, sig: FnSig) -> ChunkSeq[u32] {
+    let mut types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let takes = regional(in ck, sig) && ck.ex(ex.x).kind == E_NAME;
+    for i in 0..w(ex.m) {
+        let ty = u32_at(in ck.targs, add(w(ex.b), i));
+        if !takes || region_argument(in ck, ty) == 0 {
+            types.push(ty);
+        }
+    }
+    types
+}
+
+// The renaming a call's region arguments make (`Specializer::callee`): the
+// callee's region labels in row order take the labels written, so that
+// `f[a: Region]` runs `f` with `a` for its region. Set in `ck.region_from`
+// and `ck.region_to` until `leave_regions`. A call `Specializer` rejects
+// (E0799: too many arguments, one region twice, or an argument the callee
+// keeps as one of its own labels) skips; a call with none does nothing.
+fn enter_regions(inout ck: Ck, sig: FnSig, ex: Ex, record: bool) {
+    ck.region_from.truncate(0);
+    ck.region_to.truncate(0);
+    if ex.m == 0 || !regional(in ck, sig) || ck.ex(ex.x).kind != E_NAME {
+        return;
+    }
+    let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(ex.m) {
+        let label = region_argument(in ck, u32_at(in ck.targs, add(w(ex.b), i)));
+        if label != 0 {
+            written.push(label);
+        }
+    }
+    if written.len() == 0 {
+        return;
+    }
+    let mut own: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if inst.label != 0 && is_qualified(in ck, inst.name, REGION_EFFECT) {
+            own.push(inst.label);
+        }
+    }
+    if written.len() > own.len() {
+        ck.skip = true;
+        return;
+    }
+    for i in 0..written.len() {
+        let label = u32_at(in written, i);
+        for k in inc(i)..written.len() {
+            if u32_at(in written, k) == label {
+                ck.skip = true;
+                return;
+            }
+        }
+        // The callee keeps its other region labels: one of them as an
+        // argument would be captured.
+        for k in written.len()..own.len() {
+            if u32_at(in own, k) == label {
+                ck.skip = true;
+                return;
+            }
+        }
+        ck.region_from.push(u32_at(in own, i));
+        ck.region_to.push(label);
+    }
+    if record {
+        // A record: the callee (REGION_CALL_CALLEE), the count of written
+        // labels (REGION_CALL_COUNT), then the labels (REGION_CALL_HEADER on).
+        ck.region_calls.push(sig.name);
+        ck.region_calls.push(n32(written.len()));
+        for i in 0..written.len() {
+            ck.region_calls.push(u32_at(in written, i));
+        }
+    }
+}
+
+fn leave_regions(inout ck: Ck) {
+    ck.region_from.truncate(0);
+    ck.region_to.truncate(0);
 }
 
 // The effect-operation arm of `Checker::call`: `Eff::op(args)` is applied
@@ -8887,7 +9054,9 @@ fn apply_args_loaned(
             error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
         }
         let context = with_infer(in ck, in vars, in generics);
+        enter_regions(inout ck, sig, ex, false);
         let target = capability_target(inout ck, sig, param.ty, in context);
+        leave_regions(inout ck);
         note(inout ck, target);
         let projected = param.projections != 0;
         if projected && place == 0 {
@@ -8983,11 +9152,13 @@ fn apply_args_loaned(
         if param.pass == P_INOUT {
             ck.inout_loans = inc(ck.inout_loans);
         }
+        enter_regions(inout ck, sig, ex, false);
         let want = if has_row_type(in ck, param.ty) {
             capability_target(inout ck, sig, param.ty, in vars)
         } else {
             substitute(inout ck.ctx.types, param.ty, in vars)
         };
+        leave_regions(inout ck);
         if param.pass == P_INOUT && !compatible(in ck.ctx.types, known, actual, want) {
             error(
                 inout ck,
@@ -9018,16 +9189,20 @@ fn apply_args_loaned(
         let substituted = substitute(inout ck.ctx.types, param.ty, in vars);
         // Region arguments of parameter types name the callee's
         // capabilities; they are instantiated like its row.
+        enter_regions(inout ck, sig, ex, false);
         let target = if has_row_type(in ck, substituted) {
             region_target(inout ck, sig, substituted)
         } else {
             substituted
         };
         if ck.skip {
+            leave_regions(inout ck);
             return hole;
         }
         expect_type(inout ck, target, u32_at(in actuals, i), arg_ex.start, arg_ex.end);
-        if erased_capability(inout ck, sig, substituted, u32_at(in actuals, i)) {
+        let erased = erased_capability(inout ck, sig, substituted, u32_at(in actuals, i));
+        leave_regions(inout ck);
+        if erased {
             error(
                 inout ck,
                 "E0403 this parameter would erase a captured lexical capability; preserve it with an effect row or generic value type",
@@ -9300,6 +9475,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     // capability.
     ck.alias_from.truncate(0);
     ck.alias_to.truncate(0);
+    leave_regions(inout ck);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
         if inst.label != 0 {

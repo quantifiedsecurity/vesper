@@ -199,6 +199,16 @@ pub fn open_row(inout ck: Ck, sig: FnSig) {
     put_row(inout ck, sig.name);
 }
 
+// Whether a region argument of the call being typed renames `label`.
+fn renamed_label(in ck: Ck, label: u32) -> bool {
+    for i in 0..ck.region_from.len() {
+        if u32_at(in ck.region_from, i) == label {
+            return true;
+        }
+    }
+    false
+}
+
 // A callee's row outside closures and observing handlers, which core
 // typing does not substitute there: a `U effect` row for each effect the
 // checked function's row may not declare (Rust's E0401 or E0400), judged
@@ -223,6 +233,27 @@ pub fn callee_rows_unported(
         // A callee's label names its own capability: the caller's row
         // provides it by effect and arguments, which one capability of
         // that effect settles.
+        // A region argument renames the callee's label: the caller must hold a
+        // capability of the effect for it (`request_label` skips otherwise),
+        // whatever its count of capabilities of the effect.
+        let renames = written.label != 0 && renamed_label(in ck, written.label);
+        if renames {
+            let held = request_label(inout ck, written.label);
+            if ck.skip {
+                return;
+            }
+            // `active_effect` matches the label and the effect.
+            let renamed = Inst {
+                name: written.name,
+                label: held,
+                arg_start: written.arg_start,
+                arg_count: written.arg_count
+            };
+            if !declared(inout ck, renamed) {
+                ck.skip = true;
+                return;
+            }
+        }
         let unlabeled = written.label == 0 || same_name_count(in ck, written.name) == 1;
         if unlabeled {
             // The callee's arguments with its generics bound (`apply`
@@ -253,7 +284,7 @@ pub fn callee_rows_unported(
                     put_row(inout ck, request.name);
                 }
             }
-        } else if !declared(inout ck, written) || ambiguous_by_mode(in ck, written) {
+        } else if !renames && (!declared(inout ck, written) || ambiguous_by_mode(in ck, written)) {
             put_row(inout ck, written.name);
         }
     }
