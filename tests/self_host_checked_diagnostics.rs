@@ -6217,6 +6217,19 @@ fn missing_effect_rows_match_rust() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+#[test]
+fn unresolved_method_preserves_the_linear_receiver() {
+    for source in [
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { let cursor = tickets(); (sink cursor).drain(); }",
+        "linear struct Ticket {} fn main() { let t = Ticket {}; (sink t).missing(); }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(rows.iter().any(|d| d.code == "E0302"));
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
+
 /// A call on a boxed object resolves to the trait's vtable stub: the stub's
 /// receiver pass lends or moves the box, as the method's own does.
 #[test]
