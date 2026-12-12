@@ -820,15 +820,6 @@ pub fn is_pair_call(op: u64) -> bool {
     op == CALL_PAIR || op == CALL_FLOAT_PAIR || op == CALL_FLOAT32_PAIR
 }
 
-fn has_call(in words: Slice[u64], count: u64) -> bool {
-    for index in 0..count {
-        if is_call(read_record(in words, index).op) {
-            return true;
-        }
-    }
-    false
-}
-
 pub fn indirect_call(layout: u64) -> bool {
     (layout & INDIRECT_CALL) != 0
 }
@@ -1526,8 +1517,15 @@ fn prepare_win64_call(
     inout frame: FrameLayout
 ) -> bool {
     let indirect = indirect_call(record.extra);
+    // Values above the function index range are reserved for memory
+    // helpers. Each takes three GP arguments and returns a pointer in RAX.
+    let memory = !indirect && record.left >= LIBCALL_TARGET_BASE;
     if (record.extra != 0 && record.extra != INDIRECT_CALL && record.extra != WIN64_REFERENCE_CALL)
-        || (!indirect && record.left > DISP32_MASK)
+        || (memory
+            && (record.op != CALL
+                || record.extra != 0
+                || wrapping_sub(record.left, LIBCALL_TARGET_BASE) > MEMSET_LIBCALL
+                || record.right != MEMORY_CALL_ARGUMENTS))
         || record.right > index
         || record.right > MAX_ARGUMENTS
     {
@@ -1560,6 +1558,7 @@ fn prepare_win64_call(
         if argument.op != CALL_ARGUMENT
             || argument.left >= limit
             || argument.right != 0
+            || (memory && floating)
             || (!floating && argument.extra != 0)
             || float_value(in words, arguments, argument.left) != floating
             || vector_value(in words, arguments, argument.left)
@@ -1577,7 +1576,6 @@ fn prepare_sysv_call(
     in record: Record,
     index: u64,
     arguments: u64,
-    count: u64,
     allow_relocations: bool,
     inout reads: ChunkSeq[u64],
     inout frame: FrameLayout
@@ -1599,12 +1597,6 @@ fn prepare_sysv_call(
                 || wrapping_sub(record.left, LIBCALL_TARGET_BASE) > MEMSET_LIBCALL
                 || record.right != MEMORY_CALL_ARGUMENTS
                 || fp_arguments != 0))
-    {
-        return false;
-    }
-    if is_pair_call(record.op)
-        && (wrapping_add(index, 1) == count
-            || read_record(in words, wrapping_add(index, 1)).op != CALL_HIGH)
     {
         return false;
     }
@@ -1708,7 +1700,7 @@ fn find_last_reads(
                     || (record.extra != 0 && record.extra != FLOAT_PAIR_LAYOUT)))
             || (record.op == TRAP && (reverse_index != 0 || result != NO_VALUE))
             || (record.op == FLOAT_RETURN && (reverse_index != 0 || result == NO_VALUE))
-            || (windows_abi && (tail_call || is_pair_call(record.op) || record.op == CALL_FLOAT32))
+            || (windows_abi && (tail_call || record.op == CALL_FLOAT32))
             || (tail_call
                 && (reverse_index != 0 || labeled || result != NO_VALUE || arguments > ARGUMENTS))
         {
@@ -2012,6 +2004,11 @@ fn find_last_reads(
         {
             return Option::None;
         }
+        if is_pair_call(record.op)
+            && (reverse_index == 0 || read_record(in words, wrapping_add(index, 1)).op != CALL_HIGH)
+        {
+            return Option::None;
+        }
         if record.op == CALL_HIGH
             && (index == 0 || !is_pair_call(read_record(in words, wrapping_sub(index, 1)).op))
         {
@@ -2119,7 +2116,6 @@ fn find_last_reads(
                     in record,
                     index,
                     arguments,
-                    count,
                     allow_relocations,
                     inout reads,
                     inout frame
@@ -3327,8 +3323,14 @@ fn emit_call(
     } else {
         Option::Some(emit_direct_call(inout r#out))
     };
-    // Copy both return registers before restoring the live caller registers.
-    if record.op == CALL_FLOAT || record.op == CALL_FLOAT_PAIR {
+    save_call_results(inout r#out, record.op, in low, in high);
+    reference
+}
+
+// Both calling conventions use RAX/RDX for integer pairs and XMM0/RAX
+// for a checked floating return. Preserve both before restoring callers.
+fn save_call_results(inout r#out: ChunkSeq[u8], op: u64, in low: Location, in high: Location) {
+    if op == CALL_FLOAT || op == CALL_FLOAT_PAIR {
         save_result(inout r#out, in low, XMM0);
         save_result(inout r#out, in high, RAX);
     } else if in_register(in low, RDX) {
@@ -3342,7 +3344,6 @@ fn emit_call(
         save_result(inout r#out, in low, RAX);
         save_result(inout r#out, in high, RDX);
     }
-    reference
 }
 
 fn emit_win64_call(
@@ -3351,7 +3352,8 @@ fn emit_win64_call(
     in allocation: Allocation,
     start: u64,
     in record: Record,
-    in result: Location
+    in low: Location,
+    in high: Location
 ) -> Option[u64] {
     let registers = if record.right < WIN64_ARGUMENTS {
         record.right
@@ -3400,7 +3402,7 @@ fn emit_win64_call(
     } else {
         Option::Some(emit_direct_call(inout r#out))
     };
-    save_result(inout r#out, in result, if record.op == CALL_FLOAT { XMM0 } else { RAX });
+    save_call_results(inout r#out, record.op, in low, in high);
     reference
 }
 
@@ -3416,28 +3418,41 @@ fn emit_call_relocation(
     inout relocations: ChunkSeq[u64]
 ) {
     let start = wrapping_sub(index, record.right);
-    if windows_abi {
-        match emit_win64_call(inout r#out, in words, in allocation, start, in record, in result) {
-            Option::Some(offset) => {
-                relocations.push(offset);
-                relocations.push(
-                    if record.extra == WIN64_REFERENCE_CALL {
-                        X86_FUNCTION_GOT
-                    } else {
-                        WIN64_CALL
-                    }
-                );
-                relocations.push(record.left);
-            },
-            Option::None => (),
-        };
-        return;
-    }
     let high = if is_pair_call(record.op) {
         assigned(in allocation.locations, wrapping_add(value, 1))
     } else {
         Location::Absent
     };
+    if windows_abi {
+        match emit_win64_call(
+            inout r#out,
+            in words,
+            in allocation,
+            start,
+            in record,
+            in result,
+            in high
+        ) {
+            Option::Some(offset) => {
+                relocations.push(offset);
+                if record.left >= LIBCALL_TARGET_BASE {
+                    relocations.push(PLT_LIBCALL);
+                    relocations.push(wrapping_sub(record.left, LIBCALL_TARGET_BASE));
+                } else {
+                    relocations.push(
+                        if record.extra == WIN64_REFERENCE_CALL {
+                            X86_FUNCTION_GOT
+                        } else {
+                            WIN64_CALL
+                        }
+                    );
+                    relocations.push(record.left);
+                }
+            },
+            Option::None => (),
+        };
+        return;
+    }
     match emit_call(inout r#out, in words, in allocation, start, in record, in result, in high) {
         Option::Some(offset) => {
             relocations.push(offset);
@@ -4008,13 +4023,10 @@ fn encode_block_pass(
         Option::Some(last) => last,
         Option::None => return ChunkSeq::new[u8](),
     };
-    // Vectors in a Win64 frame are checked without calls only: a call would
-    // need the volatile vector registers saved around it.
-    if windows_abi
-        && (paired
-            || (!windows_frames && frame.slots.len() != 0)
-            || (frame.vectors && has_call(in words, count)))
-    {
+    // In a vector frame the allocator reserves full-width caller-save
+    // slots for live volatile XMM registers. Win64's nonvolatile XMM
+    // registers are saved separately by the unwindable prologue.
+    if windows_abi && !windows_frames && (paired || frame.slots.len() != 0) {
         return ChunkSeq::new[u8]();
     }
     if frame.floating

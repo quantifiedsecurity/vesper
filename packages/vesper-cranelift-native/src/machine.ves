@@ -883,22 +883,26 @@ pub fn windows_scalar(p: AbiParam) -> bool {
     (integer_width(p.ty) != 0 || float_width(p.ty) != 0) && supported_extension(p)
 }
 
-pub fn windows_signature(in f: Func, sig: u32) -> bool {
-    let n = param_count(in f, sig);
-    if n > MAX_GP_ARGUMENTS || return_count(in f, sig) > 1 {
-        return false;
-    }
-    for k in 0..n {
-        if !windows_scalar(param_of(in f, sig, n32(k))) {
-            return false;
+// WindowsFastcall with LLVM ABI extensions assigns the two halves of
+// i128 to consecutive positions. They can straddle R9 and the stack.
+fn windows_width(ty: u32) -> u64 {
+    if ty == TY_I128 { WIDE_INTEGER_CELLS } else { 1 }
+}
+
+pub fn windows_argument_cells(in f: Func, sig: u32) -> u64 {
+    let mut cells: u64 = 0;
+    for k in 0..param_count(in f, sig) {
+        let p = param_of(in f, sig, n32(k));
+        if !windows_scalar(p) && !(p.ty == TY_I128 && plain(p)) {
+            return ABSENT;
         }
+        cells = wrapping_add(cells, windows_width(p.ty));
     }
-    for k in 0..return_count(in f, sig) {
-        if !windows_scalar(return_of(in f, sig, n32(k))) {
-            return false;
-        }
+    if cells > MAX_GP_ARGUMENTS {
+        ABSENT
+    } else {
+        cells
     }
-    true
 }
 
 // ----- entry -------------------------------------------------------------
@@ -952,15 +956,14 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
             }
         } else {
             let width = float_width(ty);
-            if width != 0 {
-                if windows {
-                    if index < WINDOWS_REGISTER_ARGUMENTS {
-                        values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, index, 0, width));
-                    }
-                } else if xmm < XMM_REGISTER_ARGUMENTS {
+            if windows {
+                if width != 0 && xmm < WINDOWS_REGISTER_ARGUMENTS {
                     values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, xmm, 0, width));
-                    xmm = wrapping_add(xmm, 1);
                 }
+                xmm = wrapping_add(xmm, windows_width(ty));
+            } else if width != 0 && xmm < XMM_REGISTER_ARGUMENTS {
+                values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, xmm, 0, width));
+                xmm = wrapping_add(xmm, 1);
             }
         }
     }
@@ -975,15 +978,12 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
                 continue;
             }
             next = loc_n(l);
-        } else if windows {
+        } else if windows && float_width(ty) != 0 {
             let width = float_width(ty);
-            if width != 0 {
-                if index >= WINDOWS_REGISTER_ARGUMENTS {
-                    values.set_lo(value, m.append(OP_FLOAT_STACK_ARGUMENT, index, 0, width));
-                }
-            } else {
-                values.set_lo(value, m.normalize(index, ty));
+            if next >= WINDOWS_REGISTER_ARGUMENTS {
+                values.set_lo(value, m.append(OP_FLOAT_STACK_ARGUMENT, next, 0, width));
             }
+            next = wrapping_add(next, 1);
             continue;
         } else if float_width(ty) != 0 {
             if values.lo(value) == ABSENT {
@@ -991,14 +991,17 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
                 stack = wrapping_add(stack, 1);
             }
             continue;
-        } else if ty == TY_I128 && wrapping_add(next, WIDE_INTEGER_CELLS) > GP_REGISTER_ARGUMENTS {
+        } else if !windows
+            && ty == TY_I128
+            && wrapping_add(next, WIDE_INTEGER_CELLS) > GP_REGISTER_ARGUMENTS
+        {
             next = GP_REGISTER_ARGUMENTS;
             stack = wrapping_add(stack, stack % WIDE_INTEGER_CELLS);
             values.set_lo(value, stack);
             values.set_hi(value, wrapping_add(stack, 1));
             stack = wrapping_add(stack, WIDE_INTEGER_CELLS);
             continue;
-        } else if next >= GP_REGISTER_ARGUMENTS {
+        } else if !windows && next >= GP_REGISTER_ARGUMENTS {
             values.set_lo(value, m.normalize(stack, ty));
             stack = wrapping_add(stack, 1);
             continue;

@@ -1834,6 +1834,114 @@ test {
         define_function(inout m, func, sink b) && module_code_bytes(in m) != 0
     }
 
+    // LLVM ABI extensions split the first i128 across RCX/RDX and the
+    // second across R9 and the first stack slot. The float between them
+    // occupies XMM2. Return either RAX/RDX or XMM0/RAX and use both.
+    fn win64_wide_object(mixed: bool) -> ChunkSeq[u8] {
+        let mut m = match module_new(
+            in "x86_64-pc-windows-msvc".as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "wide".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = sig_new(inout m, call_conv_windows_fastcall());
+        sig_param(inout m, sig, ty_i128());
+        sig_param(inout m, sig, ty_f64());
+        sig_param(inout m, sig, ty_i128());
+        sig_param(inout m, sig, ty_f64());
+        if mixed {
+            sig_return(inout m, sig, ty_f64());
+            sig_return(inout m, sig, ty_i64());
+        } else {
+            sig_return(inout m, sig, ty_i128());
+        }
+        let fold = declare_function(inout m, in "fold".as_bytes(), linkage_local(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let left = block_param(inout b, entry, 0);
+        let x = block_param(inout b, entry, 1);
+        let right = block_param(inout b, entry, 2);
+        let y = block_param(inout b, entry, 3);
+        let wide = ins_iadd(inout b, left, right);
+        if mixed {
+            let _ = ins_isplit(inout b, wide);
+            let high = inst_result(inout b, 1);
+            let sum = ins_fadd(inout b, x, y);
+            let pair = vals2(sum, high);
+            ins_return(inout b, in pair.as_slice());
+        } else {
+            ins_return1(inout b, wide);
+        }
+        seal_all_blocks(inout b);
+        if !define_function(inout m, fold, sink b) {
+            return ChunkSeq::new[u8]();
+        }
+        let ext = sig_new(inout m, call_conv_windows_fastcall());
+        sig_param(inout m, ext, ty_i64());
+        sig_param(inout m, ext, ty_i64());
+        sig_return(inout m, ext, ty_i64());
+        let name = if mixed { "mixed_call" } else { "wide_call" };
+        let caller = declare_function(inout m, in name.as_bytes(), linkage_export(), ext);
+        let mut body = match builder_new(in m, ext) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let start = create_block(inout body);
+        append_block_params_for_function_params(inout body, start);
+        switch_to_block(inout body, start);
+        let lo = block_param(inout body, start, 0);
+        let hi = block_param(inout body, start, 1);
+        let a = ins_iconcat(inout body, lo, hi);
+        let addend = ins_iconst(inout body, ty_i64(), 7);
+        let c = ins_iconcat(inout body, hi, addend);
+        let one = ins_f64const(inout body, 0x3ff0000000000000);
+        let two = ins_f64const(inout body, 0x4000000000000000);
+        let mut args = vals3(a, one, c);
+        args.push(two.id);
+        let f = import_function_colocated(inout body, inout m, fold, true);
+        let first = ins_call1(inout body, f, in args.as_slice());
+        let (low, high) = if mixed {
+            let status = inst_result(inout body, 1);
+            (ins_bitcast(inout body, ty_i64(), first), status)
+        } else {
+            let low = ins_isplit(inout body, first);
+            (low, inst_result(inout body, 1))
+        };
+        let result = ins_isub(inout body, low, high);
+        ins_return1(inout body, result);
+        seal_all_blocks(inout body);
+        if !define_function(inout m, caller, sink body) {
+            return ChunkSeq::new[u8]();
+        }
+        let records = module_last_relocs(in m);
+        let direct = self::reloc::read(in records.as_slice(), 0);
+        if records.len() != self::reloc::WORDS
+            || direct.kind != RelocKind::X86CallPcRel4
+            || direct.space != self::codes::RelocTarget::Function
+            || direct.target != func_word(fold)
+            || direct.addend != REL32_ADDEND
+        {
+            return ChunkSeq::new[u8]();
+        }
+        match module_finish(sink m) {
+            Option::Some(obj) => object_bytes(sink obj),
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn test_native_win64_wide_and_mixed_calls() -> bool {
+        let wide = win64_wide_object(false);
+        let mixed = win64_wide_object(true);
+        wide.len() != 0 && mixed.len() != 0
+    }
+
     fn rounding_function(inout m: Module, ty: Ty, op: u32, in name: Str) -> bool {
         let sig = sig_new(inout m, call_conv_system_v());
         let vector = (ty.code >> Lanes::Shift) != 0;

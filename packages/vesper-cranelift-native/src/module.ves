@@ -140,6 +140,7 @@ pub const FORMAT_COFF: u64 = 2;
 const COFF_TEXT: Str = ".text";
 const COFF_PDATA: Str = ".pdata";
 const COFF_XDATA: Str = ".xdata";
+const COFF_REFERENCE_PREFIX: Str = ".Lrefptr.";
 const COFF_RDATA: Str = ".rdata";
 const COFF_DATA: Str = ".data";
 const COFF_BSS: Str = ".bss";
@@ -240,6 +241,11 @@ copy struct FuncDecl {
 copy struct Anchor {
     function: u64,
     value: u64,
+}
+
+copy struct CoffReference {
+    symbol: u64,
+    offset: u64,
 }
 
 fn anchor_name(index: u64) -> ChunkSeq[u8] {
@@ -616,7 +622,7 @@ fn coff_kind(kind: u32) -> u64 {
     match kind {
         K::Abs4 => COFF_ADDR32,
         K::Abs8 => COFF_ADDR64,
-        K::X86CallPltRel4 | K::X86CallPcRel4 | K::X86PcRel4 => COFF_REL32,
+        K::X86CallPltRel4 | K::X86CallPcRel4 | K::X86PcRel4 | K::X86GotPcRel4 => COFF_REL32,
         K::X86SecRel => COFF_SECREL,
         _ => NO_SECTION,
     }
@@ -1522,8 +1528,14 @@ impl Module {
             PACKET_WIN64_CALL => record(pos, K::X86CallPcRel4, T::Function, id, REL32_ADDEND),
             PACKET_WIN64_FUNCTION_ADDRESS =>
                 record(pos, K::X86PcRel4, T::Function, id, REL32_ADDEND),
-            PACKET_PLT_LIBCALL =>
-                record(pos, K::X86CallPltRel4, T::Libcall, packet_libcall(id), REL32_ADDEND),
+            PACKET_PLT_LIBCALL => {
+                let op = if self.format == FORMAT_COFF {
+                    K::X86CallPcRel4
+                } else {
+                    K::X86CallPltRel4
+                };
+                record(pos, op, T::Libcall, packet_libcall(id), REL32_ADDEND)
+            },
             PACKET_RELATIVE_DATA => record(pos, K::X86PcRel4, T::Data, id, REL32_ADDEND),
             PACKET_GOT_DATA => record(pos, K::X86GotPcRel4, T::Data, id, REL32_ADDEND),
             PACKET_X86_FUNCTION_GOT => record(pos, K::X86GotPcRel4, T::Function, id, REL32_ADDEND),
@@ -1601,6 +1613,9 @@ impl Module {
             return elf_kind(rel.kind, self.aarch64, self.rv()) != NO_SECTION;
         }
         if self.format == FORMAT_COFF {
+            if rel.kind == K::X86GotPcRel4 && rel.space != T::Function && rel.space != T::Data {
+                return false;
+            }
             return coff_kind(rel.kind) != NO_SECTION && rel.implicit_fits();
         }
         if macho_kind(rel.kind, self.aarch64) == NO_SECTION {
@@ -2191,6 +2206,33 @@ impl Module {
         }
         let has_unwind = unwound.len() != 0;
 
+        // A GOT load or indirect call addresses a pointer, not the first
+        // bytes of the target. COFF has no GOT relocation. Reserve a local
+        // read-only pointer per target and let the linker fill it, for both
+        // statically linked definitions and import-library thunks.
+        let mut references = ChunkSeq::new[CoffReference]();
+        let mut reference_of = ChunkSeq::new[u64]();
+        reference_of.resize(wrapping_add(nfuncs, ndatas), NO_SECTION);
+        for f in self.funcs.as_slice() {
+            for r in 0..f.relocs {
+                let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
+                let rel = self.relocation(at);
+                if rel.kind != K::X86GotPcRel4 {
+                    continue;
+                }
+                let symbol = rel.symbol(nfuncs, ndatas, in libcall_index);
+                if symbol >= reference_of.len() {
+                    return ChunkSeq::new[u8]();
+                }
+                if reference_of.try_get(symbol).unwrap_or(NO_SECTION) == NO_SECTION {
+                    let offset = layout
+                        .place(SECTION_RODATA, WORD_BYTES, WORD_BYTES, in "".as_bytes(), 0, 0);
+                    reference_of[? symbol] = references.len();
+                    references.push(CoffReference { symbol: symbol, offset: offset });
+                }
+            }
+        }
+
         // Sections, numbered from 1.
         let mut used = ChunkSeq::new[bool]();
         for s in 0..SECTION_COUNT {
@@ -2397,6 +2439,22 @@ impl Module {
             texts.extend(in name.as_slice());
             symbols = wrapping_add(symbols, 1);
         }
+        let reference_base = symbols;
+        for reference in references.as_slice() {
+            let start = texts.len();
+            texts.extend(in COFF_REFERENCE_PREFIX.as_bytes());
+            push_decimal(inout texts, reference.symbol);
+            coff_symbol(
+                inout symbol_words,
+                wrapping_add(symbol_names_at, start),
+                wrapping_sub(texts.len(), start),
+                reference.offset,
+                coff_of.try_get(SECTION_RODATA).unwrap_or(0),
+                COFF_DATA_TYPE,
+                COFF_STORAGE_STATIC
+            );
+            symbols = wrapping_add(symbols, 1);
+        }
         let xdata_symbol = symbols;
         if has_unwind {
             coff_symbol(
@@ -2424,6 +2482,12 @@ impl Module {
                 if rel.space == T::FunctionOffset {
                     symbol = anchor;
                     anchor = wrapping_add(anchor, 1);
+                } else if rel.kind == K::X86GotPcRel4 {
+                    let index = reference_of.try_get(symbol).unwrap_or(NO_SECTION);
+                    if index >= references.len() {
+                        return ChunkSeq::new[u8]();
+                    }
+                    symbol = wrapping_add(reference_base, index);
                 }
                 if symbol >= symbols || wire == NO_SECTION {
                     return ChunkSeq::new[u8]();
@@ -2487,6 +2551,14 @@ impl Module {
                     }
                 }
                 at_data = wrapping_add(at_data, 1);
+            }
+            if s == SECTION_RODATA {
+                for reference in references.as_slice() {
+                    reloc_words.push(wrapping_sub(coff_of.try_get(s).unwrap_or(0), 1));
+                    reloc_words.push(reference.offset);
+                    reloc_words.push(reference.symbol);
+                    reloc_words.push(COFF_ADDR64);
+                }
             }
         }
 
@@ -2835,9 +2907,11 @@ impl Module {
 }
 
 test {
+    use @vesper/native-backend::{x86_64_windows_function};
+    use @vesper/native-backend::scalar::{CALL, CALL_ARGUMENT, LIBCALL_TARGET_BASE, WINDOWS_ABI};
     use self::machine_cfg::{TARGET_AARCH64, TARGET_HARDWARE_FAULTS, TARGET_X86};
-    use self::machine::{CC_SYSTEM_V, CC_WINDOWS};
-    use self::types::{TY_I64};
+    use self::machine::{CC_SYSTEM_V, CC_WINDOWS, WIN64_REFERENCE_CALL};
+    use self::types::{TY_I8, TY_I64};
 
     // `\x7fELF`, little-endian.
     const ELF_MAGIC: u64 = 1179403647;
@@ -3105,6 +3179,93 @@ test {
     }
 
     const COFF_AMD64: u64 = 34404;
+
+    // Exercise both memory signatures in one Win64 function. The helper
+    // calls must remain direct CRT relocations, distinct from user imports.
+    fn win64_memory_object() -> ChunkSeq[u8] {
+        let mut m = match module_new_format(in "memory".as_bytes(), TARGET_X86, FORMAT_COFF) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = m.sig_new(CC_WINDOWS);
+        let _ = m.sig_param(sig, TY_I64);
+        let _ = m.sig_param(sig, TY_I64);
+        let _ = m.sig_param(sig, TY_I64);
+        let _ = m.sig_return(sig, TY_I64);
+        let id = m.declare_function(in "fill_then_copy".as_bytes(), LINKAGE_EXPORT, sig);
+        let mut b = match m.builder_for(sig) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let dst = b.block_param(entry, 0);
+        let src = b.block_param(entry, 1);
+        let count = b.block_param(entry, 2);
+        let byte = b.iconst(TY_I8, 0xab);
+        b.call_memset(TY_I64, CC_WINDOWS, dst, byte, count);
+        b.call_memmove(TY_I64, CC_WINDOWS, dst, src, count);
+        let mut returns = ChunkSeq::new[u32]();
+        returns.push(b.inst_result(0));
+        b.return_(in returns.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() || !m.define_function(id, sink b) {
+            return ChunkSeq::new[u8]();
+        }
+        let relocs = m.last_relocs();
+        let fill = self::reloc::read(in relocs.as_slice(), 0);
+        let copy = self::reloc::read(in relocs.as_slice(), self::reloc::WORDS);
+        if relocs.len() != 2 * self::reloc::WORDS
+            || fill.kind != K::X86CallPcRel4
+            || copy.kind != K::X86CallPcRel4
+            || fill.space != T::Libcall
+            || copy.space != T::Libcall
+            || fill.target != w(L::Memset)
+            || copy.target != w(L::Memmove)
+            || fill.addend != REL32_ADDEND
+            || copy.addend != REL32_ADDEND
+            || fill.offset >= copy.offset
+        {
+            return ChunkSeq::new[u8]();
+        }
+        m.finish()
+    }
+
+    fn test_win64_memory_calls_relocate_to_the_crt() -> bool {
+        let object = win64_memory_object();
+        object.as_slice().try_read_u64_le(0).unwrap_or(0) & LOW_16 == COFF_AMD64
+            && contains(in object.as_slice(), in "memset".as_bytes())
+            && contains(in object.as_slice(), in "memmove".as_bytes())
+            && contains(in object.as_slice(), in ".pdata".as_bytes())
+            && contains(in object.as_slice(), in ".xdata".as_bytes())
+    }
+
+    fn accepts_memory_call(libcall: u64, arity: u64, flags: u64) -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(WINDOWS_ABI | arity);
+        words.push(wrapping_add(arity, arity));
+        for index in 0..arity {
+            words.push(CALL_ARGUMENT);
+            words.push(index);
+            words.push(0);
+            words.push(0);
+        }
+        words.push(CALL);
+        words.push(wrapping_add(LIBCALL_TARGET_BASE, libcall));
+        words.push(arity);
+        words.push(flags);
+        let packet = x86_64_windows_function(in words.as_slice());
+        packet.len() != 0
+    }
+
+    fn test_win64_rejects_invalid_memory_call_records() -> bool {
+        let arguments: u64 = 3;
+        accepts_memory_call(LIBCALL_MEMCPY, arguments, 0)
+            && !accepts_memory_call(LIBCALL_COUNT, arguments, 0)
+            && !accepts_memory_call(LIBCALL_MEMSET, wrapping_sub(arguments, 1), 0)
+            && !accepts_memory_call(LIBCALL_MEMMOVE, arguments, WIN64_REFERENCE_CALL)
+    }
 
     fn test_x86_64_object_is_a_coff_with_unwind_tables() -> bool {
         let object = object_in(TARGET_X86 | TARGET_HARDWARE_FAULTS, FORMAT_COFF);

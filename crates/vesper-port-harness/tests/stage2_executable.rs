@@ -34,6 +34,8 @@ mod cross_runner;
 mod foreign_object;
 #[path = "stage2_executable/package_jit.rs"]
 mod package_jit;
+#[path = "stage2_executable/windows_unwind.rs"]
+mod windows_unwind;
 
 /// The fixtures, by directory under tests/stage2_executable, and whether
 /// their exit status is defined (a Unit `main` leaves the return register

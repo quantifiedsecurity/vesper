@@ -62,7 +62,7 @@ use self::machine::{
     float_width, integer_bits, integer_return_cells, integer_width, is_power_of_two, lane_count,
     layout_has_stack, loc_kind, loc_n, offset32, param_count, param_of, plain, return_count,
     return_of, returns_float, sign_extend, sign_extended_immediate, stack_location, stack_operand,
-    supports_memory_format, trailing_zeros, ty_bytes, vector_type, vty, windows_signature,
+    supports_memory_format, trailing_zeros, ty_bytes, vector_type, vty, windows_argument_cells,
     XMM_REGISTER_ARGUMENTS, x86_argument_cells
 };
 use self::types::{
@@ -777,10 +777,11 @@ fn call(
     let mut records: u64 = 0;
     let mut float_and_stack: u64 = 0;
     if cc == CC_WINDOWS {
-        if !windows_signature(in f, sig) {
+        records = windows_argument_cells(in f, sig);
+        if records == ABSENT {
             return false;
         }
-        let mut args = ChunkSeq::with_capacity[u64](n_args);
+        let mut args = ChunkSeq::with_capacity[u64](records);
         for k in 0..n_args {
             let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
             let p = param_of(in f, sig, n32(k));
@@ -792,12 +793,24 @@ fn call(
                 return false;
             }
             args.push(low);
+            if p.ty == TY_I128 {
+                let high = values.hi(arg);
+                if high == ABSENT {
+                    return false;
+                }
+                args.push(high);
+            }
         }
+        let mut position: u64 = 0;
         for k in 0..n_args {
             let p = param_of(in f, sig, n32(k));
-            m.append(OP_CALL_ARGUMENT, args.try_get(k).unwrap_or(0), 0, float_width(p.ty));
+            m.append(OP_CALL_ARGUMENT, args.try_get(position).unwrap_or(0), 0, float_width(p.ty));
+            position = wrapping_add(position, 1);
+            if p.ty == TY_I128 {
+                m.append(OP_CALL_ARGUMENT, args.try_get(position).unwrap_or(0), 0, 0);
+                position = wrapping_add(position, 1);
+            }
         }
-        records = n_args;
     } else if m.t.aarch64 {
         let layout = aarch64_arguments(in f, sig, cc);
         if !layout.ok {
@@ -912,7 +925,9 @@ pub fn direct_call(
         if target == ABSENT || !m.decl_function_ok(target) {
             return false;
         }
-    } else if callee.index == LibCall::Memmove || callee.index == LibCall::Memset {
+    } else if callee.kind == NameKind::LibCall
+        && (callee.index == LibCall::Memmove || callee.index == LibCall::Memset)
+    {
         let fill = callee.index == LibCall::Memset;
         if !memory_signature(in f, sig, if fill { TY_I32 } else { TY_I64 }) {
             return false;
@@ -966,13 +981,10 @@ pub fn direct_call(
         return true;
     }
     let mut kind = TARGET_DIRECT;
-    if call_conv_of(in f, sig) == CC_WINDOWS {
-        if target > U32_MAX {
-            return false;
-        }
-        if !callee.colocated {
-            kind = TARGET_REFERENCE;
-        }
+    // Memory helpers use a direct call to their CRT symbol, even though
+    // they are not colocated. Only user imports may name a reference slot.
+    if call_conv_of(in f, sig) == CC_WINDOWS && callee.kind == NameKind::User && !callee.colocated {
+        kind = TARGET_REFERENCE;
     }
     call(inout m, in f, inst, 0, sig, kind, target, inout values)
 }

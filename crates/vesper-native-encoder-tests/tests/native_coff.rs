@@ -531,6 +531,84 @@ fn win64_calls_match_cranelift_with_register_cycles_and_stack_arguments() {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+extern "win64" fn clobber_volatile_floats() {
+    unsafe {
+        std::arch::asm!(
+            "pxor xmm0, xmm0", "pxor xmm1, xmm1", "pxor xmm2, xmm2", "pxor xmm3, xmm3",
+            "pxor xmm4, xmm4", "pxor xmm5, xmm5",
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            out("xmm4") _, out("xmm5") _,
+            options(nostack, nomem, preserves_flags)
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn win64_preserves_full_vectors_across_calls() {
+    use cranelift_codegen::{
+        ir::{AbiParam, InstBuilder, MemFlags, Signature, types},
+        isa::CallConv,
+    };
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::Module;
+
+    // More live vectors than volatile XMM registers exercises both the
+    // full-width caller-save slots and the nonvolatile prologue saves.
+    const VECTORS: usize = 7;
+    type Vector = [u64; 2];
+    type Entry = unsafe extern "win64" fn(*const Vector, *mut Vector, extern "win64" fn());
+    let mut jit = crate::host_jit::new();
+    let mut context = jit.make_context();
+    context.func.signature.call_conv = CallConv::WindowsFastcall;
+    context.func.signature.params = vec![AbiParam::new(types::I64); 3];
+    let signature = context
+        .func
+        .import_signature(Signature::new(CallConv::WindowsFastcall));
+    let mut frontend = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let [source, destination, callee] = *b.block_params(entry) else {
+        unreachable!()
+    };
+    let flags = MemFlags::new().with_notrap();
+    let inputs: Vec<_> = (0..VECTORS)
+        .map(|i| {
+            let offset = (i * size_of::<Vector>()) as i32;
+            (offset, b.ins().load(types::I8X16, flags, source, offset))
+        })
+        .collect();
+    b.ins().call_indirect(signature, callee, &[]);
+    for (offset, value) in inputs {
+        b.ins().store(flags, value, destination, offset);
+    }
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize();
+
+    let (functions, packet) = win64_function_pair(&mut jit, &mut context);
+    let (_, unwind, relocations) = windows_packet(&packet);
+    assert!(!unwind.is_empty());
+    assert!(relocations.is_empty());
+    let source: [Vector; VECTORS] = std::array::from_fn(|i| [i as u64 + 1, !(i as u64)]);
+    for pointer in functions {
+        let run = unsafe { std::mem::transmute::<*const u8, Entry>(pointer) };
+        let mut actual = [Vector::default(); VECTORS];
+        unsafe {
+            run(
+                source.as_ptr(),
+                actual.as_mut_ptr(),
+                clobber_volatile_floats,
+            )
+        };
+        assert_eq!(actual, source);
+    }
+    drop(jit);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn win64_float_pressure_preserves_nonvolatile_xmm_lanes() {
     use cranelift_codegen::{
@@ -551,16 +629,6 @@ fn win64_float_pressure_preserves_nonvolatile_xmm_lanes() {
     const SHADOW_BYTES: usize = 32;
     const XMM_BYTES: usize = size_of::<[u64; 2]>();
     type Entry = unsafe extern "win64" fn(*const f64, extern "win64" fn()) -> f64;
-
-    extern "win64" fn clobber_volatile_floats() {
-        unsafe {
-            asm!(
-                "pxor xmm0, xmm0", "pxor xmm1, xmm1", "pxor xmm2, xmm2", "pxor xmm3, xmm3",
-                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
-                options(nostack, nomem, preserves_flags)
-            );
-        }
-    }
 
     let mut jit = crate::host_jit::new();
     let mut context = jit.make_context();
