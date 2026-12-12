@@ -1,9 +1,16 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 mod bindings;
+mod bitwuzla;
 mod clock_quotient;
+mod contracts;
+pub use contracts::Contracts;
 mod ghost;
 mod modes_4axis;
 mod out_dest;
+pub(crate) use out_dest::{
+    bounded_slice as bounded_out_slice, index as out_index, indexed as out_indexed,
+    slice as out_slice,
+};
 mod refinements;
 mod resource_grades;
 use self::bindings::Bindings;
@@ -75,6 +82,8 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
+    /// Source contracts kept separately from the layout types of the checked ABI.
+    pub contracts: Contracts,
     pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     /// Checked constant aggregates laid out as immutable native data.
@@ -467,6 +476,16 @@ impl World {
                             .collect(),
                     )
                 }
+                Type::Tuple(_) if out_index(name).is_some() => {
+                    crate::arrays::element(&ty)?.0.clone()
+                }
+                Type::Tuple(ts) if let Some(interval) = out_dest::bounded_slice(name, ts.len()) => {
+                    crate::arrays::element(&ty)?;
+                    if interval.is_empty() {
+                        return None;
+                    }
+                    Type::Tuple(ts.get(interval)?.to_vec())
+                }
                 Type::Tuple(ts) => ts.get(name.parse::<usize>().ok()?)?.clone(),
                 _ => return None,
             });
@@ -486,6 +505,11 @@ impl World {
         let mut func_norm = func.clone();
         let mut receiver_modes = BTreeMap::new();
         extract_receiver_modes(&mut func_norm, &mut receiver_modes);
+        let mut errors = Vec::new();
+        world.contracts.prepare([&mut func_norm], &mut errors);
+        if !errors.is_empty() {
+            return errors;
+        }
         if crate::regions::active(&world) {
             let labels = func_norm
                 .effects
@@ -658,6 +682,11 @@ impl World {
             return self.check_isolated_item(&rewritten);
         }
 
+        if diagnostics.is_empty() && !world.contracts.is_empty() {
+            world.types.extend(types);
+            let program = crate::ir::lower_functions(&world, [&func_norm]);
+            diagnostics.extend(world.contracts.verify(&world, &program));
+        }
         let mut seen = BTreeSet::new();
         diagnostics
             .retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())));
@@ -695,12 +724,18 @@ impl Place {
         Some(p)
     }
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.root == other.root
-            && self
-                .path
-                .iter()
-                .zip(&other.path)
-                .all(|(a, b)| a == b || !disjoint_segments(a, b))
+        if self.root != other.root {
+            return false;
+        }
+        let (Some(left), Some(right)) = (
+            out_dest::absolute_path(&self.path),
+            out_dest::absolute_path(&other.path),
+        ) else {
+            return true;
+        };
+        left.iter()
+            .zip(right.iter())
+            .all(|(a, b)| a == b || !disjoint_segments(a, b))
     }
     pub fn display(&self) -> String {
         let mut out = self.root.clone();
@@ -732,6 +767,19 @@ pub fn is_element_segment(segment: &str) -> bool {
 /// group). An unknown index `[_]` may be any element, and an element may be
 /// inside any interval.
 fn disjoint_segments(a: &str, b: &str) -> bool {
+    if out_index(a).is_some() || out_index(b).is_some() {
+        return false;
+    }
+    if out_slice(a).is_some() || out_slice(b).is_some() {
+        let interval = |name: &str| {
+            out_slice(name).or_else(|| {
+                let index = name.parse::<usize>().ok()?;
+                Some(index..index.checked_add(1)?)
+            })
+        };
+        return matches!((interval(a), interval(b)), (Some(left), Some(right))
+            if left.end <= right.start || right.end <= left.start);
+    }
     match (is_element_segment(a), is_element_segment(b)) {
         (false, false) => a.starts_with('[') == b.starts_with('['),
         (true, true) => {
@@ -1159,6 +1207,9 @@ fn check_core_round(
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
     let (mut world, mut collection_errors) =
         World::collect(views.as_ref().map_or(module, |(view, _)| view));
+    world
+        .contracts
+        .prepare(world.functions.values_mut(), &mut collection_errors);
     if let Some(params) = params {
         world.dyn_objects.params.clone_from(params);
     }
@@ -1385,6 +1436,9 @@ fn check_core_round(
             let _inputs = crate::swap_input::open(&world);
             let program = crate::ir::lower_world(&world);
             diagnostics.extend(crate::ir_check::validate(&world, &program));
+            if diagnostics.is_empty() {
+                diagnostics.extend(world.contracts.verify(&world, &program));
+            }
             diagnostics.extend(crate::atomics::check_program(&world, &program));
             if diagnostics.is_empty()
                 && let Some(slot) = retained
@@ -2019,6 +2073,13 @@ impl Checker<'_> {
             }
         }
         self.valid_effects(&f.effects, &f.generics, f.span.clone());
+        if let Some(sig) = self.world.contracts.signatures.get(&f.name) {
+            for (name, pre) in &sig.pre {
+                if let Some(binding) = env.binding_mut(name) {
+                    refinements::seed(binding, pre);
+                }
+            }
+        }
         if let Some(body) = &f.body {
             let outer = self.enter_function(&f.result);
             let static_text = std::mem::replace(
@@ -2682,6 +2743,11 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, unit) if op == OUT_STORAGE => {
+                self.expr(unit, env, Usage::Own);
+                self.valid_type(expected, &self.generics.clone(), e.span.clone());
+                expected.clone()
+            }
             ExprKind::Unary(op, _) if Pass::from_receiver_marker(op) == Some(Pass::Out) => {
                 self.check_out_dest(e.span.clone())
             }
@@ -2876,7 +2942,14 @@ impl Checker<'_> {
                     && !self.in_range(op, kind, left_fact, self.integer_fact(r, env))
                     && !Self::quotient_in_range(op, kind, left_bounds, self.integer_bounds(r, env))
                     && !self.total_operation(op, kind, left_operand, r, env)
-                    && !((left_index || Self::loop_index(r, env))
+                    && !((left_index
+                        || Self::loop_index(r, env)
+                        || self
+                            .world
+                            .contracts
+                            .signatures
+                            .get(&self.current)
+                            .is_some_and(contracts::Signature::refined))
                         && Self::bounds_in_range(
                             op,
                             kind,
@@ -2917,6 +2990,19 @@ impl Checker<'_> {
                     );
                     self.expr(r, env, Usage::Own);
                     return Type::unit();
+                }
+                if op != "="
+                    && self.world.contracts.out_param(&self.current, &p.root)
+                    && env
+                        .bindings
+                        .get(&p.root)
+                        .is_some_and(|b| b.pass == Pass::Inout)
+                {
+                    self.error(
+                        out_dest::DESTINATION,
+                        "out initialization cannot read the previous value",
+                        l.span.clone(),
+                    );
                 }
                 let expected = self.check_place(
                     &p,
@@ -2959,7 +3045,12 @@ impl Checker<'_> {
                         );
                     }
                 }
-                if self.mode(&expected) == Mode::Linear {
+                if self.mode(&expected) == Mode::Linear
+                    && !env.bindings.get(&p.root).is_some_and(|b| {
+                        self.world.contracts.out_param(&self.current, &p.root)
+                            && b.pass == Pass::Inout
+                    })
+                {
                     self.error(
                         "E0302",
                         "assignment cannot discard an existing linear value",
@@ -4394,8 +4485,17 @@ impl Checker<'_> {
             env,
         );
         for (index, ((expr, explicit), param)) in actuals.into_iter().zip(&f.params).enumerate() {
+            let out = self.world.contracts.out_param(&f.name, &param.name);
+            if out != self.world.contracts.out_argument(&expr.span) {
+                self.error(
+                    out_dest::DESTINATION,
+                    "out marker must match an out parameter",
+                    expr.span.clone(),
+                );
+            }
             let pass = match param.pass {
                 Pass::In => SugarPass::In,
+                Pass::Inout if out => SugarPass::Out,
                 Pass::Inout => SugarPass::Inout,
                 Pass::Sink => SugarPass::Sink,
                 Pass::Out => SugarPass::Out,
@@ -4766,6 +4866,17 @@ impl Checker<'_> {
             *ty = crate::numeric::default_type(ty);
         }
         for (expr, param, actual) in constraints {
+            if let Some(post) = self
+                .world
+                .contracts
+                .signatures
+                .get(&f.name)
+                .and_then(|s| s.post.get(&param.name))
+                && let ExprKind::Name(n) = &expr.kind
+                && let Some(binding) = env.binding_mut(n)
+            {
+                refinements::seed(binding, post);
+            }
             let target = substitute(&param.ty, vars);
             let typed_target = bind_signature_capabilities(&target, f);
             let mut allowed_caps = bound_capabilities(&typed_target);
@@ -5063,10 +5174,8 @@ impl Checker<'_> {
         // stays in the caller and holds the last value written before the
         // abort. A sibling argument that aborts before the callee is entered
         // (`f(inout x, g()?)`) has written nothing yet. What stays rejected is
-        // a borrowed place with an open move-out hole: unwinding would hand
-        // the caller a torn value. Every `inout` in this checker is
-        // stationary (no `~>` typestate transitions exist yet), so the hole
-        // is the only condition left to check here.
+        // a borrowed place with an open move-out hole. Non-stationary
+        // parameters also need a normal return to establish the new type.
         let torn = self
             .loans
             .iter()
@@ -5097,6 +5206,18 @@ impl Checker<'_> {
         // the `handle` expression with them still in scope. The handler
         // checks afterwards that the body did not consume them.
         let catcher = target.and_then(|t| self.handler_frames.iter().rposition(|h| h.cap == t));
+        if catcher.is_none()
+            && let Some(sig) = self.world.contracts.signatures.get(&self.current)
+            && let Some(name) = sig.transitions.first()
+        {
+            self.error(
+                "E0402",
+                format!(
+                    "abortable effect '{effect}' crosses non-stationary inout parameter '{name}'"
+                ),
+                span.clone(),
+            );
+        }
         for (n, b) in env.bindings.iter() {
             // An abort skips the drop of an affine `.vsys` handle with a
             // drop import (§16.3), so such a handle is kept off abortable
@@ -5312,10 +5433,9 @@ impl Checker<'_> {
     }
     /// Bounds which prove `+`, `-` or `*` in range: every corner of the
     /// operands' bounds fits the kind, such as `i + 1` for a `for i in 0..n`
-    /// index with a constant `n` (#1091). The caller applies it only where
-    /// an operand is a loop index: the Lean reference checker of
-    /// tests/lockstep.rs has no loops, so loop-free programs keep its
-    /// exact-fact overflow rule.
+    /// index with a constant `n` (#1091). The caller restricts this rule to
+    /// loop indices and functions with checked refinement contracts, which
+    /// are outside the Lean reference fragment of tests/lockstep.rs.
     fn bounds_in_range(
         op: &str,
         kind: crate::numeric::IntegerKind,

@@ -573,6 +573,15 @@ fn inlinable(world: &World, f: &FunctionIr) -> Result<(), &'static str> {
         generic_body_ok(world, f)?;
     }
     refuse(!f.external_captures.is_empty(), "captures")?;
+    // Keep the write-only ABI at the call boundary. Splicing an out
+    // parameter turns an address loan into ordinary field assignments,
+    // which aggregate splitting may then detach from caller storage.
+    refuse(
+        f.params
+            .iter()
+            .any(|p| world.contracts.out_param(&f.name, &p.name)),
+        "out parameter",
+    )?;
     refuse(!fail_row_only(&f.effects), "effect row")?;
     refuse(
         !f.fip_call_slots.is_empty()
@@ -628,6 +637,13 @@ fn inlinable(world: &World, f: &FunctionIr) -> Result<(), &'static str> {
     )?;
     for i in f.blocks.iter().flat_map(|b| &b.instructions) {
         match &i.op {
+            Op::Read { path, .. }
+                if path
+                    .iter()
+                    .any(|field| crate::check::out_index(field).is_some()) =>
+            {
+                return Err("indexed out loan");
+            }
             Op::Closure { .. } => return Err("closure"),
             Op::Try(_) => return Err("try"),
             Op::Indirect { .. } => return Err("indirect call"),

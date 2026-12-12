@@ -19,6 +19,36 @@ use resource_trace::{
 };
 
 type Env = BTreeMap<String, Slot>;
+
+// A place needs the product shape for field writes, but its leaves have no
+// value until initialized. Destination arguments pass the Slot itself.
+fn out_storage(world: &World, ty: &Type) -> Result<Value, String> {
+    if let Type::Tuple(items) = ty {
+        return Ok(Value::Tuple(
+            items
+                .iter()
+                .map(|t| out_storage(world, t))
+                .collect::<Result<_, _>>()?,
+        ));
+    }
+    if let Some(adt) = world.adts.get(ty.name()) {
+        let variant = &adt.variants[0];
+        let mut fields = BTreeMap::new();
+        for field in &variant.fields {
+            let child = world
+                .field(ty, std::slice::from_ref(&field.name))
+                .ok_or("unknown out field")?;
+            fields.insert(field.name.clone(), out_storage(world, &child)?);
+        }
+        return Ok(Value::Data {
+            ty: adt.name.clone(),
+            constructor: variant.name.clone(),
+            fields,
+            resource_identity: None,
+        });
+    }
+    Ok(Value::Tuple(Vec::new()))
+}
 #[derive(Clone)]
 struct Slot {
     cell: Rc<RefCell<Value>>,
@@ -88,6 +118,35 @@ fn slot_set(v: &mut Value, path: &[String], value: Value) -> Result<(), String> 
     match v {
         Value::Data { fields, .. } => {
             slot_set(fields.get_mut(f).ok_or("unknown field")?, rest, value)
+        }
+        Value::Tuple(v) if let Some(view) = crate::check::bounded_out_slice(f, v.len()) => {
+            let mut items = v.get_mut(view).ok_or("out slice beyond storage")?;
+            let mut path = rest;
+            while let Some((part, suffix)) = path.split_first() {
+                if let Some(range) = crate::check::bounded_out_slice(part, items.len()) {
+                    items = items
+                        .get_mut(range)
+                        .ok_or("nested out slice beyond storage")?;
+                    path = suffix;
+                } else {
+                    let index = part.parse::<usize>().map_err(|_| "invalid out index")?;
+                    return slot_set(
+                        items.get_mut(index).ok_or("out index beyond storage")?,
+                        suffix,
+                        value,
+                    );
+                }
+            }
+            let Value::Tuple(values) = value else {
+                return Err("out slice needs an array".into());
+            };
+            if values.len() != items.len() {
+                return Err("out slice length mismatch".into());
+            }
+            for (dst, src) in items.iter_mut().zip(values) {
+                *dst = src;
+            }
+            Ok(())
         }
         Value::Tuple(v) => slot_set(
             v.get_mut(f.parse::<usize>().map_err(|_| "invalid index")?)
@@ -1027,6 +1086,7 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
     pub fn run(&mut self, entry: &str, args: Vec<Value>) -> Result<Value, String> {
+        self.world.contracts.check_entry(entry)?;
         self.resource_fuel_exhausted = false;
         if let Some(trace) = &mut self.resource_trace {
             trace.begin_run().map_err(|e| e.to_string())?;
@@ -1268,6 +1328,9 @@ impl<'a> Runtime<'a> {
             }
             Op::Constant(l) => literal_value(l, &instruction.ty),
             Op::Unit => Value::Tuple(vec![]),
+            Op::Read {
+                pass: Pass::Inout, ..
+            } if self.world.contracts.out_argument(&instruction.span) => Value::Tuple(Vec::new()),
             Op::Read { root, path, .. } => {
                 if path.is_empty()
                     && self.world.functions.contains_key(&root)
@@ -1334,12 +1397,7 @@ impl<'a> Runtime<'a> {
                         Value::SInt(n, _) => usize::try_from(n).ok(),
                         _ => return Err("IR index must be integer".into()),
                     };
-                    let element = index.and_then(|i| {
-                        let mut element = slot.clone();
-                        element.path.push(i.to_string());
-                        element.get().ok().map(|old| (element, old))
-                    });
-                    let Some((element, old)) = element else {
+                    let Some(index) = index else {
                         return self.primitive_failure(
                             state,
                             instruction.dest,
@@ -1347,10 +1405,29 @@ impl<'a> Runtime<'a> {
                             Failure::IndexOutOfBounds,
                         );
                     };
-                    let value = if assign == "=" {
-                        value
+                    slot.path.push(index.to_string());
+                    // A plain store can initialize an out element. It must
+                    // never read the old value, even just to test the bounds.
+                    if assign == "=" {
+                        if slot.set(value).is_err() {
+                            return self.primitive_failure(
+                                state,
+                                instruction.dest,
+                                instruction.ty,
+                                Failure::IndexOutOfBounds,
+                            );
+                        }
                     } else {
-                        match binary_at(flush, assign.trim_end_matches('='), old, value) {
+                        let Ok(old) = slot.get() else {
+                            return self.primitive_failure(
+                                state,
+                                instruction.dest,
+                                instruction.ty,
+                                Failure::IndexOutOfBounds,
+                            );
+                        };
+                        let value = match binary_at(flush, assign.trim_end_matches('='), old, value)
+                        {
                             Err(Fault::Raise(failure)) => {
                                 return self.primitive_failure(
                                     state,
@@ -1360,9 +1437,9 @@ impl<'a> Runtime<'a> {
                                 );
                             }
                             result => result?,
-                        }
-                    };
-                    element.set(value)?;
+                        };
+                        slot.set(value)?;
+                    }
                 } else {
                     // A failing compound assignment raises before its write.
                     let value = if op == "=" {
@@ -1384,6 +1461,7 @@ impl<'a> Runtime<'a> {
                 }
                 Value::Tuple(vec![])
             }
+            Op::Unary(op, _) if op == OUT_STORAGE => out_storage(self.world, &instruction.ty)?,
             Op::Unary(op, v) => match unary_at(flush, &op, get(v)?) {
                 Err(Fault::Raise(failure)) => {
                     return self.primitive_failure(
@@ -1588,7 +1666,8 @@ impl<'a> Runtime<'a> {
                 let refs = args
                     .iter()
                     .map(|a| {
-                        a.place
+                        let mut slot = a
+                            .place
                             .as_ref()
                             .and_then(|p| {
                                 state.env.get(&p.root).cloned().map(|mut s| {
@@ -1596,9 +1675,23 @@ impl<'a> Runtime<'a> {
                                     s
                                 })
                             })
-                            .or_else(|| self.element_ref(&state, a))
+                            .or_else(|| self.element_ref(&state, a));
+                        if let Some(slot) = &mut slot {
+                            for part in &mut slot.path {
+                                if let Some(name) = crate::check::out_index(part) {
+                                    let index =
+                                        state.env.get(name).ok_or("unknown out index")?.get()?;
+                                    *part = match index {
+                                        Value::Int(n) | Value::SInt(n, _) => n.to_string(),
+                                        Value::UInt(n, _) => n.to_string(),
+                                        _ => return Err("expected an integer out index".to_owned()),
+                                    };
+                                }
+                            }
+                        }
+                        Ok(slot)
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, String>>()?;
                 let callee = if self.world.functions.contains_key(&callee) {
                     self.call_site = Some((instruction.span.start, instruction.span.end));
                     Value::Function(callee)

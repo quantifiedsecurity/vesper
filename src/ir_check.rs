@@ -993,7 +993,9 @@ impl<'a> Flow<'a> {
                 self.access(s, &p, Pass::Inout, &i.span);
                 if let Some(slot) = s.slots.get(p.root.as_str()) {
                     let t = self.world.field(&slot.ty, &p.path).unwrap_or(Type::Infer);
-                    if self.mode(&t) == Mode::Linear {
+                    if self.mode(&t) == Mode::Linear
+                        && !self.world.contracts.out_param(&self.function.name, &p.root)
+                    {
                         self.caused(
                             "IR assignment overwrites a linear obligation",
                             i.span.clone(),

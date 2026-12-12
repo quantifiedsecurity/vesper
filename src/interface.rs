@@ -57,10 +57,16 @@ pub fn export(world: &World, package: &str) -> Result<api::Interface, String> {
         if world.elaboration.generated.contains_key(name) {
             continue;
         }
-        let declaration = exporter
-            .function(function, &function.generics)
-            .map(|signature| api::Declaration::Function { signature })
-            .unwrap_or_else(unsupported);
+        let declaration = if world.contracts.has_signature(name) {
+            unsupported(format!(
+                "function '{name}' has a destination or refinement contract"
+            ))
+        } else {
+            exporter
+                .function(function, &function.generics)
+                .map(|signature| api::Declaration::Function { signature })
+                .unwrap_or_else(unsupported)
+        };
         interface
             .exports
             .insert(exporter.id("fn", name), declaration);

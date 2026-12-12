@@ -537,7 +537,10 @@ pub fn plan_with(
         .collect();
     let public = &callable;
     // SH4 swap point (#1286): the `plan` hook may plan the interface.
-    if let Some(hook) = crate::codegen_swap::installed().plan
+    if !public
+        .iter()
+        .any(|name| world.contracts.has_signature(name))
+        && let Some(hook) = crate::codegen_swap::installed().plan
         && let Some(r) = hook(world, public, library, directives)
     {
         return r;
@@ -760,6 +763,15 @@ impl Planner<'_> {
         instance_of: Option<String>,
     ) -> Result<ExportedFunction, ExportError> {
         let function = export_name.to_string();
+        if self.world.contracts.has_signature(&f.name) {
+            return Err(ExportError::Type {
+                function,
+                ty: f.name.clone(),
+                reason:
+                    "requires a destination or refinement contract the export ABI cannot express"
+                        .into(),
+            });
+        }
         if !f.generics.is_empty() {
             return Err(ExportError::Generic { function });
         }

@@ -1,0 +1,167 @@
+# Source contracts and destination passing (#7359)
+
+This implementation note describes the subset of manuscript §§4.4–4.5
+that the compiler checks on the unoptimized Place IR. The source parser
+retains the annotations. The ordinary type, ownership and layout passes see
+their underlying types. The checker keeps a separate record of obligations
+for the functions and binding sites that introduced them.
+
+## Caller storage
+
+```vesper
+struct Pair { left: u64, right: u64 }
+
+fn set(out value: u64) {
+    value = 42;
+}
+
+fn fill(out pair: Pair, flag: bool) {
+    if flag { pair.left = 1; } else { pair.left = 2; };
+    set(out pair.right);
+}
+
+fn main() -> u64 {
+    let mut pair: Pair;
+    fill(out pair, true);
+    pair.right
+}
+```
+
+The implementation uses an uninitialized typed local for caller storage.
+An `out` argument must identify fresh storage, a fresh field, or a forwarded
+destination. A local becomes readable once its entire field tree is initialized.
+An `out` parameter remains write-only throughout its body.
+
+The checker propagates `OutInitTree` through control-flow joins and loop
+backedges. A normal return needs full coverage. An unwind can leave the
+destination unfinished if no linear field is live. A possible prior write
+prevents a second initialization. The evaluator passes a slot, and native
+code passes the caller's address through the exclusive parameter ABI.
+
+### Indexed destinations and fixed-size slices
+
+```vesper
+fn set(out x: u8) { x = 7; }
+
+fn fill(out left: [u8; 2], out right: [u8; 2]) {
+    for i in 0..2 { set(out left[i]); }
+    right = [3, 4];
+}
+
+fn main() -> u8 {
+    let mut xs: [u8; 4];
+    fill(out xs[..2], out xs[2..]);
+    wrapping_add(xs[0], xs[3])
+}
+```
+
+An argument slice has its own zero-based index space and borrows a
+contiguous region of the caller's fixed array. The callee receives the
+address of its first element. A destination `out left: Slice[u8, @2]`
+uses the same fixed storage as `out left: [u8; 2]`. Two borrowed regions
+have to be disjoint. Coverage and alias checks translate nested views
+back to the caller's indices. For example, `xs[1..3][0]` aliases `xs[1]`.
+An index selector on a *parameter*, such as `out xs[1..3]: [u8; 4]`
+or `out xs[1, 2]: [u8; 4]`, keeps the full array's layout and original
+indices. Only the selected elements may be initialized by that call.
+
+The CFG pass keeps concrete integer counters for bounded range loops.
+It checks early exits, repeated writes and gaps, including a loop that
+might not run. A named index passed to a call must be immutable and have
+a known value on every incoming path. A half-open interval needs static
+bounds. An omitted lower bound uses zero. A named array can omit the
+upper bound to use its full length.
+The destination tree and CFG exploration have work limits. Dynamic
+`Slice[T]` buffers, arena and pinned allocations, and destinations captured
+by handlers or closures remain outside this implementation.
+
+## Tail-modulo-cons
+
+For a direct recursive constructor such as
+`List::Cons(n, Box::new(build(wrapping_sub(n, 1))))`, optimized native
+code can write the outer constructor to the caller's return buffer, allocate
+the next box, and jump to the function's loop header with that box as the
+next destination. The number of boxes still grows with the list length.
+The construction loop uses constant stack space.
+
+Each recursive branch may return directly, tail-call itself, or put
+its recursive result under one or more boxed constructors. The pass
+builds nested constructors from the outside in. It accepts independent,
+total scalar operands after the recursive argument. Small enums returned
+in registers use one local buffer for the first node. Larger values use
+the caller's return buffer. An effect-free list map can advance a borrowed
+input list while filling a separate output list. Its pattern matches leave
+the input boxes with their owner. Other inputs and locals must be scalar.
+The pass skips pending drops, slot reuse, multiple recursive holes and
+observable work after recursion.
+
+## Integer contracts
+
+```vesper
+type Small = { n: u8 | n < 10 };
+
+fn advance(inout x: Small ~> { n: u8 | n == x + 1 }) {
+    x = x + 1;
+}
+
+fn main() -> { n: u8 | n == 5 } {
+    let mut x: u8 = 4;
+    advance(inout x);
+    x
+}
+```
+
+In the postcondition, `n` denotes the updated value and `x` denotes its
+entry value. A direct call checks the parameter predicates together against
+the old arguments. The normal successor gets a fresh value for each updated
+place. A call without a postcondition forgets the borrowed subtree's value.
+Copies made before the call and disjoint siblings retain their original
+meaning. Unwinding across a non-stationary parameter is rejected. A
+stationary refined parameter must satisfy its invariant at a possible
+abort as well as on return.
+
+For a struct `State` with two integer fields a postcondition can read
+`{ t: State | t.count == s.count +% 1 && t.tag == s.tag }`. Fixed arrays
+support literal predicate indices such as `t[0]`. Symbolic reads and
+writes in the body use a finite choice among in-bounds elements and
+preserve all other fields on each path.
+
+An owned box carries its payload in the symbolic heap. For example,
+`inout b: Box[u8] ~> { v: Box[u8] | match v { Box(n) => n == 6 } }`
+checks the replacement payload. A match on `b` in that predicate still
+sees the original payload. The ownership checker enforces exclusivity.
+
+For a local Cargo build, install the Bitwuzla CLI on `PATH` to discharge proof obligations. The
+compiler sends bounded QF_UFBV queries over machine-width values. It
+checks definedness for checked arithmetic and models wrapping arithmetic
+modulo the width. Only `unsat` discharges the negated obligation. A missing
+solver, timeout, unknown answer, unsupported predicate or exhausted budget
+produces `E1599`.
+
+The Bazel test `//:test/source_contracts` requires Bitwuzla even on a
+host with no system install. The Linux all-targets CI job runs that test.
+`MODULE.bazel` pins the upstream 0.11.1 archives and checksums for Linux
+x86-64 and arm64, macOS arm64, and Windows x86-64. With Cargo, set
+`VESPER_REQUIRE_BITWUZLA=1` to require the same positive tests. Otherwise
+an absent solver exercises the failure path and skips solver-dependent cases.
+
+The proof pass supports branches, bounded loops, immutable refined locals, integer
+and product parameters and results, and strong updates to exclusive
+places. It does not infer loop invariants or reason about arbitrary
+shared heap aliases. Interface and native library exports reject signatures whose
+contracts they cannot preserve. To invoke a function with an input
+contract from a host, use a Vesper entry point that establishes it.
+
+## Self-hosted diagnostics
+
+The portable `@vesper/check-diagnostics` package has no process capability.
+It verifies a finite fragment by enumerating every possible input to a
+single-byte or Boolean parameter, with work and depth limits. It can
+also check scalar destinations, literal element writes and fixed selectors.
+It passes the erased program to ordinary type and ownership checks only
+after verifying the contracts. It declines unsupported inputs with
+`source-contracts`. The usual `post-checks` response means the core checks
+completed cleanly and subsequent checks still have to run.
+
+See [the source tests](../../tests/source_contracts.rs) and
+[the integer join regression](integer-fact-join497-integration.md).

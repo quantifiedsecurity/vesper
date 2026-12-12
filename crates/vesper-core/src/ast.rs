@@ -534,6 +534,8 @@ pub const DYN_TYPE: &str = "dyn";
 
 /// The pre- and post-types of a strong-update parameter.
 pub const STRONG_UPDATE_TYPE: &str = "$strong_update";
+/// Internal allocation expression for a typed, uninitialized local.
+pub const OUT_STORAGE: &str = "$out_storage";
 pub const SUBSET_REFINEMENT_TYPE: &str = "$subset_refinement";
 pub const PATTERN_REFINEMENT_TYPE: &str = "$pattern_refinement";
 pub const ENSURES_TYPE: &str = "$ensures";

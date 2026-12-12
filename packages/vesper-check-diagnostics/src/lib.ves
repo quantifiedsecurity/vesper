@@ -80,7 +80,10 @@ use @vesper/check-world::{
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
 use self::clock_quotient::{check_clock_quotient};
-use self::gate_diagnostic::{GateDiagnostic, gate_code, gate_message};
+use self::gate_diagnostic::{
+    GateDiagnostic, gate_code, gate_message, needs_contract_check, OUT_CODE, REFINEMENT_CODE
+};
+use self::source_contracts::{Decision, verify_contracts};
 use self::ghost::{check_ghost};
 use self::modes_4axis::{check_modes_4axis};
 use self::out_dest::{check_out_dest};
@@ -305,6 +308,12 @@ const UNKNOWN_BOUND_PARAMETER_CODE: Str = "E0607";
 
 // Why an input is declined: the first that applies.
 const REASON_FRONTEND: Str = "frontend";
+const REASON_CONTRACTS: Str = "source-contracts";
+const OUT_INCOMPLETE: Str = "UninitializedOutSlotAtReturn: '";
+const OUT_INCOMPLETE_END: Str = "' is not fully initialized";
+const INVALID_UPDATE: Str = "a strong update requires a whole inout parameter, a refinement, and the same storage type";
+const FAILED_REFINEMENT: Str = "refinement does not hold for all inputs";
+const REFINEMENT_LABEL: Str = "required refinement";
 const REASON_SKIPPED: Str = "skipped-function";
 // A receiver written with a pass that the checker cannot vouch for
 // (`generators.ves`).
@@ -3395,6 +3404,10 @@ fn remap_rows(inout d: Diags, in lowered: Elaborated) {
     }
 }
 
+fn append_binding_name(inout bytes: ChunkSeq[u8], in name: Str) {
+    bytes.extend(in name.as_bytes());
+}
+
 // `checked` over the module `a` the caller lowered, `source` being the
 // text its spans index (a package graph's joined sources). A standalone
 // module's `dyn` parameters are lowered first (`dyn_trait::lower`,
@@ -3417,6 +3430,67 @@ fn checked_core(
         || check_resource_grades(in a, inout gate)
     {
         if let Option::Some(rejection) = gate {
+            if needs_contract_check(in a, rejection.reason) {
+                let mut scratch = String::new();
+                let mut erased = ast_clone_in_heap(in a, inout scratch);
+                match verify_contracts(in a, inout erased) {
+                    Decision::ContractUnsupported => return reason_text(in REASON_CONTRACTS),
+                    Decision::ContractVerified =>
+                        return checked_core_objects(
+                            in source,
+                            in erased,
+                            standalone,
+                            builtin_from,
+                            scan_len,
+                            inout d
+                        ),
+                    Decision::InvalidTransition(p) => {
+                        let row = new_diag(
+                            inout d,
+                            in REFINEMENT_CODE.as_bytes(),
+                            in INVALID_UPDATE.as_bytes(),
+                            widen_u64(p.start),
+                            widen_u64(p.end)
+                        );
+                        d.rows.push(row);
+                    },
+                    Decision::MissingOutput(p) => {
+                        let mut message = ChunkSeq::new[u8]();
+                        message.extend(in OUT_INCOMPLETE.as_bytes());
+                        let name = name_text(in a, p.name);
+                        append_binding_name(inout message, in name.as_str());
+                        message.extend(in OUT_INCOMPLETE_END.as_bytes());
+                        let row = new_diag(
+                            inout d,
+                            in OUT_CODE.as_bytes(),
+                            in message.as_slice(),
+                            widen_u64(p.start),
+                            widen_u64(p.end)
+                        );
+                        d.rows.push(row);
+                    },
+                    Decision::FailedProof(start, end, id) => {
+                        let pred = expr_at(in a, id);
+                        let mut row = new_diag(
+                            inout d,
+                            in REFINEMENT_CODE.as_bytes(),
+                            in FAILED_REFINEMENT.as_bytes(),
+                            widen_u64(start),
+                            widen_u64(end)
+                        );
+                        let (lo, hi) = add_text(inout d, in REFINEMENT_LABEL.as_bytes());
+                        d.rels.push(Rel {
+                            start: widen_u64(pred.start),
+                            end: widen_u64(pred.end),
+                            a: lo,
+                            b: hi
+                        });
+                        row.rel_n = 1;
+                        d.rows.push(row);
+                    },
+                }
+                return ChunkSeq::new[u8]();
+            }
             let diagnostic = new_diag(
                 inout d,
                 in gate_code(rejection.reason).as_bytes(),

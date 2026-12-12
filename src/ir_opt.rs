@@ -244,7 +244,7 @@ struct ReuseSlotInfo {
     size: u32,
 }
 
-fn flows_to_return(f: &ir::FunctionIr, mut b: usize, mut v: ValueId) -> bool {
+pub(crate) fn flows_to_return(f: &ir::FunctionIr, mut b: usize, mut v: ValueId) -> bool {
     for _ in 0..=f.blocks.len() {
         match &f.blocks[b].terminator {
             Terminator::Return(r) => return *r == v,

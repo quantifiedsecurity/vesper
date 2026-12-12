@@ -481,18 +481,78 @@ fn small_sources_match_rust() {
 }
 
 #[test]
+fn source_contracts_match_rust() {
+    let reason = "post-checks";
+    let mut mismatches = vec![];
+    for (source, code) in [
+        ("fn update(inout value: u64 ~> u8) {}", Some("E1599")),
+        ("fn refine(value: { n: u8 | n > 0 }) {}", None),
+        ("fn init(out result: u64) {}", Some("E1595")),
+        ("fn init(out result: u64) { result = 1; }", None),
+        (
+            "fn init(out result[1..3]: [u8; 3]) { result[1] = 2; result[2] = 3; }",
+            None,
+        ),
+        (
+            "fn init(out x: u64) { x = 4; } fn main() -> u64 { let mut x: u64; init(out x); x }",
+            None,
+        ),
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(
+            diagnostics.first().map(|d| d.code.as_str()),
+            code,
+            "{source}"
+        );
+        let expected = if code.is_some() {
+            (
+                Answer::Rows(rows_of(&diagnostics)),
+                Ok(hybrid_fields(&diagnostics)),
+            )
+        } else {
+            (Answer::Declined(reason.into()), Err(reason.into()))
+        };
+        let actual = (vesper(source), vesper_fields(source));
+        if actual != expected {
+            mismatches.push(format!("{source}: {actual:?}, expected {expected:?}"));
+        }
+    }
+    let valid = "fn bump(inout x: u8 ~> { n: u8 | n == x +% 1 }) { x = wrapping_add(x, 1); }";
+    let answer = vesper_fields(valid);
+    if answer != Err(reason.into()) {
+        mismatches.push(format!("{valid}: {answer:?}"));
+    }
+    let invalid = valid.replace("wrapping_add(x, 1)", "0");
+    let bad_argument = "fn read(x: { n: u8 | n < 5 }) -> u8 { x }
+                        fn main() -> u8 { read(7) }";
+    for source in [invalid.as_str(), bad_argument] {
+        let err = vesper(source);
+        if !matches!(&err, Answer::Rows(rows) if rows.first().is_some_and(|d| d.code == "E1599")) {
+            mismatches.push(format!("{source}: {err:?}"));
+        }
+    }
+    // The portable checker must not evaluate a word operation at byte
+    // width, or apply a byte result type to an unrelated narrow local.
+    let mixed = "fn f() -> { n: u8 | n == 1 } {
+        let x: u16 = 65535;
+        if wrapping_add(x, 1) == 0 { 0 } else { 1 }
+    }";
+    if vesper_fields(mixed) != Err("source-contracts".into()) {
+        mismatches.push(format!("expected an unsupported width in {mixed}"));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
 fn part_one_feature_rejection_matches_rust() {
     for (source, code) in [
-        ("fn update(inout value: u64 ~> u8) {}", "E1599"),
         ("fn refine(x: u8) -> u8 ensures x > 0 { x }", "E1599"),
         ("fn refine(x: u8) where x > 0 {}", "E1599"),
-        ("fn refine(value: { n: u8 | n > 0 }) {}", "E1599"),
         ("fn refine(value: Option[u8] is Some(_)) {}", "E1599"),
         ("fn budget() eff [Stack @ <= base + 8] {}", "E1594"),
         ("fn delayed(value: Later[k, u64]) {}", "E1598"),
         ("fn delayed[k: clock]() {}", "E1598"),
         ("quotient Key = repr u8 modulo same {}", "E1598"),
-        ("fn init(out result: u64) {}", "E1595"),
         ("fn init(out result[0..4]: [u8; 4]) {}", "E1595"),
         ("linear + portable struct Handle {}", "E1596"),
         ("fn isolate[T: portable](value: T) {}", "E1596"),

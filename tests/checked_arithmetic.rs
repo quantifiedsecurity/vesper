@@ -638,7 +638,7 @@ fn if_fact_restoration_cannot_hide_writes_or_borrow_invalidation() {
     ] {
         rejects(
             &format!(
-                "fn set(inout x: u8) {{ x = 255; }} fn f(a: u8, flag: bool) -> u8 {{ let x: u8 = 5; let y = if x == 0 {{ {body} 1 }} else {{ 2 }}; x + 1 }}"
+                "fn set(inout x: u8) {{ x = 255; }} fn f(a: u8, flag: bool) -> u8 {{ let mut x: u8 = 5; let y = if x == 0 {{ {body} 1 }} else {{ 2 }}; x + 1 }}"
             ),
             "E0401",
         );

@@ -4,8 +4,8 @@
 //! Tracks partial initialization across nested struct field paths inside an
 //! `OutSlot[T]`, enforces 100% completion prior to normal return, permits
 //! unwinds when no linear sub-fields have been written yet, and computes
-//! conservative branch-join intersection. This module is standalone and does
-//! not allocate destination storage or integrate with the source CFG checker.
+//! conservative branch-join intersection. The compiler's source CFG pass
+//! translates resolved places to these field IDs before storage lowering.
 
 use crate::ast::Mode;
 use std::collections::BTreeMap;

@@ -42,6 +42,7 @@ pub(crate) mod aot_runtime;
 pub mod native_runtime;
 
 pub const BOX_TYPE: &str = "Box";
+pub(crate) const BOX_FIELD: &str = "0";
 pub const BOX_NEW: &str = "Box::new";
 pub const BOX_NEW_IN_CALLER: &str = "Box::new_in_caller";
 pub const ALLOC_EFFECT: &str = "Alloc";
@@ -145,7 +146,7 @@ pub fn prelude() -> Vec<Item> {
         variants: vec![Variant {
             name: BOX_TYPE.into(),
             fields: vec![Field {
-                name: "0".into(),
+                name: BOX_FIELD.into(),
                 ty: Type::Named("T".into(), vec![]),
                 modality: None,
                 temperature: None,
@@ -222,7 +223,7 @@ pub fn is_box_pattern(world: &World, pat: &Pattern) -> bool {
             PatternKind::Constructor { name, fields, .. }
                 if matches!(name.as_str(), "Box" | "Box::Box")
                     && fields.len() == 1
-                    && fields[0].0 == "0"
+                    && fields[0].0 == BOX_FIELD
         )
 }
 

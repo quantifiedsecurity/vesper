@@ -3831,8 +3831,28 @@ impl<'a> Parser<'a> {
                 } else {
                     Type::Infer
                 };
-                self.expect(K::Eq);
-                let value = self.expr();
+                let value = if mutable
+                    && !ghost
+                    && self.at(K::Semi)
+                    && ty != Type::Infer
+                    && matches!(pat.kind, PatternKind::Bind(_))
+                {
+                    // No source value exists. Keep a distinct span for the storage
+                    // operation and its unit operand for Place IR typing.
+                    self.record_expr(Expr {
+                        kind: ExprKind::Unary(
+                            OUT_STORAGE.into(),
+                            Box::new(Expr {
+                                kind: ExprKind::Tuple(Vec::new()),
+                                span: let_keyword.clone(),
+                            }),
+                        ),
+                        span: self.span(),
+                    })
+                } else {
+                    self.expect(K::Eq);
+                    self.expr()
+                };
                 let value = if ghost {
                     self.record_expr(Expr {
                         span: value.span.clone(),

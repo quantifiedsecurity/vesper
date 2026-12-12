@@ -1,0 +1,798 @@
+// Closed, finite scalar verification for hosts without a process capability.
+// Every possible byte input is checked, including the endpoints. Unknown
+// syntax, non-finite inputs and exhausted fuel must take the decline path.
+// Erasure on the cloned AST is committed only after every body is checked.
+use @vesper/ast::{
+    Ast, ArgNode, ExprNode, FnNode, Lit, ParamNode, StmtNode, TypeNode, EX_BLOCK, EX_CALL, EX_IF,
+    EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT, OUT_STORAGE,
+    STRONG_UPDATE_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME, TYPE_PART_I_EXPR, expr_at, list_at,
+    list_len, lit_at, none, pat_at, type_at, type_name, TYPE_TUPLE, PARAM_INDEX_SELECTOR_NAME,
+    PARAM_INDEX_RANGE_NAME
+};
+use @vesper/ast::generators::{EX_ASSIGN, EX_INDEX, EX_RETURN, INFERRED_TYPE, PAT_BIND, STMT_LET};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{n32};
+use @vesper-std/arena::{idx_from_raw};
+
+const MAX_ELEMENTS: u64 = 4096;
+const SUBSET_ARGS: u64 = 3;
+const PREDICATE_ARG: u64 = 2;
+const UPDATE_ARGS: u64 = 2;
+const BINARY_ARGS: u64 = 2;
+const BYTE_MAX: u64 = 255;
+const WORD_MAX: u64 = 18446744073709551615;
+const BOOL_MAX: u64 = 1;
+const WORK_LIMIT: u64 = 100000;
+const DEPTH_LIMIT: u64 = 96;
+const BYTE: Str = "u8";
+const WORD: Str = "u64";
+const FLAG: Str = "bool";
+const SET: Str = "=";
+const ADD: Str = "+";
+const SUB: Str = "-";
+const WRAP_ADD: Str = "wrapping_add";
+const WRAP_SUB: Str = "wrapping_sub";
+const WRAP_PLUS: Str = "+%";
+const WRAP_MINUS: Str = "-%";
+const EQUAL: Str = "==";
+const DISTINCT: Str = "!=";
+const LESS: Str = "<";
+const GREATER: Str = ">";
+const AT_MOST: Str = "<=";
+const AT_LEAST: Str = ">=";
+const AND: Str = "&&";
+const OR: Str = "||";
+
+pub copy enum Decision {
+    ContractVerified,
+    ContractUnsupported,
+    MissingOutput(ParamNode),
+    InvalidTransition(ParamNode),
+    FailedProof(u32, u32, u32)
+}
+
+copy enum Kind {
+    Integer,
+    Flag,
+    UnitWord,
+    Unknown
+}
+
+copy struct Word {
+    kind: Kind,
+    bits: u64,
+    literal: bool
+}
+
+copy struct Local {
+    name: u32,
+    value: Word,
+    output: bool,
+    fresh: bool
+}
+
+struct Frame {
+    locals: ChunkSeq[Local],
+    limit: u64,
+    returned: bool,
+    predicate: bool,
+    failure: Option[Decision]
+}
+
+fn word(bits: u64) -> Word {
+    Word { kind: Kind::Integer, bits: bits, literal: false }
+}
+fn flag(b: bool) -> Word {
+    Word { kind: Kind::Flag, bits: if b { 1 } else { 0 }, literal: false }
+}
+fn unit() -> Word {
+    Word { kind: Kind::UnitWord, bits: 0, literal: false }
+}
+fn unknown() -> Word {
+    Word { kind: Kind::Unknown, bits: 0, literal: false }
+}
+
+fn named(in a: Ast, name: u32, in spelling: Str) -> bool {
+    match a.names.lookup(in spelling) {
+        Option::Some(s) => s.id() == name,
+        Option::None => false,
+    }
+}
+
+fn base(in a: Ast, ty: u32) -> u32 {
+    if named(in a, type_name(in a, ty), in SUBSET_REFINEMENT_TYPE_NAME) {
+        list_at(in a, type_at(in a, ty).b, 0)
+    } else {
+        ty
+    }
+}
+
+fn before(in a: Ast, ty: u32) -> u32 {
+    if named(in a, type_name(in a, ty), in STRONG_UPDATE_TYPE_NAME) {
+        list_at(in a, type_at(in a, ty).b, 0)
+    } else {
+        ty
+    }
+}
+
+fn after(in a: Ast, ty: u32) -> u32 {
+    if before(in a, ty) != ty {
+        list_at(in a, type_at(in a, ty).b, 1)
+    } else {
+        ty
+    }
+}
+
+fn slot(in frame: Frame, name: u32) -> u64 {
+    let mut i = frame.locals.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        if let Option::Some(v) = frame.locals.try_get(i) {
+            if v.name == name {
+                return i;
+            }
+        }
+    }
+    frame.locals.len()
+}
+
+fn write(inout frame: Frame, name: u32, value: Word, destination: bool) -> bool {
+    let index = slot(in frame, name);
+    if let Option::Some(old) = frame.locals.try_get(index) {
+        if (old.output && !old.fresh) || (destination && !old.fresh) {
+            return false;
+        }
+        let mut updated = old;
+        updated.value = value;
+        updated.value.literal = false;
+        updated.fresh = false;
+        return frame.locals.try_set(index, updated);
+    }
+    false
+}
+
+fn binary(in a: Ast, op: u32, left: Word, right: Word, limit: u64) -> Word {
+    if left.kind != right.kind || (left.kind != Kind::Integer && left.kind != Kind::Flag) {
+        return unknown();
+    }
+    let x = left.bits;
+    let y = right.bits;
+    if named(in a, op, in EQUAL) {
+        return flag(x == y);
+    }
+    if named(in a, op, in DISTINCT) {
+        return flag(x != y);
+    }
+    if left.kind == Kind::Flag {
+        if named(in a, op, in AND) {
+            return flag(x != 0 && y != 0);
+        }
+        if named(in a, op, in OR) {
+            return flag(x != 0 || y != 0);
+        }
+        return unknown();
+    }
+    if named(in a, op, in LESS) {
+        return flag(x < y);
+    }
+    if named(in a, op, in GREATER) {
+        return flag(x > y);
+    }
+    if named(in a, op, in AT_MOST) {
+        return flag(x <= y);
+    }
+    if named(in a, op, in AT_LEAST) {
+        return flag(x >= y);
+    }
+    // A pair of bare literals may default to a different width from the
+    // enclosing function. Require a typed operand for machine arithmetic.
+    if left.literal && right.literal {
+        return unknown();
+    }
+    if named(in a, op, in ADD) && x <= wrapping_sub(limit, y) {
+        return word(wrapping_add(x, y));
+    }
+    if named(in a, op, in SUB) && x >= y {
+        return word(wrapping_sub(x, y));
+    }
+    if named(in a, op, in WRAP_ADD) || named(in a, op, in WRAP_PLUS) {
+        return word(wrapping_add(x, y) & limit);
+    }
+    if named(in a, op, in WRAP_SUB) || named(in a, op, in WRAP_MINUS) {
+        return word(wrapping_sub(x, y) & limit);
+    }
+    unknown()
+}
+
+fn storage(in a: Ast, e: ExprNode) -> bool {
+    e.kind == EX_UNARY && named(in a, e.a, in OUT_STORAGE)
+}
+
+fn supported_width(in a: Ast, ty: u32, limit: u64) -> bool {
+    named(in a, ty, in FLAG)
+        || (named(in a, ty, in BYTE) && limit == BYTE_MAX)
+        || (named(in a, ty, in WORD) && limit == WORD_MAX)
+}
+
+// The expression interpreter is used for both sides of a sequent. Predicate
+// evaluation has its own read-only environment with entry-state bindings.
+fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64) -> Word {
+    if id == none() {
+        return unit();
+    }
+    if depth >= DEPTH_LIMIT || fuel == 0 {
+        return unknown();
+    }
+    fuel = wrapping_sub(fuel, 1);
+    let next = wrapping_add(depth, 1);
+    let e = expr_at(in a, id);
+    if e.kind == EX_LITERAL {
+        let lit = lit_at(in a, e.a);
+        if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 && lit.bits <= frame.limit {
+            return Word { kind: Kind::Integer, bits: lit.bits, literal: true };
+        }
+        if lit.kind == LIT_BOOL {
+            return flag(lit.bits != 0);
+        }
+    }
+    if e.kind == EX_NAME {
+        if let Option::Some(v) = frame.locals.try_get(slot(in frame, e.a)) {
+            if !v.fresh && !v.output {
+                return v.value;
+            }
+        }
+        return unknown();
+    }
+    if e.kind == EX_BINARY {
+        let left = evaluate(in a, inout frame, e.b, next, inout fuel);
+        if frame.returned {
+            return left;
+        }
+        if left.kind == Kind::Flag && !frame.predicate {
+            if left.bits == 0 && named(in a, e.a, in AND) {
+                return left;
+            }
+            if left.bits != 0 && named(in a, e.a, in OR) {
+                return left;
+            }
+        }
+        let right = evaluate(in a, inout frame, e.c, next, inout fuel);
+        if frame.returned {
+            return right;
+        }
+        return binary(in a, e.a, left, right, frame.limit);
+    }
+    if frame.predicate {
+        return unknown();
+    }
+    if e.kind == EX_CALL {
+        return call(in a, inout frame, e, next, inout fuel);
+    }
+    if e.kind == EX_ASSIGN && named(in a, e.a, in SET) {
+        let target = expr_at(in a, e.b);
+        let value = evaluate(in a, inout frame, e.c, next, inout fuel);
+        if frame.returned {
+            return value;
+        }
+        if target.kind == EX_NAME
+            && value.kind != Kind::Unknown
+            && write(inout frame, target.a, value, false)
+        {
+            return unit();
+        }
+        return unknown();
+    }
+    if e.kind == EX_IF {
+        let condition = evaluate(in a, inout frame, e.a, next, inout fuel);
+        if frame.returned {
+            return condition;
+        }
+        if condition.kind != Kind::Flag {
+            return unknown();
+        }
+        let branch = if condition.bits != 0 { e.b } else { e.c };
+        return evaluate(in a, inout frame, branch, next, inout fuel);
+    }
+    if e.kind == EX_RETURN {
+        let value = evaluate(in a, inout frame, e.a, next, inout fuel);
+        frame.returned = true;
+        return value;
+    }
+    if e.kind == EX_BLOCK {
+        let saved = frame.locals.len();
+        for i in 0..list_len(in a, e.a) {
+            let index = idx_from_raw[StmtNode](list_at(in a, e.a, i));
+            let stmt = match a.stmts.get(index) {
+                Option::Some(s) => s,
+                Option::None => return unknown(),
+            };
+            let fresh = storage(in a, expr_at(in a, stmt.value));
+            let value = if fresh {
+                unknown()
+            } else {
+                evaluate(in a, inout frame, stmt.value, next, inout fuel)
+            };
+            if !fresh && (value.kind == Kind::Unknown || frame.returned) {
+                return value;
+            }
+            if stmt.kind == STMT_LET {
+                let pat = pat_at(in a, stmt.pat);
+                if pat.kind != PAT_BIND || base(in a, stmt.ty) != stmt.ty {
+                    return unknown();
+                }
+                let local_type = type_name(in a, stmt.ty);
+                if type_at(in a, stmt.ty).kind == INFERRED_TYPE {
+                    if value.literal || fresh {
+                        return unknown();
+                    }
+                } else if !supported_width(in a, local_type, frame.limit) {
+                    return unknown();
+                }
+                let mut bound = value;
+                bound.literal = false;
+                frame.locals.push(Local { name: pat.a, value: bound, output: false, fresh: fresh });
+            }
+        }
+        let result = evaluate(in a, inout frame, e.b, next, inout fuel);
+        frame.locals.truncate(saved);
+        return result;
+    }
+    unknown()
+}
+
+fn condition(in a: Ast, ty: u32, current: Word, prior: Local, limit: u64, inout fuel: u64) -> Word {
+    if base(in a, ty) == ty {
+        return flag(true);
+    }
+    let args = type_at(in a, ty).b;
+    if list_len(in a, args) != SUBSET_ARGS {
+        return unknown();
+    }
+    let binder = type_name(in a, list_at(in a, args, 1));
+    let pred = type_at(in a, list_at(in a, args, PREDICATE_ARG));
+    if pred.kind != TYPE_PART_I_EXPR {
+        return unknown();
+    }
+    let mut state = Frame {
+        locals: ChunkSeq::new[Local](),
+        limit: limit,
+        returned: false,
+        predicate: true,
+        failure: Option::None
+    };
+    state.locals.push(prior);
+    let mut bound = current;
+    bound.literal = false;
+    state.locals.push(Local { name: binder, value: bound, output: false, fresh: false });
+    evaluate(in a, inout state, pred.a, 0, inout fuel)
+}
+
+fn parameter(in a: Ast, f: FnNode) -> Option[ParamNode] {
+    if list_len(in a, f.params) != 1 {
+        return Option::None;
+    }
+    a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, 0)))
+}
+
+fn call(in a: Ast, inout frame: Frame, e: ExprNode, depth: u64, inout fuel: u64) -> Word {
+    let callee = expr_at(in a, e.a);
+    if callee.kind != EX_NAME {
+        return unknown();
+    }
+    if list_len(in a, e.c) == BINARY_ARGS
+        && (named(in a, callee.a, in WRAP_ADD) || named(in a, callee.a, in WRAP_SUB))
+    {
+        let mut values = ChunkSeq::new[Word]();
+        for i in 0..BINARY_ARGS {
+            let idx = idx_from_raw[ArgNode](list_at(in a, e.c, i));
+            if let Option::Some(arg) = a.args.get(idx) {
+                let v = evaluate(in a, inout frame, arg.expr, depth, inout fuel);
+                if frame.returned {
+                    return v;
+                }
+                values.push(v);
+            }
+        }
+        return binary(
+            in a,
+            callee.a,
+            values.try_get(0).unwrap_or(unknown()),
+            values.try_get(1).unwrap_or(unknown()),
+            frame.limit
+        );
+    }
+    if list_len(in a, e.c) != 1 {
+        return unknown();
+    }
+    let idx = idx_from_raw[ArgNode](list_at(in a, e.c, 0));
+    let arg = match a.args.get(idx) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.name != callee.a {
+                continue;
+            }
+            let p = match parameter(in a, f) {
+                Option::Some(v) => v,
+                Option::None => return unknown(),
+            };
+            let output = p.pass == TyPass::Out;
+            let pre = before(in a, p.ty);
+            if output != (arg.pass == TyPass::Out)
+                || !supported_width(in a, type_name(in a, base(in a, pre)), frame.limit)
+            {
+                return unknown();
+            }
+            let name = expr_at(in a, arg.expr);
+            let value = if output {
+                unknown()
+            } else {
+                evaluate(in a, inout frame, arg.expr, depth, inout fuel)
+            };
+            if !output && value.kind == Kind::Unknown {
+                return unknown();
+            }
+            if frame.returned {
+                return value;
+            }
+            let mut typed = value;
+            typed.literal = false;
+            if !output && base(in a, pre) != pre {
+                let old = Local { name: p.name, value: typed, output: false, fresh: false };
+                let valid = condition(in a, pre, typed, old, frame.limit, inout fuel);
+                if valid.kind != Kind::Flag {
+                    return unknown();
+                }
+                if valid.bits == 0 {
+                    let pred = type_at(in a, list_at(in a, type_at(in a, pre).b, PREDICATE_ARG));
+                    frame.failure = Option::Some(Decision::FailedProof(e.start, e.end, pred.a));
+                    return unknown();
+                }
+            }
+            let (decision, result, changed) = run_body(in a, f, typed, depth, inout fuel);
+            match decision {
+                Decision::ContractVerified => {},
+                _ => {
+                    frame.failure = Option::Some(decision);
+                    return unknown();
+                },
+            }
+            if (output || p.pass == TyPass::Inout)
+                && (name.kind != EX_NAME || !write(inout frame, name.a, changed, output))
+            {
+                return unknown();
+            }
+            return result;
+        }
+    }
+    unknown()
+}
+
+fn run_body(
+    in a: Ast,
+    f: FnNode,
+    input: Word,
+    depth: u64,
+    inout fuel: u64
+) -> (Decision, Word, Word) {
+    let decline = (Decision::ContractUnsupported, unknown(), unknown());
+    if f.body == none() || depth >= DEPTH_LIMIT {
+        return decline;
+    }
+    let mut state = Frame {
+        locals: ChunkSeq::new[Local](),
+        limit: WORD_MAX,
+        returned: false,
+        predicate: false,
+        failure: Option::None
+    };
+    let result_ty = type_name(in a, base(in a, f.result));
+    let mut old = Local { name: none(), value: input, output: false, fresh: false };
+    if named(in a, result_ty, in BYTE) {
+        state.limit = BYTE_MAX;
+    } else if base(in a, f.result) != f.result && !named(in a, result_ty, in WORD) {
+        return decline;
+    }
+    if let Option::Some(p) = parameter(in a, f) {
+        old.name = p.name;
+        old.output = p.pass == TyPass::Out;
+        old.fresh = old.output;
+        let pre = before(in a, p.ty);
+        let ty = type_name(in a, base(in a, pre));
+        if (named(in a, ty, in BYTE) && named(in a, result_ty, in WORD))
+            || (named(in a, ty, in WORD) && named(in a, result_ty, in BYTE))
+        {
+            return decline;
+        }
+        if named(in a, ty, in BYTE) {
+            state.limit = BYTE_MAX;
+        } else if !named(in a, ty, in WORD) && !named(in a, ty, in FLAG) {
+            return decline;
+        }
+        state.locals.push(old);
+    }
+    if type_at(in a, f.result).kind != TYPE_TUPLE
+        && !supported_width(in a, result_ty, state.limit)
+    {
+        return decline;
+    }
+    let result = evaluate(in a, inout state, f.body, depth, inout fuel);
+    if let Option::Some(failure) = state.failure {
+        return (failure, unknown(), unknown());
+    }
+    if result.kind == Kind::Unknown {
+        return decline;
+    }
+    let mut changed = unknown();
+    if let Option::Some(p) = parameter(in a, f) {
+        let current = state.locals.try_get(0).unwrap_or(old);
+        if current.output && current.fresh {
+            return (Decision::MissingOutput(p), unknown(), unknown());
+        }
+        changed = current.value;
+        if p.pass == TyPass::Out || p.pass == TyPass::Inout {
+            let post = after(in a, p.ty);
+            let valid = condition(in a, post, changed, old, state.limit, inout fuel);
+            if valid.kind != Kind::Flag {
+                return decline;
+            }
+            if valid.bits == 0 {
+                let pred = type_at(in a, list_at(in a, type_at(in a, post).b, PREDICATE_ARG));
+                return (Decision::FailedProof(f.start, f.end, pred.a), unknown(), unknown());
+            }
+        }
+    }
+    let valid = condition(in a, f.result, result, old, state.limit, inout fuel);
+    if valid.kind != Kind::Flag {
+        return decline;
+    }
+    if valid.bits == 0 {
+        let pred = type_at(in a, list_at(in a, type_at(in a, f.result).b, PREDICATE_ARG));
+        return (Decision::FailedProof(f.start, f.end, pred.a), unknown(), unknown());
+    }
+    (Decision::ContractVerified, result, changed)
+}
+
+fn index_literal(in a: Ast, id: u32) -> u64 {
+    let e = expr_at(in a, id);
+    if e.kind == EX_LITERAL {
+        let lit = lit_at(in a, e.a);
+        if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+            return lit.bits;
+        }
+    }
+    WORD_MAX
+}
+
+fn endpoint(in a: Ast, ty: u32, fallback: u64) -> u64 {
+    let node = type_at(in a, ty);
+    if node.kind == INFERRED_TYPE {
+        return fallback;
+    }
+    if node.kind != TYPE_PART_I_EXPR {
+        return WORD_MAX;
+    }
+    index_literal(in a, node.a)
+}
+
+// Array selectors use the original indices in the body. Keep obligations
+// separate from the written set, so writes outside the selection never
+// satisfy a missing element.
+fn array_output(in a: Ast, f: FnNode, p: ParamNode, ty: u32, selector: u32) -> Decision {
+    let fields = type_at(in a, ty).a;
+    let len = list_len(in a, fields);
+    if len == 0 || len > MAX_ELEMENTS {
+        return Decision::ContractUnsupported;
+    }
+    let mut needed = ChunkSeq::new[bool]();
+    let mut written = ChunkSeq::new[bool]();
+    for i in 0..len {
+        needed.push(selector == none());
+        written.push(false);
+    }
+    if selector != none() {
+        let selection = type_at(in a, selector);
+        if named(in a, selection.a, in PARAM_INDEX_RANGE_NAME) && selection.kind != TYPE_TUPLE {
+            let lo = endpoint(in a, list_at(in a, selection.b, 0), 0);
+            let hi = endpoint(in a, list_at(in a, selection.b, 1), len);
+            if lo >= hi || hi > len {
+                return Decision::ContractUnsupported;
+            }
+            for i in lo..hi {
+                let _ = needed.try_set(i, true);
+            }
+        } else if selection.kind == TYPE_TUPLE && list_len(in a, selection.a) != 0 {
+            for i in 0..list_len(in a, selection.a) {
+                let k = endpoint(in a, list_at(in a, selection.a, i), len);
+                if needed.try_get(k).unwrap_or(true) {
+                    return Decision::ContractUnsupported;
+                }
+                let _ = needed.try_set(k, true);
+            }
+        } else {
+            return Decision::ContractUnsupported;
+        }
+    }
+    let body = expr_at(in a, f.body);
+    if body.kind != EX_BLOCK || body.b != none() {
+        return Decision::ContractUnsupported;
+    }
+    for i in 0..list_len(in a, body.a) {
+        let stmt = match a.stmts.get(idx_from_raw[StmtNode](list_at(in a, body.a, i))) {
+            Option::Some(v) => v,
+            Option::None => return Decision::ContractUnsupported,
+        };
+        let store = expr_at(in a, stmt.value);
+        if stmt.kind == STMT_LET
+            || store.kind != EX_ASSIGN
+            || !named(in a, store.a, in SET)
+            || expr_at(in a, store.c).kind != EX_LITERAL
+        {
+            return Decision::ContractUnsupported;
+        }
+        let target = expr_at(in a, store.b);
+        if target.kind != EX_INDEX {
+            return Decision::ContractUnsupported;
+        }
+        let root = expr_at(in a, target.a);
+        let k = index_literal(in a, target.b);
+        if root.kind != EX_NAME
+            || root.a != p.name
+            || !needed.try_get(k).unwrap_or(false)
+            || written.try_get(k).unwrap_or(true)
+        {
+            return Decision::ContractUnsupported;
+        }
+        let _ = written.try_set(k, true);
+    }
+    for i in 0..len {
+        if needed.try_get(i) != written.try_get(i) {
+            return Decision::MissingOutput(p);
+        }
+    }
+    Decision::ContractVerified
+}
+
+// The type-validity pass visits the whole arena, including types that
+// parameters no longer reference. Remove only the verified annotation
+// and its private binder and predicate nodes from the scratch copy.
+fn erase_subset(in a: Ast, inout erased: Ast, ty: u32) {
+    let plain = base(in a, ty);
+    if plain != ty {
+        let args = type_at(in a, ty).b;
+        let leaf = type_at(in a, plain);
+        for i in 1..SUBSET_ARGS {
+            erased.types.set(idx_from_raw[TypeNode](list_at(in a, args, i)), leaf);
+        }
+        erased.types.set(idx_from_raw[TypeNode](ty), leaf);
+    }
+}
+
+pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
+    let mut fuel = WORK_LIMIT;
+    for i in 0..a.fns.len() {
+        let index = idx_from_raw[FnNode](n32(i));
+        let mut f = match a.fns.get(index) {
+            Option::Some(v) => v,
+            Option::None => return Decision::ContractUnsupported,
+        };
+        if list_len(in a, f.params) > 1 || list_len(in a, f.generics) != 0 {
+            return Decision::ContractUnsupported;
+        }
+        let mut last = 0u64;
+        let mut is_flag = false;
+        if let Option::Some(param) = parameter(in a, f) {
+            let mut p = param;
+            if p.pass == TyPass::Out {
+                let mut selector = none();
+                if named(in a, type_name(in a, p.ty), in PARAM_INDEX_SELECTOR_NAME) {
+                    let args = type_at(in a, p.ty).b;
+                    p.ty = list_at(in a, args, 0);
+                    selector = list_at(in a, args, 1);
+                }
+                if type_at(in a, p.ty).kind == TYPE_TUPLE && base(in a, f.result) == f.result {
+                    match array_output(in a, f, p, p.ty, selector) {
+                        Decision::ContractVerified => {
+                            if selector != none() {
+                                let array = type_at(in a, p.ty);
+                                erased.types.set(idx_from_raw[TypeNode](selector), array);
+                                erased.types.set(idx_from_raw[TypeNode](param.ty), array);
+                            }
+                            p.pass = TyPass::Inout;
+                            erased
+                                .params
+                                .set(idx_from_raw[ParamNode](list_at(in a, f.params, 0)), p);
+                            continue;
+                        },
+                        reason => return reason,
+                    }
+                }
+                if selector != none() {
+                    return Decision::ContractUnsupported;
+                }
+            }
+            let pre = before(in a, p.ty);
+            let post = after(in a, p.ty);
+            let ty = type_name(in a, base(in a, pre));
+            if pre != p.ty
+                && (p.pass != TyPass::Inout
+                    || list_len(in a, type_at(in a, p.ty).b) != UPDATE_ARGS
+                    || ty != type_name(in a, base(in a, post))
+                    || (pre == base(in a, pre) && post == base(in a, post)))
+            {
+                return Decision::InvalidTransition(p);
+            }
+            if p.pass != TyPass::Out {
+                if named(in a, ty, in BYTE) {
+                    last = BYTE_MAX;
+                } else if named(in a, ty, in FLAG) {
+                    last = BOOL_MAX;
+                    is_flag = true;
+                } else {
+                    return Decision::ContractUnsupported;
+                }
+            }
+            erase_subset(in a, inout erased, pre);
+            if pre != p.ty {
+                erase_subset(in a, inout erased, post);
+                erased.types.set(idx_from_raw[TypeNode](p.ty), type_at(in a, base(in a, pre)));
+            }
+            p.ty = base(in a, pre);
+            if p.pass == TyPass::Out {
+                p.pass = TyPass::Inout;
+            }
+            erased.params.set(idx_from_raw[ParamNode](list_at(in a, f.params, 0)), p);
+        }
+        for input in 0..wrapping_add(last, 1) {
+            let value = if is_flag {
+                flag(input != 0)
+            } else {
+                word(input)
+            };
+            if let Option::Some(p) = parameter(in a, f) {
+                let pre = before(in a, p.ty);
+                if p.pass != TyPass::Out && base(in a, pre) != pre {
+                    let old = Local { name: p.name, value: value, output: false, fresh: false };
+                    let valid = condition(in a, pre, value, old, last, inout fuel);
+                    if valid.kind != Kind::Flag {
+                        return Decision::ContractUnsupported;
+                    }
+                    if valid.bits == 0 {
+                        continue;
+                    }
+                }
+            }
+            let (decision, _, _) = run_body(in a, f, value, 0, inout fuel);
+            match decision {
+                Decision::ContractVerified => {},
+                _ => return decision,
+            }
+        }
+        erase_subset(in a, inout erased, f.result);
+        f.result = base(in a, f.result);
+        erased.fns.set(index, f);
+    }
+    for i in 0..a.args.len() {
+        let index = idx_from_raw[ArgNode](n32(i));
+        if let Option::Some(arg) = a.args.get(index) {
+            if arg.pass == TyPass::Out {
+                let mut adapted = arg;
+                adapted.pass = TyPass::Inout;
+                erased.args.set(index, adapted);
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let index = idx_from_raw[ExprNode](n32(i));
+        let mut e = expr_at(in a, n32(i));
+        if storage(in a, e) {
+            e.kind = EX_LITERAL;
+            e.a = erased.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: 0, hi: 0 }).raw();
+            e.b = none();
+            erased.exprs.set(index, e);
+        }
+    }
+    Decision::ContractVerified
+}

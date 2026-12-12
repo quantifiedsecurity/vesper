@@ -799,6 +799,11 @@ impl Lower<'_> {
     fn place(&self, e: &Expr) -> Option<Place> {
         let mut p = Place::from_expr(e)?;
         p.root = self.names.get(&p.root)?.clone();
+        for field in &mut p.path {
+            if let Some(name) = crate::check::out_index(field) {
+                *field = crate::check::out_indexed(self.names.get(name)?);
+            }
+        }
         Some(p)
     }
     fn rename_pattern(&mut self, p: &Pattern, ty: &Type) -> Pattern {
