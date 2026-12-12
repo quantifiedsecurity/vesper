@@ -1,14 +1,39 @@
 //! Sequence and slice conformance cases that moved off the Rust library
-//! (tests/seq.rs, tests/seq_bulk.rs and tests/slice_values.rs, S6 of #6801)
-//! and that `vesper test` (tests/vesper/seq, seq_bulk and slice_values)
-//! cannot carry: errors whose function the test runner cannot check alone,
-//! runtime faults and their exit status, executables, and the backends that
-//! refuse sequences.
+//! in S6 of #6801 (tests/seq.rs, tests/seq_bulk.rs, tests/for_sequences.rs
+//! and tests/slice_values.rs). They cover whole-module checks, runtime
+//! faults and exit statuses, executables and backend refusals.
 #[path = "support/conformance.rs"]
 mod conformance;
 mod support;
 
 use conformance::*;
+
+// These cases exercise whole-module checking. The original assertions
+// require acceptance without executing the program.
+#[test]
+fn a_shadowing_binding_is_not_frozen() {
+    assert_accepted(
+        "a_shadowing_binding_is_not_frozen",
+        r#"fn f() -> u64 { let mut xs: ChunkSeq[u8] = ChunkSeq::new(); let v = xs.as_slice(); let n = { let mut xs: u64 = 0; xs = 1; xs }; wrapping_add(n, v.len()) }
+fn main() -> u64 { f() }"#,
+    );
+}
+
+#[test]
+fn generator_canonical_conformance_survives_prelude_shadowing() {
+    assert_accepted(
+        "generator_canonical_conformance_survives_prelude_shadowing",
+        r#"
+trait Stream[T] { fn other(in self) -> T; }
+trait EffStream[T, r: eff] { fn other(in self) -> T; }
+gen fn items() -> u64 { yield 42; }
+fn main() -> u64 {
+    let mut items = items();
+    (inout items).next().unwrap_or(0)
+}
+"#,
+    );
+}
 
 const REJECTED: &[Rejected] = &[
     Rejected {
