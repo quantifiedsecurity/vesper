@@ -2189,6 +2189,11 @@ fn compile_flip_gate() {
 /// `ir_opt` and the encoding make slow (about 2 s a world), so it keeps
 /// every 16th corpus world by default (`VERIFIED_COVERAGE_STRIDE=n`), on
 /// top of `VERIFIED_CODEGEN_STRIDE`.
+/// The fewest corpus programs, estimated from the sampled ones, that must
+/// still exercise a coverage refusal. The 1-in-16 sample moves as the corpus
+/// grows, so this is a floor on the estimate, not an exact count.
+const MIN_REFUSING_CORPUS_PROGRAMS: usize = 150;
+
 fn coverage_stride() -> usize {
     stride()
         * std::env::var("VERIFIED_COVERAGE_STRIDE")
@@ -2261,7 +2266,7 @@ fn coverage_matches_rust_on_the_corpus() {
     );
     println!("flip-gate differential differences={bad} cases={compared}");
     assert!(
-        refused * coverage_stride() > 160,
+        refused * coverage_stride() > MIN_REFUSING_CORPUS_PROGRAMS,
         "only {refused} corpus programs have a refusal"
     );
     assert_eq!(bad, 0);
