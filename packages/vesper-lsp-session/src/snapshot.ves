@@ -1,0 +1,244 @@
+// Session::snapshot for structural search. Lexical errors precede preflight,
+// parser diagnostics precede the AST guard, and only a successful large
+// snapshot replaces the editor's original resource failure.
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all};
+use @vesper/editor-guard::{
+    GUARD_UNKNOWN, GuardLimits, ast_trip, editor_limits, lexical_trip, trip_message,
+    unsupported_trip
+};
+use @vesper/front::{Diags};
+use @vesper/front::diag::{diagnostic_number, diags_new};
+use @vesper/front::lex::{lex_with_limits};
+use @vesper/front::parse::{parse_tokens};
+use @vesper/front::util::{u8_at, w32};
+use @vesper/lsp-features::json::{put_u64};
+use self::answer::{Answer};
+use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
+use self::lens::{put_word};
+use self::publish::{MAX_DIAGNOSTICS, budget_input};
+use self::unavailable::{guard_unavailable, diagnostic_unavailable};
+
+const MAX_SOURCE_BYTES: u64 = 131072;
+const MAX_TOKENS: u64 = 16384;
+const PARSE_LIMIT: u64 = 3;
+const CODE_WIDTH: u64 = 4;
+const LETTER_E: u8 = 69;
+const DIGIT_ZERO: u8 = 48;
+const SOURCE_OVER: Str = "analysis source byte budget exceeded";
+const LEX_OVER: Str = "analysis lexical limits exceeded";
+const PARSE_OVER: Str = "analysis parser limits exceeded";
+
+enum Snapshot {
+    SnapReady,
+    SnapUnknown,
+    SnapLexLimit,
+    SnapParseLimit,
+    SnapGuard(u64),
+    SnapBudget(u64),
+    SnapRejection(bool, u64, ChunkSeq[u8])
+}
+
+fn field(inout o: ChunkSeq[u8], in bytes: Slice[u8], a: u64, b: u64) {
+    put_word(inout o, wrapping_sub(b, a));
+    o.extend(in bytes[a..b]);
+}
+
+// Use the same diagnostic layout and budget accounting as checked_all.
+fn syntax_fields(in d: Diags) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let n = d.code.len();
+    put_word(inout o, n);
+    let mut label: u64 = 0;
+    for i in 0..n {
+        let mut digits = ChunkSeq::new[u8]();
+        put_u64(inout digits, diagnostic_number(u8_at(in d.code, i)));
+        put_word(inout o, wrapping_add(CODE_WIDTH, 1));
+        o.push(LETTER_E);
+        for _ in digits.len()..CODE_WIDTH {
+            o.push(DIGIT_ZERO);
+        }
+        o.extend(in digits.as_slice());
+        let next = wrapping_add(i, 1);
+        let end = if next == n {
+            d.text.len()
+        } else {
+            w32(in d.at, next)
+        };
+        field(inout o, in d.text.as_slice(), w32(in d.at, i), end);
+        put_word(inout o, w32(in d.start, i));
+        put_word(inout o, w32(in d.end, i));
+        let first = label;
+        while label < d.labels.len() {
+            if let Option::Some(row) = d.labels.try_get(label) {
+                if widen_u64(row.diagnostic) != i {
+                    break;
+                }
+            }
+            label = wrapping_add(label, 1);
+        }
+        put_word(inout o, wrapping_sub(label, first));
+        for j in first..label {
+            if let Option::Some(row) = d.labels.try_get(j) {
+                put_word(inout o, widen_u64(row.start));
+                put_word(inout o, widen_u64(row.end));
+                let stop = if let Option::Some(after) = d.labels.try_get(wrapping_add(j, 1)) {
+                    widen_u64(after.at)
+                } else {
+                    d.label_text.len()
+                };
+                field(inout o, in d.label_text.as_slice(), widen_u64(row.at), stop);
+            }
+        }
+        // Syntax diagnostics have no help text.
+        put_word(inout o, 0);
+    }
+    o
+}
+
+fn rejection(in text: Str, syntax: bool, count: u64, sink fields: ChunkSeq[u8]) -> Snapshot {
+    let input = budget_input(in text.as_bytes(), count, in fields.as_slice());
+    let verdict = diagnostics_verdict(in input.as_slice());
+    if verdict == Verdict::DeclineSugar {
+        Snapshot::SnapUnknown
+    } else if verdict != Verdict::Within {
+        Snapshot::SnapBudget(verdict)
+    } else {
+        Snapshot::SnapRejection(syntax, count, fields)
+    }
+}
+
+fn profile(in text: Str, limits: GuardLimits) -> Snapshot {
+    let mut d = diags_new();
+    let t = lex_with_limits(
+        in text.as_bytes(),
+        inout d,
+        MAX_SOURCE_BYTES,
+        MAX_TOKENS,
+        MAX_DIAGNOSTICS
+    );
+    if t.limited || t.rejected {
+        return Snapshot::SnapLexLimit;
+    }
+    if d.code.len() != 0 {
+        return rejection(in text, true, d.code.len(), sink syntax_fields(in d));
+    }
+    let before = lexical_trip(in text, limits);
+    if before != 0 {
+        return Snapshot::SnapGuard(before);
+    }
+    let p = parse_tokens(in text.as_bytes(), sink t, sink d, MAX_DIAGNOSTICS, limits.depth);
+    if p.d.code.len() != 0 {
+        for i in 0..p.d.code.len() {
+            if diagnostic_number(u8_at(in p.d.code, i)) == PARSE_LIMIT {
+                return Snapshot::SnapParseLimit;
+            }
+        }
+        return rejection(in text, true, p.d.code.len(), sink syntax_fields(in p.d));
+    }
+    let after = ast_trip(in text, limits);
+    if after != 0 {
+        return Snapshot::SnapGuard(after);
+    }
+    match checked_all(in text) {
+        CheckedFields::Declined(_) => Snapshot::SnapUnknown,
+        CheckedFields::Fields(n, f) => {
+            if n == 0 {
+                Snapshot::SnapReady
+            } else {
+                rejection(in text, false, n, sink f)
+            }
+        },
+    }
+}
+
+// Lens raises the node and depth budgets but keeps the editor's identifier,
+// printed type and diagnostic limits for the checked snapshot.
+fn retry(in text: Str) -> u64 {
+    let editor = editor_limits();
+    let limits = GuardLimits {
+        ast_nodes: 8192,
+        type_nodes: 16384,
+        depth: 64,
+        identifier_bytes: editor.identifier_bytes,
+        printed_type_bytes: editor.printed_type_bytes,
+        metadata_bytes: 2097152
+    };
+    match profile(in text, limits) {
+        Snapshot::SnapReady => Answer::AnsResult,
+        Snapshot::SnapUnknown => Answer::AnsDeclined,
+        Snapshot::SnapGuard(code) => if code == GUARD_UNKNOWN {
+            Answer::AnsDeclined
+        } else {
+            Answer::AnsError
+        },
+        _ => Answer::AnsError,
+    }
+}
+
+pub fn check_snapshot(
+    inout result: ChunkSeq[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in source: Slice[u8]
+) -> u64 {
+    if source.len() > MAX_SOURCE_BYTES {
+        return guard_unavailable(inout result, in uri, version, in source, false, in SOURCE_OVER);
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    match profile(in text.as_str(), editor_limits()) {
+        Snapshot::SnapReady => Answer::AnsResult,
+        Snapshot::SnapUnknown => Answer::AnsDeclined,
+        Snapshot::SnapLexLimit =>
+            guard_unavailable(inout result, in uri, version, in source, false, in LEX_OVER),
+        Snapshot::SnapParseLimit => {
+            let raised = retry(in text.as_str());
+            if raised != Answer::AnsError {
+                return raised;
+            }
+            guard_unavailable(inout result, in uri, version, in source, false, in PARSE_OVER)
+        },
+        Snapshot::SnapGuard(code) => {
+            if code == GUARD_UNKNOWN {
+                return Answer::AnsDeclined;
+            }
+            let unsupported = unsupported_trip(code);
+            if !unsupported {
+                let raised = retry(in text.as_str());
+                if raised != Answer::AnsError {
+                    return raised;
+                }
+            }
+            guard_unavailable(
+                inout result,
+                in uri,
+                version,
+                in source,
+                unsupported,
+                in trip_message(code)
+            )
+        },
+        Snapshot::SnapBudget(verdict) =>
+            guard_unavailable(
+                inout result,
+                in uri,
+                version,
+                in source,
+                false,
+                in verdict_reason(verdict)
+            ),
+        Snapshot::SnapRejection(syntax, count, fields) =>
+            diagnostic_unavailable(
+                inout result,
+                in uri,
+                version,
+                in source,
+                syntax,
+                count,
+                in fields.as_slice()
+            ),
+    }
+}
