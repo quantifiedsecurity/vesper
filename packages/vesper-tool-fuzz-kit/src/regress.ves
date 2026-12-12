@@ -17,6 +17,11 @@ const MAX_DEPTH: u64 = 24;
 const MAX_WORK: u64 = 536870912;
 // The variants of `vesper_fmt::Error`, by `FmtFail::code`.
 const FMT_SYNTAX: u64 = 9;
+const FMT_INPUT_LIMIT: u64 = 0;
+const UTF8_BOM: Str = "\u{feff}";
+const SHEBANG: Str = "#!";
+const INNER_DOC: Str = "//!";
+const MANIFEST: Str = "```loom";
 const NAME_MARK: Str = "{name}";
 const NOT_UTF8: Str = "stream did not contain valid UTF-8";
 const DOES_NOT_CHECK_BEFORE: Str = ": regression file does not check before appending: ";
@@ -35,7 +40,7 @@ fn is_space(b: u8) -> bool {
 
 // `{:?}` of a `vesper_fmt::Error`.
 fn push_fmt_error(inout r#out: ChunkSeq[u8], e: FmtFail) {
-    if e.code == 0 {
+    if e.code == FMT_INPUT_LIMIT {
         r#out.extend(in "InputLimit".as_bytes());
     } else if e.code == 1 {
         r#out.extend(in "OutputLimit".as_bytes());
@@ -66,13 +71,63 @@ fn push_fmt_error(inout r#out: ChunkSeq[u8], e: FmtFail) {
     }
 }
 
-// The canonical text of `text`, or why it has none.
-fn format_text(in text: Str, inout formatted: ChunkSeq[u8]) -> Option[FmtFail] {
+fn prefix(in bytes: Slice[u8], at: u64, in marker: Str) -> bool {
+    let end = wrapping_add(at, marker.len());
+    end <= bytes.len() && same(in bytes[at..end], in marker.as_bytes())
+}
+
+// Preserve script header bytes including CRLF. Ordinary module docs
+// still go through the formatter unless they contain a loom manifest.
+fn script_header_end(in bytes: Slice[u8]) -> u64 {
+    let mut at = if prefix(in bytes, 0, in UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let mut script = prefix(in bytes, at, in SHEBANG);
+    if script {
+        while at < bytes.len() {
+            let c = bytes.try_get(at).unwrap_or(0);
+            if c == CARRIAGE_RETURN
+                && bytes.try_get(wrapping_add(at, 1)).unwrap_or(0) != LINE_FEED
+            {
+                break;
+            }
+            at = wrapping_add(at, 1);
+            if c == LINE_FEED {
+                break;
+            }
+        }
+    }
+    while prefix(in bytes, at, in INNER_DOC) {
+        let mut start = wrapping_add(at, INNER_DOC.len());
+        at = start;
+        while at < bytes.len() && bytes.try_get(at).unwrap_or(0) != LINE_FEED {
+            at = wrapping_add(at, 1);
+        }
+        let mut end = at;
+        while start < end && is_space(bytes.try_get(start).unwrap_or(0)) {
+            start = wrapping_add(start, 1);
+        }
+        while end > start && is_space(bytes.try_get(wrapping_sub(end, 1)).unwrap_or(0)) {
+            end = wrapping_sub(end, 1);
+        }
+        if same(in bytes[start..end], in MANIFEST.as_bytes()) {
+            script = true;
+        }
+        if at < bytes.len() {
+            at = wrapping_add(at, 1);
+        }
+    }
+    if script { at } else { 0 }
+}
+
+fn format_text(in text: Str, header: u64, inout formatted: ChunkSeq[u8]) -> Option[FmtFail] {
     handle Fail[FmtFail] in {
         let canonical = format(
             in text,
             MAX_INPUT_BYTES,
-            MAX_OUTPUT_BYTES,
+            wrapping_sub(MAX_OUTPUT_BYTES, header),
             MAX_TOKENS,
             MAX_DOC_NODES,
             MAX_DEPTH,
@@ -83,7 +138,11 @@ fn format_text(in text: Str, inout formatted: ChunkSeq[u8]) -> Option[FmtFail] {
         none
     } with {
         return v => v,
-        raise(e, _) => Option::Some(e),
+        raise(e, _) => if e.code == FMT_SYNTAX {
+            Option::Some(FmtFail { code: FMT_SYNTAX, offset: wrapping_add(header, e.offset) })
+        } else {
+            Option::Some(e)
+        },
     }
 }
 
@@ -243,8 +302,18 @@ fn valid_text(in bytes: Slice[u8]) -> bool {
 
 // `format_text` over bytes known to be UTF-8.
 fn format_owned(in bytes: Slice[u8], inout formatted: ChunkSeq[u8]) -> Option[FmtFail] {
-    match String::from_utf8(in bytes) {
-        Option::Some(s) => format_text(in s.as_str(), inout formatted),
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Option::Some(FmtFail { code: FMT_INPUT_LIMIT, offset: 0 });
+    }
+    let header = script_header_end(in bytes);
+    if header != 0 {
+        if prefix(in bytes, header, in UTF8_BOM) || prefix(in bytes, header, in SHEBANG) {
+            return Option::Some(FmtFail { code: FMT_SYNTAX, offset: header });
+        }
+        formatted.extend(in bytes[0..header]);
+    }
+    match String::from_utf8(in bytes[header..bytes.len()]) {
+        Option::Some(s) => format_text(in s.as_str(), header, inout formatted),
         Option::None => Option::None,
     }
 }

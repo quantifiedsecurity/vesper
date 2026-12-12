@@ -3578,6 +3578,8 @@ const HEADERLESS_TAPE: &[u8] = b"ff\nff\n";
 const WRONG_HEADER_TAPE: &[u8] = b"vesper-crucible-tape/9\nff\n";
 const BAD_VALUE_TAPE: &[u8] = b"vesper-crucible-tape/1\nff\nxyz\n";
 const FUZZ_FILES: &[(&str, &[u8])] = &[("fuzz.ves", FUZZ_MODULE), ("magic.ves", MAGIC_MODULE)];
+const FUZZ_SCRIPT: &[u8] = b"\xef\xbb\xbf#!/usr/bin/env vesper\r\n//! Counterexamples.\r\nfn midpoint(a:u8,b:u8)->u8 eff [Fail[ArithOverflow]]{(a+b)/2}\n";
+const REFUTE_MANIFEST: &[u8] = b"//! ```loom\r\n//! [package]\r\n//! name = \"sample\"\r\n//! ```\r\nfn positive(x:i64)->bool{x>0}\n";
 const FUZZ_BROKEN_FILES: &[(&str, &[u8])] =
     &[("fuzz.ves", FUZZ_MODULE), ("broken.ves", BROKEN_MODULE)];
 const FUZZ_CORPUS_FILES: &[(&str, &[u8])] = &[
@@ -4077,6 +4079,17 @@ const FUZZ_CASES: &[Case] = &[
         FUZZ_FILES,
         &[],
     ),
+    with_files(
+        &[
+            "script.ves",
+            "--target",
+            "midpoint",
+            "--regressions",
+            "out.ves",
+        ],
+        &[("script.ves", FUZZ_SCRIPT)],
+        &["out.ves"],
+    ),
 ];
 
 const REFUTE_CASES: &[Case] = &[
@@ -4275,6 +4288,17 @@ const REFUTE_CASES: &[Case] = &[
         ],
         FUZZ_BROKEN_FILES,
         &["broken.ves"],
+    ),
+    with_files(
+        &[
+            "manifest.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "out.ves",
+        ],
+        &[("manifest.ves", REFUTE_MANIFEST)],
+        &["out.ves"],
     ),
 ];
 
