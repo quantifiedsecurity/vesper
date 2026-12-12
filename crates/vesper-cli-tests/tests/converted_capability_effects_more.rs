@@ -114,8 +114,6 @@ fn detfloat_closure_inside_const_denorm() {
 
 /// From `secret_operations_exist_only_when_declared_and_used`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn non_canonical_secret_type_gets_no_operations() {
     rejects(
         r#"copy struct SecU64 { hi: u32, lo: u32 } fn f(a: SecU64, b: SecU64) -> SecU64 eff [ConstTime] { a.bit_xor(b) } fn main() -> u64 { 1 }
