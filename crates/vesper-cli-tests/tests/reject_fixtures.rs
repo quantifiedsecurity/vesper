@@ -131,7 +131,6 @@ fn whole_program_rejections_report_their_codes() {
 }
 
 #[test]
-#[ignore = "Stage 2 still declines or misreports 34 for_sequences rejections"]
 fn sequence_rejections_report_their_codes() {
     check_families(SEQUENCE_FAMILIES);
 }
