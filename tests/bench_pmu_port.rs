@@ -101,7 +101,29 @@ pub fn check_scatter() -> u64 {
 #[test]
 fn sign_extend_checked_delta_and_group_read_match() {
     let src = r#"
-use @vesper/bench-pmu::{sign_extend_pmc, checked_delta, decode_group_read2};
+use @vesper/bench-pmu::{sign_extend_pmc, checked_delta, decode_group_read2, group_window, GroupRead};
+
+fn sample(c: u64, i: u64, e: u64, r: u64) -> GroupRead {
+    GroupRead { ok: true, count0: c, count1: i, time_enabled: e, time_running: r }
+}
+
+pub fn check_window() -> u64 {
+    let first = sample(50, 70, 100, 90);
+    let delta = group_window(first, sample(90, 95, 120, 110));
+    if !delta.ok || delta.count0 != 40 || delta.count1 != 25
+        || delta.time_enabled != 20 || delta.time_running != 20 {
+        return 0;
+    }
+    if group_window(first, sample(90, 95, 120, 109)).ok
+        || group_window(first, sample(50, 95, 120, 110)).ok
+        || group_window(first, sample(90, 70, 120, 110)).ok
+        || group_window(first, sample(49, 95, 120, 110)).ok
+        || group_window(first, sample(90, 69, 120, 110)).ok
+        || group_window(first, sample(90, 95, 100, 90)).ok {
+        return 0;
+    }
+    1
+}
 
 fn push_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
     for i in 0..8 {
@@ -144,12 +166,30 @@ pub fn check_group_decode() -> u64 {
     if !r.ok || r.count0 != 777 || r.count1 != 999 || r.time_enabled != 500 || r.time_running != 500 {
         return 0;
     }
+    if accepts_pair(11, 11, 500, 500) || accepts_pair(0, 11, 500, 500)
+        || accepts_pair(11, 0, 500, 500) || accepts_pair(11, 22, 499, 500)
+        || !accepts_pair(11, 22, 0, 0) {
+        return 0;
+    }
     1
+}
+
+fn accepts_pair(a: u64, b: u64, enabled: u64, running: u64) -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_u64_le(inout bytes, 2);
+    push_u64_le(inout bytes, enabled);
+    push_u64_le(inout bytes, running);
+    push_u64_le(inout bytes, 0);
+    push_u64_le(inout bytes, a);
+    push_u64_le(inout bytes, 0);
+    push_u64_le(inout bytes, b);
+    decode_group_read2(in bytes.as_slice(), a, b).ok
 }
 "#;
     let checked = check_pmu_driver(src);
     assert_eq!(agree(&checked, "check_sign_and_delta", &MODES), 1);
     assert_eq!(agree(&checked, "check_group_decode", &MODES), 1);
+    assert_eq!(agree(&checked, "check_window", &MODES), 1);
 }
 
 #[test]
@@ -278,20 +318,24 @@ fn linux_perf_group_probe_or_unavailable() {
     };
     let src = format!(
         r#"
-use @vesper/bench-pmu::{{perf_group_open, perf_group_enable, perf_group_disable_and_read, perf_group_close}};
+use @vesper/bench-pmu::{{perf_group_open, perf_begin_window, perf_end_window, perf_group_close}};
 
 pub fn probe_group() -> u64 eff [Ffi[PerfSys]] {{
     match perf_group_open({sys_nr}) {{
         Option::None => 1,
         Option::Some(g) => {{
-            let ok = perf_group_enable(in g);
+            let before = perf_begin_window(in g);
+            if !before.ok {{
+                perf_group_close(g);
+                return 1;
+            }}
             let mut sum: u64 = 0;
             for i in 0..1000 {{
                 sum = wrapping_add(sum, i);
             }}
-            let r = perf_group_disable_and_read(in g);
+            let r = perf_end_window(in g, before);
             perf_group_close(g);
-            if ok && r.ok && sum > 0 {{ 2 }} else {{ 1 }}
+            if r.ok && sum > 0 {{ 2 }} else {{ 1 }}
         }}
     }}
 }}
@@ -299,5 +343,11 @@ pub fn probe_group() -> u64 eff [Ffi[PerfSys]] {{
     );
     let checked = check_pmu_driver(&src);
     let got = std_io_support::word(&checked.jit("probe_group", &syms).unwrap());
-    assert!(got == 1 || got == 2, "unexpected probe result {got}");
+    const UNAVAILABLE: u64 = 1;
+    const MEASURED: u64 = 2;
+    match got {
+        UNAVAILABLE => eprintln!("Linux hardware counters unavailable"),
+        MEASURED => eprintln!("Linux hardware counters measured a fully scheduled window"),
+        _ => panic!("unexpected probe result {got}"),
+    }
 }

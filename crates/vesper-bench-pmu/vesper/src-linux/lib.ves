@@ -540,20 +540,64 @@ pub fn decode_group_read(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
 }
 
 // Decode a 2-event Linux `READ_FORMAT = 1|2|4|8` (56 bytes: nr, enabled, running, val0, id0, val1, id1).
+const PAIR_READ_BYTES: u64 = 56;
+const EVENT_PAIR: u64 = 2;
+const ENABLED_OFFSET: u64 = 8;
+const RUNNING_OFFSET: u64 = 16;
+const FIRST_COUNT_OFFSET: u64 = 24;
+const FIRST_ID_OFFSET: u64 = 32;
+const SECOND_COUNT_OFFSET: u64 = 40;
+const SECOND_ID_OFFSET: u64 = 48;
+
+fn unavailable_group() -> GroupRead {
+    GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 }
+}
+
+// Cumulative group counts can include earlier windows. Only accept a
+// fully scheduled interval with progress on both hardware events.
+pub fn group_window(before: GroupRead, after: GroupRead) -> GroupRead {
+    if !before.ok
+        || !after.ok
+        || before.time_running > before.time_enabled
+        || after.time_running > after.time_enabled
+        || after.count1 <= before.count1
+    {
+        return unavailable_group();
+    }
+    let cycles = checked_delta(
+        before.count0,
+        after.count0,
+        before.time_enabled,
+        after.time_enabled,
+        before.time_running,
+        after.time_running
+    );
+    if !cycles.ok || cycles.delta == 0 {
+        return unavailable_group();
+    }
+    GroupRead {
+        ok: true,
+        count0: cycles.delta,
+        count1: wrapping_sub(after.count1, before.count1),
+        time_enabled: wrapping_sub(after.time_enabled, before.time_enabled),
+        time_running: wrapping_sub(after.time_running, before.time_running)
+    }
+}
+
 pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
-    if buf.len() != 56 {
+    if buf.len() != PAIR_READ_BYTES || id0 == 0 || id1 == 0 || id0 == id1 {
         return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
     }
     let nr = read_u64_le(in buf, 0);
-    if nr != 2 {
-        return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
+    let enabled = read_u64_le(in buf, ENABLED_OFFSET);
+    let running = read_u64_le(in buf, RUNNING_OFFSET);
+    if nr != EVENT_PAIR || running > enabled {
+        return unavailable_group();
     }
-    let enabled = read_u64_le(in buf, 8);
-    let running = read_u64_le(in buf, 16);
-    let v_a = read_u64_le(in buf, 24);
-    let id_a = read_u64_le(in buf, 32);
-    let v_b = read_u64_le(in buf, 40);
-    let id_b = read_u64_le(in buf, 48);
+    let v_a = read_u64_le(in buf, FIRST_COUNT_OFFSET);
+    let id_a = read_u64_le(in buf, FIRST_ID_OFFSET);
+    let v_b = read_u64_le(in buf, SECOND_COUNT_OFFSET);
+    let id_b = read_u64_le(in buf, SECOND_ID_OFFSET);
     if id_a == id0 && id_b == id1 {
         GroupRead {
             ok: true,
@@ -671,7 +715,7 @@ pub fn perf_group_open(sys_perf_event_open: i64) -> Option[PerfGroup] eff [Ffi[P
     }
     let mut id1: u64 = 0;
     let (r1, _) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
-    if r1 != 0 {
+    if r1 != 0 || id0 == 0 || id1 == 0 || id0 == id1 {
         let _ = PerfSys::close(mfd);
         let _ = PerfSys::close(lfd);
         return Option::None;
@@ -703,13 +747,32 @@ pub fn perf_group_disable_and_read(in g: PerfGroup) -> GroupRead eff [Ffi[PerfSy
     if r != 0 {
         return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
     }
+    read_group(in g)
+}
+
+fn read_group(in g: PerfGroup) -> GroupRead eff [Ffi[PerfSys]] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    buf.resize(56, 0);
+    buf.resize(PAIR_READ_BYTES, 0);
     let (n, _) = PerfSys::read(g.leader_fd, inout buf.as_slice_mut());
-    if n != 56 {
+    if n != wrapping_i64(PAIR_READ_BYTES) {
         return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
     }
     decode_group_read2(in buf.as_slice(), g.id0, g.id1)
+}
+
+// Read the disabled group first so the allocation and read are outside
+// the measured interval. The caller closes the group on any failure.
+pub fn perf_begin_window(in g: PerfGroup) -> GroupRead eff [Ffi[PerfSys]] {
+    let before = read_group(in g);
+    if !before.ok || !perf_group_enable(in g) {
+        return unavailable_group();
+    }
+    before
+}
+
+pub fn perf_end_window(in g: PerfGroup, before: GroupRead) -> GroupRead eff [Ffi[PerfSys]] {
+    let after = perf_group_disable_and_read(in g);
+    group_window(before, after)
 }
 
 pub fn perf_group_close(g: PerfGroup) eff [Ffi[PerfSys]] {
