@@ -54,7 +54,7 @@ use @vesper/check-collect::{
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::codes::{I_FN};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
-use @vesper/check-collect::trace::{trace_prelude};
+use @vesper/check-collect::trace::{declares_beacon, trace_prelude};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_END, ANSWER_FUNCTION, ANSWER_START, ANSWER_WIDTH, Arg, Ck, Ex,
@@ -62,7 +62,7 @@ use @vesper/check-core-typing::exprs::{
     REGION_CALL_CALLEE, REGION_CALL_COUNT, REGION_CALL_HEADER, answered_diagnostic,
     answered_function, stream_query, check_exprs, ck_new, ex_site, fn_index, frozen_fact,
     FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE,
-    mode, place_of
+    mode, place_of, SpanIndex, first_span, index_spans
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -131,11 +131,11 @@ use self::linear::{
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
     FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, ex_type, method_fn, op_index, param_pass_of,
-    push_span, span_count, span_end, span_start, wrapping_intrinsic
+    push_span, span_count, span_end, span_start, wrapping_intrinsic, names_method, SPAN_WIDTH
 };
 use self::ownership::{
     MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
-    view_sources_only
+    view_sources_only, method_range
 };
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
@@ -305,8 +305,6 @@ const MISMATCH_CODE: Str = "E0308";
 const WITNESS_MESSAGE: Str = "an owned linear stream needs an exhaustion witness; iterate it with 'inout'";
 
 // The method separator of world function names (`Type::method`).
-const METHOD_SEPARATOR: Str = "::";
-const COLON: u8 = 58;
 
 // @vesper/ast statement kind of a `let`.
 const STMT_LET: u8 = 1;
@@ -1886,10 +1884,17 @@ fn maybe_invalid_type(
 
 // ----- E0313: `inout` borrows of `let` bindings without `mut` ----------------
 
+struct FrozenBinders {
+    names: ChunkSeq[bool],
+    rows: ChunkSeq[u64],
+    index: SpanIndex
+}
+
 // The names a `let` without `mut` binds (every identifier its pattern
 // spells, constructor names too), interned in the checker's names.
-fn frozen_names(inout ck: Ck, in source: Str, in a: Ast) -> ChunkSeq[u32] {
-    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+fn frozen_binders(inout ck: Ck, in source: Str, in a: Ast) -> FrozenBinders {
+    let mut names = ChunkSeq::new[bool]();
+    let mut rows = ChunkSeq::new[u64]();
     let b = source.as_bytes();
     for i in 0..a.stmts.len() {
         let st = match a.stmts.at(i) {
@@ -1921,52 +1926,29 @@ fn frozen_names(inout ck: Ck, in source: Str, in a: Ast) -> ChunkSeq[u32] {
                 at = wrapping_add(k, 1);
             }
             let sym = ck.ctx.names.intern(in b[from..at]);
-            if !contains32(in r#out, sym) {
-                r#out.push(sym);
+            while names.len() <= widen_u64(sym) {
+                names.push(false);
             }
+            let _ = names.try_set(widen_u64(sym), true);
+            push_span(inout rows, from, at);
         }
     }
-    r#out
+    let index = index_spans(in rows, SPAN_WIDTH);
+    FrozenBinders { names: names, rows: rows, index: index }
 }
 
-// The spans (start, end pairs) of every identifier a `let` without `mut`
-// spells in its pattern: a binding's site is the start of its pair.
-fn frozen_binders(in source: Str, in a: Ast) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let b = source.as_bytes();
-    for i in 0..a.stmts.len() {
-        let st = match a.stmts.at(i) {
-            Option::Some(st) => st,
-            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
-        };
-        if st.kind != STMT_LET || st.mutable {
-            continue;
+// Match the exact binding site. A parameter or mutable local may share
+// its spelling with a frozen binding in any other scope.
+fn frozen_row(in binders: FrozenBinders, site: u64) -> u64 {
+    let mut link = first_span(in binders.index, site);
+    while link != NONE64 {
+        let k = u64_at(in binders.index.offsets, link) / SPAN_WIDTH;
+        if span_start(in binders.rows, k) == site {
+            return k;
         }
-        let pat = a.pats.get_or(
-            idx_from_raw[PatNode](st.pat),
-            PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 }
-        );
-        let end = widen_u64(pat.end);
-        let mut at = widen_u64(pat.start);
-        for guard in 0..wrapping_sub(end, at) {
-            if at >= end {
-                break;
-            }
-            if !ident_byte(byte_at(in b, at)) {
-                at = wrapping_add(at, 1);
-                continue;
-            }
-            let from = at;
-            for k in from..end {
-                if !ident_byte(byte_at(in b, k)) {
-                    break;
-                }
-                at = wrapping_add(k, 1);
-            }
-            push_span(inout r#out, from, at);
-        }
+        link = u64_at(in binders.index.links, link);
     }
-    r#out
+    NONE64
 }
 
 // The name expression a place starts from, or NONE32.
@@ -1993,7 +1975,7 @@ fn root_expr(in ck: Ck, e: u32) -> u32 {
 // not known (no site) or is not such a binder keeps the name-based guard.
 fn frozen_finding(
     in ck: Ck,
-    in binders: ChunkSeq[u64],
+    in binders: FrozenBinders,
     e: u32,
     start: u64,
     end: u64
@@ -2006,20 +1988,19 @@ fn frozen_finding(
     if site == NONE64 {
         return Option::None;
     }
-    for k in 0..span_count(in binders) {
-        if span_start(in binders, k) == site {
-            return Option::Some(FailUnwind {
-                kind: FINDING_FROZEN,
-                effect: NONE32,
-                start: start,
-                end: end,
-                name: ck.ex(root).x,
-                binding_start: site,
-                binding_end: span_end(in binders, k),
-                use_start: 0,
-                use_end: 0
-            });
-        }
+    let k = frozen_row(in binders, site);
+    if k != NONE64 {
+        return Option::Some(FailUnwind {
+            kind: FINDING_FROZEN,
+            effect: NONE32,
+            start: start,
+            end: end,
+            name: ck.ex(root).x,
+            binding_start: site,
+            binding_end: span_end(in binders.rows, k),
+            use_start: 0,
+            use_end: 0
+        });
     }
     Option::None
 }
@@ -2060,16 +2041,16 @@ fn place_root(in ck: Ck, e: u32) -> u32 {
 
 // A typed place may resolve to a mutable binding which happens to share a
 // name with an unrelated frozen binding. Unknown places retain the guard.
-fn possibly_frozen(in ck: Ck, in frozen: ChunkSeq[u32], in binders: ChunkSeq[u64], e: u32) -> bool {
+fn possibly_frozen(in ck: Ck, in binders: FrozenBinders, e: u32) -> bool {
     frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE
-        && contains32(in frozen, place_root(in ck, e))
+        && binders.names.try_get(widen_u64(place_root(in ck, e))).unwrap_or(false)
         && !bound_elsewhere(in ck, in binders, e)
 }
 
 // Whether the place `e` is rooted at a binding core typing resolved to a
 // site that is no `let` without `mut` binder (a parameter, a `mut` binding,
 // a pattern variable): it only shares its name with a frozen binding.
-fn bound_elsewhere(in ck: Ck, in binders: ChunkSeq[u64], e: u32) -> bool {
+fn bound_elsewhere(in ck: Ck, in binders: FrozenBinders, e: u32) -> bool {
     let root = root_expr(in ck, e);
     if root == NONE32 {
         return false;
@@ -2078,12 +2059,7 @@ fn bound_elsewhere(in ck: Ck, in binders: ChunkSeq[u64], e: u32) -> bool {
     if site == NONE64 {
         return false;
     }
-    for k in 0..span_count(in binders) {
-        if span_start(in binders, k) == site {
-            return false;
-        }
-    }
-    true
+    frozen_row(in binders, site) == NONE64
 }
 
 fn arg_at(in ck: Ck, i: u64) -> Arg {
@@ -2116,52 +2092,34 @@ fn extra_argument(in ck: Ck, f: u32, i: u64) -> bool {
     f != NONE32 && i >= widen_u64(ck.fsig(f).param_count)
 }
 
-// Whether the symbol `name` is `<type>::method`.
-fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
-    let mut full = ChunkSeq::new[u8]();
-    ck.ctx.names.write(name, inout full);
-    let mut tail = ChunkSeq::new[u8]();
-    tail.extend(in METHOD_SEPARATOR.as_bytes());
-    ck.ctx.names.write(method, inout tail);
-    if tail.len() > full.len() {
-        return false;
-    }
-    let from = wrapping_sub(full.len(), tail.len());
-    let f = full.as_slice();
-    let t = tail.as_slice();
-    for i in 0..t.len() {
-        if byte_at(in f, wrapping_add(from, i)) != byte_at(in t, i) {
-            return false;
-        }
-    }
-    from == 0 || byte_at(in f, wrapping_sub(from, 1)) != COLON
-}
-
 // Whether parameter `i` of some method named `method` is `inout`: of the
 // methods of the receiver's type when it has one of that name (another type's
 // `inout` method of the same name is not the callee), else of any.
 fn method_param_inout(inout ck: Ck, method: u32, i: u64, receiver: u32) -> bool {
+    let range = method_range(inout ck, method);
     let mut typed = false;
     if receiver != NONE32 {
-        for f in 0..ck.fns.len() {
-            let sig = ck.fsig(wrapping_u32(f));
-            if names_method(inout ck, sig.name, method)
+        for k in range.first..range.end {
+            let sig = ck.fsig(u32_at(in ck.method_candidates, k));
+            if names_method(in ck, sig.name, method)
                 && sig.param_count != 0
                 && ck.param(widen_u64(sig.param_start)).ty == receiver
             {
                 typed = true;
+                break;
             }
         }
     }
-    for f in 0..ck.fns.len() {
-        let sig = ck.fsig(wrapping_u32(f));
-        if !names_method(inout ck, sig.name, method) {
+    for k in range.first..range.end {
+        let f = u32_at(in ck.method_candidates, k);
+        let sig = ck.fsig(f);
+        if !names_method(in ck, sig.name, method) {
             continue;
         }
         if typed && (sig.param_count == 0 || ck.param(widen_u64(sig.param_start)).ty != receiver) {
             continue;
         }
-        if param_inout(in ck, wrapping_u32(f), i) {
+        if param_inout(in ck, f, i) {
             return true;
         }
     }
@@ -2211,12 +2169,7 @@ fn function_value(in ck: Ck, e: u32) -> bool {
 
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
-fn call_borrows_frozen(
-    inout ck: Ck,
-    ex: Ex,
-    in frozen: ChunkSeq[u32],
-    in binders: ChunkSeq[u64]
-) -> bool {
+fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool {
     if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE
         || frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE
     {
@@ -2258,9 +2211,7 @@ fn call_borrows_frozen(
             // its slice, through an explicit `inout`.
             for i in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-                if arg.pass == PASS_INOUT
-                    && possibly_frozen(in ck, in frozen, in binders, arg.expr)
-                {
+                if arg.pass == PASS_INOUT && possibly_frozen(in ck, in binders, arg.expr) {
                     return true;
                 }
             }
@@ -2279,7 +2230,7 @@ fn call_borrows_frozen(
     }
     if method
         && !capability
-        && possibly_frozen(in ck, in frozen, in binders, callee.x)
+        && possibly_frozen(in ck, in binders, callee.x)
         && (method_param_inout(inout ck, callee.y, 0, ex_type(in ck, callee.x))
             || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
@@ -2288,7 +2239,7 @@ fn call_borrows_frozen(
     }
     for i in 0..widen_u64(ex.n) {
         let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-        if !possibly_frozen(in ck, in frozen, in binders, arg.expr) {
+        if !possibly_frozen(in ck, in binders, arg.expr) {
             continue;
         }
         if arg.pass == PASS_INOUT || capability {
@@ -2323,11 +2274,10 @@ fn call_borrows_frozen(
 // a `let` without `mut` is a finding (`found`) instead.
 fn borrows_frozen(
     inout ck: Ck,
-    in frozen: ChunkSeq[u32],
-    in binders: ChunkSeq[u64],
+    in binders: FrozenBinders,
     inout found: ChunkSeq[FailUnwind]
 ) -> bool {
-    if frozen.len() == 0 {
+    if binders.names.len() == 0 {
         return false;
     }
     for i in 0..ck.exs.len() {
@@ -2346,7 +2296,7 @@ fn borrows_frozen(
             }
         }
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
-            if possibly_frozen(in ck, in frozen, in binders, ex.x) {
+            if possibly_frozen(in ck, in binders, ex.x) {
                 let place = ck.ex(ex.x);
                 match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
                     Option::Some(finding) => found.push(finding),
@@ -2363,7 +2313,7 @@ fn borrows_frozen(
             // its other operands are reads.
             if callee.kind == E_FIELD
                 && string_method_mutates(in ck, callee)
-                && possibly_frozen(in ck, in frozen, in binders, callee.x)
+                && possibly_frozen(in ck, in binders, callee.x)
             {
                 let receiver = ck.ex(callee.x);
                 match frozen_finding(in ck, in binders, callee.x, receiver.start, receiver.end) {
@@ -2375,10 +2325,10 @@ fn borrows_frozen(
                 }
             }
             let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
-            let mut other = f == NONE32 || possibly_frozen(in ck, in frozen, in binders, ex.x);
+            let mut other = f == NONE32 || possibly_frozen(in ck, in binders, ex.x);
             for k in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), k));
-                if !possibly_frozen(in ck, in frozen, in binders, arg.expr) {
+                if !possibly_frozen(in ck, in binders, arg.expr) {
                     continue;
                 }
                 if extra_argument(in ck, f, k) {
@@ -2415,7 +2365,7 @@ fn borrows_frozen(
             }
             if direct.len() != 0 && !other {
                 found.extend(in direct.as_slice());
-            } else if call_borrows_frozen(inout ck, ex, in frozen, in binders) {
+            } else if call_borrows_frozen(inout ck, ex, in binders) {
                 return true;
             }
         }
@@ -4943,7 +4893,7 @@ fn scout_words(
 // freed: they are copied past the garbage, the heap reset, and the copy made
 // again, as `scouted_tries` does. A heap that does not move (`NO_HEAP_MARK`),
 // or one the copy would overlap, keeps the garbage.
-fn compact_words(from: u64, in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
+pub fn compact_words(from: u64, in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
     if from == NO_HEAP_MARK {
         return copy_words(in words);
     }
@@ -5389,8 +5339,10 @@ fn checked_typed(
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
     let loop_after = lent_loop_after(in a, in ck, loops_after);
+    let mut declined_expr = NONE32;
     let ownership = maybe_ownership_error(
         inout ck,
+        inout declined_expr,
         in user,
         inout unwinds,
         in proj,
@@ -5398,12 +5350,33 @@ fn checked_typed(
         loop_after
     );
     if ownership.len() != 0 {
-        return reason_text(in ownership);
+        let mut why = reason_text(in ownership);
+        if d.defer_world && declined_expr != NONE32 {
+            let ex = ck.ex(declined_expr);
+            for i in 0..ck.checked_functions.len() {
+                if let Option::Some(f) = ck.checked_functions.try_get(i) {
+                    if f.start <= ex.start && ex.end <= f.end && f.signature != NONE32 {
+                        why.extend(in " in ".as_bytes());
+                        ck.ctx.names.write(ck.fsig(f.signature).name, inout why);
+                        break;
+                    }
+                }
+            }
+            why.extend(in " at bytes ".as_bytes());
+            push_decimal(inout why, ex.start);
+            why.extend(in "..".as_bytes());
+            push_decimal(inout why, ex.end);
+            let text = source.as_bytes();
+            if ex.start < ex.end && ex.end <= text.len() {
+                why.extend(in " ".as_bytes());
+                why.extend(in text[ex.start..ex.end]);
+            }
+        }
+        return why;
     }
-    let frozen = frozen_names(inout ck, in source, in a);
-    let binders = frozen_binders(in source, in a);
+    let binders = frozen_binders(inout ck, in source, in a);
     let mut frozen_found = ChunkSeq::new[FailUnwind]();
-    if borrows_frozen(inout ck, in frozen, in binders, inout frozen_found) {
+    if borrows_frozen(inout ck, in binders, inout frozen_found) {
         return reason_text(in REASON_FROZEN);
     }
     if frozen_found.len() != 0 {
@@ -5495,7 +5468,9 @@ fn checked_typed(
         // pass (`trace_rows`, asked for by @vesper/check-lower-input's
         // `post_checks_of`): the walk must follow the module until then.
         let beacon = trace_prelude(in a);
-        if beacon != 0 || has_word(in source.as_bytes(), TRACE_EFFECT) {
+        // Only a conflicting declaration can mask use of the prelude.
+        // A string literal or comment spelling Trace requests no effect.
+        if beacon != 0 || (declares_beacon(in a) && has_word(in source.as_bytes(), TRACE_EFFECT)) {
             // A module the builtin or `Telemetrable` items were appended to
             // does not reach the post-checks that add the rules' rows, so a
             // row of theirs declines it.
@@ -5645,15 +5620,19 @@ fn pass1_ownership_rows(
     if maybe_declaration_error(in a) || world_check_reason(in source, in a, in ck).len() != 0 {
         return false;
     }
-    if trace_prelude(in a) != 0 || has_word(in source.as_bytes(), TRACE_EFFECT) {
+    if trace_prelude(in a) != 0
+        || (declares_beacon(in a) && has_word(in source.as_bytes(), TRACE_EFFECT))
+    {
         return false;
     }
     let user = source_params(in ck, in a);
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
     let loop_after = lent_loop_after(in a, in ck, NONE64);
+    let mut declined_expr = NONE32;
     let ownership = maybe_ownership_error(
         inout ck,
+        inout declined_expr,
         in user,
         inout unwinds,
         in proj,
@@ -5663,12 +5642,9 @@ fn pass1_ownership_rows(
     if ownership.len() != 0 || unwinds.len() == 0 {
         return false;
     }
-    let frozen = frozen_names(inout ck, in source, in a);
-    let binders = frozen_binders(in source, in a);
+    let binders = frozen_binders(inout ck, in source, in a);
     let mut frozen_found = ChunkSeq::new[FailUnwind]();
-    if borrows_frozen(inout ck, in frozen, in binders, inout frozen_found)
-        || frozen_found.len() != 0
-    {
+    if borrows_frozen(inout ck, in binders, inout frozen_found) || frozen_found.len() != 0 {
         return false;
     }
     finish_rows(inout d, in ck, in unwinds, in a, false);
@@ -5933,11 +5909,58 @@ pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64
 // `checked_markers_deferred` over a package's merged module `a` the caller
 // lowered, `source` being the joined text its spans index.
 pub fn checked_markers_deferred_of(in source: Str, in a: Ast) -> (DeferredFields, ChunkSeq[u64]) {
+    let base = stage2_heap_mark();
     let mut d = diags_new();
     d.defer_world = true;
     let reason = checked_package(in source, in a, inout d);
     let markers = resolved_markers(in d, source.len());
-    (deferred_of(sink reason, sink d), markers)
+    let result = deferred_of(sink reason, sink d);
+    if base == NO_HEAP_MARK {
+        return (result, markers);
+    }
+    match result {
+        DeferredFields::CleanModule(m) => compact_clean(base, in m, in markers),
+        DeferredFields::Complete(fields) => (DeferredFields::Complete(fields), markers),
+        DeferredFields::WorldPending(n, bytes, why) =>
+            (DeferredFields::WorldPending(n, bytes, why), markers),
+    }
+}
+
+// Post-checks build a second typed world. As in free_superseded_run,
+// retain only the owned handoff across the reset. The caller's source
+// and AST predate base. Both copies must fit without overlap.
+fn compact_clean(
+    base: u64,
+    in m: InjectedModule,
+    in markers: ChunkSeq[u64]
+) -> (DeferredFields, ChunkSeq[u64]) {
+    let top = stage2_heap_mark();
+    let high = copy_module(in m);
+    let high_markers = copy_words(in markers);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < base || need > wrapping_sub(top, base) {
+        return (DeferredFields::CleanModule(high), high_markers);
+    }
+    stage2_heap_reset(base);
+    let low = copy_module(in high);
+    let kept = copy_words(in high_markers);
+    (DeferredFields::CleanModule(low), kept)
+}
+
+fn copy_module(in m: InjectedModule) -> InjectedModule {
+    let mut text = String::new();
+    text.push_str(in m.text.as_str());
+    let mut scratch = String::new();
+    InjectedModule {
+        text: text,
+        module: ast_clone_in_heap(in m.module, inout scratch),
+        original: ast_clone_in_heap(in m.original, inout scratch),
+        plain: m.plain,
+        resolving: m.resolving,
+        injected: m.injected,
+        second: m.second,
+        tensor: m.tensor
+    }
 }
 
 fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {

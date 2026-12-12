@@ -846,6 +846,17 @@ const TRACE_SOURCES: &[&str] = &[
 ];
 
 #[test]
+fn trace_text_does_not_request_the_beacon_prelude() {
+    let source = r#"// Trace is the spelling emitted by the backend.
+fn name() -> Str { "Trace" }
+fn main() -> u64 { 0 }
+"#;
+    let rows = rust(source).expect("ordinary text");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(all(source), Ok(hybrid_fields(&rows)));
+}
+
+#[test]
 fn trace_rules_match_rust_after_the_front_end() {
     let _quiet = quiet_panics();
     let mut tally = Tally::default();
@@ -1512,6 +1523,17 @@ fn argument_loan_beside_a_later_use_of_the_moved_binding_declines() {
 /// disjoint field): Rust accepts them, so the check must not decline them
 /// as `ownership-call` (#7255).
 const INOUT_CALL_READ_SOURCES: &[&str] = &[
+    // A method returning static Str does not lend the receiver to put.
+    r#"struct Gen { bytes: ChunkSeq[u8], flag: bool }
+fn put(inout bytes: ChunkSeq[u8], in text: Str) { bytes.extend(in text.as_bytes()); }
+impl Gen {
+    fn test(in self, n: u64) -> Str {
+        if self.flag && n == 0 { "yes" } else { "no" }
+    }
+    fn emit(inout self) { put(inout self.bytes, self.test(1)); }
+}
+fn main() -> u64 { 0 }
+"#,
     r#"struct Row { end: u64, ra: u32 }
 struct Diags { rows: ChunkSeq[Row], text: ChunkSeq[u8], rel: ChunkSeq[u64] }
 fn n32(x: u64) -> u32 { wrapping_u32(x) }
@@ -1922,6 +1944,16 @@ fn main() -> u64 { 0 }
 /// The same shapes, but the argument reads the sequence the receiver writes:
 /// Rust rejects them (E0301), so the answer is Rust's rows or a decline.
 const INOUT_CALL_CONFLICT_SOURCES: &[&str] = &[
+    r#"struct W { n: u64 }
+fn overlap(inout x: u64, inout y: u64) {}
+fn bad(inout w: W) { overlap(inout w.n, inout w.n); }
+fn main() -> u64 { 0 }
+"#,
+    // A whole text view remains borrowed for the duration of the call.
+    r#"fn put(inout dst: String, in text: Str) { dst.push_str(in text); }
+fn bad(inout dst: String) { put(inout dst, in dst.as_str()); }
+fn main() -> u64 { 0 }
+"#,
     r#"struct Buf { dst: ChunkSeq[u8], section: ChunkSeq[u8], n: u64 }
 impl Buf {
     fn bad(inout self) {
@@ -2192,6 +2224,61 @@ fn run() -> u64 {
 fn main() -> u64 { run() }
 "#,
 ];
+
+#[test]
+fn tuple_returns_exit_the_loop_but_repeated_moves_still_conflict() {
+    let good = "fn gather(sink items: ChunkSeq[u64], stop: bool) -> (bool, ChunkSeq[u64]) {
+        for i in 0..items.len() {
+            if stop { return (false, items); }
+        }
+        (true, items)
+    }
+    fn main() -> u64 { 0 }";
+    let rows = rust(good).expect("valid return");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(all(good), Ok(hybrid_fields(&rows)));
+
+    let bad = "fn duplicate(sink items: ChunkSeq[u64]) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+        return (items, items);
+    }
+    fn main() -> u64 { 0 }";
+    let rows = rust(bad).expect("duplicate move");
+    assert!(rows.iter().any(|row| row.code == "E0303"));
+    if let Ok(fields) = all(bad) {
+        assert_eq!(fields, hybrid_fields(&rows));
+    }
+}
+
+// Span blocks can cross function boundaries. Use the same binding name
+// throughout and reverse symbol order to exercise the package-size paths.
+#[test]
+fn indexed_ownership_matches_rust_across_bodies() {
+    use std::fmt::Write;
+    const BODIES: usize = 65;
+    let mut source = String::from(
+        "struct W { n: u64, m: u64 }\n\
+         fn bump(inout x: u64, y: u64) { x = wrapping_add(x, y); }\n\
+         fn main() -> u64 { 0 }\n",
+    );
+    for id in (0..BODIES).rev() {
+        writeln!(
+            source,
+            "fn update{id:03}(inout w: W) {{ bump(inout w.n, w.m); }}"
+        )
+        .unwrap();
+    }
+    let rows = rust(&source).expect("valid module");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(all(&source), Ok(hybrid_fields(&rows)));
+
+    source.push_str(
+        "fn overlap(inout x: u64, inout y: u64) {}\n\
+                     fn bad(inout w: u64) { overlap(inout w, inout w); }\n",
+    );
+    let rows = rust(&source).expect("invalid loan");
+    assert!(rows.iter().any(|row| row.code == "E0301"));
+    assert_eq!(all(&source), Ok(hybrid_fields(&rows)));
+}
 
 #[test]
 fn inout_call_arguments_that_read_certify() {

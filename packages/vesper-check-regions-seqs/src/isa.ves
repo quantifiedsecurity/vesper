@@ -225,6 +225,7 @@ pub struct I {
     field_tys: ChunkSeq[u32],
     // functions: name, row profiles profiles[fn_profile_start..+fn_profile_count]
     fn_name: ChunkSeq[u32],
+    fn_by_name: ChunkSeq[u64],
     fn_profile_start: ChunkSeq[u64],
     fn_profile_count: ChunkSeq[u64],
     profiles: ChunkSeq[u8],
@@ -260,6 +261,7 @@ fn i_new(inout ast: Ast) -> I {
         generic_names: ChunkSeq::new[u32](),
         field_tys: ChunkSeq::new[u32](),
         fn_name: ChunkSeq::new[u32](),
+        fn_by_name: ChunkSeq::new[u64](),
         fn_profile_start: ChunkSeq::new[u64](),
         fn_profile_count: ChunkSeq::new[u64](),
         profiles: ChunkSeq::new[u8](),
@@ -343,12 +345,7 @@ impl I {
 
     // The function named `name`: its index + 1, or 0.
     fn function(in self, name: u32) -> u64 {
-        for i in 0..self.fn_name.len() {
-            if u32_at(in self.fn_name, i) == name {
-                return wrapping_add(i, 1);
-            }
-        }
-        0
+        self.fn_by_name.try_get(w64(name)).unwrap_or(0)
     }
 
     fn adt(in self, name: u32) -> u64 {
@@ -1372,6 +1369,19 @@ pub fn isa_text(in input: Str, in source: Str) -> ChunkSeq[u8] {
 pub fn isa_text_bytes(in bytes: Slice[u8], in source: Str) -> ChunkSeq[u8] {
     let lowered = lower_source(in source);
     let mut ast = lowered.ast;
+    let ids = ChunkSeq::new[u32]();
+    isa_text_of(in bytes, inout ast, in ids)
+}
+
+// The package path supplies the exact body of each collected function.
+// Re-parsing joined text loses lowered and generated bodies, and a span
+// alone cannot distinguish instances. Keep the wire format for source
+// callers that have only spans.
+pub fn isa_text_of(
+    in bytes: Slice[u8],
+    inout ast: Ast,
+    in body_ids: ChunkSeq[u32]
+) -> ChunkSeq[u8] {
     let mut walk = i_new(inout ast);
     let mut reader = Rd { pos: 0 };
     // ADTs.
@@ -1406,6 +1416,15 @@ pub fn isa_text_bytes(in bytes: Slice[u8], in source: Str) -> ChunkSeq[u8] {
     for i in 0..fn_count {
         let name = reader.text(inout ast, in bytes);
         walk.fn_name.push(name);
+        // The wire walk resolves the first function of each name.
+        if name != NONE {
+            while walk.fn_by_name.len() <= w64(name) {
+                walk.fn_by_name.push(0);
+            }
+            if u64_at(in walk.fn_by_name, w64(name)) == 0 {
+                let _ = walk.fn_by_name.try_set(w64(name), wrapping_add(i, 1));
+            }
+        }
         walk.fn_profile_start.push(walk.profiles.len());
         let effect_count = reader.word(in bytes);
         let mut profile_count: u64 = 0;
@@ -1461,8 +1480,15 @@ pub fn isa_text_bytes(in bytes: Slice[u8], in source: Str) -> ChunkSeq[u8] {
         }
         let start = u64_at(in bodies, wrapping_add(wrapping_mul(i, 3), 1));
         let end = u64_at(in bodies, wrapping_add(wrapping_mul(i, 3), 2));
-        let body = body_at(in ast, start, end);
-        if body == NONE {
+        let body = if body_ids.len() == 0 {
+            body_at(in ast, start, end)
+        } else {
+            body_ids.try_get(i).unwrap_or(NONE)
+        };
+        if body == NONE
+            || w64(expr_at(in ast, body).start) != start
+            || w64(expr_at(in ast, body).end) != end
+        {
             walk.r#out.extend(in "missing ".as_bytes());
             sym_text(in ast, u32_at(in walk.fn_name, i), inout walk.r#out);
             walk.r#out.push(10);

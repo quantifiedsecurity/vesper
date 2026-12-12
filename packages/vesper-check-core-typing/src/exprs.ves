@@ -586,11 +586,33 @@ pub copy struct CheckedFunction {
     body: u32
 }
 
+// Expressions are in postorder, and generated spans can be out of source
+// order. These bounds reject entire blocks without assuming monotonicity.
+const EXPR_BLOCK_SIZE: u64 = 128;
+
+pub copy struct ExprBounds {
+    min_start: u64,
+    max_end: u64,
+    max_start: u64,
+    min_end: u64
+}
+
+pub copy struct MethodRange {
+    first: u64,
+    end: u64
+}
+
 pub struct Ck {
     ctx: Ctx,
     pats: Pats,
     pat_extras: ChunkSeq[PatX],
     exs: ChunkSeq[Ex],
+    // Reverse chains of name expressions keyed by interned symbol.
+    name_heads: ChunkSeq[u32],
+    name_previous: ChunkSeq[u32],
+    field_parents: ChunkSeq[u32],
+    callee_calls: ChunkSeq[u32],
+    ex_bounds: ChunkSeq[ExprBounds],
     kids: ChunkSeq[u32],
     field_names: ChunkSeq[u32],
     stmts: ChunkSeq[Stmt],
@@ -602,6 +624,10 @@ pub struct Ck {
     params: ChunkSeq[ParamSig],
     // symbol -> function index + 1
     fn_by_name: ChunkSeq[u32],
+    unique_by_name: ChunkSeq[u32],
+    // Ownership queries signatures repeatedly after the world is complete.
+    method_ranges: ChunkSeq[MethodRange],
+    method_candidates: ChunkSeq[u32],
     // Effect operations (`Eff::op`), by symbol, as indices into `fns`.
     op_by_name: ChunkSeq[u32],
     insts: ChunkSeq[Inst],
@@ -612,6 +638,7 @@ pub struct Ck {
     // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
     // scans without a record copy per entry (a package checks thousands).
     checked_spans: ChunkSeq[u64],
+    checked_index: SpanIndex,
     effect_decls: ChunkSeq[EffDecl],
     clauses: ChunkSeq[ClauseX],
     clause_pats: ChunkSeq[u32],
@@ -906,6 +933,11 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         pats: pats_dummy(),
         pat_extras: ChunkSeq::new[PatX](),
         exs: ChunkSeq::new[Ex](),
+        name_heads: ChunkSeq::new[u32](),
+        name_previous: ChunkSeq::new[u32](),
+        field_parents: ChunkSeq::new[u32](),
+        callee_calls: ChunkSeq::new[u32](),
+        ex_bounds: ChunkSeq::new[ExprBounds](),
         kids: ChunkSeq::new[u32](),
         field_names: ChunkSeq::new[u32](),
         stmts: ChunkSeq::new[Stmt](),
@@ -916,12 +948,16 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         generics: ChunkSeq::new[Generic](),
         params: ChunkSeq::new[ParamSig](),
         fn_by_name: ChunkSeq::new[u32](),
+        unique_by_name: ChunkSeq::new[u32](),
+        method_ranges: ChunkSeq::new[MethodRange](),
+        method_candidates: ChunkSeq::new[u32](),
         op_by_name: ChunkSeq::new[u32](),
         insts: ChunkSeq::new[Inst](),
         inst_args: ChunkSeq::new[u32](),
         current: NONE32,
         checked_functions: ChunkSeq::new[CheckedFunction](),
         checked_spans: ChunkSeq::new[u64](),
+        checked_index: empty_span_index(),
         effect_decls: ChunkSeq::new[EffDecl](),
         clauses: ChunkSeq::new[ClauseX](),
         clause_pats: ChunkSeq::new[u32](),
@@ -1051,6 +1087,45 @@ fn pats_dummy() -> Pats {
 // ----- decoding --------------------------------------------------------------
 
 impl Ck {
+    // The next expression contained in lo..hi, or exs.len().
+    pub fn next_inside(in self, from: u64, lo: u64, hi: u64) -> u64 {
+        self.next_span(from, lo, hi, false)
+    }
+
+    pub fn next_enclosing(in self, from: u64, lo: u64, hi: u64) -> u64 {
+        self.next_span(from, lo, hi, true)
+    }
+
+    fn next_span(in self, from: u64, lo: u64, hi: u64, enclosing: bool) -> u64 {
+        let mut at = from;
+        loop {
+            if at >= self.exs.len() {
+                break;
+            }
+            if at % EXPR_BLOCK_SIZE == 0 {
+                if let Option::Some(bounds) = self.ex_bounds.try_get(at / EXPR_BLOCK_SIZE) {
+                    let skip = if enclosing {
+                        bounds.min_start > lo || bounds.max_end < hi
+                    } else {
+                        bounds.max_start < lo || bounds.min_end > hi
+                    };
+                    if skip {
+                        at = add(at, EXPR_BLOCK_SIZE);
+                        continue;
+                    }
+                }
+            }
+            let start = self.ex_start(n32(at));
+            if enclosing && start <= lo && self.ex_end(n32(at)) >= hi
+                || !enclosing && start >= lo && self.ex_end(n32(at)) <= hi
+            {
+                return at;
+            }
+            at = inc(at);
+        }
+        self.exs.len()
+    }
+
     // The kind of expression `i`, a scalar answer: Stage 2's heap frees the
     // `Option` the read makes as this returns, which `ex` (a record) cannot.
     // Scans over every expression filter with it before they read a record.
@@ -1191,8 +1266,74 @@ impl Ck {
     }
 }
 
+// Typing can drop unchecked operands and rewrite a set call into an
+// array write. Index the final kinds and preserve the first parent in
+// expression order even when generated expressions share a child.
+fn index_uses(inout ck: Ck) {
+    // A method needs one non-operation signature. Zero is absent,
+    // NONE32 is ambiguous and other entries encode the index plus one.
+    for i in 0..ck.fns.len() {
+        let sig = ck.fsig(n32(i));
+        if sig.effect == NONE32 && sig.name != NONE32 {
+            let previous = u32_at(in ck.unique_by_name, w(sig.name));
+            let entry = if previous == 0 {
+                inc32w(n32(i))
+            } else {
+                NONE32
+            };
+            set_by_symbol(inout ck.unique_by_name, sig.name, entry);
+        }
+    }
+    for i in 0..ck.exs.len() {
+        ck.field_parents.push(NONE32);
+        ck.callee_calls.push(NONE32);
+    }
+    for i in 0..ck.exs.len() {
+        let id = n32(i);
+        let kind = ck.ex_kind(id);
+        let x = ck.ex_x(id);
+        let mut previous = NONE32;
+        if kind == E_NAME && x != NONE32 {
+            while ck.name_heads.len() <= w(x) {
+                ck.name_heads.push(NONE32);
+            }
+            previous = u32_at(in ck.name_heads, w(x));
+            let _ = ck.name_heads.try_set(w(x), id);
+        } else if kind == E_FIELD && ck.field_parents.try_get(w(x)) == Option::Some(NONE32) {
+            let _ = ck.field_parents.try_set(w(x), id);
+        } else if kind == E_CALL && ck.callee_calls.try_get(w(x)) == Option::Some(NONE32) {
+            let _ = ck.callee_calls.try_set(w(x), id);
+        }
+        ck.name_previous.push(previous);
+    }
+}
+
 fn push_ex(inout ck: Ck, ex: Ex) -> u32 {
     let id = n32(ck.exs.len());
+    let block = w(id) / EXPR_BLOCK_SIZE;
+    if let Option::Some(bounds) = ck.ex_bounds.try_get(block) {
+        let mut updated = bounds;
+        if ex.start < updated.min_start {
+            updated.min_start = ex.start;
+        }
+        if ex.end > updated.max_end {
+            updated.max_end = ex.end;
+        }
+        if ex.start > updated.max_start {
+            updated.max_start = ex.start;
+        }
+        if ex.end < updated.min_end {
+            updated.min_end = ex.end;
+        }
+        let _ = ck.ex_bounds.try_set(block, updated);
+    } else {
+        ck.ex_bounds.push(ExprBounds {
+            min_start: ex.start,
+            max_end: ex.end,
+            max_start: ex.start,
+            min_end: ex.end
+        });
+    }
     ck.exs.push(ex);
     ck.ex_types.push(NONE32);
     ck.field_base_types.push(NONE32);
@@ -2048,23 +2189,91 @@ fn bounds_of(in ck: Ck, sig: FnSig) -> Bounds {
     bounds
 }
 
+// Index both function-row layouts by source page. Link rows in original
+// order so generated and overlapping functions retain their precedence.
+// Clamping keeps synthetic or sparse source positions from sizing the table.
+const SOURCE_PAGE_BYTES: u64 = 512;
+const LAST_SOURCE_PAGE: u64 = 65535;
+
+pub struct SpanIndex {
+    heads: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+    links: ChunkSeq[u64]
+}
+
+fn empty_span_index() -> SpanIndex {
+    SpanIndex {
+        heads: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        links: ChunkSeq::new[u64]()
+    }
+}
+
+fn source_page(at: u64) -> u64 {
+    let page = at / SOURCE_PAGE_BYTES;
+    if page < LAST_SOURCE_PAGE {
+        page
+    } else {
+        LAST_SOURCE_PAGE
+    }
+}
+
+pub fn index_spans(in rows: ChunkSeq[u64], width: u64) -> SpanIndex {
+    let mut index = empty_span_index();
+    let mut base = rows.len();
+    while width > CHECKED_SPAN_END && base >= width {
+        base = wrapping_sub(base, width);
+        let start = u64_at(in rows, base);
+        let end = u64_at(in rows, add(base, CHECKED_SPAN_END));
+        if end <= start {
+            continue;
+        }
+        let limit = inc(source_page(wrapping_sub(end, 1)));
+        for _ in index.heads.len()..limit {
+            index.heads.push(NONE64);
+        }
+        for page in source_page(start)..limit {
+            let link = index.links.len();
+            index.links.push(u64_at(in index.heads, page));
+            index.offsets.push(base);
+            let _ = index.heads.try_set(page, link);
+        }
+    }
+    index
+}
+
+pub fn first_span(in index: SpanIndex, at: u64) -> u64 {
+    let page = source_page(at);
+    if page >= index.heads.len() {
+        NONE64
+    } else {
+        u64_at(in index.heads, page)
+    }
+}
+
 // The ownership walk runs after typing, when the live bounds belong to
 // the last function. Reuse only the checked signature covering this span.
-pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
+pub fn covering_signature(in ck: Ck, at: u64) -> u32 {
     let mut sig = NONE32;
-    for i in 0..ck.checked_spans.len() / CHECKED_SPAN_WIDTH {
-        let base = wrapping_mul(i, CHECKED_SPAN_WIDTH);
-        if at >= u64_at(in ck.checked_spans, base)
+    let mut link = first_span(in ck.checked_index, at);
+    while link != NONE64 {
+        let base = u64_at(in ck.checked_index.offsets, link);
+        link = u64_at(in ck.checked_index.links, link);
+        if u64_at(in ck.checked_spans, base) <= at
             && at < u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_END))
         {
             let signature = n32(u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_SIGNATURE)));
             if sig != NONE32 && sig != signature {
-                sig = NONE32;
-                break;
+                return NONE32;
             }
             sig = signature;
         }
     }
+    sig
+}
+
+pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
+    let sig = covering_signature(in ck, at);
     let bounds = if sig == NONE32 {
         bounds_new()
     } else {
@@ -9492,7 +9701,9 @@ fn run_body_once(
     begin_run(inout ck.facts, body);
     ck.env.truncate(0);
     ck.r#out.truncate(body_mark);
-    for e in w(first)..ck.ex_types.len() {
+    // read_expr appends a body's root after all its children. Later
+    // functions already occupy the suffix and own their own reset.
+    for e in w(first)..inc(w(body)) {
         let ok = ck.ex_types.try_set(e, NONE32);
         let cleared = ck.field_base_types.try_set(e, NONE32);
         let cleared_frozen = ck.frozen_facts.try_set(e, FROZEN_UNKNOWN);
@@ -9684,7 +9895,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         debug_type(in ck.ctx.types, in ck.ctx.names, ck.fn_actual, inout ck.r#out);
         ck.r#out.push(10);
     }
-    for e in w(first)..ck.exs.len() {
+    for e in w(first)..inc(w(body)) {
         let ty = u32_at(in ck.ex_types, e);
         if ty != NONE32 {
             let ex = ck.ex(n32(e));
@@ -9796,5 +10007,7 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
             ck.row_types.push(u32_at(in ck.next_types, i));
         }
     }
+    ck.checked_index = index_spans(in ck.checked_spans, CHECKED_SPAN_WIDTH);
+    index_uses(inout ck);
     write_rows(inout ck);
 }

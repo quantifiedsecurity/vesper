@@ -1,0 +1,214 @@
+"""Profile a bounded standalone Stage 2 semantic check with Wasmtime guest stacks."""
+
+load("@std//time.axl", "monotonic_ns")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
+
+_DEFAULT_PACKAGE = "packages/vesper-native-lib"
+# Allow the native-lib check to reach ownership's call-conflict pass.
+_DEFAULT_SECONDS = 420
+_SAMPLE_MS = 20
+_WINDOW_MS = 10000
+_TOP = 3
+_HEX = 16
+_TIMEOUT_EXIT = 124
+# Match STAGE2_WIDE_HEAP_PAGES in BUILD.bazel. cmp below guards against drift.
+_HEAP_PAGES = 262144
+_CORE = "bazel-bin/cli_wasm_core.wasm"
+_COMPILER = "bazel-bin/stage2_compiler_stage2b.cwasm"
+_COMPONENT = "bazel-bin/vesper-cli.wasm"
+
+_NS_PER_MS = 1000000
+
+def _native_lib(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-native-lib-")
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    check(ctx, "bazel", ["build", "//:cli_wasm", "--remote_download_toplevel"], root)
+    start = monotonic_ns()
+    result = capture(ctx, wasmtime, [
+        "run", "-W", "timeout=%ds" % _DEFAULT_SECONDS,
+        "--dir", ".::.", "--dir", work + "::/out",
+        "--env", "TMPDIR=/out", "--env", "VESPER_DECLINE_WHY=1",
+        "--argv0", "vesper", _COMPONENT, "check", _DEFAULT_PACKAGE, "--json",
+    ], root)
+    if json.decode(result) != []:
+        fail("Expected a clean standalone native-lib check, got " + result)
+    ctx.std.io.stdout.write("Standalone native-lib check passed in %d ms\n" % ((monotonic_ns() - start) // _NS_PER_MS))
+    return 0
+
+native_lib = task(
+    kind = "test-native-lib-check",
+    group = ["acceptance"],
+    summary = "Require an empty diagnostic array within the native-lib sampling budget",
+    implementation = _native_lib,
+)
+
+def _symbols(ctx, root, work, wasmtime):
+    # Rebuild only for the optional function-index sidecar. Never use names
+    # from a different core, even when the source changes during profiling.
+    core = work + "/cli.wasm"
+    check(ctx, wasmtime, [
+        "run", "--allow-precompiled", "--dir", ".::.", "--dir", work + "::/out",
+        "--env", "VESPER_STAGE2_HEAP_PAGES=%d" % _HEAP_PAGES,
+        "--env", "VESPER_STAGE2_SYMS=1", "--argv0", "stage2", _COMPILER,
+        "packages/vesper-cli", "/out/cli.wasm", "main",
+    ], root)
+    check(ctx, "cmp", [_CORE, core], root)
+    names = {}
+    for line in ctx.std.fs.read_to_string(core + ".syms").splitlines():
+        index, _, name = line.partition(" ")
+        names[int(index)] = name if name.startswith("__") else name.replace("__", "::").replace("_1", "_").replace("_2", "-")
+    return names
+
+def _ranges(listing, symbols):
+    # Wasmtime profiles use offsets within the compiled component. Function
+    # indices restart at zero in each module. Only the CLI module spans the
+    # entire sidecar's index range and has anonymous functions.
+    modules = {}
+    for line in listing.splitlines():
+        location, _, suffix = line.partition(" t wasm[")
+        module, _, index = suffix.partition("]::function[")
+        if not index.endswith("]") or index.count("]") != 1:
+            continue
+        start, size = [int(field, _HEX) for field in location.split()]
+        modules.setdefault(module, []).append((start, start + size, int(index[:-1])))
+    last = max(symbols.keys())
+    candidates = [rows for rows in modules.values() if rows[-1][2] >= last]
+    if len(candidates) != 1:
+        fail("Cannot uniquely identify the CLI module in Wasmtime's nm -n -S output")
+    return candidates[0]
+
+def _frames(addresses, ranges, symbols):
+    # Merge sorted addresses with non-overlapping code ranges. Leave
+    # trampolines, alignment gaps and other components unattributed.
+    frames = {}
+    i = 0
+    for address in sorted(addresses):
+        for _ in range(i, len(ranges)):
+            if address < ranges[i][1]:
+                break
+            i += 1
+        frames[address] = symbols.get(ranges[i][2]) if i < len(ranges) and ranges[i][0] <= address else None
+    return [frames[address] for address in addresses]
+
+def _top(counts):
+    return ", ".join(["%d %s" % (-count, name) for count, name in sorted([(-v, k) for k, v in counts.items()])[:_TOP]])
+
+def _windows(thread, frames):
+    table = thread["stackTable"]
+    samples = thread["samples"]
+    elapsed = 0.0
+    windows = {}
+    for stack, delta in zip(samples["stack"], samples["timeDeltas"]):
+        elapsed += delta
+        window = int(elapsed) // _WINDOW_MS
+        leaves, inclusive = windows.setdefault(window, ({}, {}))
+        seen = {}
+        leaf = frames[table["frame"][stack]] if stack != None else None
+        leaf = leaf or "<unmapped>"
+        leaves[leaf] = leaves.get(leaf, 0) + 1
+        for _ in range(table["length"]):
+            if stack == None:
+                break
+            name = frames[table["frame"][stack]]
+            if name and name not in seen:
+                inclusive[name] = inclusive.get(name, 0) + 1
+                seen[name] = True
+            stack = table["prefix"][stack]
+
+    return int(elapsed), windows
+
+def _report(ctx, thread, frames):
+    elapsed, windows = _windows(thread, frames)
+    log = ctx.std.io.stderr
+    if not windows:
+        log.write("No guest stacks sampled. The check may have finished within one interval.\n")
+        return
+    log.write("Guest samples by window (self and inclusive counts, recursion counted once)\n")
+    for window, (leaves, inclusive) in windows.items():
+        total = 0
+        for count in leaves.values():
+            total += count
+        # Omit dispatchers on every stack. Show the innermost common
+        # frame separately so a long-running phase remains visible.
+        varying = {name: count for name, count in inclusive.items() if count < total}
+        common = [name for name, count in inclusive.items() if count == total]
+        log.write("%d-%d ms, %d samples, common %s\n  self %s\n  inclusive %s\n" % (
+            window * _WINDOW_MS, min(elapsed, (window + 1) * _WINDOW_MS),
+            total, common[0] if common else "-", _top(leaves), _top(varying),
+        ))
+
+def _profile(ctx: TaskContext) -> int:
+    argv = ctx.args.tool_args
+    seconds = int(argv[1]) if len(argv) > 1 else _DEFAULT_SECONDS
+    if len(argv) > 2 or seconds <= 0:
+        ctx.std.process.exit(1, "usage: aspect bootstrap check-profile -- [package [positive seconds]]")
+    package = argv[0] if argv else _DEFAULT_PACKAGE
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-check-profile-")
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    check(ctx, "bazel", [
+        "build", "//:cli_wasm", "--remote_download_toplevel",
+        "--remote_download_regex=(cli_wasm_core.wasm|stage2_compiler_stage2b.cwasm)$",
+    ], root)
+    symbols = _symbols(ctx, root, work, wasmtime)
+    binary = work + "/cli.cwasm"
+    profile = work + "/guest.json"
+    check(ctx, wasmtime, ["compile", "-W", "epoch-interruption=y", _COMPONENT, "-o", binary], root)
+    ranges = _ranges(capture(ctx, "nm", ["-n", "-S", binary], root), symbols)
+    ctx.std.io.stderr.write("Sampling check of %s every %d ms for up to %d seconds\n" % (package, _SAMPLE_MS, seconds))
+    result = command(ctx, wasmtime, [
+        "run", "--allow-precompiled", "--profile=guest,%s,%dms" % (profile, _SAMPLE_MS),
+        "-W", "timeout=%ds" % seconds, "--dir", ".::.", "--dir", work + "::/out",
+        "--env", "TMPDIR=/out", "--env", "VESPER_DECLINE_WHY=1",
+        "--argv0", "vesper", binary, "check", package, "--json",
+    ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    ctx.std.io.stdout.write(result.stdout)
+    timeout = not result.status.success and "timeout exceeded" in result.stderr
+    if not result.status.success and not timeout:
+        ctx.std.io.stderr.write(result.stderr)
+    if ctx.std.fs.exists(profile):
+        thread = json.decode(ctx.std.fs.read_to_string(profile))["threads"][0]
+        _report(ctx, thread, _frames(thread["frameTable"]["address"], ranges, symbols))
+    elif result.status.success:
+        fail("Wasmtime returned success without a guest profile")
+    if timeout:
+        ctx.std.io.stderr.write("Sampling deadline reached. Semantic check incomplete.\n")
+        return _TIMEOUT_EXIT
+    return exit_code(result.status)
+
+profile = task(
+    kind = "check-profile",
+    group = ["bootstrap"],
+    summary = "Sample a standalone semantic check (defaults to vesper-native-lib)",
+    implementation = _profile,
+    args = {"tool_args": args.trailing_var_args(description = "Package path and timeout in seconds")},
+)
+
+def _test(ctx):
+    # Reused indices, unsorted frame addresses and padding between functions.
+    listing = """0000 0004 t wasm[0]::function[1]
+0010 0004 t wasm[7]::function[1]
+0020 0008 t wasm[7]::function[2]"""
+    symbols = {1: "check", 2: "proof"}
+    frames = _frames([32, 16, 19, 20, 0, 40], _ranges(listing, symbols), symbols)
+    if frames != ["proof", "check", "check", None, None, None]:
+        fail("Wrong guest symbol attribution: %r" % frames)
+
+    # Two recursive proof frames count once. Crossing the window boundary
+    # with an empty stack must preserve the preceding sample's counts.
+    thread = {
+        "stackTable": {"length": 3, "frame": [1, 0, 0], "prefix": [None, 0, 1]},
+        "samples": {"stack": [2, None], "timeDeltas": [1, _WINDOW_MS]},
+    }
+    _, windows = _windows(thread, frames)
+    if windows != {0: ({"proof": 1}, {"proof": 1, "check": 1}), 1: ({"<unmapped>": 1}, {})}:
+        fail("Wrong window counts: %r" % windows)
+    return 0
+
+test_profile = task(
+    kind = "check-profile",
+    group = ["ci", "tests"],
+    summary = "Verify guest frame resolution and check sample attribution",
+    implementation = _test,
+)

@@ -18,7 +18,10 @@
 //   (tests/hybrid_ir_check.rs).
 
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{add, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w, copy_seq, stage2_heap_mark,
+    stage2_heap_reset
+};
 use @vesper/check-data::names::{Names, OUT_INITIALIZE};
 use @vesper/check-data::types::{
     Types, default_type, substitute, vars_new, zero_slots, TyKind, TyMode, TyPass
@@ -36,6 +39,7 @@ const MIN_DATAFLOW_VISITS: u64 = 32;
 const NO_ADT: u32 = 4294967295;
 // A `Flow::modes` entry not yet asked (modes are 0 to 2).
 const MODE_UNKNOWN: u8 = 255;
+const NO_LOAN_PASS: u8 = 255;
 const TERM_RETURN: u8 = 0;
 const TERM_JUMP: u8 = 1;
 const TERM_BRANCH: u8 = 2;
@@ -1100,7 +1104,7 @@ const NOVAL: ValS = ValS {
     ty: 0,
     owned: false,
     consumed: false,
-    loan_pass: 255,
+    loan_pass: NO_LOAN_PASS,
     loan_start: 0,
     loan_count: 0
 };
@@ -1123,6 +1127,24 @@ impl State {
 
     pub fn val_at(in self, i: u64) -> ValS {
         self.values.try_get(i).unwrap_or(NOVAL)
+    }
+
+    // Scalar queries release the temporary record on the Stage 2 heap.
+    fn value_id(in self, i: u64) -> u32 {
+        self.val_at(i).id
+    }
+
+    fn has_loan(in self, i: u64) -> bool {
+        let val = self.val_at(i);
+        val.loan_pass != NO_LOAN_PASS && !val.consumed
+    }
+
+    fn same_consumption(in self, i: u64, in other: State, j: u64) -> bool {
+        let val = self.val_at(i);
+        // A consumed value must lose any remaining loan at the join.
+        val.consumed == other.val_at(j).consumed
+            && (!val.consumed
+                || (val.loan_pass == NO_LOAN_PASS && val.loan_start == 0 && val.loan_count == 0))
     }
 
     // Index of the slot with `rank`, or the insertion point with bit 63.
@@ -1340,7 +1362,7 @@ impl State {
             {
                 return false;
             }
-            if val.loan_pass != 255 {
+            if val.loan_pass != NO_LOAN_PASS {
                 if val.loan_count != other_val.loan_count {
                     return false;
                 }
@@ -1570,6 +1592,8 @@ impl Origins {
 // ----- Flow -------------------------------------------------------------------
 
 pub struct Flow {
+    // Reused at CFG joins. Each predecessor's values are sorted by id.
+    merged_values: ChunkSeq[ValS],
     bounds: Bounds,
     external: ChunkSeq[u32],
     reservable: ChunkSeq[u32],
@@ -1596,6 +1620,7 @@ pub struct Flow {
 
 pub fn flow_new() -> Flow {
     Flow {
+        merged_values: ChunkSeq::new[ValS](),
         bounds: bounds_new(),
         external: ChunkSeq::new[u32](),
         reservable: ChunkSeq::new[u32](),
@@ -1897,7 +1922,7 @@ impl Flow {
                 ty: val.ty,
                 owned: val.owned,
                 consumed: true,
-                loan_pass: 255,
+                loan_pass: NO_LOAN_PASS,
                 loan_start: 0,
                 loan_count: 0
             }
@@ -1917,7 +1942,7 @@ impl Flow {
                 ty: val.ty,
                 owned: val.owned,
                 consumed: true,
-                loan_pass: 255,
+                loan_pass: NO_LOAN_PASS,
                 loan_start: 0,
                 loan_count: 0
             }
@@ -1996,11 +2021,11 @@ impl Flow {
         let exclusive = pass == TyPass::Inout
             || (pass == TyPass::Sink && place_mode != TyMode::Copy);
         for vi in 0.. state.values.len() {
+            if !state.has_loan(vi) {
+                continue;
+            }
             let val = state.val_at(vi);
-            if val.loan_pass != 255
-                && !val.consumed
-                && (exclusive || (val.loan_pass == TyPass::Inout && !self.reserved(val.id)))
-            {
+            if exclusive || (val.loan_pass == TyPass::Inout && !self.reserved(val.id)) {
                 let mut hit = false;
                 for j in 0..w(val.loan_count) {
                     let loan = state.loan(add(w(val.loan_start), j));
@@ -2423,7 +2448,7 @@ impl Flow {
         let s0 = inst.s0;
         let s1 = inst.s1;
         let mut owned = true;
-        let mut loan_pass: u8 = 255;
+        let mut loan_pass: u8 = NO_LOAN_PASS;
         let mut loan_from: u64 = 0;
         let mut loan_count: u64 = 0;
         if inst.op == OP_READ {
@@ -2604,7 +2629,7 @@ impl Flow {
                                 ty: val.ty,
                                 owned: val.owned,
                                 consumed: true,
-                                loan_pass: 255,
+                                loan_pass: NO_LOAN_PASS,
                                 loan_start: 0,
                                 loan_count: 0
                             }
@@ -2724,7 +2749,7 @@ impl Flow {
                         ty: val.ty,
                         owned: val.owned,
                         consumed: true,
-                        loan_pass: 255,
+                        loan_pass: NO_LOAN_PASS,
                         loan_start: 0,
                         loan_count: 0
                     }
@@ -2808,7 +2833,7 @@ impl Flow {
             inst.ty
         };
         let loan_start = n32(state.loans.len());
-        if loan_pass != 255 {
+        if loan_pass != NO_LOAN_PASS {
             for j in 0..loan_count {
                 let operand = program.op(add(loan_from, j));
                 state.loans.push(Loan {
@@ -2900,11 +2925,27 @@ impl Flow {
                 }
             }
         }
+        // Merge the two sorted sets in one pass. Inserting each missing
+        // value shifts the entire suffix and retains every shifted ValS
+        // on the Stage 2 heap. Walk incoming ids in diagnostic order.
+        self.merged_values.truncate(0);
+        let mut cursor: u64 = 0;
+        let mut kept: u64 = 0;
         for i in 0..incoming.values.len() {
+            let id = incoming.value_id(i);
+            while cursor < r#out.values.len() && r#out.value_id(cursor) < id {
+                cursor = inc(cursor);
+            }
+            let present = cursor < r#out.values.len() && r#out.value_id(cursor) == id;
+            if present && r#out.same_consumption(cursor, in incoming, i) {
+                cursor = inc(cursor);
+                continue;
+            }
+            self.merged_values.extend(in r#out.values[kept..cursor]);
             let val = incoming.val_at(i);
-            let val_index = r#out.find_val(val.id);
-            if val_index < 9223372036854775808 {
-                let old_val = r#out.val_at(val_index);
+            if present {
+                let old_val = r#out.val_at(cursor);
+                cursor = inc(cursor);
                 if self.mode(inout types, in names, in world, old_val.ty) == TyMode::Linear
                     && old_val.owned
                     && old_val.consumed != val.consumed
@@ -2924,27 +2965,26 @@ impl Flow {
                 }
                 let consumed = old_val.consumed || val.consumed;
                 if consumed {
-                    r#out.set_val_at(
-                        val_index,
-                        ValS {
-                            id: old_val.id,
-                            ty: old_val.ty,
-                            owned: old_val.owned,
-                            consumed: true,
-                            loan_pass: 255,
-                            loan_start: 0,
-                            loan_count: 0
-                        }
-                    );
+                    self.merged_values.push(ValS {
+                        id: old_val.id,
+                        ty: old_val.ty,
+                        owned: old_val.owned,
+                        consumed: true,
+                        loan_pass: NO_LOAN_PASS,
+                        loan_start: 0,
+                        loan_count: 0
+                    });
+                } else {
+                    self.merged_values.push(old_val);
                 }
             } else {
                 let loan_start = n32(r#out.loans.len());
-                if val.loan_pass != 255 {
+                if val.loan_pass != NO_LOAN_PASS {
                     for j in 0..w(val.loan_count) {
                         r#out.loans.push(incoming.loan(add(w(val.loan_start), j)));
                     }
                 }
-                r#out.put_val(ValS {
+                self.merged_values.push(ValS {
                     id: val.id,
                     ty: val.ty,
                     owned: val.owned,
@@ -2954,7 +2994,14 @@ impl Flow {
                     loan_count: val.loan_count
                 });
             }
+            kept = cursor;
         }
+        if self.merged_values.len() == 0 {
+            return;
+        }
+        self.merged_values.extend(in r#out.values[kept..r#out.values.len()]);
+        r#out.values.truncate(0);
+        r#out.values.extend(in self.merged_values.as_slice());
     }
 
     fn origins_build(inout self, in names: Names, in program: Program, func: FnRow) {
@@ -3230,7 +3277,7 @@ impl Flow {
                             ty: param_type(in program, func, param),
                             owned: true,
                             consumed: false,
-                            loan_pass: 255,
+                            loan_pass: NO_LOAN_PASS,
                             loan_start: 0,
                             loan_count: 0
                         });
@@ -3393,12 +3440,16 @@ pub fn validate_into(
             inout old
         );
     }
+    kept_rows(in flow.diags)
+}
+
+fn kept_rows(in diags: Diags) -> ChunkSeq[u64] {
     let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..flow.diags.len() {
-        let row = flow.diags.row(i);
-        let row_key = flow.diags.fold_range(
-            flow.diags.fold_range(
+    for i in 0..diags.len() {
+        let row = diags.row(i);
+        let row_key = diags.fold_range(
+            diags.fold_range(
                 fold(fold(14695981039346656037, row.start), row.stop),
                 row.code_a,
                 row.msg_a
@@ -3408,7 +3459,7 @@ pub fn validate_into(
         );
         let mut dup = false;
         for j in 0..seen.len() {
-            if u64_at(in seen, j) == row_key && same_key(in flow.diags, u64_at(in kept, j), i) {
+            if u64_at(in seen, j) == row_key && same_key(in diags, u64_at(in kept, j), i) {
                 dup = true;
             }
         }
@@ -3501,6 +3552,83 @@ fn put_diags(in diags: Diags, in kept: ChunkSeq[u64], inout r#out: ChunkSeq[u64]
             put_range(inout r#out, in diags.text, label.a, label.b);
         }
     }
+}
+
+// The standalone checker discards its context after this task. A function's
+// flow uses the decoded program and world, never another function's scratch
+// states. Keep evidence and diagnostics in program order across batches.
+const FLOW_SCRATCH_BYTES: u64 = 1073741824;
+
+fn copy_diags(in rows: Diags) -> Diags {
+    Diags { text: copy_seq(in rows.text), rows: copy_seq(in rows.rows), rel: copy_seq(in rows.rel) }
+}
+
+fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (u64, Diags) {
+    let base = stage2_heap_mark();
+    let mut types = ctx.types.deep_clone_in_heap();
+    let mut names = ctx.names.deep_clone_in_heap();
+    let mut flow = flow_new();
+    flow.diags = copy_diags(in rows);
+    let mut pool = pool_new();
+    let mut state = state_new();
+    let mut edge = state_new();
+    let mut next = state_new();
+    let mut old = state_new();
+    let mut fi = first;
+    while fi < program.fns.len() {
+        if let Option::Some(func) = program.fns.try_get(fi) {
+            flow.function(
+                inout types,
+                inout names,
+                in ctx.world,
+                in program,
+                func,
+                inout pool,
+                inout state,
+                inout edge,
+                inout next,
+                inout old
+            );
+        }
+        fi = inc(fi);
+        if wrapping_sub(stage2_heap_mark(), base) >= FLOW_SCRATCH_BYTES {
+            break;
+        }
+    }
+    // As with the checker handoff, only reset if the two copies cannot
+    // overlap. No part of the returned rows points into the flow state.
+    let top = stage2_heap_mark();
+    let high = copy_diags(in flow.diags);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < base || need > wrapping_sub(top, base) {
+        return (fi, high);
+    }
+    stage2_heap_reset(base);
+    let kept = copy_diags(in high);
+    (fi, kept)
+}
+
+pub fn standalone_ir_check(
+    inout reader: Reader,
+    in input: Slice[u8],
+    inout ctx: Ctx
+) -> ChunkSeq[u64] {
+    if stage2_heap_mark() == 0 {
+        return ir_check_task(inout reader, in input, inout ctx);
+    }
+    let program = read_program(inout reader, in input, in ctx.names, in ctx.nmap, in ctx.tmap);
+    let mut rows = diags_new();
+    evidence(in program, inout rows);
+    let mut first: u64 = 0;
+    while first < program.fns.len() {
+        let (end, found) = flow_batch(in ctx, in program, first, in rows);
+        rows = found;
+        first = end;
+    }
+    let kept = kept_rows(in rows);
+    let mut r#out = ChunkSeq::new[u64]();
+    put_diags(in rows, in kept, inout r#out);
+    r#out
 }
 
 // The hybrid task: the world and the program; the diagnostics as words.

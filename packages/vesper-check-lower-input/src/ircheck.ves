@@ -622,6 +622,7 @@ fn view_pass(in views: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
 }
 
 // The variables the call at span `s0..s1` instantiates (`world.calls`).
+// A linear scan, for callers that query a few spans of an unindexed table.
 pub fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
     let mut vars = vars_new();
     let n = calls_word(in calls, 0);
@@ -639,6 +640,45 @@ pub fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
     vars
 }
 
+// calls_words sorts and deduplicates spans. Index the variable-width
+// rows once so IR instructions can find their substitutions by span.
+fn index_calls(in calls: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let n = calls_word(in calls, 0);
+    let mut offsets = ChunkSeq::with_capacity[u64](n);
+    let mut at = CALLS_HEADER_WORDS;
+    for _ in 0..n {
+        offsets.push(at);
+        let count = calls_word(in calls, add(at, CALL_VAR_COUNT));
+        at = add(add(at, CALL_HEADER_WORDS), wrapping_mul(count, CALL_VAR_WORDS));
+    }
+    offsets
+}
+
+fn indexed_call_vars(in calls: ChunkSeq[u64], in offsets: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
+    let mut vars = vars_new();
+    let mut lo: u64 = 0;
+    let mut hi = offsets.len();
+    while lo < hi {
+        let mid = add(lo, wrapping_sub(hi, lo) >> 1);
+        let at = u64_at(in offsets, mid);
+        let start = calls_word(in calls, at);
+        let end = calls_word(in calls, inc(at));
+        if start < s0 || (start == s0 && end < s1) {
+            lo = inc(mid);
+        } else if start > s0 || end > s1 {
+            hi = mid;
+        } else {
+            let count = calls_word(in calls, add(at, CALL_VAR_COUNT));
+            for j in 0..count {
+                let pair = add(add(at, CALL_HEADER_WORDS), wrapping_mul(j, CALL_VAR_WORDS));
+                vars.set(n32(calls_word(in calls, pair)), n32(calls_word(in calls, inc(pair))));
+            }
+            break;
+        }
+    }
+    vars
+}
+
 // Whether the world function at `index` (a call's callee) has an effect
 // row that is effectful, after the substitution of the call at `s0..s1`
 // (`substitute_effects`, then an open tail or a non-linear instance).
@@ -647,6 +687,7 @@ fn callee_effectful(
     callee: u32,
     world_fns: u64,
     in calls: ChunkSeq[u64],
+    in substitutions: ChunkSeq[u64],
     s0: u64,
     s1: u64
 ) -> bool {
@@ -654,7 +695,7 @@ fn callee_effectful(
     if index != NONE64 && index < world_fns {
         let f = l.ast.function(index);
         let row_id = l.ctx.types.node(f.effects).r2;
-        let vars = call_vars(in calls, s0, s1);
+        let vars = indexed_call_vars(in calls, in substitutions, s0, s1);
         let row = substitute_row(inout l.ctx.types, row_id, in vars);
         return effectful_row(in l.ctx.types, in l.ctx.world, row);
     }
@@ -954,6 +995,7 @@ fn function(
     fi: u64,
     check_local_returns: bool,
     in calls: ChunkSeq[u64],
+    in index: ChunkSeq[u64],
     in views: ChunkSeq[u64],
     in initializers: ChunkSeq[u64],
     in modes: ReadModes,
@@ -1056,6 +1098,7 @@ fn function(
                     n32(l.program.op(i.a)),
                     world_fns,
                     in calls,
+                    in index,
                     i.s0,
                     i.s1
                 ) {
@@ -1121,29 +1164,48 @@ pub fn ir_body(
     body.words.push(nonlinear.len());
     body.words.extend(in nonlinear.as_slice());
     let n = l.program.fn_count();
+    let index = index_calls(in calls);
+    let mut first = ChunkSeq::new[u64]();
+    let mut unnamed = NONE64;
     let mut names = ChunkSeq::with_capacity[u32](n);
     for fi in 0..n {
-        names.push(l.program.function(fi).name);
+        let name = l.program.function(fi).name;
+        names.push(name);
+        if name == NONE32 {
+            if unnamed == NONE64 {
+                unnamed = fi;
+            }
+        } else {
+            while first.len() <= w(name) {
+                first.push(NONE64);
+            }
+            if u64_at(in first, w(name)) == NONE64 {
+                let _ = first.try_set(w(name), fi);
+            }
+        }
     }
     let order = sorted_syms(in l.ctx.names, in names);
     body.words.push(n);
     for k in 0..order.len() {
         let name = u32_at(in order, k);
-        for fi in 0..n {
-            if l.program.function(fi).name == name {
-                function(
-                    inout l,
-                    world_fns,
-                    fi,
-                    check_local_returns,
-                    in calls,
-                    in views,
-                    in initializers,
-                    in modes,
-                    inout body
-                );
-                break;
-            }
+        let fi = if name == NONE32 {
+            unnamed
+        } else {
+            u64_at(in first, w(name))
+        };
+        if fi != NONE64 {
+            function(
+                inout l,
+                world_fns,
+                fi,
+                check_local_returns,
+                in calls,
+                in index,
+                in views,
+                in initializers,
+                in modes,
+                inout body
+            );
         }
     }
     body

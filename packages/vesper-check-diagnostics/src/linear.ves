@@ -113,7 +113,7 @@ const ROW_HEAD: u64 = 2;
 
 // A span record (core typing's `F`, `P` and `O` rows, read by
 // `row_spans`): start, end.
-const SPAN_WIDTH: u64 = 2;
+pub const SPAN_WIDTH: u64 = 2;
 // log2(SPAN_WIDTH): the record count is the length shifted right by it.
 const SPAN_SHIFT: u64 = 1;
 const SPAN_START: u64 = 0;
@@ -511,24 +511,12 @@ pub fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
 
 // The expression whose field `x` is `e` (an `E_FIELD`), or NONE32.
 fn field_parent(in ck: Ck, e: u32) -> u32 {
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind == E_FIELD && ex.x == e {
-            return wrapping_u32(i);
-        }
-    }
-    NONE32
+    ck.field_parents.try_get(widen_u64(e)).unwrap_or(NONE32)
 }
 
 // Whether a call takes the expression `e` as its callee (a method call).
 fn is_callee(in ck: Ck, e: u32) -> bool {
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind == E_CALL && ex.x == e {
-            return true;
-        }
-    }
-    false
+    ck.callee_calls.try_get(widen_u64(e)).unwrap_or(NONE32) != NONE32
 }
 
 // Whether the body `start..end` of a `for` over the place `e` may touch
@@ -667,11 +655,15 @@ pub fn place_root(in ck: Ck, e: u32) -> u32 {
 
 // Whether an expression inside `start..end` names the binding `root`.
 pub fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind == E_NAME && ex.x == root && ex.start >= start && ex.end <= end {
+    let mut i = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
+    loop {
+        if i == NONE32 {
+            break;
+        }
+        if ck.ex_start(i) >= start && ck.ex_end(i) <= end {
             return true;
         }
+        i = u32_at(in ck.name_previous, widen_u64(i));
     }
     false
 }
@@ -1440,7 +1432,13 @@ fn failing_op(in st: Proof, ex: Ex) -> bool {
 // (`scope`) is generated code whose span reaches into it.
 fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64) -> bool {
     let moved = ck.ex(e);
-    for i in 0..ck.exs.len() {
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    loop {
+        if next >= ck.exs.len() {
+            break;
+        }
+        let i = next;
+        next = ck.next_enclosing(wrapping_add(i, 1), moved.start, moved.end);
         let around = ck.ex(wrapping_u32(i));
         if around.kind != E_CALL || wrapping_u32(i) == e || around.start < scope {
             continue;
@@ -1460,7 +1458,13 @@ fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64) -> bool {
 // same name (a sibling handler clause's continuation) does not count. An
 // unresolved name or site counts by name.
 fn names_binding_inside(in ck: Ck, root: u32, site: u64, start: u64, end: u64) -> bool {
-    for i in 0..ck.exs.len() {
+    let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
+    loop {
+        if next == NONE32 {
+            break;
+        }
+        let i = widen_u64(next);
+        next = u32_at(in ck.name_previous, i);
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
             continue;
@@ -1654,33 +1658,16 @@ pub fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
     ck.ctx.names.write(node.name, inout want);
     want.extend(in METHOD_SEPARATOR.as_bytes());
     ck.ctx.names.write(method, inout want);
-    let mut found = NONE32;
-    for f in 0..ck.fns.len() {
-        let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect != NONE32 || !names_method(in ck, sig.name, method) {
-            continue;
-        }
-        let mut full = ChunkSeq::new[u8]();
-        ck.ctx.names.write(sig.name, inout full);
-        if full.len() != want.len() {
-            continue;
-        }
-        let mut same = true;
-        for k in 0..full.len() {
-            if u8_at(in full, k) != u8_at(in want, k) {
-                same = false;
-                break;
-            }
-        }
-        if !same {
-            continue;
-        }
-        if found != NONE32 {
-            return NONE32;
-        }
-        found = wrapping_u32(f);
+    let name = ck.ctx.names.lookup(in want.as_slice());
+    if name == NONE32 || !names_method(in ck, name, method) {
+        return NONE32;
     }
-    found
+    let entry = u32_at(in ck.unique_by_name, widen_u64(name));
+    if entry == 0 || entry == NONE32 {
+        NONE32
+    } else {
+        wrapping_sub(entry, 1)
+    }
 }
 
 // The effect operation named `name` (`Eff::op`), or NONE32.
@@ -3323,10 +3310,13 @@ pub fn linear_facts(in ck: Ck) -> LinearFacts {
 // Whether the checked function spanning `lo..hi` has an expression or a
 // parameter (its own or a closure's) that is linear, or a handler.
 pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) -> bool {
-    for i in 0..facts.ex_starts.len() {
-        if u64_at(in facts.ex_starts, i) < lo || u64_at(in facts.ex_ends, i) > hi {
-            continue;
+    let mut next = ck.next_inside(0, lo, hi);
+    loop {
+        if next >= ck.exs.len() {
+            break;
         }
+        let i = next;
+        next = ck.next_inside(wrapping_add(i, 1), lo, hi);
         let ex = ck.ex(wrapping_u32(i));
         // A handler binds its continuation, linear for a linear effect. A
         // capability effect has none: `Checker::handle` rejects it (E0701)
@@ -3409,31 +3399,44 @@ fn other_function_param(in ck: Ck, i: u64, signature: u32) -> bool {
     false
 }
 
+// Core typing has finished emitting partial and overflow rows before
+// ownership starts. Proofs append other rows, so this snapshot stays valid.
+pub fn failing_operations(in ck: Ck) -> ChunkSeq[u64] {
+    let mut ops = row_spans(in ck, ROW_PARTIAL);
+    let overflow = row_spans(in ck, ROW_OVERFLOW);
+    ops.extend(in overflow.as_slice());
+    ops
+}
+
 // Check the function's moves, joins and checkpoints. Publish its known
 // Fail unwinds only after the entire function's ownership walk succeeds.
 pub fn linear_proof(
     inout ck: Ck,
     in user: ChunkSeq[u8],
+    in operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind]
 ) -> bool {
     let mut moves = handler_moves_new();
-    proof_run(inout ck, in user, lo, hi, inout unwinds, inout moves)
+    proof_run(inout ck, in user, in operations, lo, hi, inout unwinds, inout moves)
 }
 
 // Appends to `moves` what each handler in the function at `lo..hi` moves out
 // of the bindings outside it. A function the walk cannot follow (or has no
 // body) records nothing, so its handlers have no exact moves. Writes no rows.
-pub fn handler_moves_of(inout ck: Ck, lo: u64, hi: u64, inout moves: HandlerMoves) {
-    let mut user = ChunkSeq::new[u8]();
-    for _i in 0..ck.params.len() {
-        user.push(1);
-    }
+pub fn handler_moves_of(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in operations: ChunkSeq[u64],
+    lo: u64,
+    hi: u64,
+    inout moves: HandlerMoves
+) {
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let mut found = handler_moves_new();
     let rows = ck.r#out.len();
-    if proof_run(inout ck, in user, lo, hi, inout unwinds, inout found) {
+    if proof_run(inout ck, in user, in operations, lo, hi, inout unwinds, inout found) {
         append_moves(inout moves, in found);
     }
     ck.r#out.truncate(rows);
@@ -3470,18 +3473,30 @@ fn last_expr_inside(in ck: Ck, lo: u64, hi: u64) -> u32 {
 
 // Whether an expression inside `lo..hi` starts before `start`.
 fn expr_before_inside(in ck: Ck, lo: u64, hi: u64, start: u64) -> bool {
-    for i in 0..ck.exs.len() {
-        let at = ck.ex_start(wrapping_u32(i));
-        if at >= lo && ck.ex_end(wrapping_u32(i)) <= hi && at < start {
+    let mut i = ck.next_inside(0, lo, hi);
+    loop {
+        if i >= ck.exs.len() {
+            break;
+        }
+        if ck.ex_start(wrapping_u32(i)) < start {
             return true;
         }
+        i = ck.next_inside(wrapping_add(i, 1), lo, hi);
     }
     false
+}
+
+// Use a scalar result for the scan. Materializing every ParamSig in
+// proof_run retains the entire table on Stage 2's heap per function.
+fn param_inside(in ck: Ck, i: u64, lo: u64, hi: u64) -> bool {
+    let p = ck.param(i);
+    p.start >= lo && p.end <= hi
 }
 
 fn proof_run(
     inout ck: Ck,
     in user: ChunkSeq[u8],
+    in operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind],
@@ -3506,11 +3521,8 @@ fn proof_run(
         return true;
     }
     let root = ck.ex(body);
-    let mut ops = row_spans(in ck, ROW_PARTIAL);
-    let overflow = row_spans(in ck, ROW_OVERFLOW);
-    for i in 0..overflow.len() {
-        ops.push(u64_at(in overflow, i));
-    }
+    let mut ops = ChunkSeq::new[u64]();
+    ops.extend(in operations.as_slice());
     let mut st = Proof {
         scope: lo,
         scope_end: hi,
@@ -3541,13 +3553,13 @@ fn proof_run(
         done: handler_moves_new()
     };
     for i in 0..ck.params.len() {
-        let p = ck.param(i);
-        if !marked(in user, wrapping_u32(i)) || p.start < lo || p.end > root.start {
+        if !marked(in user, wrapping_u32(i)) || !param_inside(in ck, i, lo, root.start) {
             continue;
         }
         if signature != NONE32 && other_function_param(in ck, i, signature) {
             continue;
         }
+        let p = ck.param(i);
         let lin = lin_of(inout ck, lo, p.ty);
         st.binds.push(Bound {
             name: p.name,
