@@ -172,6 +172,7 @@ pub const DECL_VECTOR_SHAPE: u8 = 8;
 // `capability_effects::row_entry`'s E1404 for an `Isa` entry (`name` is its
 // AST effect node).
 pub const DECL_ISA_ENTRY: u8 = 9;
+pub const DECL_LINEAR_SUSPENSION: u8 = 10;
 // The `owner` of a row that belongs to no function.
 pub const NO_OWNER: u64 = 18446744073709551615;
 
@@ -221,6 +222,9 @@ fn adt_may_break(in a: Ast, adt: AdtNode) -> bool {
     let mut variant_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for v in 0..list_len(in a, adt.variants) {
         let variant = variant_at(in a, list_at(in a, adt.variants, v));
+        if adt.mode == TyMode::Affine && has_generator_state(in a, variant) {
+            return true;
+        }
         variant_names.push(variant.name);
         let mut field_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for f in 0..list_len(in a, variant.fields) {
@@ -340,8 +344,7 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u64 {
 // `check_function` write for `a`, in Rust's order (ADTs by name, then
 // effects, then functions by name), or none for a module whose rows this
 // does not follow: an ADT or function of the module the world does not
-// carry the same way, several functions with a repeated parameter, or an
-// affine generator state with a repeated or relaxed field (E0321).
+// carry the same way, or several functions with a repeated parameter.
 // With `types`, the unknown type names of the declared types
 // (unknown_types.ves) add their E0101 rows in place: the caller checked that
 // the module's declared sites are all walkable.
@@ -396,6 +399,7 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
         for v in 0..list_len(in a, adt.variants) {
             let variant = variant_at(in a, list_at(in a, adt.variants, v));
             let world_variant = ck.ctx.world.variant(wrapping_add(widen_u64(world_adt.va), v));
+            let affine_generator = adt.mode == TyMode::Affine && has_generator_state(in a, variant);
             if widen_u64(world_variant.fc) != list_len(in a, variant.fields) {
                 return Option::None;
             }
@@ -417,7 +421,7 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
                     }
                     push_unknown(in names, widen_u64(adt.start), widen_u64(adt.end), inout rows);
                 }
-                if field.modality == NO_MODALITY {
+                if !affine_generator && field.modality == NO_MODALITY {
                     continue;
                 }
                 let world_field = ck.ctx.world.field(wrapping_add(widen_u64(world_variant.fa), f));
@@ -428,17 +432,20 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
                     world_field.ty,
                     in bounds
                 );
-                if mode > field.modality {
+                if affine_generator && mode == TyMode::Linear {
+                    rows.push(row(
+                        DECL_LINEAR_SUSPENSION,
+                        widen_u64(adt.start),
+                        widen_u64(adt.end)
+                    ));
+                }
+                if field.modality != NO_MODALITY && mode > field.modality {
                     let mut relaxed = row(DECL_RELAX, widen_u64(adt.start), widen_u64(adt.end));
                     relaxed.name = field.name;
                     relaxed.from = mode;
                     relaxed.to = field.modality;
                     rows.push(relaxed);
                 }
-            }
-            // `affine_generator`'s E0321 is not written here.
-            if adt.mode == TyMode::Affine && has_generator_state(in a, variant) {
-                return Option::None;
             }
         }
     }
@@ -614,6 +621,21 @@ fn closure_site(
         let _ = found.try_set(r, site);
     }
     true
+}
+
+// Generated slots need a mode check even without an explicit modality.
+pub fn has_affine_frame(in a: Ast) -> bool {
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, i);
+        if adt.mode == TyMode::Affine {
+            for v in 0..list_len(in a, adt.variants) {
+                if has_generator_state(in a, variant_at(in a, list_at(in a, adt.variants, v))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn has_generator_state(in a: Ast, variant: VariantNode) -> bool {
