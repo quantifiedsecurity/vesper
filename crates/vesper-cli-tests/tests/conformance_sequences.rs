@@ -118,6 +118,61 @@ fn sequence_and_slice_misuse_is_rejected() {
     assert_all_rejected(REJECTED);
 }
 
+#[test]
+fn bound_views_cannot_transfer_ownership() {
+    let text = &["E0305", "E1530"][..];
+    let slice = &["E0305", "E1520"][..];
+    let repeated = &["E0305", "E0303", "E0305", "E1530"][..];
+    for (index, (source, expected)) in [
+        ("fn f(in s: String) -> Str { let v = s.as_str(); v }", text),
+        (
+            "fn f(in s: String) -> Str { let v = s.as_str(); return v; }",
+            text,
+        ),
+        (
+            "fn f() -> Str { let s = String::new(); let v = s.as_str(); v }",
+            text,
+        ),
+        (
+            "fn f(inout s: String) -> Str { let v = s.as_str(); v }",
+            text,
+        ),
+        (
+            "fn f(in s: String) -> Str { let v = s.as_str(); let y = v; y }",
+            text,
+        ),
+        (
+            "fn f(in s: String) -> Str { let v = s.as_str(); let y = v; v }",
+            repeated,
+        ),
+        (
+            "fn f(in s: String) -> Slice[u8] { let v = s.as_bytes(); v }",
+            slice,
+        ),
+        (
+            "fn f(in s: ChunkSeq[u8]) -> Slice[u8] { let v = s.as_slice(); v }",
+            slice,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (accepted, rows) = check(&format!("bound_view_move_{index}"), source);
+        assert!(!accepted, "{source}");
+        let codes: Vec<_> = rows.iter().map(|row| row.code.as_str()).collect();
+        assert_eq!(codes, expected, "{source}");
+        assert_eq!(rows[0].at, "v");
+        assert_eq!(
+            rows[0].message,
+            "cannot move 'v' through a borrowed parameter"
+        );
+    }
+    assert_accepted(
+        "read_bound_view",
+        "fn f(in s: String) -> u64 { let v = s.as_str(); v.len() }",
+    );
+}
+
 /// The fixture programs of tests/fixtures/seq and what `main` returns.
 const FIXTURES: &[(&str, u64)] = &[
     ("growth", 16250),
