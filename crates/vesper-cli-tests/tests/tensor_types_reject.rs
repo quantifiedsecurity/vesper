@@ -25,8 +25,8 @@ use std::{
 /// The fixtures, relative to the repository root.
 const FIXTURE_ROOT: &str = "tests/fixtures/tensor_types";
 
-/// The rejected fixtures, as the Rust test required at least this many.
-const MIN_REJECTED: usize = 30;
+/// Preserve the complete set at the point of the root test migration.
+const MIN_REJECTED: usize = 45;
 
 /// The accepted fixtures that sit beside the rejected ones.
 const ACCEPTED: [&str; 8] = [
@@ -78,18 +78,29 @@ fn check_json(path: &Path, source: &str) -> (bool, Vec<Reported>) {
         .arg("--json")
         .output()
         .unwrap();
-    let diagnostics: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let diagnostics: Vec<Value> = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|error| panic!("{}: invalid check JSON: {error}", path.display()));
     let reported = diagnostics
-        .as_array()
-        .into_iter()
-        .flatten()
+        .iter()
         .map(|d| {
-            let start = d["span"]["start"].as_u64().unwrap_or(0) as usize;
-            let end = d["span"]["end"].as_u64().unwrap_or(0) as usize;
+            let offset = |key: &str| {
+                d["span"][key]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or_else(|| panic!("{}: invalid {key} in {d}", path.display()))
+            };
+            let start = offset("start");
+            let end = offset("end");
             Reported {
-                code: d["code"].as_str().unwrap_or_default().to_string(),
-                message: d["message"].as_str().unwrap_or_default().to_string(),
-                covered: source.get(start..end).unwrap_or_default().to_string(),
+                code: d["code"].as_str().expect("diagnostic code").to_owned(),
+                message: d["message"]
+                    .as_str()
+                    .expect("diagnostic message")
+                    .to_owned(),
+                covered: source
+                    .get(start..end)
+                    .unwrap_or_else(|| panic!("{}: invalid span {start}..{end}", path.display()))
+                    .to_owned(),
             }
         })
         .collect();
