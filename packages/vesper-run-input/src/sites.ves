@@ -3,21 +3,22 @@
 // order, including when optimized functions use new instruction ranges.
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{
-    Types, TyKind, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_ERROR_ARG, default_type, display
+    Types, TyKind, TyPass, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_ERROR_ARG, default_type,
+    display
 };
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
 use @vesper/check-layout::{layout_of, layouts_new};
 use @vesper/ir-opt::view::{fn_view};
 use super::replay_sites::{closure_body_row};
-use @vesper/place-ir::{InstRow};
+use @vesper/place-ir::{InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Hd};
 use @vesper/place-ir-lower::lower::{
     L, NK_BODY, NK_CLAUSE, clause_free_names, nested_name, sorted_names
 };
 use @vesper/run::machine::{
-    SITE_HANDLE, SITE_EFFECT_CALL, SITE_TRY, FLAG_COERCE, FLAG_INIT_COERCE, FLAG_STATE, PAT_OTHER,
-    PAT_PAIR, PAT_WILD
+    SITE_HANDLE, SITE_EFFECT_CALL, SITE_TRY, SITE_ELEMENT_BIND, FLAG_COERCE, FLAG_INIT_COERCE,
+    FLAG_STATE, PAT_OTHER, PAT_PAIR, PAT_WILD
 };
 
 const MISSING_NAME: u32 = 4294967295;
@@ -44,6 +45,190 @@ const REGION_OPERATION_COUNT: u64 = 8;
 // `RegionBox[r, T]`: two arguments, the payload type is the second.
 const REGION_BOX_ARITY: u64 = 2;
 const REGION_BOX_ELEMENT_ARG: u64 = 1;
+
+// Element views (`SITE_ELEMENT_BIND`): `Some(x)` of a `Seq TryGet` binds `x`
+// to the element in its sequence, so a write through `x` (`xs[? i] = v`)
+// reaches the sequence. A `Seq` instruction's operands are the pool entry,
+// the argument count, then (pass, value, root, path) per argument.
+const TRY_GET_LABEL: Str = "TryGet";
+// The bytes of "Some".
+const SOME_BYTE_0: u8 = 83;
+const SOME_BYTE_1: u8 = 111;
+const SOME_BYTE_2: u8 = 109;
+const SOME_BYTE_3: u8 = 101;
+const SOME_SUFFIX_LEN: u64 = 4;
+const SEQ_ARGS_AT: u64 = 2;
+const SEQ_ARG_VALUE_AT: u64 = 1;
+const SEQ_MIN_ARGS: u64 = 2;
+// A `Bind` instruction's operands: the matched value, then the pattern words
+// (kind and two spans, then a constructor's name, positional flag, field
+// count, field name and payload pattern).
+const BIND_PATTERN_AT: u64 = 1;
+const PATTERN_NAME_AT: u64 = 3;
+const PATTERN_FIELD_COUNT_AT: u64 = 5;
+const PATTERN_PAYLOAD_AT: u64 = 7;
+const PAYLOAD_NAME_AT: u64 = 3;
+const NOT_A_VIEW: u32 = 0;
+// A `Read`'s pass operand, and the bytes that continue a place path.
+const READ_PASS_AT: u64 = 2;
+const PATH_FIELD_BYTE: u8 = 46;
+const PATH_INDEX_BYTE: u8 = 91;
+
+// The `Bind` instructions that bind an element view.
+pub struct ViewBinds {
+    // Instruction id -> row + 1 in `rows`, or `NOT_A_VIEW`.
+    by_inst: ChunkSeq[u32],
+    // Per view: the receiver's value, the index's value and the bound name + 1
+    // (a named binding only).
+    rows: ChunkSeq[u64],
+}
+
+impl ViewBinds {
+    pub fn is_view(in self, ii: u64) -> bool {
+        u32_at(in self.by_inst, ii) != NOT_A_VIEW
+    }
+
+    // The first word of `ii`'s row in `rows`.
+    pub fn row_start(in self, ii: u64) -> u64 {
+        wrapping_mul(wrapping_sub(w(u32_at(in self.by_inst, ii)), 1), VIEW_ROW_WORDS)
+    }
+
+    pub fn row_word(in self, at: u64) -> u64 {
+        self.rows.try_get(at).unwrap_or(0)
+    }
+}
+
+fn ends_with_some(in names: Names, sym: u32) -> bool {
+    let size = names.size(sym);
+    if size < SOME_SUFFIX_LEN {
+        return false;
+    }
+    let at = wrapping_sub(size, SOME_SUFFIX_LEN);
+    names.byte(sym, at) == SOME_BYTE_0
+        && names.byte(sym, add(at, 1)) == SOME_BYTE_1
+        && names.byte(sym, add(at, 2)) == SOME_BYTE_2
+        && names.byte(sym, add(at, 3)) == SOME_BYTE_3
+}
+
+// Whether `place` is `root` or a field or element path below it.
+fn rooted(in names: Names, place: u32, root: u32) -> bool {
+    if place == root {
+        return true;
+    }
+    let size = names.size(root);
+    if names.size(place) <= size {
+        return false;
+    }
+    for i in 0..size {
+        if names.byte(place, i) != names.byte(root, i) {
+            return false;
+        }
+    }
+    let next = names.byte(place, size);
+    next == PATH_FIELD_BYTE || next == PATH_INDEX_BYTE
+}
+
+// Whether function `fi` writes to `name` or passes it `inout`: a view that is
+// only read needs no alias of its element.
+fn written_through(in program: Program, in names: Names, fi: u64, name: u32) -> bool {
+    let f = program.function(fi);
+    for bi in f.b0..add(f.b0, f.bc) {
+        let b = program.block(bi);
+        for ii in b.i0..add(b.i0, b.ic) {
+            let inst = program.inst(ii);
+            if inst.op == Op::Write && rooted(in names, n32(program.op(inst.a)), name) {
+                return true;
+            }
+            if inst.op == Op::Read
+                && n32(program.op(inst.a)) == name
+                && program.op(add(inst.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The element-view binds of `p` (`Op::Bind { Some(x), value }` where `value`
+// is a `Seq TryGet`, as the encoder of `tests/common/run_words.rs` finds them).
+pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
+    let total = program.insts.len();
+    let mut by_inst = ChunkSeq::new[u32]();
+    by_inst.resize(total, NOT_A_VIEW);
+    let mut rows = ChunkSeq::new[u64]();
+    let mut count: u64 = 0;
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        // (value, instruction) of every `TryGet` view in the function.
+        let mut view_values = ChunkSeq::new[u64]();
+        let mut view_insts = ChunkSeq::new[u64]();
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = program.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = program.inst(ii);
+                if inst.op == Op::Seq && program.op(inc(inst.a)) >= SEQ_MIN_ARGS {
+                    let pool = program.pool_row(program.op(inst.a));
+                    let label = pool.label;
+                    if names.spells(label, in TRY_GET_LABEL.as_bytes()) {
+                        view_values.push(w(inst.dest));
+                        view_insts.push(ii);
+                    }
+                }
+            }
+        }
+        if view_values.len() == 0 {
+            continue;
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = program.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = program.inst(ii);
+                if inst.op != Op::Bind {
+                    continue;
+                }
+                let pat = add(inst.a, BIND_PATTERN_AT);
+                if program.op(pat) != widen_u64(Pat::Constructor)
+                    || program.op(add(pat, PATTERN_FIELD_COUNT_AT)) != 1
+                    || !ends_with_some(in names, n32(program.op(add(pat, PATTERN_NAME_AT))))
+                {
+                    continue;
+                }
+                let value = program.op(inst.a);
+                let mut def = MISSING_DECL;
+                for k in 0..view_values.len() {
+                    if view_values.try_get(k).unwrap_or(MISSING_DECL) == value {
+                        def = view_insts.try_get(k).unwrap_or(MISSING_DECL);
+                    }
+                }
+                if def == MISSING_DECL {
+                    continue;
+                }
+                let seq = program.inst(def);
+                let base = program.op(add(add(seq.a, SEQ_ARGS_AT), SEQ_ARG_VALUE_AT));
+                let index = program
+                    .op(add(add(add(seq.a, SEQ_ARGS_AT), ARG_WORDS), SEQ_ARG_VALUE_AT));
+                // Only a named binding that is written through needs the alias;
+                // any other `Some(..)` keeps its copy of the element.
+                let payload = add(pat, PATTERN_PAYLOAD_AT);
+                if program.op(payload) != widen_u64(Pat::Bind) {
+                    continue;
+                }
+                let name = n32(program.op(add(payload, PAYLOAD_NAME_AT)));
+                if !written_through(in program, in names, fi, name) {
+                    continue;
+                }
+                rows.push(base);
+                rows.push(index);
+                rows.push(inc(w(name)));
+                count = inc(count);
+                let _ = by_inst.try_set(ii, n32(count));
+            }
+        }
+    }
+    ViewBinds { by_inst: by_inst, rows: rows }
+}
+const VIEW_ROW_WORDS: u64 = 3;
 
 pub struct Sites {
     words: ChunkSeq[u64],
@@ -431,6 +616,7 @@ fn call_site(
 
 pub fn effect_sites(inout l: L) -> Sites {
     let mut s = empty_sites();
+    let views = view_binds(in l.program, in l.ctx.names);
     s.slots.resize(l.program.insts.len(), 0);
     let mut rows = ChunkSeq::new[u32]();
     rows.resize(l.ctx.names.len(), 0);
@@ -480,6 +666,14 @@ pub fn effect_sites(inout l: L) -> Sites {
                             ready = true;
                         }
                     }
+                } else if inst.op == Op::Bind && views.is_view(ii) {
+                    let row = views.row_start(ii);
+                    s.words.push(global);
+                    s.words.push(SITE_ELEMENT_BIND);
+                    for k in 0..VIEW_ROW_WORDS {
+                        s.words.push(views.row_word(add(row, k)));
+                    }
+                    ready = true;
                 } else if inst.op == Op::Try {
                     let ty = view.vtype(l.program.op(inst.a));
                     let mut args = ChunkSeq::new[u32]();
