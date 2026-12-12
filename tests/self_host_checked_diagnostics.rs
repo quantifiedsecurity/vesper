@@ -6350,6 +6350,20 @@ const LINEAR_FIELD_SOURCES: &[&str] = &[
 const MIN_LINEAR_FIELD_ANSWERED: usize = 5;
 
 #[test]
+fn projection_from_linear_temporaries_matches_rust() {
+    for source in [
+        "linear struct Ticket { value: u64 } fn read() -> u64 { Ticket { value: 42 }.value }",
+        "linear struct Ticket { value: u64 } gen fn items() -> u64 {
+            yield ({ yield 0; Ticket { value: 42 } }).value;
+        }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(rows.iter().any(|d| d.code == "E0306"), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
+
+#[test]
 fn linear_fields_and_extra_arguments_match_rust_or_decline() {
     let _quiet = quiet_panics();
     let mut tally = Tally::default();
