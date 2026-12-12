@@ -18,7 +18,7 @@ use @vesper/ast::{
     Ast, ArgNode, FnNode, ParamNode, EX_BLOCK, EX_CALL, EX_FIELD, EX_LITERAL, EX_NAME, EX_TUPLE,
     EX_UNARY, expr_at, list_at, list_len, none as ast_none, pat_at
 };
-use @vesper/ast::generator_types::{generator_copy_capture};
+use @vesper/ast::generator_types::{generator_copy_capture, generator_owned_capture};
 use @vesper/ast::lower::{lower_source, lower_source_with_limit};
 use @vesper/ast::generators::{
     GeneratorOracle, GeneratorShell, ORACLE_NAMED, ORACLE_TUPLE, PUSH_AST_MODE, drop_push_shells,
@@ -460,7 +460,15 @@ pub copy enum ConstructorRefusal {
     DroppedOwner
 }
 
-pub fn constructor_refusal(in ast: Ast) -> ConstructorRefusal {
+pub copy struct BorrowedCapture {
+    param: ParamNode,
+    site: u32
+}
+
+pub fn constructor_refusal(
+    in ast: Ast,
+    inout borrows: ChunkSeq[BorrowedCapture]
+) -> ConstructorRefusal {
     for i in 0..ast.fns.len() {
         let f = match ast.fns.get(idx_from_raw[FnNode](n32(i))) {
             Option::Some(f) => f,
@@ -478,9 +486,17 @@ pub fn constructor_refusal(in ast: Ast) -> ConstructorRefusal {
                 if generator_copy_capture(in ast, f.generics, param.ty) {
                     continue;
                 }
-                let captured = frame_captures(in ast, fields, param.name);
+                let mut site = ast_none();
+                let captured = frame_captures(in ast, fields, param.name, inout site);
                 if param.pass == TyPass::In && captured {
-                    return ConstructorRefusal::SharedBorrow;
+                    // An opaque expression conservatively counts as a read,
+                    // but only a resolved name proves an actual move.
+                    if site == ast_none()
+                        || !generator_owned_capture(in ast, f.generics, param.ty)
+                    {
+                        return ConstructorRefusal::SharedBorrow;
+                    }
+                    borrows.push(BorrowedCapture { param: param, site: site });
                 }
                 if param.pass != TyPass::In && !captured {
                     return ConstructorRefusal::DroppedOwner;
@@ -514,9 +530,9 @@ fn generator_frame_literal(in ast: Ast, body: u32) -> u32 {
 }
 
 // Whether a frame literal's `fields` (name, value pairs) store `name`.
-fn frame_captures(in ast: Ast, fields: u32, name: u32) -> bool {
+fn frame_captures(in ast: Ast, fields: u32, name: u32, inout site: u32) -> bool {
     for i in 0..list_len(in ast, fields) / FIELD_PAIR {
-        if reads_name(in ast, list_at(in ast, fields, i *% FIELD_PAIR +% 1), name) {
+        if reads_name(in ast, list_at(in ast, fields, i *% FIELD_PAIR +% 1), name, inout site) {
             return true;
         }
     }
@@ -526,32 +542,36 @@ fn frame_captures(in ast: Ast, fields: u32, name: u32) -> bool {
 // Whether the expression `e` reads `name` (Rust's `free_names` over the
 // shapes a frame literal's values take). Any other shape counts as a read,
 // so the chain declines rather than certifies.
-fn reads_name(in ast: Ast, e: u32, name: u32) -> bool {
+fn reads_name(in ast: Ast, e: u32, name: u32, inout site: u32) -> bool {
     if e == ast_none() {
         return false;
     }
     let node = expr_at(in ast, e);
     if node.kind == EX_NAME {
-        node.a == name
+        if node.a == name {
+            site = e;
+            return true;
+        }
+        false
     } else if node.kind == EX_LITERAL {
         false
     } else if node.kind == EX_UNARY {
-        reads_name(in ast, node.b, name)
+        reads_name(in ast, node.b, name, inout site)
     } else if node.kind == EX_FIELD {
-        reads_name(in ast, node.a, name)
+        reads_name(in ast, node.a, name, inout site)
     } else if node.kind == EX_TUPLE {
-        list_reads_name(in ast, node.a, name)
+        list_reads_name(in ast, node.a, name, inout site)
     } else if node.kind == AST_EX_STRUCT {
-        frame_captures(in ast, node.b, name)
+        frame_captures(in ast, node.b, name, inout site)
     } else if node.kind == EX_CALL {
-        if reads_name(in ast, node.a, name) {
+        if reads_name(in ast, node.a, name, inout site) {
             return true;
         }
         for i in 0..list_len(in ast, node.c) {
             if let Option::Some(argument) = ast.args
                 .get(idx_from_raw[ArgNode](list_at(in ast, node.c, i)))
             {
-                if reads_name(in ast, argument.expr, name) {
+                if reads_name(in ast, argument.expr, name, inout site) {
                     return true;
                 }
             }
@@ -562,9 +582,9 @@ fn reads_name(in ast: Ast, e: u32, name: u32) -> bool {
     }
 }
 
-fn list_reads_name(in ast: Ast, list: u32, name: u32) -> bool {
+fn list_reads_name(in ast: Ast, list: u32, name: u32, inout site: u32) -> bool {
     for i in 0..list_len(in ast, list) {
-        if reads_name(in ast, list_at(in ast, list, i), name) {
+        if reads_name(in ast, list_at(in ast, list, i), name, inout site) {
             return true;
         }
     }

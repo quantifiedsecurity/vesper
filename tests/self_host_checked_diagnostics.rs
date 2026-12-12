@@ -8982,7 +8982,7 @@ fn noncopy_sequence_reads_match_rust() {
 const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
     (
         "gen fn lengths(in items: ChunkSeq[u64]) -> u64 { yield items.len(); } fn main() -> u64 { 0 }",
-        false,
+        true,
     ),
     (
         "fn f() -> u64 { let mut q: ChunkSeq[Option[u64]] = ChunkSeq::new(); q.push(Option::None); for Option::Some(x) in q {} 0 } fn main() -> u64 { 0 }",

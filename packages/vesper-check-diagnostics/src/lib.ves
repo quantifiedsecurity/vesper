@@ -104,7 +104,7 @@ use @vesper/check-dyn::core::{D};
 use @vesper/check-dyn::fnobj::{relocate};
 use self::generators::{
     ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported,
-    ConstructorRefusal, constructor_refusal
+    BorrowedCapture, ConstructorRefusal, constructor_refusal
 };
 use self::callbacks::{put_type};
 use self::unknown_types::{
@@ -311,6 +311,8 @@ const REASON_RECEIVER: Str = "receiver-pass";
 // A generator constructor captures a shared borrow of a non-copy parameter
 // (Rust's E0320).
 const REASON_GENERATOR_BORROW: Str = "generator-borrow";
+const GENERATOR_BORROW_CODE: Str = "E0320";
+const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borrow of a non-copy parameter";
 // A generator constructor drops a non-copy owned parameter (Rust's E0302).
 const REASON_GENERATOR_DROP: Str = "generator-drop";
 const REASON_OPTION_TRY: Str = "option-try";
@@ -4498,7 +4500,8 @@ fn checked_typed(
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
-    match constructor_refusal(in a) {
+    let mut borrows = ChunkSeq::new[BorrowedCapture]();
+    match constructor_refusal(in a, inout borrows) {
         ConstructorRefusal::Accepted => (),
         ConstructorRefusal::SharedBorrow => return reason_text(in REASON_GENERATOR_BORROW),
         ConstructorRefusal::DroppedOwner => return reason_text(in REASON_GENERATOR_DROP),
@@ -4507,6 +4510,42 @@ fn checked_typed(
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
     let collect_end = d.rows.len();
+    // The omitted constructor checks its declaration before moving the
+    // capture into the frame. Keep the generated name's span for the move.
+    if borrows.len() > 1 {
+        return reason_text(in REASON_GENERATOR_BORROW);
+    }
+    if let Option::Some(capture) = borrows.try_get(0) {
+        let param = capture.param;
+        let site = expr_at(in a, capture.site);
+        let start = widen_u64(param.start);
+        let end = widen_u64(param.end);
+        let row = new_diag(
+            inout d,
+            in GENERATOR_BORROW_CODE.as_bytes(),
+            in GENERATOR_BORROW_MESSAGE.as_bytes(),
+            start,
+            end
+        );
+        d.rows.push(row);
+        let name = name_text(in a, param.name);
+        let sym = ck.ctx.names.intern(in name.as_bytes());
+        report_param(
+            inout d,
+            in ck,
+            FailUnwind {
+                kind: FINDING_BORROWED_MOVE,
+                effect: NONE32,
+                start: widen_u64(site.start),
+                end: widen_u64(site.end),
+                name: sym,
+                binding_start: start,
+                binding_end: end,
+                use_start: 0,
+                use_end: 0
+            }
+        );
+    }
     if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
