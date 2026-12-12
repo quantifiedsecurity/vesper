@@ -2280,7 +2280,12 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32, items: 
     st.loop_exited = false;
     if pat != NONE32 {
         // The items of an owned stream may be linear.
-        bind_pattern(inout ck, inout st, pat, NONE32, items, true);
+        let item = if items {
+            stream_element(in ck, ck.ex(ex.x).start)
+        } else {
+            NONE32
+        };
+        bind_pattern(inout ck, inout st, pat, item, items, true);
     }
     walk(inout ck, inout st, body, true);
     // An unused linear loop body value must be consumed (E0302).
@@ -2326,12 +2331,18 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32, items: 
 // Whether the iterable starting at `start` is an owned stream core typing
 // recorded.
 pub fn streams_iter(in ck: Ck, start: u64) -> bool {
+    stream_element(in ck, start) != NONE32
+}
+
+fn stream_element(in ck: Ck, start: u64) -> u32 {
     for i in 0..ck.stream_iters.len() {
-        if ck.stream_iters.try_get(i).unwrap_or(NONE64) == start {
-            return true;
+        if let Option::Some(iter) = ck.stream_iters.try_get(i) {
+            if iter.start == start {
+                return iter.item;
+            }
         }
     }
-    false
+    NONE32
 }
 
 // Whether the iterable starting at `start` is a linear stream core typing
@@ -2345,11 +2356,12 @@ fn failed_stream(in ck: Ck, start: u64) -> bool {
     false
 }
 
-// Whether the body of the `for` `lp` contains a `break` or `return`.
-fn leaves_early(in ck: Ck, lp: Ex) -> bool {
+// Core typing checks break against the innermost loop frame. A return
+// can still leave every enclosing linear stream unexhausted.
+fn leaves_early(in ck: Ck, lp: Ex, unknown: bool) -> bool {
     for i in 0..ck.exs.len() {
         let inner = ck.ex(wrapping_u32(i));
-        if (inner.kind == E_BREAK || inner.kind == E_RETURN)
+        if ((unknown && inner.kind == E_BREAK) || inner.kind == E_RETURN)
             && inner.start >= lp.start
             && inner.end <= lp.end
         {
@@ -2876,11 +2888,11 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         let stream = streams_iter(in ck, iter.start);
         let literal = array_literal_iter(inout ck, ex.x);
         let text = static_text_iter(in ck, ex.x);
-        // A linear stream without an exhaustion witness (E0302 from core
-        // typing): the loop reads it without consuming it.
+        // Rejected iteration leaves a named stream live. A call result
+        // has no enclosing binding and is still evaluated by value.
         if failed_stream(in ck, iter.start) {
-            walk(inout ck, inout st, ex.x, false);
-            loop_body(inout ck, inout st, ex, ex.z, ex.y, false);
+            walk(inout ck, inout st, ex.x, stream && iter.kind == E_CALL);
+            loop_body(inout ck, inout st, ex, ex.z, ex.y, stream);
             return;
         }
         if !range
@@ -2893,12 +2905,12 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             st.ok = false;
             return;
         }
-        if stream
-            && lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO
-            && leaves_early(in ck, ex)
-        {
-            st.ok = false;
-            return;
+        if stream {
+            let linear = lin_of(inout ck, st.scope, ex_type(in ck, ex.x));
+            if linear != LIN_NO && leaves_early(in ck, ex, linear == LIN_UNKNOWN) {
+                st.ok = false;
+                return;
+            }
         }
         if !text {
             walk(inout ck, inout st, ex.x, range || stream || literal);

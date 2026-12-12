@@ -543,11 +543,24 @@ copy struct BoundBytesView {
     name: u32
 }
 
-// A loop frame (`ControlFrame::Loop`): whether `break` takes a value, the
+pub copy struct StreamIteration {
+    pub start: u64,
+    pub item: u32
+}
+
+enum LoopForm: _ {
+    ValueLoop = 0,
+    RangeLoop = 1,
+    SequenceLoop = 2,
+    StreamLoop = 3,
+    LinearStreamLoop = 4
+}
+
+// A loop frame (`ControlFrame::Loop`): which exits are permitted, the
 // expected type, the join of the break values (NONE32 for `Never`), how
 // many exits it has, and where its break values start in `loop_values`.
 pub copy struct LoopF {
-    value: bool,
+    form: u64,
     expected: u32,
     result: u32,
     exits: u64,
@@ -762,8 +775,8 @@ pub struct Ck {
     // checked and moves to the round's `markers` once it is checked.
     pub markers: ChunkSeq[u64],
     fn_markers: ChunkSeq[u64],
-    // The start of the iterable of each `for` over an owned stream.
-    pub stream_iters: ChunkSeq[u64],
+    // Preserve item types even for wildcard patterns that bind no name.
+    pub stream_iters: ChunkSeq[StreamIteration],
     // The start of each owned linear stream iterable without an exhaustion
     // witness (E0302): the loop does not consume it.
     pub stream_failed: ChunkSeq[u64],
@@ -947,7 +960,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         box_coercions: ChunkSeq::new[u64](),
         markers: ChunkSeq::new[u64](),
         fn_markers: ChunkSeq::new[u64](),
-        stream_iters: ChunkSeq::new[u64](),
+        stream_iters: ChunkSeq::new[StreamIteration](),
         stream_failed: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
@@ -2134,7 +2147,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     } else if ex.kind == E_ARRAY_WRITE {
         array_write(inout ck, ex)
     } else if ex.kind == E_LOOP {
-        let ty = loop_body(inout ck, ex.x, expected, true, NONE32, hole);
+        let ty = loop_body(inout ck, ex.x, expected, LoopForm::ValueLoop, NONE32, hole, NONE64);
         ty
     } else if ex.kind == E_HANDLE {
         handle_expr(inout ck, ex, expected)
@@ -5928,12 +5941,21 @@ fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
 // `Checker::loop_body`: the body checked in a loop frame, with the `for`
 // pattern (`pat`, or NONE32) bound to `element`. A `loop` is the join of
 // its break values, or `Never` without a `break`; a `for` loop is `()`.
-fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, element: u32) -> u32 {
+fn loop_body(
+    inout ck: Ck,
+    body: u32,
+    expected: u32,
+    form: u64,
+    pat: u32,
+    element: u32,
+    iter_start: u64
+) -> u32 {
+    let value = form == LoopForm::ValueLoop;
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let mark = ck.env.len();
     ck.loops.push(LoopF {
-        value: value,
+        form: form,
         expected: expected,
         result: NONE32,
         exits: 0,
@@ -5950,7 +5972,7 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
     let frame = match ck.loops.pop() {
         Option::Some(f) => f,
         Option::None =>
-            LoopF { value: value, expected: expected, result: NONE32, exits: 0, values_mark: 0 },
+            LoopF { form: form, expected: expected, result: NONE32, exits: 0, values_mark: 0 },
     };
     if ck.skip {
         return hole;
@@ -5975,6 +5997,11 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
         }
     }
     ck.loop_values.truncate(frame.values_mark);
+    // A rejected break invalidates the consuming iteration plan. The
+    // ownership walk still checks the enclosing binding at scope exit.
+    if form == LoopForm::LinearStreamLoop && frame.exits != 0 {
+        ck.stream_failed.push(iter_start);
+    }
     if !value {
         // A `for` loop also ends when its range is exhausted.
         return ck.ctx.types.unit;
@@ -6497,19 +6524,18 @@ fn stream_item(inout ck: Ck, loop_start: u64, iter: Ex, e: u32) -> u32 {
 }
 
 // A `for` over an owned stream: the loop variable binds each item.
-// An iterable that is a call is typed first: only a call whose result
-// converts with `into_stream` is followed (item NONE32 before typing).
+// Type an iterable call first. Its result may already be a stream, in
+// which case the direct next method takes precedence over into_stream.
 fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     let start = ck.ex(ex.x).start;
     let actual = expr(inout ck, ex.x);
     let mut item = known_item;
     if known_item == NONE32 && !ck.skip {
-        let converted = stream_conversion(inout ck, actual, ex.start);
-        item = if next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT) == NONE32 {
-            next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT)
-        } else {
-            NONE32
-        };
+        item = next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT);
+        if item == NONE32 {
+            let converted = stream_conversion(inout ck, actual, ex.start);
+            item = next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT);
+        }
         if item == NONE32 {
             ck.skip = true;
         }
@@ -6552,8 +6578,13 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     if ck.skip {
         return ck.ctx.types.infer;
     }
-    ck.stream_iters.push(start);
-    for_body(inout ck, ex, item)
+    ck.stream_iters.push(StreamIteration { start: start, item: item });
+    let form = if mode(inout ck, actual) == TyMode::Linear {
+        LoopForm::LinearStreamLoop
+    } else {
+        LoopForm::StreamLoop
+    };
+    for_body_text(inout ck, ex, item, form)
 }
 
 // The bounds of a range join to the loop variable's kind.
@@ -6624,17 +6655,17 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     extra_row(inout ck, iter.start, iter.start, element);
     let bool_ty = named(inout ck, known.bool_);
     extra_row(inout ck, iter.end, iter.end, bool_ty);
-    for_body_text(inout ck, ex, element, true)
+    for_body_text(inout ck, ex, element, LoopForm::RangeLoop)
 }
 
 // A `for` over a sequence, array, view or text binds its pattern through the
 // rewritten `let`, so a refutable pattern is the `let` row (`for_sequences`).
 fn for_body(inout ck: Ck, ex: Ex, element: u32) -> u32 {
-    for_body_text(inout ck, ex, element, false)
+    for_body_text(inout ck, ex, element, LoopForm::SequenceLoop)
 }
 
-// `range` names the range form, whose own check words the E0210 row.
-fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
+// Only sequence iteration is rewritten as a let before pattern checking.
+fn for_body_text(inout ck: Ck, ex: Ex, element: u32, form: u64) -> u32 {
     let pat_extra = ck.patx(ex.y);
     if !irrefutable(
         inout ck.ctx.types,
@@ -6644,7 +6675,7 @@ fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
         ex.y,
         element
     ) {
-        if range {
+        if form != LoopForm::SequenceLoop {
             error(
                 inout ck,
                 "E0210 'for' pattern must be irrefutable",
@@ -6661,7 +6692,8 @@ fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
         }
     }
     let unit = ck.ctx.types.unit;
-    loop_body(inout ck, ex.z, unit, false, ex.y, element)
+    let iter_start = ck.ex(ex.x).start;
+    loop_body(inout ck, ex.z, unit, form, ex.y, element, iter_start)
 }
 
 // `Checker::break_expr` in the innermost loop frame.
@@ -6679,7 +6711,7 @@ fn loop_frame(in ck: Ck, index: u64) -> LoopF {
         Option::Some(f) => f,
         Option::None =>
             LoopF {
-                value: false,
+                form: LoopForm::SequenceLoop,
                 expected: ck.ctx.types.infer,
                 result: NONE32,
                 exits: 0,
@@ -6722,8 +6754,16 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     let index = wrapping_sub(depth, 1);
     let outer = loop_frame(in ck, index);
+    if outer.form == LoopForm::LinearStreamLoop {
+        error(
+            inout ck,
+            "E0302 'break' would leave an owned linear generator unexhausted. Use 'for ... in inout' to keep ownership.",
+            ex.start,
+            ex.end
+        );
+    }
     let actual = if ex.y != 0 {
-        if !outer.value {
+        if outer.form != LoopForm::ValueLoop {
             let value_ex = ck.ex(ex.x);
             error(
                 inout ck,
@@ -6749,7 +6789,7 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     // The value may itself break out of this loop: read the frame again.
     let mut frame = loop_frame(in ck, index);
     frame.exits = inc(frame.exits);
-    frame.result = if !frame.value {
+    frame.result = if frame.form != LoopForm::ValueLoop {
         ck.ctx.types.unit
     } else if frame.result == NONE32 {
         actual

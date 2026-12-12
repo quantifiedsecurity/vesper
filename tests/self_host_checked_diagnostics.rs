@@ -6547,6 +6547,22 @@ const STREAM_FOR_SOURCES: &[(&str, bool)] = &[
 ];
 
 #[test]
+fn owned_generator_loop_diagnostics_match_rust() {
+    for source in [
+        "linear struct Ticket {} gen fn tickets() -> Ticket { yield Ticket {}; } fn main() { for _ in tickets() {} }",
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; } fn main() { for _ in tickets() {} }",
+        "linear gen fn items() -> u64 { yield 1; } fn main() { for _ in items() { break; } }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+    let nested = "linear gen fn items() -> u64 { yield 1; } fn main() { for _ in items() { for _ in 0..1 { break; } } }";
+    assert!(rust(nested).expect(nested).is_empty());
+    assert_eq!(vesper(nested), Answer::Declined(CERTIFIED.into()));
+}
+
+#[test]
 fn stream_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
     let mut tally = Tally {
