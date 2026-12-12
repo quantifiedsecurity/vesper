@@ -88,6 +88,23 @@ test {
 "#,
         "wide.ves:11:5: PASS test_widen (ok) [evaluator]\nwide.ves:16:5: PASS test_ident (ok) [evaluator]\ntests: 2 passed, 0 failed (0 file error(s))\n",
     ),
+    // #6934: the annotated local retains its unsigned kind at run time.
+    (
+        "tuple_local.ves",
+        r#"fn pair() -> (u64, u64) {
+    let a: u64 = 21;
+    (a, 3)
+}
+test {
+    @test
+    fn returned_pair() -> bool {
+        let p: (u64, u64) = (21, 3);
+        pair() == (21, 3) && pair() == (21u64, 3u64) && pair() == p && pair() != (20, 3)
+    }
+}
+"#,
+        "tuple_local.ves:6:5: PASS returned_pair (ok) [evaluator]\ntests: 1 passed, 0 failed (0 file error(s))\n",
+    ),
     // A tuple literal beside a typed tuple takes its element types: the
     // shipped compiler compared `(u8, u8)` with `(i64, i64)` and said false.
     (

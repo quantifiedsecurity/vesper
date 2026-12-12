@@ -49,6 +49,7 @@ use @vesper/check-collect::{
     word32
 };
 use @vesper/check-collect::boxes::{needs_atomics};
+use @vesper/check-collect::codes::{I_FN};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-core-typing::regions::{row_label};
@@ -68,7 +69,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-pact::{
     MonoDiags, ST_ERR, ST_OK, declaration_diagnostics, mono_code_text, resolve_trait_call,
-    session_is_ok, session_open
+    session_is_ok, session_open, EnvArg, signature_failure
 };
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
@@ -128,7 +129,8 @@ use self::ownership::{
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
     INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
-    mono_text_of, pact_mono_text, pact_pass1_ast, pact_pass1_text, plan_from_comments, stage_text
+    mono_text_of, pact_mono_text, pact_pass1_ast, pact_pass1_text, plan_from_comments, stage_text,
+    fn_at, has_projection_type
 };
 use self::pact_mono::{
     STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_reported, mono_plan_traced
@@ -138,7 +140,7 @@ use self::struct_update::{WHY_NONE, struct_update_module, why_text};
 use self::scopes::{SHAPE_ARGS, stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
-use self::trait_scope::{model_scopes_at, trait_scope};
+use self::trait_scope::{model_scopes_at, trait_scope, push_env_arg};
 use self::unknown_types::{slice_placement_sound, unknown_names};
 
 const NONE32: u32 = 4294967295;
@@ -4002,6 +4004,81 @@ fn silent_stream_answers(
     grown
 }
 
+// A failed pass-one rewrite can still leave Pact enough information to
+// diagnose the original signatures or calls. Never certify a clean module
+// through this path: its bodies have not been elaborated.
+fn pact_failures(in source: Str, in a: Ast, inout d: Diags) -> bool {
+    if a.m_uses.len() != 0 || a.type_aliases.len() != 0 {
+        return false;
+    }
+    if has_projection_type(in a) {
+        let words = match pact_session_input_words_of(in a) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let bytes = stream_bytes(in words, 0);
+        let mut session = session_open(in bytes.as_slice());
+        if !session_is_ok(in session) {
+            return false;
+        }
+        let mut errors = ChunkSeq::new[u8]();
+        for id in a.m_items.as_slice() {
+            let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+            if item.kind != I_FN {
+                continue;
+            }
+            let f = fn_at(in a, item.node);
+            let mut name = ChunkSeq::new[u8]();
+            name.extend(in name_text(in a, f.name).as_bytes());
+            let env = trait_scope(in a, in name);
+            for i in 0..list_len(in a, f.params) {
+                let param = match a.params
+                    .get(idx_from_raw[ParamNode](list_at(in a, f.params, i)))
+                {
+                    Option::Some(p) => p,
+                    Option::None => return false,
+                };
+                let mut nodes = ChunkSeq::new[EnvArg]();
+                if !push_env_arg(in a, param.ty, inout nodes) {
+                    return false;
+                }
+                let rows = signature_failure(
+                    inout session,
+                    in env,
+                    in nodes,
+                    w(param.start),
+                    w(param.end)
+                );
+                errors.extend(in rows.as_slice());
+            }
+            let mut nodes = ChunkSeq::new[EnvArg]();
+            if !push_env_arg(in a, f.result, inout nodes) {
+                return false;
+            }
+            let rows = signature_failure(inout session, in env, in nodes, w(f.start), w(f.end));
+            errors.extend(in rows.as_slice());
+        }
+        if errors.len() != 0 {
+            return push_pact_lines(in errors.as_slice(), inout d);
+        }
+    }
+    if a.traits.len() == 0 {
+        return false;
+    }
+    let words = plain_conformance_input_words_of(in source, in a);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return false;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let mut answers = ChunkSeq::new[u64]();
+    let mut texts = ChunkSeq::new[u8]();
+    let (ck, _) = typed_run(in bytes, in answers, in texts);
+    if !answer_queries(in ck, in a, inout answers, inout texts) {
+        return false;
+    }
+    push_pact_lines(in texts.as_slice(), inout d)
+}
+
 // The outcome of a module's first typing run.
 enum FirstRun {
     // The checker's state and the input's type count.
@@ -4036,6 +4113,9 @@ fn typed_first(
                 return FirstRun::Finished(ChunkSeq::new[u8]());
             }
             Option::None => (),
+        }
+        if !plain && pact_failures(in source, in a, inout d) {
+            return FirstRun::Finished(ChunkSeq::new[u8]());
         }
         return FirstRun::Finished(reason_text(in REASON_FRONTEND));
     }

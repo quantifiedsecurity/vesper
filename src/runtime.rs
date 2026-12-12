@@ -3728,6 +3728,14 @@ fn equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Wide { .. }, Value::Wide { .. }) => wide_kind(a) == wide_kind(b),
         (Value::Int(a), Value::Int(b)) => a == b,
+        // Aggregate elements can retain an untyped literal. Compare it in
+        // its partner's kind, just as scalar equality does.
+        (Value::Int(n), other) | (other, Value::Int(n)) => {
+            if wide_kind(other).is_some() {
+                return matches!(wide_binary("==", a, b), Ok(Value::Bool(true)));
+            }
+            value_kind(other).is_some_and(|(kind, x)| kind.wrap(i128::from(*n)) == x)
+        }
         (Value::UInt(a, ab), Value::UInt(b, bb)) => a == b && ab == bb,
         (Value::SInt(a, ab), Value::SInt(b, bb)) => a == b && ab == bb,
         (Value::Float(a), Value::Float(b)) => a == b,

@@ -5,7 +5,7 @@
 // for checked documents itself; the results over a rejected document are
 // this module's errors, and anything else it declines.
 use @vesper/lsp::{NO_TOKEN, decoded};
-use @vesper/lsp::commands::{bounded_u64, get, kind_is};
+use @vesper/lsp::commands::{bounded_u64, get, kind_is, method_is, token};
 use @vesper/lsp-features::{workspace_symbol_query_ok};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
@@ -15,6 +15,118 @@ use self::unavailable::{semantic_unavailable};
 // `unsigned`'s bound: a position's line and character are `u32`.
 const U32_MAX: u64 = 4294967295;
 const WORD_BYTES: u64 = 8;
+
+const MAX_ITEM_NAME_BYTES: u64 = 256;
+const QUERY_FIELDS: u64 = 4;
+const EFFECT_FIELDS: u64 = 2;
+const NAMED_PARTS: u64 = 2;
+const EMPTY_SEARCH: Str = "{\"documents\":[],\"proof_status\":\"unverified\",\"scope\":\"open checked buffers\"}";
+
+fn member_count(in doc: Doc, at: u64) -> u64 {
+    let end = token(in doc, at).next;
+    let mut i = wrapping_add(at, 1);
+    let mut count: u64 = 0;
+    loop {
+        if i >= end {
+            return count;
+        }
+        i = token(in doc, wrapping_add(i, 1)).next;
+        count = wrapping_add(count, 1);
+    }
+}
+
+fn empty_array(in doc: Doc, at: u64) -> bool {
+    kind_is(in doc, at, Kind::Array) && token(in doc, at).next == wrapping_add(at, 1)
+}
+
+// A bounded subset of vesper_doc::Query. Check every key and value before
+// looking at documents. Unknown shapes must decline the entire session.
+fn pure_signature(in doc: Doc, in body: Slice[u8], query: u64) -> bool {
+    if member_count(in doc, query) != QUERY_FIELDS
+        || !empty_array(in doc, get(in doc, in body, query, in "parameters"))
+    {
+        return false;
+    }
+    let mode_at = get(in doc, in body, query, in "result_max_mode");
+    if !kind_is(in doc, mode_at, Kind::String) {
+        return false;
+    }
+    let mut mode = ChunkSeq::new[u8]();
+    decoded(in doc, in body, mode_at, inout mode);
+    if !method_is(in mode.as_slice(), in "Copy")
+        && !method_is(in mode.as_slice(), in "Affine")
+        && !method_is(in mode.as_slice(), in "Linear")
+    {
+        return false;
+    }
+    let ceiling = get(in doc, in body, query, in "effect_ceiling");
+    if !kind_is(in doc, ceiling, Kind::Object)
+        || member_count(in doc, ceiling) != EFFECT_FIELDS
+        || !empty_array(in doc, get(in doc, in body, ceiling, in "instances"))
+        || !kind_is(in doc, get(in doc, in body, ceiling, in "tail"), Kind::Null)
+    {
+        return false;
+    }
+    let ty = get(in doc, in body, query, in "result");
+    if !kind_is(in doc, ty, Kind::Object) || member_count(in doc, ty) != 1 {
+        return false;
+    }
+    let named = get(in doc, in body, ty, in "Named");
+    if !kind_is(in doc, named, Kind::Array) {
+        return false;
+    }
+    let name_at = wrapping_add(named, 1);
+    let args = wrapping_add(named, NAMED_PARTS);
+    if token(in doc, named).next != wrapping_add(args, 1)
+        || !kind_is(in doc, name_at, Kind::String)
+        || !empty_array(in doc, args)
+    {
+        return false;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    decoded(in doc, in body, name_at, inout name);
+    name.len() <= MAX_ITEM_NAME_BYTES
+}
+
+pub fn signature_answer(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let query = get(in doc, in body, params, in "query");
+    if query == NO_TOKEN {
+        return invalid_params(inout result, in "missing query".as_bytes());
+    }
+    if !kind_is(in doc, query, Kind::Object) {
+        return invalid_params(inout result, in "query must be an object".as_bytes());
+    }
+    if member_count(in doc, query) == 0 {
+        return invalid_params(inout result, in "missing field `parameters`".as_bytes());
+    }
+    if !pure_signature(in doc, in body, query) {
+        return Answer::AnsDeclined;
+    }
+    let at = get(in doc, in body, params, in "uri");
+    if at == NO_TOKEN {
+        if docs.try_read_u64_le(0).unwrap_or(0) == 0 {
+            result.extend(in EMPTY_SEARCH.as_bytes());
+            return Answer::AnsResult;
+        }
+        return open_error(in docs, inout result);
+    }
+    if !kind_is(in doc, at, Kind::String) {
+        return invalid_params(inout result, in "uri must be a string".as_bytes());
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    decoded(in doc, in body, at, inout uri);
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    snapshot_error(in uri.as_slice(), in docs, found, inout result)
+}
 
 // `position(field(params, "position"))`: whether the position is malformed,
 // with the error Rust refuses with written to `result`.
@@ -128,6 +240,10 @@ pub fn workspace_error(
     if !workspace_symbol_query_ok(in query.as_slice()) {
         return invalid_params(inout result, in "workspace symbol query is too long".as_bytes());
     }
+    open_error(in docs, inout result)
+}
+
+fn open_error(in docs: Slice[u8], inout result: ChunkSeq[u8]) -> u64 {
     let count = docs.try_read_u64_le(0).unwrap_or(0);
     let mut at = WORD_BYTES;
     for _ in 0..count {

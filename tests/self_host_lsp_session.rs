@@ -1221,6 +1221,32 @@ fn navigation_errors_match_rust() {
     ] {
         sweep.compare(json!({}), 0, &docs, "workspace/symbol", params);
     }
+    let query = json!({"parameters": [], "result": {"Named": ["u64", []]},
+        "result_max_mode": "Copy", "effect_ceiling": {"instances": [], "tail": null}});
+    let before = sweep.results;
+    sweep.compare(
+        json!({}),
+        0,
+        &[],
+        "vesper/signatureSearch",
+        json!({"query":query}),
+    );
+    assert_eq!(sweep.results, before + 1);
+    for params in [
+        json!({}),
+        json!({"query":null}),
+        json!({"query":{}, "uri":false}),
+        json!({"query":query, "uri":false}),
+        json!({"query":query, "uri":"file:///unknown.ves"}),
+        json!({"query":query, "uri":"file:///a.ves"}),
+        json!({"query":query}),
+        json!({"query":[], "uri":false}),
+        json!({"query":"main"}),
+    ] {
+        let before = sweep.errors;
+        sweep.compare(json!({}), 0, &docs, "vesper/signatureSearch", params);
+        assert_eq!(sweep.errors, before + 1);
+    }
     sweep.report("navigation errors");
     assert!(
         sweep.errors >= MIN_NAVIGATION_ERRORS,

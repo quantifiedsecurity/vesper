@@ -4020,6 +4020,18 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         return;
     }
     // A constructor pattern.
+    if boxed_object(in ck, ty) != NONE32 {
+        fail(
+            inout ck,
+            "E0631 cannot unpack the boxed object $t: its value's type is known only to its vtable; call its methods or lend it to a `dyn` parameter",
+            w(ty),
+            0,
+            0,
+            extra.start,
+            extra.end
+        );
+        return;
+    }
     let ctor = ctor_of(in ck, extra.qualifier, pat.name);
     if ctor == NONE64 {
         fail(
@@ -7609,7 +7621,7 @@ fn is_path_name(in ck: Ck, name: u32) -> bool {
 
 // Whether the special call `ex` is the fip prelude's `Box::new` or
 // `Box::new_in_caller` (`special_call` marks those only when it is active).
-fn is_box_new(in ck: Ck, ex: Ex) -> bool {
+pub fn is_box_new(in ck: Ck, ex: Ex) -> bool {
     let callee = ck.ex(ex.x);
     ex.y != 0
         && (is_qualified(in ck, callee.x, BOX_NEW)
@@ -7694,9 +7706,25 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if boxing_object {
         let concrete = default_type(inout ck.ctx.types, actual);
         if is_object(in ck, concrete) || is_dyn_generic(inout ck, concrete) {
-            error(inout ck, "E0631", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0631 cannot box a `dyn` value as $t: box the concrete value",
+                w(inner_expected),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         } else if mode(inout ck, concrete) > TyMode::Affine {
-            error(inout ck, "E0205", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0205 cannot box the linear type $t as $t: a trait object may be dropped, so its type must be at most affine",
+                w(concrete),
+                w(inner_expected),
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         } else {
             ck.fn_box_coercions.push(ex.start);
             ck.fn_box_coercions.push(ex.end);
@@ -7852,6 +7880,12 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
     } else {
         inherent
     };
+    if inherent == NONE32 && method_index != NONE32 {
+        let object = boxed_object(in ck, receiver_ty);
+        let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
+        let stub = ck.fsig(method_index);
+        return apply_specialized(inout ck, stub, ex, callee.x, expected, trait_ty);
+    }
     let method_index = if method_index == NONE32 {
         trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end, true, false)
     } else {
@@ -8078,10 +8112,7 @@ fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
         || is_dyn_generic(inout ck, param.ty)
 }
 
-// `trait_call` on a boxed trait object (§7.3) of a trait without
-// arguments: its vtable stub `vtable$<Trait>$<method>` (`dyn_trait::
-// stub_name`), or NONE32. A trait with arguments (whose stub
-// `specialize_boxed_stub` instantiates) is not ported.
+// A boxed trait object's vtable stub. Its trait arguments are bound at the call.
 fn boxed_stub(inout ck: Ck, receiver_ty: u32, method: u32) -> u32 {
     let object = boxed_object(in ck, receiver_ty);
     if object == NONE32 {
@@ -8089,7 +8120,7 @@ fn boxed_stub(inout ck: Ck, receiver_ty: u32, method: u32) -> u32 {
     }
     let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
     let trait_node = ck.ctx.types.node(trait_ty);
-    if trait_node.kind != TyKind::Named || trait_node.n != 0 {
+    if trait_node.kind != TyKind::Named {
         return NONE32;
     }
     let mut stub = ChunkSeq::new[u8]();
@@ -8115,12 +8146,35 @@ pub fn fn_generics(in ck: Ck, sig: FnSig) -> ChunkSeq[u32] {
 // `Checker::apply` for an effect-free function; `receiver` is the method
 // receiver's expression, or NONE32.
 fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 {
+    apply_specialized(inout ck, sig, ex, receiver, expected, NONE32)
+}
+
+fn apply_specialized(
+    inout ck: Ck,
+    sig: FnSig,
+    ex: Ex,
+    receiver: u32,
+    expected: u32,
+    trait_ty: u32
+) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let generics = fn_generics(in ck, sig);
     let mut vars = vars_new();
     if expected != hole {
         infer(inout ck.ctx.types, known, sig.result, expected, in generics, inout vars);
+    }
+    if trait_ty != NONE32 {
+        // The vtable stub's first generic is Self. The rest are fixed by
+        // the object, even when the surrounding context expects another type.
+        let tr = ck.ctx.types.node(trait_ty);
+        if generics.len() != inc(w(tr.n)) {
+            ck.skip = true;
+            return hole;
+        }
+        for i in 0..w(tr.n) {
+            vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
+        }
     }
     let types = explicit_types(in ck, ex);
     let result_ty = apply_args(inout ck, sig, ex, receiver, in types, inout vars);
@@ -8581,16 +8635,21 @@ fn apply_args_loaned(
         }
         if param.pass == P_INOUT && place == NONE32 && arg_ex.kind == E_INDEX {
             if !boxed_element_place(inout ck, arg.expr, param) {
-                // Another element lent in place: not ported.
-                ck.skip = true;
-                return hole;
+                // A boxed element may lend its object but cannot be replaced.
+                let base_ty = peek_type(inout ck, arg_ex.x);
+                if ck.skip
+                    || !is_seq_or_slice(in ck, base_ty)
+                    || boxed_object(in ck, seq_elem(in ck, base_ty)) == NONE32
+                {
+                    ck.skip = true;
+                    return hole;
+                }
+            } else {
+                place = 0;
+                let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let root = place_of(in ck, arg_ex.x, inout base_path);
+                mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
             }
-            // `boxed_element_place`: the element of a place is lent in
-            // place (`Place::element`), borrowing the sequence `inout`.
-            place = 0;
-            let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let root = place_of(in ck, arg_ex.x, inout base_path);
-            mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
         }
         if param.pass == P_INOUT && place == NONE32 {
             error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);

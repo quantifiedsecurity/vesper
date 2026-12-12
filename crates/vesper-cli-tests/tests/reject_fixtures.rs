@@ -25,19 +25,20 @@ const FIXTURE_ROOT: &str = "tests/reject";
 
 /// Every family and the number of fixtures it holds. A lost file fails
 /// the count, as `converted.json` does for tests/vesper.
-const FAMILIES: [(&str, usize); 11] = [
+const FAMILIES: &[(&str, usize)] = &[
     ("bounded_generics", 18),
     ("dyn_box", 12),
     ("dyn_effects", 3),
     ("dyn_fn", 13),
     ("dyn_trait", 24),
-    ("for_sequences", 46),
     ("source_models", 4),
     ("source_traits", 31),
     ("vector", 37),
     ("vector_f32", 10),
     ("vector_slice_io", 6),
 ];
+
+const SEQUENCE_FAMILIES: &[(&str, usize)] = &[("for_sequences", 46)];
 
 fn fixtures(family: &str) -> Vec<PathBuf> {
     let dir = support::repo_root().join(FIXTURE_ROOT).join(family);
@@ -125,10 +126,19 @@ fn sequence_parser_codes_round_trip() {
 }
 
 #[test]
-#[ignore = "#6946: Stage 2 `check` misses whole-program rejections that Rust reports"]
-fn every_rejected_program_reports_its_code() {
+fn whole_program_rejections_report_their_codes() {
+    check_families(FAMILIES);
+}
+
+#[test]
+#[ignore = "Stage 2 still declines or misreports 34 for_sequences rejections"]
+fn sequence_rejections_report_their_codes() {
+    check_families(SEQUENCE_FAMILIES);
+}
+
+fn check_families(families: &[(&str, usize)]) {
     let mut failures = vec![];
-    for (family, count) in FAMILIES {
+    for &(family, count) in families {
         let files = fixtures(family);
         assert_eq!(files.len(), count, "{family}: fixtures lost or added");
         for path in files {
