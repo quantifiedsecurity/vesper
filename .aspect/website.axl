@@ -1,0 +1,170 @@
+"""Publish the documentation, browser compiler and Typst reference as static files."""
+
+load("./lib/process.axl", "capture", "check", "root_path")
+
+_DOMAIN = "https://vesper-lang.org/"
+_HOME = "index.html"
+_REFERENCE = "docs/reference.html"
+_STAGE2 = "target/vesper-tour-stage2.wasm"
+_ASSETS = ["site.css", "site.js", "theme.js", "tour-worker.js", "tour-wasm.js", "vesper.webp", "favicon.svg", "vesper-specification.pdf", "robots.txt", "CNAME"]
+_EXAMPLES = ["transaction.ves", "checked_math.ves", "projections.ves"]
+_CURRENT = ' aria-current="page"'
+_TOP_LEVEL = ["examples.html", "playground.html"]
+
+def _between(text, left, right):
+    _, start, remaining = text.partition(left)
+    value, end, _ = remaining.partition(right)
+    if not start or not end:
+        fail("Missing %s or %s in website source" % (left, right))
+    return value
+
+def _plain(html):
+    return " ".join("".join([s.partition(">")[2] for s in ("<p>" + html).split("<")]).split()).replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
+
+def _navigation(template):
+    sidebar = _between(template, '<nav id="topics"', '</nav>').partition('</div>')[2]
+    return {link.partition('"')[0]: _between(link, ">", "</a>") for link in sidebar.split('<a href="')[1:]}
+
+def _pager(nav, page):
+    order = nav.keys() if page in nav else _TOP_LEVEL
+    if page not in order:
+        return ""
+    current = order.index(page)
+    links = []
+    for offset, rel, icon in [(-1, "prev", "left"), (1, "next", "right")]:
+        if current + offset >= 0 and current + offset < len(order):
+            url = order[current + offset]
+            title = nav.get(url) or url.removesuffix(".html").capitalize()
+            links.append('<a rel="%s" data-icon="%s" href="%s">%s</a>' % (rel, icon, url, title))
+    return "".join(links)
+
+def _page(template, nav, page, article, extra_style = ""):
+    before, _, rest = template.partition("<article>")
+    after = rest.partition("</article>")[2]
+    title = _between(article, "<h1>", "</h1>")
+    description = _plain(_between(article, '<p class="lead">', '</p>')).replace('"', "&quot;")
+    if page != _HOME:
+        before = before.replace("<title>Vesper documentation</title>", "<title>%s · Vesper</title>" % title)
+        old_description = _between(before, 'name="description" content="', '"')
+        before = before.replace(old_description, description).replace(_DOMAIN, _DOMAIN + page)
+        before = before.replace(_CURRENT, "")
+        active = page if page in _TOP_LEVEL else _HOME
+        before = before.replace('<a href="%s">' % active, '<a href="%s"%s>' % (active, _CURRENT), 1)
+        topic = "specification.html" if page == _REFERENCE else page
+        link = '<a href="%s" data-icon=' % topic
+        before = before.replace(link, '<a href="%s"%s data-icon=' % (topic, _CURRENT))
+        after = after.replace("website/index.html", "website/pages/" + page)
+
+    if page == _REFERENCE:
+        # Only the template's local resources need a parent-directory prefix.
+        for attr in ['href="', 'src="']:
+            before = before.replace(attr, attr + "../").replace(attr + "../https:", attr + "https:").replace(attr + "../#", attr + "#")
+        before = before.replace("</head>", extra_style + "</head>")
+        after = after.replace("edit/main/website/pages/" + page, "blob/main/docs/manuscript/content.typ").replace("Edit this page", "View source")
+        return before + '<article class="spec">' + article + "</article>" + after
+
+    pager = '<nav class="pager" aria-label="Page navigation">'
+    after = after.replace(pager, pager + _pager(nav, page))
+    return before + "<article>" + article + "</article>" + after
+
+def _topics(page, article):
+    sections = article.split('<h2 id="')
+    title = _between(article, "<h1>", "</h1>")
+    entries = [{"title": title, "section": "Vesper documentation", "text": _plain(sections[0]), "url": page}]
+    for section in sections[1:]:
+        anchor, _, content = section.partition('">')
+        heading, _, body = content.partition("</h2>")
+        entries.append({"title": _plain(heading), "section": title, "text": _plain(body), "url": page + "#" + anchor})
+    return entries
+
+def _reference(ctx, root, topics):
+    typst = ctx.std.env.var("TYPST_BIN") or "typst"
+    html = capture(ctx, typst, ["compile", "--format", "html", "--features", "html", "--ignore-system-fonts", "--root", ".", "docs/manuscript/web.typ", "-"], root)
+    body = _between(html, "<body>", "</body>")
+    # Typst reuses local glyph IDs in separate SVG frames. Namespace each frame.
+    frames = body.split("<svg")
+    for i in range(1, len(frames)):
+        frame, _, tail = frames[i].partition("</svg>")
+        for marker in ['id="', 'href="#', 'url(#']:
+            frame = frame.replace(marker, marker + "frame-%d-" % i)
+        frames[i] = frame + "</svg>" + tail
+    body = "<svg".join(frames)
+    chapters = body.split('<h3 id="')[1:]
+    for chapter in chapters:
+        anchor, _, content = chapter.partition('">')
+        title = _plain(content.partition("</h3>")[0])
+        topics.append({"title": title, "section": "Specification", "url": _REFERENCE + "#" + anchor, "text": ""})
+        for section in content.split('<h4 id="')[1:]:
+            section_id, _, heading = section.partition('">')
+            topics.append({"title": _plain(heading.partition("</h4>")[0]), "section": title, "url": _REFERENCE + "#" + section_id, "text": ""})
+    intro = """<h1>Vesper language and platform specification</h1>
+<p class="lead">This draft covers the language and libraries, including proposed features. See the <a href="../specification.html">reading guide</a> or <a href="../vesper-specification.pdf">download the PDF</a>.</p>"""
+    return intro + body, "<style>" + _between(html, "<style>", "</style>") + "</style>"
+
+def _redirects(fs, site, out):
+    for line in fs.read_to_string(site + "/redirects.txt").splitlines():
+        old, new = line.split()
+        target = "../" + new if "/" in old else new
+        fs.write(out + "/" + old, """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Vesper documentation</title>
+<link rel="canonical" href="%s"><meta http-equiv="refresh" content="0;url=%s"></head>
+<body><a href="%s">Continue to the Vesper documentation</a></body></html>""" % (_DOMAIN + new, target, target))
+
+def _build(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    site = root + "/website"
+    fs = ctx.std.fs
+    wasm = ctx.std.env.var("VESPER_TOUR_WASM")
+    wasm = root_path(site, wasm) if wasm else root + "/" + _STAGE2
+    if not fs.exists(wasm):
+        fail("Missing browser compiler. Run npm run build:wasm in website/ first.")
+    template = fs.read_to_string(site + "/" + _HOME)
+    nav = _navigation(template)
+    topics = []
+    reference, style = _reference(ctx, root, topics)
+
+    out = site + "/dist"
+    if fs.exists(out):
+        fs.remove_dir_all(out)
+    for directory in ["fonts", "examples", "tour", "docs"]:
+        fs.create_dir_all(out + "/" + directory)
+    for file in _ASSETS:
+        fs.copy(site + "/" + file, out + "/" + file)
+    for font in fs.read_dir(site + "/fonts"):
+        path = "/fonts/" + font.path.rsplit("/", 1)[-1]
+        fs.copy(site + path, out + path)
+    for name in _EXAMPLES:
+        fs.copy(root + "/examples/" + name, out + "/examples/" + name)
+    fs.copy(wasm, out + "/vesper-tour.wasm")
+    fs.write(out + "/.nojekyll", "")
+    pages = nav.keys() + _TOP_LEVEL
+    guides = []
+    for page in pages:
+        article = _between(template, "<article>", "</article>") if page == _HOME else fs.read_to_string(site + "/pages/" + page)
+        fs.write(out + "/" + page, _page(template, nav, page, article))
+        guides.extend(_topics(page, article))
+    fs.write(out + "/" + _REFERENCE, _page(template, nav, _REFERENCE, reference, style))
+    fs.write(out + "/search.json", json.encode(guides + topics))
+    _redirects(fs, site, out)
+    urls = ["  <url><loc>%s%s</loc></url>" % (_DOMAIN, page.removesuffix(_HOME)) for page in pages + [_REFERENCE, "vesper-specification.pdf"]]
+    fs.write(out + "/sitemap.xml", '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + "\n".join(urls) + "\n</urlset>\n")
+    ctx.std.io.stdout.write("Built %d pages and %d search entries in website/dist\n" % (len(pages) + 1, len(guides) + len(topics)))
+    return 0
+
+build = task(
+    kind = "build",
+    group = ["website"],
+    summary = "Build the public documentation and specification",
+    implementation = _build,
+)
+
+def _check(ctx: TaskContext) -> int:
+    check(ctx, "node", ["--test"], ctx.std.env.aspect_root_dir() + "/website")
+    return 0
+
+check_website = task(
+    kind = "check",
+    group = ["website"],
+    summary = "Run the documentation and WebAssembly tests with the Node test runner",
+    implementation = _check,
+)
