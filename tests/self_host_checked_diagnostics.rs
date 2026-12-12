@@ -5721,6 +5721,16 @@ fn suspended_integer_widths_match_rust() {
 }
 
 #[test]
+fn residual_generator_effects_match_rust() {
+    let source = include_str!(
+        "reject/for_sequences/generator_polls_the_residual_effect_via_callback_and_bounded_helper.ves"
+    );
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0403"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn linear_generator_sources_match_rust_or_decline() {
     let _quiet = quiet_panics();
     let mut tally = Tally {
