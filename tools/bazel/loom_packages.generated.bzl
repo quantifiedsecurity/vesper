@@ -103,6 +103,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-ir-opt",
     "packages/vesper-ir-opt-policy",
     "packages/vesper-json-doc",
+    "packages/vesper-layout-runner",
     "packages/vesper-lean-extract",
     "packages/vesper-library-ir",
     "packages/vesper-lint-engine",

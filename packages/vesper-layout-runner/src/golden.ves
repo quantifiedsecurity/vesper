@@ -1,0 +1,78 @@
+// The Rust parent checks run and observed padding before folding epochs.
+use @vesper/bench::layout_plan;
+use self::report::{Metric, Status, child_sample};
+const REPORT: Str = "{\"status\":\"measured\",\"layout\":{\"run\":0,\"observed_env_padding_bytes\":2507},\"pairs\":[{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":3,\"baseline_total_cycles\":\"2\",\"candidate_total_cycles\":\"10\",\"baseline_total_instructions\":\"9\",\"candidate_total_instructions\":\"7\"},{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":3,\"baseline_total_cycles\":\"4\",\"candidate_total_cycles\":\"1\",\"baseline_total_instructions\":\"2\",\"candidate_total_instructions\":\"5\"}]}";
+
+fn measured(metric: Metric, base: u64, next: u64) -> bool {
+    let mut msg = ChunkSeq::new[u8]();
+    match child_sample(in REPORT.as_bytes(), layout_plan(7, 0), metric, inout msg) {
+        Status::Measured(p) =>
+            p.baseline == base && p.candidate == next && p.operations == 6 && msg.len() == 0,
+        _ => false,
+    }
+}
+
+fn error_report(in json: Str, in expected: Str) -> bool {
+    let mut msg = ChunkSeq::new[u8]();
+    match child_sample(in json.as_bytes(), layout_plan(7, 0), Metric::Time, inout msg) {
+        Status::ErrorReport => msg.as_slice().eq(in expected.as_bytes()),
+        _ => false,
+    }
+}
+
+test {
+    fn test_metric_totals() -> bool {
+        measured(Metric::Time, 10, 24)
+            && measured(Metric::Cycles, 6, 11)
+            && measured(Metric::Instructions, 11, 12)
+    }
+
+    fn test_bad_plan() -> bool {
+        let mut msg = ChunkSeq::new[u8]();
+        match child_sample(in REPORT.as_bytes(), layout_plan(8, 0), Metric::Time, inout msg) {
+            Status::InvalidLayoutReport =>
+                msg.as_slice().eq(in "layout run 0: report does not match its plan".as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn test_missing_pair_evidence() -> bool {
+        error_report(
+            in "{\"status\":\"measured\",\"layout\":{\"run\":0,\"observed_env_padding_bytes\":2507},\"pairs\":[]}",
+            in "layout run report has no pairs"
+        )
+            && error_report(
+                in "{\"status\":\"measured\",\"layout\":{\"run\":0,\"observed_env_padding_bytes\":2507},\"pairs\":[{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":12,\"operations_per_arm\":3}]}",
+                in "layout run pair lacks candidate_total_ns"
+            )
+            && error_report(
+                in "{\"status\":\"measured\",\"layout\":{\"run\":0,\"observed_env_padding_bytes\":2507},\"pairs\":[{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":\"3\"}]}",
+                in "layout run pair lacks operations"
+            )
+    }
+
+    fn test_checked_totals() -> bool {
+        error_report(
+            in "{\"status\":\"measured\",\"layout\":{\"run\":0,\"observed_env_padding_bytes\":2507},\"pairs\":[{\"baseline_total_ns\":\"18446744073709551615\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":3},{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":3}]}",
+            in "layout baseline total overflow"
+        )
+            && error_report(
+                in "{\"status\":\"measured\",\"layout\":{\"run\":0,\"observed_env_padding_bytes\":2507},\"pairs\":[{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":18446744073709551615},{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":3}]}",
+                in "layout operation overflow"
+            )
+            && error_report(
+                in "{\"status\":\"measured\",\"layout\":{\"run\":0,\"observed_env_padding_bytes\":2507},\"pairs\":[{\"baseline_total_ns\":\"5\",\"candidate_total_ns\":\"12\",\"operations_per_arm\":0}]}",
+                in "NonPositiveEvidence"
+            )
+    }
+
+    fn test_inconclusive_child() -> bool {
+        let mut msg = ChunkSeq::new[u8]();
+        let reply = "{\"status\":\"inconclusive\",\"error\":\"PMU unavailable\"}";
+        match child_sample(in reply.as_bytes(), layout_plan(7, 0), Metric::Cycles, inout msg) {
+            Status::RunInconclusive =>
+                msg.as_slice().eq(in "layout run did not measure: PMU unavailable".as_bytes()),
+            _ => false,
+        }
+    }
+}

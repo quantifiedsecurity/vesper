@@ -1,0 +1,198 @@
+// One child supplies all measured epochs of one layout. The parent
+// compares totals, never an average of the child's rounded ratios.
+use @vesper/bench::{LayoutPlan, PortError, Sample, paired_sample_new};
+use @vesper/json-doc::json::{
+    Doc, field, kind, STRING, item, items, failed, parse, put_error, root, put_str_of, u64_value
+};
+use @vesper/tool-kit::{parse_decimal, push_decimal};
+
+pub copy enum Metric {
+    Time,
+    Cycles,
+    Instructions
+}
+
+pub copy enum Status {
+    Measured(Sample),
+    RunInconclusive,
+    ErrorReport,
+    InvalidLayoutReport
+}
+
+const STATUS: Str = "status";
+const MEASURED: Str = "measured";
+const INCONCLUSIVE: Str = "inconclusive";
+const ERROR: Str = "error";
+const LAYOUT: Str = "layout";
+const RUN: Str = "run";
+const ENV_BYTES: Str = "observed_env_padding_bytes";
+const PAIRS: Str = "pairs";
+const OPERATIONS: Str = "operations_per_arm";
+const BASE_TIME: Str = "baseline_total_ns";
+const NEXT_TIME: Str = "candidate_total_ns";
+const BASE_CYCLES: Str = "baseline_total_cycles";
+const NEXT_CYCLES: Str = "candidate_total_cycles";
+const BASE_INSNS: Str = "baseline_total_instructions";
+const NEXT_INSNS: Str = "candidate_total_instructions";
+const NO_DATA: Str = "layout run did not measure: ";
+const UNKNOWN: Str = "unknown status";
+const BAD_PLAN: Str = "report does not match its plan";
+const NO_PAIRS: Str = "layout run report has no pairs";
+const MISSING_TOTAL: Str = "layout run pair lacks ";
+const NO_OPS: Str = "layout run pair lacks operations";
+const BASE_OVERFLOW: Str = "layout baseline total overflow";
+const NEXT_OVERFLOW: Str = "layout candidate total overflow";
+const COUNT_OVERFLOW: Str = "layout operation overflow";
+const NON_POSITIVE: Str = "NonPositiveEvidence";
+
+pub fn prefix(inout msg: ChunkSeq[u8], run: u32) {
+    msg.extend(in "layout run ".as_bytes());
+    push_decimal(inout msg, widen_u64(run));
+    msg.extend(in ": ".as_bytes());
+}
+
+fn text(in doc: Doc, i: u64, inout dst: ChunkSeq[u8]) -> bool {
+    if kind(in doc, i) != STRING {
+        return false;
+    }
+    put_str_of(inout dst, in doc, i);
+    true
+}
+
+fn number(in doc: Doc, node: u64, in key: Str, inout n: u64) -> bool {
+    match u64_value(in doc, field(in doc, node, in key)) {
+        Option::Some(v) => {
+            n = v;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn total(
+    in doc: Doc,
+    pair: u64,
+    in key: Str,
+    in overflow: Str,
+    inout sum: u64,
+    inout msg: ChunkSeq[u8]
+) -> bool {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut value: u64 = 0;
+    if !text(in doc, field(in doc, pair, in key), inout digits)
+        || !parse_decimal(in digits.as_slice(), inout value)
+    {
+        msg.extend(in MISSING_TOTAL.as_bytes());
+        msg.extend(in key.as_bytes());
+        return false;
+    }
+    let next = wrapping_add(sum, value);
+    if next < sum {
+        msg.extend(in overflow.as_bytes());
+        return false;
+    }
+    sum = next;
+    true
+}
+
+fn valid_plan(in doc: Doc, plan: LayoutPlan) -> bool {
+    let layout = field(in doc, root(in doc), in LAYOUT);
+    let mut run: u64 = 0;
+    let mut padding: u64 = 0;
+    number(in doc, layout, in RUN, inout run)
+        && run == widen_u64(plan.run)
+        && number(in doc, layout, in ENV_BYTES, inout padding)
+        && padding == widen_u64(plan.env_padding_bytes)
+}
+
+pub fn child_sample(
+    in input: Slice[u8],
+    plan: LayoutPlan,
+    metric: Metric,
+    inout msg: ChunkSeq[u8]
+) -> Status {
+    let doc = parse(in input);
+    if failed(in doc) {
+        prefix(inout msg, plan.run);
+        put_error(inout msg, in doc, in input);
+        return Status::InvalidLayoutReport;
+    }
+    let mut status = ChunkSeq::new[u8]();
+    text(in doc, field(in doc, root(in doc), in STATUS), inout status);
+    if !status.as_slice().eq(in MEASURED.as_bytes()) {
+        msg.extend(in NO_DATA.as_bytes());
+        if !text(in doc, field(in doc, root(in doc), in ERROR), inout msg) {
+            msg.extend(in UNKNOWN.as_bytes());
+        }
+        return if status.as_slice().eq(in INCONCLUSIVE.as_bytes()) {
+            Status::RunInconclusive
+        } else {
+            Status::ErrorReport
+        };
+    }
+    if !valid_plan(in doc, plan) {
+        prefix(inout msg, plan.run);
+        msg.extend(in BAD_PLAN.as_bytes());
+        return Status::InvalidLayoutReport;
+    }
+    let pairs = field(in doc, root(in doc), in PAIRS);
+    if items(in doc, pairs) == 0 {
+        msg.extend(in NO_PAIRS.as_bytes());
+        return Status::ErrorReport;
+    }
+    let mut baseline: u64 = 0;
+    let mut candidate: u64 = 0;
+    let mut operations: u64 = 0;
+    for index in 0..items(in doc, pairs) {
+        let i = item(in doc, pairs, index);
+        let ok = match metric {
+            Metric::Time =>
+                total(in doc, i, in BASE_TIME, in BASE_OVERFLOW, inout baseline, inout msg)
+                    && total(in doc, i, in NEXT_TIME, in NEXT_OVERFLOW, inout candidate, inout msg),
+            Metric::Cycles =>
+                total(in doc, i, in BASE_CYCLES, in BASE_OVERFLOW, inout baseline, inout msg)
+                    && total(
+                        in doc,
+                        i,
+                        in NEXT_CYCLES,
+                        in NEXT_OVERFLOW,
+                        inout candidate,
+                        inout msg
+                    ),
+            Metric::Instructions =>
+                total(in doc, i, in BASE_INSNS, in BASE_OVERFLOW, inout baseline, inout msg)
+                    && total(
+                        in doc,
+                        i,
+                        in NEXT_INSNS,
+                        in NEXT_OVERFLOW,
+                        inout candidate,
+                        inout msg
+                    ),
+        };
+        if !ok {
+            return Status::ErrorReport;
+        }
+        let mut count: u64 = 0;
+        if !number(in doc, i, in OPERATIONS, inout count) {
+            msg.extend(in NO_OPS.as_bytes());
+            return Status::ErrorReport;
+        }
+        let next = wrapping_add(operations, count);
+        if next < operations {
+            msg.extend(in COUNT_OVERFLOW.as_bytes());
+            return Status::ErrorReport;
+        }
+        operations = next;
+    }
+    let sample = handle Fail[PortError] in {
+        Status::Measured(paired_sample_new(baseline, candidate, operations))
+    } with {
+        return value => value,
+        raise(_e, _k) => Status::ErrorReport,
+    };
+    if let Status::ErrorReport = sample {
+        msg.extend(in NON_POSITIVE.as_bytes());
+    }
+    sample
+}

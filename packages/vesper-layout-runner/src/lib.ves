@@ -1,0 +1,223 @@
+// Parent side of --randomize-layout. Each run needs a fresh address
+// space. The caller supplies the executable and only the measurement
+// arguments (no parent switches), as in vesper-tools/src/bench.rs.
+use @vesper/bench::{
+    AnalysisOut, Decision, LayoutPlan, PortError, Sample, SurvivalOut, analyze_pairs, layout_plan,
+    layout_survival
+};
+use @vesper/tool-kit::{
+    EXIT_FAILED, EXIT_OK, Arguments, argument, argument_count, byte_at, push_decimal, utf8_error
+};
+use @vesper-std/bytes::ascii::{CARRIAGE_RETURN, COLON, LOWER_X, NEWLINE, OPEN_BRACE};
+use @vesper-std/fs::{IoError, error_text};
+use @vesper-std/process::{Output, arg, arg_bytes, command_path, env_bytes, output};
+use self::report::{Metric, Status, child_sample, prefix};
+
+const MIN_RUNS: u32 = 6;
+const MAX_RUNS: u32 = 32;
+const BAD_COUNT: Str = "--randomize-layout requires 6..32 layouts";
+const PAD_VAR: Str = "VESPER_BENCH_LAYOUT_PAD";
+const NON_TEXT: Str = "non-UTF-8 report";
+const NO_JSON: Str = "no JSON report";
+
+pub copy enum Outcome {
+    Complete(SurvivalOut, AnalysisOut),
+    InconclusiveChild,
+    FailedChild,
+    InvalidRun,
+    AnalysisFailure(PortError)
+}
+
+pub struct Batch {
+    pub outcome: Outcome,
+    pub samples: ChunkSeq[Sample],
+    pub reports: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64],
+    pub message: ChunkSeq[u8]
+}
+
+// A survival verdict describes the comparison. Only an explicit
+// confidence threshold turns a completed measurement into a failing gate.
+pub fn exit_status(in batch: Batch) -> u64 {
+    match batch.outcome {
+        Outcome::Complete(_, _) => if batch.message.len() == 0 {
+            EXIT_OK
+        } else {
+            EXIT_FAILED
+        },
+        _ => EXIT_FAILED,
+    }
+}
+
+fn invoke(
+    in exe: Slice[u8],
+    in forwarded: Arguments,
+    plan: LayoutPlan
+) -> Result[Output, IoError] eff [Ffi[StdProcess]] {
+    let mut cmd = command_path(in exe);
+    for i in 0..argument_count(in forwarded) {
+        let word = argument(in forwarded, i);
+        arg_bytes(inout cmd, in word.as_slice());
+    }
+    arg(inout cmd, in "--json");
+    arg(inout cmd, in "--layout-run");
+    let mut key = ChunkSeq::new[u8]();
+    push_decimal(inout key, plan.seed);
+    key.push(COLON);
+    push_decimal(inout key, widen_u64(plan.run));
+    arg_bytes(inout cmd, in key.as_slice());
+    let mut pad = ChunkSeq::new[u8]();
+    pad.resize(widen_u64(plan.env_padding_bytes), LOWER_X);
+    env_bytes(inout cmd, in PAD_VAR, in pad.as_slice());
+    handle Fail[IoError] in {
+        let ok: Result[Output, IoError] = Result::Ok(output(sink cmd));
+        ok
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let bad: Result[Output, IoError] = Result::Err(e);
+            bad
+        },
+    }
+}
+
+// Like str::lines().rev().find(...), permit logging before or after the
+// report. Validate *all* stdout and do not skip a malformed final report.
+fn last_report(
+    in data: Slice[u8],
+    run: u32,
+    inout dst: ChunkSeq[u8],
+    inout msg: ChunkSeq[u8]
+) -> bool {
+    let mut error = ChunkSeq::new[u8]();
+    if utf8_error(in data, inout error) {
+        prefix(inout msg, run);
+        msg.extend(in NON_TEXT.as_bytes());
+        return false;
+    }
+    let mut end = data.len();
+    while end > 0 {
+        let mut start = end;
+        while start > 0 && byte_at(in data, wrapping_sub(start, 1)) != NEWLINE {
+            start = wrapping_sub(start, 1);
+        }
+        if start < end && byte_at(in data, start) == OPEN_BRACE {
+            if end < data.len() && byte_at(in data, wrapping_sub(end, 1)) == CARRIAGE_RETURN {
+                end = wrapping_sub(end, 1);
+            }
+            dst.extend(in data[start..end]);
+            return true;
+        }
+        if start == 0 {
+            break;
+        }
+        end = wrapping_sub(start, 1);
+    }
+    prefix(inout msg, run);
+    msg.extend(in NO_JSON.as_bytes());
+    false
+}
+
+fn analyze(in samples: Slice[Sample], threshold: i64) -> Outcome {
+    handle Fail[PortError] in {
+        let survival = layout_survival(in samples);
+        let analysis = analyze_pairs(in samples, threshold);
+        Outcome::Complete(survival, analysis)
+    } with {
+        return v => v,
+        raise(e, _k) => Outcome::AnalysisFailure(e),
+    }
+}
+
+// Keep the child's original JSON for source metadata and inconclusive
+// evidence. A nonzero exit can carry a valid inconclusive PMU report.
+pub fn randomize_layouts(
+    in exe: Slice[u8],
+    in forwarded: Arguments,
+    seed: u64,
+    runs: u32,
+    metric: Metric,
+    threshold: Option[i64]
+) -> Batch eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut batch = Batch {
+        outcome: Outcome::InvalidRun,
+        samples: ChunkSeq::new[Sample](),
+        reports: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        message: ChunkSeq::new[u8]()
+    };
+    if runs < MIN_RUNS || runs > MAX_RUNS {
+        batch.message.extend(in BAD_COUNT.as_bytes());
+        return batch;
+    }
+    let mut run: u32 = 0;
+    while run < runs {
+        let plan = layout_plan(seed, run);
+        let child = match invoke(in exe, in forwarded, plan) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                prefix(inout batch.message, run);
+                let description = error_text(e);
+                batch.message.extend(in description.as_slice());
+                return batch;
+            },
+        };
+        let start = batch.reports.len();
+        if !last_report(in child.stdout.as_slice(), run, inout batch.reports, inout batch.message) {
+            return batch;
+        }
+        let end = batch.reports.len();
+        batch.ends.push(end);
+        match child_sample(in batch.reports[start..end], plan, metric, inout batch.message) {
+            Status::Measured(s) => batch.samples.push(s),
+            Status::InvalidLayoutReport => return batch,
+            Status::RunInconclusive => {
+                batch.outcome = Outcome::InconclusiveChild;
+                return batch;
+            },
+            Status::ErrorReport => {
+                batch.outcome = Outcome::FailedChild;
+                return batch;
+            },
+        };
+        run = wrapping_add(run, 1);
+    }
+    let limit = match threshold {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    batch.outcome = analyze(in batch.samples.as_slice(), limit);
+    if let Option::Some(_) = threshold {
+        if let Outcome::Complete(_, a) = batch.outcome {
+            match a.decision {
+                Decision::Pass => {},
+                Decision::Regression =>
+                    batch
+                        .message
+                        .extend(in "benchmark confidence gate detected a regression".as_bytes()),
+                Decision::Inconclusive =>
+                    batch.message.extend(in "benchmark confidence gate is inconclusive".as_bytes()),
+            };
+        }
+    }
+    batch
+}
+
+test {
+    fn test_final_json_line() -> bool {
+        let mut dst = ChunkSeq::new[u8]();
+        let mut msg = ChunkSeq::new[u8]();
+        last_report(in "{}\nnoise\n{1}\r\n  {}\n".as_bytes(), 0, inout dst, inout msg)
+            && dst.as_slice().eq(in "{1}".as_bytes())
+            && msg.len() == 0
+    }
+    fn test_invalid_log_bytes() -> bool {
+        let mut dst = ChunkSeq::new[u8]();
+        let mut msg = ChunkSeq::new[u8]();
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(255);
+        bytes.extend(in "\n{}".as_bytes());
+        !last_report(in bytes.as_slice(), 1, inout dst, inout msg)
+            && msg.as_slice().eq(in "layout run 1: non-UTF-8 report".as_bytes())
+    }
+}
