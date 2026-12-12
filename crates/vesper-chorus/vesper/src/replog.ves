@@ -232,6 +232,27 @@ pub fn replog_new(
     rp
 }
 
+// A live replica owns only its own slot. Rebuild it from the synced Raft
+// log and the prefix already applied to the durable state machine. All
+// election and replication progress is volatile and starts empty.
+pub fn replog_recover_node(
+    n: u64,
+    node: u64,
+    term: u64,
+    vote: u64,
+    applied: u64,
+    in log: Slice[RaftEntry]
+) -> ReplogCore {
+    let mut rp = replog_new(0, n, MAX_BATCH, 0, 0);
+    setw(inout rp.nd_term, node, term);
+    setw(inout rp.nd_voted_for, node, vote);
+    setw(inout rp.nd_commit, node, applied);
+    for entry in log {
+        node_log_push(inout rp, node, entry);
+    }
+    rp
+}
+
 pub fn replog_partition(inout rp: ReplogCore, on: bool) {
     let n = rp.n;
     let pp = rp.partition_per_mille;
@@ -341,13 +362,17 @@ pub fn replog_begin_lead(inout rp: ReplogCore, l: u64) {
     }
 }
 
-pub fn replog_propose_round(inout rp: ReplogCore, now_ns: u64, l: u64) {
+pub fn replog_propose(inout rp: ReplogCore, l: u64, cmd: u64) {
     let term = sw(in rp.nd_term, l);
+    node_log_push(inout rp, l, RaftEntry { term: term, cmd: cmd });
+    rp.proposals = inc(rp.proposals);
+}
+
+pub fn replog_propose_round(inout rp: ReplogCore, now_ns: u64, l: u64) {
     for _ in 0..rp.proposals_per_round {
         let cmd = inc(rp.next_cmd);
         rp.next_cmd = cmd;
-        node_log_push(inout rp, l, RaftEntry { term: term, cmd: cmd });
-        rp.proposals = inc(rp.proposals);
+        replog_propose(inout rp, l, cmd);
     }
     checker_core_logs_changed_arena(
         inout rp.checker,

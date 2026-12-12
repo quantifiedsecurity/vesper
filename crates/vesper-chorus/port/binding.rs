@@ -2972,6 +2972,8 @@ unsafe extern "C" {
     fn vesper_chorus_p2_raft_step_network(result: *mut u64, rc: *mut u64, now: i64) -> i64;
     fn vesper_chorus_p2_raft_step_node(result: *mut u64, rc: *mut u64, i: i64, now: i64) -> i64;
     fn vesper_chorus_p2_raft_validate_cfg(cfg: *mut u64) -> i64;
+    fn vesper_chorus_p2_replica_propose(rp: *mut u64, node: i64, value: i64) -> i64;
+    fn vesper_chorus_p2_replica_recover(result: *mut u64, nodes: i64, node: i64, term: i64, vote: i64, applied: i64, log: *mut u64) -> i64;
     fn vesper_chorus_p2_replog_begin_lead(rp: *mut u64, l: i64) -> i64;
     fn vesper_chorus_p2_replog_check_follower(rp: *mut u64, now_ns: i64, f: i64, changed: i64, committed: i64) -> i64;
     fn vesper_chorus_p2_replog_converged(rp: *mut u64, l: i64) -> i64;
@@ -3580,6 +3582,25 @@ pub fn p2_raft_validate_cfg(cfg: &repr::vesper__chorus__raft__RaftCfg) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chorus_p2_raft_validate_cfg((cfg as *const repr::vesper__chorus__raft__RaftCfg).cast_mut().cast::<u64>()) };
     raw as u64
+}
+
+/// Calls `p2_replica_propose` of the Vesper library `chorus` (`vesper_chorus_p2_replica_propose`).
+pub fn p2_replica_propose(rp: &mut vesper__chorus__replog__ReplogCore, node: u64, value: u64) -> () {
+    // SAFETY: `vesper_chorus_p2_replica_propose` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chorus_p2_replica_propose(rp.words.as_mut_ptr(), node as i64, value as i64) };
+    { let _ = raw; }
+}
+
+/// Calls `p2_replica_recover` of the Vesper library `chorus` (`vesper_chorus_p2_replica_recover`).
+pub fn p2_replica_recover(nodes: u64, node: u64, term: u64, vote: u64, applied: u64, log: &[repr::vesper__chorus__wire__RaftEntry]) -> vesper__chorus__replog__ReplogCore {
+    let mut result = [0u64; 39];
+    // SAFETY: `vesper_chorus_p2_replica_recover` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_mirror_slice(log, |view_log| unsafe { vesper_chorus_p2_replica_recover(result.as_mut_ptr(), nodes as i64, node as i64, term as i64, vote as i64, applied as i64, view_log) });
+    unsafe { vesper__chorus__replog__ReplogCore::from_words(&result[0..]) }
 }
 
 /// Calls `p2_replog_begin_lead` of the Vesper library `chorus` (`vesper_chorus_p2_replog_begin_lead`).

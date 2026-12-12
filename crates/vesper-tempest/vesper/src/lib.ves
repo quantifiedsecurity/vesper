@@ -1,0 +1,150 @@
+// @export abi 3
+use @vesper-test/tempest::elle::{check, ElleVerdict, MicroOp, Transaction};
+use @vesper-test/tempest::history::{encode, EventPhase, HistoryEvent, ERR_CRASH_UNCERTAIN};
+use @vesper-test/tempest::nemesis::{
+    link_allowed, schedule, CrashChoice, Fault, FaultChoice, GrudgeTopology, NemesisPackage
+};
+
+// One repeatable fault epoch, followed by recovery and a quiescence deadline.
+const FAULT_INTERVAL_NS: u64 = 5000000;
+const QUIESCE_NS: u64 = 20000000;
+const STROBE_NS: i64 = 250000;
+
+fn topology_links(nodes: u32, topology: GrudgeTopology, inout links: ChunkSeq[bool]) {
+    for src in 0..widen_u64(nodes) {
+        for dst in 0..widen_u64(nodes) {
+            links.push(link_allowed(topology, nodes, wrapping_u32(src), wrapping_u32(dst)));
+        }
+    }
+}
+
+pub fn majority_ring(nodes: u32, inout links: ChunkSeq[bool]) {
+    topology_links(nodes, GrudgeTopology::MajoritiesRing, inout links);
+}
+
+pub copy struct Plan {
+    start: u64,
+    heal: u64,
+    quiesced: u64,
+    offset: i64,
+    victim: u32,
+    torn: u32,
+}
+
+pub fn plan(nodes: u32, victim: u32, tear: u32, inout links: ChunkSeq[bool]) -> Plan {
+    let config = NemesisPackage {
+        topology: GrudgeTopology::IsolateOne(victim),
+        interval_ns: FAULT_INTERVAL_NS,
+        max_clock_strobe_ns: wrapping_u64(STROBE_NS),
+        max_torn_wal_bytes: tear,
+        heal_quiesce_ns: QUIESCE_NS,
+    };
+    let mut choices = ChunkSeq::new[FaultChoice]();
+    choices.push(FaultChoice {
+        node: victim,
+        clock_offset_ns: STROBE_NS,
+        crash: CrashChoice { persisted_records: 0, torn_bytes: tear },
+    });
+    let mut result = Plan { start: 0, heal: 0, quiesced: 0, offset: 0, victim: 0, torn: 0 };
+    match schedule(in config, nodes, FAULT_INTERVAL_NS, in choices.as_slice()) {
+        Result::Err(_) => {},
+        Result::Ok(events) => {
+            for event in events.as_slice() {
+                match event.fault {
+                    Fault::Partition(topology) => {
+                        result.start = event.virtual_ns;
+                        topology_links(nodes, topology, inout links);
+                    },
+                    Fault::ClockStrobe(_, skew) => {
+                        result.offset = skew;
+                    },
+                    Fault::CrashEpoch(node, cut) => {
+                        result.victim = node;
+                        result.torn = cut.torn_bytes;
+                    },
+                    Fault::HealAndRecover => {
+                        result.heal = event.virtual_ns;
+                    },
+                    Fault::Quiesced => {
+                        result.quiesced = event.virtual_ns;
+                    },
+                }
+            }
+        },
+    }
+    result
+}
+
+// The workload uses a single initially empty list. Each observation is a
+// complete transaction, either one append or one read of a slice of values.
+const LIST_KEY: u64 = 0;
+
+pub copy struct Observation {
+    process: u32,
+    invoke: u64,
+    finish: u64,
+    read: bool,
+    interrupted_at: u64,
+    value_or_start: u64,
+    count: u64,
+}
+
+const APPEND: u8 = 1;
+const READ: u8 = 2;
+
+// Keep the original client outcome even when later reads establish that
+// the interrupted operation committed. Payloads identify the append or the
+// length of the observed list. Elle receives all values separately.
+pub fn wire_event(in op: Observation, index: u64, outcome: bool, inout bytes: ChunkSeq[u8]) {
+    let mut event = HistoryEvent {
+        op_index: index,
+        virtual_time_ns: op.invoke,
+        logical_process: op.process,
+        op_kind_tag: if op.read { READ } else { APPEND },
+        phase: EventPhase::Invoke,
+        error_code: 0,
+        target_key_hash: LIST_KEY,
+        payload_digest: if op.read { 0 } else { op.value_or_start },
+    };
+    if outcome {
+        if op.interrupted_at != 0 {
+            event.phase = EventPhase::Indeterminate;
+            event.error_code = ERR_CRASH_UNCERTAIN;
+            event.virtual_time_ns = op.interrupted_at;
+        } else {
+            event.phase = EventPhase::Succeeded;
+            event.virtual_time_ns = op.finish;
+            if op.read {
+                event.payload_digest = op.count;
+            }
+        }
+    }
+    let encoded = encode(in event);
+    for byte in encoded.as_slice() {
+        bytes.push(byte);
+    }
+}
+
+pub fn consistent(in history: Slice[Observation], in values: Slice[u64]) -> bool {
+    let mut txns = ChunkSeq::new[Transaction]();
+    let mut ops = ChunkSeq::new[MicroOp]();
+    for op in history {
+        txns.push(Transaction {
+            id: ops.len(),
+            process: op.process,
+            invoke_ns: op.invoke,
+            commit_ns: op.finish,
+            first_op: ops.len(),
+            op_count: 1,
+        });
+        if op.read {
+            ops.push(MicroOp::Read(LIST_KEY, op.value_or_start, op.count));
+        } else {
+            ops.push(MicroOp::Append(LIST_KEY, op.value_or_start));
+        }
+    }
+    match check(in txns.as_slice(), in ops.as_slice(), in values) {
+        ElleVerdict::Valid => true,
+        _ => false,
+    }
+}

@@ -1,5 +1,5 @@
-//! Checks `lean/ChorusQuorum.lean`, `lean/ChorusQuorum/SessionDuality.lean`
-//! and `lean/ChorusQuorum/RecursiveDuality.lean`
+//! Checks `lean/ChorusQuorum.lean`, `lean/ChorusQuorum/SessionDuality.lean`,
+//! `lean/ChorusQuorum/RecursiveDuality.lean` and `lean/TempestConsistency.lean`
 //! with the pinned toolchain when `VESPER_LEAN` is set (CI sets it), and
 //! always checks the sources for forbidden constructs. The theorems are
 //! about the Lean models only.
@@ -49,6 +49,15 @@ const RECURSIVE_THEOREMS: [&str; 13] = [
     "send_receive_conflict_is_undefined",
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+const TEMPEST_FILE: &str = "TempestConsistency.lean";
+const TEMPEST_THEOREMS: [&str; 6] = [
+    "symmetry_quotient_preserves_violation",
+    "reachable_quotient_violation",
+    "dsg_reach_strictly_monotone",
+    "strict_serializable_implies_acyclic_dsg",
+    "Nightmare.fsyncgate_retry_loses_unrewritten_page",
+    "Nightmare.rewrite_after_eio",
+];
 
 fn lean_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lean")
@@ -94,7 +103,8 @@ fn check_source(file: &str, theorems: &[&str]) {
         assert!(!code.contains(forbidden), "{file} uses {forbidden}");
     }
     assert!(!code.lines().any(|l| l.trim_start().starts_with("axiom ")));
-    for t in theorems {
+    for name in theorems {
+        let t = name.rsplit('.').next().unwrap();
         assert!(
             code.contains(&format!("theorem {t}")),
             "{file}: missing {t}"
@@ -112,10 +122,29 @@ fn lean_source_has_no_escape_hatches() {
     check_source("ChorusQuorum.lean", &THEOREMS);
     check_source(DUALITY_FILE, &DUALITY_THEOREMS);
     check_source(RECURSIVE_FILE, &RECURSIVE_THEOREMS);
+    check_source(TEMPEST_FILE, &TEMPEST_THEOREMS);
 }
 
-/// Runs Lean on `file` and checks the axiom report of every theorem.
-fn check_lean(lean: &str, file: &str, ns: &str, theorems: &[&str]) -> String {
+#[test]
+fn tempest_consistency_model_checks() {
+    // Lean checks each report with #guard_msgs, including in the standalone
+    // CI task. Even the standard axioms accepted for Chorus are forbidden.
+    let src = std::fs::read_to_string(lean_dir().join(TEMPEST_FILE))
+        .unwrap()
+        .replace("\r\n", "\n");
+    for name in TEMPEST_THEOREMS {
+        let local = name.rsplit('.').next().unwrap();
+        let audit = format!(
+            "/-- info: 'Vesper.Tempest.{name}' does not depend on any axioms -/\n#guard_msgs in\n#print axioms {local}"
+        );
+        assert!(src.contains(&audit), "missing axiom guard for {name}");
+    }
+    if let Ok(lean) = std::env::var("VESPER_LEAN") {
+        run_lean(&lean, TEMPEST_FILE);
+    }
+}
+
+fn run_lean(lean: &str, file: &str) -> String {
     let out = std::process::Command::new(lean)
         .current_dir(lean_dir())
         .arg(file)
@@ -128,6 +157,12 @@ fn check_lean(lean: &str, file: &str, ns: &str, theorems: &[&str]) -> String {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+    stdout
+}
+
+/// Runs Lean on `file` and checks the axiom report of every theorem.
+fn check_lean(lean: &str, file: &str, ns: &str, theorems: &[&str]) -> String {
+    let stdout = run_lean(lean, file);
     let mut audited = 0;
     for t in theorems {
         let tag = format!("'{ns}.{t}'");
