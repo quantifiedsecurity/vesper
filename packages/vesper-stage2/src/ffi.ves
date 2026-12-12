@@ -1087,7 +1087,10 @@ pub fn close_foreign_ops(
         let li = u64_at(in f.order, k);
         let lib = f.st.lib(li);
         let ename = effect_sym(in f.st, lib.name, inout names);
-        let ei = effect_index(in a, ename);
+        // The collector may also have a bootstrap declaration for StdFs
+        // or StdEnv. Close the generated descriptor selected by typing
+        // and dispatch, not an earlier declaration sharing its symbol.
+        let ei = a.effect_index(ename);
         if ei == NONE64 {
             continue;
         }
@@ -1248,20 +1251,6 @@ fn sort_uses(in uses: ChunkSeq[Use], inout xs: ChunkSeq[u64]) {
     }
 }
 
-fn effect_index(in a: Ast, name: u32) -> u64 {
-    for i in 0..a.effs.len() {
-        match a.effs.try_get(i) {
-            Option::Some(ef) => {
-                if ef.name == name {
-                    return i;
-                }
-            },
-            Option::None => {},
-        }
-    }
-    NONE64
-}
-
 fn lib_of_effect(in f: Foreign, inout names: Names, eff: u32) -> u64 {
     for k in 0..f.order.len() {
         let li = u64_at(in f.order, k);
@@ -1270,6 +1259,304 @@ fn lib_of_effect(in f: Foreign, inout names: Names, eff: u32) -> u64 {
         }
     }
     NONE64
+}
+
+// Imports::for_host_calls selects every library used before optimization
+// and every other direct declaration of a symbol the program calls.
+// Descriptor symbols are interned in one table shared by the libraries.
+fn direct_symbol(in f: Foreign, fi: u64) -> u32 {
+    let fun = f.st.fun(fi);
+    if fun.indirect {
+        return NONE32;
+    }
+    if fun.link == NONE32 {
+        fun.sym
+    } else {
+        fun.link
+    }
+}
+
+fn operation_base(inout names: Names, op: u32) -> u32 {
+    for i in 0..names.size(op) {
+        if names.byte(op, i) == OP_LENGTHS {
+            let mut base = ChunkSeq::new[u8]();
+            for j in 0..i {
+                base.push(names.byte(op, j));
+            }
+            return names.intern(in base.as_slice());
+        }
+    }
+    op
+}
+
+fn host_libraries(
+    in f: Foreign,
+    in used: ChunkSeq[bool],
+    in symbols: ChunkSeq[u32],
+    inout selected: ChunkSeq[ChunkSeq[u8]]
+) {
+    for i in 0..f.order.len() {
+        let li = u64_at(in f.order, i);
+        let lib = f.st.lib(li);
+        let mut needed = used.try_get(li).unwrap_or(false);
+        for j in 0..lib.fun_count {
+            if needed {
+                break;
+            }
+            let sym = direct_symbol(in f, wrapping_add(lib.fun_start, j));
+            if sym != NONE32 {
+                for k in 0..symbols.len() {
+                    if symbols.try_get(k) == Option::Some(sym) {
+                        needed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if needed {
+            selected.push(sym_bytes(in f.st, lib.name));
+        }
+    }
+}
+
+test {
+    fn jit_test_library(in name: Str, in functions: Str) -> ForeignSource {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "sys library ".as_bytes());
+        text.extend(in name.as_bytes());
+        text.extend(
+            in " (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \""
+                .as_bytes()
+        );
+        text.extend(in name.as_bytes());
+        text.extend(
+            in "\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { "
+                .as_bytes()
+        );
+        text.extend(in functions.as_bytes());
+        text.extend(in " }".as_bytes());
+        foreign_source(@vesper/ffi-lowering::H_DIRECT, in text)
+    }
+
+    fn test_jit_library_selection_uses_direct_link_names_without_transitive_expansion() -> bool {
+        let mut sources = ChunkSeq::new[ForeignSource]();
+        sources.push(jit_test_library(
+            in "Timer",
+            in "@link_name(\"now\") fn tick() -> ForeignVal[u64];"
+        ));
+        sources.push(jit_test_library(
+            in "Clock",
+            in "fn now() -> ForeignVal[u64]; fn later() -> ForeignVal[u64];"
+        ));
+        sources.push(jit_test_library(in "Idle", in "fn later() -> ForeignVal[u64];"));
+        let f = match foreign_read(in sources) {
+            Option::Some(f) => f,
+            Option::None => return false,
+        };
+        let mut names = @vesper/check-data::names::names_new();
+        let op = names.intern(in "tick$2_s".as_bytes());
+        let base = operation_base(inout names, op);
+        let fi = fun_named(in f, in names, 0, base);
+        if fi == NONE64 {
+            return false;
+        }
+        let mut used = ChunkSeq::new[bool]();
+        used.push(true);
+        used.push(false);
+        used.push(false);
+        let mut symbols = ChunkSeq::new[u32]();
+        symbols.push(direct_symbol(in f, fi));
+        let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
+        host_libraries(in f, in used, in symbols, inout selected);
+        if selected.len() != 2 {
+            return false;
+        }
+        let mut words = ChunkSeq::new[u64]();
+        let mut effects = ChunkSeq::new[u32]();
+        jit_imports(in f, in sources, in selected, inout names, inout effects, inout words)
+            && effects.len() == 3
+            && words.try_get(0) == Option::Some(2)
+            && match selected.try_get(0)
+        {
+            Option::Some(name) => name.as_slice().eq(in "Clock".as_bytes()),
+            Option::None => false,
+        }
+        && match selected.try_get(1) {
+            Option::Some(name) => name.as_slice().eq(in "Timer".as_bytes()),
+            Option::None => false,
+        }
+    }
+}
+
+// Encode the exact descriptor texts and handler tiers used by the checked
+// front. Do not reread paths after checking. The order is Imports.libraries
+// (sorted by library name). The evaluator consumes these canonical words in
+// begin_foreign, and the entry may leave only the listed effects open.
+pub fn jit_imports(
+    in f: Foreign,
+    in sources: ChunkSeq[ForeignSource],
+    in selected: ChunkSeq[ChunkSeq[u8]],
+    inout names: Names,
+    inout effects: ChunkSeq[u32],
+    inout libraries: ChunkSeq[u64]
+) -> bool {
+    if f.order.len() != sources.len() {
+        return false;
+    }
+    libraries.push(selected.len());
+    let mut at: u64 = 0;
+    for i in 0..f.order.len() {
+        let li = u64_at(in f.order, i);
+        let lib = f.st.lib(li);
+        // Entry effect checking sees all declarations. Only the selected
+        // subset may reach the loader.
+        effects.push(effect_sym(in f.st, lib.name, inout names));
+        let needed = match selected.try_get(at) {
+            Option::Some(name) => f.st.spells(lib.name, in name.as_slice()),
+            Option::None => false,
+        };
+        if !needed {
+            continue;
+        }
+        at = wrapping_add(at, 1);
+        let descriptor = match sources.try_get(li) {
+            Option::Some(source) => {
+                if source.handler != lib.handler {
+                    return false;
+                }
+                match encode(in source.text.as_slice()) {
+                    Option::Some(data) => data,
+                    Option::None => return false,
+                }
+            },
+            Option::None => return false,
+        };
+        libraries.push(lib.handler);
+        put_text_words(inout libraries, in descriptor, 0, descriptor.len());
+    }
+    at == selected.len()
+}
+
+// Every external call must resolve to a closed operation generated from
+// an imported library. The pass-1 signature of a slice still carrying
+// $open is unsuitable for a native host. Check the typed operands of the
+// original call against the closed parameters before dispatching any call.
+pub fn jit_calls_checked(
+    in f: Foreign,
+    in a: Ast,
+    inout names: Names,
+    in types: Types,
+    in world: World,
+    in p: Program,
+    inout selected: ChunkSeq[ChunkSeq[u8]]
+) -> bool {
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(f.order.len(), false);
+    let mut symbols = ChunkSeq::new[u32]();
+    for i in 0..p.insts.len() {
+        let inst = p.inst(i);
+        if inst.op != Op::Call {
+            continue;
+        }
+        let callee = n32(p.op(inst.a));
+        if !names.has_prefix(callee, in EFFECT_PREFIX.as_bytes()) {
+            continue;
+        }
+        let (effect, op) = match split_path(inout names, callee) {
+            Option::Some(parts) => parts,
+            Option::None => return false,
+        };
+        let li = lib_of_effect(in f, inout names, effect);
+        if li == NONE64 {
+            return false;
+        }
+        let base = operation_base(inout names, op);
+        let fi = fun_named(in f, in names, li, base);
+        if fi == NONE64 {
+            return false;
+        }
+        let _ = used.try_set(li, true);
+        let symbol = direct_symbol(in f, fi);
+        if symbol != NONE32 {
+            symbols.push(symbol);
+        }
+        let decl = a.effect_decl(a.effect_index(effect));
+        if !decl.linear || decl.generic_count != 0 {
+            return false;
+        }
+        let mut found = false;
+        for j in 0..decl.op_count {
+            let sig = a.eop(wrapping_add(decl.op_start, j));
+            if sig.name != op {
+                continue;
+            }
+            if found || sig.result != inst.ty || sig.param_count != p.op(wrapping_add(inst.a, 1)) {
+                return false;
+            }
+            found = true;
+            if !jit_arguments_checked(
+                in a,
+                in names,
+                in types,
+                in world,
+                sig,
+                callee,
+                inst.s0,
+                inst.s1
+            ) {
+                return false;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    host_libraries(in f, in used, in symbols, inout selected);
+    true
+}
+
+// A call argument in the lowering AST is its passing mode and expression.
+const ARGUMENT_WORDS: u64 = 2;
+const ARGUMENT_EXPRESSION: u64 = 1;
+
+fn jit_arguments_checked(
+    in a: Ast,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    sig: Eop,
+    callee: u32,
+    start: u64,
+    end: u64
+) -> bool {
+    for i in 0..a.exs.len() {
+        let call = a.ex(i);
+        if call.kind != X_CALL || call.s0 != start || call.s1 != end {
+            continue;
+        }
+        let target = a.ex(call.a);
+        if target.kind != X_NAME || n32(target.a) != callee || call.n != sig.param_count {
+            continue;
+        }
+        for k in 0..sig.param_count {
+            let pm = match a.pms.try_get(wrapping_add(sig.param_start, k)) {
+                Option::Some(pm) => pm,
+                Option::None => return false,
+            };
+            let at = wrapping_add(call.b, wrapping_mul(k, ARGUMENT_WORDS));
+            let value = a.ex(u64_at(in a.xs, wrapping_add(at, ARGUMENT_EXPRESSION)));
+            if pm.ty == NONE32
+                || pm.ty == types.infer
+                || (types.kind(pm.ty) == TyKind::Named
+                    && names.spells(types.name(pm.ty), in OPEN_TYPE.as_bytes()))
+                || world.expr_type(value.s0, value.s1) != pm.ty
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 // The foreign-call facts of a native library build (#2751): what

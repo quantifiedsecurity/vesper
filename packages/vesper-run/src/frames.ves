@@ -1,0 +1,149 @@
+// Stage 2's Wasm heap grows monotonically across inout calls. The IR
+// machine truncates its stacks on return, but the temporary records of
+// those steps still occupy the heap. A scalar program can retain just
+// its live frames and the values addressed by their indices.
+use @vesper/check-data::util::{add, copy_seq, inc};
+use @vesper/check-data::types::{TyKind};
+use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use self::machine::{M, En, Fr, Val, PASS_INOUT, func, param};
+
+// Only a closed graph of ordinary scalar calls qualifies. The observer,
+// effects, foreign calls, projections and heap-backed values have stores
+// outside the stacks below and continue on the ordinary allocation path.
+pub fn scalar_frames(in m: M) -> bool {
+    if m.obs.on || m.sites.len() != 0 || m.atomic_fns.len() != 0 || m.link_names.len() != 0 {
+        return false;
+    }
+    for i in 0..m.fns.len() {
+        let f = func(in m, i);
+        if !f.reached {
+            continue;
+        }
+        if f.effects != 0 {
+            let effects = m.ctx.types.node(f.effects);
+            if effects.kind == TyKind::Row {
+                let row = m.ctx.types.row(effects.r2);
+                if row.n != 0 || row.tail != 0 {
+                    return false;
+                }
+            }
+        }
+        for j in f.param_start..add(f.param_start, f.param_count) {
+            let p = param(in m, j);
+            if p.pass == PASS_INOUT || !scalar(in m, p.ty) {
+                return false;
+            }
+        }
+        let function = m.program.function(i);
+        for bi in function.b0..add(function.b0, function.bc) {
+            let b = m.program.block(bi);
+            if b.term != Term::Return && b.term != Term::Branch && b.term != Term::Jump {
+                return false;
+            }
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = m.program.inst(ii);
+                if !scalar(in m, inst.ty) {
+                    return false;
+                }
+                if inst.op == Op::Const {
+                    let kind = m.program.op(inst.a);
+                    if kind != widen_u64(Lit::Int) && kind != widen_u64(Lit::Bool) {
+                        return false;
+                    }
+                } else if inst.op == Op::Read {
+                    if m.program.op(inc(inst.a)) != 0 {
+                        return false;
+                    }
+                } else if inst.op == Op::Bind {
+                    let pattern = m.program.op(inc(inst.a));
+                    if pattern != widen_u64(Pat::Bind) && pattern != widen_u64(Pat::Wild) {
+                        return false;
+                    }
+                } else if inst.op != Op::Unit
+                    && inst.op != Op::Unary
+                    && inst.op != Op::Binary
+                    && inst.op != Op::Call
+                    && inst.op != Op::Exit
+                    && inst.op != Op::Loop
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn scalar(in m: M, ty: u32) -> bool {
+    let name = m.ctx.types.name(ty);
+    let k = m.ctx.world.k;
+    ty == m.ctx.types.unit
+        || name == k.unit
+        || name == k.bool_
+        || (k.is_integer(name) && !k.is_wide(name))
+}
+
+// A Wasm sequence of records holds their addresses. Rebuild each record
+// from its fields so the result has no pointers back into the old heap.
+fn frame(f: Fr) -> Fr {
+    Fr {
+        func_index: f.func_index,
+        block: f.block,
+        ip: f.ip,
+        val_base: f.val_base,
+        env_base: f.env_base,
+        cell_base: f.cell_base,
+        seg_base: f.seg_base,
+        dest: f.dest,
+        ty: f.ty,
+        kind: f.kind,
+        serial: f.serial
+    }
+}
+
+fn values(in source: ChunkSeq[Val]) -> ChunkSeq[Val] {
+    let mut next = ChunkSeq::with_capacity[Val](source.len());
+    for i in 0..source.len() {
+        if let Option::Some(v) = source.try_get(i) {
+            next.push(Val { tag: v.tag, payload: v.payload });
+        }
+    }
+    next
+}
+
+pub fn copy_frames(inout m: M) {
+    let mut stack = ChunkSeq::with_capacity[Fr](m.stack.len());
+    for i in 0..m.stack.len() {
+        if let Option::Some(f) = m.stack.try_get(i) {
+            stack.push(frame(f));
+        }
+    }
+    let mut env = ChunkSeq::with_capacity[En](m.env.len());
+    for i in 0..m.env.len() {
+        if let Option::Some(e) = m.env.try_get(i) {
+            env.push(En {
+                name: e.name,
+                cell: e.cell,
+                seg_start: e.seg_start,
+                seg_count: e.seg_count
+            });
+        }
+    }
+    m.stack = stack;
+    m.env = env;
+    m.frame = frame(m.frame);
+    m.ret_value = Val { tag: m.ret_value.tag, payload: m.ret_value.payload };
+    m.vals = values(in m.vals);
+    m.cells = values(in m.cells);
+    m.type_kinds = copy_seq[u8](in m.type_kinds);
+    m.const_state = copy_seq[u8](in m.const_state);
+    m.const_vals = values(in m.const_vals);
+    // A call and a jump consume all their arguments within one step.
+    m.path = ChunkSeq::new[u32]();
+    m.arg_vals = ChunkSeq::new[Val]();
+    m.arg_roots = ChunkSeq::new[u64]();
+    m.arg_paths = ChunkSeq::new[u64]();
+    m.arg_passes = ChunkSeq::new[u64]();
+    m.arg_elems = ChunkSeq::new[u64]();
+    m.arg_elem_segs = ChunkSeq::new[u32]();
+}

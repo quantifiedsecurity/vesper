@@ -20,7 +20,7 @@
 //
 // Functions that might use a caller-provided Box slot still decline.
 
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyKind, Types, display, substitute, substitute_row, vars_new};
 use @vesper/check-data::util::{
     add, inc, inc32, n32, put_text_words, stage2_heap_mark, u32_at, u64_at, u8_at, w
@@ -47,6 +47,7 @@ use @vesper/stage2::{
 };
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
 use @vesper/stage2::loader::{NativePackage, discovered_native_packages, discovered_vsys_paths};
+use @vesper/stage2::ffi::{foreign_read, jit_imports};
 use @vesper-std/fs::{IoError, is_file_path, read_path};
 
 pub use @vesper/stage2::loader::{PackageGraph, discover_package_graph};
@@ -1983,6 +1984,108 @@ fn library_link(in src: ChunkSeq[u8]) -> Option[LibraryLink] {
     Option::Some(LibraryLink { name: name, statically: statically })
 }
 
+// A static descriptor may name the same linker library as an import in
+// another package. Objects provide a link name, not a descriptor name.
+struct StaticImport {
+    library: ChunkSeq[u8],
+    link: ChunkSeq[u8],
+    provider: ChunkSeq[u8],
+}
+
+// Reuse the exact descriptors the checker read. foreign_inputs_with_discovery
+// puts inline imports before the graph's manifest imports, in package order.
+fn static_imports(
+    in packages: ChunkSeq[NativePackage],
+    in sources: ChunkSeq[ForeignSource]
+) -> ChunkSeq[StaticImport] {
+    let mut imports = ChunkSeq::new[StaticImport]();
+    let mut start = sources.len();
+    for i in 0..packages.len() {
+        if let Option::Some(p) = packages.try_get(i) {
+            start = wrapping_sub(start, p.vsys.len());
+        }
+    }
+    for i in 0..sources.len() {
+        if let Option::Some(source) = sources.try_get(i) {
+            let link = match library_link(in source.text) {
+                Option::Some(l) => l,
+                Option::None => continue,
+            };
+            if !link.statically || same_bytes(in link.name, CPU_LINK_NAME) {
+                continue;
+            }
+            let d = match scan_descriptor(in source.text) {
+                Option::Some(d) => d,
+                Option::None => continue,
+            };
+            let mut provider = ChunkSeq::new[u8]();
+            let mut first = start;
+            for j in 0..packages.len() {
+                if let Option::Some(p) = packages.try_get(j) {
+                    let end = add(first, p.vsys.len());
+                    if first <= i && i < end && p.objects.len() != 0 {
+                        provider.extend(in p.name.as_slice());
+                        break;
+                    }
+                    first = end;
+                }
+            }
+            imports.push(StaticImport { library: d.name, link: link.name, provider });
+        }
+    }
+    imports
+}
+
+const JIT_LIBRARY: Str = "jit: library ";
+const OBJECTS_PROVIDER: Str = " is provided by the objects of ";
+const BUILD_OBJECTS: Str = " (`[package] objects`), which only `vesper build` links; build an executable instead";
+
+// As in host_symbols, visit the called names in order. A dependency's
+// assembly or C objects are linked only by build, never by the evaluator.
+fn object_error(
+    in imports: ChunkSeq[StaticImport],
+    in called: ChunkSeq[ChunkSeq[u8]],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    for i in 0..called.len() {
+        let name = token(in called, i);
+        for j in 0..imports.len() {
+            if let Option::Some(lib) = imports.try_get(j) {
+                if !same_seq(in lib.library, in name) {
+                    continue;
+                }
+                // The last provider of a link name wins (Imports::provide_by_objects).
+                let mut k = imports.len();
+                while k != 0 {
+                    k = wrapping_sub(k, 1);
+                    if let Option::Some(p) = imports.try_get(k) {
+                        if p.provider.len() != 0 && same_seq(in p.link, in lib.link) {
+                            err.extend(in JIT_LIBRARY.as_bytes());
+                            err.extend(in name.as_slice());
+                            err.extend(in OBJECTS_PROVIDER.as_bytes());
+                            err.extend(in p.provider.as_slice());
+                            err.extend(in BUILD_OBJECTS.as_bytes());
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn jit_object_error(
+    in graph: PackageGraph,
+    in sources: ChunkSeq[ForeignSource],
+    in called: ChunkSeq[ChunkSeq[u8]],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    let packages = discovered_native_packages(in graph);
+    let imports = static_imports(in packages, in sources);
+    object_error(in imports, in called, inout err)
+}
+
 // Whether `libs` has the name `name`.
 fn has_name(in libs: ChunkSeq[ChunkSeq[u8]], in name: ChunkSeq[u8]) -> bool {
     for i in 0..libs.len() {
@@ -2819,4 +2922,108 @@ fn refused_files(in answer: ChunkSeq[u64]) -> ExportFiles {
     let mut files = declined_files(DECLINE_REFUSED);
     files.refusal = refusal_text(in answer);
     files
+}
+
+test {
+    fn library_source(in name: Str, in kind: Str, in link: Str) -> ForeignSource {
+        let mut text = text_of(in "sys library ");
+        text.extend(in name.as_bytes());
+        text.extend(
+            in " (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"".as_bytes()
+        );
+        text.extend(in kind.as_bytes());
+        text.extend(in "\", name = \"".as_bytes());
+        text.extend(in link.as_bytes());
+        text.extend(
+            in "\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { fn tick() -> ForeignVal[u64]; }"
+                .as_bytes()
+        );
+        foreign_source(tier_of(HANDLER_DIRECT), in text)
+    }
+
+    fn test_jit_encodes_checked_libraries_in_name_order() -> bool {
+        let mut sources = ChunkSeq::new[ForeignSource]();
+        let mut second = library_source(in "Timer", in "dynamic", in "timer");
+        second.handler = TIER_ISOLATED;
+        sources.push(sink second);
+        sources.push(library_source(in "Clock", in "dynamic", in "clock"));
+        let imports = match foreign_read(in sources) {
+            Option::Some(imports) => imports,
+            Option::None => return false,
+        };
+        let mut names = names_new();
+        let mut effects = ChunkSeq::new[u32]();
+        let mut words = ChunkSeq::new[u64]();
+        let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
+        selected.push(text_of(in "Clock"));
+        selected.push(text_of(in "Timer"));
+        if !jit_imports(
+            in imports,
+            in sources,
+            in selected,
+            inout names,
+            inout effects,
+            inout words
+        )
+            || effects.len() != 2
+            || !names.spells(u32_at(in effects, 0), in "Ffi$Clock".as_bytes())
+            || !names.spells(u32_at(in effects, 1), in "Ffi$Timer".as_bytes())
+        {
+            return false;
+        }
+        let mut expected = ChunkSeq::new[u64]();
+        expected.push(sources.len());
+        for i in 0..sources.len() {
+            let index = wrapping_sub(wrapping_sub(sources.len(), 1), i);
+            if let Option::Some(src) = sources.try_get(index) {
+                let descriptor = handle Fail[VsysError] in {
+                    parse_and_encode(in src.text.as_slice())
+                } with {
+                    return v => v,
+                    raise(_e, _k) => ChunkSeq::new[u8](),
+                };
+                expected.push(src.handler);
+                put_text_words(inout expected, in descriptor.as_slice());
+            }
+        }
+        for i in 0..expected.len() {
+            if words.try_get(i) != expected.try_get(i) {
+                return false;
+            }
+        }
+        words.len() == expected.len()
+    }
+
+    fn test_jit_tracks_object_providers_by_link_name_and_called_library() -> bool {
+        let mut paths = ChunkSeq::new[ChunkSeq[u8]]();
+        paths.push(text_of(in "a.vsys"));
+        paths.push(text_of(in "b.vsys"));
+        let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
+        objects.push(text_of(in "runtime.o"));
+        let mut packages = ChunkSeq::new[NativePackage]();
+        packages.push(NativePackage { name: text_of(in "@app/runtime"), vsys: paths, objects });
+        // Two inline imports precede the graph's imports. Only one shares
+        // the static link name provided by the package's objects.
+        let mut sources = ChunkSeq::new[ForeignSource]();
+        sources.push(library_source(in "Alias", in "static", in "clock"));
+        sources.push(library_source(in "Other", in "static", in "other"));
+        sources.push(library_source(in "Clock", in "static", in "clock"));
+        sources.push(library_source(in "Dynamic", in "dynamic", in "clock"));
+        let imports = static_imports(in packages, in sources);
+        let mut called = ChunkSeq::new[ChunkSeq[u8]]();
+        called.push(text_of(in "Dynamic"));
+        called.push(text_of(in "Other"));
+        let mut err = ChunkSeq::new[u8]();
+        if object_error(in imports, in called, inout err) || err.len() != 0 {
+            return false;
+        }
+        called.clear();
+        called.push(text_of(in "Alias"));
+        called.push(text_of(in "Clock"));
+        object_error(in imports, in called, inout err)
+            && same_bytes(
+                in err,
+                "jit: library Alias is provided by the objects of @app/runtime (`[package] objects`), which only `vesper build` links; build an executable instead"
+            )
+    }
 }

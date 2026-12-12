@@ -56,7 +56,7 @@ use self::facts::{record_failure_ops};
 use self::fip::{verify_reuse};
 use self::handler_moves::{infer_handler_moves};
 use self::handler_rows::{infer_handler_rows};
-use self::tables::{lower_table_reads, restore_seq_eq};
+use self::tables::{ConstantAccess, lower_constants, lower_table_reads, restore_seq_eq};
 pub use self::ffi::{
     ForeignSource, called_libraries, foreign_gate_plan, foreign_source, foreign_target_refusal,
     put_foreign_facts
@@ -792,6 +792,35 @@ pub fn stage2_lower_dir_tensor(
         profile,
         scalar_handlers,
         rust_shape,
+        ConstantAccess::Table,
+        inout err
+    )
+}
+
+// Package JIT uses the native loader and optimizer, but its evaluator
+// executes constant initializers instead of reading an object's data.
+pub fn stage2_lower_dir_for_evaluation(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in foreign_sources: ChunkSeq[ForeignSource],
+    in discovered: Option[PackageGraph],
+    ast_optimize: bool,
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    lower_dir_with_modules(
+        in root_dir,
+        in os,
+        in foreign_sources,
+        in NO_ROOT_EXTRA.as_bytes(),
+        in NO_TENSOR_SOURCE.as_bytes(),
+        in discovered,
+        in generated,
+        ast_optimize,
+        false,
+        true,
+        false,
+        ConstantAccess::Initializer,
         inout err
     )
 }
@@ -818,6 +847,7 @@ pub fn stage2_lower_dir_with_codegen(
         false,
         true,
         false,
+        ConstantAccess::Table,
         inout err
     )
 }
@@ -909,6 +939,7 @@ fn lower_dir_with_modules(
     profile: bool,
     scalar_handlers: bool,
     rust_shape: bool,
+    constant_access: u8,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     profile_heap(profile, in "read_foreign_declarations");
@@ -993,7 +1024,7 @@ fn lower_dir_with_modules(
         );
         return match optimized {
             Option::Some(f) => {
-                let (lowered, why) = stage2_lower_library_front(sink f, true);
+                let (lowered, why) = lower_library_front(sink f, true, constant_access);
                 err.extend(in why.as_slice());
                 lowered
             },
@@ -1009,7 +1040,8 @@ fn lower_dir_with_modules(
         in generated_indices,
         profile,
         false,
-        scalar_handlers
+        scalar_handlers,
+        constant_access
     );
     err.extend(in why.as_slice());
     lowered
@@ -1147,9 +1179,25 @@ pub fn stage2_lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    lower_library_front(sink front, scalar_handlers, ConstantAccess::Table)
+}
+
+fn lower_library_front(
+    sink front: LibraryFront,
+    scalar_handlers: bool,
+    constant_access: u8
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, false, false, scalar_handlers)
+    lower_assembled_dir(
+        sink front,
+        in generated,
+        in indices,
+        false,
+        false,
+        scalar_handlers,
+        constant_access
+    )
 }
 
 // The checked world of `front`, with none of the lowering after it: what the
@@ -1161,7 +1209,15 @@ fn check_library_front(
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, false, true, true)
+    lower_assembled_dir(
+        sink front,
+        in generated,
+        in indices,
+        false,
+        true,
+        true,
+        ConstantAccess::Table
+    )
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
@@ -1337,7 +1393,8 @@ fn lower_assembled_dir(
     in generated_indices: ChunkSeq[u64],
     profile: bool,
     check_only: bool,
-    scalar_handlers: bool
+    scalar_handlers: bool,
+    constant_access: u8
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     // The error text is answered by value: `move_lowered_front` resets the
     // heap to the front's mark, which frees the cell of an `inout` argument
@@ -1494,8 +1551,7 @@ fn lower_assembled_dir(
     let mut names = names;
     let mut types = types;
     close_foreign_ops(inout ir_ast, inout names, inout types, in world, in foreign);
-    // Native code reads constant aggregates as tables.
-    lower_table_reads(inout ir_ast, inout names, in types, in world);
+    lower_constants(inout ir_ast, inout names, in types, in world, constant_access);
     // `recv.eq(arg)` on a sequence is the method, not `==`.
     restore_seq_eq(inout ir_ast, in types, in world);
     let mut c = Ctx {

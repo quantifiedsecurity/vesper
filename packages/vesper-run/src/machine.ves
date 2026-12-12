@@ -16,7 +16,10 @@
 // closures and handlers nothing outlives its activation but the returned
 // value, so a return truncates all four.
 
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
+};
+use self::frames::{copy_frames, scalar_frames};
 use @vesper/check-data::names::{Names, OUT_STORAGE};
 use @vesper/check-data::types::{TyKind, TyPass, Types, substitute};
 use @vesper/check-data::world::{Adt, constructor};
@@ -166,8 +169,8 @@ pub const SITE_EFFECT_CALL: u64 = 2;
 pub const SITE_TRY: u64 = 3;
 pub const SITE_CLOSURE: u64 = 4;
 const SITE_DYN_CALL: u64 = 5;
-const SITE_STUB_CALL: u64 = 6;
-const SITE_BOX: u64 = 7;
+pub const SITE_STUB_CALL: u64 = 6;
+pub const SITE_BOX: u64 = 7;
 pub const SITE_ELEMENT_BIND: u64 = 8;
 pub const SITE_TILED: u64 = 9;
 const SITE_VECTOR: u64 = 10;
@@ -188,7 +191,7 @@ pub const DECIMAL_RADIX: u64 = 10;
 const ELEMENT_INDEX_LIMIT: u64 = 1844674407370955161;
 const WRITEBACK_WORDS: u64 = 3;
 // A boxed object's vtable index when the world has no vtable for it.
-const BOX_UNRESOLVED: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+pub const BOX_UNRESOLVED: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 // How a call hands a `dyn` parameter its vtable (`DYN_*` in run_words.rs).
 const DYN_FORWARD: u64 = 1;
 const DYN_VTABLE: u64 = 2;
@@ -5937,9 +5940,14 @@ pub fn clear_entry_arguments(inout machine: M) {
     machine.arg_elem_segs.clear();
 }
 
+// Check after 8 MiB of temporary storage. A stack larger than the
+// available scratch range waits for enough room to move safely.
+const FRAME_SCRATCH_BYTES: u64 = 8388608;
+
 pub fn drive(inout machine: M) {
     clear_entry_arguments(inout machine);
-    drive_entry(inout machine);
+    let compact = stage2_heap_mark() != 0 && scalar_frames(in machine);
+    drive_with_scratch(inout machine, compact);
 }
 
 pub fn begin_entry(inout machine: M) {
@@ -5971,10 +5979,45 @@ pub fn entry_step(inout machine: M) -> bool {
 }
 
 pub fn drive_entry(inout machine: M) {
+    drive_with_scratch(inout machine, false)
+}
+
+fn drive_with_scratch(inout machine: M, compact: bool) {
     begin_entry(inout machine);
+    let mut next: u64 = 0;
+    let base = stage2_heap_mark();
+    if compact {
+        next = add(base, FRAME_SCRATCH_BYTES);
+    }
     loop {
         if entry_step(inout machine) {
             break;
+        }
+        if next != 0 && stage2_heap_mark() >= next {
+            if machine.failed || machine.declined || machine.foreign_wait {
+                break;
+            }
+            if machine.wides.len() != 0
+                || machine.segs.len() != 0
+                || machine.heap.len() != 0
+                || machine.evs.len() != 0
+            {
+                // An intermediate value requires a separate store.
+                next = 0;
+                continue;
+            }
+            // Copy above the live heap first. Repeat below that copy only
+            // when the exact allocation fits. Both copies rebuild the same
+            // rows in order. The machine and its read-only inputs predate
+            // base, and no frame holds pointers into another frame.
+            let top = stage2_heap_mark();
+            copy_frames(inout machine);
+            let used = wrapping_sub(stage2_heap_mark(), top);
+            if used < wrapping_sub(top, base) {
+                stage2_heap_reset(base);
+                copy_frames(inout machine);
+            }
+            next = add(stage2_heap_mark(), FRAME_SCRATCH_BYTES);
         }
     }
     finish_entry(inout machine);

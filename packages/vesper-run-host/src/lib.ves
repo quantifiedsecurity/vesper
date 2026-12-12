@@ -13,7 +13,7 @@
 //   its address, the function is called with the words through the callback
 //   type of its arity (`Words0`..`Words10`: a C function of integer words),
 //   and the buffers C may write are copied back;
-// - a `CStr` result is copied from the address the function returned.
+// - a `CStr` or `CWStr` result is copied from the address the function returned.
 //
 // `evaluate_with_host` drives the evaluator: it steps it until it finishes,
 // fails, is declined, or reaches a library's operation.
@@ -22,15 +22,19 @@ use @vesper/check-data::util::{add, inc, u64_at, u8_at};
 use @vesper/run::{
     ForeignCall, M, RunOutput, RUN_DECLINED, RUN_ERROR, RUN_OK, STOP_CALL, answer_foreign_call,
     begin_foreign, call_is_indirect, call_symbol, fail_foreign, foreign_message, function_name,
-    library_is_static, library_link_name, library_name, result_is_cstr, run_foreign,
-    take_foreign_call, MAX_WORDS
+    library_is_static, library_link_name, library_name, result_is_cstr, result_is_cwstr,
+    library_count, library_is_isolated, library_symbols, run_foreign, take_foreign_call, MAX_WORDS,
+    UTF16_UNIT_BYTES
 };
 
 // The link names of the libraries a native process already links.
-const PROCESS_LIBRARIES: Str = "c m pthread dl System";
-// The file name of a library of link name `name` is `lib<name>.so`.
+const PROCESS_LIBRARIES: Str = "c m pthread dl";
+const DARWIN_PROCESS_LIBRARIES: Str = "c m pthread dl System";
 const LIBRARY_PREFIX: Str = "lib";
 const LIBRARY_SUFFIX: Str = ".so";
+const DARWIN_LIBRARY_SUFFIX: Str = ".dylib";
+// The native backend defines these operations without a shared library.
+const CPU_LINK_NAME: Str = "vesper_std_cpu";
 // A directory separator, and the space between link names above.
 const SLASH: u8 = 47;
 const SPACE: u8 = 32;
@@ -71,15 +75,32 @@ impl Strings {
 pub struct HostState {
     names: Strings,
     handles: ChunkSeq[u64],
+    paths: Strings,
+    symbols: Strings,
+    addresses: ChunkSeq[u64],
     search: Strings,
+    checked_object_providers: bool,
 }
 
 pub fn host_new() -> HostState {
     HostState {
         names: strings_new(),
         handles: ChunkSeq::new[u64](),
+        paths: strings_new(),
+        symbols: strings_new(),
+        addresses: ChunkSeq::new[u64](),
         search: strings_new(),
+        checked_object_providers: false,
     }
+}
+
+// The package JIT checks the full manifest graph for linked objects before
+// dispatch. A static descriptor without a provider still names a library
+// that the process loader may resolve (vsys_commands::host_symbols).
+pub fn jit_host_new() -> HostState {
+    let mut host = host_new();
+    host.checked_object_providers = true;
+    host
 }
 
 // A directory `--link-search` names, tried before the system's path.
@@ -362,7 +383,11 @@ fn library_path(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     }
     path.extend(in LIBRARY_PREFIX.as_bytes());
     path.extend(in name);
-    path.extend(in LIBRARY_SUFFIX.as_bytes());
+    if RunHost::DARWIN != 0 {
+        path.extend(in DARWIN_LIBRARY_SUFFIX.as_bytes());
+    } else {
+        path.extend(in LIBRARY_SUFFIX.as_bytes());
+    }
     path
 }
 
@@ -372,7 +397,12 @@ fn open_library(
     inout host: HostState,
     in name: Slice[u8]
 ) -> Result[u64, ChunkSeq[u8]] eff [Ffi[RunHost]] {
-    if listed(in name, in PROCESS_LIBRARIES) {
+    let linked = if RunHost::DARWIN != 0 {
+        listed(in name, in DARWIN_PROCESS_LIBRARIES)
+    } else {
+        listed(in name, in PROCESS_LIBRARIES)
+    };
+    if linked {
         return Result::Ok(RunHost::RTLD_DEFAULT);
     }
     for i in 0..host.names.count() {
@@ -400,21 +430,141 @@ fn open_library(
         );
         match opened {
             Result::Ok(handle) => {
-                if handle != 0 {
+                // dlopen returns a ForeignVal[u64]. Preserve the payload's
+                // copy mode when inserting the handle into the cache.
+                let address: u64 = handle;
+                if address != 0 {
                     host.names.push(in name);
-                    host.handles.push(handle);
-                    return Result::Ok(handle);
+                    host.handles.push(address);
+                    host.paths.push(in candidates.data[from..to]);
+                    return Result::Ok(address);
                 }
             },
             Result::Err(_) => {},
+        }
+        // dlerror's buffer belongs to the calling thread. Copy it before
+        // attempting the next candidate.
+        let address = RunHost::dlerror();
+        let mut reason = ChunkSeq::new[u8]();
+        if address != 0 {
+            let size = RunHost::string_length(address);
+            if size != 0 {
+                reason.resize(size, 0);
+                let _ = RunHost::read_bytes(address, inout reason.as_slice_mut());
+            }
         }
         if tried.len() != 0 {
             tried.extend(in "; ".as_bytes());
         }
         tried.extend(in candidates.data[from..to]);
-        tried.extend(in ": dlopen failed".as_bytes());
+        tried.extend(in ": ".as_bytes());
+        if reason.len() == 0 {
+            tried.extend(in "dlopen failed".as_bytes());
+        } else {
+            tried.extend(in reason.as_slice());
+        }
     }
     Result::Err(tried)
+}
+
+fn bound_address(in host: HostState, in symbol: Slice[u8]) -> u64 {
+    for i in 0..host.symbols.count() {
+        if host.symbols.data[host.symbols.start(i)..host.symbols.end(i)].eq(in symbol) {
+            return u64_at(in host.addresses, i);
+        }
+    }
+    0
+}
+
+fn bind_symbol(
+    inout host: HostState,
+    in symbol: Slice[u8],
+    address: u64,
+    inout why: ChunkSeq[u8]
+) -> bool {
+    let previous = bound_address(in host, in symbol);
+    if previous == 0 {
+        host.symbols.push(in symbol);
+        host.addresses.push(address);
+    } else if previous != address {
+        why.extend(in "run: symbol '".as_bytes());
+        why.extend(in symbol);
+        why.extend(in "' resolves to different functions in two imported libraries".as_bytes());
+        return false;
+    }
+    true
+}
+
+fn show_library(in host: HostState, in link: Slice[u8], inout why: ChunkSeq[u8]) {
+    for i in 0..host.names.count() {
+        if host.names.data[host.names.start(i)..host.names.end(i)].eq(in link) {
+            why.extend(in host.paths.data[host.paths.start(i)..host.paths.end(i)]);
+            return;
+        }
+    }
+    why.extend(in "the process (link name '".as_bytes());
+    why.extend(in link);
+    why.extend(in "')".as_bytes());
+}
+
+fn open_error(in lib: Slice[u8], in link: Slice[u8], in reason: Slice[u8]) -> ChunkSeq[u8] {
+    let mut why = ChunkSeq::new[u8]();
+    why.extend(in "run: library ".as_bytes());
+    why.extend(in lib);
+    why.extend(in " links '".as_bytes());
+    why.extend(in link);
+    why.extend(in "', which could not be loaded (".as_bytes());
+    why.extend(in reason);
+    why.extend(in "); link it into an executable with `vesper build`".as_bytes());
+    why
+}
+
+// Resolve the entire selected set before executing even the first
+// instruction. A missing or conflicting later symbol must prevent calls
+// through earlier declarations too.
+fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let mut why = ChunkSeq::new[u8]();
+    for lib in 0..library_count(in machine) {
+        if library_is_isolated(in machine, lib) {
+            why.extend(in "run: isolated(mpk) requires a native build".as_bytes());
+            return why;
+        }
+    }
+    for lib in 0..library_count(in machine) {
+        let link = library_link_name(in machine, lib);
+        if link.as_slice().eq(in CPU_LINK_NAME.as_bytes()) {
+            continue;
+        }
+        let name = library_name(in machine, lib);
+        let handle = match open_library(inout host, in link.as_slice()) {
+            Result::Ok(h) => h,
+            Result::Err(reason) => {
+                return open_error(in name.as_slice(), in link.as_slice(), in reason.as_slice());
+            },
+        };
+        let symbols = library_symbols(in machine, lib);
+        for i in 0..symbols.len() {
+            if let Option::Some(symbol) = symbols.try_get(i) {
+                let address: u64 = match RunHost::dlsym(handle, in symbol.as_slice()) {
+                    Result::Ok(value) => value,
+                    Result::Err(_) => 0,
+                };
+                if address == 0 {
+                    why.extend(in "run: ".as_bytes());
+                    why.extend(in name.as_slice());
+                    why.extend(in "::".as_bytes());
+                    why.extend(in symbol.as_slice());
+                    why.extend(in " is not a symbol of ".as_bytes());
+                    show_library(in host, in link.as_slice(), inout why);
+                    return why;
+                }
+                if !bind_symbol(inout host, in symbol.as_slice(), address, inout why) {
+                    return why;
+                }
+            }
+        }
+    }
+    why
 }
 
 // Copies `data` into fresh C memory: its address, or 0.
@@ -425,6 +575,78 @@ fn to_c(in data: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
         let _ = RunHost::write_bytes(address, in data);
     }
     address
+}
+
+fn free_buffers(in addresses: ChunkSeq[u64]) eff [Ffi[RunHost]] {
+    for i in 0..addresses.len() {
+        RunHost::free(u64_at(in addresses, i));
+    }
+}
+
+// POSIX hosts supported here use little-endian 64-bit pointers. The byte
+// copy at base includes an extra NUL. Walk only the caller's original
+// bytes, so an empty slice yields argv[0] == NULL and a final NUL does
+// not start a new empty string.
+const POINTER_BYTES: u64 = 8;
+
+fn string_pointers(base: u64, in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut pointers = ChunkSeq::new[u8]();
+    let mut start = true;
+    for i in 0..data.len() {
+        if start {
+            let offset = pointers.len();
+            pointers.resize(add(offset, POINTER_BYTES), 0);
+            let _ = pointers.try_write_u64_le(offset, add(base, i));
+        }
+        start = data.try_get(i) == Option::Some(0);
+    }
+    pointers.resize(add(pointers.len(), POINTER_BYTES), 0);
+    pointers
+}
+
+// Keep each list's byte copy alive alongside the array until after
+// copying borrowed results. Only the array address enters the C call.
+fn prepare_lists(in call: ForeignCall, inout addresses: ChunkSeq[u64]) -> bool eff [Ffi[RunHost]] {
+    for i in 0..call.string_lists.len() {
+        let buffer = u64_at(in call.string_lists, i);
+        let base = u64_at(in addresses, buffer);
+        let start = u64_at(in call.buf_starts, buffer);
+        let end = u64_at(in call.buf_ends, buffer);
+        if base == 0 || end <= start || end > call.buf_data.len() {
+            return false;
+        }
+        let pointers = string_pointers(base, in call.buf_data[start..wrapping_sub(end, 1)]);
+        let array = to_c(in pointers.as_slice());
+        if array == 0 {
+            return false;
+        }
+        let _ = addresses.try_set(buffer, array);
+        addresses.push(base);
+    }
+    true
+}
+
+// A CWStr is a borrowed, terminated array of u16, independent of the
+// platform's wchar_t. Read only through the terminating unit and preserve
+// the bytes verbatim. A byte-sized strlen would stop inside a code unit.
+fn copy_wide_string(address: u64, inout text: ChunkSeq[u8]) -> bool eff [Ffi[RunHost]] {
+    if address == 0 || address % UTF16_UNIT_BYTES != 0 {
+        return false;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(UTF16_UNIT_BYTES, 0);
+    let mut at = address;
+    loop {
+        let _ = RunHost::read_bytes(at, inout bytes.as_slice_mut());
+        if bytes.as_slice().try_read_u16_le(0) == Option::Some(0) {
+            return true;
+        }
+        text.extend(in bytes.as_slice());
+        at = wrapping_add(at, UTF16_UNIT_BYTES);
+        if at == 0 {
+            return false;
+        }
+    }
 }
 
 // Makes `call`: binds the symbol, copies the buffers out, calls, copies
@@ -441,7 +663,15 @@ fn host_call(
     let lib_text = library_name(in machine, call.lib);
     let fun_text = function_name(in machine, call);
     let mut handle: u64 = 0;
-    if !indirect {
+    let mut callee: u64 = 0;
+    if !indirect && host.checked_object_providers {
+        callee = bound_address(in host, in symbol.as_slice());
+        if callee == 0 {
+            why.extend(in "run: unbound foreign symbol ".as_bytes());
+            why.extend(in symbol.as_slice());
+            return why;
+        }
+    } else if !indirect {
         // Assembly objects are linked by `vesper build` only.
         if library_is_static(in machine, call.lib) {
             why.extend(in "run: library ".as_bytes());
@@ -455,23 +685,27 @@ fn host_call(
         match open_library(inout host, in link.as_slice()) {
             Result::Ok(h) => handle = h,
             Result::Err(reason) => {
-                why.extend(in "run: library ".as_bytes());
-                why.extend(in lib_text.as_slice());
-                why.extend(in " links '".as_bytes());
-                why.extend(in link.as_slice());
-                why.extend(in "', which could not be loaded (".as_bytes());
-                why.extend(in reason.as_slice());
-                why.extend(in "); link it into an executable with `vesper build`".as_bytes());
-                return why;
+                return open_error(in lib_text.as_slice(), in link.as_slice(), in reason.as_slice());
             },
         }
     }
     // The buffers' C copies, and the words with their addresses.
     let mut addresses: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..call.buf_starts.len() {
-        addresses.push(to_c(
+        let address = to_c(
             in call.buf_data[u64_at(in call.buf_starts, i)..u64_at(in call.buf_ends, i)]
-        ));
+        );
+        if address == 0 {
+            free_buffers(in addresses);
+            why.extend(in "run: could not allocate a foreign argument buffer".as_bytes());
+            return why;
+        }
+        addresses.push(address);
+    }
+    if !prepare_lists(in call, inout addresses) {
+        free_buffers(in addresses);
+        why.extend(in "run: could not allocate a foreign argument buffer".as_bytes());
+        return why;
     }
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..call.words.len() {
@@ -482,7 +716,6 @@ fn host_call(
             words.push(u64_at(in addresses, buffer));
         }
     }
-    let mut callee: u64 = 0;
     let mut first: u64 = 0;
     if indirect {
         callee = word(in words.as_slice(), 0);
@@ -509,7 +742,8 @@ fn host_call(
             why.extend(in " is not a symbol of the library".as_bytes());
         },
     }
-    // C's writes go back to the buffers; a `CStr` result is read now.
+    // C's writes go back to the buffers. Copy borrowed strings before
+    // freeing any buffers the result can point into.
     if why.len() == 0 {
         for i in 0..call.buf_starts.len() {
             let written = match call.buf_written.try_get(i) {
@@ -538,11 +772,15 @@ fn host_call(
                 let _ = RunHost::read_bytes(call.raw, inout call.text.as_slice_mut());
             }
             call.has_text = true;
+        } else if result_is_cwstr(in machine, call) {
+            if copy_wide_string(call.raw, inout call.text) {
+                call.has_text = true;
+            } else {
+                why.extend(in "run: invalid wide C string address".as_bytes());
+            }
         }
     }
-    for i in 0..addresses.len() {
-        RunHost::free(u64_at(in addresses, i));
-    }
+    free_buffers(in addresses);
     why
 }
 
@@ -561,7 +799,16 @@ pub fn evaluate_with_host(
     inout host: HostState
 ) -> RunOutput eff [Ffi[RunHost]] {
     let mut machine = begin_foreign(in bytes, in libraries);
+    if host.checked_object_providers && !machine.declined && !machine.failed {
+        let why = bind_libraries(inout host, in machine);
+        if why.len() != 0 {
+            fail_foreign(inout machine, in why);
+        }
+    }
     loop {
+        if machine.failed || machine.declined {
+            break;
+        }
         let stop = run_foreign(inout machine);
         if stop != STOP_CALL {
             break;
@@ -598,4 +845,104 @@ pub fn evaluate_with_host(
     let text = foreign_message(in machine);
     message.extend(in text.as_slice());
     RunOutput { status: status, message: message }
+}
+
+test {
+    fn test_jit_prebound_symbol_dispatches_with_the_original_arity() -> bool eff [Ffi[RunHost]] {
+        let mut host = jit_host_new();
+        let mut why = ChunkSeq::new[u8]();
+        let symbol = "strlen".as_bytes();
+        let address: u64 = match RunHost::dlsym(RunHost::RTLD_DEFAULT, in symbol) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        if address == 0 || !bind_symbol(inout host, in symbol, address, inout why) {
+            return false;
+        }
+        let mut data = ChunkSeq::new[u8]();
+        data.extend(in "clock".as_bytes());
+        data.push(0);
+        let bytes = to_c(in data.as_slice());
+        if bytes == 0 {
+            return false;
+        }
+        let mut args = ChunkSeq::new[u64]();
+        args.push(bytes);
+        let result = call_words(
+            args.len(),
+            RunHost::RTLD_DEFAULT,
+            bound_address(in host, in symbol),
+            in symbol,
+            in args.as_slice()
+        );
+        RunHost::free(bytes);
+        match result {
+            Option::Some((length, _)) => length == 5,
+            Option::None => false,
+        }
+    }
+
+    fn test_jit_symbol_conflicts_fail_before_execution() -> bool {
+        let mut host = jit_host_new();
+        let mut why = ChunkSeq::new[u8]();
+        bind_symbol(inout host, in "tick".as_bytes(), 10, inout why)
+            && bind_symbol(inout host, in "tick".as_bytes(), 10, inout why)
+            && bind_symbol(inout host, in "tock".as_bytes(), 20, inout why)
+            && !bind_symbol(inout host, in "tick".as_bytes(), 20, inout why)
+            && bound_address(in host, in "tick".as_bytes()) == 10
+            && host.addresses.len() == 2
+            && why.as_slice()
+                .eq(
+                    in "run: symbol 'tick' resolves to different functions in two imported libraries"
+                        .as_bytes()
+                )
+    }
+
+    fn test_cstr_list_preserves_empty_and_unterminated_arguments() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        let empty = string_pointers(100, in bytes.as_slice());
+        if empty.len() != POINTER_BYTES || empty.as_slice().try_read_u64_le(0) != Option::Some(0) {
+            return false;
+        }
+        for byte in [97u8, 98u8, 0u8, 99u8, 0u8, 0u8, 100u8] {
+            bytes.push(byte);
+        }
+        let list = string_pointers(100, in bytes.as_slice());
+        bytes.push(0);
+        let terminated = string_pointers(100, in bytes.as_slice());
+        if list.len() != 40 || terminated.len() != list.len() {
+            return false;
+        }
+        let mut at: u64 = 0;
+        for address in [100u64, 103u64, 105u64, 106u64, 0u64] {
+            if list.as_slice().try_read_u64_le(at) != Option::Some(address)
+                || terminated.as_slice().try_read_u64_le(at) != Option::Some(address)
+            {
+                return false;
+            }
+            at = add(at, POINTER_BYTES);
+        }
+        true
+    }
+
+    fn test_cwstr_copy_stops_at_a_whole_zero_unit() -> bool eff [Ffi[RunHost]] {
+        // U+0100, a surrogate pair, an unpaired surrogate, the terminator,
+        // then a nonzero unit which does not belong to the result.
+        let mut data = ChunkSeq::new[u8]();
+        for byte in [0u8, 1u8, 61u8, 216u8, 128u8, 222u8, 0u8, 216u8, 0u8, 0u8, 97u8, 0u8] {
+            data.push(byte);
+        }
+        let address = to_c(in data.as_slice());
+        if address == 0 {
+            return false;
+        }
+        let mut text = ChunkSeq::new[u8]();
+        let copied = copy_wide_string(address, inout text);
+        let mut empty = ChunkSeq::new[u8]();
+        let terminator = wrapping_mul(4, UTF16_UNIT_BYTES);
+        let copied_empty = copy_wide_string(wrapping_add(address, terminator), inout empty);
+        let misaligned = copy_wide_string(wrapping_add(address, 1), inout empty);
+        RunHost::free(address);
+        copied && text.eq(in data[0..terminator]) && copied_empty && empty.len() == 0 && !misaligned
+    }
 }

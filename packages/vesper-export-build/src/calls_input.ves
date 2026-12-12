@@ -24,10 +24,11 @@ use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
 use @vesper/stage2::{
     Lowered, called_libraries, foreign_gate_plan, foreign_target_refusal, profile_heap,
-    put_foreign_facts, put_handler_facts, stage2_lower_dir_tensor
+    put_foreign_facts, put_handler_facts, stage2_lower_dir_for_evaluation, stage2_lower_dir_tensor
 };
 use @vesper/stage2::loader::{PackageGraph};
-use self::{foreign_inputs_with_discovery, link_plan_for};
+use @vesper/stage2::ffi::{jit_calls_checked, jit_imports};
+use self::{foreign_inputs_with_discovery, jit_object_error, link_plan_for};
 
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
@@ -329,6 +330,8 @@ pub fn stage2_calls_input(
 
 // No instance wrappers.
 const NO_WRAPPERS: Str = "";
+const FOREIGN_INPUT_FAILED: Str = "foreign imports do not read";
+const VERIFIED_JIT_UNSUPPORTED: Str = "Stage 2 JIT does not support this package's verified capabilities";
 
 // No tensor source: the root module is parsed.
 const NO_TENSOR_SOURCE: Str = "";
@@ -450,6 +453,90 @@ pub fn stage2_entry_calls_input(
     )
 }
 
+// Keep the preflight guard and the native verifier on the same set of
+// capability rows, including ones on functions other than the entry.
+pub fn jit_needs_verification(in lw: Lowered) -> bool {
+    needs_verifiers(in lw, names_effect(in lw, in DET_FLOAT))
+}
+
+// Prepare a package entry for in-process evaluation. Keep the checked IR,
+// including the AST's handler and closure tables, instead of projecting it
+// into the native code generator's calls wire.
+pub fn stage2_lower_jit_entry(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in triple: Slice[u8],
+    ast_optimize: bool,
+    inout effects: ChunkSeq[u32],
+    inout libraries: ChunkSeq[u64],
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let mut graph: Option[PackageGraph] = Option::None;
+    let sources = match foreign_inputs_with_discovery(in root_dir, in os, in triple, inout graph) {
+        Option::Some(found) => found,
+        Option::None => {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        },
+    };
+    let mut lw = stage2_lower_dir_for_evaluation(
+        in root_dir,
+        in os,
+        in sources,
+        in graph,
+        ast_optimize,
+        inout err
+    )?;
+    if jit_needs_verification(in lw) {
+        err.extend(in VERIFIED_JIT_UNSUPPORTED.as_bytes());
+        return Option::None;
+    }
+    if sources.len() != 0 {
+        let called = called_libraries(in lw.low.program, in lw.low.ctx.names);
+        let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
+        if !jit_calls_checked(
+            in lw.foreign,
+            in lw.low.ast,
+            inout lw.low.ctx.names,
+            in lw.low.ctx.types,
+            in lw.low.ctx.world,
+            in lw.low.program,
+            inout selected
+        ) {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        }
+        if let Option::Some(packages) = graph {
+            if jit_object_error(in packages, in sources, in selected, inout err) {
+                return Option::None;
+            }
+        } else {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        }
+        let refusal = foreign_target_refusal(inout lw.foreign, in called, in triple);
+        if refusal.len() != 0 {
+            err.extend(in refusal.as_slice());
+            return Option::None;
+        }
+        if !jit_imports(
+            in lw.foreign,
+            in sources,
+            in selected,
+            inout lw.low.ctx.names,
+            inout effects,
+            inout libraries
+        ) {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        }
+        if selected.len() == 0 {
+            libraries.clear();
+        }
+    }
+    Option::Some(lw)
+}
+
 // Executables historically leave the AST as checked. JIT accepts separate
 // AST and IR optimization options, which select independent passes.
 pub fn stage2_entry_calls_input_with_optimizers(
@@ -510,7 +597,7 @@ fn calls_input_of(
     ) {
         Option::Some(s) => s,
         Option::None => {
-            err.extend(in "foreign imports do not read".as_bytes());
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
             return CallsInput {
                 declined: CALLS_FRONT_END,
                 err: err,
@@ -731,9 +818,7 @@ fn calls_input_from_lowered(
     }
     let views = element_view_spans(inout lw);
     let det_float = names_effect(in lw, in DET_FLOAT);
-    let verified = det_float
-        || names_effect(in lw, in CONST_TIME)
-        || names_effect(in lw, in REALTIME);
+    let verified = needs_verifiers(in lw, det_float);
     let foreign = lw.foreign.order.len() != 0;
     let libraries = called_libraries(in lw.low.program, in lw.low.ctx.names);
     let effect_types = effect_types(inout lw);
@@ -948,6 +1033,10 @@ fn put_section(
     true
 }
 
+fn needs_verifiers(in lw: Lowered, det_float: bool) -> bool {
+    det_float || names_effect(in lw, in CONST_TIME) || names_effect(in lw, in REALTIME)
+}
+
 // Whether some function's row (closures and handlers are functions of
 // their own here) names the effect `effect` (for `DetFloat`,
 // `needs_nan_canonicalization`).
@@ -1038,7 +1127,7 @@ const BOUND_WORDS: u64 = 2;
 // and each once; none when there are none. An element type whose mode is
 // unknown here counts as a view; a type parameter takes the bound of the
 // graph it is read in (`T: mod copy` is a copy element, not a view).
-fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
+pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // the scrutinee spans, and whether each is `try_get_mut`
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();

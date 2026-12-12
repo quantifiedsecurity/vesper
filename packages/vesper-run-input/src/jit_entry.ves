@@ -1,0 +1,118 @@
+// The package JIT evaluates a checked program. Exercise the same entry
+// contract here without requiring a platform JIT, linker or filesystem.
+use @vesper/check-lower-input::{lowered_run_source};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/run::{RUN_ERROR, RUN_OK};
+use self::{imported_jit_entry_error, lowered_entry_error, lowered_jit_entry_error, run_checked_ir};
+use self::bindings::{empty_bindings};
+
+const SCALARS: Str = "fn mix(n: i64) -> i64 { if n > 3 { wrapping_sub(2, n) } else { wrapping_add(n, 1) } } fn main() -> i64 { wrapping_add(mix(43), mix(2)) } fn decision() -> bool { mix(43) < mix(2) } fn opposite() -> bool { mix(43) > mix(2) } fn maximum() -> u64 { wrapping_u64(wrapping_sub(0i64, 1)) } fn small() -> u8 { 1 } fn pair() -> (u64, u64) { (1, 2) } fn empty() {}";
+const TEST_FUEL: u64 = 1000;
+const RECURSION_FUEL: u64 = 1000000;
+const RECURSION: Str = "const LEAF: u64 = 3; fn fold(n: u64, flag: bool) -> u64 { if n == 0 { if flag { LEAF } else { 7 } } else { let prev = wrapping_sub(n, 1); wrapping_add(fold(prev, false), fold(prev, true)) } } fn main() -> u64 { fold(12, true) }";
+const PAIR_RECURSION: Str = "fn pair(n: u64) -> (u64, bool) { if n == 0 { (3, false) } else { let (value, flag) = pair(wrapping_sub(n, 1)); (wrapping_add(value, 2), !flag) } } fn main() -> u64 { let (value, flag) = pair(5); if flag { value } else { 0 } }";
+
+test {
+    fn test_host_imports_cannot_authorize_ordinary_effects() -> bool {
+        let mut why: u64 = 0;
+        let mut atomic = false;
+        let source = "fn denied() -> u64 eff [Fail[RuntimeError]] { 7 }";
+        let l = match lowered_run_source(in source, inout atomic, inout why) {
+            Option::Some(l) => l,
+            Option::None => return false,
+        };
+        let mut bindings = empty_bindings();
+        let mut imports = ChunkSeq::new[u32]();
+        imports.push(l.ctx.names.lookup(in "Fail".as_bytes()));
+        let why = imported_jit_entry_error(in l, in "denied", in imports, inout bindings);
+        matches_text(in why.as_bytes(), in "native entry must handle all effects")
+            && bindings.host_effects.len() == 0
+    }
+
+    fn matches_text(in actual: Slice[u8], in expected: Str) -> bool {
+        let bytes = expected.as_bytes();
+        if bytes.len() != actual.len() {
+            return false;
+        }
+        for i in 0..bytes.len() {
+            if bytes.try_get(i) != actual.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_jit_checks_parameters_and_declared_scalar_results() -> bool {
+        let mut why: u64 = 0;
+        let mut atomic = false;
+        let l = match lowered_run_source(in SCALARS, inout atomic, inout why) {
+            Option::Some(l) => l,
+            Option::None => return false,
+        };
+        matches_text(
+            in lowered_jit_entry_error(in l, in "other").as_bytes(),
+            in "missing entry function"
+        )
+            && matches_text(
+                in lowered_jit_entry_error(in l, in "mix").as_bytes(),
+                in "JIT entry must take no arguments"
+            )
+            && matches_text(
+                in lowered_jit_entry_error(in l, in "pair").as_bytes(),
+                in "Stage 2 JIT does not support this entry result type"
+            )
+            && lowered_entry_error(in l, in "pair").len() == 0
+            && lowered_jit_entry_error(in l, in "small").len() == 0
+    }
+
+    fn displays(inout l: L, in entry: Str, in want: Str) -> bool {
+        if lowered_jit_entry_error(in l, in entry).len() != 0 {
+            return false;
+        }
+        let bindings = empty_bindings();
+        let answer = run_checked_ir(inout l, in entry, TEST_FUEL, in bindings);
+        answer.status == RUN_OK && matches_text(in answer.message.as_slice(), in want)
+    }
+
+    fn test_jit_displays_a_signed_word_and_unsigned_maximum_and_bools() -> bool {
+        let mut why: u64 = 0;
+        let mut atomic = false;
+        let mut l = match lowered_run_source(in SCALARS, inout atomic, inout why) {
+            Option::Some(l) => l,
+            Option::None => return false,
+        };
+        displays(inout l, in "main", in "-38")
+            && displays(inout l, in "small", in "1")
+            && displays(inout l, in "empty", in "()")
+            && displays(inout l, in "maximum", in "18446744073709551615")
+            && displays(inout l, in "decision", in "true")
+            && displays(inout l, in "opposite", in "false")
+    }
+
+    fn test_recursive_frames_preserve_values_and_fuel() -> bool {
+        let mut why: u64 = 0;
+        let mut atomic = false;
+        let mut lowered = match lowered_run_source(in RECURSION, inout atomic, inout why) {
+            Option::Some(l) => l,
+            Option::None => return false,
+        };
+        let bindings = empty_bindings();
+        let limited = run_checked_ir(inout lowered, in "main", TEST_FUEL, in bindings);
+        let complete = run_checked_ir(inout lowered, in "main", RECURSION_FUEL, in bindings);
+        // Each sibling pair contributes 7 + 3 at the leaves.
+        limited.status == RUN_ERROR
+            && matches_text(in limited.message.as_slice(), in "execution fuel exhausted")
+            && complete.status == RUN_OK
+            && matches_text(in complete.message.as_slice(), in "20480")
+    }
+
+    fn test_recursive_aggregate_results_keep_their_backing_store() -> bool {
+        let mut why: u64 = 0;
+        let mut atomic = false;
+        let mut lowered = match lowered_run_source(in PAIR_RECURSION, inout atomic, inout why) {
+            Option::Some(l) => l,
+            Option::None => return false,
+        };
+        displays(inout lowered, in "main", in "13")
+    }
+}

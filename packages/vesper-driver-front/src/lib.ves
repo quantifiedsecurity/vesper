@@ -15,9 +15,10 @@ use self::host::{
 };
 use @vesper/driver::{
     Args, Options, args_new, args_push, parse, parsed_ok, parsed_help, parsed_script_help,
-    command_code, cmd_none, cmd_check, cmd_build, cmd_emit, slot_input, slot_output, slot_format,
-    slot_target, slot_package, slot_entry, has, is, value_start, value_end, lib_mode, native_output,
-    package_checks, record, record_format as driver_record_format
+    command_code, cmd_none, cmd_check, cmd_build, cmd_emit, cmd_jit, exclusive, slot_input,
+    slot_output, slot_format, slot_target, slot_package, slot_entry, has, is, value_start,
+    value_end, lib_mode, native_output, package_checks, record,
+    record_format as driver_record_format
 };
 use @vesper/driver::triple::{is_freestanding};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -701,6 +702,27 @@ pub fn drive_front_measured(
     diagnostic_dawn: Option[bool],
     inout stats: FrontStats
 ) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    drive_front_with_jit(inout s, in o, diagnostic_dawn, inout stats, false)
+}
+
+// The checked package evaluator reads and checks the package's own imports.
+// Only the CLI using that evaluator can handle a foreign JIT request here.
+pub fn drive_front_for_package_jit(
+    inout s: HostSession,
+    in o: Options,
+    diagnostic_dawn: Option[bool],
+    inout stats: FrontStats
+) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    drive_front_with_jit(inout s, in o, diagnostic_dawn, inout stats, true)
+}
+
+fn drive_front_with_jit(
+    inout s: HostSession,
+    in o: Options,
+    diagnostic_dawn: Option[bool],
+    inout stats: FrontStats,
+    package_jit: bool
+) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let c = o.command;
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
@@ -789,7 +811,12 @@ pub fn drive_front_measured(
         // imports build from its directory, as `build` does (the request
         // carries the libraries, and the C symbols stay undefined): no
         // `.vsys` pass, which answers `check`, `run` and `jit`.
-        if o.command == cmd_emit() && native_output(in o) {
+        let checked_jit = package_jit
+            && package
+            && c == cmd_jit()
+            && !o.include_tests
+            && !exclusive(in o);
+        if checked_jit || (o.command == cmd_emit() && native_output(in o)) {
             return FrontEnd::FrontChecked(source, held);
         }
         return FrontEnd::FrontDone(pass(inout s, step_vsys_run()));

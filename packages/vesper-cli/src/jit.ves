@@ -1,0 +1,147 @@
+// Package counterpart of the source-file JIT. Keep the package loader's
+// module resolution and independent optimizer flags, then execute the
+// selected entry in-process on the checked IR. Native verification can
+// inspect a separately compiled object before evaluation. Never link it.
+use @vesper/driver::{Options, eq, item_count, list_link_search};
+use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
+use @vesper/export-build::{target_os};
+use @vesper/export-build::calls_input::{element_view_spans, stage2_lower_jit_entry};
+use @vesper/run::{RUN_OK, RunOutput, evaluate};
+use @vesper/run-host::{jit_host_new, add_search_dir, evaluate_with_host};
+use @vesper/run-input::{ENTRY_MISSING, checked_ir_bytes, imported_jit_entry_error};
+use @vesper/run-input::bindings::{ObjectTable, empty_bindings};
+
+// The native JIT ignores the evaluator's --fuel setting. Use its largest
+// budget so selecting a package entry retains that behavior.
+const JIT_FUEL: u64 = 18446744073709551615;
+const LOWERING_FAILED: Str = "Stage 2 could not lower this package for JIT compilation";
+const HOST_ERROR: Str = "Codegen: run: ";
+const JIT_ERROR: Str = "jit: ";
+const HOST_COMMAND: Str = "`vesper run` ";
+const JIT_COMMAND: Str = "`vesper jit` ";
+
+// The shared host reports loader errors for run, wrapped by FfiError.
+// JIT's symbol loader reports its own command directly. Keep the actual
+// error details and let the CLI add its usual "vesper: " prefix.
+fn jit_host_message(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    if text.len() >= HOST_ERROR.len() && eq(in text[0..HOST_ERROR.len()], in HOST_ERROR) {
+        message.extend(in JIT_ERROR.as_bytes());
+        let start = HOST_ERROR.len();
+        message.extend(in text[start..text.len()]);
+    } else if text.len() >= HOST_COMMAND.len()
+        && eq(in text[0..HOST_COMMAND.len()], in HOST_COMMAND)
+    {
+        message.extend(in JIT_COMMAND.as_bytes());
+        let start = HOST_COMMAND.len();
+        message.extend(in text[start..text.len()]);
+    } else {
+        message.extend(in text);
+    }
+    message
+}
+
+test {
+    fn test_host_errors_keep_the_jit_command_and_original_detail() -> bool {
+        let loader = jit_host_message(in "Codegen: run: library Clock links 'clock'".as_bytes());
+        let platform = jit_host_message(in "`vesper run` is unavailable on this target".as_bytes());
+        let other = jit_host_message(in "Codegen: invalid result".as_bytes());
+        loader.as_slice().eq(in "jit: library Clock links 'clock'".as_bytes())
+            && platform.as_slice().eq(in "`vesper jit` is unavailable on this target".as_bytes())
+            && other.as_slice().eq(in "Codegen: invalid result".as_bytes())
+    }
+}
+
+fn run_imports(
+    in program: Slice[u8],
+    in libraries: Slice[u64],
+    in options: Options
+) -> RunOutput eff [Ffi[RunHost]] {
+    let mut host = jit_host_new();
+    for i in 0..item_count(in options) {
+        if options.item_kind.try_get(i) == Option::Some(list_link_search()) {
+            let start = options.item_start.try_get(i).unwrap_or(0);
+            let end = options.item_end.try_get(i).unwrap_or(0);
+            add_search_dir(inout host, in options.text[start..end]);
+        }
+    }
+    evaluate_with_host(in program, in libraries, inout host)
+}
+
+pub fn jit_package(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    ast_optimize: bool,
+    optimize: bool,
+    in options: Options
+) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[RunHost]] {
+    let os = target_os(in triple);
+    let mut err = ChunkSeq::new[u8]();
+    let mut effects = ChunkSeq::new[u32]();
+    let mut libraries = ChunkSeq::new[u64]();
+    let mut lw = match stage2_lower_jit_entry(
+        in root,
+        in os.as_slice(),
+        in triple,
+        ast_optimize,
+        inout effects,
+        inout libraries,
+        inout err
+    ) {
+        Option::Some(lw) => lw,
+        Option::None => {
+            if err.len() == 0 {
+                err.extend(in LOWERING_FAILED.as_bytes());
+            }
+            return (false, err);
+        },
+    };
+    let name = match String::from_utf8(in entry) {
+        Option::Some(name) => name,
+        Option::None => {
+            err.extend(in ENTRY_MISSING.as_bytes());
+            return (false, err);
+        },
+    };
+    let mut bindings = empty_bindings();
+    let reason = imported_jit_entry_error(in lw.low, in name.as_str(), in effects, inout bindings);
+    if reason.len() != 0 {
+        err.extend(in reason.as_bytes());
+        return (false, err);
+    }
+    if lw.low.skipped != 0 || (optimize && optimize_for_evaluation(inout lw.low) != IrStatus::Ok) {
+        err.extend(in LOWERING_FAILED.as_bytes());
+        return (false, err);
+    }
+    bindings.views = element_view_spans(inout lw);
+    bindings.stubs.extend(in lw.dyn_out.stubs.as_slice());
+    bindings.stub_slots.extend(in lw.dyn_out.stub_slots.as_slice());
+    bindings.methods.extend(in lw.dyn_out.slots.as_slice());
+    for i in 0..lw.dyn_out.vtabs.len() {
+        if let Option::Some(v) = lw.dyn_out.vtabs.try_get(i) {
+            bindings.tables.push(ObjectTable {
+                object: v.object,
+                concrete: v.self_ty,
+                start: v.t0,
+                count: v.tn
+            });
+        }
+    }
+    // Freeze the evaluator's input before native projection consumes type
+    // information. Both execution paths must pass the same verification
+    // point before any user code or host operation runs.
+    let program = match checked_ir_bytes(inout lw.low, in name.as_str(), JIT_FUEL, in bindings) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(problem) => return (false, problem.message),
+    };
+    if libraries.len() != 0 {
+        let answer = run_imports(in program.as_slice(), in libraries.as_slice(), in options);
+        if answer.status != RUN_OK {
+            return (false, jit_host_message(in answer.message.as_slice()));
+        }
+        return (true, answer.message);
+    }
+    let answer = evaluate(in program.as_slice());
+    (answer.status == RUN_OK, answer.message)
+}

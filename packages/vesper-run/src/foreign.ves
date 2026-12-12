@@ -13,14 +13,14 @@
 //   words point into, and for each buffer whether C writes it;
 // - `answer_foreign_call` takes the call after the host made it (the raw
 //   result word, the OS error, the bytes of each buffer C may have written,
-//   the string a `CStr` result points at) and writes the `inout` arguments
+//   the string a `CStr` or `CWStr` result points at) and writes the `inout` arguments
 //   and the call's value back into the machine.
 //
 // The host (@vesper/run-host) binds the library's symbol with `dlsym` and
 // calls it with the words, which is the only part that touches C. Every
 // layout comes from the library's descriptors, which the input carries as
 // their canonical bytes (`read_libraries`): wire structs field by field,
-// slices element by element, `CStr` arguments as terminated copies, `errno`
+// slices element by element, `CStr` and `CWStr` as terminated copies, `errno`
 // results paired with the OS error code.
 //
 // A call this evaluator does not run gives the error text of the Rust
@@ -60,6 +60,8 @@ pub const MAX_WORDS: u64 = 10;
 // Bytes of one word of a marshalled argument buffer, and the width of the
 // OS error code.
 const WORD_BYTES: u64 = 8;
+// A CWStr consists of UTF-16 code units, including its terminating zero.
+pub const UTF16_UNIT_BYTES: u64 = 2;
 // Added to a byte count before dividing by `WORD_BYTES` to round up.
 const WORD_ROUND: u64 = 7;
 // `FOREIGN_PREFIX`'s length (`Ffi$`).
@@ -90,15 +92,17 @@ pub struct ForeignCall {
     buf_ends: ChunkSeq[u64],
     // Whether C may write buffer `i`.
     buf_written: ChunkSeq[bool],
+    // Buffer indices whose words pass an array of string pointers.
+    string_lists: ChunkSeq[u64],
     // Per parameter: its buffer (or NONE64) and its element count.
     param_bufs: ChunkSeq[u64],
     param_lens: ChunkSeq[u64],
-    // A `CStr` argument held a NUL byte at this offset: no call is made and
+    // A string argument held a NUL at this code unit offset: no call is made and
     // the answer is `Err(ForeignInvalid { raw })`.
     refused: bool,
     refused_at: u64,
     // After the call: the raw result word, the OS error, and the C string a
-    // `CStr` result points at (`has_text`).
+    // `CStr` or `CWStr` result points at, without the terminator (`has_text`).
     raw: u64,
     os_error: u64,
     has_text: bool,
@@ -115,6 +119,7 @@ pub fn call_new() -> ForeignCall {
         buf_starts: ChunkSeq::new[u64](),
         buf_ends: ChunkSeq::new[u64](),
         buf_written: ChunkSeq::new[bool](),
+        string_lists: ChunkSeq::new[u64](),
         param_bufs: ChunkSeq::new[u64](),
         param_lens: ChunkSeq::new[u64](),
         refused: false,
@@ -193,11 +198,36 @@ pub fn function_name(in machine: M, call: ForeignCall) -> ChunkSeq[u8] {
 
 // The C symbol the call binds: `#[link_name]`, else the function's name.
 pub fn call_symbol(in machine: M, call: ForeignCall) -> ChunkSeq[u8] {
-    let fun = machine.fs.fun(call.fun);
+    link_symbol(in machine, machine.fs.fun(call.fun))
+}
+
+fn link_symbol(in machine: M, fun: Fun) -> ChunkSeq[u8] {
     if fun.link != NONE32 {
         return desc_bytes(in machine, fun.link);
     }
     desc_bytes(in machine, fun.sym)
+}
+
+pub fn library_count(in machine: M) -> u64 {
+    machine.fs.libs.len()
+}
+
+pub fn library_is_isolated(in machine: M, index: u64) -> bool {
+    machine.fs.lib(index).handler == H_MPK
+}
+
+// Each selected library contributes all direct declarations, including
+// aliases. A callback type has no independent symbol to resolve.
+pub fn library_symbols(in machine: M, index: u64) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut symbols = ChunkSeq::new[ChunkSeq[u8]]();
+    let lib = machine.fs.lib(index);
+    for i in 0..lib.fun_count {
+        let fun = machine.fs.fun(add(lib.fun_start, i));
+        if !fun.indirect {
+            symbols.push(link_symbol(in machine, fun));
+        }
+    }
+    symbols
 }
 
 // Whether the call is a callback type's: its first word is the C function
@@ -356,7 +386,8 @@ fn fail_bytes(inout machine: M, in text: ChunkSeq[u8]) {
 // Whether `fun` takes a C string (`FunctionDescriptor::takes_cstr`).
 fn takes_cstr(in machine: M, fun: Fun) -> bool {
     for i in 0..fun.param_count {
-        if machine.fs.par(add(fun.param_start, i)).tag == P_CSTR {
+        let tag = machine.fs.par(add(fun.param_start, i)).tag;
+        if tag == P_CSTR || tag == P_CWSTR {
             return true;
         }
     }
@@ -738,6 +769,46 @@ fn push_address(inout call: ForeignCall, buffer: u64) {
     call.word_bufs.push(buffer);
 }
 
+// Each buffer becomes a separate, aligned allocation on the host. All
+// supported hosts are little-endian. Preserve the code units (even lone
+// surrogates), and report the first zero's element index, not a byte offset.
+fn marshal_string(
+    inout machine: M,
+    inout call: ForeignCall,
+    index: u64,
+    in items: ChunkSeq[Val],
+    tag: u8
+) {
+    let wide = tag == P_CWSTR;
+    let width = if wide { UTF16_UNIT_BYTES } else { 1 };
+    let size = wrapping_mul(inc(items.len()), width);
+    let buffer = new_buffer(inout call, size, false);
+    let mut at = buffer_start(in call, buffer);
+    for k in 0..items.len() {
+        let raw = int_word(inout machine, val_in(in items, k));
+        let word = if wide {
+            widen_u64(wrapping_u16(raw))
+        } else {
+            raw & BYTE_MASK
+        };
+        // A CStrList uses NUL to separate strings, including empty ones.
+        if tag != P_CSTR_LIST && word == 0 && !call.refused {
+            call.refused = true;
+            call.refused_at = k;
+        }
+        set_word(inout call.buf_data, at, word, width, false);
+        at = add(at, width);
+    }
+    // new_buffer zero-filled the final unit.
+    if !machine.failed && !call.refused {
+        if tag == P_CSTR_LIST {
+            call.string_lists.push(buffer);
+        }
+        set_param(inout call, index, buffer, items.len());
+        push_address(inout call, buffer);
+    }
+}
+
 // The discriminant a variant name has in enum `name` of the library.
 fn enum_word(inout machine: M, lib: u64, name: u32, value: Val) -> u64 {
     if value.tag != T_DATA {
@@ -868,30 +939,12 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
         } else if par.tag == P_HANDLE {
             let word = handle_word(inout machine, value);
             push_word(inout call, word);
-        } else if par.tag == P_CSTR {
+        } else if par.tag == P_CSTR || par.tag == P_CWSTR || par.tag == P_CSTR_LIST {
             let items = elements(inout machine, value);
-            let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            for k in 0..items.len() {
-                bytes.push(wrapping_u8(int_word(inout machine, val_in(in items, k)) & BYTE_MASK));
-            }
-            for k in 0..bytes.len() {
-                if !call.refused && u8_at(in bytes, k) == 0 {
-                    call.refused = true;
-                    call.refused_at = k;
-                }
-            }
+            marshal_string(inout machine, inout call, i, in items, par.tag);
             if call.refused {
                 return call;
             }
-            let buffer = new_buffer(inout call, inc(bytes.len()), false);
-            // A terminated copy: the buffer is one longer than the string, and
-            // zero-filled, so the NUL is already there.
-            let start = buffer_start(in call, buffer);
-            for k in 0..bytes.len() {
-                let ok = call.buf_data.try_set(add(start, k), u8_at(in bytes, k));
-            }
-            set_param(inout call, i, buffer, 0);
-            push_address(inout call, buffer);
         } else if par.tag == P_SLICE {
             let (present, payload) = option_payload(inout machine, value, par.nullable);
             if !present {
@@ -931,8 +984,7 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
                 push_address(inout call, buffer);
             }
         } else {
-            // `CWStr` and `CStrList` arguments are not marshalled yet.
-            decline(inout machine, "a foreign call passing a wide or listed C string: ", fun.sym);
+            decline(inout machine, "an unsupported foreign parameter in ", fun.sym);
             return call;
         }
         if machine.failed || machine.declined {
@@ -1011,15 +1063,16 @@ fn handle_val(inout machine: M, name: u32, word: u64) -> Val {
     make(inout machine, T_DATA, ctor, kid_start)
 }
 
-// A `ChunkSeq` of the bytes of `bytes`.
-fn byte_seq(inout machine: M, in bytes: ChunkSeq[u8]) -> Val {
+// A copy of the units of a non-null borrowed C string.
+fn string_seq(inout machine: M, in bytes: ChunkSeq[u8], wide: bool) -> Val {
+    let width = if wide { UTF16_UNIT_BYTES } else { 1 };
+    let kind = if wide { K_U16 } else { K_U8 };
     let seq = new_seq(inout machine);
-    for i in 0..bytes.len() {
-        push_item(
-            inout machine,
-            seq.payload,
-            Val { tag: K_U8, payload: widen_u64(u8_at(in bytes, i)) }
-        );
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        let word = get_word(in bytes, at, width, false);
+        push_item(inout machine, seq.payload, Val { tag: kind, payload: word });
+        at = add(at, width);
     }
     seq
 }
@@ -1103,11 +1156,15 @@ fn foreign_value(inout machine: M, lib: u64, fun: Fun, in call: ForeignCall) -> 
         }
         return result_val(inout machine, true, scalar_val(SC_U64, raw));
     }
-    if t.tag == VT_CSTR {
+    if t.tag == VT_CSTR || t.tag == VT_CWSTR {
         if raw == 0 {
             return none_val(inout machine);
         }
-        let seq = byte_seq(inout machine, in call.text);
+        if t.tag == VT_CWSTR && (!call.has_text || call.text.len() % UTF16_UNIT_BYTES != 0) {
+            fail(inout machine, "missing or incomplete wide C string result");
+            return unit();
+        }
+        let seq = string_seq(inout machine, in call.text, t.tag == VT_CWSTR);
         return some_val(inout machine, seq);
     }
     decline(inout machine, "a foreign result of a wide string or a float", NONE32);
@@ -1121,6 +1178,10 @@ fn lib_name(in machine: M, lib: u64) -> u32 {
 // Whether the host must read the C string a `CStr` result points at.
 pub fn result_is_cstr(in machine: M, call: ForeignCall) -> bool {
     machine.fs.fun(call.fun).result.tag == VT_CSTR && call.raw != 0
+}
+
+pub fn result_is_cwstr(in machine: M, call: ForeignCall) -> bool {
+    machine.fs.fun(call.fun).result.tag == VT_CWSTR && call.raw != 0
 }
 
 // Takes the host's answer: C's writes to `inout` slices and pointers go
@@ -1229,4 +1290,159 @@ fn deliver(inout machine: M, value: Val) {
     machine.ret_value = value;
     machine.control = self::machine::C_RET;
     machine.foreign_wait = false;
+}
+
+test {
+    // One stopped operation: fn copy(nocapture in s: CWStr) -> ForeignVal[Option[CWStr]].
+    fn wide_call_machine(in units: Slice[u16]) -> M {
+        let ctx = @vesper/check-data::input::ctx_new();
+        let program = @vesper/place-ir::program_new();
+        let mut machine = self::machine::machine_new(sink ctx, sink program, 1);
+        let mut lib = machine.fs.lib(0);
+        lib.name = machine.fs.intern(in "Wide".as_bytes());
+        lib.fun_count = 1;
+        machine.fs.libs.push(lib);
+        let mut fun = machine.fs.fun(0);
+        fun.sym = machine.fs.intern(in "copy".as_bytes());
+        fun.param_count = 1;
+        fun.result.tag = VT_CWSTR;
+        machine.fs.funs.push(fun);
+        let mut par = machine.fs.par(0);
+        par.tag = P_CWSTR;
+        machine.fs.params.push(par);
+        machine.foreign_effect = machine.ctx.names.intern(in "Ffi$Wide".as_bytes());
+        machine.foreign_op = machine.ctx.names.intern(in "copy".as_bytes());
+        machine.some_sym = machine.ctx.names.intern(in "Some".as_bytes());
+        machine.none_sym = machine.ctx.names.intern(in "None".as_bytes());
+        let seq = new_seq(inout machine);
+        for i in 0..units.len() {
+            let word = widen_u64(units.try_get(i).unwrap_or(0));
+            push_item(inout machine, seq.payload, Val { tag: K_U16, payload: word });
+        }
+        machine.arg_vals.push(seq);
+        machine
+    }
+
+    fn test_cstr_list_keeps_separators_and_terminates_last_string() -> bool {
+        let units = ChunkSeq::new[u16]();
+        let mut machine = wide_call_machine(in units.as_slice());
+        let mut par = machine.fs.par(0);
+        par.tag = P_CSTR_LIST;
+        let _ = machine.fs.params.try_set(0, par);
+        let seq = new_seq(inout machine);
+        for byte in [0u8, 97u8, 0u8, 0u8, 98u8] {
+            push_item(inout machine, seq.payload, Val { tag: K_U8, payload: widen_u64(byte) });
+        }
+        let _ = machine.arg_vals.try_set(0, seq);
+        let call = take_foreign_call(inout machine);
+        !machine.failed
+            && !machine.declined
+            && !call.refused
+            && call.word_bufs.len() == 1
+            && call.string_lists.len() == 1
+            && call.string_lists.try_get(0) == call.word_bufs.try_get(0)
+            && call.buf_data.len() == 6
+            && call.buf_data.try_get(0) == Option::Some(0)
+            && call.buf_data.try_get(1) == Option::Some(97)
+            && call.buf_data.try_get(2) == Option::Some(0)
+            && call.buf_data.try_get(3) == Option::Some(0)
+            && call.buf_data.try_get(4) == Option::Some(98)
+            && call.buf_data.try_get(5) == Option::Some(0)
+    }
+
+    fn test_cwstr_round_trip_preserves_units() -> bool {
+        let mut units = ChunkSeq::new[u16]();
+        for word in [256u16, 55357u16, 56960u16, 55296u16] {
+            units.push(word);
+        }
+        let mut machine = wide_call_machine(in units.as_slice());
+        let mut call = take_foreign_call(inout machine);
+        let bytes = wrapping_mul(units.len(), UTF16_UNIT_BYTES);
+        if machine.failed
+            || machine.declined
+            || call.refused
+            || call.words.len() != 1
+            || call.buf_data.len() != add(bytes, UTF16_UNIT_BYTES)
+            || call.buf_data.as_slice().try_read_u16_le(bytes) != Option::Some(0)
+        {
+            return false;
+        }
+        for i in 0..units.len() {
+            let offset = wrapping_mul(i, UTF16_UNIT_BYTES);
+            if call.buf_data.as_slice().try_read_u16_le(offset) != units.try_get(i) {
+                return false;
+            }
+        }
+        // Simulate the host's nonnull reply with the terminator stripped.
+        call.raw = UTF16_UNIT_BYTES;
+        if !result_is_cwstr(in machine, call) || result_is_cstr(in machine, call) {
+            return false;
+        }
+        call.has_text = true;
+        call.text.extend(in call.buf_data[0..bytes]);
+        answer_foreign_call(inout machine, in call);
+        let ok = agg(in machine, machine.ret_value);
+        let some = agg(in machine, kid(in machine, ok.kid_start));
+        if machine.failed
+            || machine.declined
+            || ok.ctor != machine.ctx.names.lookup(in "Ok".as_bytes())
+            || some.ctor != machine.some_sym
+        {
+            return false;
+        }
+        let seq = kid(in machine, some.kid_start);
+        let view = seq_view(inout machine, seq);
+        for i in 0..units.len() {
+            let value = item(in machine, view, i);
+            if value.tag != K_U16 || value.payload != widen_u64(units.try_get(i).unwrap_or(0)) {
+                return false;
+            }
+        }
+        ! machine.failed && view.len == units.len()
+    }
+
+    fn test_cwstr_refuses_first_nul_by_unit() -> bool {
+        let mut units = ChunkSeq::new[u16]();
+        for word in [256u16, 97u16, 0u16, 0u16] {
+            units.push(word);
+        }
+        let mut machine = wide_call_machine(in units.as_slice());
+        let call = take_foreign_call(inout machine);
+        if !call.refused || call.refused_at != 2 || call.words.len() != 0 {
+            return false;
+        }
+        answer_foreign_call(inout machine, in call);
+        let err = agg(in machine, machine.ret_value);
+        let invalid = agg(in machine, kid(in machine, err.kid_start));
+        !machine.failed
+            && !machine.declined
+            && err.ctor == machine.ctx.names.lookup(in "Err".as_bytes())
+            && kid(in machine, invalid.kid_start).payload == 2
+    }
+
+    fn test_cwstr_null_empty_and_truncated_results() -> bool {
+        let units = ChunkSeq::new[u16]();
+        let mut machine = wide_call_machine(in units.as_slice());
+        let mut call = take_foreign_call(inout machine);
+        let fun = machine.fs.fun(0);
+        let none = foreign_value(inout machine, 0, fun, in call);
+        if result_is_cwstr(in machine, call)
+            || agg(in machine, none).ctor != machine.none_sym
+            || call.buf_data.len() != UTF16_UNIT_BYTES
+        {
+            return false;
+        }
+        call.raw = UTF16_UNIT_BYTES;
+        call.has_text = true;
+        let empty = foreign_value(inout machine, 0, fun, in call);
+        let some = agg(in machine, empty);
+        let seq = kid(in machine, some.kid_start);
+        let view = seq_view(inout machine, seq);
+        if machine.failed || machine.declined || some.ctor != machine.some_sym || view.len != 0 {
+            return false;
+        }
+        call.text.push(1);
+        let _ = foreign_value(inout machine, 0, fun, in call);
+        machine.failed
+    }
 }
