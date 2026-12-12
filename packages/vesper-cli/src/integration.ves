@@ -1,0 +1,140 @@
+// Stage 2 owns subprocess effects. Consumer tests come back through the
+// ordinary test engine on a separate package with the runner's environment.
+use @vesper/cli-commands::{PrintFailed, arg, fail, join, print, print_panic, stdout_stream};
+use @vesper/cli-commands::tool::{locate, missing, run_tool};
+use @vesper/driver::{Args, args_count, args_new, args_push, eq};
+use @vesper/test-engine::{before_integration};
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path_limit};
+use @vesper-std/toml::{parse};
+
+const ANVIL: Str = "anvil";
+const INTEGRATION: Str = "--integration";
+const STRICT: Str = "--require-all-capabilities";
+const ENGINES: Str = "--engines";
+const DASH: u8 = 45;
+const MANIFEST_LIMIT: u64 = 1048576;
+const USAGE: Str = "Usage: vesper test --integration [--require-all-capabilities] [--engines unit|all] PROJECT\n";
+const INVALID: Str = "expected one Anvil project and optional --require-all-capabilities and --engines unit|all";
+
+fn configured(in project: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os() == os_windows();
+    let tests = join(in project, in "tests".as_bytes(), windows);
+    if !is_dir_path(in tests.as_slice()) {
+        return false;
+    }
+    let manifest = join(in project, in "Loom.toml".as_bytes(), windows);
+    if !is_file_path(in manifest.as_slice()) {
+        return false;
+    }
+    let overlay = join(in tests.as_slice(), in "Anvil.toml".as_bytes(), windows);
+    if is_file_path(in overlay.as_slice()) {
+        return true;
+    }
+    // On read/parse failure let Anvil report the invalid project.
+    handle Fail[IoError] in {
+        let text = read_path_limit(in manifest.as_slice(), wrapping_add(MANIFEST_LIMIT, 1));
+        let doc = parse(in text.as_slice());
+        match doc.root_id() {
+            Option::Some(root) =>
+                text.len() > MANIFEST_LIMIT
+                    || doc.field(root, in "dev-dependencies").is_some()
+                    || doc.field(root, in "test-sandbox").is_some()
+                    || doc.field(root, in "test-containers").is_some()
+                    || doc.field(root, in "test-artifacts").is_some(),
+            Option::None => true,
+        }
+    } with {
+        return selected => selected,
+        raise(_, _) => true,
+    }
+}
+
+fn dispatch(
+    in args: Args
+) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
+    let mut tool = args_new();
+    args_push(inout tool, in ANVIL.as_bytes());
+    let mut explicit = false;
+    let mut strict = false;
+    let mut engines = false;
+    let mut invalid = false;
+    let mut help = false;
+    let mut project = ChunkSeq::new[u8]();
+    let mut index: u64 = 1;
+    let count = args_count(in args);
+    while index < count {
+        let word = arg(in args, index);
+        let text = word.as_slice();
+        index = wrapping_add(index, 1);
+        if eq(in text, in INTEGRATION) {
+            invalid = invalid || explicit;
+            explicit = true;
+        } else if eq(in text, in STRICT) {
+            invalid = invalid || strict;
+            strict = true;
+            args_push(inout tool, in text);
+        } else if eq(in text, in ENGINES) && index < count {
+            let mode = arg(in args, index);
+            invalid = invalid
+                || engines
+                || (!eq(in mode.as_slice(), in "unit") && !eq(in mode.as_slice(), in "all"));
+            engines = true;
+            args_push(inout tool, in text);
+            args_push(inout tool, in mode.as_slice());
+            index = wrapping_add(index, 1);
+        } else if eq(in text, in "--help") || eq(in text, in "-h") {
+            help = true;
+        } else if text.try_get(0) == Option::Some(DASH) {
+            // Never reinterpret a filter, path or option value as a mode.
+            if !explicit && !strict {
+                return Option::None;
+            }
+            invalid = true;
+        } else {
+            invalid = invalid || project.len() != 0 || text.len() == 0;
+            project.extend(in text);
+        }
+    }
+    if help {
+        if !explicit && !strict {
+            return Option::None;
+        }
+        print(stdout_stream(), in USAGE.as_bytes());
+        return Option::Some(0);
+    }
+    if invalid || project.len() == 0 {
+        if !explicit && !strict {
+            return Option::None;
+        }
+        return Option::Some(fail(in INVALID.as_bytes()));
+    }
+    if !explicit && !strict && !configured(in project.as_slice()) {
+        return Option::None;
+    }
+    let binary = locate(in ANVIL.as_bytes());
+    if binary.len() == 0 {
+        return Option::Some(missing(in ANVIL.as_bytes()));
+    }
+    if !explicit && !strict {
+        let units = before_integration(in project.as_slice());
+        if units.declined {
+            return Option::Some(fail(in "test: unsupported package unit tests".as_bytes()));
+        }
+        print(stdout_stream(), in units.stdout.as_slice());
+        if units.error.len() != 0 {
+            return Option::Some(fail(in units.error.as_slice()));
+        }
+    }
+    args_push(inout tool, in project.as_slice());
+    Option::Some(run_tool(in binary.as_slice(), in tool))
+}
+
+pub fn integration(in args: Args) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    handle Fail[PrintFailed] in {
+        dispatch(in args)
+    } with {
+        return code => code,
+        raise(error, _) => Option::Some(print_panic(error)),
+    }
+}

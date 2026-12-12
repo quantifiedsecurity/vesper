@@ -5,8 +5,9 @@ use @vesper-std/fs::{IoError, read_nofollow_limit, write_stderr, write_stdout};
 use @vesper-std/fs::sys::{os_close};
 use @vesper-std/toml::{put_u64};
 use @vesper-test/anvil::{
-    ALL_ENGINES, BENCHMARK_CASE_FLAG, BENCHMARK_CASE_PREFIX_ARGS, ENGINES_FLAG, FRESH_CASE_PREFIX,
-    POD_LEASE_ENV, POD_RECLAIM_FLAG, STACK_CASE_FLAG, STACK_CASE_PREFIX_ARGS, SUITE_TIMEOUT_MESSAGE
+    AETHER_CAPTURE, AETHER_GUEST, ALL_ENGINES, BENCHMARK_CASE_FLAG, BENCHMARK_CASE_PREFIX_ARGS,
+    ENGINES_FLAG, FRESH_CASE_PREFIX, POD_LEASE_ENV, POD_RECLAIM_FLAG, STACK_CASE_FLAG,
+    STACK_CASE_PREFIX_ARGS, SUITE_TIMEOUT_MESSAGE
 };
 use @vesper-test/anvil::oci::{VERIFY_IMAGES_FLAG};
 use @vesper-test/anvil-oci-layout::{verify_image};
@@ -22,12 +23,16 @@ use @vesper-test/anvil-containers::config::{
 };
 use @vesper-test/anvil-oci-bundle::cgroup::{CgroupLimits, JOIN_CGROUP, enter, valid_suite};
 use @vesper-test/anvil-oci-bundle::supervisor::{
-    PodError, PodOptions, PodService, run_limited_pod_recording, run_pod_recording
+    PodError, PodOptions, PodService, run_controlled_pod, run_pod_recording
 };
 use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, set_env};
 
 use self::lease::{activate, cleanup as cleanup_locked, lock, reclaim as reclaim_workspaces};
+use self::aether::{capture, fork_case, selected};
 
+// Guest init supplies a private writable workspace and the unpacked read-only
+// drive as the layout. The host holds the lifetime of the entire microVM.
+const GUEST_WAIT: Str = "/usr/bin/sleep";
 const WORKSPACE: u64 = 1;
 const LAYOUT: u64 = 2;
 const BWRAP: u64 = 3;
@@ -225,12 +230,13 @@ fn exact_case_command() -> bool eff [Ffi[StdEnv]] {
 fn descriptors(
     in definitions: ChunkSeq[Service],
     controlled: bool,
+    backend: ServiceBackend,
     exact_case: bool
 ) -> Option[ChunkSeq[PodService]] {
     let mut services = ChunkSeq::new[PodService]();
     let mut ports = ChunkSeq::new[u16]();
     for service in definitions {
-        if !supports_backend(in service, ServiceBackend::LinuxNamespace, exact_case)
+        if !supports_backend(in service, backend, exact_case)
             || (!controlled && service.options.cpu_millicores != 0)
         {
             return Option::None;
@@ -266,7 +272,15 @@ fn cgroup_root() -> String eff [Ffi[StdEnv]] {
     }
 }
 
-fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn run()
+    -> i64 eff [
+        Ffi[AnvilBundle],
+        Ffi[Blake3],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Fail[IoError]
+    ] {
     if arg_count() < FIRST_COMMAND_ARG {
         return POD_FAILED;
     }
@@ -285,8 +299,33 @@ fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess],
         },
     };
     let root = cgroup_root();
-    let controlled = root.as_bytes().len() != 0;
-    let services = match descriptors(in definitions, controlled, exact_case_command()) {
+    let aether = selected();
+    let executable = argv(PROGRAM);
+    let guest = !aether
+        && executable.as_bytes().eq(in AETHER_GUEST.as_bytes())
+        && arg_count() == FIRST_COMMAND_ARG;
+    let capturing = aether
+        && executable.as_bytes().eq(in AETHER_CAPTURE.as_bytes())
+        && arg_count() == FIRST_COMMAND_ARG;
+    let exact = exact_case_command();
+    if aether && !capturing && !exact {
+        return POD_FAILED;
+    }
+    let controlled = !aether && root.as_bytes().len() != 0;
+    if guest && !controlled {
+        return POD_FAILED;
+    }
+    let backend = if aether || guest {
+        ServiceBackend::AetherSnapshot
+    } else {
+        ServiceBackend::LinuxNamespace
+    };
+    let services = match descriptors(
+        in definitions,
+        controlled,
+        backend,
+        exact || capturing || guest
+    ) {
         Option::Some(services) => services,
         Option::None => {
             return POD_FAILED;
@@ -307,25 +346,45 @@ fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess],
             return POD_FAILED;
         },
     };
-    let executable = argv(PROGRAM);
-    let cwd = current_dir();
-    let limits = Limits { timeout_ms: millis, capture_bytes_per_stream: CAPTURE_BYTES };
-    let mut suite = match prepare(in options.bubblewrap.as_str(), in cwd.as_str(), limits) {
-        Result::Ok(command) => command,
-        Result::Err(_) => {
-            return POD_FAILED;
-        },
-    };
-    if !configure(inout suite, in cwd.as_str(), in executable.as_str(), in definitions) {
-        discard(sink suite);
-        return POD_FAILED;
+    let mut memory_mib: u64 = 0;
+    for service in definitions {
+        memory_mib = wrapping_add(memory_mib, widen_u64(service.options.limits.memory_mib));
     }
     let collect = match var(in NATIVE_LOG_ENV) {
         Option::Some(_) => true,
         Option::None => false,
     };
     let mut logs = container_logs(collect);
-    let outcome = if controlled {
+    if capturing {
+        let saved = capture(in options, in services, memory_mib, inout logs);
+        save_native_logs(in logs, in options.workspace.as_str());
+        return if saved { 0 } else { POD_FAILED };
+    }
+    let cwd = current_dir();
+    let limits = Limits { timeout_ms: millis, capture_bytes_per_stream: CAPTURE_BYTES };
+    let prepared = if guest {
+        prepare(in GUEST_WAIT, in cwd.as_str(), limits)
+    } else {
+        prepare(in options.bubblewrap.as_str(), in cwd.as_str(), limits)
+    };
+    let mut suite = match prepared {
+        Result::Ok(command) => command,
+        Result::Err(_) => {
+            return POD_FAILED;
+        },
+    };
+    let configured = if guest {
+        add_arg(inout suite, in "infinity") == Result::Ok(())
+    } else {
+        configure(inout suite, in cwd.as_str(), in executable.as_str(), in definitions)
+    };
+    if !configured {
+        discard(sink suite);
+        return POD_FAILED;
+    }
+    let outcome = if aether {
+        fork_case(sink suite, in options, in services, memory_mib, inout logs)
+    } else if controlled {
         let mut resources = ChunkSeq::new[CgroupLimits]();
         for service in definitions {
             resources.push(CgroupLimits {
@@ -334,13 +393,14 @@ fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess],
             });
         }
         let launcher = argv(0);
-        run_limited_pod_recording(
+        run_controlled_pod(
             sink suite,
             in services,
             in options,
             in root.as_str(),
             in launcher.as_str(),
             in resources,
+            guest,
             inout logs
         )
     } else {
@@ -381,7 +441,7 @@ fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess],
 // The lock spans configuration, startup, execution and supervisor cleanup.
 fn run_managed(
     in owner: Str
-) -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+) -> i64 eff [Ffi[AnvilBundle], Ffi[Blake3], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let workspace = argv(WORKSPACE);
     let root = cgroup_root();
     let fd = match lock(in workspace.as_str()) {
@@ -480,7 +540,7 @@ fn verify_layout_images() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
     0
 }
 
-fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[Blake3], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     handle Fail[IoError] in {
         let flag = argv(WORKSPACE);
         if flag.as_bytes().eq(in VERIFY_IMAGES_FLAG.as_bytes()) {

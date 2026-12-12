@@ -1,0 +1,549 @@
+// Aether's Linux snapshot provider uses Firecracker's Full snapshot and File
+// memory backend (private, copy-on-write on load). The seed and every clone
+// live in separate PID and network namespaces. Only the read-only input disk,
+// VM state and RAM survive the seed. No writable host drive is attached.
+use @vesper-std/env::{var};
+use @vesper-std/fmt::text::{push_u64};
+use @vesper-std/fs::{IoError, rename, write_stderr, write_stdout};
+use @vesper-std/fs::sys::{os_open_nofollow, os_close, os_read, os_file_id};
+use @vesper-std/hash::blake3::{digest_hex};
+use @vesper-std/hash-sys::{hasher_new, hasher_free, update, finalize};
+use @vesper-test/anvil::{
+    AETHER_BOOT, AETHER_MAC, AETHER_CONFIG, AETHER_CURL, AETHER_INITRD, AETHER_KERNEL, AETHER_KEY,
+    AETHER_READY, AETHER_STORE, AETHER_TAP, AETHER_TAR, image_digest_offset
+};
+use @vesper-test/anvil::aether::{memory_name, safe_path};
+use @vesper-test/anvil::lease_policy::{finish_lease, LeaseOutcome};
+use @vesper-test/anvil-containers::{ContainerLogs, record_native_output};
+use @vesper-test/anvil-oci-layout::{verify_image};
+use @vesper-test/anvil-oci-bundle::readiness::{await_tcp, monotonic_ms};
+use @vesper-test/anvil-oci-bundle::supervisor::{PodError, PodOptions, PodService};
+use @vesper-test/blackbox::{
+    BlackBoxProc, Captured, CommandSpec, Completion, Limits, add_arg, command_timeout, discard,
+    poll, prepare, run, start, stop
+};
+
+const IO_MS: u64 = 120000;
+const POLL_MS: u64 = 10;
+const SOCKET_ATTEMPTS: u64 = 500;
+const API_BYTES: u64 = 4096;
+const MIB: u64 = 1048576;
+const SOCKET: Str = "api.sock";
+const RAM: Str = "memory";
+const STATE: Str = "state";
+const DISK: Str = "services.tar";
+const BLOBS: Str = "blobs/sha256/";
+const SHA_PREFIX: Str = "sha256:";
+const PUT: Str = "PUT";
+const PATCH: Str = "PATCH";
+const HASH_CHUNK_BYTES: u64 = 65536;
+const NO_CONTENT: Str = "204";
+
+pub fn selected() -> bool eff [Ffi[StdEnv]] {
+    match var(in AETHER_STORE) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn setting(in name: Str) -> String eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    }
+}
+
+fn path(in root: Str, in leaf: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in root);
+    value.push_str(in "/");
+    value.push_str(in leaf);
+    value
+}
+
+fn add(inout spec: CommandSpec, in value: Str) -> bool eff [Ffi[StdProcess]] {
+    add_arg(inout spec, in value) == Result::Ok(())
+}
+
+fn output(sink spec: CommandSpec) -> Option[ChunkSeq[u8]] eff [Ffi[StdProcess]] {
+    if let Result::Ok(result) = run(sink spec) {
+        if let Completion::Exited(status) = result.completion {
+            if status.exited && status.code == 0 && !result.truncated {
+                return Option::Some(result.stdout_bytes);
+            }
+        }
+    }
+    Option::None
+}
+
+fn limits() -> Limits {
+    Limits { timeout_ms: IO_MS, capture_bytes_per_stream: API_BYTES }
+}
+
+fn blob(inout spec: CommandSpec, in hex: Slice[u8]) -> bool eff [Ffi[StdProcess]] {
+    let mut name = String::new();
+    name.push_str(in BLOBS);
+    if let Option::Some(text) = String::from_utf8(in hex) {
+        name.push_str(in text.as_str());
+        return add(inout spec, in name.as_str());
+    }
+    false
+}
+
+fn descriptor(inout spec: CommandSpec, in digest: Str) -> bool eff [Ffi[StdProcess]] {
+    let bytes = digest.as_bytes();
+    let offset = SHA_PREFIX.len();
+    bytes.len() > offset && blob(inout spec, in bytes[offset..bytes.len()])
+}
+
+// Give the guest only the pinned closure, never a host directory mount.
+fn pack(
+    in options: PodOptions,
+    in services: ChunkSeq[PodService]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut spec = match prepare(in AETHER_TAR, in options.workspace.as_str(), limits()) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if !add(inout spec, in "--create")
+        || !add(inout spec, in "--file")
+        || !add(inout spec, in DISK)
+        || !add(inout spec, in AETHER_CONFIG)
+        || !add(inout spec, in "--directory")
+        || !add(inout spec, in options.layout.as_str())
+    {
+        discard(sink spec);
+        return false;
+    }
+    for service in services {
+        let reference = service.image.as_str();
+        let image = match verify_image(in options.layout.as_str(), in reference) {
+            Result::Ok(image) => image,
+            Result::Err(_) => {
+                discard(sink spec);
+                return false;
+            },
+        };
+        let offset = match image_digest_offset(in reference) {
+            Result::Ok(offset) => offset,
+            Result::Err(_) => {
+                discard(sink spec);
+                return false;
+            },
+        };
+        let pin = reference.as_bytes();
+        if !blob(inout spec, in pin[offset..pin.len()])
+            || !descriptor(inout spec, in image.config.digest.as_str())
+        {
+            discard(sink spec);
+            return false;
+        }
+        for layer in image.layers {
+            if !descriptor(inout spec, in layer.blob.digest.as_str()) {
+                discard(sink spec);
+                return false;
+            }
+        }
+    }
+    match output(sink spec) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// Read exactly the extent of a regular, non-symlink object. The caller
+// owns the store and remembers the three digests outside the workspace.
+fn hash_file(in file: Str, expected: u64, inout key: String) -> bool eff [Ffi[StdFs], Ffi[Blake3]] {
+    let mut error: u64 = 0;
+    let fd = os_open_nofollow(in file.as_bytes(), inout error);
+    if fd < 0 {
+        return false;
+    }
+    let before = os_file_id(fd, inout error);
+    if error != 0
+        || !before.regular
+        || before.size == 0
+        || (expected != 0 && before.size != expected)
+    {
+        os_close(fd);
+        return false;
+    }
+    let mut hasher = match hasher_new() {
+        Option::Some(h) => h,
+        Option::None => {
+            os_close(fd);
+            return false;
+        },
+    };
+    let mut chunk = ChunkSeq::new[u8]();
+    let mut left = before.size;
+    while left > 0 {
+        let count = if left < HASH_CHUNK_BYTES {
+            left
+        } else {
+            HASH_CHUNK_BYTES
+        };
+        chunk.resize(count, 0);
+        if os_read(fd, inout chunk, 0, inout error) != count || error != 0 {
+            break;
+        }
+        update(inout hasher, in chunk.as_slice());
+        left = wrapping_sub(left, count);
+    }
+    let after = os_file_id(fd, inout error);
+    os_close(fd);
+    digest_hex(finalize(in hasher), inout key);
+    hasher_free(sink hasher);
+    left == 0 && error == 0 && @vesper-std/fs::same_file(before, after)
+}
+
+fn identify(
+    in root: Str,
+    in ram: Str,
+    memory_mib: u64
+) -> Option[String] eff [Ffi[StdFs], Ffi[Blake3]] {
+    let mut key = String::new();
+    if memory_mib > 0
+        && hash_file(in path(in root, in ram).as_str(), wrapping_mul(memory_mib, MIB), inout key)
+        && hash_file(in path(in root, in STATE).as_str(), 0, inout key)
+        && hash_file(in path(in root, in DISK).as_str(), 0, inout key)
+    {
+        Option::Some(key)
+    } else {
+        Option::None
+    }
+}
+
+fn api(in cwd: Str, in method: Str, in resource: Str, in body: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut spec = match prepare(in AETHER_CURL, in cwd, limits()) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut url = String::new();
+    url.push_str(in "http://localhost");
+    url.push_str(in resource);
+    if !add(inout spec, in "--disable")
+        || !add(inout spec, in "--silent")
+        || !add(inout spec, in "--unix-socket")
+        || !add(inout spec, in SOCKET)
+        || !add(inout spec, in "--request")
+        || !add(inout spec, in method)
+        || !add(inout spec, in "--header")
+        || !add(inout spec, in "Content-Type: application/json")
+        || !add(inout spec, in "--data-binary")
+        || !add(inout spec, in body)
+        || !add(inout spec, in "--output")
+        || !add(inout spec, in "/dev/null")
+        || !add(inout spec, in "--write-out")
+        || !add(inout spec, in "%{http_code}")
+        || !add(inout spec, in url.as_str())
+    {
+        discard(sink spec);
+        return false;
+    }
+    match output(sink spec) {
+        Option::Some(bytes) => bytes.as_slice().eq(in NO_CONTENT.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn boot(in root: Str, memory_mib: u64) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let kernel = setting(in AETHER_KERNEL);
+    let initrd = setting(in AETHER_INITRD);
+    if !safe_path(in kernel.as_str()) || !safe_path(in initrd.as_str()) {
+        return false;
+    }
+    let mut machine = String::new();
+    machine.push_str(in "{\"vcpu_count\":1,\"mem_size_mib\":");
+    push_u64(inout machine, memory_mib);
+    machine.push_str(in "}");
+    let mut source = String::new();
+    source.push_str(in "{\"kernel_image_path\":\"");
+    source.push_str(in kernel.as_str());
+    source.push_str(in "\",\"initrd_path\":\"");
+    source.push_str(in initrd.as_str());
+    source.push_str(in "\",\"boot_args\":\"console=ttyS0 reboot=k panic=1 pci=off ");
+    source.push_str(in AETHER_BOOT);
+    source.push_str(in "\"}");
+    let mut drive = String::new();
+    drive.push_str(
+        in "{\"drive_id\":\"services\",\"is_root_device\":false,\"is_read_only\":true,\"path_on_host\":\""
+    );
+    drive.push_str(in path(in root, in DISK).as_str());
+    drive.push_str(in "\"}");
+    let mut nic = String::new();
+    nic.push_str(in "{\"iface_id\":\"eth0\",\"host_dev_name\":\"");
+    nic.push_str(in AETHER_TAP);
+    nic.push_str(in "\",\"guest_mac\":\"");
+    nic.push_str(in AETHER_MAC);
+    nic.push_str(in "\"}");
+    api(in root, in PUT, in "/machine-config", in machine.as_str())
+        && api(in root, in PUT, in "/boot-source", in source.as_str())
+        && api(in root, in PUT, in "/drives/services", in drive.as_str())
+        && api(in root, in PUT, in "/network-interfaces/eth0", in nic.as_str())
+        && api(in root, in PUT, in "/actions", in "{\"action_type\":\"InstanceStart\"}")
+}
+
+fn checkpoint(in root: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut body = String::new();
+    body.push_str(in "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"");
+    body.push_str(in STATE);
+    body.push_str(in "\",\"mem_file_path\":\"");
+    body.push_str(in RAM);
+    body.push_str(in "\"}");
+    api(in root, in PATCH, in "/vm", in "{\"state\":\"Paused\"}")
+        && api(in root, in PUT, in "/snapshot/create", in body.as_str())
+}
+
+fn restore(in cwd: Str, in store: Str, in ram: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut body = String::new();
+    body.push_str(in "{\"snapshot_path\":\"");
+    body.push_str(in path(in store, in STATE).as_str());
+    body.push_str(in "\",\"mem_backend\":{\"backend_type\":\"File\",\"backend_path\":\"");
+    body.push_str(in path(in store, in ram).as_str());
+    body.push_str(in "\"},\"resume_vm\":true}");
+    api(in cwd, in PUT, in "/snapshot/load", in body.as_str())
+}
+
+fn live(inout vm: BlackBoxProc, wait_ms: u64) -> bool eff [Ffi[StdProcess]] {
+    match poll(inout vm, wait_ms) {
+        Result::Ok(Option::None) => true,
+        _ => false,
+    }
+}
+
+fn launch(in options: PodOptions) -> Option[BlackBoxProc] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let cwd = options.workspace.as_str();
+    let mut spec = match prepare(in options.umoci.as_str(), in cwd, limits()) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if !add(inout spec, in "--api-sock") || !add(inout spec, in SOCKET) {
+        discard(sink spec);
+        return Option::None;
+    }
+    let mut vm = match start(sink spec) {
+        Result::Ok(vm) => vm,
+        Result::Err(_) => return Option::None,
+    };
+    let socket = path(in cwd, in SOCKET);
+    for _ in 0..SOCKET_ATTEMPTS {
+        if !live(inout vm, POLL_MS) {
+            break;
+        }
+        if @vesper-std/fs::exists(in socket.as_str()) {
+            return Option::Some(vm);
+        }
+    }
+    let _ = stop(sink vm);
+    Option::None
+}
+
+fn ready(
+    inout vm: BlackBoxProc,
+    in options: PodOptions,
+    in services: ChunkSeq[PodService]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[AnvilBundle]] {
+    for service in services {
+        if let Result::Err(_) = await_tcp(
+            inout vm,
+            in options.workspace.as_str(),
+            in options.tcp_probe.as_str(),
+            service.port,
+            in service.banner.as_str(),
+            service.readiness_ms
+        ) {
+            return false;
+        }
+    }
+    services.len() != 0 && live(inout vm, 0)
+}
+
+fn close_vm(sink vm: BlackBoxProc, inout logs: ContainerLogs) -> bool eff [Ffi[StdProcess]] {
+    match stop(sink vm) {
+        Result::Ok(result) => {
+            let stopped = match result.completion {
+                Completion::Stopped(_) => true,
+                _ => false,
+            };
+            record_native_output(inout logs, in "aether_microvm", in result);
+            stopped
+        },
+        Result::Err(_) => false,
+    }
+}
+
+pub fn capture(
+    in options: PodOptions,
+    in services: ChunkSeq[PodService],
+    memory_mib: u64,
+    inout logs: ContainerLogs
+) -> bool eff [
+    Ffi[StdEnv],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Ffi[AnvilBundle],
+    Ffi[Blake3],
+    Fail[IoError]
+] {
+    let root = options.workspace.as_str();
+    if !safe_path(in root) || !pack(in options, in services) {
+        return false;
+    }
+    let mut vm = match launch(in options) {
+        Option::Some(vm) => vm,
+        Option::None => return false,
+    };
+    let saved = boot(in root, memory_mib)
+        && ready(inout vm, in options, in services)
+        && checkpoint(in root);
+    if finish_lease(saved, close_vm(sink vm, inout logs)) != LeaseOutcome::PassedAndReaped {
+        return false;
+    }
+    if let Option::Some(key) = identify(in root, in RAM, memory_mib) {
+        if let Option::Some(name) = memory_name(in key.as_str()) {
+            rename(in path(in root, in RAM).as_str(), in path(in root, in name.as_str()).as_str());
+            write_stdout(in key.as_bytes());
+            return true;
+        }
+    }
+    false
+}
+
+fn watch(
+    inout vm: BlackBoxProc,
+    inout test: BlackBoxProc,
+    started: u64,
+    deadline: u64
+) -> Result[Unit, PodError] eff [Ffi[AnvilBundle], Ffi[StdProcess]] {
+    loop {
+        if !live(inout vm, 0) {
+            return Result::Err(PodError::PodServiceUnavailable);
+        }
+        let elapsed = match monotonic_ms() {
+            Option::Some(now) => wrapping_sub(now, started),
+            Option::None => return Result::Err(PodError::PodClockUnavailable),
+        };
+        if elapsed >= deadline {
+            return Result::Err(PodError::PodSuiteTimedOut);
+        }
+        let left = wrapping_sub(deadline, elapsed);
+        match poll(inout test, if left < POLL_MS { left } else { POLL_MS }) {
+            Result::Ok(Option::Some(_)) => return Result::Ok(()),
+            Result::Ok(Option::None) => {},
+            Result::Err(_) => return Result::Err(PodError::PodSuiteWaitFailed),
+        }
+    }
+}
+
+fn run_case(
+    inout vm: BlackBoxProc,
+    sink spec: CommandSpec
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    let deadline = command_timeout(in spec);
+    let started = match monotonic_ms() {
+        Option::Some(now) => now,
+        Option::None => {
+            discard(sink spec);
+            return Result::Err(PodError::PodClockUnavailable);
+        },
+    };
+    let mut child = match start(sink spec) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return Result::Err(PodError::PodSuiteLaunchFailed),
+    };
+    let outcome = watch(inout vm, inout child, started, deadline);
+    match stop(sink child) {
+        Result::Ok(result) => match outcome {
+            Result::Ok(_) => Result::Ok(result),
+            Result::Err(error) => Result::Err(error),
+        },
+        Result::Err(_) => Result::Err(PodError::PodCleanupFailed),
+    }
+}
+
+// Include digest verification, monitor launch, snapshot load and readiness.
+// Keep timing off the stdout protocol and independent of the case verdict.
+fn report_reset(start: Option[u64]) eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    if let Option::Some(before) = start {
+        if let Option::Some(after) = monotonic_ms() {
+            let mut line = String::new();
+            line.push_str(in "Anvil Aether reset_ms=");
+            push_u64(inout line, wrapping_sub(after, before));
+            line.push_str(in "\n");
+            handle Fail[IoError] in {
+                write_stderr(in line.as_bytes());
+            } with {
+                return done => done,
+                raise(_, _) => (),
+            };
+        }
+    }
+}
+
+pub fn fork_case(
+    sink suite: CommandSpec,
+    in options: PodOptions,
+    in services: ChunkSeq[PodService],
+    memory_mib: u64,
+    inout logs: ContainerLogs
+) -> Result[Captured, PodError] eff [
+    Ffi[StdEnv],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Ffi[AnvilBundle],
+    Ffi[Blake3]
+] {
+    let store = setting(in AETHER_STORE);
+    let key = setting(in AETHER_KEY);
+    let ram = match memory_name(in key.as_str()) {
+        Option::Some(name) => name,
+        Option::None => {
+            discard(sink suite);
+            return Result::Err(PodError::InvalidPodServices);
+        },
+    };
+    if !safe_path(in store.as_str()) {
+        discard(sink suite);
+        return Result::Err(PodError::InvalidPodServices);
+    }
+    let reset_start = monotonic_ms();
+    let verified = match identify(in store.as_str(), in ram.as_str(), memory_mib) {
+        Option::Some(actual) => actual.as_bytes().eq(in key.as_bytes()),
+        Option::None => false,
+    };
+    if !verified {
+        discard(sink suite);
+        return Result::Err(PodError::InvalidPodServices);
+    }
+    let mut vm = match launch(in options) {
+        Option::Some(vm) => vm,
+        Option::None => {
+            discard(sink suite);
+            return Result::Err(PodError::PodServiceUnavailable);
+        },
+    };
+    let restored = restore(in options.workspace.as_str(), in store.as_str(), in ram.as_str())
+        && ready(inout vm, in options, in services);
+    let announced = handle Fail[IoError] in {
+        if restored {
+            write_stdout(in AETHER_READY.as_bytes());
+        }
+        restored
+    } with {
+        return announced => announced,
+        raise(_, _) => false,
+    };
+    let outcome = if announced {
+        report_reset(reset_start);
+        run_case(inout vm, sink suite)
+    } else {
+        discard(sink suite);
+        Result::Err(PodError::PodServiceUnavailable)
+    };
+    match finish_lease(announced, close_vm(sink vm, inout logs)) {
+        LeaseOutcome::CleanupRequired => Result::Err(PodError::PodCleanupFailed),
+        LeaseOutcome::FailedAndReaped => Result::Err(PodError::PodServiceUnavailable),
+        LeaseOutcome::PassedAndReaped => outcome,
+    }
+}

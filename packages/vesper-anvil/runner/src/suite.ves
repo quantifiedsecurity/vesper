@@ -38,16 +38,17 @@ use self::watchdog::{start, stop};
 use self::traces::{Snapshot, preserve, replay_directory, replay_scaffold, snapshot};
 use self::report::{Report, SuiteResult, combine, record};
 use self::pod::{
-    POD_READY, configure as configure_pod, read as read_pod, recover as recover_pod,
-    stage as stage_pod, reclaim as reclaim_pods
+    POD_READY, capture, configure as configure_pod, provider_available, read as read_pod,
+    recover as recover_pod, stage as stage_pod, reclaim as reclaim_pods
 };
 use @vesper-test/anvil::{
-    CapabilitySet, KVM_PROBE_FLAG, KVM_PROBE_READY, NetworkPolicy, PMU_PROBE_FLAG, PMU_PROBE_READY,
-    POD_WORKSPACE_ROOT, POD_WORKSPACE_PREFIX, RunEnvironment, SUITE_TIMEOUT_MESSAGE, ServiceGate,
-    service_gate
+    AETHER_READY, CapabilitySet, KVM_PROBE_FLAG, KVM_PROBE_READY, NetworkPolicy, PMU_PROBE_FLAG,
+    PMU_PROBE_READY, POD_WORKSPACE_ROOT, POD_WORKSPACE_PREFIX, RunEnvironment,
+    SUITE_TIMEOUT_MESSAGE, ServiceGate, service_gate
 };
 use @vesper-test/anvil::oci::{OCI_MANIFEST_LIMIT_BYTES, VERIFY_IMAGES_FLAG, verify_manifest};
 use @vesper-test/anvil::manifest::{ManifestPlan, plan_manifest};
+use @vesper-test/anvil::lease_policy::{LeaseOutcome, finish_lease};
 use @vesper-std/fs::{
     IoError, canonicalize, canonicalize_path, create_dir_all, create_dir_all_path, create_dir_mode,
     read_nofollow_limit, remove_dir, remove_dir_all, write_path, is_executable_path, kind_dir,
@@ -202,6 +203,15 @@ fn confirmed(in stdout: Slice[u8], in execution: Execution) -> bool {
             return false;
         }
         start = pod.len();
+        if let Option::Some(launch) = execution.pod {
+            if launch.aether {
+                let end = wrapping_add(start, AETHER_READY.len());
+                if end > stdout.len() || !stdout[start..end].eq(in AETHER_READY.as_bytes()) {
+                    return false;
+                }
+                start = end;
+            }
+        }
     }
     let marker = sandbox_ready(in execution).as_bytes();
     let end = wrapping_add(start, marker.len());
@@ -314,7 +324,9 @@ fn execute_suite(
         },
     };
     let prefixed = match execution.pod {
-        Option::Some(pod) => if filesystem_sandbox || execution.scratch_quota_mib != 0 {
+        Option::Some(pod) =>
+            if filesystem_sandbox || execution.scratch_quota_mib != 0 || pod.aether
+        {
             configure_pod(inout spec, in pod, in scratch, in "--suite-sandbox", timeout_ms)
         } else if probe {
             configure_pod(inout spec, in pod, in scratch, in STAT, timeout_ms)
@@ -338,19 +350,21 @@ fn execute_suite(
             execution.isolated_network && !native,
             execution.scratch_quota_mib
         )
-    } else if native && execution.scratch_quota_mib != 0 {
+    } else if let Option::Some(pod) = execution.pod {
         let mount = pod_scratch(in scratch);
-        configure_pod_scratch(
-            inout spec,
-            in path.as_str(),
-            in mount.as_str(),
-            in execution.sandbox_helper.as_str(),
-            in executable.as_str(),
-            execution.scratch_quota_mib
-        )
+        (!pod.aether && execution.scratch_quota_mib == 0)
+            || configure_pod_scratch(
+                inout spec,
+                in pod.store.as_str(),
+                in scratch,
+                in path.as_str(),
+                in mount.as_str(),
+                in execution.sandbox_helper.as_str(),
+                in executable.as_str(),
+                execution.scratch_quota_mib
+            )
     } else {
-        native
-            || !sandboxed
+        !sandboxed
             || configure_sandbox(inout spec, in execution, in scratch, in executable.as_str())
     };
     let configured = ready
@@ -1119,8 +1133,9 @@ pub fn reclaim_project(
         Result::Err(_) => return SuiteResult::InvalidManifest,
     };
     let isolated = plan.resources.network_policy() == NetworkPolicy::IsolatedNetwork;
-    match configured_backend(in services, isolated, false) {
-        Option::Some(ServiceBackend::LinuxNamespace) =>
+    match configured_backend(in services, isolated, provider_available(in services)) {
+        Option::Some(ServiceBackend::LinuxNamespace)
+        | Option::Some(ServiceBackend::AetherSnapshot) =>
             reclaim_native_storage(in inputs.project.as_slice(), minimum_kib),
         Option::Some(ServiceBackend::OciSocket) =>
             reclaim_podman_storage(in inputs.project.as_slice(), minimum_kib),
@@ -1342,11 +1357,11 @@ fn prewarm_podman(
 fn configured_backend(
     in services: ChunkSeq[Service],
     isolated: bool,
-    inputs_only: bool
+    allow_snapshot: bool
 ) -> Option[ServiceBackend] {
     let choices = AvailableBackends {
         linux_namespace: isolated,
-        aether_snapshot: isolated && inputs_only,
+        aether_snapshot: isolated && allow_snapshot,
         oci_socket: !isolated,
         fresh_test: true,
     };
@@ -1470,15 +1485,19 @@ pub fn run_project(
             _ => SuiteResult::RequiredPmuUnavailable,
         };
     }
-    if services.len() != 0
-        && configured_backend(in services, execution.isolated_network, true).is_none()
-    {
+    let preferred = configured_backend(in services, execution.isolated_network, true);
+    if services.len() != 0 && preferred.is_none() {
         return SuiteResult::NetworkIsolationUnavailable;
     }
-    let backend = configured_backend(in services, execution.isolated_network, false);
+    let aether = preferred == Option::Some(ServiceBackend::AetherSnapshot)
+        && provider_available(in services)
+        && (plan.requires_kvm
+            || host_probe(in inputs.project.as_slice(), in KVM_PROBE_FLAG, in KVM_PROBE_READY));
+    let backend = configured_backend(in services, execution.isolated_network, aether);
     if services.len() != 0 && backend.is_none() {
         return unavailable_service(environment, in plan);
     }
+    execution.fresh_test = aether;
     for service in services {
         if service.reuse_scope == ServiceReuse::FreshTest {
             execution.fresh_test = true;
@@ -1499,7 +1518,7 @@ pub fn run_project(
             replace(inout execution.fresh_runner, sink path);
         }
     }
-    let native = backend == Option::Some(ServiceBackend::LinuxNamespace);
+    let native = aether || backend == Option::Some(ServiceBackend::LinuxNamespace);
     if native {
         let work_dir = match String::from_utf8(in inputs.project.as_slice()) {
             Option::Some(path) => path,
@@ -1509,7 +1528,8 @@ pub fn run_project(
             in inputs.config.as_slice(),
             in services,
             in work_dir.as_str(),
-            SUITE_TIMEOUT_MS
+            SUITE_TIMEOUT_MS,
+            aether
         ) {
             Option::Some(pod) => {
                 replace(inout execution.pod, Option::Some(pod));
@@ -1615,7 +1635,7 @@ pub fn run_project(
         trace_dir: trace_dir,
         execution: execution,
     };
-    run_configured(in project, inout report, inout logs)
+    run_configured(sink project, inout report, inout logs)
 }
 
 fn read_runtime(in root: Slice[u8]) -> Option[Podman] eff [Ffi[StdEnv]] {
@@ -1716,11 +1736,10 @@ fn check_inline_probe(
 }
 
 fn run_configured(
-    in project: ProjectSuites,
+    sink project: ProjectSuites,
     inout report: Report,
     inout logs: ContainerLogs
 ) -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let source = project.inputs.config.as_slice();
     let plan = project.plan;
     let budget = admit_memory(plan.resources.memory_mib());
     if budget != SuiteResult::AllPassed {
@@ -1744,12 +1763,12 @@ fn run_configured(
         },
     };
     if has_pod(in project.execution) && project.execution.fresh_test {
-        return run_fresh(in project, in Option::None, inout suite_env, inout report, inout logs);
+        return run_native_cases(sink project, inout suite_env, inout report, inout logs);
     }
     if plan.service_count == 0 || has_pod(in project.execution) {
         return run_suites(in project, in suite_env, inout report, inout logs);
     }
-    let services = match read_services(in source) {
+    let services = match read_services(in project.inputs.config.as_slice()) {
         Result::Ok(services) => services,
         Result::Err(_) => {
             return SuiteResult::InvalidManifest;
@@ -1836,8 +1855,13 @@ fn run_podman(
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     if project.execution.fresh_test {
         let service_provider = Option::Some(podman);
+        let suites = match gather_fresh(in project) {
+            Result::Ok(suites) => suites,
+            Result::Err(error) => return error,
+        };
         return run_fresh(
             in project,
+            in suites,
             in service_provider,
             inout suite_env,
             inout report,
@@ -1983,9 +2007,11 @@ fn with_service(
     if result != SuiteResult::AllPassed {
         capture_lease_logs(in lease, in service.name.as_str(), inout logs);
     }
-    match release(sink lease) {
-        Result::Ok(_) => result,
-        Result::Err(_) => SuiteResult::ServiceFailed,
+    let released = release(sink lease) == Result::Ok(());
+    match finish_lease(result == SuiteResult::AllPassed, released) {
+        LeaseOutcome::PassedAndReaped => SuiteResult::AllPassed,
+        LeaseOutcome::FailedAndReaped => result,
+        LeaseOutcome::CleanupRequired => SuiteResult::ServiceFailed,
     }
 }
 
@@ -2226,19 +2252,89 @@ fn execute_fresh_case(
     }
 }
 
+// Complete discovery and ceiling checks before booting even the seed.
+fn run_native_cases(
+    sink project: ProjectSuites,
+    inout suite_env: ChunkSeq[SuiteVariable],
+    inout report: Report,
+    inout logs: ContainerLogs
+) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut project = project;
+    let suites = match gather_fresh(in project) {
+        Result::Ok(suites) => suites,
+        Result::Err(error) => return error,
+    };
+    if suites.len() == 0 {
+        return SuiteResult::NoSuites;
+    }
+    let mut pod = match replace(inout project.execution.pod, Option::None) {
+        Option::Some(pod) => pod,
+        Option::None => return SuiteResult::ServiceFailed,
+    };
+    if !pod.aether {
+        replace(inout project.execution.pod, Option::Some(pod));
+        return run_fresh(
+            in project,
+            in suites,
+            in Option::None,
+            inout suite_env,
+            inout report,
+            inout logs
+        );
+    }
+    let store = match reserve_directory(in POD_WORKSPACE_ROOT.as_bytes(), in POD_WORKSPACE_PREFIX) {
+        Option::Some(path) => path,
+        Option::None => return SuiteResult::StageFailed,
+    };
+    pod.store.push_str(in store.as_str());
+    let key = handle Fail[IoError] in {
+        capture(in pod, logs_requested(in logs))
+    } with {
+        return key => key,
+        raise(_, _) => Option::None,
+    };
+    let captured = match key {
+        Option::Some(key) => {
+            replace(inout pod.key, sink key);
+            true
+        },
+        Option::None => false,
+    };
+    replace(inout project.execution.pod, Option::Some(pod));
+    let outcome = if captured {
+        handle Fail[IoError] in {
+            run_fresh(
+                in project,
+                in suites,
+                in Option::None,
+                inout suite_env,
+                inout report,
+                inout logs
+            )
+        } with {
+            return result => result,
+            raise(_, _) => SuiteResult::IoFailed,
+        }
+    } else {
+        let _ = append_native_logs(inout logs, in store.as_str());
+        SuiteResult::ServiceFailed
+    };
+    if let Option::Some(active) = project.execution.pod {
+        if recover_pod(in active, in store.as_str(), in store.as_str()) {
+            return outcome;
+        }
+    }
+    SuiteResult::ServiceFailed
+}
+
 fn run_fresh(
     in project: ProjectSuites,
+    in suites: ChunkSeq[FreshSuite],
     in podman: Option[PodmanServices],
     inout suite_env: ChunkSeq[SuiteVariable],
     inout report: Report,
     inout logs: ContainerLogs
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let suites = match gather_fresh(in project) {
-        Result::Ok(suites) => suites,
-        Result::Err(error) => {
-            return error;
-        },
-    };
     if suites.len() == 0 {
         return SuiteResult::NoSuites;
     }

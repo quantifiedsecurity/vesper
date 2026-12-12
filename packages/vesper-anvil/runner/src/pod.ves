@@ -1,17 +1,24 @@
 use @vesper-std/env::{os, os_linux, var};
-use @vesper-std/fs::{IoError, is_executable_path, write_path};
+use @vesper-std/fs::{IoError, is_executable_path, is_file_path, write_path, write_stderr};
+use @vesper-test/anvil::{
+    AETHER_CAPTURE, AETHER_CONFIG, AETHER_CURL, AETHER_DIGEST_BYTES, AETHER_FLAG, AETHER_INITRD,
+    AETHER_IPTABLES, AETHER_KERNEL, AETHER_KEY, AETHER_OBJECT_COUNT, AETHER_STORE, AETHER_TAR,
+    AETHER_VMM
+};
 use @vesper-test/anvil::{POD_LEASE_ENV, POD_PENDING_LEASE_FILE, POD_RECLAIM_FLAG, POD_LEASE_LIMIT};
+use @vesper-test/anvil-containers::{NATIVE_LOG_ENV};
+use @vesper-test/anvil::aether::{memory_name, safe_path};
 use @vesper-test/anvil-containers::recovery::{Scope, local_scope};
 use @vesper-std/toml::{put_u64};
 use @vesper-test/anvil::oci::{OCI_UNPACK_TIMEOUT_MS};
-use @vesper-test/anvil-containers::config::{CGROUP_ROOT_ENV, Service};
+use @vesper-test/anvil-containers::config::{CGROUP_ROOT_ENV, Service, tcp_readiness};
 use @vesper-test/blackbox::{
     CommandSpec, Completion, Limits, add_arg, discard, prepare, run, set_env
 };
 
 const NEWLINE: u8 = 10;
 const SLASH: u8 = 47;
-const CONFIG_FILE: Str = "/pod-config.toml";
+const POD_FLAG: Str = "--pod";
 const CLEANUP_CAPTURE_BYTES: u64 = 1024;
 pub const POD_READY: Str = "Anvil Linux pod network namespace ready\n";
 
@@ -26,6 +33,11 @@ pub struct PodLaunch {
     config: ChunkSeq[u8],
     scope: Scope,
     pub deadline_ms: u64,
+    pub aether: bool,
+    pub store: String,
+    pub key: String,
+    kernel: String,
+    initrd: String,
 }
 
 fn configured(in name: Str, in fallback: Str) -> String eff [Ffi[StdEnv]] {
@@ -47,17 +59,41 @@ fn executable(in value: Str) -> bool eff [Ffi[StdFs]] {
     absolute(in value) && is_executable_path(in value.as_bytes())
 }
 
+pub fn provider_available(in services: ChunkSeq[Service]) -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
+    for service in services {
+        if tcp_readiness(in service).is_none() || service.options.cpu_millicores != 0 {
+            return false;
+        }
+    }
+    let kernel = configured(in AETHER_KERNEL, in "");
+    let initrd = configured(in AETHER_INITRD, in "");
+    os() == os_linux()
+        && executable(in configured(in AETHER_VMM, in "").as_str())
+        && safe_path(in kernel.as_str())
+        && is_file_path(in kernel.as_bytes())
+        && safe_path(in initrd.as_str())
+        && is_file_path(in initrd.as_bytes())
+        && executable(in AETHER_CURL)
+        && executable(in AETHER_TAR)
+        && executable(in AETHER_IPTABLES)
+}
+
 pub fn read(
     in source: Slice[u8],
     in services: ChunkSeq[Service],
     in project: Str,
-    suite_ms: u64
+    suite_ms: u64,
+    aether: bool
 ) -> Option[PodLaunch] eff [Ffi[StdEnv], Ffi[StdFs]] {
     let launcher = configured(in "ANVIL_NETNS", in "");
     let supervisor = configured(in "ANVIL_POD_RUNNER", in "");
     let layout = configured(in "ANVIL_OCI_LAYOUT", in "");
     let bubblewrap = configured(in "ANVIL_BWRAP", in "/usr/bin/bwrap");
-    let umoci = configured(in "ANVIL_UMOCI", in "/usr/bin/umoci");
+    let umoci = if aether {
+        configured(in AETHER_VMM, in "")
+    } else {
+        configured(in "ANVIL_UMOCI", in "/usr/bin/umoci")
+    };
     let probe = configured(in "ANVIL_TCP_PROBE", in "");
     let cgroup_root = configured(in CGROUP_ROOT_ENV, in "");
     let scope = local_scope(in project);
@@ -81,7 +117,7 @@ pub fn read(
     }
     let mut deadline = suite_ms;
     for service in services {
-        if service.options.cpu_millicores != 0 && cgroup_root.as_bytes().len() == 0 {
+        if service.options.cpu_millicores != 0 && (aether || cgroup_root.as_bytes().len() == 0) {
             return Option::None;
         }
         let ready_at = wrapping_add(deadline, service.options.limits.readiness_timeout_ms);
@@ -104,6 +140,11 @@ pub fn read(
         config: config,
         scope: scope,
         deadline_ms: deadline,
+        aether: aether,
+        store: String::new(),
+        key: String::new(),
+        kernel: configured(in AETHER_KERNEL, in ""),
+        initrd: configured(in AETHER_INITRD, in ""),
     })
 }
 
@@ -114,7 +155,8 @@ fn add(inout spec: CommandSpec, in value: Str) -> bool eff [Ffi[StdProcess]] {
 fn config_path(in workspace: Str) -> String {
     let mut config = String::new();
     config.push_str(in workspace);
-    config.push_str(in CONFIG_FILE);
+    config.push_str(in "/");
+    config.push_str(in AETHER_CONFIG);
     config
 }
 
@@ -149,9 +191,23 @@ pub fn configure(
             return false;
         },
     };
+    let mode = if pod.aether { AETHER_FLAG } else { POD_FLAG };
+    if pod.aether {
+        let mut lock = String::new();
+        lock.push_str(in workspace);
+        lock.push_str(in "/xtables.lock");
+        if set_env(inout spec, in "XTABLES_LOCKFILE", in lock.as_str()) != Result::Ok(())
+            || set_env(inout spec, in AETHER_STORE, in pod.store.as_str()) != Result::Ok(())
+            || set_env(inout spec, in AETHER_KEY, in pod.key.as_str()) != Result::Ok(())
+            || set_env(inout spec, in AETHER_KERNEL, in pod.kernel.as_str()) != Result::Ok(())
+            || set_env(inout spec, in AETHER_INITRD, in pod.initrd.as_str()) != Result::Ok(())
+        {
+            return false;
+        }
+    }
     set_env(inout spec, in CGROUP_ROOT_ENV, in pod.cgroup_root.as_str()) == Result::Ok(())
         && set_env(inout spec, in POD_LEASE_ENV, in pod.scope.runner.as_str()) == Result::Ok(())
-        && add(inout spec, in "--pod")
+        && add(inout spec, in mode)
         && add(inout spec, in pod.supervisor.as_str())
         && add(inout spec, in workspace)
         && add(inout spec, in pod.layout.as_str())
@@ -161,6 +217,53 @@ pub fn configure(
         && add(inout spec, in config.as_str())
         && add(inout spec, in timeout.as_str())
         && add(inout spec, in compiler)
+}
+
+// The parent retains the key across tests. Never trust a digest supplied by
+// a preceding consumer or discover a checkpoint by scanning the store.
+pub fn capture(
+    in pod: PodLaunch,
+    collect: bool
+) -> Option[String] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let root = pod.store.as_str();
+    stage(in pod, in root);
+    let limits = Limits {
+        timeout_ms: pod.deadline_ms,
+        capture_bytes_per_stream: CLEANUP_CAPTURE_BYTES
+    };
+    let mut spec = match prepare(in pod.launcher.as_str(), in root, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if !configure(inout spec, in pod, in root, in AETHER_CAPTURE, pod.deadline_ms)
+        || (collect && set_env(inout spec, in NATIVE_LOG_ENV, in "1") != Result::Ok(()))
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    write_stderr(in output.stderr_bytes.as_slice());
+    let text = output.stdout_bytes.as_slice();
+    let start = POD_READY.len();
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == 0
+            && !output.truncated
+            && text.len()
+                == wrapping_add(start, wrapping_mul(AETHER_DIGEST_BYTES, AETHER_OBJECT_COUNT))
+            && text[0..start].eq(in POD_READY.as_bytes())
+        {
+            if let Option::Some(key) = String::from_utf8(in text[start..text.len()]) {
+                if let Option::Some(_) = memory_name(in key.as_str()) {
+                    return Option::Some(key);
+                }
+            }
+        }
+    }
+    Option::None
 }
 
 pub fn recover(in pod: PodLaunch, in workspace: Str, in cwd: Str) -> bool eff [Ffi[StdProcess]] {

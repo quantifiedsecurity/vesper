@@ -1,0 +1,127 @@
+// A native protocol fixture for Linux hosts without KVM. Record the requests
+// sent by the real supervisor and produce sparse, deterministic test objects.
+// Nothing here boots a guest or participates in the runner's backend choice.
+use @vesper-std/bytes::views::{split_once, starts_with};
+use @vesper-std/env::{arg};
+use @vesper-std/fmt::{parse_u64, write_u64};
+use @vesper-std/fs::{IoError, append, process_id, write};
+
+const ADDRESS_SIZE: u32 = 11;
+const MESSAGE_LIMIT: u64 = 16384;
+const MEMORY_BYTES: i64 = 67108864;
+const HEADER_END: Str = "\r\n\r\n";
+const LINE_END: Str = "\r\n";
+const LENGTH: Str = "\r\nContent-Length: ";
+const RESPONSE: Str = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+const CREATE: Str = "PUT /snapshot/create ";
+const LOG: Str = "requests";
+const RAM: Str = "memory";
+
+fn record(in request: Slice[u8]) -> bool eff [Ffi[AnvilMockVmm], Ffi[StdFs], Fail[IoError]] {
+    let (line, _) = match split_once(in request, in LINE_END.as_bytes()) {
+        Option::Some(range) => range,
+        Option::None => return false,
+    };
+    let (_, body) = match split_once(in request, in HEADER_END.as_bytes()) {
+        Option::Some(range) => range,
+        Option::None => return false,
+    };
+    let (_, at) = match split_once(in request, in LENGTH.as_bytes()) {
+        Option::Some(range) => range,
+        Option::None => return false,
+    };
+    let (end, _) = match split_once(in request[at..body], in LINE_END.as_bytes()) {
+        Option::Some(range) => range,
+        Option::None => return false,
+    };
+    let size = match parse_u64(in request[at..wrapping_add(at, end)]) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if wrapping_sub(request.len(), body) != size {
+        return false;
+    }
+    append(in LOG, in request[0..line]);
+    append(in LOG, in "\n".as_bytes());
+    append(in LOG, in request[body..request.len()]);
+    append(in LOG, in "\n".as_bytes());
+    if starts_with(in request, in CREATE.as_bytes()) {
+        write(in "state", in "snapshot".as_bytes());
+        write(in RAM, in "seed".as_bytes());
+        return AnvilMockVmm::truncate(in RAM.as_bytes(), MEMORY_BYTES) == Result::Ok(0);
+    }
+    true
+}
+
+fn serve(client: i32) -> bool eff [Ffi[AnvilMockVmm], Ffi[StdFs], Fail[IoError]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(MESSAGE_LIMIT, 0);
+    let mut size: u64 = 0;
+    while size < MESSAGE_LIMIT {
+        let count = AnvilMockVmm::read(client, inout bytes[size..MESSAGE_LIMIT]);
+        if count <= 0 {
+            return false;
+        }
+        size = wrapping_add(size, wrapping_u64(count));
+        if record(in bytes[0..size]) {
+            let reply = RESPONSE.as_bytes();
+            return AnvilMockVmm::write(client, in reply) == wrapping_i64(reply.len());
+        }
+    }
+    false
+}
+
+fn argument(index: u64, in expected: Str) -> bool eff [Ffi[StdEnv]] {
+    match arg(index) {
+        Option::Some(text) => text.as_bytes().eq(in expected.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn run() -> i64 eff [Ffi[AnvilMockVmm], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    if !argument(1, in "--api-sock") || !argument(2, in "api.sock") {
+        return 1;
+    }
+    let mut pid = ChunkSeq::new[u8]();
+    write_u64(inout pid, widen_u64(process_id()));
+    write(in "monitor.pid", in pid.as_slice());
+    let address = ApiAddr {
+        family: wrapping_u16(AnvilMockVmm::AF_UNIX),
+        a: 97,
+        p: 112,
+        i: 105,
+        dot: 46,
+        s: 115,
+        o: 111,
+        c: 99,
+        k: 107,
+        end: 0,
+    };
+    let fd = AnvilMockVmm::socket(AnvilMockVmm::AF_UNIX, AnvilMockVmm::SOCK_STREAM, 0);
+    if fd < 0
+        || AnvilMockVmm::bind(fd, in address, ADDRESS_SIZE) != 0
+        || AnvilMockVmm::listen(fd, 1) != 0
+    {
+        return 1;
+    }
+    loop {
+        let client = AnvilMockVmm::accept(fd, 0, 0);
+        if client < 0 {
+            return 1;
+        }
+        let sent = serve(client);
+        let _ = AnvilMockVmm::close(client);
+        if !sent {
+            return 1;
+        }
+    }
+}
+
+fn main() -> i64 eff [Ffi[AnvilMockVmm], Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        run()
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}

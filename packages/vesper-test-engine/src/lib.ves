@@ -47,7 +47,8 @@ use self::tests::{
 use @vesper-std/fs::{is_dir_path};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver-front::assemble::assembled_words_from;
-use @vesper/driver-front::load::{GraphRead, read_graph};
+use @vesper/driver-front::load::{GraphRead, package_display, read_graph};
+use @vesper/cli-commands::{join};
 use @vesper/driver-front::host::{
     HostSession, dh_assembled, dh_root_files, dh_session_ast, dh_session_text, dh_set_quiet,
     host_session_new
@@ -482,12 +483,18 @@ fn file_step(
 // The tests of the package at `root`, over one loaded program: its source
 // files' (`whole`) or only the file `o.path`'s. The package is loaded with
 // its test blocks.
-fn run_package(in o: Options, in root: Slice[u8], whole: bool) -> Run eff [Ffi[StdFs]] {
+fn run_package(
+    in o: Options,
+    in root: Slice[u8],
+    whole: bool,
+    integration_follows: bool
+) -> Run eff [Ffi[StdFs]] {
     let mut session = host_session_new();
     if !load_quietly(inout session, in root) {
         return declined_run();
     }
     let listing = dh_root_files(in session);
+    let shown = package_display(in root);
     let name = manifest_name(in root);
     let wanted = display_in(in root, in o.path.as_slice());
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
@@ -501,8 +508,7 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool) -> Run eff [Ffi[S
         at = wrapping_add(at, WORD_BYTES);
         let full = listed[at..wrapping_add(at, len)];
         at = wrapping_add(at, len);
-        // The loader shows each file under the root as given.
-        let display = match below_root(in root, in full) {
+        let display = match below_root(in shown.as_slice(), in full) {
             Option::Some(d) => d,
             Option::None => return declined_run(),
         };
@@ -510,7 +516,8 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool) -> Run eff [Ffi[S
             continue;
         }
         matched = true;
-        let text = match read_source(in full) {
+        let path = join(in root, in display, false);
+        let text = match read_source(in path.as_slice()) {
             Source::SourceText(t) => t,
             Source::SourceFailed(_) => return declined_run(),
             Source::SourceNotUtf8 => return declined_run(),
@@ -536,7 +543,17 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool) -> Run eff [Ffi[S
     if !matched {
         return declined_run();
     }
+    if integration_follows && discovered == 0 && all_passed(in files) {
+        return Run { declined: false, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() };
+    }
     conclude(in o, in files, discovered)
+}
+
+// A configured project can have only consumer tests. Anvil still has to
+// discover and pass at least one suite before the command can succeed.
+pub fn before_integration(in root: Slice[u8]) -> Run eff [Ffi[StdFs]] {
+    let options = parse_options(in root);
+    run_package(in options, in root, true, true)
 }
 
 fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -554,7 +571,7 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // `full`, a file of the package as the loader shows it, relative to the
 // package `root` (none when it is not under it).
 fn below_root(in root: Slice[u8], in full: Slice[u8]) -> Option[Slice[u8]] {
-    if root.len() == 1 && root.try_get(0).unwrap_or(0) == DOT_BYTE {
+    if root.len() == 0 {
         return Option::Some(full);
     }
     let cut = wrapping_add(root.len(), 1);
@@ -800,13 +817,13 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
         // directory is walked for sources, which is Rust's.
         return match probe_dir(in o.path.as_slice()) {
             Probe::ProbeFailed(message) => failed_run(in o, in message.as_slice()),
-            Probe::ProbePackaged(root) => run_package(in o, in root.as_slice(), true),
+            Probe::ProbePackaged(root) => run_package(in o, in root.as_slice(), true, false),
             Probe::ProbeStandalone => run_directory(in o),
         };
     }
     match probe(in o.path.as_slice()) {
         Probe::ProbeFailed(message) => return failed_run(in o, in message.as_slice()),
-        Probe::ProbePackaged(root) => return run_package(in o, in root.as_slice(), false),
+        Probe::ProbePackaged(root) => return run_package(in o, in root.as_slice(), false, false),
         Probe::ProbeStandalone => {},
     };
     let text = match read_source(in o.path.as_slice()) {

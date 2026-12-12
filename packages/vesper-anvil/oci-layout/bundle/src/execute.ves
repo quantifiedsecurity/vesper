@@ -29,6 +29,7 @@ pub copy enum BundleRunError {
 copy enum BundleNetwork {
     Isolated,
     Pod,
+    AetherGuest,
 }
 
 pub linear struct RunningBundle {
@@ -256,9 +257,13 @@ fn bundle_command(
     if AnvilBundle::geteuid() == 0 {
         return Result::Err(BundleRunError::BundleRunRootful);
     }
-    if network == BundleNetwork::Pod {
+    if network != BundleNetwork::Isolated {
         let private = handle Fail[IoError] in {
-            self::pod_network::available()
+            if network == BundleNetwork::AetherGuest {
+                self::pod_network::guest_available()
+            } else {
+                self::pod_network::available()
+            }
         } with {
             return verified => verified,
             raise(_, _) => false,
@@ -358,6 +363,17 @@ pub fn start_grouped_pod_bundle(
     in group: Str,
     limits: Limits
 ) -> Result[RunningBundle, BundleStartFailure] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    start_grouped_bundle(sink lease, in bubblewrap, in launcher, in group, limits, false)
+}
+
+pub fn start_grouped_bundle(
+    sink lease: BundleLease,
+    in bubblewrap: Str,
+    in launcher: Str,
+    in group: Str,
+    limits: Limits,
+    guest: bool
+) -> Result[RunningBundle, BundleStartFailure] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
     if group.as_bytes().try_get(0) != Option::Some(SLASH)
         || launcher.as_bytes().try_get(0) != Option::Some(SLASH)
         || !is_executable_path(in launcher.as_bytes())
@@ -371,7 +387,11 @@ pub fn start_grouped_pod_bundle(
         sink lease,
         in bubblewrap,
         limits,
-        BundleNetwork::Pod,
+        if guest {
+            BundleNetwork::AetherGuest
+        } else {
+            BundleNetwork::Pod
+        },
         in launcher,
         in group
     )
@@ -422,7 +442,7 @@ pub fn await_pod_tcp(
     Ffi[StdFs],
     Ffi[StdProcess]
 ] {
-    if running.network != BundleNetwork::Pod {
+    if running.network == BundleNetwork::Isolated {
         return Result::Err(self::readiness::PodReadinessError::NotPodBundle);
     }
     let workspace = bundle_path(in running.bundle);

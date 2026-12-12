@@ -15,6 +15,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-anvil/runner",
     "packages/vesper-anvil/runner/netns",
     "packages/vesper-anvil/runner/pod",
+    "packages/vesper-anvil/runner/pod/tests/mock-vmm",
     "packages/vesper-anvil/snapshot",
     "packages/vesper-anvil/snapshot/tests/clone",
     "packages/vesper-anvil/tests/diagnostics",

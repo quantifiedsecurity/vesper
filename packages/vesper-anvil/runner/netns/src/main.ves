@@ -1,6 +1,7 @@
 use @vesper-std/env::{arg, arg_count};
 use @vesper-std/fs::{
-    IoError, arch, arch_aarch64, arch_x86_64, canonicalize, write_stderr, write_stdout
+    IoError, create_dir_all, write, arch, arch_aarch64, arch_x86_64, canonicalize, write_stderr,
+    write_stdout
 };
 use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
 use @vesper-std/fmt::{write_u64};
@@ -9,13 +10,33 @@ use @vesper-std/process::{
     ProcCommand, arg_bytes, command, env, inherit, release, spawn, stderr_stream, stdio,
     stdout_stream, wait
 };
-use @vesper-test/anvil::{KVM_PROBE_FLAG, KVM_PROBE_READY, PMU_PROBE_FLAG, PMU_PROBE_READY};
+use @vesper-test/anvil::{
+    AETHER_CONFIG, AETHER_FLAG, AETHER_GUEST, AETHER_IPTABLES, AETHER_TAR, AETHER_TAP,
+    KVM_PROBE_FLAG, KVM_PROBE_READY, PMU_PROBE_FLAG, PMU_PROBE_READY
+};
 use @vesper/bench-pmu::{
     perf_group_open, perf_group_enable, perf_group_disable_and_read, perf_group_close
 };
 
 const INNER: Str = "--inside";
 const INNER_POD: Str = "--inside-pod";
+const INNER_AETHER: Str = "--inside-aether";
+const GUEST: Str = "192.0.2.2";
+const GUEST_LAYOUT: Str = "/run/anvil";
+const GUEST_WORKSPACE: Str = "/run/.anvil-pod-1-1";
+const GUEST_DEVICE: Str = "/dev/vda";
+const GUEST_USER: Str = "1000";
+const GUEST_INIT: Str = "/init";
+const GUEST_ROOT: Str = "/run/root";
+const ROOT: Str = "/";
+const CURRENT_DIRECTORY: Str = ".";
+const DELEGATED_DIRECTORY_MODE: u32 = 0o755;
+const INIT_PID: i32 = 1;
+const GUEST_CGROUP: Str = "/sys/fs/cgroup";
+const GUEST_WATCH_MS: Str = "86400000";
+const SYSCTL: Str = "/usr/sbin/sysctl";
+const ANVIL_POD: Str = "/usr/bin/vesper-anvil-pod";
+const TAP_ADDRESS: Str = "192.0.2.1/30";
 const POD: Str = "--pod";
 const SCRATCH: Str = "--scratch";
 const SLASH: u8 = 47;
@@ -286,7 +307,208 @@ fn absolute_argument(index: u64) -> bool eff [Ffi[StdEnv]] {
     }
 }
 
-fn inside_pod() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+// Called only after both namespace identities have changed. The guest has
+// no route to the host network. Keep the suite's existing loopback API.
+fn guest_network(uid: u64) -> bool eff [Ffi[StdProcess]] {
+    let mut tap = command(in IP);
+    argument(inout tap, in "tuntap");
+    argument(inout tap, in "add");
+    argument(inout tap, in "dev");
+    argument(inout tap, in AETHER_TAP);
+    argument(inout tap, in "mode");
+    argument(inout tap, in "tap");
+    argument(inout tap, in "vnet_hdr");
+    argument(inout tap, in "user");
+    number_arg(inout tap, uid);
+    if run(sink tap) != 0 {
+        return false;
+    }
+    let mut addr = command(in IP);
+    argument(inout addr, in "addr");
+    argument(inout addr, in "add");
+    argument(inout addr, in TAP_ADDRESS);
+    argument(inout addr, in "dev");
+    argument(inout addr, in AETHER_TAP);
+    if run(sink addr) != 0 {
+        return false;
+    }
+    let mut link = command(in IP);
+    argument(inout link, in "link");
+    argument(inout link, in "set");
+    argument(inout link, in AETHER_TAP);
+    argument(inout link, in "up");
+    if run(sink link) != 0 {
+        return false;
+    }
+    let mut route = command(in SYSCTL);
+    argument(inout route, in "-qw");
+    argument(inout route, in "net.ipv4.conf.all.route_localnet=1");
+    if run(sink route) != 0 {
+        return false;
+    }
+    let mut destination = command(in AETHER_IPTABLES);
+    argument(inout destination, in "-t");
+    argument(inout destination, in "nat");
+    argument(inout destination, in "-A");
+    argument(inout destination, in "OUTPUT");
+    argument(inout destination, in "-p");
+    argument(inout destination, in "tcp");
+    argument(inout destination, in "-d");
+    argument(inout destination, in "127.0.0.1");
+    argument(inout destination, in "-j");
+    argument(inout destination, in "DNAT");
+    argument(inout destination, in "--to-destination");
+    argument(inout destination, in GUEST);
+    if run(sink destination) != 0 {
+        return false;
+    }
+    let mut source = command(in AETHER_IPTABLES);
+    argument(inout source, in "-t");
+    argument(inout source, in "nat");
+    argument(inout source, in "-A");
+    argument(inout source, in "POSTROUTING");
+    argument(inout source, in "-o");
+    argument(inout source, in AETHER_TAP);
+    argument(inout source, in "-j");
+    argument(inout source, in "MASQUERADE");
+    run(sink source) == 0
+}
+
+// The same helper is /init in the operator's initramfs. No suite code,
+// OCI extraction or service process runs with guest root privileges.
+fn guest_mount(in kind: Str, in target: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut mount = command(in MOUNT);
+    for flag in ["-i", "-n", "-t"] {
+        argument(inout mount, in flag);
+    }
+    argument(inout mount, in kind);
+    argument(inout mount, in kind);
+    argument(inout mount, in target);
+    run(sink mount) == 0
+}
+
+fn guest_user() -> ProcCommand eff [Ffi[StdProcess]] {
+    let mut cmd = command(in SETPRIV);
+    argument(inout cmd, in "--reuid");
+    argument(inout cmd, in GUEST_USER);
+    argument(inout cmd, in "--regid");
+    argument(inout cmd, in GUEST_USER);
+    argument(inout cmd, in "--clear-groups");
+    drop_capabilities(inout cmd);
+    cmd
+}
+
+// Route only traffic from the VM's private tap to the same loopback
+// listeners as the namespace backend. Never install a default route.
+fn guest_link() -> bool eff [Ffi[StdProcess]] {
+    let mut address = String::new();
+    address.push_str(in GUEST);
+    address.push_str(in "/30");
+    let mut addr = command(in IP);
+    argument(inout addr, in "addr");
+    argument(inout addr, in "add");
+    argument(inout addr, in address.as_str());
+    argument(inout addr, in "dev");
+    argument(inout addr, in "eth0");
+    if run(sink addr) != 0 || !enable_loopback() {
+        return false;
+    }
+    let mut link = command(in IP);
+    for word in ["link", "set", "eth0", "up"] {
+        argument(inout link, in word);
+    }
+    if run(sink link) != 0 {
+        return false;
+    }
+    let mut route = command(in SYSCTL);
+    argument(inout route, in "-qw");
+    argument(inout route, in "net.ipv4.conf.eth0.route_localnet=1");
+    if run(sink route) != 0 {
+        return false;
+    }
+    let mut nat = command(in AETHER_IPTABLES);
+    for word in [
+        "-t", "nat", "-A", "PREROUTING", "-i", "eth0", "-p", "tcp", "-j", "DNAT",
+        "--to-destination", "127.0.0.1"
+    ] {
+        argument(inout nat, in word);
+    }
+    run(sink nat) == 0
+}
+
+fn root_mount(in operation: Str, in source: Str, in target: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut mount = command(in MOUNT);
+    argument(inout mount, in "-i");
+    argument(inout mount, in "-n");
+    argument(inout mount, in operation);
+    argument(inout mount, in source);
+    argument(inout mount, in target);
+    run(sink mount) == 0
+}
+
+fn guest_init() -> i64 eff [Ffi[AnvilNetns], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    // Bubblewrap cannot pivot_root away from the initial rootfs. Move a
+    // bind mount over it before adding submounts. The namespace root must
+    // match the process root for CLONE_NEWUSER to succeed.
+    create_dir_all(in GUEST_ROOT);
+    if !root_mount(in "--bind", in ROOT, in GUEST_ROOT)
+        || AnvilNetns::chdir(in GUEST_ROOT.as_bytes()) != Result::Ok(0)
+        || !root_mount(in "--move", in CURRENT_DIRECTORY, in ROOT)
+        || AnvilNetns::chroot(in CURRENT_DIRECTORY.as_bytes()) != Result::Ok(0)
+        || !guest_mount(in "devtmpfs", in "/dev")
+        || !guest_mount(in "proc", in "/proc")
+        || !guest_mount(in "sysfs", in "/sys")
+        || !guest_mount(in "cgroup2", in GUEST_CGROUP)
+        || !guest_link()
+    {
+        return FAILED_SETUP;
+    }
+    create_dir_all(in GUEST_LAYOUT);
+    create_dir_all(in GUEST_WORKSPACE);
+    write(in "/sys/fs/cgroup/cgroup.subtree_control", in "+memory".as_bytes());
+    let mut owner = command(in "/usr/bin/chown");
+    argument(inout owner, in GUEST_USER);
+    argument(inout owner, in GUEST_DEVICE);
+    argument(inout owner, in GUEST_LAYOUT);
+    argument(inout owner, in GUEST_WORKSPACE);
+    argument(inout owner, in GUEST_CGROUP);
+    argument(inout owner, in "/sys/fs/cgroup/cgroup.procs");
+    // The cgroup2 root starts read-only for its owner even after chown.
+    if run(sink owner) != 0
+        || AnvilNetns::chmod(in GUEST_CGROUP.as_bytes(), DELEGATED_DIRECTORY_MODE) != Result::Ok(0)
+    {
+        return FAILED_SETUP;
+    }
+    let mut unpack = guest_user();
+    argument(inout unpack, in AETHER_TAR);
+    argument(inout unpack, in "--extract");
+    argument(inout unpack, in "--no-same-owner");
+    argument(inout unpack, in "--file");
+    argument(inout unpack, in GUEST_DEVICE);
+    argument(inout unpack, in "--directory");
+    argument(inout unpack, in GUEST_LAYOUT);
+    if run(sink unpack) != 0 {
+        return FAILED_SETUP;
+    }
+    let mut config = String::new();
+    config.push_str(in GUEST_LAYOUT);
+    config.push_str(in "/");
+    config.push_str(in AETHER_CONFIG);
+    let mut supervisor = guest_user();
+    env(inout supervisor, in "ANVIL_CGROUP_ROOT", in GUEST_CGROUP);
+    argument(inout supervisor, in ANVIL_POD);
+    argument(inout supervisor, in GUEST_WORKSPACE);
+    argument(inout supervisor, in GUEST_LAYOUT);
+    argument(inout supervisor, in "/usr/bin/bwrap");
+    argument(inout supervisor, in "/usr/bin/umoci");
+    argument(inout supervisor, in "/usr/bin/vesper-anvil-tcp-probe");
+    argument(inout supervisor, in config.as_str());
+    argument(inout supervisor, in GUEST_WATCH_MS);
+    argument(inout supervisor, in AETHER_GUEST);
+    run(sink supervisor)
+}
+
+fn inside_pod(aether: bool) -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let uid = widen_u64(AnvilNetns::geteuid());
     if uid == 0
         || uid != identity_arg(POD_UID_ARG)
@@ -295,6 +517,7 @@ fn inside_pod() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdPro
         || !changed_namespace(identity_arg(OLD_USER_ARG), namespace(in USER_NAMESPACE))
         || !changed_namespace(identity_arg(OLD_NET_ARG), namespace(in NET_NAMESPACE))
         || !enable_loopback()
+        || (aether && !guest_network(uid))
         || !ready(in "Anvil Linux pod network namespace ready\n")
     {
         return FAILED_SETUP;
@@ -305,8 +528,9 @@ fn inside_pod() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdPro
     run(sink cmd)
 }
 
-fn isolate_pod()
-    -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn isolate_pod(
+    aether: bool
+) -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let uid = widen_u64(AnvilNetns::geteuid());
     let gid = widen_u64(AnvilNetns::getegid());
     let before_user = namespace(in USER_NAMESPACE);
@@ -323,9 +547,15 @@ fn isolate_pod()
     argument(inout cmd, in "--map-current-user");
     argument(inout cmd, in "--keep-caps");
     argument(inout cmd, in "--net");
+    if aether {
+        // A killed supervisor must also tear down the VMM's process group.
+        argument(inout cmd, in "--pid");
+        argument(inout cmd, in "--fork");
+        argument(inout cmd, in "--kill-child");
+    }
     argument(inout cmd, in "--");
     arg_bytes(inout cmd, in executable.as_slice());
-    argument(inout cmd, in INNER_POD);
+    argument(inout cmd, in if aether { INNER_AETHER } else { INNER_POD });
     number_arg(inout cmd, before_net);
     number_arg(inout cmd, before_user);
     number_arg(inout cmd, uid);
@@ -402,6 +632,17 @@ fn inside_mount(in marker: Str) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProc
 }
 
 fn main() -> i64 eff [Ffi[AnvilNetns], Ffi[PerfSys], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if argument_is(0, in GUEST_INIT)
+        && AnvilNetns::getpid() == INIT_PID
+        && AnvilNetns::geteuid() == 0
+    {
+        return handle Fail[IoError] in {
+            guest_init()
+        } with {
+            return code => code,
+            raise(_, _) => FAILED_SETUP,
+        };
+    }
     if argument_is(1, in KVM_PROBE_FLAG) {
         return if arg_count() == 2 && probe_kvm() {
             0
@@ -423,11 +664,15 @@ fn main() -> i64 eff [Ffi[AnvilNetns], Ffi[PerfSys], Ffi[StdEnv], Ffi[StdFs], Ff
     } else if argument_is(1, in INNER) {
         inside()
     } else if argument_is(1, in INNER_POD) {
-        inside_pod()
+        inside_pod(false)
+    } else if argument_is(1, in INNER_AETHER) {
+        inside_pod(true)
     } else {
         handle Fail[IoError] in {
             if argument_is(1, in POD) {
-                isolate_pod()
+                isolate_pod(false)
+            } else if argument_is(1, in AETHER_FLAG) {
+                isolate_pod(true)
             } else {
                 isolate()
             }

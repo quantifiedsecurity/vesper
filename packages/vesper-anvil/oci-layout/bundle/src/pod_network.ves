@@ -1,7 +1,10 @@
-use @vesper-std/bytes::views::{ends_with, starts_with};
+use @vesper-std/bytes::views::{ends_with, starts_with, split_once};
+use @vesper-test/anvil::{AETHER_BOOT, AETHER_MAC};
 use @vesper-std/fs::{IoError, read_nofollow_limit};
 use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
 
+const MAX_CMDLINE_BYTES: u64 = 4096;
+const MAC_FILE_LIMIT: u64 = 8192;
 const NS_GET_USERNS: u64 = 0xb701;
 const MAX_UID_MAP_BYTES: u64 = 4096;
 const MAX_INTERFACES_BYTES: u64 = 8192;
@@ -66,6 +69,34 @@ fn only_loopback(in interfaces: Slice[u8]) -> bool {
         }
     }
     false
+}
+
+// A guest runs unprivileged inside the VM's initial namespaces. Only the
+// dedicated guest entry point can request this check. Never use it as a
+// fallback for a failed namespace check on an ordinary Linux pod.
+pub fn guest_available() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Fail[IoError]] {
+    if AnvilBundle::geteuid() == 0 || !belongs_to_current_user_namespace() {
+        return false;
+    }
+    let cmdline = read_nofollow_limit(in "/proc/cmdline".as_bytes(), MAX_CMDLINE_BYTES);
+    let mut marker = String::new();
+    marker.push_str(in " ");
+    marker.push_str(in AETHER_BOOT);
+    marker.push_str(in " ");
+    let mut args = ChunkSeq::new[u8]();
+    for byte in cmdline.bytes {
+        args.push(if byte == LF { SPACE } else { byte });
+    }
+    if args.len() >= MAX_CMDLINE_BYTES
+        || split_once(in args.as_slice(), in marker.as_bytes()).is_none()
+    {
+        return false;
+    }
+    let mac = read_nofollow_limit(in "/sys/class/net/eth0/address".as_bytes(), MAC_FILE_LIMIT);
+    let mut expected = String::new();
+    expected.push_str(in AETHER_MAC);
+    expected.push_str(in "\n");
+    mac.bytes.as_slice().eq(in expected.as_bytes())
 }
 
 pub fn available() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Fail[IoError]] {
