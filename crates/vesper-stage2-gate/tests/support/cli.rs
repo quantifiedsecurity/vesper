@@ -39,6 +39,16 @@ impl PreparedComponent {
         cwd: &std::path::Path,
         env: &[(&str, &str)],
     ) -> Result<Answer, String> {
+        self.answer_with_budget(args, cwd, env, COMMAND_FUEL)
+    }
+
+    pub fn answer_with_budget(
+        &self,
+        args: &[String],
+        cwd: &std::path::Path,
+        env: &[(&str, &str)],
+        fuel: u64,
+    ) -> Result<Answer, String> {
         use wasmtime::component::Val;
         use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
         let stdout = MemoryOutputPipe::new(MAX_STREAM_BYTES);
@@ -66,7 +76,7 @@ impl PreparedComponent {
             },
         );
         store.limiter(|h| &mut h.limiter);
-        store.set_fuel(COMMAND_FUEL).unwrap();
+        store.set_fuel(fuel).unwrap();
         // The components `stub_uncomposed_imports` names are not composed
         // in: their imports trap.
         let mut linker = wasmtime::component::Linker::<WasiHost>::new(&self.engine);

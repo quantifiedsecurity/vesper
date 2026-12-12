@@ -3030,6 +3030,36 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.args = args;
 }
 
+// A linear closure that calls its captured linear function transfers the
+// obligation to the closure binding. Its scalar parameters carry no linear
+// obligations. Leave shadowing and more general bodies to the full checker.
+fn linear_forwarder(inout ck: Ck, in st: Proof, ex: Ex, ty: u32) -> bool {
+    let body = ck.ex(ex.x);
+    if body.kind != E_CALL
+        || ck.ex(body.x).kind != E_NAME
+        || lin_of(inout ck, st.scope, ty) != LIN_YES
+    {
+        return false;
+    }
+    let callee = ex_type(in ck, body.x);
+    if ck.ctx.types.kind(callee) != TyKind::Fn || lin_of(inout ck, st.scope, callee) != LIN_YES {
+        return false;
+    }
+    let sig = ck.fsig(ex.a);
+    for i in 0..widen_u64(sig.param_count) {
+        let param = ck.param(wrapping_add(widen_u64(sig.param_start), i));
+        if !known_scalar(in ck, param.ty) || find(in st, param.name) != NONE64 {
+            return false;
+        }
+    }
+    for i in 0..widen_u64(ex.n) {
+        if u32_at(in ck.closure_free, wrapping_add(widen_u64(ex.b), i)) == ck.ex(body.x).x {
+            return true;
+        }
+    }
+    false
+}
+
 // Walks `e`, a value the context owns (`Usage::Own`) when `own`, else a
 // borrowed one.
 fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
@@ -3250,7 +3280,11 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     } else if k == E_HANDLE {
         handle(inout ck, inout st, ex);
     } else if k == E_CLOSURE {
-        opaque(inout ck, inout st, e, ex);
+        if linear_forwarder(inout ck, in st, ex, ty) {
+            walk(inout ck, inout st, ex.x, true);
+        } else {
+            opaque(inout ck, inout st, e, ex);
+        }
     } else {
         st.ok = false;
     }

@@ -7,7 +7,7 @@
 // parses its modules.
 use @vesper/parse-words::{parse_words, parse_words_tests};
 use @vesper/ast::lower::{lower_source};
-use @vesper/ast::{FnNode, none};
+use @vesper/ast::{Ast, FnNode, list_at, list_len, none, type_at, type_name};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::{Tokens};
@@ -49,6 +49,65 @@ pub fn source_has_pub_fn(in source: Str) -> bool {
 
 // The spelling of a tensor type.
 const TENSOR_TYPE: Str = "Tensor[";
+
+// The package checker resolves erased receivers and the lifetime of a
+// borrowed sequence inside another collection. Avoid reparsing other files.
+pub fn source_needs_wasm_package(in source: Slice[u8]) -> bool {
+    if !has_bytes(in source, in "ChunkSeq".as_bytes())
+        && !(has_bytes(in source, in "dyn".as_bytes())
+            && has_bytes(in source, in "Stream".as_bytes()))
+    {
+        return false;
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let lowered = lower_source(in text.as_str());
+    lowered.p.d.code.len() == 0 && needs_wasm_package(in lowered.ast)
+}
+
+fn needs_wasm_package(in ast: Ast) -> bool {
+    if let Option::Some(seq) = ast.names.lookup(in "ChunkSeq") {
+        let slice = match ast.names.lookup(in "Slice") {
+            Option::Some(s) => s.id(),
+            Option::None => none(),
+        };
+        for i in 0..ast.params.len() {
+            if let Option::Some(param) = ast.params.at(i) {
+                let outer = type_name(in ast, param.ty);
+                if outer != none() && (outer == seq.id() || outer == slice) {
+                    let args = type_at(in ast, param.ty).b;
+                    if list_len(in ast, args) == 1
+                        && type_name(in ast, list_at(in ast, args, 0)) == seq.id()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let object = match ast.names.lookup(in "dyn") {
+        Option::Some(s) => s.id(),
+        Option::None => return false,
+    };
+    let stream = match ast.names.lookup(in "Stream") {
+        Option::Some(s) => s.id(),
+        Option::None => return false,
+    };
+    for i in 0..ast.types.len() {
+        let id = wrapping_u32(i);
+        if type_name(in ast, id) == object {
+            let args = type_at(in ast, id).b;
+            if list_len(in ast, args) == 1
+                && type_name(in ast, list_at(in ast, args, 0)) == stream
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 // Whether `source` writes a tensor type. The Rust CLI's library build runs
 // the tensor optimizer's validation on such a source, which Stage 2's

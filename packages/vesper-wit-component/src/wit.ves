@@ -89,6 +89,7 @@ const SANDBOX_WORLD: Str = "sandboxed-step";
 const SANDBOX_INTERFACE: Str = "step";
 pub const SANDBOX_STEP_NAME: Str = "vesper:sandbox/step@0.1.0";
 pub const EXPORT_RUN: u8 = 0;
+pub const RUN_P3: Str = "wasi:cli/run@0.3.0";
 pub const EXPORT_ENTRY: u8 = 1;
 
 // A type: a primitive (`data` is its byte), a tuple
@@ -123,6 +124,7 @@ pub copy struct Field {
 // A function: its name, its parameters `fields[param_start..param_start+param_count]`
 // and its result (NONE32 for none).
 pub copy struct Func {
+    is_async: bool,
     name_start: u64,
     name_len: u64,
     param_start: u64,
@@ -146,6 +148,7 @@ pub struct Wit {
     sandbox: bool,
     // `funcs` row of wasi:cli/run's `run`.
     run_func: u64,
+    async_run: bool,
     // `funcs[entry_start..]` are the entry interface's functions.
     entry_start: u64,
     err: u64,
@@ -164,6 +167,7 @@ pub fn wit_new() -> Wit {
         plugin: false,
         sandbox: false,
         run_func: 0,
+        async_run: false,
         entry_start: 0,
         err: 0,
     }
@@ -294,7 +298,14 @@ pub fn func_at(in wit: Wit, i: u64) -> Func {
     match wit.funcs.try_get(i) {
         Option::Some(x) => x,
         Option::None =>
-            Func { name_start: 0, name_len: 0, param_start: 0, param_count: 0, result: NONE32 },
+            Func {
+                is_async: false,
+                name_start: 0,
+                name_len: 0,
+                param_start: 0,
+                param_count: 0,
+                result: NONE32
+            },
     }
 }
 
@@ -643,10 +654,17 @@ fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
     });
 }
 
-// `name: func(%p: ty, ...) [-> ty];` after its name `src[start..end]`.
+// `name: [async] func(%p: ty, ...) [-> ty];` after its name `src[start..end]`.
 fn func(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, start: u64, end: u64) {
     punct(inout cursor, in src, inout wit, C_COLON);
-    keyword(inout cursor, in src, inout wit, in "func".as_bytes());
+    let (first, last) = word(inout cursor, in src, inout wit);
+    let is_async = same(in src, first, last, in "async".as_bytes());
+    if is_async {
+        keyword(inout cursor, in src, inout wit, in "func".as_bytes());
+    } else if !same(in src, first, last, in "func".as_bytes()) {
+        wit.err = E_SYNTAX;
+        return;
+    }
     punct(inout cursor, in src, inout wit, C_LPAREN);
     let mut params = ChunkSeq::new[Field]();
     loop {
@@ -681,6 +699,7 @@ fn func(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, start: u64, end: u
     wit.fields.extend(in params.as_slice());
     let name_at = name(inout wit, in src, start, end);
     wit.funcs.push(Func {
+        is_async,
         name_start: name_at,
         name_len: wrapping_sub(end, start),
         param_start: first_param,
@@ -745,6 +764,9 @@ fn world(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
             }
             wit.exports.push(EXPORT_ENTRY);
         } else if same(in item_text, 0, item_text.len(), in "wasi:cli/run@0.2.0".as_bytes()) {
+            wit.exports.push(EXPORT_RUN);
+        } else if same(in item_text, 0, item_text.len(), in RUN_P3.as_bytes()) {
+            wit.async_run = true;
             wit.exports.push(EXPORT_RUN);
         } else if same(in item_text, 0, item_text.len(), in "entry".as_bytes()) {
             wit.exports.push(EXPORT_ENTRY);
@@ -860,6 +882,7 @@ pub fn parse(in src: Slice[u8]) -> Wit {
     wit.text.extend(in "run".as_bytes());
     wit.run_func = wit.funcs.len();
     wit.funcs.push(Func {
+        is_async: false,
         name_start: run_name,
         name_len: 3,
         param_start: 0,

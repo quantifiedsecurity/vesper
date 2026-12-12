@@ -9,9 +9,9 @@ use @vesper/check-data::util::{push_decimal};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/ast::{Ast, none};
 use @vesper/check-lower-input::{
-    LintFacts, checked_all, lint_body_start, lint_effect_count, lint_effect_json, lint_fn_node,
-    lint_name_bytes, lint_opaque_text, lint_param_name, lint_shorthand_candidates,
-    lint_sorted_functions, lint_module
+    LintFacts, LintWorld, checked_all, lint_body_start, lint_effect_count, lint_effect_json,
+    lint_file_index, lint_fn_node, lint_name_bytes, lint_opaque_text, lint_param_name,
+    lint_shorthand_candidates, lint_sorted_functions, lint_module, lint_world_of
 };
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
@@ -326,7 +326,7 @@ fn put_reason(inout o: ChunkSeq[u8], reason: u64, in facts: LintFacts) {
 // manuscript rule until the full analysis is implemented.
 fn invocation_available(in pass: PassResult, rule: u64) -> bool {
     lint_available(rule)
-        && !pass.syntax_only
+        && !pass.partial
         && pass.skips.len() == 0
         && !has_rule(in pass.unavailable_denied, rule)
         && !incomplete_rule(rule)
@@ -593,7 +593,7 @@ struct PassResult {
     suppressed: u64,
     unavailable_denied: ChunkSeq[u64],
     expanded: bool,
-    syntax_only: bool,
+    partial: bool,
 }
 
 fn put_paths(
@@ -764,7 +764,7 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
         suppressed: 0,
         unavailable_denied: ChunkSeq::new[u64](),
         expanded: false,
-        syntax_only: false
+        partial: false
     }
 }
 
@@ -788,6 +788,7 @@ fn has_rule(in rules: ChunkSeq[u64], rule: u64) -> bool {
 }
 
 const SYNTAX_ONLY_REASON: Str = "lint: syntax-only analysis; typed rules were skipped";
+const PACKAGE_CATALOG_REASON: Str = "lint: typed package catalog only; interprocedural effects, modes and shorthand were skipped";
 
 // A larger or package-dependent file can still be inspected without guessing
 // types. The bounded surface parser accepts imports and keeps sugar opaque.
@@ -806,13 +807,24 @@ fn syntax_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
     if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
         return empty_pass(true, String::new());
     }
+    let items = syntax_idiom_findings(in lowered.ast, in lowered.p.t, bytes.len());
+    partial_report(in bytes, in levels, in lowered.ast, in items, in SYNTAX_ONLY_REASON)
+}
+
+fn partial_report(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    in ast: Ast,
+    in items: ChunkSeq[IdiomFinding],
+    in reason: Str
+) -> PassResult {
     let scopes = read_scopes(in bytes, in levels);
     if scopes.error.as_bytes().len() != 0 {
         return empty_pass(false, sink scopes.error);
     }
     let mut pass = empty_pass(false, String::new());
-    pass.syntax_only = true;
-    pass.skip_strings.extend(in SYNTAX_ONLY_REASON.as_bytes());
+    pass.partial = true;
+    pass.skip_strings.extend(in reason.as_bytes());
     pass.skips.push(SkipEntry {
         function_at: 0,
         function_len: 0,
@@ -834,7 +846,6 @@ fn syntax_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
             Option::None => {},
         }
     }
-    let items = syntax_idiom_findings(in lowered.ast, in lowered.p.t, bytes.len());
     for i in 0..items.len() {
         match items.try_get(i) {
             Option::Some(item) => {
@@ -852,13 +863,13 @@ fn syntax_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
                 if finding.denied {
                     pass.denied = wrapping_add(pass.denied, 1);
                 }
-                let f = lint_fn_node(in lowered.ast, wrapping_u32(item.function_index));
-                let name = lint_name_bytes(in lowered.ast, f.name);
+                let f = lint_fn_node(in ast, wrapping_u32(item.function_index));
+                let name = lint_name_bytes(in ast, f.name);
                 finding.function_at = pass.strings.len();
                 finding.function_len = name.len();
                 pass.strings.extend(in name.as_slice());
                 finding.message_at = pass.strings.len();
-                let message = idiom_message(item);
+                let message = catalog_message(item);
                 put(inout pass.strings, in message);
                 finding.message_len = message.as_bytes().len();
                 finding.detail_at = pass.strings.len();
@@ -874,6 +885,61 @@ fn syntax_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
     pass
 }
 
+// Keep checker and IR spans in the merged coordinate system. Lex only the
+// requested file and relocate its token starts. Policy and report offsets
+// return to the authored file after the typed rules have finished.
+fn package_catalog(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    in ast: Ast,
+    in joined: Str,
+    base: u64
+) -> Option[PassResult] {
+    let end = wrapping_add(base, bytes.len());
+    if end < base
+        || end > joined.as_bytes().len()
+        || !same_text(in joined.as_bytes(), base, end, in bytes)
+    {
+        return Option::None;
+    }
+    let mut sorted = ChunkSeq::new[u32]();
+    let index = lint_file_index(in ast, base, end, inout sorted);
+    if sorted.len() == 0 {
+        return Option::None;
+    }
+    let mut code: u64 = 1;
+    let world = lint_world_of(in joined, in ast, inout code)?;
+    let mut diags = diags_new();
+    let mut tokens = lex_raw(in bytes, inout diags);
+    if tokens.limited || tokens.rejected || diags.code.len() != 0 {
+        return Option::None;
+    }
+    for i in 0..tokens.start.len() {
+        let offset = tokens.start.try_get(i)?;
+        let _ = tokens.start.try_set(i, wrapping_add(offset, wrapping_u32(base)));
+    }
+    let items = catalog_findings(
+        in ast,
+        in world,
+        in tokens,
+        in joined.as_bytes(),
+        in sorted,
+        in index
+    );
+    let mut local = ChunkSeq::new[IdiomFinding]();
+    for item in items {
+        if item.start < base || item.end > end || item.start >= item.end {
+            continue;
+        }
+        let mut finding = item;
+        finding.function_index = widen_u64(sorted.try_get(item.function_index)?);
+        finding.start = wrapping_sub(item.start, base);
+        finding.end = wrapping_sub(item.end, base);
+        local.push(finding);
+    }
+    Option::Some(partial_report(in bytes, in levels, in ast, in local, in PACKAGE_CATALOG_REASON))
+}
+
 // The caller has checked the assembled package. The forward roundtrip here
 // uses the bindings from that same graph, not global keyword spellings.
 pub fn lint_prepare_package(
@@ -883,7 +949,10 @@ pub fn lint_prepare_package(
     in imports: Imports,
     in candidates: ChunkSeq[PackageSugarCandidate],
     in manifest: Slice[u8],
-    in checked: Ast
+    in checked: Ast,
+    in joined: Str,
+    base: u64,
+    authored: bool
 ) -> LintRun {
     let ok: u64 = 0;
     let (levels, error) = handle Fail[LintFail] in {
@@ -895,6 +964,12 @@ pub fn lint_prepare_package(
         return failed_run(in policy_error_message(error));
     }
     let mut pass = analyze_pass(in bytes, in levels.as_slice());
+    if pass.declined && authored {
+        match package_catalog(in bytes, in levels.as_slice(), in checked, in joined, base) {
+            Option::Some(typed) => pass = typed,
+            Option::None => {},
+        }
+    }
     if pass.declined {
         pass = syntax_pass(in bytes, in levels.as_slice());
     }
@@ -1154,6 +1229,34 @@ fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> u64 {
         }
     }
     best
+}
+
+fn catalog_findings(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts
+) -> ChunkSeq[IdiomFinding] {
+    // Checked §19.7 Clippy-parity findings (L06xx).
+    let mut idioms = idiom_findings(in ast, in world, in tokens, in bytes, in sorted, in facts);
+    let flow = flow_findings(in ast, in world, in tokens, in bytes, in sorted, in facts);
+    idioms.extend(in flow.as_slice());
+    let substructural = substructural_findings(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        in sorted,
+        in facts
+    );
+    idioms.extend(in substructural.as_slice());
+    let perf = perf_findings(in ast, in world, in tokens, in bytes, in sorted, in facts);
+    idioms.extend(in perf.as_slice());
+    let comprehensions = comprehension_findings(in ast, in world, in sorted);
+    idioms.extend(in comprehensions.as_slice());
+    idioms
 }
 
 fn analyze_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
@@ -1571,8 +1674,7 @@ fn analyze_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
         });
     }
 
-    // Checked §19.7 Clippy-parity findings (L06xx).
-    let mut idioms = idiom_findings(
+    let idioms = catalog_findings(
         in module,
         in world,
         in tokens,
@@ -1580,35 +1682,6 @@ fn analyze_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
         in sorted,
         in facts
     );
-    let flow = flow_findings(
-        in module,
-        in world,
-        in tokens,
-        in exp_bytes_seq.as_slice(),
-        in sorted,
-        in facts
-    );
-    idioms.extend(in flow.as_slice());
-    let substructural = substructural_findings(
-        in module,
-        in world,
-        in tokens,
-        in exp_bytes_seq.as_slice(),
-        in sorted,
-        in facts
-    );
-    idioms.extend(in substructural.as_slice());
-    let perf = perf_findings(
-        in module,
-        in world,
-        in tokens,
-        in exp_bytes_seq.as_slice(),
-        in sorted,
-        in facts
-    );
-    idioms.extend(in perf.as_slice());
-    let comprehensions = comprehension_findings(in module, in world, in sorted);
-    idioms.extend(in comprehensions.as_slice());
     for i in 0..idioms.len() {
         match idioms.try_get(i) {
             Option::None => {},
@@ -1842,7 +1915,7 @@ fn analyze_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
         suppressed: suppressed,
         unavailable_denied: unavailable_denied,
         expanded: expanded,
-        syntax_only: false
+        partial: false
     }
 }
 
@@ -2144,7 +2217,7 @@ fn render_report(
             in (
                 if denied != 0 || has_unavailable_deny {
                     "denied"
-                } else if before.syntax_only {
+                } else if before.partial {
                     "partial"
                 } else {
                     "checked"
@@ -2292,8 +2365,8 @@ fn render_report(
             );
             o.push(10);
         }
-        if before.syntax_only {
-            put(inout o, in SYNTAX_ONLY_REASON);
+        if before.partial {
+            o.extend(in before.skip_strings.as_slice());
             o.push(10);
         }
         put(inout o, in "lint: ");

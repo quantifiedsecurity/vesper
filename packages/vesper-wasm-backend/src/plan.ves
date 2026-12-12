@@ -26,7 +26,7 @@ use @vesper/check-data::input::{Ctx};
 use self::host::{
     HOST_CLOCK, HOST_STDOUT, HOST_TRACE, HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3,
     HOST_HYBRID_COMMANDS, HOST_PROC_CLOCK, PROC_CLOCK_READ, HOST_RECEIPT, RECEIPT_CHECK,
-    HOST_COMMAND_STATUS, COMMAND_STATUS
+    HOST_COMMAND_STATUS, COMMAND_STATUS, HOST_STDIN, HOST_PROC_STDIN, PROC_STDIN_READ
 };
 use self::err::{
     WErr, E_OPEN_ENTRY_ROW, E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT,
@@ -121,6 +121,7 @@ pub copy struct Syms {
     index_oob: u32,
     div_zero: u32,
     stdout: u32,
+    stdin: u32,
     clock: u32,
     trace: u32,
     span_context: u32,
@@ -177,6 +178,7 @@ pub fn syms_new(inout n: Names) -> Syms {
         index_oob: n.intern(in "IndexOutOfBounds".as_bytes()),
         div_zero: n.intern(in "DivisionByZero".as_bytes()),
         stdout: n.intern(in "Stdout".as_bytes()),
+        stdin: n.intern(in "Stdin".as_bytes()),
         clock: n.intern(in "Clock".as_bytes()),
         trace: n.intern(in "Trace".as_bytes()),
         span_context: n.intern(in "SpanContext".as_bytes()),
@@ -1256,7 +1258,10 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
             }
             continue;
         }
-        if effect.name == ctx.syms.clock || effect.name == ctx.syms.stdout {
+        if effect.name == ctx.syms.clock
+            || effect.name == ctx.syms.stdout
+            || effect.name == ctx.syms.stdin
+        {
             let reference = ctx.facts.decl_of(effect.name);
             if reference == 0 || effect.arg_count != 0 || effect.label != NONE32 {
                 Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
@@ -1271,7 +1276,22 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
             if signature.gen_count != 0 || signature.eff_count != 0 {
                 Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
             }
-            let code = if effect.name == ctx.syms.clock {
+            let code = if effect.name == ctx.syms.stdin {
+                if !ctx.names.spells(op.name, in "read_byte".as_bytes())
+                    || signature.pn != 0
+                    || ctx.types.name(result) != ctx.syms.i64_
+                    || signature.tail != NONE32
+                {
+                    Fail::raise(werr_syms(
+                        K_ENTRY,
+                        0,
+                        E_INVALID_HOST_CAPABILITY,
+                        entry,
+                        effect.name
+                    ));
+                }
+                HOST_STDIN
+            } else if effect.name == ctx.syms.clock {
                 if !ctx.names.spells(op.name, in "now_ns".as_bytes())
                     || signature.pn != 0
                     || ctx.types.name(result) != ctx.known.u64_
@@ -1574,6 +1594,7 @@ pub fn empty_plan() -> Plan {
 pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]] {
     let entry = ctx.facts.entry;
     let proc_clock = ctx.names.lookup(in PROC_CLOCK_READ.as_bytes());
+    let proc_stdin = ctx.names.lookup(in PROC_STDIN_READ.as_bytes());
     let receipt_check = ctx.names.lookup(in RECEIPT_CHECK.as_bytes());
     let command_status = ctx.names.lookup(in COMMAND_STATUS.as_bytes());
     let mut p_insts = ChunkSeq::new[Inst]();
@@ -1593,6 +1614,11 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     formal_row_keys(inout ctx, in slots, inout p_keys);
     if has_host(in p_host, HOST_CLOCK) {
         let effect = ctx.syms.clock;
+        let key = prefixed_key(inout ctx, false, effect);
+        sorted_insert(in ctx.names, inout p_keys, key);
+    }
+    if has_host(in p_host, HOST_STDIN) {
+        let effect = ctx.syms.stdin;
         let key = prefixed_key(inout ctx, false, effect);
         sorted_insert(in ctx.names, inout p_keys, key);
     }
@@ -1748,6 +1774,12 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                 if instr.op == Op::Call {
                     let callee = n32(ctx.ir.word(instr.a));
                     if ctx.ir.find(callee) == 0 {
+                        if callee == proc_stdin
+                            && has_host(in p_host, HOST_PROC)
+                            && !has_host(in p_host, HOST_PROC_STDIN)
+                        {
+                            p_host.push(HOST_PROC_STDIN);
+                        }
                         if callee == proc_clock
                             && has_host(in p_host, HOST_PROC)
                             && !has_host(in p_host, HOST_PROC_CLOCK)
@@ -2132,6 +2164,7 @@ pub copy struct HClause {
     pat_count: u64,
     // the continuation's name, or NONE32
     resume: u32,
+    captured: bool,
     // captures: handler_words[cap_start..cap_start+cap_count]
     cap_start: u64,
     cap_count: u64,
@@ -2185,6 +2218,7 @@ fn clause0() -> HClause {
         pat_start: 0,
         pat_count: 0,
         resume: NONE32,
+        captured: false,
         cap_start: 0,
         cap_count: 0,
         param_ty_start: 0
@@ -2369,7 +2403,7 @@ fn append_ascii(inout r#out: ChunkSeq[u8], in ascii: Str) {
 const REGION_MARKER: Str = "$region";
 const REGION_MARKER_CAPACITY: Str = "$region:";
 const REGION_MAX_CAPACITY: u64 = 1073741824;
-const PATTERN_BIND_SYM: u64 = 3;
+pub const PATTERN_BIND_SYM: u64 = 3;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
 const DECIMAL_RADIX: u64 = 10;
@@ -2561,7 +2595,8 @@ fn handler(
         }
         let caps = captures_h(in ctx, free_at, clause_nfree, aliases_at, n_aliases, outer);
         check_prefix(in ctx, wrapping_sub(clause_found, 1), in caps);
-        let mut mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume);
+        let mut captured = false;
+        let mut mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume, inout captured);
         // An `inout` operation argument is a cell copied back when the
         // operation returns: only a clause that resumes in tail position
         // makes all its writes before that.
@@ -2617,6 +2652,7 @@ fn handler(
             pat_start: pat_start,
             pat_count: pat_count,
             resume: resume,
+            captured: captured,
             cap_start: cap_start,
             cap_count: caps.len(),
             param_ty_start: param_ty_start
@@ -2859,7 +2895,12 @@ fn resumed_value(
 
 // `analysis::clause_mode` of the clause in IR function `fn_index` whose
 // continuation is `resume` (NONE32: none).
-fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
+fn clause_mode(
+    in ctx: Cx,
+    fn_index: u64,
+    resume: u32,
+    inout captured: bool
+) -> u8 eff [Fail[WErr]] {
     if resume == NONE32 {
         return M_ABORT;
     }
@@ -2883,7 +2924,8 @@ fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
             }
         }
     }
-    // Every read of the continuation must be the callee of an `Indirect`.
+    // Direct calls can use the cheaper tail path. Any other use needs a
+    // one-shot closure with the same lifetime as this clause's table entry.
     let mut calls = ChunkSeq::new[u64]();
     for block_index in 0..row.bc {
         let blk = ctx.ir.program.block(add(row.b0, block_index));
@@ -2915,7 +2957,12 @@ fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
                 let fact = ctx.facts.expr(pool);
                 for i in 0..fact.free_count {
                     let name = ctx.facts.free_at(add(fact.free_start, i));
-                    if name == resume || alias_of(in ctx, aliases_at, n_aliases, name) == resume {
+                    let alias = alias_of(in ctx, aliases_at, n_aliases, name);
+                    if alias == resume || (alias == NONE32 && name == resume) {
+                        if ctx.facts.stack_switching {
+                            captured = true;
+                            continue;
+                        }
                         Fail::raise(werr_syms(
                             K_UNSUPPORTED,
                             U_FIRST_CLASS_CONTINUATION,
@@ -2929,6 +2976,12 @@ fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
                 let used = inst_operands(in ctx, instr.op, args_at);
                 for k in 0..used.len() {
                     if contains64(in reads, u64_at(in used, k)) {
+                        // The caller's linear check proves a move into a
+                        // helper or aggregate consumes the original binding.
+                        if ctx.facts.stack_switching {
+                            captured = true;
+                            continue;
+                        }
                         Fail::raise(werr_syms(
                             K_UNSUPPORTED,
                             U_FIRST_CLASS_CONTINUATION,
@@ -2943,6 +2996,10 @@ fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
         let term_vals = term_operands(in ctx, blk.term, blk.ta);
         for k in 0..term_vals.len() {
             if contains64(in reads, u64_at(in term_vals, k)) {
+                if ctx.facts.stack_switching && blk.term == Term::Jump {
+                    captured = true;
+                    continue;
+                }
                 Fail::raise(werr_syms(
                     K_UNSUPPORTED,
                     U_FIRST_CLASS_CONTINUATION,
@@ -2952,6 +3009,9 @@ fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
                 ));
             }
         }
+    }
+    if captured {
+        return M_STACK_SWITCHING;
     }
     if calls.len() == 0 {
         return M_ABORT;

@@ -73,13 +73,18 @@ const WIDE_MAX_PAGES: u64 = 262144;
 // WIT text, or the error. Component encoding stays in Rust.
 fn compile(
     in input: Slice[u8],
+    wasip3: bool,
     inout refusal: ChunkSeq[u8]
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64]) eff [Fail[WErr]] {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in input);
     let program = read_program(inout reader, in input, in ctx);
     let pool = program.pool.len();
-    let facts = read_facts(inout reader, in input, in ctx, pool);
+    let mut facts = read_facts(inout reader, in input, in ctx, pool);
+    facts.wasip3 = wasip3;
+    if wasip3 {
+        facts.stack_switching = true;
+    }
     let mut no_syms = ChunkSeq::new[u8]();
     compile_with_facts_core(sink ctx, sink program, sink facts, false, inout no_syms, inout refusal)
 }
@@ -320,7 +325,7 @@ pub fn wasm_backend_compile(in input: Str) -> ChunkSeq[u64] {
 pub fn wasm_backend_compile_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     handle Fail[WErr] in {
         let mut refusal = ChunkSeq::new[u8]();
-        let (core, wit, functions, handlers) = compile(in input, inout refusal);
+        let (core, wit, functions, handlers) = compile(in input, false, inout refusal);
         let total = compile_result_words(core.len(), wit.len(), handlers.len());
         let mut r#out = ChunkSeq::with_capacity[u64](total);
         r#out.push(0);
@@ -365,10 +370,19 @@ pub fn wasm_backend_module(
     inout core: ChunkSeq[u8],
     inout wit: ChunkSeq[u8]
 ) -> WasmModuleResult {
+    wasm_backend_target(in input, false, inout core, inout wit)
+}
+
+pub fn wasm_backend_target(
+    in input: Slice[u8],
+    wasip3: bool,
+    inout core: ChunkSeq[u8],
+    inout wit: ChunkSeq[u8]
+) -> WasmModuleResult {
     let no_error: u8 = 255;
     let mut refusal = ChunkSeq::new[u8]();
     let e = handle Fail[WErr] in {
-        let (core_bytes, wit_bytes, functions, handlers) = compile(in input, inout refusal);
+        let (core_bytes, wit_bytes, functions, handlers) = compile(in input, wasip3, inout refusal);
         core = core_bytes;
         wit = wit_bytes;
         werr(no_error, 0, 0)
@@ -396,6 +410,8 @@ pub fn wasm_backend_module(
                 let ctx = read_ctx(inout reader, in input);
                 let signature = if ctx.names.spells(e.detail_sym, in "Stdout".as_bytes()) {
                     "`fn write(s: String);`"
+                } else if ctx.names.spells(e.detail_sym, in "Stdin".as_bytes()) {
+                    "`fn read_byte() -> i64;`"
                 } else if ctx.names.spells(e.detail_sym, in "Clock".as_bytes()) {
                     "`fn now_ns() -> u64;`"
                 } else {

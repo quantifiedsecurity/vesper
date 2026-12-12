@@ -33,7 +33,7 @@
 // CLI does (`vsys_commands::run`).
 //
 // Everything else `build` takes says it is not here yet: `--target bpf`,
-// `wasm32-wasip2` and the freestanding triples
+// and the freestanding triples
 // (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
 // flags and `--codegen`.
 use @vesper/cli-progress::{observe_codegen, stop_observing_codegen};
@@ -72,7 +72,7 @@ use @vesper/port-builder::steps::{
 };
 use @vesper/driver::cli::cli_help;
 use @vesper/cli-commands::tool::{measure_tee};
-use @vesper/driver::triple::{is_freestanding, is_windows};
+use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
 use @vesper/exe-builder::object::{
     BuildStats, LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, build_stats,
     object_from_request_with_origin, park_request_optimized, parked_text
@@ -83,6 +83,7 @@ use @vesper/msvc::{
     find_on_path, has_lib_env
 };
 use self::single::{package_new, package_new_lib, package_remove};
+use self::wasm::{build_wasm_package};
 use @vesper-std/fs::{
     IoError, arch_name, create_new, error_text, is_file_path, metadata_path, read_path, remove_file,
     stderr_accepts_ansi, write_path, write_stderr, write_stdout
@@ -438,7 +439,6 @@ const RETURN_BYTE: u8 = 13;
 // The targets `build` takes elsewhere: the eBPF object, the Wasm component
 // (and the freestanding image, `@vesper/driver::triple::is_freestanding`).
 const TARGET_BPF: Str = "bpf";
-const TARGET_WASI: Str = "wasm32-wasip2";
 
 // The host's `std::env::consts::{ARCH, OS}` triple (@vesper/export-build::request_isa) is the
 // triple of a build with no `--target`; these two name the hosts the CLI links for.
@@ -1632,7 +1632,7 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
     if has(in o, slot_target()) {
         let target = value(in o, slot_target());
         if eq(in target.as_slice(), in TARGET_BPF)
-            || eq(in target.as_slice(), in TARGET_WASI)
+            || is_wasi_target(true, in target.as_slice())
             || (image && is_freestanding(in target.as_slice()))
         {
             let mut what = str_bytes(in NOT_YET_TARGET);
@@ -1647,6 +1647,7 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 pub fn run_build(
     in args: Args
 ) -> u64 eff [
+    Ffi[HybridDriver],
     Ffi[StdFs],
     Ffi[StdEnv],
     Ffi[StdProcess],
@@ -1695,6 +1696,7 @@ fn build_package(
     in o: Options,
     inout ui: BuildUi
 ) -> u64 eff [
+    Ffi[HybridDriver],
     Ffi[StdFs],
     Ffi[StdTerminal],
     Ffi[StdEnv],
@@ -1707,11 +1709,22 @@ fn build_package(
         build_progress(inout ui, Event::BuildVizExport);
         return build_lib(in o, inout ui);
     }
+    let input = value(in o, slot_input());
+    let target = value(in o, slot_target());
+    if is_wasi_target(has(in o, slot_target()), in target.as_slice())
+        && !has(in o, slot_codegen())
+        && is_package(in input.as_slice())
+    {
+        build_progress(inout ui, Event::BuildVizCheck);
+        let mut path = value(in o, slot_input());
+        path.extend(in MANIFEST.as_bytes());
+        let manifest = read_path(in path.as_slice());
+        return wrapping_u64(build_wasm_package(in o, in input.as_slice(), in manifest.as_slice()));
+    }
     let what = declined(in o);
     if what.len() != 0 {
         return not_yet(in what.as_slice());
     }
-    let input = value(in o, slot_input());
     if !is_package(in input.as_slice()) {
         let unreadable = unreadable(in input.as_slice());
         if unreadable != EXIT_OK {

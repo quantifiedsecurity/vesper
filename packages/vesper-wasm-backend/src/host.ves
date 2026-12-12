@@ -40,6 +40,7 @@ use self::enc::{
 };
 use self::err::{WErr, werr};
 use self::module::{Builder};
+use self::preview3::{AsyncIo, async_io, async_imports};
 use self::vcl_host::{vcl_imports};
 use self::trace_host::{TraceImports, no_trace, trace_dispatch, trace_imports};
 
@@ -75,6 +76,7 @@ const OP_I64_MUL: u8 = 126;
 const OP_I64_AND: u8 = 131;
 const OP_I64_OR: u8 = 132;
 const OP_I64_SHL: u8 = 134;
+const OP_I64_SHR_U: u8 = 136;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 
@@ -102,6 +104,9 @@ const STREAM_RESULT_BYTES: i64 = 16;
 // The canonical ABI's return area: the largest result a WASI call here
 // returns through memory.
 pub const RET_AREA_BYTES: u64 = 112;
+// Wait events cannot overwrite a pending stream or future payload.
+const P3_EVENT_BYTES: u64 = 8;
+const P3_SCRATCH_BYTES: u64 = RET_AREA_BYTES + P3_EVENT_BYTES;
 const STR_HEADER_BYTES: i64 = 8;
 const OP_I32_LOAD8_U: u8 = 45;
 const OP_UNREACHABLE: u8 = 0;
@@ -119,6 +124,31 @@ pub const HOST_PROC_CLOCK: u8 = 9;
 pub const PROC_CLOCK_READ: Str = "Ffi$StdProcess::vstd_proc_monotonic_ns";
 pub const HOST_RECEIPT: u8 = 10;
 pub const HOST_COMMAND_STATUS: u8 = 11;
+pub const HOST_STDIN: u8 = 12;
+pub const HOST_PROC_STDIN: u8 = 13;
+pub const PROC_STDIN_READ: Str = "Ffi$StdProcess::vstd_stdin_read";
+pub const STDIN_INTERFACE: Str = "wasi:cli/stdin@0.2.0";
+pub const POLL_INTERFACE: Str = "wasi:io/poll@0.2.0";
+const INPUT_SUBSCRIBE: Str = "[method]input-stream.subscribe";
+const POLL_PARAMS: u64 = 3;
+const POLL_HANDLES: u64 = 2;
+const POLL_INPUT_OFFSET: u64 = 16;
+const POLL_COUNT_OFFSET: u64 = 4;
+const HANDLE_BITS: i64 = 32;
+const READ_WAIT_PARAM: u32 = 1;
+const NS_PER_MS: i64 = 1000000;
+const MAX_WAIT_MS: i64 = 18446744073709;
+const READ_TIMEOUT: i64 = -1;
+const STREAMS_MODULE: u8 = 5;
+const READ_PARAMS: u64 = 3;
+const READ_SIZE_PARAM: u64 = 1;
+// result<list<u8>, stream-error>: tag then aligned list or variant.
+const READ_PAYLOAD: u64 = 4;
+const READ_LENGTH: u64 = 8;
+const STREAM_ERROR_HANDLE: u64 = 8;
+const READ_FAILED: i64 = -2;
+const READ_EOF: i64 = -1;
+const READ_LIMIT: i64 = 65536;
 pub const COMMAND_STATUS: Str = "Ffi$StdProcess::vstd_command_status";
 pub const RECEIPT_CHECK: Str = "Ffi$StdProcess::vstd_check_receipt";
 pub const RECEIPT_INTERFACE: Str = "vesper:certificate/kernel@0.1.0";
@@ -153,7 +183,8 @@ pub const FS_DIR_CLOSE: u64 = 23;
 pub const FS_WRITE_STDOUT: u64 = 24;
 pub const FS_WRITE_STDERR: u64 = 25;
 const FS_FILE_METADATA: u64 = 26;
-const N_OPS: u64 = 27;
+const PROC_READ: u64 = 27;
+const N_OPS: u64 = PROC_READ + 1;
 
 // Helper functions, after the operations in `Host.fns`.
 const H_ERR: u64 = N_OPS;
@@ -173,7 +204,9 @@ const WASI_SYMLINK_FOLLOW: u32 = 1;
 // of each parameter (0 in, 1 inout, 2 sink: `P_*` of plan.ves), as the
 // Bridge declares them; `op_index` checks a call against it.
 fn op_name(op_code: u64) -> Str {
-    if op_code == ENV_ARG_COUNT {
+    if op_code == PROC_READ {
+        "vstd_stdin_read"
+    } else if op_code == ENV_ARG_COUNT {
         "vstd_env_arg_count"
     } else if op_code == ENV_ARG {
         "vstd_env_arg"
@@ -232,7 +265,9 @@ fn op_name(op_code: u64) -> Str {
 
 // Passing modes, one character per parameter: `i` in, `o` inout, `s` sink.
 fn op_passes(op_code: u64) -> Str {
-    if op_code == ENV_ARG_COUNT
+    if op_code == PROC_READ {
+        "oi"
+    } else if op_code == ENV_ARG_COUNT
         || op_code == ENV_VAR_COUNT
         || op_code == ENV_OS
         || op_code == FS_UNIQUE
@@ -323,10 +358,12 @@ pub fn op_index(in name: Slice[u8], lib: u8, in passes: ChunkSeq[u8]) -> u64 eff
             Option::None => {},
         }
     }
-    let (lo, hi) = if lib == HOST_ENV {
+    let (lo, hi) = if lib == HOST_PROC {
+        (PROC_READ, N_OPS)
+    } else if lib == HOST_ENV {
         (0, FS_OPEN)
     } else {
-        (FS_OPEN, N_OPS)
+        (FS_OPEN, PROC_READ)
     };
     for op_code in lo..hi {
         let want = op_name(op_code).as_bytes();
@@ -376,6 +413,7 @@ pub fn op_index(in name: Slice[u8], lib: u8, in passes: ChunkSeq[u8]) -> u64 eff
 // The WASI functions the shims call, as import indices (NONE32 when the
 // library that needs them is absent), and the static areas.
 pub struct Host {
+    p3: AsyncIo,
     command_status_global: u32,
     i_receipt: u32,
     i_clock: u32,
@@ -383,6 +421,15 @@ pub struct Host {
     trace_slot: u32,
     trace: TraceImports,
     stdout_slot: u32,
+    stdin_slot: u32,
+    i_stdin: u32,
+    i_read_stream: u32,
+    i_subscribe_input: u32,
+    i_subscribe_duration: u32,
+    i_poll: u32,
+    i_drop_pollable: u32,
+    i_drop_input: u32,
+    i_drop_error: u32,
     env: bool,
     fs: bool,
     // `Ffi[Cranelift]`, and the index of the first of its imports (the
@@ -428,19 +475,13 @@ pub struct Host {
     slots: u64,
     // shim or helper function index + 1, by `ENV_*`/`FS_*`/`H_*`
     fns: ChunkSeq[u32],
-    // A wide heap's canonical ABI window (`abi_window`): the global
-    // holding its top (NONE32 when the heap is 32-bit), its first free
-    // byte and its end.
+    // Every instance owns its canonical memory and allocation cursor.
     abi_top: u32,
     abi_base: u64,
-    abi_end: u64,
-    // A threaded wide heap gives every thread its own window, so these three
-    // per-instance globals hold what is a constant elsewhere: the first mirrored
-    // address, the address `abi_reset_code` returns to and the window's end
-    // (all NONE32 when the module is not threaded).
+    // Only the fixed return records have matching shared heap addresses.
+    worker_returns: u64,
     abi_lo_global: u32,
-    abi_base_global: u32,
-    abi_end_global: u32,
+    mirror_end_global: u32,
     // A threaded heap gives every thread its own return area too (a host call
     // writes its result there, so a shared one would race): the per-instance
     // global holding its address, which starts as `ret_area` (NONE32 when the
@@ -469,22 +510,16 @@ fn io_chunk(inout asm: A, len: u32, done: u32, r#out: u32) {
     asm.set(r#out);
 }
 
-// A wide heap's window for host calls (`abi_window`): 1 GiB, enough for
-// the largest list one call moves, such as a Cranelift object.
-const ABI_WINDOW_BYTES: u64 = 1073741824;
 // `module::DATA_START` (constants do not cross modules here).
 const DATA_START: u64 = 16;
 const ABI_ALIGN_BYTES: i64 = 8;
 const ABI_ALIGN_MASK: i64 = 7;
-// A threaded wide heap's workers each get a window of their own after the main
-// thread's (`abi_window`): staged slices and results only, 64 MiB each.
-pub const WORKER_ABI_WINDOW_BYTES: u64 = 67108864;
 // `module::THREADED_DATA_START`: where a threaded module's static data starts.
 const THREADED_DATA_START: u64 = 4096;
 
 // On a wide heap, reserve the window after the host's static areas: it and
 // they are what memory 1 mirrors around a host call.
-fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
+pub fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
     let workers = builder.worker_count();
     if workers != 0 {
         host.ret_global = builder.global(wrapping_i64(host.ret_area));
@@ -492,20 +527,19 @@ fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
     if !wide {
         return;
     }
-    host.abi_base = builder.reserve_gap(wrapping_add(
-        ABI_WINDOW_BYTES,
-        wrapping_mul(workers, WORKER_ABI_WINDOW_BYTES)
-    ));
-    host.abi_end = wrapping_add(host.abi_base, ABI_WINDOW_BYTES);
+    // Keep worker return records disjoint in the shared heap. The payload
+    // starts after them at the same offset in each private memory 1.
+    let records = wrapping_mul(workers, RET_AREA_BYTES);
+    host.worker_returns = builder.reserve_gap(records);
+    host.abi_base = wrapping_add(host.worker_returns, records);
     host.abi_top = builder.global(wrapping_i64(host.abi_base));
     if workers != 0 {
         host.abi_lo_global = builder.global(wrapping_i64(THREADED_DATA_START));
-        host.abi_base_global = builder.global(wrapping_i64(host.abi_base));
-        host.abi_end_global = builder.global(wrapping_i64(host.abi_end));
+        host.mirror_end_global = builder.global(wrapping_i64(host.worker_returns));
     }
 }
 
-// Whether the windows are per thread (`abi_lo_global` and its two).
+// Whether this instance has a thread-specific return record.
 pub fn abi_per_thread(in host: Host) -> bool {
     host.abi_lo_global != NONE32
 }
@@ -521,6 +555,7 @@ const NAMES: u64 = 1024;
 
 pub fn host_none() -> Host {
     Host {
+        p3: async_io(false),
         command_status_global: NONE32,
         i_receipt: NONE32,
         i_clock: NONE32,
@@ -528,6 +563,15 @@ pub fn host_none() -> Host {
         trace_slot: NONE32,
         trace: no_trace(),
         stdout_slot: NONE32,
+        stdin_slot: NONE32,
+        i_stdin: NONE32,
+        i_read_stream: NONE32,
+        i_subscribe_input: NONE32,
+        i_subscribe_duration: NONE32,
+        i_poll: NONE32,
+        i_drop_pollable: NONE32,
+        i_drop_input: NONE32,
+        i_drop_error: NONE32,
         env: false,
         fs: false,
         vcl: false,
@@ -563,15 +607,14 @@ pub fn host_none() -> Host {
         fns: ChunkSeq::new[u32](),
         abi_top: NONE32,
         abi_base: 0,
-        abi_end: 0,
+        worker_returns: 0,
         abi_lo_global: NONE32,
-        abi_base_global: NONE32,
-        abi_end_global: NONE32,
+        mirror_end_global: NONE32,
         ret_global: NONE32,
     }
 }
 
-fn i32s(n: u64) -> ChunkSeq[ValTy] {
+pub fn i32s(n: u64) -> ChunkSeq[ValTy] {
     let mut tys = ChunkSeq::new[ValTy]();
     for _i in 0..n {
         tys.push(vt(VT_I32));
@@ -616,7 +659,7 @@ fn imp_i32(inout builder: Builder, module: u8, in name: Str) -> u32 eff [Fail[WE
 }
 
 // (i32 x n) with an `i64` at each position in `wide`.
-fn sig(n: u64, wide_a: u64, wide_b: u64) -> ChunkSeq[ValTy] {
+pub fn sig(n: u64, wide_a: u64, wide_b: u64) -> ChunkSeq[ValTy] {
     let mut tys = ChunkSeq::new[ValTy]();
     for i in 0..n {
         if i == wide_a || i == wide_b {
@@ -725,11 +768,14 @@ fn zeros(n: u64) -> ChunkSeq[u8] {
 pub fn host_new(
     inout builder: Builder,
     in codes: ChunkSeq[u8],
-    wide: bool
+    wide: bool,
+    wasip3: bool
 ) -> Host eff [Fail[WErr]] {
     let mut host = host_none();
     let mut clock = false;
     let mut stdout = false;
+    let mut stdin = false;
+    let mut polling = false;
     let mut trace = false;
     for i in 0..codes.len() {
         match codes.try_get(i) {
@@ -750,6 +796,12 @@ pub fn host_new(
                     host.command_status_global = builder.global(0);
                 } else if code == HOST_TRACE {
                     trace = true;
+                } else if code == HOST_STDIN || code == HOST_PROC_STDIN {
+                    stdin = true;
+                    polling = polling || code == HOST_PROC_STDIN;
+                    if code == HOST_STDIN {
+                        host.stdin_slot = 0;
+                    }
                 } else if code == HOST_STDOUT {
                     stdout = true;
                 } else if code == HOST_ENV {
@@ -765,18 +817,79 @@ pub fn host_new(
             Option::None => {},
         }
     }
-    if stdout {
-        host.i_stdout = imp_i32(inout builder, 3, "get-stdout");
-        import_stdout_stream(inout host, inout builder);
-        // The dispatch function is declared after all imports and the
-        // allocator. Until then this field records the planned frame.
-        host.stdout_slot = 0;
-    }
-    if clock {
-        let mut results = ChunkSeq::new[ValTy]();
-        results.push(vt(VT_I64));
-        host.i_clock = builder
-            .import(in CLOCK_INTERFACE.as_bytes(), in "now".as_bytes(), in no_vals(), in results);
+    if wasip3 {
+        host.p3 = async_io(true);
+        async_imports(inout host, inout builder, stdin, polling, stdout, clock);
+    } else {
+        if stdout {
+            host.i_stdout = imp_i32(inout builder, 3, "get-stdout");
+            import_stdout_stream(inout host, inout builder);
+            // The dispatch function is declared after all imports and the
+            // allocator. Until then this field records the planned frame.
+            host.stdout_slot = 0;
+        }
+        if stdin {
+            host.i_stdin = builder.import(
+                in STDIN_INTERFACE.as_bytes(),
+                in "get-stdin".as_bytes(),
+                in no_vals(),
+                in i32s(1)
+            );
+            host.i_read_stream = imp(
+                inout builder,
+                STREAMS_MODULE,
+                "[method]input-stream.blocking-read",
+                in sig(READ_PARAMS, READ_SIZE_PARAM, READ_SIZE_PARAM)
+            );
+            host.i_drop_input = imp(
+                inout builder,
+                STREAMS_MODULE,
+                "[resource-drop]input-stream",
+                in i32s(1)
+            );
+            host.i_drop_error = builder.import(
+                in "wasi:io/error@0.2.0".as_bytes(),
+                in "[resource-drop]error".as_bytes(),
+                in i32s(1),
+                in no_vals()
+            );
+        }
+        if polling {
+            host.i_subscribe_input = builder.import(
+                in "wasi:io/streams@0.2.0".as_bytes(),
+                in INPUT_SUBSCRIBE.as_bytes(),
+                in i32s(1),
+                in i32s(1)
+            );
+            host.i_subscribe_duration = builder.import(
+                in CLOCK_INTERFACE.as_bytes(),
+                in "subscribe-duration".as_bytes(),
+                in i64s(1),
+                in i32s(1)
+            );
+            host.i_poll = builder.import(
+                in POLL_INTERFACE.as_bytes(),
+                in "poll".as_bytes(),
+                in i32s(POLL_PARAMS),
+                in no_vals()
+            );
+            host.i_drop_pollable = builder.import(
+                in POLL_INTERFACE.as_bytes(),
+                in "[resource-drop]pollable".as_bytes(),
+                in i32s(1),
+                in no_vals()
+            );
+        }
+        if clock {
+            let mut results = ChunkSeq::new[ValTy]();
+            results.push(vt(VT_I64));
+            host.i_clock = builder.import(
+                in CLOCK_INTERFACE.as_bytes(),
+                in "now".as_bytes(),
+                in no_vals(),
+                in results
+            );
+        }
     }
     if trace {
         // The Beacon dispatcher passes heap records to the host; it has no
@@ -786,7 +899,7 @@ pub fn host_new(
         }
         host.trace = trace_imports(inout builder);
     }
-    if !host.env && !host.fs && !host.vcl {
+    if !host.env && !host.fs && !host.vcl && !stdin && !(wasip3 && stdout) {
         if wide && (stdout || trace || host.i_receipt != NONE32) {
             host.ret_area = builder.data(in zeros(RET_AREA_BYTES));
             abi_window(inout host, inout builder, wide);
@@ -796,12 +909,12 @@ pub fn host_new(
     if host.vcl {
         host.i_vcl = vcl_imports(inout builder);
     }
-    if host.env {
+    if host.env && !wasip3 {
         host.i_args = imp(inout builder, 0, "get-arguments", in i32s(1));
         host.i_environ = imp(inout builder, 0, "get-environment", in i32s(1));
         host.i_cwd = imp(inout builder, 0, "initial-cwd", in i32s(1));
     }
-    if host.fs {
+    if host.fs && !wasip3 {
         host.i_preopens = imp(inout builder, 2, "get-directories", in i32s(1));
         host.i_open_at = imp(inout builder, 1, "[method]descriptor.open-at", in i32s(7));
         host.i_read = imp(inout builder, 1, "[method]descriptor.read", in sig(4, 1, 2));
@@ -835,7 +948,15 @@ pub fn host_new(
             import_stdout_stream(inout host, inout builder);
         }
     }
-    host.ret_area = builder.data(in zeros(RET_AREA_BYTES));
+    host.ret_area = builder.data(
+        in zeros(
+            if wasip3 {
+                P3_SCRATCH_BYTES
+            } else {
+                RET_AREA_BYTES
+            }
+        )
+    );
     if host.fs {
         let mut misc = zeros(32);
         let ok = misc.try_set(24, 46);
@@ -864,7 +985,11 @@ fn import_stdout_stream(inout host: Host, inout builder: Builder) eff [Fail[WErr
 
 // Rust's dispatch signature takes a frame, an operation and its arguments.
 pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, alloc: u32) {
-    if host.stdout_slot == NONE32 && host.clock_slot == NONE32 && host.trace.current_ctx == NONE32 {
+    if host.stdout_slot == NONE32
+        && host.stdin_slot == NONE32
+        && host.clock_slot == NONE32
+        && host.trace.current_ctx == NONE32
+    {
         return;
     }
     let mut params = ChunkSeq::new[ValTy]();
@@ -876,23 +1001,34 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
     }
     results.push(vt(VT_I64));
     counts.push(DISPATCH_LOCALS);
+    if host.stdin_slot != NONE32 {
+        let function = builder.declare(in params, in results);
+        host.stdin_slot = builder.table_slot(function);
+        let mut a = asm(first, abi_wide(in host));
+        emit_stdin(inout a, in host, builder.heap_global, true);
+        builder.define(function, in a.body());
+    }
     if host.stdout_slot != NONE32 {
         let function = builder.declare(in params, in results);
         host.stdout_slot = builder.table_slot(function);
-        let (code, locals) = stdout_dispatch(in host, first, alloc);
-        // A wide heap's host calls take locals of their own (`A::icall`,
-        // `A::stage_arg`).
-        let mut stdout_counts = ChunkSeq::new[u32]();
-        let narrow = if abi_wide(in host) {
-            1
+        if host.p3.enabled {
+            builder.define(function, in stdout3(in host, first));
         } else {
-            STDOUT_I32_LOCALS
-        };
-        stdout_counts.push(narrow);
-        stdout_counts.push(wrapping_sub(locals, narrow));
-        let mut types = i32s(1);
-        types.push(vt(VT_I64));
-        builder.define(function, in function_bytes(in stdout_counts, in types, in code));
+            let (code, locals) = stdout_dispatch(in host, first, alloc);
+            // A wide heap's host calls take locals of their own (`A::icall`,
+            // `A::stage_arg`).
+            let mut stdout_counts = ChunkSeq::new[u32]();
+            let narrow = if abi_wide(in host) {
+                1
+            } else {
+                STDOUT_I32_LOCALS
+            };
+            stdout_counts.push(narrow);
+            stdout_counts.push(wrapping_sub(locals, narrow));
+            let mut types = i32s(1);
+            types.push(vt(VT_I64));
+            builder.define(function, in function_bytes(in stdout_counts, in types, in code));
+        }
     }
     if host.clock_slot != NONE32 {
         let function = builder.declare(in params, in results);
@@ -1015,12 +1151,12 @@ pub fn wit_imports(in host: Host) -> Str {
 }
 
 pub fn active(in host: Host) -> bool {
-    host.env || host.fs || host.vcl || host.i_receipt != NONE32
+    host.env || host.fs || host.vcl || host.i_receipt != NONE32 || host.i_stdin != NONE32
 }
 
 // The canonical ABI window of a wide heap (`abi_window`): a host call
-// sees memory 1, which mirrors memory 0 from `DATA_START` to the window's
-// top. `abi_call` copies that span over before the call and back after it,
+// sees memory 1, which mirrors memory 0 from `DATA_START` to the end of
+// static host records. Variable payloads stay in canonical memory. `abi_call` copies that span over before the call and back after it,
 // then frees what the host allocated there (`cabi_realloc`), keeping what
 // was staged before the call. `saved` is a spare `i64` local.
 pub fn abi_call(inout code: Code, in host: Host, func: u32, saved: u32) {
@@ -1062,24 +1198,70 @@ fn window_lo32(inout code: Code, in host: Host) {
 // The mirrored span's length, as `memory.copy` between the two memories
 // takes it (`i32`).
 fn window_span(inout code: Code, in host: Host) {
-    code.global_get(host.abi_top);
+    if abi_per_thread(in host) {
+        code.global_get(host.mirror_end_global);
+    } else {
+        code.u64_const(host.abi_base);
+    }
     window_lo(inout code, in host);
     code.op(OP_I64_SUB);
     code.op(OP_I32_WRAP_I64);
 }
 
 pub fn abi_reset_code(inout code: Code, in host: Host) {
-    if abi_per_thread(in host) {
-        code.global_get(host.abi_base_global);
-    } else {
-        code.u64_const(host.abi_base);
-    }
+    code.u64_const(host.abi_base);
     code.global_set(host.abi_top);
 }
 
-// Copy the `n` bytes at local `src` to the window's top, address in local
-// `dst`; trap when the window is full.
-pub fn abi_stage(inout code: Code, in host: Host, src: u32, n: u32, dst: u32) {
+const ABI_ADDRESS_SPACE: u64 = 4294967296;
+
+const ABI_PAGE_SHIFT: i64 = 16;
+const ABI_PAGE_MASK: i64 = 65535;
+
+fn required_pages(inout code: Code, in host: Host) {
+    code.global_get(host.abi_top);
+    code.i64_const(ABI_PAGE_MASK);
+    code.op(OP_I64_ADD);
+    code.i64_const(ABI_PAGE_SHIFT);
+    code.op(OP_I64_SHR_U);
+}
+
+pub fn ensure_window(inout code: Code, in host: Host) {
+    code.global_get(host.abi_top);
+    code.u64_const(ABI_ADDRESS_SPACE);
+    code.op(OP_I64_GT_U);
+    code.open(OP_IF);
+    code.op(OP_UNREACHABLE);
+    code.op(OP_END);
+    required_pages(inout code, in host);
+    code.memory_size_at(ABI_MEMORY);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.op(OP_I64_GT_U);
+    code.open(OP_IF);
+    required_pages(inout code, in host);
+    code.memory_size_at(ABI_MEMORY);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.op(OP_I64_SUB);
+    code.op(OP_I32_WRAP_I64);
+    code.memory_grow_at(ABI_MEMORY);
+    code.i32_const(-1);
+    code.op(self::enc::OP_I32_EQ);
+    code.open(OP_IF);
+    code.op(OP_UNREACHABLE);
+    code.op(OP_END);
+    code.op(OP_END);
+}
+
+// Reserve n bytes in the canonical window. Keep addresses at full width
+// until the checked allocation is used as a memory32 pointer.
+pub fn abi_alloc(inout code: Code, in host: Host, n: u32, dst: u32) {
+    // Reject a wide length before alignment or addition could wrap.
+    code.get(n);
+    code.u64_const(ABI_ADDRESS_SPACE);
+    code.op(OP_I64_GT_U);
+    code.open(OP_IF);
+    code.op(OP_UNREACHABLE);
+    code.op(OP_END);
     code.global_get(host.abi_top);
     code.tee(dst);
     code.get(n);
@@ -1089,20 +1271,18 @@ pub fn abi_stage(inout code: Code, in host: Host, src: u32, n: u32, dst: u32) {
     code.op(OP_I64_AND);
     code.op(OP_I64_ADD);
     code.global_set(host.abi_top);
-    code.global_get(host.abi_top);
-    if abi_per_thread(in host) {
-        code.global_get(host.abi_end_global);
-    } else {
-        code.u64_const(host.abi_end);
-    }
-    code.op(OP_I64_GT_U);
-    code.open(OP_IF);
-    code.op(OP_UNREACHABLE);
-    code.op(OP_END);
+    ensure_window(inout code, in host);
+}
+
+// Stage a host argument directly in canonical memory.
+pub fn abi_stage(inout code: Code, in host: Host, src: u32, n: u32, dst: u32) {
+    abi_alloc(inout code, in host, n, dst);
     code.get(dst);
+    code.op(OP_I32_WRAP_I64);
     code.get(src);
     code.get(n);
-    code.memory_copy();
+    code.op(OP_I32_WRAP_I64);
+    code.memory_copy_between(ABI_MEMORY, HEAP_MEMORY);
 }
 
 // ----- a small assembler over `Code` (every local is an `i64`) -----------
@@ -1380,7 +1560,7 @@ impl A {
     }
 }
 
-fn i64s(n: u64) -> ChunkSeq[ValTy] {
+pub fn i64s(n: u64) -> ChunkSeq[ValTy] {
     let mut tys = ChunkSeq::new[ValTy]();
     for _i in 0..n {
         tys.push(vt(VT_I64));
@@ -1429,7 +1609,9 @@ fn inc32(x: u32) -> u32 {
 
 // The body of `op_code`; it leaves the result on the stack (or returns).
 fn emit(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64) eff [Fail[WErr]] {
-    if op_code == H_ERR {
+    if op_code == PROC_READ {
+        emit_stdin(inout asm, in host, builder.heap_global, false);
+    } else if op_code == H_ERR {
         emit_err(inout asm, in host);
     } else if op_code == H_PREOPENS {
         emit_preopens(inout asm, in host);
@@ -1441,6 +1623,10 @@ fn emit(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64) ef
     } else if op_code == H_COPYOUT {
         emit_copyout(inout asm);
     } else if op_code == H_KIND {
+        if host.p3.enabled {
+            // Preview 3 moved unknown to the last variant (other).
+            asm.addk(0, 1);
+        }
         emit_kind(inout asm);
     } else if op_code >= H_PATH_OP {
         emit_path_op(inout builder, inout host, inout asm, op_code);
@@ -1451,8 +1637,599 @@ fn emit(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64) ef
     }
 }
 
+// Preview 3 copy results and subtask handles reserve the low nibble
+// for the status. A blocked operation has no result until event delivery.
+const P3_STATUS_BITS: i64 = 4;
+const P3_BLOCKED: i64 = 4294967295;
+const P3_CANCELLED: i64 = 2;
+const P3_RETURNED: i64 = 2;
+const P3_EVENT_DATA: u64 = 4;
+const P3_FUTURE_OFFSET: u64 = 4;
+const P3_BYTE_OFFSET: u64 = 32;
+const P3_ALIGN_WORD: u64 = 2;
+const P3_NO_TIMER: u32 = NONE32;
+const P3_STDIO: u32 = NONE32;
+const DIR_FUTURE: u64 = 40;
+const P3_ENTRY_PTR: u64 = 16;
+const P3_ENTRY_LEN: u64 = 20;
+const P3_STAT_GROWTH: u64 = 8;
+const P3_EXIST: i64 = 6;
+const P2_EXIST: i64 = 7;
+const P3_DIRECTORY: i64 = 2;
+const P2_DIRECTORY: i64 = 3;
+
+// descriptor-type gained an optional string payload in 0.3, widening
+// the first field of descriptor-stat from one to two aligned slots.
+fn stat_field(in h: Host, offset: u64) -> u64 {
+    add(
+        h.ret_area,
+        if h.p3.enabled {
+            add(offset, P3_STAT_GROWTH)
+        } else {
+            offset
+        }
+    )
+}
+
+fn unit_error(in h: Host) -> u64 {
+    add(h.ret_area, if h.p3.enabled { P3_ERR_PAYLOAD } else { 1 })
+}
+
+impl A {
+    fn from32(inout self, dst: u32) {
+        self.op(OP_I64_EXTEND_I32_U);
+        self.set(dst);
+    }
+
+    fn canonical_word(inout self, addr: u64) {
+        self.i32k(addr);
+        self.code.cabi_mem(OP_I64_LOAD32_U, P3_ALIGN_WORD, 0);
+    }
+
+    fn canonical_byte(inout self, addr: u64) {
+        self.i32k(addr);
+        self.code.cabi_mem(OP_I64_LOAD8_U, 0, 0);
+    }
+
+    fn detach(inout self, in h: Host, handle_id: u32) {
+        self.w32(handle_id);
+        self.i32k(0);
+        self.call(h.p3.join);
+    }
+
+    // The timer is started only after stream.read has blocked. If both
+    // complete, cancel-read returns the actual count and the bytes win.
+    // Detach both waitables before cancellation or destruction.
+    fn complete_io(inout self, in h: Host, handle_id: u32, timeout: u32) -> u32 {
+        let status = self.loc();
+        self.from32(status);
+        self.get(status);
+        self.k(P3_BLOCKED);
+        self.op(OP_I64_EQ);
+        self.open(OP_IF);
+        let group = self.loc();
+        let timer = self.loc();
+        let expired = self.loc();
+        let event = add(h.ret_area, RET_AREA_BYTES);
+        self.call(h.p3.set_new);
+        self.from32(group);
+        self.w32(handle_id);
+        self.w32(group);
+        self.call(h.p3.join);
+        if timeout != P3_NO_TIMER {
+            self.setk(timer, 0);
+            self.setk(expired, 0);
+            self.get(timeout);
+            self.k(0);
+            self.op(OP_I64_LT_S);
+            self.op(OP_I32_EQZ);
+            self.open(OP_IF);
+            self.get(timeout);
+            self.k(MAX_WAIT_MS);
+            self.get(timeout);
+            self.k(MAX_WAIT_MS);
+            self.op(OP_I64_LT_U);
+            self.op(OP_SELECT);
+            self.k(NS_PER_MS);
+            self.op(OP_I64_MUL);
+            self.call(h.p3.timer);
+            self.from32(timer);
+            self.get(timer);
+            self.k(P3_STATUS_BITS);
+            self.op(OP_I64_SHR_U);
+            self.set(timer);
+            self.get(timer);
+            self.op(OP_I64_EQZ);
+            self.open(OP_IF);
+            self.setk(expired, 1);
+            self.op(OP_ELSE);
+            self.w32(timer);
+            self.w32(group);
+            self.call(h.p3.join);
+            self.end();
+            self.end();
+            self.get(expired);
+            self.op(OP_I64_EQZ);
+            self.open(OP_IF);
+        }
+        self.open(OP_LOOP);
+        self.w32(group);
+        self.i32k(event);
+        self.call(h.p3.set_wait);
+        self.op(OP_DROP);
+        self.canonical_word(add(event, P3_EVENT_DATA));
+        self.set(status);
+        if timeout != P3_NO_TIMER {
+            self.canonical_word(event);
+            self.get(timer);
+            self.op(OP_I64_EQ);
+            self.open(OP_IF);
+            // A subtask can first report STARTED.
+            self.get(status);
+            self.k(P3_RETURNED);
+            self.op(OP_I64_LT_U);
+            self.br_if(1);
+            self.setk(expired, 1);
+            self.end();
+        }
+        self.end();
+        if timeout != P3_NO_TIMER {
+            self.end();
+        }
+        self.detach(in h, handle_id);
+        if timeout != P3_NO_TIMER {
+            self.get(timer);
+            self.op(OP_I64_EQZ);
+            self.op(OP_I32_EQZ);
+            self.open(OP_IF);
+            self.detach(in h, timer);
+            self.get(expired);
+            self.op(OP_I64_EQZ);
+            self.open(OP_IF);
+            self.w32(timer);
+            self.call(h.p3.cancel_task);
+            self.op(OP_DROP);
+            self.end();
+            self.w32(timer);
+            self.call(h.p3.drop_task);
+            self.end();
+            self.get(expired);
+            self.op(OP_I64_EQZ);
+            self.op(OP_I32_EQZ);
+            self.open(OP_IF);
+            self.w32(handle_id);
+            self.call(h.p3.cancel_read);
+            self.from32(status);
+            self.end();
+        }
+        self.w32(group);
+        self.call(h.p3.set_drop);
+        self.end();
+        status
+    }
+
+    // Read the operation's terminal result after releasing the stream.
+    // This distinguishes EOF from a producer error, including short I/O.
+    fn finish_io(inout self, in h: Host, future: u32, fs: bool) {
+        self.w32(future);
+        self.i32k(h.ret_area);
+        self.call(if fs { h.p3.fs_read } else { h.p3.cli_read });
+        let status = self.complete_io(in h, future, P3_NO_TIMER);
+        self.w32(future);
+        self.call(if fs { h.p3.fs_drop } else { h.p3.cli_drop });
+        self.get(status);
+        self.op(OP_I64_EQZ);
+        self.op(OP_I32_EQZ);
+        self.canonical_byte(h.ret_area);
+        self.op(OP_I64_EQZ);
+        self.op(OP_I32_EQZ);
+        self.op(OP_I32_OR);
+    }
+
+    // Stream buffers live only in memory 1. Grow before handing a pointer to
+    // the host, and reuse the same range after each completed transfer.
+    fn stream_buffer(inout self, in h: Host, n: u32) {
+        if self.code.is_wide() {
+            self.abi_reset(in h);
+            let base = self.loc();
+            abi_alloc(inout self.code, in h, n, base);
+        }
+    }
+
+    fn read_bytes(inout self, in h: Host, stream: u32, addr: u32, n: u32, timeout: u32) -> u32 {
+        self.stream_buffer(in h, n);
+        self.w32(stream);
+        if self.code.is_wide() {
+            self.i32k(h.abi_base);
+        } else {
+            self.w32(addr);
+        }
+        self.w32(n);
+        self.call(h.i_read_stream);
+        let status = self.complete_io(in h, stream, timeout);
+        self.get(status);
+        self.k(P3_STATUS_BITS);
+        self.op(OP_I64_SHR_U);
+        self.set(n);
+        if self.code.is_wide() {
+            self.get(addr);
+            self.i32k(h.abi_base);
+            self.w32(n);
+            self.code.memory_copy_between(HEAP_MEMORY, ABI_MEMORY);
+        }
+        status
+    }
+}
+
+// stream.new packs the readable end in the low word and the writable
+// end in the high word. Transfer ownership of the former to WASI. Finish
+// even a failed write by closing our end and consuming the future.
+fn write3(inout a: A, in h: Host, func: u32, addr: u32, len: u32, desc: u32, off: u32, done: u32) {
+    let stream = a.loc();
+    let future = a.loc();
+    let n = a.loc();
+    let src = a.loc();
+    let file = desc != P3_STDIO;
+    a.call(h.p3.stream_new);
+    a.set(stream);
+    if file {
+        a.w32(desc);
+    }
+    a.w32(stream);
+    if file {
+        a.get(off);
+    }
+    a.call(func);
+    a.from32(future);
+    a.get(stream);
+    a.k(HANDLE_BITS);
+    a.op(OP_I64_SHR_U);
+    a.set(stream);
+    a.setk(done, 0);
+    a.open(OP_BLOCK);
+    a.open(OP_LOOP);
+    a.get(done);
+    a.get(len);
+    a.op(OP_I64_GE_U);
+    a.br_if(1);
+    io_chunk(inout a, len, done, n);
+    a.get(addr);
+    a.get(done);
+    a.op(OP_I64_ADD);
+    a.set(src);
+    if a.code.is_wide() {
+        a.stream_buffer(in h, n);
+        a.i32k(h.abi_base);
+        a.get(src);
+        a.w32(n);
+        a.code.memory_copy_between(ABI_MEMORY, HEAP_MEMORY);
+    }
+    a.w32(stream);
+    if a.code.is_wide() {
+        a.i32k(h.abi_base);
+    } else {
+        a.w32(src);
+    }
+    a.w32(n);
+    a.call(h.i_write_stream);
+    let status = a.complete_io(in h, stream, P3_NO_TIMER);
+    a.get(status);
+    a.k(P3_STATUS_BITS);
+    a.op(OP_I64_SHR_U);
+    a.set(n);
+    a.get(n);
+    a.op(OP_I64_EQZ);
+    a.br_if(1);
+    a.get(done);
+    a.get(n);
+    a.op(OP_I64_ADD);
+    a.set(done);
+    a.br(0);
+    a.end();
+    a.end();
+    a.w32(stream);
+    a.call(h.i_drop_out_stream);
+    a.finish_io(in h, future, file);
+    a.get(done);
+    a.get(len);
+    a.op(OP_I64_NE);
+    a.op(OP_I32_OR);
+}
+
+fn stdout3(in h: Host, first: u64) -> ChunkSeq[u8] {
+    let mut a = asm(first, abi_wide(in h));
+    let arg = wrapping_u32(DISPATCH_HEAD);
+    let addr = a.loc();
+    let len = a.loc();
+    let done = a.loc();
+    a.get(arg);
+    a.k(STR_HEADER_BYTES);
+    a.op(OP_I64_ADD);
+    a.set(addr);
+    a.ld32(arg, 0);
+    a.set(len);
+    write3(inout a, in h, h.i_stdout, addr, len, P3_STDIO, NONE32, done);
+    a.open(OP_IF);
+    a.op(OP_UNREACHABLE);
+    a.end();
+    a.k(0);
+    a.body()
+}
+
+const P3_ERR_PAYLOAD: u64 = 4;
+const P3_OTHER_ERROR: i64 = 12;
+const FILE_OFFSET: u64 = 8;
+const FILE_ERROR_ARG: u32 = 2;
+
+// read-via-stream takes a file offset. Keep the reader for all short
+// reads of this buffer, then advance the slot by the bytes delivered.
+fn file_read3(inout a: A, in h: Host, desc: u32, buf: u32, len: u32, done: u32, error_fn: u32) {
+    let stream = a.loc();
+    let future = a.loc();
+    let dest = a.loc();
+    let count = a.loc();
+    a.w32(desc);
+    a.ld(0, FILE_OFFSET);
+    a.i32k(h.ret_area);
+    a.call(h.i_read);
+    a.canonical_word(h.ret_area);
+    a.set(stream);
+    a.canonical_word(add(h.ret_area, P3_FUTURE_OFFSET));
+    a.set(future);
+    a.setk(done, 0);
+    a.open(OP_BLOCK);
+    a.open(OP_LOOP);
+    a.get(done);
+    a.get(len);
+    a.op(OP_I64_GE_U);
+    a.br_if(1);
+    io_chunk(inout a, len, done, count);
+    a.get(buf);
+    a.get(done);
+    a.op(OP_I64_ADD);
+    a.set(dest);
+    a.read_bytes(in h, stream, dest, count, P3_NO_TIMER);
+    a.get(count);
+    a.op(OP_I64_EQZ);
+    a.br_if(1);
+    a.get(done);
+    a.get(count);
+    a.op(OP_I64_ADD);
+    a.set(done);
+    a.br(0);
+    a.end();
+    a.end();
+    a.st_begin(0);
+    a.ld(0, FILE_OFFSET);
+    a.get(done);
+    a.op(OP_I64_ADD);
+    a.st_end(FILE_OFFSET);
+    a.w32(stream);
+    a.call(h.i_drop_input);
+    a.finish_io(in h, future, true);
+    a.open(OP_IF);
+    a.st_begin(FILE_ERROR_ARG);
+    a.canonical_byte(add(h.ret_area, P3_ERR_PAYLOAD));
+    a.call(error_fn);
+    a.st_end(0);
+    a.op(OP_ELSE);
+    put_errk(inout a, FILE_ERROR_ARG, 0);
+    a.end();
+    a.get(done);
+}
+
+fn stdin3(inout a: A, in h: Host, dest: u32, limit: u32, single: bool) {
+    let stream = a.loc();
+    let future = a.loc();
+    if single {
+        a.setk(dest, wrapping_i64(add(h.ret_area, P3_BYTE_OFFSET)));
+    }
+    a.i32k(h.ret_area);
+    a.call(h.i_stdin);
+    a.canonical_word(h.ret_area);
+    a.set(stream);
+    a.canonical_word(add(h.ret_area, P3_FUTURE_OFFSET));
+    a.set(future);
+    let status = a.read_bytes(
+        in h,
+        stream,
+        dest,
+        limit,
+        if single { P3_NO_TIMER } else { READ_WAIT_PARAM }
+    );
+    a.w32(stream);
+    a.call(h.i_drop_input);
+    a.finish_io(in h, future, false);
+    a.open(OP_IF);
+    a.retk(READ_FAILED);
+    a.end();
+    if single {
+        a.get(limit);
+        a.op(OP_I64_EQZ);
+        a.open(OP_IF);
+        a.retk(READ_EOF);
+        a.end();
+        a.ld8(dest, 0);
+    } else {
+        a.get(status);
+        a.k(P3_CANCELLED);
+        a.op(OP_I64_EQ);
+        a.open(OP_IF);
+        a.retk(READ_TIMEOUT);
+        a.end();
+        a.get(limit);
+    }
+}
+
+// Poll the stream and the timer together. Prefer data when both are ready.
+// The pollables must be dropped before their parent stream. Keep the two
+// input handles outside the result record in the ABI scratch area.
+fn wait_stdin(inout a: A, in host: Host, heap: u32, saved: u32, stream: u32) {
+    let input = a.loc();
+    let timer = a.loc();
+    let results = a.loc();
+    let handles = add(host.ret_area, POLL_INPUT_OFFSET);
+    a.get(READ_WAIT_PARAM);
+    a.k(0);
+    a.op(OP_I64_LT_S);
+    a.op(OP_I32_EQZ);
+    a.open(OP_IF);
+    a.w32(stream);
+    a.call(host.i_subscribe_input);
+    a.op(OP_I64_EXTEND_I32_U);
+    a.set(input);
+    a.get(READ_WAIT_PARAM);
+    a.k(MAX_WAIT_MS);
+    a.get(READ_WAIT_PARAM);
+    a.k(MAX_WAIT_MS);
+    a.op(OP_I64_LT_U);
+    a.op(OP_SELECT);
+    a.k(NS_PER_MS);
+    a.op(OP_I64_MUL);
+    a.call(host.i_subscribe_duration);
+    a.op(OP_I64_EXTEND_I32_U);
+    a.set(timer);
+    a.sta_begin();
+    a.get(timer);
+    a.k(HANDLE_BITS);
+    a.op(OP_I64_SHL);
+    a.get(input);
+    a.op(OP_I64_OR);
+    a.st_end(handles);
+    a.i32k(handles);
+    a.i32k(POLL_HANDLES);
+    a.i32k(host.ret_area);
+    a.icall(in host, host.i_poll);
+    a.w32(timer);
+    a.call(host.i_drop_pollable);
+    a.w32(input);
+    a.call(host.i_drop_pollable);
+    a.lda(host.ret_area, OP_I64_LOAD32_U);
+    a.set(results);
+    a.canonical_field(results, 0);
+    a.k(1);
+    a.op(OP_I64_EQ);
+    a.lda(add(host.ret_area, POLL_COUNT_OFFSET), OP_I64_LOAD32_U);
+    a.k(1);
+    a.op(OP_I64_EQ);
+    a.op(OP_I32_AND);
+    if !a.code.is_wide() {
+        a.get(saved);
+        a.code.global_set(heap);
+    }
+    a.open(OP_IF);
+    a.w32(stream);
+    a.call(host.i_drop_input);
+    a.retk(READ_TIMEOUT);
+    a.end();
+    a.end();
+}
+
+// Stdin::read_byte and StdProcess::read_wait use the same blocking read.
+// The latter receives the address of the caller's mutable view in local 0.
+fn emit_stdin(inout a: A, in host: Host, heap: u32, single: bool) {
+    let handle_id = a.loc();
+    let data = a.loc();
+    let size = a.loc();
+    let dest = a.loc();
+    let limit = a.loc();
+    if single {
+        a.setk(limit, 1);
+    } else {
+        let view = a.loc();
+        a.ld(0, 0);
+        a.set(view);
+        a.view_addr(view, dest);
+        a.view_len(view, limit);
+        a.get(limit);
+        a.op(OP_I64_EQZ);
+        a.open(OP_IF);
+        a.retk(0);
+        a.end();
+        a.get(limit);
+        a.k(READ_LIMIT);
+        a.op(OP_I64_GT_U);
+        a.open(OP_IF);
+        a.setk(limit, READ_LIMIT);
+        a.end();
+    }
+    a.abi_reset(in host);
+    if host.p3.enabled {
+        stdin3(inout a, in host, dest, limit, single);
+        return;
+    }
+    // The canonical read result is scratch. On a narrow heap cabi_realloc
+    // borrows the guest heap for it. Wide shims already reset their window.
+    let saved = a.loc();
+    if !a.code.is_wide() {
+        a.code.global_get(heap);
+        a.set(saved);
+    }
+    a.icall(in host, host.i_stdin);
+    a.op(OP_I64_EXTEND_I32_U);
+    a.set(handle_id);
+    if !single {
+        wait_stdin(inout a, in host, heap, saved, handle_id);
+    }
+    a.w32(handle_id);
+    a.get(limit);
+    a.i32k(host.ret_area);
+    a.icall(in host, host.i_read_stream);
+    a.w32(handle_id);
+    a.call(host.i_drop_input);
+    if !a.code.is_wide() {
+        // No allocation occurs between this reset and the copy below.
+        a.get(saved);
+        a.code.global_set(heap);
+    }
+    failed(inout a, in host);
+    a.open(OP_IF);
+    a.lda(add(host.ret_area, READ_PAYLOAD), OP_I64_LOAD8_U);
+    a.op(OP_I64_EQZ);
+    a.open(OP_IF);
+    a.lda(add(host.ret_area, STREAM_ERROR_HANDLE), OP_I64_LOAD32_U);
+    a.op(OP_I32_WRAP_I64);
+    a.call(host.i_drop_error);
+    a.retk(READ_FAILED);
+    a.end();
+    a.retk(if single { READ_EOF } else { 0 });
+    a.end();
+    a.lda(add(host.ret_area, READ_LENGTH), OP_I64_LOAD32_U);
+    a.set(size);
+    a.get(size);
+    a.get(limit);
+    a.op(OP_I64_GT_U);
+    a.open(OP_IF);
+    a.op(OP_UNREACHABLE);
+    a.end();
+    a.lda(add(host.ret_area, READ_PAYLOAD), OP_I64_LOAD32_U);
+    a.set(data);
+    if single {
+        a.get(size);
+        a.op(OP_I64_EQZ);
+        a.open(OP_IF);
+        a.retk(READ_EOF);
+        a.end();
+        a.w32(data);
+        a.code.cabi_mem(OP_I64_LOAD8_U, 0, 0);
+    } else {
+        a.copy_from_canonical(dest, data, size);
+        a.get(size);
+    }
+}
+
 // H_ERR(code) -> the error word of WASI `error-code` `code`.
 fn emit_err(inout asm: A, in host: Host) {
+    // 0.3 removed would-block after access. The final other case maps
+    // past the table and takes the normal unknown-error path.
+    if host.p3.enabled {
+        asm.get(0);
+        asm.op(OP_I64_EQZ);
+        asm.op(OP_I32_EQZ);
+        asm.open(OP_IF);
+        asm.addk(0, 1);
+        asm.end();
+    }
     asm.get(0);
     asm.k(37);
     asm.op(OP_I64_GE_U);
@@ -1520,7 +2297,7 @@ fn emit_preopens(inout asm: A, in host: Host) {
     asm.op(OP_I64_MUL);
     asm.op(OP_I64_ADD);
     asm.set(entry);
-    asm.ld32(entry, 8);
+    asm.canonical_field(entry, 8);
     asm.set(name_len);
     // if off + name_len <= NAMES
     asm.get(off);
@@ -1534,9 +2311,9 @@ fn emit_preopens(inout asm: A, in host: Host) {
     asm.ku(host.names);
     asm.op(OP_I64_ADD);
     asm.set(name_at);
-    asm.ld32(entry, 4);
+    asm.canonical_field(entry, 4);
     asm.set(ptr);
-    asm.copy(name_at, ptr, name_len);
+    asm.copy_from_canonical(name_at, ptr, name_len);
     // ptr = preopen_table + 8 + 24 count
     asm.get(count);
     asm.k(24);
@@ -1545,7 +2322,7 @@ fn emit_preopens(inout asm: A, in host: Host) {
     asm.op(OP_I64_ADD);
     asm.set(ptr);
     asm.st_begin(ptr);
-    asm.ld32(entry, 0);
+    asm.canonical_field(entry, 0);
     asm.st_end(0);
     asm.st(ptr, 8, name_at);
     asm.st(ptr, 16, name_len);
@@ -1701,7 +2478,7 @@ fn absolute(
     asm.get(path_len);
     asm.op(OP_I64_LE_U);
     asm.open(OP_IF);
-    prefix_eq(inout asm, path_addr, name_addr, name_len, eq);
+    prefix_eq(inout asm, path_addr, name_addr, name_len, eq, false);
     asm.get(eq);
     asm.op(OP_I64_EQZ);
     asm.op(OP_I32_EQZ);
@@ -1873,7 +2650,7 @@ fn strip(inout asm: A, in host: Host, path_addr: u32, path_len: u32, best: u32) 
 }
 
 // eq = 1 when bytes x[0..n] == y[0..n] (locals), else 0.
-fn prefix_eq(inout asm: A, x: u32, y: u32, n: u32, eq: u32) {
+fn prefix_eq(inout asm: A, x: u32, y: u32, n: u32, eq: u32, canonical: bool) {
     let j = asm.loc();
     let lhs_at = asm.loc();
     let rhs_at = asm.loc();
@@ -1893,7 +2670,12 @@ fn prefix_eq(inout asm: A, x: u32, y: u32, n: u32, eq: u32) {
     asm.get(j);
     asm.op(OP_I64_ADD);
     asm.set(rhs_at);
-    asm.ld8(lhs_at, 0);
+    if canonical && asm.code.is_wide() {
+        asm.w32(lhs_at);
+        asm.code.cabi_mem(OP_I64_LOAD8_U, 0, 0);
+    } else {
+        asm.ld8(lhs_at, 0);
+    }
     asm.ld8(rhs_at, 0);
     asm.op(OP_I64_NE);
     asm.open(OP_IF);
@@ -1950,7 +2732,7 @@ fn emit_copyout(inout asm: A) {
     asm.op(OP_I64_LE_U);
     asm.open(OP_IF);
     asm.view_addr(2, dest_addr);
-    asm.copy(dest_addr, 0, 1);
+    asm.copy_from_canonical(dest_addr, 0, 1);
     asm.end();
     asm.get(1);
 }
@@ -2088,11 +2870,31 @@ fn emit_path_op(
     );
     failed(inout asm, in host);
     asm.open(OP_IF);
-    put_wasi_err(inout builder, inout host, inout asm, 1, add(host.ret_area, 1));
+    put_wasi_err(inout builder, inout host, inout asm, 1, unit_error(in host));
     asm.retk(1);
     asm.end();
     put_errk(inout asm, 1, 0);
     asm.k(0);
+}
+
+impl A {
+    // Environment calls take only a return pointer. Read their lists in
+    // canonical memory and copy just the requested bytes into the guest.
+    fn canonical_field(inout self, entry: u32, offset: u64) {
+        self.w32(entry);
+        self.code.cabi_mem(OP_I64_LOAD32_U, P3_ALIGN_WORD, offset);
+    }
+
+    fn copy_from_canonical(inout self, dest: u32, src: u32, n: u32) {
+        if self.code.is_wide() {
+            self.get(dest);
+            self.w32(src);
+            self.w32(n);
+            self.code.memory_copy_between(HEAP_MEMORY, ABI_MEMORY);
+        } else {
+            self.copy(dest, src, n);
+        }
+    }
 }
 
 fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64) eff [Fail[WErr]] {
@@ -2107,26 +2909,26 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
     if op_code == ENV_CURRENT_DIR {
         // (buf cell, err cell)
         asm.i32k(host.ret_area);
-        asm.icall(in host, host.i_cwd);
-        asm.lda(host.ret_area, OP_I64_LOAD8_U);
+        asm.call(host.i_cwd);
+        asm.canonical_byte(host.ret_area);
         asm.op(OP_I64_EQZ);
         asm.open(OP_IF);
         put_errk(inout asm, 1, 11);
         asm.retk(-1);
         asm.end();
         put_errk(inout asm, 1, 0);
-        asm.lda(add(host.ret_area, 4), OP_I64_LOAD32_U);
-        asm.lda(add(host.ret_area, 8), OP_I64_LOAD32_U);
+        asm.canonical_word(add(host.ret_area, 4));
+        asm.canonical_word(add(host.ret_area, 8));
         asm.ld(0, 0);
         asm.call(copy);
         return;
     }
     let args = op_code == ENV_ARG_COUNT || op_code == ENV_ARG;
     asm.i32k(host.ret_area);
-    asm.icall(in host, if args { host.i_args } else { host.i_environ });
-    asm.lda(host.ret_area, OP_I64_LOAD32_U);
+    asm.call(if args { host.i_args } else { host.i_environ });
+    asm.canonical_word(host.ret_area);
     asm.set(list_addr);
-    asm.lda(add(host.ret_area, 4), OP_I64_LOAD32_U);
+    asm.canonical_word(add(host.ret_area, 4));
     asm.set(list_len);
     if op_code == ENV_ARG_COUNT || op_code == ENV_VAR_COUNT {
         asm.get(list_len);
@@ -2147,8 +2949,8 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
         asm.op(OP_I64_ADD);
         asm.set(entry);
         if args {
-            asm.ld32(entry, 0);
-            asm.ld32(entry, 4);
+            asm.canonical_field(entry, 0);
+            asm.canonical_field(entry, 4);
             asm.ld(1, 0);
             asm.call(copy);
             return;
@@ -2159,10 +2961,10 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
         let dest = asm.loc();
         let src = asm.loc();
         let n = asm.loc();
-        asm.ld32(entry, 4);
+        asm.canonical_field(entry, 4);
         asm.k(1);
         asm.op(OP_I64_ADD);
-        asm.ld32(entry, 12);
+        asm.canonical_field(entry, 12);
         asm.op(OP_I64_ADD);
         asm.set(total);
         asm.ld(1, 0);
@@ -2172,11 +2974,11 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
         asm.op(OP_I64_LE_U);
         asm.open(OP_IF);
         asm.view_addr(view, dest);
-        asm.ld32(entry, 0);
+        asm.canonical_field(entry, 0);
         asm.set(src);
-        asm.ld32(entry, 4);
+        asm.canonical_field(entry, 4);
         asm.set(n);
-        asm.copy(dest, src, n);
+        asm.copy_from_canonical(dest, src, n);
         asm.get(dest);
         asm.get(n);
         asm.op(OP_I64_ADD);
@@ -2185,11 +2987,11 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
         asm.k(61);
         asm.st8_end(0);
         asm.addk(dest, 1);
-        asm.ld32(entry, 8);
+        asm.canonical_field(entry, 8);
         asm.set(src);
-        asm.ld32(entry, 12);
+        asm.canonical_field(entry, 12);
         asm.set(n);
-        asm.copy(dest, src, n);
+        asm.copy_from_canonical(dest, src, n);
         asm.end();
         asm.get(total);
         return;
@@ -2245,19 +3047,19 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
     asm.op(OP_I64_MUL);
     asm.op(OP_I64_ADD);
     asm.set(entry);
-    asm.ld32(entry, 4);
+    asm.canonical_field(entry, 4);
     asm.get(key_len);
     asm.op(OP_I64_EQ);
     asm.open(OP_IF);
-    asm.ld32(entry, 0);
+    asm.canonical_field(entry, 0);
     asm.set(src);
-    prefix_eq(inout asm, src, key_addr, key_len, eq);
+    prefix_eq(inout asm, src, key_addr, key_len, eq, true);
     asm.get(eq);
     asm.op(OP_I64_EQZ);
     asm.op(OP_I32_EQZ);
     asm.open(OP_IF);
-    asm.ld32(entry, 8);
-    asm.ld32(entry, 12);
+    asm.canonical_field(entry, 8);
+    asm.canonical_field(entry, 12);
     asm.ld(1, 0);
     asm.call(copy);
     asm.op(OP_RETURN);
@@ -2443,7 +3245,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
             asm.icall(in host, host.i_drop_desc);
             failed(inout asm, in host);
             asm.open(OP_IF);
-            put_wasi_err(inout builder, inout host, inout asm, err, add(host.ret_area, 1));
+            put_wasi_err(inout builder, inout host, inout asm, err, unit_error(in host));
             asm.retk(1);
             asm.end();
             put_errk(inout asm, err, 0);
@@ -2451,19 +3253,31 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
             return;
         }
         let stream = asm.loc();
+        let future = if host.p3.enabled && op_code == FS_READ_DIR {
+            asm.loc()
+        } else {
+            NONE32
+        };
         if op_code == FS_READ_DIR {
             asm.w32(new_desc);
             asm.i32k(host.ret_area);
             asm.icall(in host, host.i_readdir);
-            failed(inout asm, in host);
-            asm.open(OP_IF);
-            put_wasi_err(inout builder, inout host, inout asm, err, add(host.ret_area, 4));
-            asm.w32(new_desc);
-            asm.icall(in host, host.i_drop_desc);
-            asm.retk(0);
-            asm.end();
-            asm.lda(add(host.ret_area, 4), OP_I64_LOAD32_U);
-            asm.set(stream);
+            if host.p3.enabled {
+                asm.lda(host.ret_area, OP_I64_LOAD32_U);
+                asm.set(stream);
+                asm.lda(add(host.ret_area, P3_FUTURE_OFFSET), OP_I64_LOAD32_U);
+                asm.set(future);
+            } else {
+                failed(inout asm, in host);
+                asm.open(OP_IF);
+                put_wasi_err(inout builder, inout host, inout asm, err, add(host.ret_area, 4));
+                asm.w32(new_desc);
+                asm.icall(in host, host.i_drop_desc);
+                asm.retk(0);
+                asm.end();
+                asm.lda(add(host.ret_area, 4), OP_I64_LOAD32_U);
+                asm.set(stream);
+            }
         }
         let slot_addr = asm.loc();
         let slot = host_fn(inout builder, inout host, H_SLOT);
@@ -2475,6 +3289,10 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         if op_code == FS_READ_DIR {
             asm.w32(stream);
             asm.icall(in host, host.i_drop_stream);
+            if host.p3.enabled {
+                asm.w32(future);
+                asm.call(host.p3.fs_drop);
+            }
         }
         asm.w32(new_desc);
         asm.icall(in host, host.i_drop_desc);
@@ -2501,6 +3319,9 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
             asm.k(1);
             asm.op(OP_I64_ADD);
             asm.st_end(32);
+            if host.p3.enabled {
+                asm.st(slot_addr, DIR_FUTURE, future);
+            }
         }
         put_errk(inout asm, err, 0);
         asm.get(slot_addr);
@@ -2515,7 +3336,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.open(OP_IF);
         asm.retk(0);
         asm.end();
-        asm.lda(add(host.ret_area, 24), OP_I64_LOAD);
+        asm.lda(stat_field(in host, 24), OP_I64_LOAD);
         return;
     }
     if op_code == FS_WRITE_STDOUT || op_code == FS_WRITE_STDERR {
@@ -2526,6 +3347,21 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         let stream = asm.loc();
         asm.view_addr(0, addr);
         asm.view_len(0, len);
+        if host.p3.enabled {
+            let func = if op_code == FS_WRITE_STDOUT {
+                host.i_stdout
+            } else {
+                host.i_stderr
+            };
+            write3(inout asm, in host, func, addr, len, P3_STDIO, NONE32, off);
+            asm.open(OP_IF);
+            put_errk(inout asm, 1, P3_OTHER_ERROR);
+            asm.retk(0);
+            asm.end();
+            put_errk(inout asm, 1, 0);
+            asm.k(1);
+            return;
+        }
         asm.icall(
             in host,
             if op_code == FS_WRITE_STDOUT {
@@ -2591,6 +3427,11 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
             }
         );
         if op_code == FS_DIR_CLOSE {
+            if host.p3.enabled {
+                asm.ld(0, DIR_FUTURE);
+                asm.op(OP_I32_WRAP_I64);
+                asm.call(host.p3.fs_drop);
+            }
             slot_desc(inout asm, 0, 32, desc);
             asm.w32(desc);
             asm.icall(in host, host.i_drop_desc);
@@ -2606,7 +3447,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.icall(in host, host.i_sync);
         failed(inout asm, in host);
         asm.open(OP_IF);
-        put_wasi_err(inout builder, inout host, inout asm, 1, add(host.ret_area, 1));
+        put_wasi_err(inout builder, inout host, inout asm, 1, unit_error(in host));
         asm.retk(1);
         asm.end();
         put_errk(inout asm, 1, 0);
@@ -2626,6 +3467,11 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.set(scratch);
         asm.view_addr(scratch, buf_addr);
         asm.view_len(scratch, buf_len);
+        if host.p3.enabled {
+            let error_fn = host_fn(inout builder, inout host, H_ERR);
+            file_read3(inout asm, in host, desc, buf_addr, buf_len, done, error_fn);
+            return;
+        }
         asm.setk(done, 0);
         asm.open(OP_BLOCK);
         asm.open(OP_LOOP);
@@ -2667,7 +3513,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.get(done);
         asm.op(OP_I64_ADD);
         asm.set(scratch);
-        asm.copy(scratch, read_addr, read_len);
+        asm.copy_from_canonical(scratch, read_addr, read_len);
         asm.get(done);
         asm.get(read_len);
         asm.op(OP_I64_ADD);
@@ -2708,9 +3554,25 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         put_wasi_err(inout builder, inout host, inout asm, 2, add(host.ret_area, 8));
         asm.retk(1);
         asm.end();
-        asm.lda(add(host.ret_area, 24), OP_I64_LOAD);
+        asm.lda(stat_field(in host, 24), OP_I64_LOAD);
         asm.set(off);
         asm.end();
+        if host.p3.enabled {
+            let error_fn = host_fn(inout builder, inout host, H_ERR);
+            write3(inout asm, in host, host.i_write, buf_addr, buf_len, desc, off, done);
+            asm.open(OP_IF);
+            keep_pos(inout asm, off, done);
+            asm.st_begin(FILE_ERROR_ARG);
+            asm.canonical_byte(add(host.ret_area, P3_ERR_PAYLOAD));
+            asm.call(error_fn);
+            asm.st_end(0);
+            asm.retk(1);
+            asm.end();
+            keep_pos(inout asm, off, done);
+            put_errk(inout asm, FILE_ERROR_ARG, 0);
+            asm.k(0);
+            return;
+        }
         asm.setk(done, 0);
         asm.open(OP_BLOCK);
         asm.open(OP_LOOP);
@@ -2777,7 +3639,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.icall(in host, host.i_rename);
         failed(inout asm, in host);
         asm.open(OP_IF);
-        put_wasi_err(inout builder, inout host, inout asm, 2, add(host.ret_area, 1));
+        put_wasi_err(inout builder, inout host, inout asm, 2, unit_error(in host));
         asm.retk(1);
         asm.end();
         put_errk(inout asm, 2, 0);
@@ -2812,19 +3674,19 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.retk(1);
         asm.end();
         asm.st_begin(meta);
-        asm.lda(add(host.ret_area, 24), OP_I64_LOAD);
+        asm.lda(stat_field(in host, 24), OP_I64_LOAD);
         asm.st_end(0);
-        asm.lda(add(host.ret_area, 56), OP_I64_LOAD8_U);
+        asm.lda(stat_field(in host, 56), OP_I64_LOAD8_U);
         asm.op(OP_I64_EQZ);
         asm.open(OP_IF);
         asm.stk(meta, 8, 0);
         asm.stk(meta, 16, 0);
         asm.op(OP_ELSE);
         asm.st_begin(meta);
-        asm.lda(add(host.ret_area, 64), OP_I64_LOAD);
+        asm.lda(stat_field(in host, 64), OP_I64_LOAD);
         asm.st_end(8);
         asm.st_begin(meta);
-        asm.lda(add(host.ret_area, 72), OP_I64_LOAD32_U);
+        asm.lda(stat_field(in host, 72), OP_I64_LOAD32_U);
         asm.st_end(16);
         asm.end();
         asm.st_begin(meta);
@@ -2847,20 +3709,39 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
     slot_desc(inout asm, 0, 0, desc);
     asm.w32(desc);
     asm.i32k(host.ret_area);
-    asm.icall(in host, host.i_read_entry);
-    failed(inout asm, in host);
-    asm.open(OP_IF);
-    asm.retk(-1);
-    asm.end();
-    asm.lda(add(host.ret_area, 4), OP_I64_LOAD8_U);
-    asm.op(OP_I64_EQZ);
-    asm.open(OP_IF);
-    asm.retk(-1);
-    asm.end();
-    asm.lda(add(host.ret_area, 12), OP_I64_LOAD32_U);
-    asm.set(name_addr);
-    asm.lda(add(host.ret_area, 16), OP_I64_LOAD32_U);
-    asm.set(name_len);
+    if host.p3.enabled {
+        asm.i32k(1);
+        asm.call(host.i_read_entry);
+        let status = asm.complete_io(in host, desc, P3_NO_TIMER);
+        asm.get(status);
+        asm.k(P3_STATUS_BITS);
+        asm.op(OP_I64_SHR_U);
+        asm.op(OP_I64_EQZ);
+        asm.open(OP_IF);
+        asm.retk(-1);
+        asm.end();
+        // The stream writes only its entry. Copying the static area back
+        // here would restore stale descriptor slots from before the open.
+        asm.canonical_word(add(host.ret_area, P3_ENTRY_PTR));
+        asm.set(name_addr);
+        asm.canonical_word(add(host.ret_area, P3_ENTRY_LEN));
+        asm.set(name_len);
+    } else {
+        asm.icall(in host, host.i_read_entry);
+        failed(inout asm, in host);
+        asm.open(OP_IF);
+        asm.retk(-1);
+        asm.end();
+        asm.lda(add(host.ret_area, 4), OP_I64_LOAD8_U);
+        asm.op(OP_I64_EQZ);
+        asm.open(OP_IF);
+        asm.retk(-1);
+        asm.end();
+        asm.lda(add(host.ret_area, 12), OP_I64_LOAD32_U);
+        asm.set(name_addr);
+        asm.lda(add(host.ret_area, 16), OP_I64_LOAD32_U);
+        asm.set(name_len);
+    }
     asm.get(name_len);
     asm.ku(wrapping_sub(SLOT, 48));
     asm.op(OP_I64_GT_U);
@@ -2871,10 +3752,15 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
     asm.k(48);
     asm.op(OP_I64_ADD);
     asm.set(name_dst);
-    asm.copy(name_dst, name_addr, name_len);
+    asm.copy_from_canonical(name_dst, name_addr, name_len);
     asm.st(0, 16, name_len);
     asm.st_begin(0);
-    asm.lda(add(host.ret_area, 8), OP_I64_LOAD8_U);
+    if host.p3.enabled {
+        asm.canonical_byte(host.ret_area);
+        asm.abi_reset(in host);
+    } else {
+        asm.lda(add(host.ret_area, 8), OP_I64_LOAD8_U);
+    }
     asm.call(kind);
     asm.st_end(24);
     asm.stk(0, 8, 1);
@@ -2939,7 +3825,8 @@ fn create_dir_all(inout builder: Builder, inout host: Host, inout asm: A) eff [F
     asm.open_i32();
     asm.code.i32_const(1);
     asm.op(OP_ELSE);
-    asm.ld8(byte_ptr, 0);
+    asm.w32(byte_ptr);
+    asm.code.cabi_mem(OP_I64_LOAD8_U, 0, 0);
     asm.k(47);
     asm.op(OP_I64_EQ);
     asm.end();
@@ -2951,11 +3838,11 @@ fn create_dir_all(inout builder: Builder, inout host: Host, inout asm: A) eff [F
     asm.icall(in host, host.i_mkdir);
     failed(inout asm, in host);
     asm.open(OP_IF);
-    asm.lda(add(host.ret_area, 1), OP_I64_LOAD8_U);
-    asm.k(7);
+    asm.lda(unit_error(in host), OP_I64_LOAD8_U);
+    asm.k(if host.p3.enabled { P3_EXIST } else { P2_EXIST });
     asm.op(OP_I64_NE);
     asm.open(OP_IF);
-    put_wasi_err(inout builder, inout host, inout asm, 2, add(host.ret_area, 1));
+    put_wasi_err(inout builder, inout host, inout asm, 2, unit_error(in host));
     asm.retk(1);
     asm.end();
     // The whole path exists: fine only when it is a directory.
@@ -2975,7 +3862,13 @@ fn create_dir_all(inout builder: Builder, inout host: Host, inout asm: A) eff [F
     asm.retk(1);
     asm.end();
     asm.lda(add(host.ret_area, 8), OP_I64_LOAD8_U);
-    asm.k(3);
+    asm.k(
+        if host.p3.enabled {
+            P3_DIRECTORY
+        } else {
+            P2_DIRECTORY
+        }
+    );
     asm.op(OP_I64_NE);
     asm.open(OP_IF);
     // AlreadyExists | EEXIST << 32

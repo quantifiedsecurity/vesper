@@ -36,6 +36,7 @@ use @vesper/build-viz::{Event};
 use super::bpf::{build_bpf};
 use super::verified::{build_verified};
 use super::wasm::{build_wasm};
+use @vesper/driver::triple::{is_wasi_target};
 use super::single::{package_new, package_remove, scratch_directory};
 
 // The entry `vesper build` requires, and the Rust CLI's messages for a
@@ -51,7 +52,6 @@ const BUILD_IO_FAILED: u64 = 101;
 
 // A command the front leaves to a backend.
 const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
-const TARGET_WASI: Str = "wasm32-wasip2";
 const FORMAT_LEAN: Str = "lean";
 // `EmitLean`'s request byte for the lowering input and the return code of a
 // session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
@@ -269,6 +269,11 @@ fn emit_native_checked(
     status
 }
 
+fn wasm_target(in o: Options) -> bool {
+    let target = value(in o, slot_target());
+    is_wasi_target(has(in o, slot_target()), in target.as_slice())
+}
+
 // `vesper build` of the checked source file `source` (`held`: the driver
 // holds its parse): its `main` as the driver's `build` pass checks it, over
 // the declarations of the checked world, then the exit status of its
@@ -294,17 +299,6 @@ fn build_checked(
         // generator reports a missing entry itself.
         build_progress(inout ui, Event::BuildVizCodegen);
         return match build_verified(in o, in source, inout ui) {
-            Option::Some(code) => code,
-            Option::None => error(in BACKEND_NOT_YET.as_bytes()),
-        };
-    }
-    if held && is(in o, slot_target(), in TARGET_WASI) {
-        // A standalone file's component build lowers the source in Vesper
-        // itself (and reports a missing or invalid entry itself); a source
-        // the Vesper lowering does not cover, and a package, stay a not-yet.
-        build_progress(inout ui, Event::BuildVizCodegen);
-        park_build_frame(inout ui);
-        return match build_wasm(in o, in source) {
             Option::Some(code) => code,
             Option::None => error(in BACKEND_NOT_YET.as_bytes()),
         };
@@ -533,7 +527,14 @@ pub fn front_command()
             };
             dh_set_diagnostic_dawn(inout s, diagnostic_dawn);
             let mut stats = front_stats(show_build && build_enabled(in ui));
-            let front = drive_front_measured(inout s, in o, diagnostic_dawn, inout stats);
+            let stage2_wasm = show_build && !has(in o, slot_codegen()) && wasm_target(in o);
+            let front = drive_front_measured(
+                inout s,
+                in o,
+                diagnostic_dawn,
+                stage2_wasm,
+                inout stats
+            );
             if show_build && stats.checked {
                 if let Option::Some(tokens) = stats.tokens {
                     build_metric(inout ui, Event::BuildVizParse, tokens, in "CST tokens");
@@ -559,7 +560,16 @@ pub fn front_command()
                     build_progress(inout ui, Event::BuildVizExport);
                     lib_checked(inout s, in o, inout ui)
                 },
-                FrontEnd::FrontChecked(source, held) =>
+                FrontEnd::FrontChecked(source, held) => if stage2_wasm && held {
+                    build_progress(inout ui, Event::BuildVizCodegen);
+                    park_build_frame(inout ui);
+                    // Only use the standalone encoder after a successful
+                    // check. The package path runs the full Stage 2 checker.
+                    match build_wasm(in o, in source.as_slice(), !stats.checked) {
+                        Option::Some(code) => code,
+                        Option::None => error(in BACKEND_NOT_YET.as_bytes()),
+                    }
+                } else {
                     checked_command(
                         inout s,
                         in o,
@@ -567,7 +577,8 @@ pub fn front_command()
                         in stats.proofs.as_slice(),
                         held,
                         inout ui
-                    ),
+                    )
+                },
             };
             dh_close(inout s);
             if show_build {

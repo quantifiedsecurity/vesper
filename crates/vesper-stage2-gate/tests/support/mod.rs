@@ -627,7 +627,39 @@ impl Compiler {
         args: &[&'static str],
         out: &Path,
     ) -> Result<Vec<u8>, String> {
-        self.build_with_heap(dir, args, out, Output::Component, Some(WIDE_HEAP_PAGES))
+        self.build_with_heap(
+            dir,
+            args,
+            out,
+            Output::Component,
+            Some(WIDE_HEAP_PAGES),
+            false,
+        )
+    }
+
+    pub fn build_wide_core(
+        &self,
+        dir: &Path,
+        args: &[&'static str],
+        out: &Path,
+    ) -> Result<Vec<u8>, String> {
+        self.build_with_heap(dir, args, out, Output::Core, Some(WIDE_HEAP_PAGES), false)
+    }
+
+    pub fn build_wide_preview3(
+        &self,
+        dir: &Path,
+        args: &[&'static str],
+        out: &Path,
+    ) -> Result<Vec<u8>, String> {
+        self.build_with_heap(
+            dir,
+            args,
+            out,
+            Output::Component,
+            Some(WIDE_HEAP_PAGES),
+            true,
+        )
     }
 
     fn build_as(
@@ -637,7 +669,7 @@ impl Compiler {
         out: &Path,
         output: Output,
     ) -> Result<Vec<u8>, String> {
-        self.build_with_heap(dir, args, out, output, None)
+        self.build_with_heap(dir, args, out, output, None, false)
     }
 
     /// `build_as`, giving the built program a heap of `heap_pages` Wasm
@@ -649,12 +681,16 @@ impl Compiler {
         out: &Path,
         output: Output,
         heap_pages: Option<&'static str>,
+        preview3: bool,
     ) -> Result<Vec<u8>, String> {
         remove_stage2_sidecars(out);
         let mut argv = vec!["stage2"];
         argv.extend_from_slice(args);
         argv.push("main");
         let mut env = vec![("VESPER_STAGE2_SYMS", "1")];
+        if preview3 {
+            env.push(("VESPER_STAGE2_WASIP3", "1"));
+        }
         if matches!(output, Output::Core) {
             env.push(("VESPER_STAGE2_CORE", "1"));
         }
@@ -703,13 +739,7 @@ impl Compiler {
         let out = dir.join(name);
         let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
         let bytes = self
-            .build_with_heap(
-                dir,
-                &[STAGE2_PACKAGE, guest],
-                &out,
-                Output::Component,
-                Some(WIDE_HEAP_PAGES),
-            )
+            .build_wide(dir, &[STAGE2_PACKAGE, guest], &out)
             .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
         Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
     }

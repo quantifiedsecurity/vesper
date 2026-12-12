@@ -3,7 +3,7 @@
 use @vesper/place-ir::codes::{Pat};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/check-data::types::{TyKind};
-use self::enc::{Code, ValTy, code_for, vt, vt_ref};
+use self::enc::{Code, ValTy, OP_I32_WRAP_I64, OP_I64_ADD, code_for, vt, vt_ref};
 use self::err::{WErr, werr};
 use self::ir::{pattern_end};
 use self::lower::{HFns, L, body_each, i64s};
@@ -40,6 +40,17 @@ const DISPATCH_HEAD: u64 = 2;
 const F_STATE: u64 = 8;
 const F_ABORT_OP: u64 = 16;
 const F_ARGS: u64 = 24;
+// Captured continuations use the ordinary indirect-call ABI. The callable
+// contains the trampoline slot, private table index, and handler frame.
+const K_SLOT: u64 = 0;
+const K_INDEX: u64 = 8;
+const K_FRAME: u64 = 16;
+const K_BYTES: i64 = 24;
+const K_ENV_PARAM: u32 = 0;
+const K_VALUE_PARAM: u32 = 1;
+const K_STATE_PARAM: u32 = 2;
+const K_STATEFUL_PARAMS: u64 = 3;
+const K_PARAMS: u64 = 2;
 
 // Push the pending-abort condition using the heap's pointer width.
 pub fn abort_pending(inout code: Code, abort: u32) {
@@ -62,6 +73,7 @@ pub copy struct FxTypes {
     ct: u32,
     tag: u32,
     on_block: u32,
+    depth: u32,
 }
 
 impl FxTypes {
@@ -79,10 +91,18 @@ pub fn fx_types(inout builder: Builder, in plan: Plan, arity: u64, dispatch_ty: 
             let mut results = i64s(add(DISPATCH_HEAD, arity));
             results.push(vt_ref(false, ct));
             let on_block = builder.func_type(in i64s(0), in results);
-            return FxTypes { ct: ct, tag: tag, on_block: on_block };
+            let mut depth = NONE32;
+            for j in 0..plan.clauses.len() {
+                if plan.clause(j).captured {
+                    builder.continuation_type = ct;
+                    depth = builder.global(0);
+                    break;
+                }
+            }
+            return FxTypes { ct: ct, tag: tag, on_block: on_block, depth: depth };
         }
     }
-    FxTypes { ct: 0, tag: 0, on_block: 0 }
+    FxTypes { ct: 0, tag: 0, on_block: 0, depth: NONE32 }
 }
 
 impl L {
@@ -614,6 +634,47 @@ impl L {
         self.builder.define(fns.run, in body_each(in locals, in code));
     }
 
+    // Resume through the enclosing handler's runner, even from inside a
+    // nested handler. Consume the table entry before re-entering guest code.
+    fn resume_trampoline(inout self, id: u64) -> u32 {
+        let stateful = self.plan.handler(id).state != NONE32;
+        let count = if stateful {
+            K_STATEFUL_PARAMS
+        } else {
+            K_PARAMS
+        };
+        let function = self.builder.declare_i64(count);
+        let mut code = code_for(self.heap_wide());
+        let frame = wrapping_u32(count);
+        let index = wrapping_add(frame, 1);
+        code.get(K_ENV_PARAM);
+        code.addr();
+        code.load(K_FRAME);
+        code.set(frame);
+        code.get(K_ENV_PARAM);
+        code.addr();
+        code.load(K_INDEX);
+        code.set(index);
+        code.get(frame);
+        code.get(index);
+        code.op(OP_I32_WRAP_I64);
+        code.get_continuation();
+        code.get(index);
+        code.op(OP_I32_WRAP_I64);
+        code.clear_continuation(self.fx.ct);
+        if stateful {
+            code.get(frame);
+            code.addr();
+            code.get(K_STATE_PARAM);
+            code.store(F_STATE);
+        }
+        code.get(K_VALUE_PARAM);
+        code.return_call(self.hfn(id).run);
+        code.op(OP_END);
+        self.builder.define(function, in body_each(in i64s(K_PARAMS), in code));
+        self.builder.table_slot(function)
+    }
+
     fn define_fx_op(inout self, id: u64) eff [Fail[WErr]] {
         let handler = self.plan.handler(id);
         let frame: u32 = 0;
@@ -624,7 +685,6 @@ impl L {
         let mut locals = ChunkSeq::new[ValTy]();
         let mut hidden = ChunkSeq::new[u32]();
         hidden.push(frame);
-        hidden.push(continuation);
         let mut code = code_for(self.heap_wide());
         for j in 0..handler.clause_count {
             let clause = self.plan.clause(add(handler.clause_start, j));
@@ -635,7 +695,55 @@ impl L {
             code.u64_const(clause.op);
             code.op(OP_I64_EQ);
             code.open(OP_IF);
+            let record = wrapping_add(nparams, wrapping_u32(locals.len()));
+            let depth = self.fx.depth;
+            if clause.captured {
+                locals.push(vt(VT_I64));
+                let slot = self.resume_trampoline(id);
+                code.reserve_continuation(self.fx.ct, depth);
+                code.global_get(depth);
+                code.op(OP_I32_WRAP_I64);
+                code.get(continuation);
+                code.set_continuation();
+                code.i64_const(K_BYTES);
+                code.call(self.alloc);
+                code.tee(record);
+                code.addr();
+                code.u64_const(widen_u64(slot));
+                code.store(K_SLOT);
+                code.get(record);
+                code.addr();
+                code.global_get(depth);
+                code.store(K_INDEX);
+                code.get(record);
+                code.addr();
+                code.get(frame);
+                code.store(K_FRAME);
+                code.global_get(depth);
+                code.i64_const(1);
+                code.op(OP_I64_ADD);
+                code.global_set(depth);
+                hidden.push(record);
+            } else {
+                hidden.push(continuation);
+            }
             self.call_clause(inout code, inout locals, nparams, id, clause, frame, args, in hidden);
+            hidden.truncate(1);
+            if clause.captured {
+                // Also retire a discarded continuation. Invalidate the old
+                // handle before allowing another clause to reuse its slot.
+                code.get(record);
+                code.addr();
+                code.load(K_INDEX);
+                code.global_set(depth);
+                code.global_get(depth);
+                code.op(OP_I32_WRAP_I64);
+                code.clear_continuation(self.fx.ct);
+                code.get(record);
+                code.addr();
+                code.i64_const(-1);
+                code.store(K_INDEX);
+            }
             code.op(OP_RETURN);
             code.op(OP_END);
         }

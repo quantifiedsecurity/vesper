@@ -7,12 +7,12 @@
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Term};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
-use @vesper/check-data::names::{function_region_lookup, OUT_STORAGE};
+use @vesper/check-data::names::{GENERATOR_FRAME_PREFIX, function_region_lookup, OUT_STORAGE};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{
     Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, uleb, vt
 };
-use self::cfg::{Cfg, cfg_of, topological};
+use self::cfg::{Cfg, cfg_of, reaches_header, topological};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::err::{
@@ -28,13 +28,14 @@ use self::threads::{threads_declare, threads_globals, threads_import};
 use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
 use self::host::{
-    Host, PROC_CLOCK_READ, declare_effects, host_new, host_fn, meta_param, op_index, returns_handle,
-    takes_handle, RECEIPT_CHECK, RECEIPT_INPUTS, COMMAND_STATUS, abi_call, abi_reset_code, abi_stage
+    Host, HOST_ENV, HOST_FS, HOST_PROC, PROC_CLOCK_READ, PROC_STDIN_READ, declare_effects, host_new,
+    host_fn, meta_param, op_index, returns_handle, takes_handle, RECEIPT_CHECK, RECEIPT_INPUTS,
+    COMMAND_STATUS, abi_reset_code, abi_stage
 };
 use self::plan::{
     Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
     contains32, formal_slot, instance_key, instance_name, inert_native_effect, prefixed_key,
-    tvars_new
+    tvars_new, PATTERN_BIND_SYM
 };
 use self::tables::{
     alloc_code, alloc_code_profiled, profile_table, stage2_heap_mark, stage2_heap_reset
@@ -147,6 +148,7 @@ const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 const K_INVALID: u8 = 3;
 const K_NOT_PORTED: u8 = 5;
+const E_CPS_LOOP_REENTRY: u64 = 54;
 const U_FUNCTION_VALUE: u8 = 0;
 const U_STRING: u8 = 1;
 const U_INDEX: u8 = 3;
@@ -251,6 +253,7 @@ const F_ARGS: u64 = 24;
 const CALL_FIRST_VALUE: u64 = 3;
 
 const PATTERN_HEADER_WORDS: u64 = 3;
+const CONSTRUCTOR_FIELD_COUNT: u64 = 5;
 const PATTERN_LITERAL_LOW: u64 = 4;
 const PATTERN_LITERAL_HIGH: u64 = 5;
 const INVALID_RANGE_PATTERN: u64 = 642;
@@ -303,6 +306,18 @@ copy struct BoxSlot {
     index: u64,
     ptr: u32
 }
+
+// A loop can also carry values through an inout cell or through the
+// enclosing handler's state slot. The slot itself predates the mark.
+copy struct LoopRoot {
+    ty: u32,
+    source: u32,
+    cell: bool,
+    state: bool,
+    buffer: bool,
+}
+
+const BUFFER_CAP_SHIFT: i64 = 32;
 
 // One function body under construction (`Emit`).
 pub struct Em {
@@ -778,7 +793,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     }
     // Imports precede every declared function.
     let wide = wide_heap(ctx.facts.max_pages);
-    let host = host_new(inout builder, in plan.host, wide);
+    let host = host_new(inout builder, in plan.host, wide, ctx.facts.wasip3);
     let heap = builder.global(0);
     builder.set_heap_global(heap);
     // The cell stack's pointer and limit, which module.ves reads as the two
@@ -1062,6 +1077,7 @@ impl L {
             let mut params = i64s(self.signature(inst));
             if inst.role == R_OP_CLAUSE
                 && self.plan.clause_of(inst.handler, inst.op).mode == M_STACK_SWITCHING
+                && !self.plan.clause_of(inst.handler, inst.op).captured
             {
                 let at = wrapping_sub(params.len(), 1);
                 let ok = params.try_set(at, self.fx.continuation());
@@ -1552,8 +1568,41 @@ impl L {
         code.op(OP_RETURN);
     }
 
+    // Tail handlers retain only their state across a resumed operation.
+    // A scalar state cannot retain a pointer into the reclaimed range.
+    // A suspended stack or CPS suffix, on the other hand, can.
+    fn scalar_handler(inout self, h: Handler) -> bool {
+        if h.stack_switching || h.cps || h.region_identity != NONE32 {
+            return false;
+        }
+        h.state == NONE32 || self.scalar_root(h.state)
+    }
+
+    fn scalar_root(inout self, ty: u32) -> bool {
+        handle Fail[WErr] in {
+            self.ctx.shape(ty).kind == SH_SCALAR
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn reclaimable_effect(inout self, name: u32) -> bool {
+        let mut found = false;
+        for i in 0..self.plan.handlers.len() {
+            let h = self.plan.handler(i);
+            if h.effect_name == name {
+                if !self.scalar_handler(h) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
     // `Lowerer::reclaiming`.
-    fn reclaiming(inout self, key: u32) -> bool {
+    fn reclaiming(inout self, key: u32, iteration: bool) -> bool {
         let i = self.plan.find(key);
         if i == 0 {
             return false;
@@ -1573,6 +1622,15 @@ impl L {
         for k in 0..sig.pn {
             let param = self.ctx.facts.param(add(sig.p0, k));
             if param.pass == TyPass::Inout {
+                // For a loop we can update the caller's original cell or
+                // pin its buffer. Tail-call reclamation lacks these roots.
+                if iteration
+                    && (self.scalar_root(param.ty)
+                        || self.evacuable(param.ty)
+                        || self.pinned_sequence(param.ty))
+                {
+                    continue;
+                }
                 return false;
             }
         }
@@ -1585,6 +1643,7 @@ impl L {
             if effect.name != self.ctx.syms.fail
                 && !self.ctx.facts.is_capability(effect.name)
                 && !self.host_effect(effect.name)
+                && !(iteration && self.reclaimable_effect(effect.name))
             {
                 return false;
             }
@@ -1872,7 +1931,16 @@ impl L {
             index = wrapping_add(index, 1);
         }
         if mode == M_STACK_SWITCHING {
-            self.cur_fn.continuation = index;
+            if self.plan.clause_of(inst.handler, inst.op).captured {
+                // A callable in the ordinary local environment, so both
+                // closure captures and nested handlers see the same handle.
+                self.cur_fn
+                    .names
+                    .push(NameSlot { name: self.cur_fn.resume, local: index, cell: false });
+                self.cur_fn.resume = NONE32;
+            } else {
+                self.cur_fn.continuation = index;
+            }
             index = wrapping_add(index, 1);
         }
         if mode == M_CPS {
@@ -1883,7 +1951,7 @@ impl L {
             index = wrapping_add(index, 2);
         }
         self.cur_fn.param_count = wrapping_add(index, get32(in self.caller_slots, inst.base));
-        if self.reclaiming(inst.key) {
+        if self.reclaiming(inst.key, false) {
             let mark = self.local();
             self.cur_fn.code.global_get(self.tail_mark);
             self.cur_fn.code.tee(mark);
@@ -2030,7 +2098,7 @@ impl L {
         wrapping_add(self.heap, CELL_SP_AFTER_HEAP)
     }
 
-    fn cell_limit_global(in self) -> u32 {
+    pub fn cell_limit_global(in self) -> u32 {
         wrapping_add(self.heap, CELL_LIMIT_AFTER_HEAP)
     }
 
@@ -2231,8 +2299,18 @@ impl L {
         self.scan_heap_moves(fn_index);
         let (order, acyclic) = topological(in self.ctx.ir, fn_index);
         if loops || !acyclic {
+            let mut resume_targets = ChunkSeq::new[u64]();
             if self.cur_fn.cps.active {
-                Fail::raise(werr(K_NOT_PORTED, 0, 54));
+                for i in 0..self.cps_points.len() {
+                    match self.cps_points.try_get(i) {
+                        Option::Some(point) => {
+                            if point.function == fn_index {
+                                resume_targets.push(point.suffix);
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
             }
             for block_index in 0..row.bc {
                 let (param_at, param_count) = self.ctx.ir.block_params(fn_index, block_index);
@@ -2241,7 +2319,22 @@ impl L {
                     let dest = self.dest(param_val);
                 }
             }
-            let cfg = cfg_of(in self.ctx.ir, fn_index, in order);
+            let cfg = cfg_of(in self.ctx.ir, fn_index, in order, in resume_targets);
+            if self.cur_fn.cps.active {
+                // Restoring into a cycle could reuse a mark from a different
+                // activation. A loop strictly downstream is safe because its
+                // initialization always captures a new mark after restoration.
+                let entry = u64_at(in order, 0);
+                for i in 0..resume_targets.len() {
+                    let target = u64_at(in resume_targets, i);
+                    if target == entry
+                        || cfg.header.try_get(entry).unwrap_or(0) != 0
+                        || self::cfg::on_cycle(in self.ctx.ir, fn_index, in cfg, target)
+                    {
+                        Fail::raise(werr(K_NOT_PORTED, 0, E_CPS_LOOP_REENTRY));
+                    }
+                }
+            }
             self.cur_fn.structured = true;
             self.do_tree(fn_index, u64_at(in order, 0), in cfg);
             self.cur_fn.code.op(OP_END);
@@ -2338,7 +2431,12 @@ impl L {
             Option::None => false,
         };
         if head {
+            let mut roots = ChunkSeq::new[LoopRoot]();
+            let mark = self.loop_mark(fn_index, x, in cfg, inout roots);
             self.cur_fn.code.open(OP_LOOP);
+            if mark != NONE32 {
+                self.reclaim_iteration(mark, in roots);
+            }
             self.cur_fn.frames.push(x);
             self.node_within(fn_index, x, in ys, 0, in cfg);
             self.cur_fn.frames.truncate(wrapping_sub(self.cur_fn.frames.len(), 1));
@@ -2361,6 +2459,18 @@ impl L {
         in cfg: Cfg
     ) eff [Fail[WErr]] {
         if k >= ys.len() {
+            if self.cur_fn.cps.active && x == u64_at(in cfg.order, 0) {
+                self.cur_fn.cps.prologue_at = self.cur_fn.code.bytes.len();
+                let count = self.ctx.ir.program.function(fn_index).bc;
+                self.cur_fn.cps.position.resize(count, NONE64);
+                // CpsEmit.finish expects one-based positions relative to
+                // the innermost block. It adds the restoration if frames.
+                let n = self.cur_fn.frames.len();
+                for i in 0..n {
+                    let target = u64_at(in self.cur_fn.frames, i);
+                    let _ = self.cur_fn.cps.position.try_set(target, wrapping_sub(n, i));
+                }
+            }
             let empty = ChunkSeq::new[u64]();
             self.block_code(fn_index, x, 0, in empty);
             return;
@@ -2546,11 +2656,14 @@ impl L {
         self.cur_fn.cells_in_heap = true;
         let vals = self.call_args(inc(instr.a), in passes, in param_tys, inout cells);
         self.cur_fn.cells_in_heap = false;
-        self.reclaim_before_tail_call(in param_tys, in vals);
+        self.reclaim_roots(self.cur_fn.heap_mark, in param_tys, in vals, false);
         for k in 0..vals.len() {
             self.cur_fn.code.get(u32_at(in vals, k));
         }
-        if self.cur_fn.heap_mark != NONE32 && self.reclaiming(key) {
+        if self.cur_fn.heap_mark != NONE32
+            && !self.cur_fn.heap_moves
+            && self.reclaiming(key, false)
+        {
             self.cur_fn.code.get(self.cur_fn.heap_mark);
             self.cur_fn.code.global_set(self.tail_mark);
         }
@@ -2558,17 +2671,443 @@ impl L {
         self.cur_fn.code.return_call(self.func_of(key));
     }
 
-    fn reclaim_before_tail_call(
+    // A loop's mark belongs to its preheader. The first entry has nothing
+    // to move. On a back edge SSA values defined before the loop are below
+    // the mark, and only named places and header arguments carry new values
+    // between iterations. Never move the caller's cells.
+    fn loop_mark(
         inout self,
-        in ptys: ChunkSeq[u32],
-        in args: ChunkSeq[u32]
-    ) eff [Fail[WErr]] {
+        fn_index: u64,
+        header: u64,
+        in cfg: Cfg,
+        inout roots: ChunkSeq[LoopRoot]
+    ) -> u32 eff [Fail[WErr]] {
+        if self.cur_fn.heap_moves || self.ctx.facts.threads != 0 {
+            return NONE32;
+        }
+        let mut isolated = true;
+        let mut written = ChunkSeq::new[u32]();
+        let fresh = self.iteration_bindings(
+            fn_index,
+            header,
+            in cfg,
+            inout isolated,
+            inout written
+        );
         if self.cur_fn.heap_mark == NONE32 {
+            let inst = self.cur_fn.inst;
+            if inst.role == R_OP_CLAUSE {
+                // The parked stack or CPS record predates this mark. Do
+                // not cross a resume or publish a new pointer to the frame.
+                if !isolated {
+                    return NONE32;
+                }
+                for i in 0..written.len() {
+                    let name = u32_at(in written, i);
+                    let declared = self.ctx.ir.local_type(self.cur_fn.info, name);
+                    if declared == NONE32 || !self.scalar_root(declared) {
+                        return NONE32;
+                    }
+                }
+            } else if inst.role == R_HANDLER_BODY {
+                let h = self.plan.handler(inst.handler);
+                // A leaf loop cannot publish to a suspended stack, a CPS
+                // suffix or a region. Their existing roots predate the mark.
+                if (h.stack_switching || h.cps || h.region_identity != NONE32) && !isolated {
+                    return NONE32;
+                }
+                if !self.reclaiming(h.site, true) {
+                    return NONE32;
+                }
+                // Only the handler body has this exact frame installed.
+                // A callee with an open effect still needs the scalar-only
+                // proof in reclaimable_effect.
+                if !isolated && h.state != NONE32 && !self.scalar_root(h.state) {
+                    if h.en == 0 || !self.evacuable(h.state) {
+                        return NONE32;
+                    }
+                    let source = self.env_global(self.plan.word(h.e0));
+                    if source == NONE32 {
+                        return NONE32;
+                    }
+                    roots.push(LoopRoot {
+                        ty: h.state,
+                        source,
+                        cell: false,
+                        state: true,
+                        buffer: false
+                    });
+                }
+            } else if !self.reclaiming(inst.key, true) {
+                return NONE32;
+            }
+        }
+        if !self.iteration_roots(fn_index, header, in fresh, in written, isolated, inout roots) {
+            return NONE32;
+        }
+        let mark = self.local();
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.set(mark);
+        mark
+    }
+
+    // Destructuring introduces fresh names too. A constructor precedes
+    // each subpattern with the field name, while tuples pack them directly.
+    fn pattern_bindings(in self, at: u64, inout fresh: ChunkSeq[u32]) {
+        let kind = self.ctx.ir.word(at);
+        if kind == Pat::Bind {
+            fresh.push(n32(self.ctx.ir.word(add(at, PATTERN_BIND_SYM))));
             return;
         }
-        let mark = self.cur_fn.heap_mark;
+        if kind != Pat::Tuple && kind != Pat::Constructor {
+            return;
+        }
+        let fields = if kind == Pat::Tuple {
+            PATTERN_HEADER_WORDS
+        } else {
+            CONSTRUCTOR_FIELD_COUNT
+        };
+        let count = add(at, fields);
+        let mut child = inc(count);
+        for _ in 0..self.ctx.ir.word(count) {
+            if kind == Pat::Constructor {
+                child = inc(child);
+            }
+            self.pattern_bindings(child, inout fresh);
+            child = pattern_end(in self.ctx.ir.program.ops, child, 0);
+        }
+    }
+
+    // These sequence operations allocate fresh storage or read a value.
+    // An inout try_get produces a writable element alias, so it is excluded.
+    fn isolated_sequence(in self, args: u64) -> bool {
+        let op = widen_u64(self.seq_code(self.ctx.ir.word(args)));
+        if op == SQ_TRY_GET {
+            return self.ctx.ir.word(self.seq_arg(args, 0)) != widen_u64(TyPass::Inout);
+        }
+        op == SQ_NEW
+            || op == SQ_WITH_CAPACITY
+            || op == SQ_LEN
+            || op == SQ_SLICE_LEN
+            || op == SQ_STR_LEN
+            || op == SQ_STR_TRY_BYTE_AT
+            || op == SQ_BYTES_EQ
+            || op == SQ_BYTES_CMP
+            || op == SQ_LAST
+    }
+
+    // Place IR gives a shadowed binding its own symbol. A binding
+    // introduced below this header is initialized anew before every use.
+    // Its old contents (often a scratch ChunkSeq) are dead on the back edge.
+    // Assignments to outer places are Writes and remain roots.
+    fn iteration_bindings(
+        inout self,
+        fn_index: u64,
+        header: u64,
+        in cfg: Cfg,
+        inout isolated: bool,
+        inout written: ChunkSeq[u32]
+    ) -> ChunkSeq[u32] {
+        let row = self.ctx.ir.program.function(fn_index);
+        let mut fresh = ChunkSeq::new[u32]();
+        let clause = self.cur_fn.inst.role == R_OP_CLAUSE;
+        let reaches = if clause {
+            reaches_header(in self.ctx.ir, fn_index, in cfg, header)
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        for i in 0..cfg.order.len() {
+            let index = u64_at(in cfg.order, i);
+            if clause && reaches.try_get(index).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut ancestor = index;
+            loop {
+                if ancestor == header {
+                    break;
+                }
+                let parent = u64_at(in cfg.idom, ancestor);
+                if parent == ancestor || parent >= row.bc {
+                    break;
+                }
+                ancestor = parent;
+            }
+            if ancestor != header {
+                continue;
+            }
+            let block = self.ctx.ir.program.block(add(row.b0, index));
+            for j in 0..block.ic {
+                let inst = self.ctx.ir.program.inst(add(block.i0, j));
+                if inst.op == Op::Bind {
+                    self.pattern_bindings(inc(inst.a), inout fresh);
+                } else if inst.op == Op::Write {
+                    let (root, _) = self.split_place(n32(self.ctx.ir.word(inst.a)));
+                    written.push(root);
+                    if root == NONE32 {
+                        isolated = false;
+                    }
+                } else if inst.op == Op::Seq {
+                    if !self.isolated_sequence(inst.a) {
+                        isolated = false;
+                    }
+                } else if inst.op != Op::Const
+                    && inst.op != Op::Loop
+                    && inst.op != Op::Unit
+                    && inst.op != Op::Read
+                    && inst.op != Op::Unary
+                    && inst.op != Op::Binary
+                    && inst.op != Op::Tuple
+                    && inst.op != Op::Data
+                    && inst.op != Op::Project
+                {
+                    // Calls (including effect dispatch), closures and
+                    // operations with hidden writes need a stronger proof.
+                    isolated = false;
+                }
+            }
+        }
+        fresh
+    }
+
+    // Scalar elements cannot hide heap references. A slice can alias
+    // the buffer, so keep both addresses stable. String values have
+    // their own copier, but Str is a packed view just like Slice[u8].
+    fn pinned_sequence(inout self, ty: u32) -> bool {
+        let node = self.ctx.types.node(ty);
+        let syms = self.ctx.syms;
+        if node.kind != TyKind::Named {
+            return false;
+        }
+        if node.name == syms.str_ {
+            return true;
+        }
+        (node.name == syms.chunkseq || node.name == syms.slice)
+            && node.n == 1
+            && self.scalar_root(self.ctx.types.arg(ty, 0))
+    }
+
+    fn iteration_roots(
+        inout self,
+        fn_index: u64,
+        header: u64,
+        in fresh: ChunkSeq[u32],
+        in written: ChunkSeq[u32],
+        isolated: bool,
+        inout roots: ChunkSeq[LoopRoot]
+    ) -> bool eff [Fail[WErr]] {
+        let info = self.cur_fn.info;
+        for i in 0..info.local_count {
+            let place = self.ctx.ir.local(add(info.local_start, i));
+            if contains32(in fresh, place.name) {
+                continue;
+            }
+            // Direct continuations live in the hidden clause frame, not
+            // in a named Wasm local. A leaf loop cannot replace the frame.
+            if self.cur_fn.inst.role == R_OP_CLAUSE && place.name == self.cur_fn.resume {
+                if isolated && !contains32(in written, place.name) {
+                    continue;
+                }
+                return false;
+            }
+            let ty = self.subst(place.ty);
+            if self.ctx.shape(ty).kind == SH_SCALAR {
+                continue;
+            }
+            let slot = self.name_slot(place.name);
+            // An inout cursor is the caller's suspended generator. Its
+            // frame can be reached by the next resume, independently of
+            // this cell. Only owned frames can follow the record copier.
+            if slot.cell
+                && self.ctx.types.kind(ty) == TyKind::Named
+                && self.has_prefix(self.ctx.types.name(ty), in GENERATOR_FRAME_PREFIX)
+            {
+                if isolated && !contains32(in written, place.name) {
+                    continue;
+                }
+                return false;
+            }
+            let buffer = self.pinned_sequence(ty);
+            if !buffer && !self.evacuable(ty) {
+                return false;
+            }
+            roots.push(LoopRoot { ty, source: slot.local, cell: slot.cell, state: false, buffer });
+        }
+        let (at, count) = self.ctx.ir.block_params(fn_index, header);
+        for i in 0..count {
+            let id = self.ctx.ir.word(add(at, i));
+            let ty = self.vty(id);
+            let buffer = self.pinned_sequence(ty);
+            if !buffer && !self.evacuable(ty) {
+                return false;
+            }
+            roots.push(LoopRoot { ty, source: self.value(id), cell: false, state: false, buffer });
+        }
+        true
+    }
+
+    // A buffer may have grown in place since the previous iteration.
+    // Protect the *end* of its allocation, even if the pointer did not
+    // change. Round up to heap alignment so later scratch stays reclaimable.
+    fn pin_buffer(inout self, mark: u32, value: u32, ty: u32) eff [Fail[WErr]] {
+        let stride = self.stride(ty);
+        let view = self.seq_kind(ty) == SK_VIEW;
+        if view {
+            let (addr, len) = self.parts(value, ty);
+            self.cur_fn.code.get(addr);
+            self.cur_fn.code.get(len);
+        } else {
+            self.cur_fn.code.get(value);
+            self.cur_fn.code.op(OP_I64_EQZ);
+            self.cur_fn.code.op(OP_I32_EQZ);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.get(value);
+            self.cur_fn.code.u64_const(ABI_SLOT_BYTES);
+            self.cur_fn.code.op(OP_I64_ADD);
+            self.load(value, 0);
+            self.cur_fn.code.i64_const(BUFFER_CAP_SHIFT);
+            self.cur_fn.code.op(OP_I64_SHR_U);
+        }
+        self.cur_fn.code.u64_const(stride);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.op(OP_I64_ADD);
+        let boundary = self.local();
+        self.cur_fn.code.u64_const(wrapping_sub(ABI_SLOT_BYTES, 1));
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.u64_const(wrapping_sub(0, ABI_SLOT_BYTES));
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.tee(boundary);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.get(boundary);
+        self.cur_fn.code.set(mark);
+        self.cur_fn.code.op(OP_END);
+        if !view {
+            self.cur_fn.code.op(OP_END);
+        }
+    }
+
+    // Keep every other buffer and slice at its original address. If any
+    // surviving view aliases this buffer, its end is above the header and
+    // the comparison fails. Only the last, disjoint buffer may slide into
+    // the gap after the other roots. Include even an empty buffer's header.
+    fn compact_loop_buffer(inout self, protected: u32, value: u32, ty: u32) eff [Fail[WErr]] {
+        let dest = self.local();
+        self.cur_fn.code.get(protected);
+        self.cur_fn.code.set(dest);
+        self.pin_buffer(protected, value, ty);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        let size = self.local();
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.get(protected);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.op(OP_I64_SUB);
+        self.cur_fn.code.tee(size);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.memory_copy();
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.tee(value);
+        self.cur_fn.code.get(size);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(protected);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn reclaim_iteration(inout self, mark: u32, in roots: ChunkSeq[LoopRoot]) eff [Fail[WErr]] {
+        // Recompute the protected prefix from the original loop entry on
+        // every back edge. A replaced buffer may no longer pin its storage,
+        // but a surviving slice still contributes its own boundary.
+        let mut protected = mark;
+        let mut candidate = NONE32;
+        let mut candidate_ty = NONE32;
+        let mut types = ChunkSeq::new[u32]();
+        let mut values = ChunkSeq::new[u32]();
+        let mut cells = ChunkSeq::new[u32]();
+        let mut moved = ChunkSeq::new[u32]();
+        let mut offsets = ChunkSeq::new[u64]();
+        for i in 0..roots.len() {
+            let root = match roots.try_get(i) {
+                Option::Some(r) => r,
+                Option::None => continue,
+            };
+            let mut value = root.source;
+            if root.state || root.cell {
+                let mut cell = root.source;
+                let offset = if root.state { F_STATE } else { 0 };
+                if root.state {
+                    cell = self.local();
+                    self.cur_fn.code.global_get(root.source);
+                    self.cur_fn.code.set(cell);
+                }
+                value = self.local();
+                self.load(cell, offset);
+                self.cur_fn.code.set(value);
+                if !root.buffer {
+                    cells.push(cell);
+                    offsets.push(offset);
+                    moved.push(value);
+                }
+            }
+            if root.buffer {
+                if protected == mark {
+                    protected = self.local();
+                    self.cur_fn.code.get(mark);
+                    self.cur_fn.code.set(protected);
+                }
+                if self.region_free == NONE32
+                    && !root.cell
+                    && !root.state && self.seq_kind(root.ty) == SK_BUF
+                {
+                    if candidate != NONE32 {
+                        self.pin_buffer(protected, candidate, candidate_ty);
+                    }
+                    candidate = value;
+                    candidate_ty = root.ty;
+                } else {
+                    self.pin_buffer(protected, value, root.ty);
+                }
+            } else {
+                types.push(root.ty);
+                values.push(value);
+            }
+        }
+        if candidate != NONE32 {
+            // The record copier still needs every byte of aggregate roots.
+            // Never overwrite them before their payloads are evacuated.
+            if types.len() == 0 {
+                self.compact_loop_buffer(protected, candidate, candidate_ty);
+            } else {
+                self.pin_buffer(protected, candidate, candidate_ty);
+            }
+        }
+        self.reclaim_roots(protected, in types, in values, true);
+        // Update the original aliases only after every root has been
+        // read and all the new payloads are in their final locations.
+        for i in 0..cells.len() {
+            self.store(u32_at(in cells, i), u64_at(in offsets, i), u32_at(in moved, i));
+        }
+    }
+
+    fn reclaim_roots(
+        inout self,
+        mark: u32,
+        in ptys: ChunkSeq[u32],
+        in args: ChunkSeq[u32],
+        iteration: bool
+    ) eff [Fail[WErr]] {
+        if mark == NONE32 || self.cur_fn.heap_moves {
+            return;
+        }
         let mut copy_vals = ChunkSeq::new[u32]();
         let mut copy_fns = ChunkSeq::new[u32]();
+        let mut seen = ChunkSeq::new[u32]();
+        let mut strings = false;
         for i in 0..args.len() {
             if i >= ptys.len() {
                 return;
@@ -2582,7 +3121,7 @@ impl L {
                 || shape.kind == SH_TUPLE
                 || shape.kind == SH_STRUCT
                 || shape.kind == SH_ENUM)
-                && self.evacuable(ty)
+                && self.evacuable_in(ty, inout seen, inout strings)
             {
                 let copy_idx = self.copy_fn(ty);
                 copy_vals.push(u32_at(in args, i));
@@ -2626,15 +3165,29 @@ impl L {
         self.cur_fn.code.op(OP_I64_SUB);
         self.cur_fn.code.global_set(heap);
         self.cur_fn.code.op(OP_END);
+        // A String in an older record can be the last allocation before
+        // the mark. Prevent reserve from extending it into scratch space
+        // in place. This word is itself reclaimed on the next back edge.
+        if iteration && strings && self.seqs {
+            self.cur_fn.code.u64_const(ABI_SLOT_BYTES);
+            self.cur_fn.code.call(self.alloc);
+            self.cur_fn.code.op(OP_DROP);
+        }
     }
 
     // `evacuable`: no function values or unresolved generic parts.
     fn evacuable(inout self, raw_ty: u32) -> bool {
         let mut seen = ChunkSeq::new[u32]();
-        self.evacuable_in(raw_ty, inout seen)
+        let mut strings = false;
+        self.evacuable_in(raw_ty, inout seen, inout strings)
     }
 
-    fn evacuable_in(inout self, raw_ty: u32, inout seen: ChunkSeq[u32]) -> bool {
+    fn evacuable_in(
+        inout self,
+        raw_ty: u32,
+        inout seen: ChunkSeq[u32],
+        inout strings: bool
+    ) -> bool {
         let ty = self.ctx.default_ty(raw_ty);
         // The ordinary copier skips old aggregate subtrees. A mutable
         // stream wrapper can hold a payload allocated after the heap mark.
@@ -2654,12 +3207,16 @@ impl L {
             return value => value,
             raise(e, resume) => Shape { kind: SH_OPAQUE, scalar: 0, adt: NONE32, ty: ty },
         };
-        if shape.kind == SH_SCALAR || shape.kind == SH_STR {
+        if shape.kind == SH_STR {
+            strings = true;
+            return true;
+        }
+        if shape.kind == SH_SCALAR {
             return true;
         }
         if shape.kind == SH_TUPLE {
             for i in 0..self.ctx.arity(shape.ty) {
-                if !self.evacuable_in(self.ctx.tuple_elem(shape.ty, i), inout seen) {
+                if !self.evacuable_in(self.ctx.tuple_elem(shape.ty, i), inout seen, inout strings) {
                     return false;
                 }
             }
@@ -2679,7 +3236,7 @@ impl L {
                 for field_index in 0..self.ctx.field_count(shape, variant_index) {
                     let (fname, field_ty) = self.ctx
                         .variant_field(shape, variant_index, field_index);
-                    if !self.evacuable_in(field_ty, inout seen) {
+                    if !self.evacuable_in(field_ty, inout seen, inout strings) {
                         return false;
                     }
                 }
@@ -2987,7 +3544,7 @@ impl L {
     fn bind(inout self, at: u64, val: u32, ty: u32) eff [Fail[WErr]] {
         let kind = self.ctx.ir.word(at);
         if kind == Pat::Bind {
-            let bind_name = n32(self.ctx.ir.word(add(at, 3)));
+            let bind_name = n32(self.ctx.ir.word(add(at, PATTERN_BIND_SYM)));
             let slot_pos = self.slot_index(bind_name);
             if slot_pos != NONE64 {
                 set64(inout self.cur_fn.elem_names, wrapping_u32(slot_pos), 0);
@@ -3515,6 +4072,17 @@ impl L {
             let base_id = self.ctx.ir.word(operands);
             let index_id = self.ctx.ir.word(inc(operands));
             let base_ty = self.vty(base_id);
+            let name = self.ctx.types.name(base_ty);
+            if name == self.ctx.syms.slice || name == self.ctx.syms.chunkseq {
+                let base = self.value(base_id);
+                let index = self.value(index_id);
+                let (data, len) = self.parts(base, base_ty);
+                self.check_index(index, len);
+                let stride = self.stride(base_ty);
+                let item = self.elem_load(data, index, stride);
+                self.set_value(dest_val, item);
+                return;
+            }
             if self.ctx.types.kind(base_ty) != TyKind::Tuple {
                 Fail::raise(werr_syms(
                     K_UNSUPPORTED,
@@ -4360,11 +4928,9 @@ impl L {
                 self.cur_fn.code.view_count(view);
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
             }
+            self.cur_fn.code.call(self.host.i_receipt);
             if wide {
-                let saved = self.local();
-                abi_call(inout self.cur_fn.code, in self.host, self.host.i_receipt, saved);
-            } else {
-                self.cur_fn.code.call(self.host.i_receipt);
+                abi_reset_code(inout self.cur_fn.code, in self.host);
             }
             self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
             let dest = self.dest(dest_val);
@@ -4372,6 +4938,15 @@ impl L {
             return;
         }
         let (ename, opname) = self.split_op(callee);
+        if ename == self.ctx.syms.ffi_proc
+            && self.host.i_stdin != NONE32
+            && self.host_effect(ename)
+            && self.ctx.names.spells(callee, in PROC_STDIN_READ.as_bytes())
+            && self.ctx.types.name(instr.ty) == self.ctx.syms.i64_
+        {
+            self.host_call(dest_val, ename, opname, operands);
+            return;
+        }
         if ename != NONE32 && (ename == self.ctx.syms.ffi_env || ename == self.ctx.syms.ffi_fs) {
             self.host_call(dest_val, ename, opname, operands);
             return;
@@ -4484,7 +5059,13 @@ impl L {
         for i in 0..self.ctx.names.size(opname) {
             name.push(self.ctx.names.byte(opname, i));
         }
-        let lib: u8 = if ename == self.ctx.syms.ffi_env { 3 } else { 4 };
+        let lib = if ename == self.ctx.syms.ffi_env {
+            HOST_ENV
+        } else if ename == self.ctx.syms.ffi_proc {
+            HOST_PROC
+        } else {
+            HOST_FS
+        };
         let host_op = op_index(in name.as_slice(), lib, in passes);
         let mut cells = ChunkSeq::new[Cell]();
         let vals = self.host_args(inc(operands), in passes, in tys, inout cells);
@@ -5895,7 +6476,7 @@ impl L {
     }
 
     // The element width in bytes of a sequence, slice or string type.
-    fn stride(inout self, raw_ty: u32) -> u64 eff [Fail[WErr]] {
+    pub fn stride(inout self, raw_ty: u32) -> u64 eff [Fail[WErr]] {
         let resolved = self.ctx.default_ty(raw_ty);
         let node = self.ctx.types.node(resolved);
         let syms = self.ctx.syms;

@@ -17,14 +17,16 @@
 
 use @vesper/check-data::util::{add, inc, w};
 use self::host::{
-    Core, Imp, aliased_type, fixup_module, host_name, if_count, iface_of, import_ifaces, imp_at,
-    iface_imports_needed, instance_type, lower_is_drop, lower_is_indirect, lower_kind, lower_ok,
-    lower_uses_realloc, lower_uses_utf8, needs_descriptor_alias, put_decimal, read_core, shim_module
+    Core, Imp, H_STDIN, H_STDOUT, IF_STDIN, IF_STDOUT, IF_STREAMS, aliased_type, fixup_module,
+    host_name, if_count, iface_of, import_ifaces, imp_at, iface_imports_needed, instance_type,
+    lower_is_drop, lower_is_indirect, lower_kind, lower_ok, lower_uses_realloc, lower_uses_utf8,
+    needs_descriptor_alias, put_decimal, read_core, shim_module, POST_ENTRY, P3_CLI, P3_FS,
+    P3_ERROR, P3_DIRECTORY, L_INTRINSIC, L_ASYNC, eq
 };
 use self::wit::{
     Wit, Ty, Def, Field, Func, ty_at, def_at, field_at, func_at, arg_at, text_at, NONE32, T_PRIM,
     T_TUPLE, T_NAMED, T_RESULT, T_LIST, T_OPTION, D_RECORD, D_VARIANT, D_ENUM, P_STRING,
-    EXPORT_RUN as I_RUN, SANDBOX_STEP_NAME
+    EXPORT_RUN as I_RUN, RUN_P3, SANDBOX_STEP_NAME
 };
 use self::sandbox_adapter::{sandbox_adapter_module, ADAPTER_GUEST_IMPORT};
 
@@ -79,6 +81,7 @@ const TY_ENUM: u8 = 109;
 const TY_OPTION: u8 = 107;
 const TY_RESULT: u8 = 106;
 const TY_FUNC: u8 = 64;
+const TY_ASYNC_FUNC: u8 = 67;
 const MAX_FLAT_PARAMS: u64 = 16;
 const SANDBOX_ADAPTER_NAME: Str = "sandbox-adapter";
 
@@ -86,11 +89,32 @@ const SANDBOX_ADAPTER_NAME: Str = "sandbox-adapter";
 const OPT_UTF8: u8 = 0;
 const OPT_MEMORY: u8 = 3;
 const OPT_REALLOC: u8 = 4;
+const OPT_POST_RETURN: u8 = 5;
 
 // Canonical functions.
 const CANON_LIFT: u8 = 0;
 const CANON_LOWER: u8 = 1;
 const CANON_RESOURCE_DROP: u8 = 3;
+const OPT_ASYNC: u8 = 6;
+const TY_STREAM: u8 = 102;
+const TY_FUTURE: u8 = 101;
+const BYTE_TYPE: u8 = 125;
+const SUBTASK_CANCEL: u8 = 6;
+const SUBTASK_DROP: u8 = 13;
+const STREAM_NEW: u8 = 14;
+const STREAM_READ: u8 = 15;
+const STREAM_WRITE: u8 = 16;
+const STREAM_CANCEL: u8 = 17;
+const STREAM_DROP_READ: u8 = 19;
+const STREAM_DROP_WRITE: u8 = 20;
+const FUTURE_READ: u8 = 22;
+const FUTURE_DROP: u8 = 26;
+const WAIT_SET_NEW: u8 = 31;
+const WAIT_SET_WAIT: u8 = 32;
+const WAIT_SET_DROP: u8 = 34;
+const WAIT_JOIN: u8 = 35;
+const ASYNC_MEMORY_OPTIONS: u64 = 2;
+const ASYNC_STRING_OPTIONS: u64 = 4;
 
 // Alias kinds, core instance forms and the instance extern sort.
 const ALIAS_EXPORT: u8 = 0;
@@ -530,6 +554,9 @@ fn same_name(in wit: Wit, first_at: u64, first_len: u64, second_at: u64, second_
 // Functions `f` and `g` have one signature (`FunctionKey`: parameter names
 // and types, and the result).
 fn same_sig(in wit: Wit, f: u64, g: u64) -> bool {
+    if async_func(in wit, f) != async_func(in wit, g) {
+        return false;
+    }
     let first = func_at(in wit, f);
     let second = func_at(in wit, g);
     if first.param_count != second.param_count || first.result != second.result {
@@ -553,6 +580,10 @@ fn same_sig(in wit: Wit, f: u64, g: u64) -> bool {
     true
 }
 
+fn async_func(in wit: Wit, f: u64) -> bool {
+    (wit.async_run && f == wit.run_func) || func_at(in wit, f).is_async
+}
+
 // `encode_func_type` for `funcs` row `f`.
 fn func_type(inout encoder: E, inout builder: B, in wit: Wit, f: u64) -> u32 {
     for i in 0..encoder.sig_funcs.len() {
@@ -569,7 +600,14 @@ fn func_type(inout encoder: E, inout builder: B, in wit: Wit, f: u64) -> u32 {
     }
     let func = func_at(in wit, f);
     let mut body = ChunkSeq::new[u8]();
-    body.push(TY_FUNC);
+    // An async interface may be lifted from a synchronous core function.
+    body.push(
+        if async_func(in wit, f) {
+            TY_ASYNC_FUNC
+        } else {
+            TY_FUNC
+        }
+    );
     uleb(inout body, func.param_count);
     for k in 0..func.param_count {
         let param = field_at(in wit, add(func.param_start, k));
@@ -703,7 +741,11 @@ fn iface(in wit: Wit, kind: u8) -> Iface {
 
 fn iface_name(in wit: Wit, kind: u8, inout r#out: ChunkSeq[u8]) {
     if kind == I_RUN {
-        r#out.extend(in "wasi:cli/run@0.2.0".as_bytes());
+        if wit.async_run {
+            r#out.extend(in RUN_P3.as_bytes());
+        } else {
+            r#out.extend(in "wasi:cli/run@0.2.0".as_bytes());
+        }
     } else if wit.sandbox {
         r#out.extend(in SANDBOX_STEP_NAME.as_bytes());
     } else {
@@ -837,6 +879,172 @@ copy enum SandboxEncoding {
     ModeSandboxCommand,
 }
 
+// Intrinsics operating on the same channel must share its component type.
+copy struct Channels {
+    bytes: u32,
+    entries: u32,
+    cli_result: u32,
+    fs_result: u32,
+}
+
+fn result_future(inout b: B, inst: u32) -> u32 {
+    alias_export(inout b, SORT_TYPE, inst, in P3_ERROR.as_bytes());
+    let error = b.add_anon(NS_TYPE);
+    b.item(S_TYPE);
+    b.section.push(TY_RESULT);
+    b.section.push(0);
+    b.section.push(1);
+    sleb_index(inout b.section, error);
+    let result = b.add_anon(NS_TYPE);
+    b.item(S_TYPE);
+    b.section.push(TY_FUTURE);
+    b.section.push(1);
+    sleb_index(inout b.section, result);
+    b.add_anon(NS_TYPE)
+}
+
+fn channels(inout b: B, in hosts: Slice[u32]) -> Channels {
+    let mut c = Channels { bytes: NONE32, entries: NONE32, cli_result: NONE32, fs_result: NONE32 };
+    let cli = at32(in hosts, widen_u64(P3_CLI));
+    let fs = at32(in hosts, widen_u64(P3_FS));
+    if cli != NONE32 || fs != NONE32 {
+        b.item(S_TYPE);
+        b.section.push(TY_STREAM);
+        b.section.push(1);
+        b.section.push(BYTE_TYPE);
+        c.bytes = b.add_anon(NS_TYPE);
+    }
+    if cli != NONE32 {
+        c.cli_result = result_future(inout b, cli);
+    }
+    if fs != NONE32 {
+        c.fs_result = result_future(inout b, fs);
+        alias_export(inout b, SORT_TYPE, fs, in P3_DIRECTORY.as_bytes());
+        let entry = b.add_anon(NS_TYPE);
+        b.item(S_TYPE);
+        b.section.push(TY_STREAM);
+        b.section.push(1);
+        sleb_index(inout b.section, entry);
+        c.entries = b.add_anon(NS_TYPE);
+    }
+    c
+}
+
+const CANON_STREAM_NEW: Str = "[canon]stream.new";
+const CANON_STREAM_READ: Str = "[canon]stream.read";
+const CANON_STREAM_WRITE: Str = "[canon]stream.write";
+const CANON_STREAM_CANCEL_READ: Str = "[canon]stream.cancel-read";
+const CANON_STREAM_DROP_READABLE: Str = "[canon]stream.drop-readable";
+const CANON_STREAM_DROP_WRITABLE: Str = "[canon]stream.drop-writable";
+const CANON_ENTRIES_READ: Str = "[canon]entries.read";
+const CANON_ENTRIES_DROP: Str = "[canon]entries.drop";
+const CANON_CLI_READ: Str = "[canon]cli.read";
+const CANON_CLI_DROP: Str = "[canon]cli.drop";
+const CANON_FS_READ: Str = "[canon]fs.read";
+const CANON_FS_DROP: Str = "[canon]fs.drop";
+const CANON_SET_NEW: Str = "[canon]set.new";
+const CANON_SET_WAIT: Str = "[canon]set.wait";
+const CANON_SET_DROP: Str = "[canon]set.drop";
+const CANON_JOIN: Str = "[canon]join";
+const CANON_TASK_CANCEL: Str = "[canon]task.cancel";
+const CANON_TASK_DROP: Str = "[canon]task.drop";
+
+// These core imports name canonical operations. They never become
+// component imports. Only operations carrying strings need realloc.
+fn intrinsic(
+    inout b: B,
+    in name: Slice[u8],
+    c: Channels,
+    mem: u32,
+    main_inst: u32,
+    inout realloc: u32
+) -> bool {
+    let mut ty = c.bytes;
+    let op = if eq(in name, in CANON_STREAM_NEW.as_bytes()) {
+        STREAM_NEW
+    } else if eq(in name, in CANON_STREAM_READ.as_bytes()) {
+        STREAM_READ
+    } else if eq(in name, in CANON_STREAM_WRITE.as_bytes()) {
+        STREAM_WRITE
+    } else if eq(in name, in CANON_STREAM_CANCEL_READ.as_bytes()) {
+        STREAM_CANCEL
+    } else if eq(in name, in CANON_STREAM_DROP_READABLE.as_bytes()) {
+        STREAM_DROP_READ
+    } else if eq(in name, in CANON_STREAM_DROP_WRITABLE.as_bytes()) {
+        STREAM_DROP_WRITE
+    } else if eq(in name, in CANON_ENTRIES_READ.as_bytes()) {
+        ty = c.entries;
+        STREAM_READ
+    } else if eq(in name, in CANON_ENTRIES_DROP.as_bytes()) {
+        ty = c.entries;
+        STREAM_DROP_READ
+    } else if eq(in name, in CANON_CLI_READ.as_bytes()) {
+        ty = c.cli_result;
+        FUTURE_READ
+    } else if eq(in name, in CANON_CLI_DROP.as_bytes()) {
+        ty = c.cli_result;
+        FUTURE_DROP
+    } else if eq(in name, in CANON_FS_READ.as_bytes()) {
+        ty = c.fs_result;
+        FUTURE_READ
+    } else if eq(in name, in CANON_FS_DROP.as_bytes()) {
+        ty = c.fs_result;
+        FUTURE_DROP
+    } else if eq(in name, in CANON_SET_NEW.as_bytes()) {
+        WAIT_SET_NEW
+    } else if eq(in name, in CANON_SET_WAIT.as_bytes()) {
+        WAIT_SET_WAIT
+    } else if eq(in name, in CANON_SET_DROP.as_bytes()) {
+        WAIT_SET_DROP
+    } else if eq(in name, in CANON_JOIN.as_bytes()) {
+        WAIT_JOIN
+    } else if eq(in name, in CANON_TASK_CANCEL.as_bytes()) {
+        SUBTASK_CANCEL
+    } else if eq(in name, in CANON_TASK_DROP.as_bytes()) {
+        SUBTASK_DROP
+    } else {
+        return false;
+    };
+    if ty == NONE32 {
+        return false;
+    }
+    let transfer = op == STREAM_READ || op == STREAM_WRITE || op == FUTURE_READ;
+    let strings = transfer && (ty == c.entries || ty == c.fs_result);
+    if strings && realloc == NONE32 {
+        alias_core_export(inout b, CORE_FUNC, main_inst, in "cabi_realloc".as_bytes());
+        realloc = b.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
+    }
+    b.item(S_CANON);
+    b.section.push(op);
+    if op >= STREAM_NEW && op <= FUTURE_DROP {
+        uleb(inout b.section, widen_u64(ty));
+    }
+    if transfer {
+        uleb(
+            inout b.section,
+            if strings {
+                ASYNC_STRING_OPTIONS
+            } else {
+                ASYNC_MEMORY_OPTIONS
+            }
+        );
+        b.section.push(OPT_ASYNC);
+        b.section.push(OPT_MEMORY);
+        uleb(inout b.section, widen_u64(mem));
+        if strings {
+            b.section.push(OPT_REALLOC);
+            uleb(inout b.section, widen_u64(realloc));
+            b.section.push(OPT_UTF8);
+        }
+    } else if op == WAIT_SET_WAIT {
+        b.section.push(0);
+        uleb(inout b.section, widen_u64(mem));
+    } else if op == SUBTASK_CANCEL || op == STREAM_CANCEL {
+        b.section.push(0);
+    }
+    true
+}
+
 fn encode_component(
     in core: Slice[u8],
     in wit: Wit,
@@ -858,6 +1066,8 @@ fn encode_component(
         alias_types.push(NONE32);
     }
     let mut need_descriptor = false;
+    let mut stdin = false;
+    let mut stdout = false;
     for pos in 0..wit.imports.len() {
         let host = match wit.imports.try_get(pos) {
             Option::Some(k) => k,
@@ -866,6 +1076,8 @@ fn encode_component(
         if needs_descriptor_alias(host) {
             need_descriptor = true;
         }
+        stdin = stdin || host == H_STDIN;
+        stdout = stdout || host == H_STDOUT;
     }
     for pos in 0..wit.imports.len() {
         let host = match wit.imports.try_get(pos) {
@@ -874,7 +1086,12 @@ fn encode_component(
         };
         let (first_iface, iface_count) = import_ifaces(host);
         for k in 0..iface_count {
-            let iface_id = wrapping_add(first_iface, wrapping_u8(k));
+            let dep = wrapping_add(first_iface, wrapping_u8(k));
+            let iface_id = if host == H_STDIN && dep == IF_STDOUT {
+                IF_STDIN
+            } else {
+                dep
+            };
             if at32(in host_insts.as_slice(), widen_u64(iface_id)) != NONE32 {
                 continue;
             }
@@ -884,7 +1101,13 @@ fn encode_component(
             type_name.extend(in "ty-".as_bytes());
             type_name.extend(in name.as_slice());
             builder.item(S_TYPE);
-            instance_type(iface_id, in alias_types.as_slice(), inout builder.section);
+            instance_type(
+                iface_id,
+                in alias_types.as_slice(),
+                stdin,
+                stdout,
+                inout builder.section
+            );
             let inst_type = builder.add(NS_TYPE, in type_name.as_slice());
             builder.item(S_IMPORT);
             builder.section.push(0);
@@ -894,7 +1117,15 @@ fn encode_component(
             let host_inst = builder.add(NS_INSTANCE, in name.as_slice());
             host_insts.try_set(widen_u64(iface_id), host_inst);
             let mut alias = ChunkSeq::new[u8]();
-            aliased_type(iface_id, need_descriptor, inout alias);
+            if iface_id == IF_STREAMS && stdin {
+                let input = "input-stream";
+                alias_export(inout builder, SORT_TYPE, host_inst, in input.as_bytes());
+                let input_ty = builder.add(NS_TYPE, in input.as_bytes());
+                alias_types.try_set(widen_u64(IF_STDIN), input_ty);
+            }
+            if iface_id != IF_STREAMS || stdout {
+                aliased_type(iface_id, need_descriptor, inout alias);
+            }
             if alias.len() > 0 {
                 alias_export(inout builder, SORT_TYPE, host_inst, in alias.as_slice());
                 let alias_ty = builder.add(NS_TYPE, in alias.as_slice());
@@ -902,6 +1133,7 @@ fn encode_component(
             }
         }
     }
+    let channel_types = channels(inout builder, in host_insts.as_slice());
     main_module(inout builder, in core);
     let core_info = read_core(in core);
     if !core_info.ok {
@@ -1048,7 +1280,12 @@ fn encode_component(
                 builder.section.push(CANON_LOWER);
                 builder.section.push(0);
                 uleb(inout builder.section, widen_u64(host_func));
-                uleb(inout builder.section, 0);
+                if lowering == L_ASYNC {
+                    uleb(inout builder.section, 1);
+                    builder.section.push(OPT_ASYNC);
+                } else {
+                    uleb(inout builder.section, 0);
+                }
                 core_func = builder
                     .add(NS_CORE_FUNC, in core_info.text[func_import.field_start..field_end]);
             }
@@ -1094,50 +1331,63 @@ fn encode_component(
             let j = at64(in indirect.as_slice(), q);
             let func_import = imp_at(in core_info, j);
             let field_end = add(func_import.field_start, func_import.field_len);
-            let host_inst = at32(
-                in host_insts.as_slice(),
-                widen_u64(byte(in import_iface_ids.as_slice(), j))
-            );
-            alias_export(
-                inout builder,
-                SORT_FUNC,
-                host_inst,
-                in core_info.text[func_import.field_start..field_end]
-            );
-            let host_func = builder
-                .add(NS_FUNC, in core_info.text[func_import.field_start..field_end]);
             let import_lowering = byte(in lowerings.as_slice(), j);
-            let need_realloc = lower_uses_realloc(import_lowering);
-            let utf8 = lower_uses_utf8(import_lowering);
-            if need_realloc && realloc == NONE32 {
-                alias_core_export(
+            if import_lowering == L_INTRINSIC {
+                if !intrinsic(
                     inout builder,
-                    CORE_FUNC,
+                    in core_info.text[func_import.field_start..field_end],
+                    channel_types,
+                    mem,
                     main_inst,
-                    in "cabi_realloc".as_bytes()
+                    inout realloc
+                ) {
+                    return X_IMPORT;
+                }
+            } else {
+                let host_inst = at32(
+                    in host_insts.as_slice(),
+                    widen_u64(byte(in import_iface_ids.as_slice(), j))
                 );
-                realloc = builder.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
-            }
-            builder.item(S_CANON);
-            builder.section.push(CANON_LOWER);
-            builder.section.push(0);
-            uleb(inout builder.section, widen_u64(host_func));
-            let mut opt_count: u64 = 1;
-            if need_realloc {
-                opt_count = inc(opt_count);
-            }
-            if utf8 {
-                opt_count = inc(opt_count);
-            }
-            uleb(inout builder.section, opt_count);
-            builder.section.push(OPT_MEMORY);
-            uleb(inout builder.section, widen_u64(mem));
-            if need_realloc {
-                builder.section.push(OPT_REALLOC);
-                uleb(inout builder.section, widen_u64(realloc));
-            }
-            if utf8 {
-                builder.section.push(OPT_UTF8);
+                alias_export(
+                    inout builder,
+                    SORT_FUNC,
+                    host_inst,
+                    in core_info.text[func_import.field_start..field_end]
+                );
+                let host_func = builder
+                    .add(NS_FUNC, in core_info.text[func_import.field_start..field_end]);
+                let need_realloc = lower_uses_realloc(import_lowering);
+                let utf8 = lower_uses_utf8(import_lowering);
+                if need_realloc && realloc == NONE32 {
+                    alias_core_export(
+                        inout builder,
+                        CORE_FUNC,
+                        main_inst,
+                        in "cabi_realloc".as_bytes()
+                    );
+                    realloc = builder.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
+                }
+                builder.item(S_CANON);
+                builder.section.push(CANON_LOWER);
+                builder.section.push(0);
+                uleb(inout builder.section, widen_u64(host_func));
+                let mut opt_count: u64 = 1;
+                if need_realloc {
+                    opt_count = inc(opt_count);
+                }
+                if utf8 {
+                    opt_count = inc(opt_count);
+                }
+                uleb(inout builder.section, opt_count);
+                builder.section.push(OPT_MEMORY);
+                uleb(inout builder.section, widen_u64(mem));
+                if need_realloc {
+                    builder.section.push(OPT_REALLOC);
+                    uleb(inout builder.section, widen_u64(realloc));
+                }
+                if utf8 {
+                    builder.section.push(OPT_UTF8);
+                }
             }
             let mut func_name = ChunkSeq::new[u8]();
             indirect_name(in core_info, func_import, inout func_name);
@@ -1193,6 +1443,7 @@ fn encode_component(
             in wit,
             iface(in wit, kind),
             export_inst,
+            core_info.post_entry && kind != I_RUN && !wit.sandbox,
             mem,
             inout realloc
         );
@@ -1290,6 +1541,7 @@ fn export_iface(
     in wit: Wit,
     iface_info: Iface,
     main_inst: u32,
+    post_entry: bool,
     mem: u32,
     inout realloc: u32
 ) {
@@ -1322,6 +1574,12 @@ fn export_iface(
         let needs_memory = data_params
             || has_data(in wit, func.result, 0, false)
             || flat(in wit, func.result, 0) > 1;
+        let post = if post_entry {
+            alias_core_export(inout builder, CORE_FUNC, main_inst, in POST_ENTRY.as_bytes());
+            builder.add(NS_CORE_FUNC, in POST_ENTRY.as_bytes())
+        } else {
+            NONE32
+        };
         builder.item(S_CANON);
         builder.section.push(0);
         builder.section.push(0);
@@ -1336,6 +1594,9 @@ fn export_iface(
         if uses_strings {
             opt_count = inc(opt_count);
         }
+        if post != NONE32 {
+            opt_count = inc(opt_count);
+        }
         uleb(inout builder.section, opt_count);
         if needs_memory {
             builder.section.push(OPT_MEMORY);
@@ -1347,6 +1608,10 @@ fn export_iface(
         }
         if uses_strings {
             builder.section.push(OPT_UTF8);
+        }
+        if post != NONE32 {
+            builder.section.push(OPT_POST_RETURN);
+            uleb(inout builder.section, widen_u64(post));
         }
         uleb(inout builder.section, widen_u64(func_ty));
         let lifted = builder

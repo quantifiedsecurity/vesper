@@ -3,18 +3,25 @@
 // @vesper/wasm-backend builds the core module and its WIT,
 // @vesper/wit-component wraps them as a component and the component is
 // written atomically, as the hybrid's `wasm_build` (@vesper/driver-passes)
-// does over the Rust world. A source the Vesper lowering does not cover (an
-// erased stream, an `inout` element, ...) is left to the caller (`None`).
+// does over the Rust world. Packages and erased streams share Stage 2's
+// package lowering, including its closed set of stream implementations.
 use @vesper/ast::{Ast, StmtNode, none, type_at};
+use self::single::{package_new, package_remove, scratch_directory};
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{optimizer_types};
+use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
+use @vesper/check-lower-input::{
+    TensorModule, tensor_module_of, tensor_diagnostics_debug, wasm_optimizer_types
+};
 use @vesper/optimize::{optimize_checked};
 use @vesper/driver::{
-    Options, file_name, has, slot_entry, slot_output, slot_policy, windows_output_stage_prefix
+    Options, file_name, has, slot_entry, slot_output, slot_policy, slot_target,
+    windows_output_stage_prefix
 };
-use @vesper/driver-front::front::{source_names_tensor};
+use @vesper/driver::triple::{WASIP2, WASIP3, is_wasip3};
 use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
-use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_module};
+use @vesper/stage2::{GRANT_END, wasm_package};
+use @vesper-std/toml::{parse as parse_toml};
+use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_target};
 use @vesper/wasm-input::{WasmInputStatus, build_options, wasm_input_source};
 use @vesper/wit-component::{wit_component_command};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
@@ -34,8 +41,27 @@ const THREADS_VARIABLE: Str = "VESPER_WASM_THREADS";
 const THREADS_NOT_A_COUNT: Str = "VESPER_WASM_THREADS must be a count of worker threads";
 const THREADED_BUILT: Str = " (wasm32-wasip2 threaded core module)\n";
 const COMPONENT_BUILT: Str = " (wasm32-wasip2 component)\n";
+const P3_BUILT: Str = " (wasm32-wasip3 component)\n";
 // The `/` of a Unix path.
 const SLASH: u8 = 47;
+
+fn preview_three(in o: Options) -> bool {
+    let target = value(in o, slot_target());
+    is_wasip3(in target.as_slice())
+}
+
+// Older backend diagnostics include the original target in their text.
+// Change only that prefix, preserving source names and the typed detail.
+fn target_error(p3: bool, in message: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+    if p3 && starts_with(in message, in WASIP2) {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in WASIP3.as_bytes());
+        let prefix = WASIP2.len();
+        text.extend(in message[prefix..message.len()]);
+        return error(in text.as_slice());
+    }
+    error(in message)
+}
 
 fn missing_entry(in o: Options) -> i64 eff [Ffi[HybridDriver]] {
     let entry = value(in o, slot_entry());
@@ -45,10 +71,14 @@ fn missing_entry(in o: Options) -> i64 eff [Ffi[HybridDriver]] {
         write_bytes(in entry.as_slice()),
         write_str(in "'")
     };
-    error(in message.as_slice())
+    target_error(preview_three(in o), in message.as_slice())
 }
 
-fn invalid_host_capability(in name: Slice[u8], in signature: Str) -> i64 eff [Ffi[HybridDriver]] {
+fn invalid_host_capability(
+    p3: bool,
+    in name: Slice[u8],
+    in signature: Str
+) -> i64 eff [Ffi[HybridDriver]] {
     let message = fmt{
         new;
         write_str(in "wasm32-wasip2: entry: host capability "),
@@ -59,7 +89,7 @@ fn invalid_host_capability(in name: Slice[u8], in signature: Str) -> i64 eff [Ff
         write_str(in signature),
         write_str(in " and used without a label")
     };
-    error(in message.as_slice())
+    target_error(p3, in message.as_slice())
 }
 
 // Rust puts the command's first staged file beside the output: the parent's
@@ -93,32 +123,29 @@ fn temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 const STMT_LET: u8 = 1;
 const TYPE_INFER: u8 = 5;
 
-// The module `text` lowers to, after the AST optimizer when `o` runs it
-// (checked arithmetic rewritten and folded, `let` types inferred), or None
-// when the Vesper front end does not take the source (a parse diagnostic, a
-// tensor module, a source the checker does not type, a `let` whose type the
-// AST cannot spell). The optimizer's module is lowered only when it rewrote an
-// expression: the shipped compiler lowers the module it checked otherwise.
-fn module_of(in o: Options, in text: Str) -> Option[Ast] {
-    if source_names_tensor(in text) {
-        return Option::None;
+// Lower generators and expression shells before building the type table.
+fn lowered_parse(in text: Str, sink parsed: Ast) -> Option[Ast] {
+    match lower_shells(in text, sink parsed) {
+        ShellLowering::Lowered(ast) => Option::Some(ast),
+        ShellLowering::Refused(_) => Option::None,
     }
-    let lowered = lower_source(in text);
-    if lowered.p.d.code.len() != 0 {
-        return Option::None;
-    }
+}
+
+// Keep the checked source when no rewrite applies or the annotated AST
+// cannot express an inferred type. The backend still requires typed IR.
+fn module_of(in o: Options, in text: Str, sink parsed: Ast) -> Option[Ast] {
+    let parsed = lowered_parse(in text, sink parsed)?;
     if !o.ast_optimize {
-        return Option::Some(lowered.ast);
+        return Option::Some(parsed);
     }
-    let parsed = lowered.ast;
-    let (optimized, codes, inferred) = match optimizer_types(in text, sink parsed) {
+    let (optimized, codes, inferred) = match wasm_optimizer_types(in text, sink parsed) {
         Option::Some(t) => (t.ast, t.codes, t.inferred),
-        Option::None => return Option::None,
+        Option::None => return lowered_parse(in text, sink lower_source(in text).ast),
     };
     let (ast, changed) = optimize_checked(sink optimized, in codes, in inferred);
     if !changed {
         let again = lower_source(in text);
-        return Option::Some(again.ast);
+        return lowered_parse(in text, sink again.ast);
     }
     for i in 0..ast.stmts.len() {
         let st = match ast.stmts.at(i) {
@@ -126,14 +153,11 @@ fn module_of(in o: Options, in text: Str) -> Option[Ast] {
             Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
         };
         if st.kind == STMT_LET && (st.ty == none() || type_at(in ast, st.ty).kind == TYPE_INFER) {
-            return Option::None;
+            return lowered_parse(in text, sink lower_source(in text).ast);
         }
     }
     Option::Some(ast)
 }
-
-// The start of the backend's refusal of an exported type.
-const EXPORT_TYPE_REFUSAL: Str = "wasm32-wasip2: unsupported ExportType: ";
 
 fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
     let bytes = prefix.as_bytes();
@@ -148,30 +172,12 @@ fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
-// A world with the `Box` prelude gets no component here: the Vesper IR
-// optimizer does not run on it, so the optimized program Rust encodes is not
-// known. An exported type the backend refuses is refused whatever the
-// optimizer does, so that refusal is the answer; anything else is left to the
-// caller.
-fn box_world_refusal(in input: Slice[u8]) -> Option[i64] eff [Ffi[HybridDriver]] {
-    let mut core: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut wit: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match wasm_backend_module(in input, inout core, inout wit) {
-        WasmModuleResult::WasmRefusal(message) => {
-            if starts_with(in message.as_slice(), in EXPORT_TYPE_REFUSAL) {
-                return Option::Some(error(in message.as_slice()));
-            }
-            Option::None
-        },
-        _ => Option::None,
-    }
-}
-
 // The exit code of `build --target wasm32-wasip2` of the source file
 // `source`, or `None` when the caller answers it.
 pub fn build_wasm(
     in o: Options,
-    in source: Slice[u8]
+    in source: Slice[u8],
+    check_package: bool
 ) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     if o.verifiers != 0 || has(in o, slot_policy()) || o.tee {
         return Option::Some(error(in "--verify and --tee apply to native targets only".as_bytes()));
@@ -185,10 +191,10 @@ pub fn build_wasm(
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
-    let ast = match module_of(in o, in text.as_str()) {
-        Option::Some(a) => a,
-        Option::None => return Option::None,
-    };
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 {
+        return Option::None;
+    }
     let mut options = build_options(o.optimize);
     match var_bytes(in THREADS_VARIABLE) {
         Option::Some(named) => {
@@ -205,6 +211,45 @@ pub fn build_wasm(
         },
         Option::None => {},
     }
+    let p3 = preview_three(in o);
+    if p3 && options.threads != 0 {
+        return Option::Some(error(
+            in "wasm32-wasip3 requires a component and cannot use VESPER_WASM_THREADS".as_bytes()
+        ));
+    }
+    if check_package {
+        if options.threads != 0 {
+            return Option::None;
+        }
+        let scratch = scratch_directory();
+        let root = package_new(in scratch.as_slice(), in source)?;
+        let ceiling = ChunkSeq::new[u8]();
+        let status = compile_root(in o, in root.as_slice(), false, in ceiling);
+        package_remove(in root.as_slice());
+        return Option::Some(status);
+    }
+    let optimized = module_of(in o, in text.as_str(), sink lowered.ast)?;
+    let ast = match tensor_module_of(in optimized) {
+        TensorModule::NotTensor => optimized,
+        TensorModule::TensorElaborated(module) => module,
+        TensorModule::TensorUnsupported => return Option::None,
+        TensorModule::TensorInvalid(found) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "optimizer validation failed: ".as_bytes());
+            let diagnostics = tensor_diagnostics_debug(in found);
+            message.extend(in diagnostics.as_slice());
+            return Option::Some(error(in message.as_slice()));
+        },
+    };
+    if ast.names.lookup(in entry.as_str()) == Option::None {
+        // Shell lowering and the optimizer rebuild the module. When the
+        // source itself names the entry, the rebuilt module lost it: let
+        // the caller answer instead of refusing a program that has one.
+        if lower_source(in text.as_str()).ast.names.lookup(in entry.as_str()) != Option::None {
+            return Option::None;
+        }
+        return Option::Some(missing_entry(in o));
+    }
     let mut input = ChunkSeq::new[u8]();
     let mut code: u64 = 0;
     let status = wasm_input_source(
@@ -215,49 +260,57 @@ pub fn build_wasm(
         inout input,
         inout code
     );
-    if status == WasmInputStatus::BoxUnoptimized {
-        return box_world_refusal(in input.as_slice());
-    }
-    if status != WasmInputStatus::Written {
+    // Box worlds retain the checked IR when the optimizer cannot process
+    // ownership operations. Let the backend diagnose unsupported operations.
+    if status != WasmInputStatus::Written && status != WasmInputStatus::BoxUnoptimized {
         return Option::None;
     }
     let mut core: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut wit: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match wasm_backend_module(in input.as_slice(), inout core, inout wit) {
+    match wasm_backend_target(in input.as_slice(), p3, inout core, inout wit) {
         WasmModuleResult::WasmModule => (),
-        WasmModuleResult::WasmMissingEntry => return Option::Some(missing_entry(in o)),
+        // The source names the entry (checked above), so the backend input
+        // dropped it. That is a lowering gap, not a missing entry.
+        WasmModuleResult::WasmMissingEntry => return Option::None,
         WasmModuleResult::WasmGenericEntry => {
-            return Option::Some(error(
+            return Option::Some(target_error(
+                p3,
                 in "wasm32-wasip2: entry: the entry must not be generic".as_bytes()
             ));
         },
         WasmModuleResult::WasmInoutEntry => {
-            return Option::Some(error(
+            return Option::Some(target_error(
+                p3,
                 in "wasm32-wasip2: entry: entry parameters cannot be inout".as_bytes()
             ));
         },
         WasmModuleResult::WasmOpenEntryRow => {
-            return Option::Some(error(
+            return Option::Some(target_error(
+                p3,
                 in "wasm32-wasip2: entry: the entry must have a closed effect row".as_bytes()
             ));
         },
         WasmModuleResult::WasmInvalidHostCapability(name, signature) => {
-            return Option::Some(invalid_host_capability(in name.as_slice(), in signature.as_str()));
+            return Option::Some(invalid_host_capability(
+                p3,
+                in name.as_slice(),
+                in signature.as_str()
+            ));
         },
         WasmModuleResult::WasmUnhandledEntryEffect(name) => {
             let message = fmt{
                 new;
                 write_str(in "wasm32-wasip2: entry: the entry must handle effect "),
                 write_bytes(in name.as_slice()),
-                write_str(in ": the host provides only Stdout, Clock and Trace")
+                write_str(in ": the host provides only Stdin, Stdout, Clock and Trace")
             };
-            return Option::Some(error(in message.as_slice()));
+            return Option::Some(target_error(p3, in message.as_slice()));
         },
         WasmModuleResult::WasmRefusal(message) => {
-            return Option::Some(error(in message.as_slice()));
+            return Option::Some(target_error(p3, in message.as_slice()));
         },
         WasmModuleResult::WasmDeclined(message) => {
-            return Option::Some(error(in message.as_slice()));
+            return Option::Some(target_error(p3, in message.as_slice()));
         },
     }
     let mut component: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -280,11 +333,106 @@ pub fn build_wasm(
                     write_str(in "wasm32-wasip2: encoding: "),
                     write_bytes(in diagnostic.as_slice())
                 };
-                return Option::Some(error(in message.as_slice()));
+                return Option::Some(target_error(p3, in message.as_slice()));
             }
-            return Option::Some(error(in WASM_WRAP_DECLINED.as_bytes()));
+            return Option::Some(target_error(p3, in WASM_WRAP_DECLINED.as_bytes()));
         }
     }
+    Option::Some(write_component(in o, in component, threaded, p3))
+}
+
+const PACKAGE_KEY: Str = "package";
+const CEILING_KEY: Str = "capability_ceiling";
+const BAD_MANIFEST: Str = "invalid Loom.toml package or capability_ceiling";
+
+// An omitted ceiling retains Loom's unrestricted default. An explicit
+// empty array is a closed ceiling. Reject malformed and embedded NUL names.
+fn package_ceiling(in manifest: Slice[u8], inout grants: ChunkSeq[u8]) -> Option[bool] {
+    let doc = parse_toml(in manifest);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
+    let pkg = match doc.field(root, PACKAGE_KEY) {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
+    let field = match doc.field(pkg, CEILING_KEY) {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(false),
+    };
+    let list = match doc.array_values(field) {
+        Option::Some(items) => items,
+        Option::None => return Option::None,
+    };
+    for i in 0..list.len() {
+        let name = match doc.string_bytes(list.get(i)) {
+            Option::Some(s) => s,
+            Option::None => return Option::None,
+        };
+        for j in 0..name.len() {
+            if name.try_get(j) == Option::Some(GRANT_END) {
+                return Option::None;
+            }
+        }
+        grants.extend(in name.as_slice());
+        grants.push(GRANT_END);
+    }
+    Option::Some(true)
+}
+
+pub fn build_wasm_package(
+    in o: Options,
+    in root: Slice[u8],
+    in manifest: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    if o.verifiers != 0 || has(in o, slot_policy()) || o.tee {
+        return error(in "--verify and --tee apply to native targets only".as_bytes());
+    }
+    let mut ceiling = ChunkSeq::new[u8]();
+    let restricted = match package_ceiling(in manifest, inout ceiling) {
+        Option::Some(v) => v,
+        Option::None => return error(in BAD_MANIFEST.as_bytes()),
+    };
+    compile_root(in o, in root, restricted, in ceiling)
+}
+
+fn compile_root(
+    in o: Options,
+    in root: Slice[u8],
+    restricted: bool,
+    in ceiling: ChunkSeq[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let root_text = match String::from_utf8(in root) {
+        Option::Some(s) => s,
+        Option::None => return error(in "invalid UTF-8 package path".as_bytes()),
+    };
+    let entry_bytes = value(in o, slot_entry());
+    let entry = match String::from_utf8(in entry_bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return error(in "invalid UTF-8 entry name".as_bytes()),
+    };
+    let p3 = preview_three(in o);
+    let mut bytes = ChunkSeq::new[u8]();
+    if !wasm_package(
+        in root_text.as_str(),
+        in entry.as_str(),
+        p3,
+        restricted,
+        in ceiling,
+        inout bytes
+    ) {
+        return error(in bytes.as_slice());
+    }
+    write_component(in o, in bytes, false, p3)
+}
+
+fn write_component(
+    in o: Options,
+    in component: ChunkSeq[u8],
+    threaded: bool,
+    p3: bool
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut path = value(in o, slot_output());
     if !has(in o, slot_output()) {
         path.extend(in DEFAULT_OUTPUT.as_bytes());
@@ -294,13 +442,13 @@ pub fn build_wasm(
         match windows_output_stage_prefix(in path.as_slice()) {
             Option::Some(prefix) => temporary(in prefix.as_slice()),
             Option::None => {
-                return Option::Some(error(in "output path must name a file".as_bytes()));
+                return error(in "output path must name a file".as_bytes());
             },
         }
     } else {
         let leaf = file_name(in path.as_slice(), false);
         if !leaf.found {
-            return Option::Some(error(in "output path must name a file".as_bytes()));
+            return error(in "output path must name a file".as_bytes());
         }
         if host == os_linux() || host == os_macos() {
             let prefix = unix_stage_prefix(in path.as_slice(), leaf.start);
@@ -336,7 +484,7 @@ pub fn build_wasm(
             write_str(in ": "),
             write_bytes(in detail.as_slice())
         };
-        return Option::Some(error(in message.as_slice()));
+        return error(in message.as_slice());
     }
     let line = fmt{
         new;
@@ -345,11 +493,13 @@ pub fn build_wasm(
         write_str(
             in if threaded {
                 THREADED_BUILT
+            } else if p3 {
+                P3_BUILT
             } else {
                 COMPONENT_BUILT
             }
         )
     };
     print(stdout_stream(), in line.as_slice());
-    Option::Some(0)
+    0
 }

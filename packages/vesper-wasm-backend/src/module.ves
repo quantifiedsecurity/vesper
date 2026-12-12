@@ -5,7 +5,7 @@
 
 use self::enc::{
     ABI_MEMORY, Code, ValTy, append, code_for, code_new, function_bytes, put_bytes, put_valtype,
-    sleb, uleb, uleb_size, vt
+    sleb, uleb, uleb_size, vt, vt_ref
 };
 use self::err::{WErr, werr};
 
@@ -44,6 +44,8 @@ const TYPE_CONT: u8 = 93;
 const TYPE_FUNCREF: u8 = 112;
 const IMPORT_FUNC: u8 = 0;
 const LIMITS_WITH_MAX: u8 = 1;
+const LIMITS_MIN_ONLY: u8 = 0;
+const TWO_TABLES: u64 = 2;
 const TAG_EXCEPTION: u8 = 0;
 const GLOBAL_MUTABLE: u8 = 1;
 const ELEM_ACTIVE_EXPLICIT_TABLE: u8 = 2;
@@ -207,6 +209,7 @@ pub struct Builder {
     bodies: ChunkSeq[u8],
     globals: ChunkSeq[Global],
     table: ChunkSeq[u32],
+    continuation_type: u32,
     declared: ChunkSeq[u32],
     tags: ChunkSeq[u32],
     exports: ChunkSeq[ExportRow],
@@ -228,6 +231,7 @@ pub fn builder_new() -> Builder {
         bodies: ChunkSeq::new[u8](),
         globals: ChunkSeq::new[Global](),
         table: ChunkSeq::new[u32](),
+        continuation_type: NONE32,
         declared: ChunkSeq::new[u32](),
         tags: ChunkSeq::new[u32](),
         exports: ChunkSeq::new[ExportRow](),
@@ -771,11 +775,19 @@ impl Builder {
         section(inout r#out, S_FUNCTION, in body);
         body.clear();
         // one funcref table, min = max = the slot count
-        uleb(inout body, 1);
+        let captures = self.continuation_type != NONE32;
+        uleb(inout body, if captures { TWO_TABLES } else { 1 });
         body.push(TYPE_FUNCREF);
         body.push(LIMITS_WITH_MAX);
         uleb(inout body, self.table.len());
         uleb(inout body, self.table.len());
+        if captures {
+            // The private stack of active clause continuations. A typed
+            // reference never goes into the guest's linear memory.
+            put_valtype(inout body, vt_ref(true, self.continuation_type));
+            body.push(LIMITS_MIN_ONLY);
+            uleb(inout body, 0);
+        }
         section(inout r#out, S_TABLE, in body);
         let heap_start = self.heap_start(max_pages);
         let min_pages = self.min_pages(max_pages);
@@ -801,8 +813,8 @@ impl Builder {
             uleb(inout body, max_pages);
         }
         if wide {
-            // Memory 1 mirrors the static data up to the end of the gap,
-            // the window the host calls see (`host.ves`).
+            // Memory 1 is private even when memory 0 is shared. Include the
+            // fixed return records and grow each instance independently.
             let window_end = wrapping_add(wrapping_add(self.data_start, self.gap_at), self.gap);
             let mut abi_pages = wrapping_add(window_end, wrapping_sub(PAGE_BYTES, 1)) / PAGE_BYTES;
             if abi_pages == 0 {
@@ -814,7 +826,7 @@ impl Builder {
             }
             body.push(LIMITS_WITH_MAX);
             uleb(inout body, abi_pages);
-            uleb(inout body, abi_pages);
+            uleb(inout body, WASM32_MAX_PAGES);
         }
         if !self.is_threaded() || wide {
             section(inout r#out, S_MEMORY, in body);

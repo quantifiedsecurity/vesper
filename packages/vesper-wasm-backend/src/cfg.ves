@@ -87,7 +87,12 @@ pub struct Cfg {
 
 // Immediate dominators by Cooper, Harvey and Kennedy's iteration over the
 // reverse postorder `order`, and the loop headers.
-pub fn cfg_of(in ir: Ir, fn_index: u64, in order: ChunkSeq[u64]) -> Cfg {
+pub fn cfg_of(
+    in ir: Ir,
+    fn_index: u64,
+    in order: ChunkSeq[u64],
+    in resume_targets: ChunkSeq[u64]
+) -> Cfg {
     let row = ir.program.function(fn_index);
     let n = row.bc;
     let mut pos = ChunkSeq::new[u64]();
@@ -121,6 +126,16 @@ pub fn cfg_of(in ir: Ir, fn_index: u64, in order: ChunkSeq[u64]) -> Cfg {
         }
     }
     let entry = u64_at(in order, 0);
+    // A restored clause jumps directly to its suffix from the entry
+    // prologue. Include these edges in dominance so every suffix has a
+    // lexical block label at entry, even when the resume follows a loop.
+    for i in 0..resume_targets.len() {
+        let target = u64_at(in resume_targets, i);
+        if u64_at(in pos, target) != NO_BLOCK {
+            edge_src.push(entry);
+            edge_dst.push(target);
+        }
+    }
     let ok = idom.try_set(entry, entry);
     let mut changed = true;
     loop {
@@ -150,6 +165,51 @@ pub fn cfg_of(in ir: Ir, fn_index: u64, in order: ChunkSeq[u64]) -> Cfg {
         }
     }
     Cfg { order: copy_u64s(in order), idom: idom, header: header }
+}
+
+// Reverse reachability for handler loops. An exit that resumes the
+// continuation cannot retain any scratch from an earlier iteration if
+// there is no path from that exit back to this header.
+pub fn reaches_header(in ir: Ir, fn_index: u64, in cfg: Cfg, header: u64) -> ChunkSeq[u8] {
+    let mut reaches = ChunkSeq::new[u8]();
+    reaches.resize(ir.program.function(fn_index).bc, 0);
+    let _ = reaches.try_set(header, 1);
+    let mut changed = true;
+    loop {
+        if !changed {
+            return reaches;
+        }
+        changed = false;
+        for i in 0..cfg.order.len() {
+            let block = u64_at(in cfg.order, wrapping_sub(cfg.order.len(), inc(i)));
+            if reaches.try_get(block).unwrap_or(0) != 0 {
+                continue;
+            }
+            let (_, count) = successors(in ir, fn_index, block);
+            for j in 0..count {
+                let target = successor(in ir, fn_index, block, j);
+                if reaches.try_get(target).unwrap_or(0) != 0 {
+                    let _ = reaches.try_set(block, 1);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// A nonempty path back to this block must begin with one of its
+// successors. Ignore the synthetic resume edges used only for dominance.
+pub fn on_cycle(in ir: Ir, fn_index: u64, in cfg: Cfg, block: u64) -> bool {
+    let reaches = reaches_header(in ir, fn_index, in cfg, block);
+    let (_, count) = successors(in ir, fn_index, block);
+    for i in 0..count {
+        let next = successor(in ir, fn_index, block, i);
+        if reaches.try_get(next).unwrap_or(0) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 // The nearest common dominator of `finger_a` and `finger_b`.

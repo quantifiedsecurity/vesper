@@ -1,15 +1,15 @@
 // The component boundary of src/wasm_backend/component.rs: the WIT world
 // for the entry and the canonical-ABI export wrappers in the core module.
 //
-// Encoding the component itself (`component::encode`, wit-component and
-// wit-parser) stays in Rust: the harness wraps this port's core module and
-// WIT text with it.
+// @vesper/wit-component wraps this core module and WIT text.
 
 use @vesper/check-data::types::{TyKind, TyPass, display};
 use @vesper/check-data::util::{add, inc, w};
 use self::enc::{
-    ABI_MEMORY, HEAP_MEMORY, Code, ValTy, VT_F32, code_for, code_new, function_bytes, vt
+    ABI_MEMORY, HEAP_MEMORY, Code, ValTy, VT_F32, OP_BLOCK, OP_LOOP, OP_I64_MUL, OP_I64_OR,
+    OP_I64_SHR_U, OP_I64_SHL, VIEW_LEN_SHIFT, code_for, code_new, function_bytes, vt
 };
+use self::seq_runtime::{check_sequence_capacity};
 use self::err::{
     WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_PLUGIN_ENTRY_SIGNATURE, E_PLUGIN_HOST_CAPABILITY,
     E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE, E_UNIT_EXPORT, E_NEVER_EXPORT, werr, werr_syms
@@ -18,7 +18,8 @@ use self::ir::{Sig};
 use self::handlers::{abort_pending};
 use self::lower::{L, body_each, get32};
 use self::host::{
-    CLOCK_INTERFACE, STDOUT_INTERFACE, RECEIPT_INTERFACE, abi_wide, active, wit_imports
+    CLOCK_INTERFACE, STDOUT_INTERFACE, STDIN_INTERFACE, POLL_INTERFACE, RECEIPT_INTERFACE, abi_wide,
+    abi_alloc, abi_reset_code, abi_window, active, wit_imports
 };
 use self::trace_host::{TRACE_INTERFACE};
 use self::plan::{
@@ -30,8 +31,6 @@ const K_UNSUPPORTED: u8 = 0;
 const K_ENTRY: u8 = 1;
 const MAX_FLAT_PARAMS: u64 = 16;
 const MAX_TYPE_NESTING: u64 = 32;
-// An entry that passes values in memory on a wide heap.
-const E_WIDE_ENTRY: u64 = 26;
 const K_INVALID: u8 = 3;
 const U_EXPORT_TYPE: u8 = 12;
 const E_EXPORT_TYPE_NESTING: u64 = 1;
@@ -221,7 +220,10 @@ fn mangle(in lowerer: L, ty: u32, inout r#out: ChunkSeq[u8]) {
 
 // WIT type expressions and the named definitions they need
 // (`component::Wit`): `defs` holds each definition as `  {d}\n`.
+const POST_ENTRY: Str = "cabi_post_vesper:program/entry@0.1.0#main";
+
 pub struct Wit {
+    lists: bool,
     defs: ChunkSeq[u8],
     // type display -> mangled name symbol + 1
     names: ChunkSeq[u32],
@@ -229,7 +231,12 @@ pub struct Wit {
 }
 
 pub fn wit_new() -> Wit {
-    Wit { defs: ChunkSeq::new[u8](), names: ChunkSeq::new[u32](), active: ChunkSeq::new[u32]() }
+    Wit {
+        lists: false,
+        defs: ChunkSeq::new[u8](),
+        names: ChunkSeq::new[u32](),
+        active: ChunkSeq::new[u32]()
+    }
 }
 
 fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
@@ -353,6 +360,12 @@ impl Wit {
             } else {
                 Fail::raise(export_err(2));
             }
+        } else if list_type(in lowerer, shape) {
+            self.lists = true;
+            text(inout r#out, in "list<".as_bytes());
+            let elem = lowerer.ctx.types.arg(shape.ty, 0);
+            self.ty(inout lowerer, elem, inout r#out, inout refusal);
+            text(inout r#out, in ">".as_bytes());
         } else if shape.kind == SH_STR {
             text(inout r#out, in "string".as_bytes());
         } else if shape.kind == SH_TUPLE {
@@ -567,6 +580,13 @@ fn disc_of(cases: u64) -> (u64, u64) {
     }
 }
 
+fn list_type(in lowerer: L, shape: Shape) -> bool {
+    let node = lowerer.ctx.types.node(shape.ty);
+    node.kind == TyKind::Named
+        && node.n == 1
+        && (node.name == lowerer.ctx.syms.slice || node.name == lowerer.ctx.syms.chunkseq)
+}
+
 // `size_align`: canonical (size, alignment) of the WIT image of `ty`.
 fn size_align(inout lowerer: L, ty: u32) -> (u64, u64) eff [Fail[WErr]] {
     let shape = lowerer.ctx.shape(ty);
@@ -586,7 +606,7 @@ fn size_align(inout lowerer: L, ty: u32) -> (u64, u64) eff [Fail[WErr]] {
         }
         Fail::raise(export_err(6));
     }
-    if shape.kind == SH_STR {
+    if shape.kind == SH_STR || list_type(in lowerer, shape) {
         return (8, 4);
     }
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
@@ -632,7 +652,7 @@ fn flat_count(inout lowerer: L, ty: u32) -> u64 eff [Fail[WErr]] {
     if shape.kind == SH_SCALAR {
         return 1;
     }
-    if shape.kind == SH_STR {
+    if shape.kind == SH_STR || list_type(in lowerer, shape) {
         return 2;
     }
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
@@ -666,9 +686,129 @@ fn temp(inout locals: ChunkSeq[ValTy], nparams: u64) -> u32 {
 
 fn load_field(inout code: Code, from: u32, slot: u64, to: u32) {
     code.get(from);
-    code.op(OP_I32_WRAP_I64);
+    code.addr();
     code.mem(OP_I64_LOAD, 3, slot);
     code.set(to);
+}
+
+// Consume a checked byte count and leave a uniform pointer to the
+// canonical result. This is distinct from allocation on the guest heap.
+fn result_alloc(in lowerer: L, inout code: Code, inout locals: ChunkSeq[ValTy], nparams: u64) {
+    if !code.is_wide() {
+        code.call(lowerer.alloc);
+        return;
+    }
+    let n = temp(inout locals, nparams);
+    let dst = temp(inout locals, nparams);
+    code.set(n);
+    abi_alloc(inout code, in lowerer.host, n, dst);
+    code.get(dst);
+}
+
+// Copy packed bytes to memory 1, retaining the full guest source address.
+fn result_bytes(in lowerer: L, inout code: Code, src: u32, len: u32, dst: u32) {
+    abi_alloc(inout code, in lowerer.host, len, dst);
+    code.get(dst);
+    code.op(OP_I32_WRAP_I64);
+    code.get(src);
+    code.get(len);
+    code.op(OP_I32_WRAP_I64);
+    code.memory_copy_between(ABI_MEMORY, HEAP_MEMORY);
+}
+
+// A canonical list has a 32-bit pointer and count. Vesper keeps u8 packed
+// but uses one uniform slot per other element, including indirect aggregates.
+// Recursing through store also handles lists inside variants and records.
+fn store_list(
+    inout lowerer: L,
+    inout code: Code,
+    inout locals: ChunkSeq[ValTy],
+    nparams: u64,
+    base: u32,
+    offset: u64,
+    value: u32,
+    ty: u32
+) eff [Fail[WErr]] {
+    let data = temp(inout locals, nparams);
+    let len = temp(inout locals, nparams);
+    code.get(value);
+    if lowerer.ctx.types.name(ty) == lowerer.ctx.syms.slice {
+        code.u64_const(code.view_addr_mask());
+        code.op(OP_I64_AND);
+        code.set(data);
+        code.get(value);
+        code.i64_const(code.view_shift());
+        code.op(OP_I64_SHR_U);
+    } else {
+        code.i64_const(SLOT_BYTES);
+        code.op(OP_I64_ADD);
+        code.set(data);
+        code.get(value);
+        code.addr();
+        code.mem(OP_I64_LOAD32_U, ALIGN_WORD, 0);
+    }
+    code.set(len);
+    let stride = lowerer.stride(ty);
+    if stride != 1 {
+        let elem = lowerer.ctx.types.arg(ty, 0);
+        let (size, _) = size_align(inout lowerer, elem);
+        let src = temp(inout locals, nparams);
+        let remaining = temp(inout locals, nparams);
+        let item = temp(inout locals, nparams);
+        let dest = wrapping_u32(add(nparams, locals.len()));
+        locals.push(vt(VT_I32));
+        code.get(data);
+        code.set(src);
+        code.get(len);
+        code.tee(remaining);
+        code.u64_const(size);
+        code.op(OP_I64_MUL);
+        code.tee(data);
+        code.i64_const(LOW32);
+        code.op(OP_I64_GT_U);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        code.get(data);
+        result_alloc(in lowerer, inout code, inout locals, nparams);
+        code.tee(data);
+        code.op(OP_I32_WRAP_I64);
+        code.set(dest);
+        code.open(OP_BLOCK);
+        code.open(OP_LOOP);
+        code.get(remaining);
+        code.i64_const(0);
+        code.op(OP_I64_EQ);
+        code.br_if(1);
+        load_field(inout code, src, 0, item);
+        store(inout lowerer, inout code, inout locals, nparams, dest, 0, item, elem);
+        code.get(src);
+        code.u64_const(stride);
+        code.op(OP_I64_ADD);
+        code.set(src);
+        code.get(dest);
+        code.i32_const(wrapping_i64(size));
+        code.op(OP_I32_ADD);
+        code.set(dest);
+        code.get(remaining);
+        code.i64_const(-1);
+        code.op(OP_I64_ADD);
+        code.set(remaining);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_END);
+    } else if code.is_wide() {
+        let src = temp(inout locals, nparams);
+        code.get(data);
+        code.set(src);
+        result_bytes(in lowerer, inout code, src, len, data);
+    }
+    code.get(base);
+    code.get(data);
+    code.cabi_mem(OP_I64_STORE32, ALIGN_WORD, offset);
+    code.get(base);
+    code.get(len);
+    code.cabi_mem(OP_I64_STORE32, ALIGN_WORD, add(offset, CABI_POINTER_BYTES));
 }
 
 // `store`: stores of the uniform value in local `value` of type `ty` into the
@@ -689,17 +829,41 @@ fn store(
         code.get(value);
         let scalar = shape.scalar;
         if scalar == SC_BOOL || scalar == SC_U8 || scalar == SC_I8 {
-            code.mem(OP_I64_STORE8, 0, offset);
+            code.cabi_mem(OP_I64_STORE8, 0, offset);
         } else if scalar == SC_U16 || scalar == SC_I16 {
-            code.mem(OP_I64_STORE16, ALIGN_I16, offset);
+            code.cabi_mem(OP_I64_STORE16, ALIGN_I16, offset);
         } else if scalar == SC_U32 || scalar == SC_I32 || scalar == SC_F32 {
-            code.mem(OP_I64_STORE32, ALIGN_WORD, offset);
+            code.cabi_mem(OP_I64_STORE32, ALIGN_WORD, offset);
         } else {
-            code.mem(OP_I64_STORE, 3, offset);
+            code.cabi_mem(OP_I64_STORE, ALIGN_I64, offset);
         }
         return;
     }
+    if list_type(in lowerer, shape) {
+        store_list(inout lowerer, inout code, inout locals, nparams, base, offset, value, shape.ty);
+        return;
+    }
     if shape.kind == SH_STR {
+        if code.is_wide() {
+            let src = temp(inout locals, nparams);
+            let len = temp(inout locals, nparams);
+            let dst = temp(inout locals, nparams);
+            code.get(value);
+            code.i64_const(STR_HEADER_BYTES);
+            code.op(OP_I64_ADD);
+            code.set(src);
+            code.get(value);
+            code.mem(OP_I64_LOAD32_U, ALIGN_WORD, 0);
+            code.set(len);
+            result_bytes(in lowerer, inout code, src, len, dst);
+            code.get(base);
+            code.get(dst);
+            code.cabi_mem(OP_I64_STORE32, ALIGN_WORD, offset);
+            code.get(base);
+            code.get(len);
+            code.cabi_mem(OP_I64_STORE32, ALIGN_WORD, add(offset, CABI_POINTER_BYTES));
+            return;
+        }
         code.get(base);
         code.get(value);
         code.i64_const(8);
@@ -741,11 +905,11 @@ fn store(
         code.get(base);
         code.get(tag);
         if disc == 1 {
-            code.mem(OP_I64_STORE8, disc_align, offset);
+            code.cabi_mem(OP_I64_STORE8, disc_align, offset);
         } else if disc == 2 {
-            code.mem(OP_I64_STORE16, disc_align, offset);
+            code.cabi_mem(OP_I64_STORE16, disc_align, offset);
         } else {
-            code.mem(OP_I64_STORE32, disc_align, offset);
+            code.cabi_mem(OP_I64_STORE32, disc_align, offset);
         }
         for case_index in 0..n_variants {
             let tys = members(inout lowerer, shape, case_index);
@@ -871,7 +1035,7 @@ fn flatten(inout lowerer: L, ty: u32, inout r#out: ChunkSeq[u8]) eff [Fail[WErr]
         r#out.push(kind);
         return;
     }
-    if shape.kind == SH_STR {
+    if shape.kind == SH_STR || list_type(in lowerer, shape) {
         r#out.push(VT_I32);
         r#out.push(VT_I32);
         return;
@@ -915,20 +1079,20 @@ fn flatten(inout lowerer: L, ty: u32, inout r#out: ChunkSeq[u8]) eff [Fail[WErr]
     Fail::raise(export_err(12));
 }
 
-fn has_string(inout lowerer: L, ty: u32) -> bool {
+fn needs_realloc(inout lowerer: L, ty: u32) -> bool {
     let shape = handle Fail[WErr] in {
         lowerer.ctx.shape(ty)
     } with {
         return value => value,
         raise(e, resume) => Shape { kind: 255, scalar: 0, adt: NONE32, ty: 0 },
     };
-    if shape.kind == SH_STR {
+    if shape.kind == SH_STR || list_type(in lowerer, shape) {
         return true;
     }
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
         let tys = members(inout lowerer, shape, 0);
         for i in 0..tys.len() {
-            if has_string(inout lowerer, t_at(in tys, i)) {
+            if needs_realloc(inout lowerer, t_at(in tys, i)) {
                 return true;
             }
         }
@@ -938,7 +1102,7 @@ fn has_string(inout lowerer: L, ty: u32) -> bool {
         for case_index in 0..lowerer.ctx.variant_count(shape) {
             let tys = members(inout lowerer, shape, case_index);
             for i in 0..tys.len() {
-                if has_string(inout lowerer, t_at(in tys, i)) {
+                if needs_realloc(inout lowerer, t_at(in tys, i)) {
                     return true;
                 }
             }
@@ -963,7 +1127,7 @@ fn new_block(
 
 fn put(inout code: Code, block: u32, slot: u64, value: u32) {
     code.get(block);
-    code.op(OP_I32_WRAP_I64);
+    code.addr();
     code.get(value);
     code.mem(OP_I64_STORE, 3, wrapping_mul(8, slot));
 }
@@ -1021,9 +1185,12 @@ fn lift(
         }
         return value;
     }
-    if shape.kind == SH_STR {
+    if shape.kind == SH_STR || list_type(in lowerer, shape) {
         let ptr = next_flat(in flat, inout cursor);
         let len = next_flat(in flat, inout cursor);
+        if shape.kind != SH_STR {
+            return lift_list(inout lowerer, inout code, inout locals, nparams, shape.ty, ptr, len);
+        }
         return lift_string(inout lowerer, inout code, inout locals, nparams, ptr, len);
     }
     if shape.kind == SH_TUPLE {
@@ -1147,19 +1314,145 @@ fn lift_string(
     code.op(OP_I64_ADD);
     code.call(lowerer.alloc);
     code.tee(block);
-    code.op(OP_I32_WRAP_I64);
+    code.addr();
     code.get(len);
     code.mem(OP_I64_STORE, ALIGN_I64, 0);
     code.get(block);
-    code.op(OP_I32_WRAP_I64);
-    code.i32_const(STR_HEADER_BYTES);
-    code.op(OP_I32_ADD);
+    code.addr();
+    code.addr_const(wrapping_u64(STR_HEADER_BYTES));
+    code.op(
+        if code.is_wide() {
+            OP_I64_ADD
+        } else {
+            OP_I32_ADD
+        }
+    );
     code.get(ptr);
     code.op(OP_I32_WRAP_I64);
     code.get(len);
     code.op(OP_I32_WRAP_I64);
-    code.memory_copy();
+    code.memory_copy_between(
+        HEAP_MEMORY,
+        if code.is_wide() {
+            ABI_MEMORY
+        } else {
+            HEAP_MEMORY
+        }
+    );
     block
+}
+
+// The canonical list is packed by the element's ABI layout. Only u8 has
+// that same packed representation in a Vesper sequence. Decode all other
+// elements as in-memory parameters, including nested lists and variants.
+fn lift_list(
+    inout lowerer: L,
+    inout code: Code,
+    inout locals: ChunkSeq[ValTy],
+    nparams: u64,
+    ty: u32,
+    ptr: u32,
+    len: u32
+) -> u32 eff [Fail[WErr]] {
+    let elem = lowerer.ctx.types.arg(ty, 0);
+    let stride = lowerer.stride(ty);
+    let view = lowerer.ctx.types.name(ty) == lowerer.ctx.syms.slice;
+    code.get(len);
+    code.i64_const(LOW32);
+    code.op(OP_I64_AND);
+    code.set(len);
+    check_sequence_capacity(inout code, len, stride);
+    let data = temp(inout locals, nparams);
+    let buffer = temp(inout locals, nparams);
+    if stride == 1 && view && !code.is_wide() {
+        // The caller's bytes live through the entire call.
+        code.get(ptr);
+        code.i64_const(LOW32);
+        code.op(OP_I64_AND);
+        code.set(data);
+    } else {
+        code.get(len);
+        code.u64_const(stride);
+        code.op(OP_I64_MUL);
+        code.i64_const(SLOT_BYTES);
+        code.op(OP_I64_ADD);
+        code.call(lowerer.alloc);
+        code.tee(buffer);
+        code.addr();
+        code.get(len);
+        code.get(len);
+        // Owned buffers store a pair of u32 values even on a wide heap.
+        code.i64_const(VIEW_LEN_SHIFT);
+        code.op(OP_I64_SHL);
+        code.op(OP_I64_OR);
+        code.store(0);
+        code.get(buffer);
+        code.i64_const(SLOT_BYTES);
+        code.op(OP_I64_ADD);
+        code.set(data);
+        if stride == 1 {
+            code.get(data);
+            code.addr();
+            code.get(ptr);
+            code.op(OP_I32_WRAP_I64);
+            code.get(len);
+            code.op(OP_I32_WRAP_I64);
+            code.memory_copy_between(
+                HEAP_MEMORY,
+                if code.is_wide() {
+                    ABI_MEMORY
+                } else {
+                    HEAP_MEMORY
+                }
+            );
+        } else {
+            let (size, _) = size_align(inout lowerer, elem);
+            let src = wrapping_u32(add(nparams, locals.len()));
+            locals.push(vt(VT_I32));
+            let index = temp(inout locals, nparams);
+            code.get(ptr);
+            code.op(OP_I32_WRAP_I64);
+            code.set(src);
+            code.i64_const(0);
+            code.set(index);
+            code.open(OP_BLOCK);
+            code.open(OP_LOOP);
+            code.get(index);
+            code.get(len);
+            code.op(OP_I64_GE_U);
+            code.br_if(1);
+            let item = lift_spilled(inout lowerer, inout code, inout locals, nparams, elem, src, 0);
+            code.get(data);
+            code.get(index);
+            code.u64_const(stride);
+            code.op(OP_I64_MUL);
+            code.op(OP_I64_ADD);
+            code.addr();
+            code.get(item);
+            code.store(0);
+            code.get(src);
+            code.i32_const(wrapping_i64(size));
+            code.op(OP_I32_ADD);
+            code.set(src);
+            code.get(index);
+            code.i64_const(1);
+            code.op(OP_I64_ADD);
+            code.set(index);
+            code.br(0);
+            code.op(OP_END);
+            code.op(OP_END);
+        }
+    }
+    if view {
+        code.get(data);
+        code.get(len);
+        code.i64_const(code.view_shift());
+        code.op(OP_I64_SHL);
+        code.op(OP_I64_OR);
+        code.set(data);
+        return data;
+    }
+    buffer
 }
 
 // `spilled_load`: the load (opcode, log2 alignment) that widens the
@@ -1186,7 +1479,7 @@ fn spilled_load(scalar: u8) -> (u8, u64) {
 // `load_word`: local `to` gets the word `op` loads from `base + offset`.
 fn load_word(inout code: Code, base: u32, op: u8, align: u64, offset: u64, to: u32) {
     code.get(base);
-    code.mem(op, align, offset);
+    code.cabi_mem(op, align, offset);
     code.set(to);
 }
 
@@ -1210,12 +1503,15 @@ fn lift_spilled(
         load_word(inout code, base, op, align, offset, value);
         return value;
     }
-    if shape.kind == SH_STR {
+    if shape.kind == SH_STR || list_type(in lowerer, shape) {
         let ptr = temp(inout locals, nparams);
         load_word(inout code, base, OP_I64_LOAD32_U, ALIGN_WORD, offset, ptr);
         let len = temp(inout locals, nparams);
         let len_offset = wrapping_add(offset, CABI_POINTER_BYTES);
         load_word(inout code, base, OP_I64_LOAD32_U, ALIGN_WORD, len_offset, len);
+        if shape.kind != SH_STR {
+            return lift_list(inout lowerer, inout code, inout locals, nparams, shape.ty, ptr, len);
+        }
         return lift_string(inout lowerer, inout code, inout locals, nparams, ptr, len);
     }
     if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
@@ -1338,12 +1634,7 @@ fn export_realloc(inout lowerer: L) {
         code.op(OP_I64_AND);
         code.op(OP_I64_ADD);
         code.global_set(lowerer.host.abi_top);
-        code.global_get(lowerer.host.abi_top);
-        code.u64_const(lowerer.host.abi_end);
-        code.op(OP_I64_GT_U);
-        code.open(OP_IF);
-        code.op(OP_UNREACHABLE);
-        code.op(OP_END);
+        self::host::ensure_window(inout code, in lowerer.host);
     } else {
         code.get(REALLOC_NEW_SIZE);
         code.op(OP_I64_EXTEND_I32_U);
@@ -1536,12 +1827,10 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     if !unit {
         flat = flat_count(inout lowerer, result);
     }
-    // A wide heap's entry passes scalars only: values in memory would
-    // cross the canonical ABI through memory 1, which only host calls
-    // mirror (`host::abi_call`).
     let wide = lowerer.heap_wide();
-    if wide && (spilled || scalars.len() != sig.pn || !(flat == 0 || shape.kind == SH_SCALAR)) {
-        Fail::raise(werr(K_ENTRY, 0, E_WIDE_ENTRY));
+    let window = wide && (spilled || scalars.len() != sig.pn || shape.kind != SH_SCALAR);
+    if window && !abi_wide(in lowerer.host) {
+        abi_window(inout lowerer.host, inout lowerer.builder, wide);
     }
     let mut core_result = ChunkSeq::new[u8]();
     if flat == 0 {} else if shape.kind == SH_SCALAR {
@@ -1583,6 +1872,9 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     let stdout = lowerer.ctx.syms.stdout;
     let stdout_slot = lowerer.host.stdout_slot;
     host_frame(inout lowerer, inout code, inout locals, nparams, stdout, stdout_slot);
+    let stdin = lowerer.ctx.syms.stdin;
+    let stdin_slot = lowerer.host.stdin_slot;
+    host_frame(inout lowerer, inout code, inout locals, nparams, stdin, stdin_slot);
     let clock = lowerer.ctx.syms.clock;
     let clock_slot = lowerer.host.clock_slot;
     host_frame(inout lowerer, inout code, inout locals, nparams, clock, clock_slot);
@@ -1594,6 +1886,11 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     } else {
         lift_flat_args(inout lowerer, inout code, inout locals, nparams, sig, in core_params)
     };
+    if window {
+        // Every argument has been lifted into the heap. A host call may
+        // now reuse the window, even for a borrowed byte slice.
+        abi_reset_code(inout code, in lowerer.host);
+    }
     for i in 0..args.len() {
         match args.try_get(i) {
             Option::Some(arg) => code.get(arg),
@@ -1620,15 +1917,18 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         }
     } else {
         let (size, _) = size_align(inout lowerer, result);
+        if window {
+            abi_reset_code(inout code, in lowerer.host);
+        }
         code.i64_const(wrapping_i64(size));
-        code.call(lowerer.alloc);
+        result_alloc(in lowerer, inout code, inout locals, nparams);
         code.op(OP_I32_WRAP_I64);
         code.set(area);
         store(inout lowerer, inout code, inout locals, nparams, area, 0, ret_val, result);
         code.get(area);
         if flat == 1 {
             let (op, align, _) = single_leaf(inout lowerer, result);
-            code.mem(op, align, 0);
+            code.cabi_mem(op, align, 0);
         }
     }
     code.op(OP_END);
@@ -1638,6 +1938,25 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         lowerer.builder.export_func(in "run".as_bytes(), wrapper);
     } else {
         lowerer.builder.export_func(in "vesper:program/entry@0.1.0#main".as_bytes(), wrapper);
+        // Pure, single-threaded entries have no persistent heap roots.
+        // The cell stack ends at the initial heap base. Rewind only after
+        // the host has lifted the result, including every nested payload.
+        let pure = lowerer.ctx.facts.threads == 0 && lowerer.plan.host.len() == 0;
+        if window || (wit.lists && pure) {
+            let empty = ChunkSeq::new[ValTy]();
+            let post = lowerer.builder.declare(in vts(in core_result), in empty);
+            let mut cleanup = code_new();
+            if window {
+                abi_reset_code(inout cleanup, in lowerer.host);
+            }
+            if pure {
+                cleanup.global_get(lowerer.cell_limit_global());
+                cleanup.global_set(lowerer.heap);
+            }
+            cleanup.op(OP_END);
+            lowerer.builder.define(post, in body_each(in empty, in cleanup));
+            lowerer.builder.export_func(in POST_ENTRY.as_bytes(), post);
+        }
     }
     let mut src = ChunkSeq::new[u8]();
     text(inout src, in "package vesper:program@0.1.0;\n\n".as_bytes());
@@ -1654,16 +1973,16 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         text(inout src, in ";\n}\n".as_bytes());
         return src;
     }
-    let mut has_str = false;
+    let mut dynamic_params = false;
     for i in 0..sig.pn {
         let param = lowerer.ctx.facts.param(add(sig.p0, i));
-        if has_string(inout lowerer, param.ty) {
-            has_str = true;
+        if needs_realloc(inout lowerer, param.ty) {
+            dynamic_params = true;
         }
     }
     // The host stores a spilled parameter record, and the WASI imports
     // return lists, through `cabi_realloc` too.
-    if spilled || has_str || active(in lowerer.host) {
+    if spilled || dynamic_params || active(in lowerer.host) {
         export_realloc(inout lowerer);
     }
     let mut run = ChunkSeq::new[u8]();
@@ -1695,12 +2014,28 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         let counts = ChunkSeq::new[u32]();
         let types = ChunkSeq::new[ValTy]();
         lowerer.builder.define(run_fn, in function_bytes(in counts, in types, in run_code));
-        lowerer.builder.export_func(in "wasi:cli/run@0.2.0#run".as_bytes(), run_fn);
-        text(inout run, in "  export wasi:cli/run@0.2.0;\n".as_bytes());
+        let interface = if lowerer.ctx.facts.wasip3 {
+            "wasi:cli/run@0.3.0"
+        } else {
+            "wasi:cli/run@0.2.0"
+        };
+        let mut export_name = ChunkSeq::new[u8]();
+        export_name.extend(in interface.as_bytes());
+        export_name.extend(in "#run".as_bytes());
+        lowerer.builder.export_func(in export_name.as_slice(), run_fn);
+        text(inout run, in "  export ".as_bytes());
+        text(inout run, in interface.as_bytes());
+        text(inout run, in ";\n".as_bytes());
     }
     text(inout src, in "interface entry {\n".as_bytes());
     text(inout src, in wit.defs.as_slice());
-    text(inout src, in "  main: func(".as_bytes());
+    // The component model forbids blocking a sync-typed caller in
+    // waitable-set.wait, even when the core implementation is synchronous.
+    if lowerer.host.p3.set_wait != NONE32 {
+        text(inout src, in "  main: async func(".as_bytes());
+    } else {
+        text(inout src, in "  main: func(".as_bytes());
+    }
     text(inout src, in params.as_slice());
     src.push(41);
     if !unit {
@@ -1708,26 +2043,42 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         text(inout src, in wit_result.as_slice());
     }
     text(inout src, in ";\n}\n\nworld program {\n".as_bytes());
-    if lowerer.host.stdout_slot != NONE32 && !lowerer.host.fs {
-        text(inout src, in "  import ".as_bytes());
-        text(inout src, in STDOUT_INTERFACE.as_bytes());
-        text(inout src, in ";\n".as_bytes());
-    }
-    if lowerer.host.i_clock != NONE32 {
-        text(inout src, in "  import ".as_bytes());
-        text(inout src, in CLOCK_INTERFACE.as_bytes());
-        text(inout src, in ";\n".as_bytes());
+    if lowerer.ctx.facts.wasip3 {
+        self::preview3::world(in lowerer.host, inout src);
+    } else {
+        if lowerer.host.i_poll != NONE32 {
+            text(inout src, in "  import ".as_bytes());
+            text(inout src, in POLL_INTERFACE.as_bytes());
+            text(inout src, in ";\n".as_bytes());
+        }
+        if lowerer.host.stdout_slot != NONE32 && !lowerer.host.fs {
+            text(inout src, in "  import ".as_bytes());
+            text(inout src, in STDOUT_INTERFACE.as_bytes());
+            text(inout src, in ";\n".as_bytes());
+        }
+        if lowerer.host.i_stdin != NONE32 {
+            text(inout src, in "  import ".as_bytes());
+            text(inout src, in STDIN_INTERFACE.as_bytes());
+            text(inout src, in ";\n".as_bytes());
+        }
+        if lowerer.host.i_clock != NONE32 || lowerer.host.i_poll != NONE32 {
+            text(inout src, in "  import ".as_bytes());
+            text(inout src, in CLOCK_INTERFACE.as_bytes());
+            text(inout src, in ";\n".as_bytes());
+        }
     }
     if lowerer.host.trace_slot != NONE32 {
         text(inout src, in "  import ".as_bytes());
         text(inout src, in TRACE_INTERFACE.as_bytes());
         text(inout src, in ";\n".as_bytes());
     }
-    text(inout src, in wit_imports(in lowerer.host).as_bytes());
     if lowerer.host.i_receipt != NONE32 {
         text(inout src, in "  import ".as_bytes());
         text(inout src, in RECEIPT_INTERFACE.as_bytes());
         text(inout src, in ";\n".as_bytes());
+    }
+    if !lowerer.ctx.facts.wasip3 {
+        text(inout src, in wit_imports(in lowerer.host).as_bytes());
     }
     text(inout src, in run.as_slice());
     text(inout src, in "  export entry;\n}\n".as_bytes());

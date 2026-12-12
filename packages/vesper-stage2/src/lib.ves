@@ -154,6 +154,7 @@ const DEFAULT_HEAP_PAGES: u64 = 65535;
 // that imports its shared memory and is run by crates/vesper-stage2-runner,
 // so it is never wrapped as a component.
 const THREADS_ENV: Str = "VESPER_STAGE2_THREADS";
+const PREVIEW3_ENV: Str = "VESPER_STAGE2_WASIP3";
 // The exit code of a `THREADS_ENV` that is not a decimal count.
 const BAD_THREADS: u64 = 13;
 const DECIMAL_BASE: u64 = 10;
@@ -1983,7 +1984,8 @@ pub fn stage2_compile_dir(
         in "",
         DEFAULT_HEAP_PAGES,
         false,
-        0
+        0,
+        false
     )
 }
 
@@ -2068,6 +2070,23 @@ enum LowerTarget: _ {
     Native = 1,
 }
 
+// The standalone compiler writes sidecars. The CLI builds entirely in
+// memory and reports the same failure without touching the output path.
+fn build_failure(
+    in path: Str,
+    inout buffer: ChunkSeq[u8],
+    in stage: Str,
+    in detail: Slice[u8]
+) eff [Ffi[StdFs]] {
+    if path.len() != 0 {
+        write_err_header(in path, in stage, in detail);
+        return;
+    }
+    buffer.extend(in stage.as_bytes());
+    buffer.extend(in ": ".as_bytes());
+    buffer.extend(in detail);
+}
+
 fn stage2_lower_entry_impl(
     in root_dir: Str,
     in out_wasm: Str,
@@ -2101,7 +2120,7 @@ fn stage2_lower_entry_impl(
             let mut d = ChunkSeq::new[u8]();
             d.extend(in "load_package_graph_bytes returned None for root_dir=".as_bytes());
             d.extend(in root_dir.as_bytes());
-            write_err_header(in out_wasm, in "load_package_graph", in d.as_slice());
+            build_failure(in out_wasm, inout stage_log, in "load_package_graph", in d.as_slice());
             fault = (1, 1);
             return Option::None;
         },
@@ -2138,7 +2157,7 @@ fn stage2_lower_entry_impl(
     if assembly_parse_errors(in a) != 0 {
         let mut detail = ChunkSeq::new[u8]();
         append_parse_diagnostics(in a, inout detail);
-        write_err_header(in out_wasm, in "assembly", in detail.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "assembly", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
     }
@@ -2151,7 +2170,7 @@ fn stage2_lower_entry_impl(
                 Option::Some(problem) => write_policy_diagnostic(problem, inout detail),
                 Option::None => detail.extend(in INVALID_SUGAR_POLICY.as_bytes()),
             }
-            write_err_header(in out_wasm, in "assembly", in detail.as_slice());
+            build_failure(in out_wasm, inout stage_log, in "assembly", in detail.as_slice());
             fault = (FRONTEND_FAILED, detail.len());
             return Option::None;
         },
@@ -2159,7 +2178,7 @@ fn stage2_lower_entry_impl(
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     let mut detail = ChunkSeq::new[u8]();
     if !prepare_modules(inout mods, prelude, inout detail) {
-        write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
     }
@@ -2176,7 +2195,7 @@ fn stage2_lower_entry_impl(
     ) {
         Option::Some(front) => front,
         Option::None => {
-            write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+            build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());
             fault = (FRONTEND_FAILED, detail.len());
             return Option::None;
         },
@@ -2185,7 +2204,7 @@ fn stage2_lower_entry_impl(
         && (native || !stream_objects_supported(in objects, in names_seed, in types_seed))
     {
         let message = "boxed trait objects require a backend with vtable support";
-        write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
+        build_failure(in out_wasm, inout stage_log, in "typecheck", in message.as_bytes());
         fault = (FRONTEND_FAILED, message.len());
         return Option::None;
     }
@@ -2197,26 +2216,36 @@ fn stage2_lower_entry_impl(
             } else {
                 BYTE_STRING_CHECK
             };
-            write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
+            build_failure(in out_wasm, inout stage_log, in "typecheck", in message.as_bytes());
             fault = (FRONTEND_FAILED, message.len());
             return Option::None;
         }
     }
     if contains_pattern_rests(in ir_ast0, in names_seed) {
-        write_err_header(in out_wasm, in "typecheck", in PATTERN_REST_CHECK.as_bytes());
+        build_failure(
+            in out_wasm,
+            inout stage_log,
+            in "typecheck",
+            in PATTERN_REST_CHECK.as_bytes()
+        );
         fault = (FRONTEND_FAILED, PATTERN_REST_CHECK.len());
         return Option::None;
     }
     let mut names0_in = names_seed;
     let mut types0_in = types_seed;
     if !resolve_rows(inout sugar0, inout a, inout names0_in, inout types0_in) {
-        write_err_header(in out_wasm, in "assembly", in INVALID_SUGAR_POLICY.as_bytes());
+        build_failure(
+            in out_wasm,
+            inout stage_log,
+            in "assembly",
+            in INVALID_SUGAR_POLICY.as_bytes()
+        );
         fault = (FRONTEND_FAILED, INVALID_SUGAR_POLICY.len());
         return Option::None;
     }
     let meta = assembly_metadata(sink a);
     if meta.diagnostics.len() > 0 {
-        write_err_header(in out_wasm, in "assembly", in meta.diagnostics.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "assembly", in meta.diagnostics.as_slice());
         fault = (FRONTEND_FAILED, meta.diagnostics.len());
         return Option::None;
     }
@@ -2267,7 +2296,7 @@ fn stage2_lower_entry_impl(
         inout region_errors
     );
     if region_errors.len() != 0 {
-        write_err_header(in out_wasm, in "typecheck", in region_errors.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "typecheck", in region_errors.as_slice());
         fault = (FRONTEND_FAILED, region_errors.len());
         return Option::None;
     }
@@ -2275,7 +2304,7 @@ fn stage2_lower_entry_impl(
         Option::Some(problem) => {
             let mut detail = ChunkSeq::new[u8]();
             write_policy_diagnostic(problem, inout detail);
-            write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+            build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());
             fault = (FRONTEND_FAILED, detail.len());
             return Option::None;
         },
@@ -2306,14 +2335,14 @@ fn stage2_lower_entry_impl(
     if linear_fault.code != LinearCode::None {
         let mut detail = ChunkSeq::new[u8]();
         write_linear_fault(in c.names, linear_fault, inout detail);
-        write_err_header(in out_wasm, in "linearity", in detail.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "linearity", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
     }
     entry = c.names.intern(in entry_name.as_bytes());
     if objects.vtabs.len() != 0 && !lower_wasm_streams(inout ir_ast, inout c, in objects) {
         let message = "cannot lower an erased stream without its checked polling implementation";
-        write_err_header(in out_wasm, in "lower_all", in message.as_bytes());
+        build_failure(in out_wasm, inout stage_log, in "lower_all", in message.as_bytes());
         fault = (FRONTEND_FAILED, message.len());
         return Option::None;
     }
@@ -2328,7 +2357,7 @@ fn stage2_lower_entry_impl(
     let mut detail = ChunkSeq::new[u8]();
     check_region_rewinds(inout low, inout detail);
     if detail.len() != 0 {
-        write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
     }
@@ -2352,7 +2381,131 @@ fn stage2_compile_dir_impl(
     in sandbox_wit_path: Str,
     heap_pages: u64,
     heap_profile: bool,
-    threads: u64
+    threads: u64,
+    wasip3: bool
+) -> (u64, u64) eff [Ffi[StdFs]] {
+    let mut log = ChunkSeq::new[u8]();
+    let ceiling = ChunkSeq::new[u8]();
+    compile_package(
+        in root_dir,
+        in out_wasm,
+        in entry_name,
+        want_syms,
+        want_core,
+        in sandbox_wit_path,
+        heap_pages,
+        heap_profile,
+        threads,
+        wasip3,
+        false,
+        in ceiling,
+        inout log
+    )
+}
+
+/// The CLI receives a complete component or a diagnostic in `output`.
+pub fn wasm_package(
+    in root: Str,
+    in entry: Str,
+    wasip3: bool,
+    restricted: bool,
+    in ceiling: ChunkSeq[u8],
+    inout output: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let (status, _) = compile_package(
+        in root,
+        in "",
+        in entry,
+        false,
+        false,
+        in "",
+        DEFAULT_HEAP_PAGES,
+        false,
+        0,
+        wasip3,
+        restricted,
+        in ceiling,
+        inout output
+    );
+    status == 0
+}
+
+// Check the resolved entry row. Library imports use Ffi$Library internally
+// and Ffi[Library] in Loom.toml. A bare Ffi grant covers all libraries.
+pub const GRANT_END: u8 = 0;
+
+fn granted(in ceiling: ChunkSeq[u8], in required: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..ceiling.len() {
+        if ceiling.try_get(i) == Option::Some(GRANT_END) {
+            if wrapping_sub(i, start) == required.len() {
+                let mut same = true;
+                for j in 0..required.len() {
+                    if ceiling.try_get(add(start, j)) != required.try_get(j) {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    return true;
+                }
+            }
+            start = inc(i);
+        }
+    }
+    false
+}
+
+fn check_wasm_ceiling(
+    in facts: Facts,
+    in names: Names,
+    in ceiling: ChunkSeq[u8],
+    inout diagnostic: ChunkSeq[u8]
+) -> bool {
+    let reference = facts.fn_sig_of(facts.entry);
+    if reference == 0 {
+        return true;
+    }
+    let sig = facts.sig(wrapping_sub(reference, 1));
+    for i in 0..sig.eff_count {
+        let name = facts.eff(add(sig.eff_start, i)).name;
+        let prefix = "Ffi$";
+        let ffi = names.has_prefix(name, in prefix.as_bytes());
+        let mut required = ChunkSeq::new[u8]();
+        if ffi {
+            required.extend(in "Ffi[".as_bytes());
+            for k in prefix.len()..names.size(name) {
+                required.push(names.byte(name, k));
+            }
+            required.extend(in "]".as_bytes());
+        } else {
+            names.write(name, inout required);
+        }
+        if !granted(in ceiling, in required.as_slice())
+            && !(ffi && granted(in ceiling, in "Ffi".as_bytes()))
+        {
+            diagnostic.extend(in "capability_ceiling: entry requires ".as_bytes());
+            diagnostic.extend(in required.as_slice());
+            return false;
+        }
+    }
+    true
+}
+
+fn compile_package(
+    in root_dir: Str,
+    in out_wasm: Str,
+    in entry_name: Str,
+    want_syms: bool,
+    want_core: bool,
+    in sandbox_wit_path: Str,
+    heap_pages: u64,
+    heap_profile: bool,
+    threads: u64,
+    wasip3: bool,
+    restricted: bool,
+    in ceiling: ChunkSeq[u8],
+    inout stage_log: ChunkSeq[u8]
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     // A threaded module imports its memory, which no component wraps.
     let want_core = want_core || threads != 0;
@@ -2364,7 +2517,6 @@ fn stage2_compile_dir_impl(
         );
         return (6, 0);
     }
-    let mut stage_log = ChunkSeq::new[u8]();
     stage_log.reserve(4096);
     let mut front_perm_buf = ChunkSeq::new[u8]();
     let mut entry_sym: u32 = 0;
@@ -2388,6 +2540,8 @@ fn stage2_compile_dir_impl(
         Option::None => return fault,
     };
     let mut facts = empty_facts(entry_sym, heap_pages, 65536, 50000000);
+    facts.wasip3 = wasip3;
+    facts.stack_switching = facts.stack_switching || wasip3;
     facts.builtin_region = builtin_region(in low.ast, in low.ctx.names, low.ctx.world.k.region);
     facts.heap_profile = heap_profile;
     facts.threads = threads;
@@ -2436,6 +2590,9 @@ fn stage2_compile_dir_impl(
             },
             Option::None => {},
         }
+    }
+    if restricted && !check_wasm_ceiling(in facts, in low.ctx.names, in ceiling, inout stage_log) {
+        return (FRONTEND_FAILED, stage_log.len());
     }
     for ei in 0..low.ast.effs.len() {
         match low.ast.effs.try_get(ei) {
@@ -2578,7 +2735,7 @@ fn stage2_compile_dir_impl(
     if !ok {
         let mut diag_out = ChunkSeq::new[u8]();
         format_werr(in err_w, in dbg_names, 0, inout diag_out);
-        write_err_header(in out_wasm, in "wasm_backend", in diag_out.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "wasm_backend", in diag_out.as_slice());
         return (3, err_w.site);
     }
     if want_syms {
@@ -2603,7 +2760,7 @@ fn stage2_compile_dir_impl(
         let mut d = ChunkSeq::new[u8]();
         d.extend(in "wit parse error code ".as_bytes());
         push_dec(inout d, parsed_wit.err);
-        write_err_header(in out_wasm, in "wit_parse", in d.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "wit_parse", in d.as_slice());
         return (5, parsed_wit.err);
     }
     let mut component = ChunkSeq::new[u8]();
@@ -2612,8 +2769,13 @@ fn stage2_compile_dir_impl(
         let mut d = ChunkSeq::new[u8]();
         d.extend(in "wit_component encode declined code ".as_bytes());
         push_dec(inout d, enc_err);
-        write_err_header(in out_wasm, in "wit_component", in d.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "wit_component", in d.as_slice());
         return (6, enc_err);
+    }
+    if out_wasm.len() == 0 {
+        let size = component.len();
+        stage_log = component;
+        return (0, size);
     }
     write_wasm(in out_wasm, in component.as_slice())
 }
@@ -2708,6 +2870,10 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(v) => v.as_bytes().len() > 0,
         Option::None => false,
     };
+    let wasip3 = match var(in PREVIEW3_ENV) {
+        Option::Some(v) => v.as_bytes().len() > 0,
+        Option::None => false,
+    };
     let heap_pages = match var(in "VESPER_STAGE2_HEAP_PAGES") {
         Option::Some(v) => heap_pages_of(in v.as_bytes()),
         Option::None => DEFAULT_HEAP_PAGES,
@@ -2737,7 +2903,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     in sandbox_wit_path.as_str(),
                     heap_pages,
                     heap_profile,
-                    threads
+                    threads,
+                    wasip3
                 ),
             Option::None =>
                 stage2_compile_dir_impl(
@@ -2749,7 +2916,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     in sandbox_wit_path.as_str(),
                     heap_pages,
                     heap_profile,
-                    threads
+                    threads,
+                    wasip3
                 ),
         }
     } else {
@@ -2762,7 +2930,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             in sandbox_wit_path.as_str(),
             heap_pages,
             heap_profile,
-            threads
+            threads,
+            wasip3
         )
     };
     if code == 0 {

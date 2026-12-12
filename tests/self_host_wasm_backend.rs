@@ -119,7 +119,7 @@ fn string_literals(src: &str) -> Vec<String> {
     out
 }
 
-pub fn configs() -> [WasmOptions; 4] {
+pub fn configs() -> [WasmOptions; WASM_CONFIG_COUNT] {
     let mk = |optimize, effects| WasmOptions {
         optimize,
         effects,
@@ -137,12 +137,14 @@ pub fn configs() -> [WasmOptions; 4] {
 /// integer conversion operations the port lowers (#1506), of `u128`,
 /// which the port lowers as a 16-byte block (#1508), of byte string
 /// literals (`b"..."`), which the port lowers (#4267), and of an entry whose
-/// parameters spill to memory, which the port takes as one record (#590).
+/// parameters spill to memory, which the port takes as one record. WasmFX
+/// can also keep a captured continuation alive for its clause (#590).
 fn operation_refusal(e: &WasmError) -> bool {
     matches!(
         e,
         WasmError::Unsupported {
             construct: wasm_backend::Unsupported::Operation
+                | wasm_backend::Unsupported::FirstClassContinuation
                 | wasm_backend::Unsupported::IntegerWidth,
             ..
         }
@@ -168,7 +170,8 @@ fn spilled_entry_refusal(e: &WasmError) -> bool {
 
 /// The newly shared sequence operations use the same buffer layout, but
 /// the Rust emitter checks capacity before narrowing and emits its own
-/// growth helper. Compare execution for those modules callable by this
+/// growth helper. Loop back edges can now also reclaim the scratch heap.
+/// Compare execution for those modules callable by this
 /// harness. The rest of the corpus retains byte comparison.
 fn sequence_runtime_case(a: &WasmArtifact, program: &Program) -> bool {
     a.params.is_empty()
@@ -179,15 +182,16 @@ fn sequence_runtime_case(a: &WasmArtifact, program: &Program) -> bool {
                 block.instructions.iter().any(|inst| {
                     matches!(
                         inst.op,
-                        Op::Seq {
-                            op: SeqOp::New
-                                | SeqOp::WithCapacity
-                                | SeqOp::Len
-                                | SeqOp::Push
-                                | SeqOp::Reserve
-                                | SeqOp::TryGet,
-                            ..
-                        }
+                        Op::Loop
+                            | Op::Seq {
+                                op: SeqOp::New
+                                    | SeqOp::WithCapacity
+                                    | SeqOp::Len
+                                    | SeqOp::Push
+                                    | SeqOp::Reserve
+                                    | SeqOp::TryGet,
+                                ..
+                            }
                     )
                 })
             })
@@ -480,7 +484,14 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
                     t.loops += 1;
                     if execute && k == 0 && c.world.functions["main"].params.is_empty() {
                         let component = wrap(core.clone(), wit, o.world);
-                        let ours = run_main(&component, false);
+                        let stack_switching = matches!(
+                            e,
+                            WasmError::Unsupported {
+                                construct: wasm_backend::Unsupported::FirstClassContinuation,
+                                ..
+                            }
+                        );
+                        let ours = run_main(&component, stack_switching);
                         let theirs = evaluate(&c.world);
                         if !same_run(&ours, &theirs) {
                             t.diffs
@@ -964,9 +975,8 @@ fn hook_artifact_matches_rust() {
     assert!(answered > 100, "the hook answered only {answered}");
 }
 
-/// Loop programs, which Rust refuses: the port's module (structured control
-/// flow over the cyclic block graph) runs under Wasmtime like the evaluator,
-/// under every option set.
+/// Exercise the loop back edges under every option set. The Vesper backend
+/// emits additional code to evacuate live aggregates and reclaim scratch.
 const LOOP_PROGRAMS: &[&str] = &[
     // `loop` with a counter and `break`.
     "fn main() -> i64 { let mut i: i64 = 0; let mut s: i64 = 0; \
@@ -1203,6 +1213,85 @@ fn serialized_region_facts_preserve_builtin_and_user_effects() {
     ]);
 }
 
+const ALIASED_RESUME: &str = r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => { let j = k; j(7) },
+    }
+}"#;
+
+#[test]
+fn wasmfx_captured_continuations_match_the_evaluator() {
+    let port = package().entry("wasm_backend_compile", false);
+    for source in [
+        ALIASED_RESUME,
+        r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => { let resume = k; let again = resume; again(41) },
+    }
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+fn apply(sink f: linear fn(sink i64) -> i64) -> i64 { f(41) }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => apply(sink k),
+    }
+}"#,
+        r#"linear effect Counter { fn next() -> i64; }
+fn main() -> i64 {
+    handle Counter state s = 0 in {
+        wrapping_add(Counter::next(), Counter::next())
+    } with {
+        return (x, s) => wrapping_add(x, s),
+        next(s, k) => { let f = || k(s, wrapping_add(s, 1)); f() },
+    }
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+           fn main() -> i64 {
+               handle Ask in { let x = Ask::ask(); wrapping_add(x, Ask::ask()) } with {
+                   return x => wrapping_add(x, 1),
+                   ask(k) => { let resume = || k(41); resume() },
+               }
+           }"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+           linear effect Other { fn other() -> i64; }
+           fn main() -> i64 {
+               handle Ask in { Ask::ask() } with {
+                   return x => wrapping_add(x, 1),
+                   ask(k) => handle Other in { k(40) } with {
+                       return x => wrapping_add(x, 1),
+                       other(j) => j(0),
+                   },
+               }
+           }"#,
+    ] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let expected = evaluate(&checked.world);
+        for options in configs() {
+            let program = backend_program(&checked.world, &options).expect("program");
+            let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
+            let result = outcome(&port.words(&input));
+            if matches!(options.effects, EffectLowering::Portable) {
+                assert!(matches!(result, Outcome::Error(..)), "{result:?}");
+                continue;
+            }
+            let Outcome::Module { core, wit, .. } = result else {
+                panic!("WasmFX refused {source}: {result:?}");
+            };
+            let component = wrap(core, &wit, options.world);
+            let got = run_main(&component, true);
+            assert!(same_run(&got, &expected), "{got} vs {expected}: {source}");
+        }
+    }
+}
+
 fn port_runs_like_evaluator(sources: &[&str]) {
     let port = package().entry("wasm_backend_compile", false);
     for &source in sources {
@@ -1304,7 +1393,36 @@ fn spilled_entry_args() -> Vec<Val> {
 
 #[test]
 fn spilled_entry_parameters_run_like_the_evaluator() {
-    let parsed = vesper::parser::parse(SPILLED_ENTRY_SOURCE);
+    check_entry_parameters(SPILLED_ENTRY_SOURCE, &spilled_entry_args(), true);
+}
+
+#[test]
+fn list_entry_parameters_run_like_the_evaluator() {
+    let source = r#"
+        fn main(in xs: Slice[i16], in ys: ChunkSeq[i64]) -> i64 {
+            match xs.try_get(1) {
+                Option::Some(x) => wrapping_add(widen_i64(x), ys.try_get(0).unwrap_or(0)),
+                Option::None => 0,
+            }
+        }
+        fn verify() -> i64 {
+            let mut xs = ChunkSeq::new[i16]();
+            xs.push(1);
+            xs.push(-8);
+            let mut ys = ChunkSeq::new[i64]();
+            ys.push(50);
+            main(in xs.as_slice(), in ys)
+        }
+    "#;
+    let args = [
+        Val::List(vec![Val::S16(1), Val::S16(-8)]),
+        Val::List(vec![Val::S64(50)]),
+    ];
+    check_entry_parameters(source, &args, false);
+}
+
+fn check_entry_parameters(source: &str, args: &[Val], spilled: bool) {
+    let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = vesper::check::check(&parsed.module);
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
@@ -1314,23 +1432,22 @@ fn spilled_entry_parameters_run_like_the_evaluator() {
         .expect("evaluator")
         .to_string();
     let port = package().entry("wasm_backend_compile", false);
-    let args = spilled_entry_args();
     for options in configs() {
-        // The Rust backend stops at 16 flat parameters; only the port
-        // lowers this entry.
-        assert!(
-            wasm_backend::compile(&checked.world, "main", &options)
-                .is_err_and(|e| spilled_entry_refusal(&e)),
-            "Rust did not refuse the spilled entry: {options:?}"
-        );
+        if spilled {
+            assert!(
+                wasm_backend::compile(&checked.world, "main", &options)
+                    .is_err_and(|e| spilled_entry_refusal(&e)),
+                "Rust did not refuse the spilled entry: {options:?}"
+            );
+        }
         let program = backend_program(&checked.world, &options).expect("program");
         let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
         let (core, wit) = match outcome(&port.words(&input)) {
             Outcome::Module { core, wit, .. } => (core, wit),
-            result => panic!("port refused a spilled entry ({options:?}): {result:?}"),
+            result => panic!("port refused an entry ({options:?}): {result:?}"),
         };
         let component = wrap(core, &wit, options.world);
-        let got = call_main(&component, false, &args);
+        let got = call_main(&component, false, args);
         assert!(
             same_run(&got, &expected),
             "{options:?}: wasm {got} vs evaluator {expected}\n{wit}"
@@ -1607,7 +1724,16 @@ fn main() -> bool {
         && total == 49149
 }
 "#;
-    assert_generator_backend_parity(source, "true");
+    // The owned widths loop moves the live frame and rewinds the heap.
+    // The borrowed cursor in collect_steps must stay in its original cell.
+    // Pin both core modules (in configs order) in addition to running them.
+    const RECLAIMING_CORES: [&str; WASM_CONFIG_COUNT] = [
+        "671c44bfb89f84e7f5452599b62d4923d09ba212c51c07ab938be4830fcb97d1",
+        "aee4ab633151cae99dd79ed08ad306164e241bd00041993b985b4e26bbbc359d",
+        "ab50a7c12b9b0d370a3b99151c84ae7d13444dc887ded5162c001c420b713163",
+        "5cff7e0569cecad3f5dcd6a153974183ed85ed99cb5ededd0ba4fbff7ce86df9",
+    ];
+    check_generator(source, "true", Some(&RECLAIMING_CORES));
 }
 
 #[test]
@@ -1663,20 +1789,33 @@ fn scoped_generator_rows_preserve_handler_identity() {
 }
 
 fn assert_generator_backend_parity(source: &str, expected: &str) {
+    check_generator(source, expected, None);
+}
+
+fn check_generator(source: &str, expected: &str, reviewed: Option<&[&str; WASM_CONFIG_COUNT]>) {
     let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = vesper::check::check(&parsed.module);
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     assert_eq!(evaluate(&checked.world), expected);
     let port = package().entry("wasm_backend_compile", true);
-    for options in configs() {
+    for (k, options) in configs().into_iter().enumerate() {
         let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
         let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
             .expect("Vesper Wasm");
-        assert!(
-            rust.core == vesper.core,
-            "core module differs for {options:?}"
-        );
+        assert_eq!(rust.wit, vesper.wit);
+        assert_eq!(rust.handlers, vesper.handlers);
+        if let Some(hashes) = reviewed {
+            let mut hash = blake3::Hasher::new();
+            hash_core(&mut hash, rust.functions, &rust.core);
+            hash_core(&mut hash, vesper.functions, &vesper.core);
+            assert_eq!(hash.finalize().to_hex().as_str(), hashes[k], "{options:?}");
+        } else {
+            assert!(
+                rust.core == vesper.core,
+                "core module differs for {options:?}"
+            );
+        }
         let rust_result = run_main(&rust.component, rust.stack_switching);
         let vesper_result = run_main(&vesper.component, vesper.stack_switching);
         assert!(same_run(&rust_result, expected), "Rust Wasm: {rust_result}");
@@ -1916,6 +2055,115 @@ fn oversized_sequence_capacity_traps_in_both_backends() {
 }
 
 #[test]
+fn loop_lifetimes_match_the_evaluator() {
+    port_runs_like_evaluator(&[
+        r#"copy struct Pair { first: i64, second: i64 }
+fn count(inout p: Pair) {
+    loop {
+        if p.first == 80 { break; }
+        p = Pair { first: wrapping_add(p.first, p.second), second: 1 };
+    }
+}
+fn main() -> i64 {
+    let mut p = Pair { first: 0, second: 1 };
+    count(inout p);
+    p.first
+}"#,
+        r#"linear effect Counter { fn next() -> i64; }
+copy struct Pair { first: i64, second: i64 }
+fn main() -> i64 {
+    handle Counter state s = Pair { first: 0, second: 1 } in {
+        loop {
+            if Counter::next() == 80 { break; }
+        }
+    } with {
+        return (x, s) => s.first,
+        next(s, k) => {
+            let n = wrapping_add(s.first, s.second);
+            k(n, Pair { first: n, second: 1 })
+        },
+    }
+}"#,
+        r#"fn main() -> i64 {
+    let mut live = ChunkSeq::new[i64]();
+    live.push(0);
+    let mut i = 0;
+    loop {
+        if i == 80 { break; }
+        if i < 64 { live.push(wrapping_add(i, 1)); }
+        let mut scratch = ChunkSeq::new[i64]();
+        scratch.push(i);
+        i = wrapping_add(scratch.try_get(0).unwrap_or(0), 1);
+    }
+    if live.try_get(64).unwrap_or(-1) == 64 { i } else { -1 }
+}"#,
+        r#"fn count(inout i: i64) {
+    loop {
+        if i == 21 { break; }
+        let mut xs = ChunkSeq::new[i64]();
+        xs.push(i);
+        i = wrapping_add(xs.try_get(0).unwrap_or(0), 1);
+    }
+}
+fn main() -> i64 {
+    let mut value = 0;
+    count(inout value);
+    value
+}"#,
+        r#"copy struct Pair { first: i64, second: i64 }
+fn main() -> i64 {
+    let mut p = Pair { first: 0, second: 1 };
+    for _i in 0..5 {
+        for _j in 0..5 {
+            let old = p;
+            p = Pair { first: wrapping_add(p.first, old.second), second: old.second };
+            if p.first % 2 == 0 { continue; }
+        }
+    }
+    p.first
+}"#,
+        r#"fn main() -> i64 {
+    let mut n = 0;
+    loop {
+        if n == 21 { break; }
+        let (xs, next) = (ChunkSeq::new[i64](), wrapping_add(n, 1));
+        n = wrapping_add(next, wrapping_i64(xs.len()));
+    }
+    n
+}"#,
+        r#"linear effect Counter { fn next() -> i64; }
+struct Pair { a: i64, b: i64 }
+fn main() -> i64 {
+    handle Counter state s = 0 in {
+        let mut p = Pair { a: 0, b: 1 };
+        loop {
+            if p.a == 21 { break; }
+            p = Pair { a: wrapping_add(p.a, Counter::next()), b: p.b };
+        }
+        p.a
+    } with {
+        return (x, s) => if x == s { s } else { -1 },
+        next(s, k) => k(1, wrapping_add(s, 1)),
+    }
+}"#,
+        // A live outer allocation and an alias must survive the inner loop.
+        r#"fn main() -> i64 {
+    let mut xs = ChunkSeq::new[i64]();
+    xs.push(12);
+    for i in 0..5 {
+        for j in 0..6 {
+            match xs.try_get_mut(0) {
+                Option::Some(item) => item = wrapping_add(item, 1),
+                Option::None => return -1,
+            }
+        }
+    }
+    xs.try_get(0).unwrap_or(-1)
+}"#,
+    ]);
+}
+
+#[test]
 fn loops_run_like_the_evaluator() {
     let f = package().entry("wasm_backend_compile", true);
     let mut ran = 0;
@@ -1935,15 +2183,12 @@ fn loops_run_like_the_evaluator() {
                 o => panic!("#{i} [{k}]: the port refused {src}: {o:?}"),
             };
             assert_eq!(wit, rust.wit, "#{i} [{k}]: WIT differs");
-            assert!(
-                core == rust.core,
-                "#{i} [{k}]: Wasm differs, first differing byte: {:?}",
-                core.iter()
-                    .zip(&rust.core)
-                    .position(|(port, seed)| port != seed)
-            );
             let component = wrap(core, &wit, o.world);
             let got = run_main(&component, false);
+            if component != rust.component {
+                let reference = run_main(&rust.component, false);
+                assert_eq!(got, reference, "#{i} [{k}]: loop execution differs\n{src}");
+            }
             assert!(
                 same_run(&got, &expected),
                 "#{i} [{k}]: wasm {got} vs evaluator {expected}\n{src}"
@@ -2095,16 +2340,7 @@ fn refusal_diagnostics_match_rust() {
                  }
              }",
         ),
-        (
-            "first class continuation",
-            "linear effect Ask { fn ask() -> i64; }
-             fn main() -> i64 {
-                 handle Ask in { Ask::ask() } with {
-                     return x => x,
-                     ask(k) => { let j = k; j(7) },
-                 }
-             }",
-        ),
+        ("first class continuation", ALIASED_RESUME),
     ];
     for (label, source) in cases {
         let parsed = vesper::parser::parse(source);
@@ -2126,7 +2362,14 @@ fn refusal_diagnostics_match_rust() {
             let program = backend_program(&checked.world, &options).expect("program");
             let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
             let vesper_text = refusal_entry.text(&input);
-            assert_eq!(vesper_text, rust_text, "{label}");
+            // Only the WasmFX backend can resume via an alias. Check its
+            // success here and the result against the evaluator above.
+            if source == ALIASED_RESUME && options.effects == EffectLowering::StackSwitching {
+                const MODULE_ACCEPTED: &str = "ok";
+                assert_eq!(vesper_text, MODULE_ACCEPTED, "{label}");
+            } else {
+                assert_eq!(vesper_text, rust_text, "{label}");
+            }
         }
     }
     let limit_parsed = vesper::parser::parse("fn main() -> i64 { 1 }");
@@ -2545,12 +2788,65 @@ const THREADED_RESERVATION_BYTES: u64 = 8 << 30;
 const WIDE_THREADED_PAGES: u32 = 65_537;
 
 /// Wide (memory64) heap and threads together: the shared heap is 64-bit, each
-/// instance has its own window, and every worker has a window slice of its own.
+/// instance has its own growable canonical memory.
 fn wide_threaded_options() -> WasmOptions {
     WasmOptions {
         max_memory_pages: WIDE_THREADED_PAGES,
         ..WasmOptions::default()
     }
+}
+
+#[test]
+fn wide_threaded_instances_grow_canonical_memory_independently() {
+    use wasmtime::{Config, Engine, ExternType, Linker, Module, SharedMemory, Store};
+    const WORKERS: u64 = 3;
+    const ALIGNMENT: u32 = 8;
+    const OVER_WORKER_LIMIT: u32 = (64 << 20) + ALIGNMENT;
+    const MAX_INITIAL_PAGES: u64 = 2;
+    let core = threaded_core_with(
+        "fn main(in bytes: Slice[u8]) -> u64 { bytes.len() }",
+        WORKERS,
+        &wide_threaded_options(),
+    );
+    let mut config = Config::new();
+    config
+        .wasm_threads(true)
+        .shared_memory(true)
+        .wasm_memory64(true);
+    config.memory_reservation(THREADED_RESERVATION_BYTES);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(&engine, core).unwrap();
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    let heap = module
+        .imports()
+        .find_map(|i| match i.ty() {
+            ExternType::Memory(ty) if ty.is_shared() => Some(ty),
+            _ => None,
+        })
+        .unwrap();
+    let shared = SharedMemory::new(&engine, heap).unwrap();
+    linker
+        .define(&mut store, THREADED_MEMORY.0, THREADED_MEMORY.1, shared)
+        .unwrap();
+    linker.define_unknown_imports_as_traps(&module).unwrap();
+    let first = linker.instantiate(&mut store, &module).unwrap();
+    let second = linker.instantiate(&mut store, &module).unwrap();
+    let a = first.get_memory(&mut store, "memory").unwrap();
+    let b = second.get_memory(&mut store, "memory").unwrap();
+    let initial = b.size(&store);
+    assert!(initial <= MAX_INITIAL_PAGES);
+    let alloc = first
+        .get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "cabi_realloc")
+        .unwrap();
+    let start = alloc
+        .call(&mut store, (0, 0, ALIGNMENT, OVER_WORKER_LIMIT))
+        .unwrap();
+    let end = start.checked_add(OVER_WORKER_LIMIT - 1).unwrap();
+    a.write(&mut store, end as usize, &[42]).unwrap();
+    assert!(a.size(&store) > initial);
+    assert_eq!(b.size(&store), initial);
+    assert!(alloc.call(&mut store, (0, 0, ALIGNMENT, u32::MAX)).is_err());
 }
 
 #[test]

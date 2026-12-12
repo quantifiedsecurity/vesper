@@ -18,7 +18,7 @@ use self::vcl::{vcl_func_count, vcl_func_name, vcl_instance_hex, vcl_lowers};
 const NONE32: u32 = 4294967295;
 
 // The world's host imports (`Wit::imports`).
-const H_STDOUT: u8 = 0;
+pub const H_STDOUT: u8 = 0;
 const H_CLOCK: u8 = 1;
 const H_TRACE: u8 = 2;
 const H_ENV: u8 = 3;
@@ -27,13 +27,20 @@ const H_FS_PREOPENS: u8 = 5;
 const H_VCL: u8 = 6;
 const H_STDERR: u8 = 7;
 const H_RECEIPT: u8 = 8;
+pub const H_STDIN: u8 = 9;
+const H_POLL: u8 = 10;
+const POLL_INTERFACE: Str = "wasi:io/poll@0.2.0";
+const POLLABLE: Str = "pollable";
+const INPUT_SUBSCRIBE: Str = "[method]input-stream.subscribe";
+const SUBSCRIBE_DURATION: Str = "subscribe-duration";
+const STDIN_INTERFACE: Str = "wasi:cli/stdin@0.2.0";
 const RECEIPT_INTERFACE: Str = "vesper:certificate/kernel@0.1.0";
 
 // The instance types wit-component imports, in topological order within
 // each capability dependency chain.
 const IF_ERROR: u8 = 0;
-const IF_STREAMS: u8 = 1;
-const IF_STDOUT: u8 = 2;
+pub const IF_STREAMS: u8 = 1;
+pub const IF_STDOUT: u8 = 2;
 const IF_CLOCK: u8 = 3;
 const IF_TRACE: u8 = 4;
 const IF_ENV: u8 = 5;
@@ -44,7 +51,50 @@ const IF_FS_PREOPENS: u8 = 8;
 const IF_VCL: u8 = 9;
 const IF_STDERR: u8 = 10;
 const IF_RECEIPT: u8 = 11;
-const IF_COUNT: u64 = 12;
+pub const IF_STDIN: u8 = 12;
+const IF_POLL: u8 = 13;
+// Preview 3 worlds explicitly list the type providers before their users.
+// These IDs are shared by the WIT and core import tables.
+pub const P3_CLI: u8 = 14;
+const P3_IN: u8 = P3_CLI + 1;
+const P3_OUT: u8 = P3_IN + 1;
+const P3_ERR: u8 = P3_OUT + 1;
+const P3_ENV: u8 = P3_ERR + 1;
+const P3_CLOCK_TYPES: u8 = P3_ENV + 1;
+const P3_CLOCK: u8 = P3_CLOCK_TYPES + 1;
+const P3_SYSTEM: u8 = P3_CLOCK + 1;
+pub const P3_FS: u8 = P3_SYSTEM + 1;
+const P3_PREOPENS: u8 = P3_FS + 1;
+const IF_COUNT: u64 = 24;
+pub const P3_WAIT: Str = "wait-for";
+pub const P3_ERROR: Str = "error-code";
+pub const P3_DIRECTORY: Str = "directory-entry";
+const P3_CANON: Str = "[canon]";
+
+fn p3_name(iface: u8) -> Str {
+    if iface == P3_CLI {
+        "wasi:cli/types@0.3.0"
+    } else if iface == P3_IN {
+        "wasi:cli/stdin@0.3.0"
+    } else if iface == P3_OUT {
+        "wasi:cli/stdout@0.3.0"
+    } else if iface == P3_ERR {
+        "wasi:cli/stderr@0.3.0"
+    } else if iface == P3_ENV {
+        "wasi:cli/environment@0.3.0"
+    } else if iface == P3_CLOCK_TYPES {
+        "wasi:clocks/types@0.3.0"
+    } else if iface == P3_CLOCK {
+        "wasi:clocks/monotonic-clock@0.3.0"
+    } else if iface == P3_SYSTEM {
+        "wasi:clocks/system-clock@0.3.0"
+    } else if iface == P3_FS {
+        "wasi:filesystem/types@0.3.0"
+    } else {
+        "wasi:filesystem/preopens@0.3.0"
+    }
+}
+const STREAM_CHAIN: u64 = 3;
 
 // How a core import lowers (`LowerKind`).
 const L_NONE: u8 = 0;
@@ -57,6 +107,8 @@ const L_MEMORY_REALLOC: u8 = 4;
 const L_MEMORY_REALLOC_UTF8: u8 = 5;
 // `[resource-drop]<name>`: `canon resource.drop` of the aliased type.
 const L_DROP: u8 = 6;
+pub const L_INTRINSIC: u8 = 7;
+pub const L_ASYNC: u8 = 8;
 
 // Core value types and type forms.
 const VT_REF_NULL: u8 = 99;
@@ -219,7 +271,8 @@ pub fn lower_is_drop(kind: u8) -> bool {
 }
 
 pub fn lower_is_indirect(kind: u8) -> bool {
-    kind == L_MEMORY
+    kind == L_INTRINSIC
+        || kind == L_MEMORY
         || kind == L_MEMORY_UTF8
         || kind == L_MEMORY_REALLOC
         || kind == L_MEMORY_REALLOC_UTF8
@@ -236,8 +289,14 @@ pub fn lower_uses_utf8(kind: u8) -> bool {
 // The interfaces a world import of host capability `host` brings, in
 // topological order (`n` of them from `first`).
 pub fn import_ifaces(host: u8) -> (u8, u64) {
-    if host == H_STDOUT {
-        (IF_ERROR, 3)
+    if host >= P3_CLI {
+        return (host, 1);
+    }
+    if host == H_POLL {
+        return (IF_POLL, 1);
+    }
+    if host == H_STDOUT || host == H_STDIN {
+        (IF_ERROR, STREAM_CHAIN)
     } else if host == H_CLOCK {
         (IF_CLOCK, 1)
     } else if host == H_TRACE {
@@ -259,7 +318,17 @@ pub fn import_ifaces(host: u8) -> (u8, u64) {
 
 // Host capability of a world import's name; 255 if none.
 pub fn host_import(in name: Slice[u8]) -> u8 {
-    if eq(in name, in "wasi:cli/stdout@0.2.0".as_bytes()) {
+    for i in widen_u64(P3_CLI)..IF_COUNT {
+        if eq(in name, in p3_name(wrapping_u8(i)).as_bytes()) {
+            return wrapping_u8(i);
+        }
+    }
+    if eq(in name, in POLL_INTERFACE.as_bytes()) {
+        return H_POLL;
+    }
+    if eq(in name, in STDIN_INTERFACE.as_bytes()) {
+        H_STDIN
+    } else if eq(in name, in "wasi:cli/stdout@0.2.0".as_bytes()) {
         H_STDOUT
     } else if eq(in name, in "wasi:cli/stderr@0.2.0".as_bytes()) {
         H_STDERR
@@ -283,10 +352,18 @@ pub fn host_import(in name: Slice[u8]) -> u8 {
 }
 
 pub fn host_name(iface: u8, inout r#out: ChunkSeq[u8]) {
-    if iface == IF_ERROR {
+    if iface >= P3_CLI {
+        r#out.extend(in p3_name(iface).as_bytes());
+        return;
+    }
+    if iface == IF_POLL {
+        r#out.extend(in POLL_INTERFACE.as_bytes());
+    } else if iface == IF_ERROR {
         r#out.extend(in "wasi:io/error@0.2.0".as_bytes());
     } else if iface == IF_STREAMS {
         r#out.extend(in "wasi:io/streams@0.2.0".as_bytes());
+    } else if iface == IF_STDIN {
+        r#out.extend(in STDIN_INTERFACE.as_bytes());
     } else if iface == IF_STDOUT {
         r#out.extend(in "wasi:cli/stdout@0.2.0".as_bytes());
     } else if iface == IF_CLOCK {
@@ -322,21 +399,144 @@ pub fn iface_of(in name: Slice[u8]) -> u8 {
     255
 }
 
+// Each subscription extends the instance by an outer pollable alias,
+// its export, an owned handle, a function type and its export. All three
+// instance types use single-byte declaration counts and type indices.
+const SUBSCRIPTION_DECLS: u8 = 5;
+const OUTER_TYPE_ALIAS: Str = "02030201";
+const POLL_TYPE: Str = "4206040008706f6c6c61626c65030101680001700101707901400102696e020003040004706f6c6c0104";
+// Monotonic clock has three local types. Stream indices depend on whether
+// the instance also contains stdout. Each returns own<pollable>.
+const TIMER_SUBSCRIPTION: Str = "040008706f6c6c61626c65030003016904014001047768656e7700050400127375627363726962652d6475726174696f6e0106";
+const INPUT_SUBSCRIPTION: Str = "040008706f6c6c61626c6503000a01690b0140010473656c6606000c04001e5b6d6574686f645d696e7075742d73747265616d2e737562736372696265010d";
+const DUPLEX_SUBSCRIPTION: Str = "040008706f6c6c61626c6503000e01690f0140010473656c660b001004001e5b6d6574686f645d696e7075742d73747265616d2e7375627363726962650111";
+
 // The instance type of interface `iface` (one type-section item).
-pub fn instance_type(iface: u8, in alias_types: Slice[u32], inout r#out: ChunkSeq[u8]) {
-    if iface == IF_ERROR {
+pub fn instance_type(
+    iface: u8,
+    in alias_types: Slice[u32],
+    stdin: bool,
+    stdout: bool,
+    inout r#out: ChunkSeq[u8]
+) {
+    let count_at = inc(r#out.len());
+    // Instance declarations from wasi:cli, clocks and filesystem 0.3.0
+    // (Wasmtime 51). As for Preview 2, splice the actual outer type index
+    // into the component type. The descriptor methods are restricted to
+    // those used by StdFs, including stream I/O and async path operations.
+    if iface == P3_CLI {
+        unhex(
+            inout r#out,
+            in "4202016d0302696f15696c6c6567616c2d627974652d73657175656e6365047069706504000a6572726f722d636f6465030000"
+                .as_bytes()
+        );
+    } else if iface == P3_IN {
+        spliced_instance_type(
+            inout r#out,
+            in "420802030201".as_bytes(),
+            at32(in alias_types, widen_u64(P3_CLI)),
+            in "04000a6572726f722d636f64650300000166017d016a00010101650103016f020204014000000504000f726561642d7669612d73747265616d0106"
+                .as_bytes()
+        );
+    } else if iface == P3_OUT || iface == P3_ERR {
+        spliced_instance_type(
+            inout r#out,
+            in "420702030201".as_bytes(),
+            at32(in alias_types, widen_u64(P3_CLI)),
+            in "04000a6572726f722d636f64650300000166017d016a00010101650103014001046461746102000404001077726974652d7669612d73747265616d0105"
+                .as_bytes()
+        );
+    } else if iface == P3_ENV {
+        unhex(
+            inout r#out,
+            in "420a016f027373017000014000000104000f6765742d656e7669726f6e6d656e740102017073014000000304000d6765742d617267756d656e74730104016b73014000000504000f6765742d696e697469616c2d6377640106"
+                .as_bytes()
+        );
+    } else if iface == P3_CLOCK_TYPES {
+        unhex(inout r#out, in "420201770400086475726174696f6e030000".as_bytes());
+    } else if iface == P3_CLOCK {
+        spliced_instance_type(
+            inout r#out,
+            in "420c01770400046d61726b03000002030201".as_bytes(),
+            at32(in alias_types, widen_u64(P3_CLOCK_TYPES)),
+            in "0400086475726174696f6e03000201400000010400036e6f770104014000000304000e6765742d7265736f6c7574696f6e0105014301047768656e01010004000a776169742d756e74696c010601430108686f772d6c6f6e67030100040008776169742d666f720107"
+                .as_bytes()
+        );
+    } else if iface == P3_SYSTEM {
+        spliced_instance_type(
+            inout r#out,
+            in "4208017202077365636f6e6473780b6e616e6f7365636f6e647379040007696e7374616e7403000002030201"
+                .as_bytes(),
+            at32(in alias_types, widen_u64(P3_CLOCK_TYPES)),
+            in "0400086475726174696f6e03000201400000010400036e6f770104014000000304000e6765742d7265736f6c7574696f6e0105"
+                .as_bytes()
+        );
+    } else if iface == P3_FS {
+        spliced_instance_type(
+            inout r#out,
+            in "423504000a64657363726970746f720301017704000866696c6573697a65030001016b7301712506616363657373000007616c726561647900000e6261642d64657363726970746f7200000462757379000008646561646c6f636b00000571756f7461000005657869737400000e66696c652d746f6f2d6c61726765000015696c6c6567616c2d627974652d73657175656e636500000b696e2d70726f677265737300000b696e746572727570746564000007696e76616c6964000002696f00000c69732d6469726563746f72790000046c6f6f7000000e746f6f2d6d616e792d6c696e6b7300000c6d6573736167652d73697a6500000d6e616d652d746f6f2d6c6f6e670000096e6f2d6465766963650000086e6f2d656e7472790000076e6f2d6c6f636b000013696e73756666696369656e742d6d656d6f7279000012696e73756666696369656e742d737061636500000d6e6f742d6469726563746f72790000096e6f742d656d70747900000f6e6f742d7265636f76657261626c6500000b756e737570706f727465640000066e6f2d74747900000e6e6f2d737563682d6465766963650000086f766572666c6f7700000d6e6f742d7065726d697474656400000470697065000009726561642d6f6e6c7900000c696e76616c69642d7365656b00000e746578742d66696c652d6275737900000c63726f73732d6465766963650000056f7468657201030004000a6572726f722d636f64650300040171080c626c6f636b2d6465766963650000106368617261637465722d6465766963650000096469726563746f72790000046669666f00000d73796d626f6c69632d6c696e6b00000c726567756c61722d66696c65000006736f636b65740000056f7468657201030004000f64657363726970746f722d74797065030006017202047479706507046e616d657304000f6469726563746f72792d656e747279030008017704000a6c696e6b2d636f756e7403000a02030201"
+                .as_bytes(),
+            at32(in alias_types, widen_u64(P3_SYSTEM)),
+            in "040007696e7374616e7403000c016b0d0172060474797065070a6c696e6b2d636f756e740b0473697a650215646174612d6163636573732d74696d657374616d700e1b646174612d6d6f64696669636174696f6e2d74696d657374616d700e177374617475732d6368616e67652d74696d657374616d700e04000f64657363726970746f722d7374617403000f016e010e73796d6c696e6b2d666f6c6c6f7704000a706174682d666c616773030011016e0406637265617465096469726563746f7279096578636c7573697665087472756e6361746504000a6f70656e2d666c616773030013016e0604726561640577726974651366696c652d696e746567726974792d73796e6313646174612d696e746567726974792d73796e63147265717565737465642d77726974652d73796e63106d75746174652d6469726563746f727904001064657363726970746f722d666c6167730300150168000166017d016a00010501650119016f02181a0140020473656c6617066f666673657402001b0400225b6d6574686f645d64657363726970746f722e726561642d7669612d73747265616d011c0140030473656c6617046461746118066f666673657402001a0400235b6d6574686f645d64657363726970746f722e77726974652d7669612d73747265616d011d01660109016f021e1a0140010473656c6617001f0400215b6d6574686f645d64657363726970746f722e726561642d6469726563746f727901200143010473656c661700190400175b6d6574686f645d64657363726970746f722e73796e6301210143020473656c661704706174687300190400265b6d6574686f645d64657363726970746f722e6372656174652d6469726563746f72792d61740122016a011001050143010473656c661700230400175b6d6574686f645d64657363726970746f722e7374617401240143030473656c66170a706174682d666c61677312047061746873002304001a5b6d6574686f645d64657363726970746f722e737461742d61740125016900016a012601050143050473656c66170a706174682d666c616773120470617468730a6f70656e2d666c6167731405666c61677316002704001a5b6d6574686f645d64657363726970746f722e6f70656e2d617401280400265b6d6574686f645d64657363726970746f722e72656d6f76652d6469726563746f72792d617401220143040473656c6617086f6c642d70617468730e6e65772d64657363726970746f7217086e65772d7061746873001904001c5b6d6574686f645d64657363726970746f722e72656e616d652d617401290400215b6d6574686f645d64657363726970746f722e756e6c696e6b2d66696c652d61740122"
+                .as_bytes()
+        );
+    } else if iface == P3_PREOPENS {
+        spliced_instance_type(
+            inout r#out,
+            in "420702030201".as_bytes(),
+            at32(in alias_types, widen_u64(P3_FS)),
+            in "04000a64657363726970746f72030000016901016f020273017003014000000404000f6765742d6469726563746f726965730105"
+                .as_bytes()
+        );
+    } else if iface == IF_POLL {
+        // poll(in: list<borrow<pollable>>) -> list<u32>
+        unhex(inout r#out, in POLL_TYPE.as_bytes());
+    } else if iface == IF_ERROR {
         // (instance (export "error" (type (sub resource))))
         unhex(inout r#out, in "42010400056572726f720301".as_bytes());
+    } else if iface == IF_STDIN {
+        // input-stream (outer) and get-stdin
+        spliced_instance_type(
+            inout r#out,
+            in "420502030201".as_bytes(),
+            at32(in alias_types, widen_u64(IF_STDIN)),
+            in "04000c696e7075742d73747265616d03000001690101400000020400096765742d737464696e0103"
+                .as_bytes()
+        );
+    } else if iface == IF_STREAMS && stdin && !stdout {
+        // input-stream, error (outer), stream-error, and blocking-read
+        // (borrow<input-stream>, u64) -> result<list<u8>, stream-error>.
+        spliced_instance_type(
+            inout r#out,
+            in "420b04000c696e7075742d73747265616d030102030201".as_bytes(),
+            at32(in alias_types, widen_u64(IF_ERROR)),
+            in "0400056572726f72030001016902017102156c6173742d6f7065726174696f6e2d6661696c656401030006636c6f736564000004000c73747265616d2d6572726f7203000401680001707d016a010701050140020473656c6606036c656e7700080400225b6d6574686f645d696e7075742d73747265616d2e626c6f636b696e672d726561640109"
+                .as_bytes()
+        );
     } else if iface == IF_STREAMS {
         // output-stream, error (outer), stream-error and
         // [method]output-stream.blocking-write-and-flush
+        let prefix = if stdin {
+            "421004000d6f75747075742d73747265616d030102030201"
+        } else {
+            "420b04000d6f75747075742d73747265616d030102030201"
+        };
         spliced_instance_type(
             inout r#out,
-            in "420b04000d6f75747075742d73747265616d030102030201".as_bytes(),
+            in prefix.as_bytes(),
             at32(in alias_types, widen_u64(IF_ERROR)),
             in "0400056572726f72030001016902017102156c6173742d6f7065726174696f6e2d6661696c656401030006636c6f736564000004000c73747265616d2d6572726f7203000401680001707d016a0001050140020473656c660608636f6e74656e747307000804002e5b6d6574686f645d6f75747075742d73747265616d2e626c6f636b696e672d77726974652d616e642d666c7573680109"
                 .as_bytes()
         );
+        if stdin {
+            // Extend the same instance with input-stream (type 10) and
+            // blocking-read, sharing list<u8> and stream-error with stdout.
+            unhex(
+                inout r#out,
+                in "04000c696e7075742d73747265616d030101680a016a010701050140020473656c660b036c656e77000c0400225b6d6574686f645d696e7075742d73747265616d2e626c6f636b696e672d72656164010d"
+                    .as_bytes()
+            );
+        }
     } else if iface == IF_STDOUT {
         // output-stream (outer) and get-stdout
         spliced_instance_type(
@@ -412,12 +612,40 @@ pub fn instance_type(iface: u8, in alias_types: Slice[u32], inout r#out: ChunkSe
                 .as_bytes()
         );
     }
+    let pollable = at32(in alias_types, widen_u64(IF_POLL));
+    if pollable != NONE32 && (iface == IF_CLOCK || (iface == IF_STREAMS && stdin)) {
+        let count = r#out.try_get(count_at).unwrap_or(0);
+        r#out.try_set(count_at, wrapping_add(count, SUBSCRIPTION_DECLS));
+        let suffix = if iface == IF_CLOCK {
+            TIMER_SUBSCRIPTION
+        } else if stdout {
+            DUPLEX_SUBSCRIPTION
+        } else {
+            INPUT_SUBSCRIPTION
+        };
+        spliced_instance_type(
+            inout r#out,
+            in OUTER_TYPE_ALIAS.as_bytes(),
+            pollable,
+            in suffix.as_bytes()
+        );
+    }
 }
 
 // The type interface `iface` exports that later interfaces alias (`error`,
 // `output-stream`, `datetime`, `descriptor`); empty for none.
 pub fn aliased_type(iface: u8, need_descriptor: bool, inout r#out: ChunkSeq[u8]) {
-    if iface == IF_ERROR {
+    if iface == P3_CLI {
+        r#out.extend(in P3_ERROR.as_bytes());
+    } else if iface == P3_CLOCK_TYPES {
+        r#out.extend(in "duration".as_bytes());
+    } else if iface == P3_SYSTEM {
+        r#out.extend(in "instant".as_bytes());
+    } else if iface == P3_FS {
+        r#out.extend(in "descriptor".as_bytes());
+    } else if iface == IF_POLL {
+        r#out.extend(in POLLABLE.as_bytes());
+    } else if iface == IF_ERROR {
         r#out.extend(in "error".as_bytes());
     } else if iface == IF_STREAMS {
         r#out.extend(in "output-stream".as_bytes());
@@ -431,7 +659,60 @@ pub fn aliased_type(iface: u8, need_descriptor: bool, inout r#out: ChunkSeq[u8])
 // How function `func` of interface `iface` lowers: whether it needs the memory,
 // cabi_realloc, and/or UTF-8 (`LoweringInfo` of wit-component's `encoding`).
 pub fn lower_kind(iface: u8, in func: Slice[u8]) -> u8 {
-    if iface == IF_STDOUT {
+    if iface >= P3_CLI {
+        let prefix = P3_CANON.as_bytes();
+        if func.len() >= prefix.len() && eq(in func[0..prefix.len()], in prefix) {
+            return L_INTRINSIC;
+        }
+        if iface == P3_CLOCK {
+            return if eq(in func, in P3_WAIT.as_bytes()) {
+                L_ASYNC
+            } else {
+                L_DIRECT
+            };
+        }
+        if iface == P3_OUT || iface == P3_ERR {
+            return L_DIRECT;
+        }
+        if iface == P3_IN {
+            return L_MEMORY;
+        }
+        if iface == P3_FS {
+            if eq(in func, in "[resource-drop]descriptor".as_bytes()) {
+                return L_DROP;
+            }
+            if eq(in func, in "[method]descriptor.write-via-stream".as_bytes()) {
+                return L_DIRECT;
+            }
+            if eq(in func, in "[method]descriptor.read-via-stream".as_bytes())
+                || eq(in func, in "[method]descriptor.read-directory".as_bytes())
+            {
+                return L_MEMORY;
+            }
+            // A filesystem error may carry an optional diagnostic string.
+            return L_MEMORY_REALLOC_UTF8;
+        }
+        if iface == P3_ENV || iface == P3_PREOPENS {
+            return L_MEMORY_REALLOC_UTF8;
+        }
+        return L_NONE;
+    }
+    if iface == IF_POLL {
+        if eq(in func, in "poll".as_bytes()) {
+            return L_MEMORY_REALLOC;
+        }
+        if eq(in func, in "[resource-drop]pollable".as_bytes()) {
+            return L_DROP;
+        }
+    } else if iface == IF_STDIN {
+        if eq(in func, in "get-stdin".as_bytes()) {
+            return L_DIRECT;
+        }
+    } else if iface == IF_ERROR {
+        if eq(in func, in "[resource-drop]error".as_bytes()) {
+            return L_DROP;
+        }
+    } else if iface == IF_STDOUT {
         if eq(in func, in "get-stdout".as_bytes()) {
             return L_DIRECT;
         }
@@ -440,14 +721,22 @@ pub fn lower_kind(iface: u8, in func: Slice[u8]) -> u8 {
             return L_DIRECT;
         }
     } else if iface == IF_STREAMS {
+        if eq(in func, in INPUT_SUBSCRIBE.as_bytes()) {
+            return L_DIRECT;
+        }
         if eq(in func, in "[method]output-stream.blocking-write-and-flush".as_bytes()) {
             return L_MEMORY;
         }
-        if eq(in func, in "[resource-drop]output-stream".as_bytes()) {
+        if eq(in func, in "[method]input-stream.blocking-read".as_bytes()) {
+            return L_MEMORY_REALLOC;
+        }
+        if eq(in func, in "[resource-drop]output-stream".as_bytes())
+            || eq(in func, in "[resource-drop]input-stream".as_bytes())
+        {
             return L_DROP;
         }
     } else if iface == IF_CLOCK {
-        if eq(in func, in "now".as_bytes()) {
+        if eq(in func, in "now".as_bytes()) || eq(in func, in SUBSCRIBE_DURATION.as_bytes()) {
             return L_DIRECT;
         }
     } else if iface == IF_RECEIPT {
@@ -570,7 +859,10 @@ pub copy struct Imp {
     ty: u64,
 }
 
+pub const POST_ENTRY: Str = "cabi_post_vesper:program/entry@0.1.0#main";
+
 pub struct Core {
+    post_entry: bool,
     // false when the module is outside what the port reads.
     ok: bool,
     bytes: ChunkSeq[u8],
@@ -660,6 +952,7 @@ fn valtypes(inout reader: Rd, in wasm: Slice[u8], inout core: Core) -> (u64, u64
 // The function types and function imports of core module `wasm`.
 pub fn read_core(in wasm: Slice[u8]) -> Core {
     let mut core = Core {
+        post_entry: false,
         ok: true,
         bytes: ChunkSeq::new[u8](),
         sigs: ChunkSeq::new[Sig](),
@@ -714,6 +1007,24 @@ pub fn read_core(in wasm: Slice[u8]) -> Core {
                 } else {
                     core.ok = false;
                     return core;
+                }
+            }
+        } else if id == S_EXPORT {
+            let count = rd_leb(inout reader, in wasm);
+            for _ in 0..count {
+                let size = rd_leb(inout reader, in wasm);
+                let start = reader.pos;
+                if !reader.ok || start > end || size > wrapping_sub(end, start) {
+                    core.ok = false;
+                    return core;
+                }
+                reader.pos = add(start, size);
+                let kind = rd_byte(inout reader, in wasm);
+                rd_leb(inout reader, in wasm);
+                if kind == EXTERN_FUNC
+                    && eq(in wasm[start..add(start, size)], in POST_ENTRY.as_bytes())
+                {
+                    core.post_entry = true;
                 }
             }
         } else if id == S_IMPORT {

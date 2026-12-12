@@ -281,8 +281,6 @@ const WASM_TARGET: &str = "wasm32-wasip2";
 /// Every this many corpus sources are built for wasm: the Vesper lowering
 /// and component encoding run on the Stage 2 interpreter.
 const WASM_CORPUS_STRIDE: usize = 1;
-/// Fewest wasm builds the Vesper CLI must answer (not decline).
-const MIN_WASM_ANSWERS: usize = 400;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// A package with `.vsys` imports: `build --tee` refuses it as the shipped
@@ -2536,7 +2534,7 @@ fn check_wasm_programs(judge: &mut Judge) {
     judge.assert_family(
         "wasm build",
         &format!("{FAMILY_BUILD_PREFIX}{WASM_TARGET}"),
-        MIN_WASM_ANSWERS,
+        paths.len(),
     );
 }
 
@@ -4070,6 +4068,1222 @@ fn plain_check_source(args: &[String]) -> Option<&str> {
     }
 }
 
+/// Exercise checked package lint separately from standalone syntax lint.
+/// A prebuilt Stage 2 component can be supplied for focused local reruns.
+#[test]
+#[ignore = "focused Stage 2 package lint run"]
+fn typed_package_lint() {
+    with_large_stack(|| {
+        let dir = fresh("typed-package");
+        let bytes = match std::env::var_os("VESPER_STAGE2_LINT_CLI") {
+            Some(path) => std::fs::read(path).unwrap(),
+            None => {
+                let stage = stage_a(&dir);
+                stage
+                    .build_wide(
+                        &dir,
+                        &[CLI_PACKAGE, "/out/vesper-cli.wasm"],
+                        &dir.join("vesper-cli.wasm"),
+                    )
+                    .unwrap()
+            }
+        };
+        let cli = Compiler::new("vesper-cli", bytes, None);
+        let lint = |cwd: &Path, file: &str| {
+            // Package lint checks the graph before constructing the typed catalog.
+            const PACKAGE_LINT_FUEL: u64 = 400_000_000_000;
+            let args = ["vesper", "lint", file, "--json"].map(str::to_owned);
+            let answer = cli
+                .prepared
+                .answer_with_budget(&args, cwd, &[], PACKAGE_LINT_FUEL)
+                .unwrap();
+            let report = String::from_utf8(answer.stdout).unwrap();
+            eprintln!("{file}: {} diagnostics", report.matches("\"code\"").count());
+            report
+        };
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Loom.toml"),
+            r#"[package]
+name = "@test/typed-lint"
+version = "0.1.0"
+edition = "2026"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/dep.ves"),
+            "pub fn number() -> i64 { 1 }\npub fn unrelated(y: i64) -> bool { y == y }\n",
+        )
+        .unwrap();
+        const PADDING_LINES: usize = 9000;
+        let source = "// keep\n".repeat(PADDING_LINES)
+            + "use self::dep::{number};\npub fn main() -> bool { let x = number(); x == x }\n";
+        let start = source.find("x == x").unwrap();
+        let end = start + "x == x".len();
+        std::fs::write(dir.join("src/lib.ves"), source).unwrap();
+        let report = lint(&dir, "src/lib.ves");
+        assert!(report.contains("typed package catalog only"));
+        assert!(report.contains("L0601"));
+        assert!(report.contains(&format!("\"start\": {start}")));
+        assert!(report.contains(&format!("\"end\": {end}")));
+        assert!(!report.contains("unrelated"));
+        // Exercise a non-root module with the backend's unchanged encoder.
+        std::fs::copy(
+            repo().join("packages/vesper-wasm-backend/src/enc.ves"),
+            dir.join("src/enc.ves"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/lib.ves"),
+            "use self::enc::{uleb_size};\npub fn main() -> u64 { uleb_size(1) }\n",
+        )
+        .unwrap();
+        let backend = lint(&dir, "src/enc.ves");
+        assert!(backend.contains("typed package catalog only"), "{backend}");
+    });
+}
+
+const PARKED_CLAUSE: &str = r#"linear effect Ask { fn ask() -> i64; }
+pub fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => {
+            let mut i: i64 = 0;
+            loop {
+                if i == 1000000 { break; }
+                let scratch = ChunkSeq::with_capacity[u8](64);
+                if scratch.len() == 0 { i = wrapping_add(i, 1); }
+            }
+            wrapping_add(k(i), 1)
+        },
+    }
+}"#;
+const WASM_PAGE_BYTES: usize = 65536;
+const LOOP_MEMORY_PAGES: usize = 66;
+const LOOP_MEMORY_BYTES: usize = LOOP_MEMORY_PAGES * WASM_PAGE_BYTES;
+
+/// Compile through the actual CLI, including its component encoder. Run the
+/// resulting artifacts under the pinned Wasmtime CLI so Preview 3, the
+/// stack-switching proposal and hard memory limits are exercised together.
+#[test]
+#[ignore = "focused run, also covered by cli_front_answers_as_recorded with its existing CLI"]
+fn wasm_component_targets() {
+    let Some(runtime) = wasmtime_cli_bin() else {
+        eprintln!("skipped: set WASMTIME_BIN to run component acceptance");
+        return;
+    };
+    with_large_stack(move || {
+        let dir = fresh("wasm-targets");
+        let out = dir.join("vesper-cli.wasm");
+        let stage = stage_a(&dir);
+        // Exercise both address spaces. With more than 16 flat parameters
+        // the list and its strings arrive through a spilled argument record.
+        let package = dir.join("wide");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            package.join("Loom.toml"),
+            r#"[package]
+name = "@test/wide"
+version = "0.1.0"
+edition = "2026"
+"#,
+        )
+        .unwrap();
+        let wide = dir.join("wide.wasm");
+        std::fs::write(
+            package.join("src/main.ves"),
+            "pub fn main(sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }",
+        )
+        .unwrap();
+        stage
+            .build_wide(&dir, &["/out/wide", "/out/wide.wasm"], &wide)
+            .unwrap();
+        // Both input and result cross page boundaries. The cap also
+        // excludes a static GiB reservation in either linear memory.
+        const WIDE_LIMIT: usize = 8 * 1024 * 1024;
+        const LARGE_STRING: usize = 256 * 1024;
+        check_repeated_echo(&wide, WIDE_LIMIT, LARGE_STRING);
+        let core = stage
+            .build_wide_core(
+                &dir,
+                &["/out/wide", "/out/echo-core.wasm"],
+                &dir.join("echo-core.wasm"),
+            )
+            .unwrap();
+        check_wide_allocations(&core);
+        // A non-tail resume requires WasmFX. The stdin transfer reuses
+        // the canonical window before the guest observes the input slice.
+        std::fs::write(
+            package.join("src/main.ves"),
+            r#"linear effect Ask { fn ask() -> i64; }
+linear effect Stdin { fn read_byte() -> i64; }
+pub fn main(in bytes: Slice[u8]) -> i64 eff [Stdin] {
+    let n = handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => wrapping_add(k(40), 1),
+    };
+    let b = Stdin::read_byte();
+    if bytes.try_get(1).unwrap_or(0) == 255 { wrapping_add(n, b) } else { -9 }
+}"#,
+        )
+        .unwrap();
+        stage
+            .build_wide_preview3(&dir, &["/out/wide", "/out/wide.wasm"], &wide)
+            .unwrap();
+        let input = dir.join("wide-input");
+        std::fs::write(&input, [1]).unwrap();
+        let mixed = Command::new(&runtime)
+            .arg("run")
+            .args(RUN_P3)
+            .args(["-W", &format!("max-memory-size={WIDE_LIMIT}")])
+            .args(["--invoke", "main([0,255])"])
+            .arg(&wide)
+            .stdin(std::fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            mixed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&mixed.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&mixed.stdout).trim(), "42");
+        std::fs::write(
+            package.join("src/main.ves"),
+            "linear effect Stdin { fn read_byte() -> i64; } pub fn main() -> i64 eff [Stdin] { Stdin::read_byte() }",
+        )
+        .unwrap();
+        stage
+            .build_wide(&dir, &["/out/wide", "/out/wide.wasm"], &wide)
+            .unwrap();
+        let read = Command::new(&runtime)
+            .args(["run", "-W", &format!("max-memory-size={WIDE_LIMIT}")])
+            .args(["--invoke", "main()"])
+            .arg(&wide)
+            .stdin(std::fs::File::open(input).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            read.status.success(),
+            "{}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "1");
+        let manifest = package.join("Loom.toml");
+        let original = std::fs::read(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            r#"[package]
+name = "@test/wide"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Fail","Alloc","Ffi[StdEnv]","Ffi[StdFs]"]
+
+[dependencies]
+"@vesper-std/env" = { version = "^0.1", path = "/repo/packages/vesper-std/env" }
+"@vesper-std/fs" = { version = "^0.1", path = "/repo/packages/vesper-std/fs" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("src/main.ves"),
+            r#"use @vesper-std/env::{var};
+use @vesper-std/fs::{write_path, read_path, create_dir, remove_dir_all, IoError};
+pub fn main(in bytes: Slice[u8]) -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let path = match var(in "TEST_PATH") {
+        Option::Some(p) => p,
+        Option::None => return 99,
+    };
+    handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in bytes);
+        create_dir(in "wide-dir");
+        create_dir(in "wide-dir/nested");
+        write_path(in "wide-dir/nested/file".as_bytes(), in bytes);
+        remove_dir_all(in "wide-dir");
+        read_path(in path.as_bytes()).len()
+    } with {
+        return n => n,
+        raise(_, _) => 100,
+    }
+}"#,
+        )
+        .unwrap();
+        for preview3 in [false, true] {
+            let args = &["/out/wide", "/out/wide.wasm"];
+            let mut run = Command::new(&runtime);
+            run.current_dir(&dir).arg("run");
+            if preview3 {
+                stage.build_wide_preview3(&dir, args, &wide).unwrap();
+                run.args(RUN_P3);
+            } else {
+                stage.build_wide(&dir, args, &wide).unwrap();
+            }
+            let result = run
+                .args(["-W", &format!("max-memory-size={WIDE_LIMIT}")])
+                .args([
+                    "--dir",
+                    ".",
+                    "--env",
+                    "TEST_PATH=wide-λ.txt",
+                    "--invoke",
+                    "main([0,255,42])",
+                ])
+                .arg(&wide)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "3");
+            let path = dir.join("wide-λ.txt");
+            assert!(!dir.join("wide-dir").exists());
+            assert_eq!(std::fs::read(&path).unwrap(), [0, 255, 42]);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::write(manifest, original).unwrap();
+        // The portable driver restores a CPS suffix. The CLI exercises
+        // the same program with native stack switching below.
+        std::fs::write(package.join("src/main.ves"), PARKED_CLAUSE).unwrap();
+        stage
+            .build(&dir, &["/out/wide", "/out/wide.wasm"], &wide)
+            .unwrap();
+        let restored = Command::new(&runtime)
+            .args(["run", "-W", &format!("max-memory-size={LOOP_MEMORY_BYTES}")])
+            .args(["--invoke", "main()"])
+            .arg(&wide)
+            .output()
+            .unwrap();
+        assert!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&restored.stdout).trim(), "1000001");
+        for (source, call, expected) in [
+            (
+                "pub fn main(a: u8, b: i16, c: i32, d: u64, e: f32, f: f64, g: bool, h: i16, i: i16, j: i16, k: i16, l: i16, m: i16, n: i16, o: i16, sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }",
+                r#"main(1,2,3,4,0.0,0.0,true,0,0,0,0,0,0,0,0,["λ",""])"#,
+                r#"["λ", ""]"#,
+            ),
+            (
+                "pub fn main(sink xs: ChunkSeq[ChunkSeq[i32]]) -> ChunkSeq[ChunkSeq[i32]] { xs }",
+                "main([[1,-2],[],[3]])",
+                "[[1, -2], [], [3]]",
+            ),
+        ] {
+            std::fs::write(package.join("src/main.ves"), source).unwrap();
+            stage
+                .build_wide(&dir, &["/out/wide", "/out/wide.wasm"], &wide)
+                .unwrap();
+            let result = Command::new(&runtime)
+                .args(["run", "--invoke", call])
+                .arg(&wide)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{call}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+        }
+        let bytes = stage
+            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        check_components(&cli, &dir, &runtime);
+        let repo = repo();
+        let mut families = Families(BTreeMap::new());
+        let mut judge = Judge::new(Some(&cli), None, &repo, &dir, &mut families);
+        check_wasm_programs(&mut judge);
+        for goldens in families.0.values_mut() {
+            goldens.finish();
+        }
+    });
+}
+
+const RUN_P3: &[&str] = &[
+    "-W",
+    "stack-switching=y",
+    "-W",
+    "component-model-async=y",
+    "-S",
+    "p3",
+];
+fn check_components(cli: &Compiler, dir: &Path, runtime: &Path) {
+    const PREVIEW_3: &str = "wasm32-wasip3";
+    // The entry starts with 65 pages. Give it only one more page, much
+    // less than a million allocations, even for a one-word record.
+    const MEMORY_LIMIT_BYTES: usize = LOOP_MEMORY_BYTES;
+    let memory_limit = format!("max-memory-size={MEMORY_LIMIT_BYTES}");
+    const RESOURCE: &str = "app.wasm";
+    let artifact = dir.join(RESOURCE);
+    let compile = |source: &str, target: &str| {
+        let args = [
+            "vesper", "build", "--target", target, source, "-o", RESOURCE,
+        ]
+        .map(str::to_owned);
+        cli.prepared
+            .answer(&args, dir)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    };
+    let build = |source: &str, target: &str| {
+        std::fs::write(dir.join("program.ves"), source).unwrap();
+        let answer = compile("program.ves", target);
+        assert_eq!(
+            answer.code,
+            0,
+            "{source}: {}",
+            String::from_utf8_lossy(&answer.stderr)
+        );
+    };
+    let run = |flags: &[&str], call: &str, input: &[u8], expected: &str| {
+        let stdin = dir.join("input");
+        std::fs::write(&stdin, input).unwrap();
+        let mut guest = Command::new(runtime);
+        guest.current_dir(dir).arg("run").args(flags);
+        if !call.is_empty() {
+            guest.args(["--invoke", call]);
+        }
+        let result = guest
+            .arg(&artifact)
+            .stdin(std::fs::File::open(&stdin).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{guest:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).trim(),
+            expected,
+            "{guest:?}"
+        );
+    };
+    // An independent WASI instance can already own the first staging
+    // name. A successful build must leave that writer's file untouched.
+    let occupied = dir.join(".vst-0000000000000000.tmp");
+    let other_writer = b"another compiler";
+    std::fs::write(&occupied, other_writer).unwrap();
+    build(
+        r#"fn main(in values: Slice[u8], in numbers: ChunkSeq[i64]) -> u64 {
+    wrapping_add(values.len(), numbers.len())
+}"#,
+        WASM_TARGET,
+    );
+    run(&[], "main([4,6,7],[2,-1])", b"", "5");
+    assert_eq!(std::fs::read(&occupied).unwrap(), other_writer);
+    std::fs::remove_file(&occupied).unwrap();
+    run(&[], "main([],[])", b"", "0");
+    // Two independent stores can pick the same staging name and publish
+    // to the same destination. Either result must be a complete component.
+    let alternate = "other.ves";
+    std::fs::write(dir.join(alternate), "fn main() -> i64 { 42 }").unwrap();
+    let original = std::fs::read(&artifact).unwrap();
+    assert_eq!(compile(alternate, WASM_TARGET).code, 0);
+    let other = std::fs::read(&artifact).unwrap();
+    assert_ne!(original, other);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| compile(alternate, WASM_TARGET));
+        assert_eq!(compile("program.ves", WASM_TARGET).code, 0);
+        assert_eq!(writer.join().unwrap().code, 0);
+    });
+    let published = std::fs::read(&artifact).unwrap();
+    assert!(published == original || published == other);
+    for entry in std::fs::read_dir(dir).unwrap() {
+        assert!(
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".vst-")
+        );
+    }
+    for (source, call, result) in [
+        (
+            "fn main(sink xs: ChunkSeq[ChunkSeq[i32]]) -> ChunkSeq[ChunkSeq[i32]] { xs }",
+            "main([[0],[],[-42,12]])",
+            "[[0], [], [-42, 12]]",
+        ),
+        (
+            "copy struct Reading { value: i16, on: bool }
+fn main(sink xs: ChunkSeq[Reading]) -> ChunkSeq[Reading] { xs }",
+            "main([{value:-17,on:true}])",
+            "[{value: -17, on: true}]",
+        ),
+        (
+            "copy enum Token { Empty, Count(i64), Flag(bool) }
+fn main(sink xs: ChunkSeq[Token]) -> ChunkSeq[Token] { xs }",
+            "main([empty,count(-42),flag(true)])",
+            "[empty, count(-42), flag(true)]",
+        ),
+        (
+            "fn main(sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }",
+            r#"main(["ab","","λ"])"#,
+            r#"["ab", "", "λ"]"#,
+        ),
+        (
+            "enum Items { Empty, Values(ChunkSeq[i16]) }
+fn main(sink xs: ChunkSeq[i16]) -> Items { Items::Values(xs) }",
+            "main([1,-2])",
+            "values([1, -2])",
+        ),
+        (
+            "fn main() -> ChunkSeq[i64] {
+    let mut xs = ChunkSeq::new[i64]();
+    xs.push(41);
+    xs.push(42);
+    xs
+}",
+            "main()",
+            "[41, 42]",
+        ),
+    ] {
+        build(source, WASM_TARGET);
+        run(&[], call, b"", result);
+    }
+    build(
+        r#"fn main(in xs: ChunkSeq[ChunkSeq[i32]]) -> i64 {
+    match xs.try_get(1) {
+        Option::Some(row) => wrapping_i64(row.try_get(0).unwrap_or(0)),
+        Option::None => -1,
+    }
+}"#,
+        WASM_TARGET,
+    );
+    run(&[], "main([[0],[-42]])", b"", "-42");
+    build(
+        r#"copy struct Reading { value: i16, on: bool }
+fn main(in xs: Slice[Reading]) -> i64 {
+    match xs.try_get(1) {
+        Option::Some(r) => if r.on { wrapping_i64(r.value) } else { -1 },
+        Option::None => -2,
+    }
+}"#,
+        WASM_TARGET,
+    );
+    run(
+        &[],
+        "main([{value:3,on:false},{value:-42,on:true}])",
+        b"",
+        "-42",
+    );
+    build(
+        r#"fn main(sink xs: ChunkSeq[i64]) -> i64 {
+    let mut ys = xs;
+    match ys.try_get_mut(1) {
+        Option::Some(n) => n = wrapping_add(n, 1),
+        Option::None => return -1,
+    }
+    ys.try_get(1).unwrap_or(0)
+}"#,
+        WASM_TARGET,
+    );
+    run(&[], "main([0,41])", b"", "42");
+    // Fifteen scalars plus a pointer/length pair force indirect lowering.
+    build(
+        r#"fn main(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64, a12: i64, a13: i64, a14: i64, in xs: Slice[i16]) -> i64 {
+    match xs.try_get(1) { Option::Some(n) => wrapping_add(a14, wrapping_i64(n)), Option::None => 0, }
+}"#,
+        WASM_TARGET,
+    );
+    run(
+        &[],
+        "main(0,0,0,0,0,0,0,0,0,0,0,0,0,0,50,[1,-8])",
+        b"",
+        "42",
+    );
+
+    // Growth may pin the buffer but must not pin later scratch with it.
+    build(
+        r#"fn main() -> i64 {
+    let mut live = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    loop {
+        if i == 512 { break; }
+        live.push(42);
+        let mut tmp = ChunkSeq::new[u8]();
+        tmp.resize(40000, 9);
+        if tmp.try_get(i).unwrap_or(0) != 9 { return -1; }
+        i = wrapping_add(i, 1);
+    }
+    if live.try_get(511).unwrap_or(0) == 42 { 512 } else { -2 }
+}"#,
+        WASM_TARGET,
+    );
+    run(&["-W", &memory_limit], "main()", b"", "512");
+    // Suspension precedes the loop. The return path resumes the clause
+    // after scratch reclamation. Both CLI targets can emit WasmFX.
+    const RUN_FX: &[&str] = &["-W", "stack-switching=y"];
+    for (target, flags) in [(WASM_TARGET, RUN_FX), (PREVIEW_3, RUN_P3)] {
+        build(
+            r#"linear effect Ask { fn ask() -> i64; }
+copy struct Pair { first: i64, second: i64 }
+fn main() -> i64 {
+    handle Ask in {
+        let mut p = Pair { first: 0, second: Ask::ask() };
+        loop {
+            if p.first == 1000000 { break; }
+            p = Pair { first: wrapping_add(p.first, p.second), second: p.second };
+        }
+        p.first
+    } with {
+        return x => x,
+        ask(k) => wrapping_add(k(1), 1),
+    }
+}"#,
+            target,
+        );
+        let limited = [flags, &["-W", memory_limit.as_str()]].concat();
+        run(&limited, "main()", b"", "1000001");
+        // Fresh sequence storage is local to the resumed computation.
+        build(
+            r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in {
+        let step = Ask::ask();
+        let mut i: i64 = 0;
+        loop {
+            if i == 1000000 { break; }
+            let scratch = ChunkSeq::with_capacity[u8](64);
+            if scratch.len() == 0 { i = wrapping_add(i, step); }
+        }
+        i
+    } with {
+        return x => x,
+        ask(k) => wrapping_add(k(1), 1),
+    }
+}"#,
+            target,
+        );
+        run(&limited, "main()", b"", "1000001");
+        // The continuation stays parked until the clause loop exits.
+        build(PARKED_CLAUSE, target);
+        run(&limited, "main()", b"", "1000001");
+    }
+    for source in [
+        // A surviving borrowed view must remain valid through compaction.
+        r#"fn count(in xs: Slice[i64]) -> i64 {
+    let mut bytes = ChunkSeq::new[i64]();
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        if i % 2 == 0 {
+            bytes.push(i);
+        } else {
+            if bytes.try_get(0).unwrap_or(-1) != wrapping_sub(i, 1) { return -1; }
+            bytes = ChunkSeq::new[i64]();
+        }
+        i = wrapping_add(i, xs.try_get(0).unwrap_or(-1));
+    }
+    i
+}
+fn main() -> i64 {
+    let mut xs = ChunkSeq::new[i64]();
+    xs.push(1);
+    count(in xs.as_slice())
+}"#,
+        r#"fn main() -> i64 {
+    let mut bytes = ChunkSeq::new[i64]();
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        if i % 2 == 0 {
+            bytes.push(i);
+        } else {
+            if bytes.try_get(0).unwrap_or(-1) != wrapping_sub(i, 1) { return -1; }
+            bytes = ChunkSeq::new[i64]();
+        }
+        i = wrapping_add(i, 1);
+    }
+    i
+}"#,
+        r#"fn main() -> i64 {
+    let mut text = String::with_capacity(8);
+    text.push_str("ABCDEFGH");
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        if i < 2 { text.push_str("12345678"); }
+        let mut tmp = ChunkSeq::new[i64]();
+        tmp.push(i);
+        i = wrapping_add(tmp.try_get(0).unwrap_or(0), 1);
+    }
+    if text == "ABCDEFGH1234567812345678" { i } else { -1 }
+}"#,
+        r#"fn advance(in xs: Slice[i64]) -> i64 {
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        let mut tmp = ChunkSeq::new[i64]();
+        tmp.push(i);
+        i = wrapping_add(tmp.try_get(0).unwrap_or(0), xs.try_get(0).unwrap_or(2));
+    }
+    i
+}
+fn main() -> i64 {
+    let mut xs = ChunkSeq::new[i64]();
+    xs.push(1);
+    advance(in xs.as_slice())
+}"#,
+        r#"copy struct Pair { first: i64, second: i64 }
+fn count(inout p: Pair) {
+    loop {
+        if p.first == 1000000 { break; }
+        p = Pair { first: wrapping_add(p.first, p.second), second: 1 };
+    }
+}
+fn main() -> i64 {
+    let mut p = Pair { first: 0, second: 1 };
+    count(inout p);
+    p.first
+}"#,
+        r#"linear effect Counter { fn next() -> i64; }
+copy struct Pair { first: i64, second: i64 }
+fn main() -> i64 {
+    handle Counter state s = Pair { first: 0, second: 1 } in {
+        loop {
+            if Counter::next() == 1000000 { break; }
+        }
+    } with {
+        return (x, s) => s.first,
+        next(s, k) => {
+            let n = wrapping_add(s.first, s.second);
+            k(n, Pair { first: n, second: 1 })
+        },
+    }
+}"#,
+        r#"fn main() -> i64 {
+    let mut live = ChunkSeq::new[i64]();
+    live.push(0);
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        if i < 64 { live.push(wrapping_add(i, 1)); }
+        let mut scratch = ChunkSeq::new[i64]();
+        scratch.push(i);
+        i = wrapping_add(scratch.try_get(0).unwrap_or(0), 1);
+    }
+    if live.try_get(64).unwrap_or(-1) == 64 { i } else { -1 }
+}"#,
+        r#"fn main() -> i64 {
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        let mut tmp = ChunkSeq::new[i64]();
+        tmp.push(i);
+        i = wrapping_add(tmp.try_get(0).unwrap_or(0), 1);
+    }
+    i
+}"#,
+        r#"struct Pair { first: i64, second: i64 }
+fn main() -> i64 {
+    let mut p = Pair { first: 0, second: 1 };
+    loop {
+        if p.first == 1000000 { break; }
+        p = Pair { first: wrapping_add(p.first, p.second), second: 1 };
+    }
+    p.first
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+struct Pair { first: i64, second: i64 }
+fn main() -> i64 {
+    handle Ask in {
+        let mut p = Pair { first: 0, second: 1 };
+        loop {
+            if p.first == 1000000 { break; }
+            p = Pair { first: wrapping_add(p.first, Ask::ask()), second: 1 };
+        }
+        p.first
+    } with {
+        return x => x,
+        ask(k) => k(1),
+    }
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    let mut total = 0;
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        let n = handle Ask in { Ask::ask() } with {
+            return x => x,
+            ask(k) => k(1),
+        };
+        total = wrapping_add(total, n);
+        i = wrapping_add(i, 1);
+    }
+    total
+}"#,
+        r#"fn count(inout i: i64) {
+    loop {
+        if i == 1000000 { break; }
+        let mut xs = ChunkSeq::new[i64]();
+        xs.push(i);
+        i = wrapping_add(xs.try_get(0).unwrap_or(0), 1);
+    }
+}
+fn main() -> i64 {
+    let mut value = 0;
+    count(inout value);
+    value
+}"#,
+        r#"copy struct Pair { first: i64, second: i64 }
+fn main() -> i64 {
+    let mut p = Pair { first: 0, second: 1 };
+    for _i in 0..1000 {
+        for _j in 0..1000 {
+            let old = p;
+            p = Pair { first: wrapping_add(p.first, old.second), second: old.second };
+            if p.first % 2 == 0 { continue; }
+        }
+    }
+    p.first
+}"#,
+        r#"fn main() -> i64 {
+    let mut n = 0;
+    loop {
+        if n == 1000000 { break; }
+        let (xs, next) = (ChunkSeq::new[i64](), wrapping_add(n, 1));
+        n = wrapping_add(next, wrapping_i64(xs.len()));
+    }
+    n
+}"#,
+        r#"linear effect Counter { fn next() -> i64; }
+struct Pair { a: i64, b: i64 }
+fn main() -> i64 {
+    handle Counter state s = 0 in {
+        let mut p = Pair { a: 0, b: 1 };
+        loop {
+            if p.a == 1000000 { break; }
+            p = Pair { a: wrapping_add(p.a, Counter::next()), b: p.b };
+        }
+        p.a
+    } with {
+        return (x, s) => if x == s { s } else { -1 },
+        next(s, k) => k(1, wrapping_add(s, 1)),
+    }
+}"#,
+    ] {
+        build(source, WASM_TARGET);
+        run(&["-W", &memory_limit], "main()", b"", "1000000");
+    }
+
+    for source in [
+        r#"copy struct Pair { first: i64, second: i64 }
+copy enum Cell { Empty, Full(Pair) }
+const PAIR: Pair = Pair { first: 41, second: 1 };
+const VALUE: Cell = Cell::Full(PAIR);
+const UNUSED: Pair = Pair { first: 0, second: 0 };
+fn main() -> i64 {
+    match VALUE { Cell::Full(p) => p.first +% p.second, Cell::Empty => 0 }
+}"#,
+        r#"trait Stream[T] { fn next(inout self) -> Option[T]; }
+struct Number { value: i64 }
+impl Stream[i64] for Number {
+    fn next(inout self) -> Option[i64] { Option::Some(self.value) }
+}
+fn first(inout stream: dyn Stream[i64]) -> i64 {
+    for item in inout stream { return item; }
+    0
+}
+fn main() -> i64 {
+    let mut n = Number { value: 42 };
+    first(inout n)
+}"#,
+        // The standalone checker declines this borrowed frame in a
+        // handler. The package checker must check and lower the loop.
+        r#"gen fn items(value: i64) -> u64 eff [Fail[ArithOverflow]] {
+    yield 42;
+    yield widen_u64(narrow_u8(value));
+}
+fn main() -> u64 {
+    let mut cursor = items(256);
+    let mut total: u64 = 0;
+    let failed = handle Fail[ArithOverflow] in {
+        for n in inout cursor { total = wrapping_add(total, n); }
+        false
+    } with { return v => v, raise(_, _) => true, };
+    if failed { total } else { 0 }
+}"#,
+        r#"fn id[T](sink x: T) -> T { x }
+fn plus_one(x: i64) -> i64 { wrapping_add(x, 1) }
+fn main() -> i64 {
+    let f = id[fn(i64) -> i64](plus_one);
+    f(41)
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+fn get() -> i64 eff [Ask] { Ask::ask() }
+fn apply[r: eff](f: fn() -> i64 eff [r]) -> i64 eff [r] { f() }
+fn main() -> i64 {
+    handle Ask in { apply[eff [Ask]](get) } with {
+        return x => x,
+        ask(k) => k(42),
+    }
+}"#,
+    ] {
+        build(source, WASM_TARGET);
+        run(&[], "main()", b"", "42");
+    }
+
+    for source in [
+        r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => { let f = |n: i64| k(n); f(41) },
+    }
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => { let f = || k(41); f() },
+    }
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+linear effect Other { fn other() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => handle Other in { k(40) } with {
+            return x => wrapping_add(x, 1),
+            other(j) => j(0),
+        },
+    }
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+fn apply(sink f: linear fn(sink i64) -> i64) -> i64 { f(41) }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => apply(sink k),
+    }
+}"#,
+        r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => { let resume = k; let again = resume; again(41) },
+    }
+}"#,
+    ] {
+        build(source, PREVIEW_3);
+        run(RUN_P3, "main()", b"", "42");
+        run(RUN_P3, "", b"", "");
+    }
+    build(
+        r#"linear effect Counter { fn next() -> i64; }
+fn main() -> i64 {
+    handle Counter state s = 0 in {
+        wrapping_add(Counter::next(), Counter::next())
+    } with {
+        return (x, s) => wrapping_add(x, s),
+        next(s, k) => { let f = || k(s, wrapping_add(s, 1)); f() },
+    }
+}"#,
+        PREVIEW_3,
+    );
+    run(RUN_P3, "main()", b"", "3");
+    // A second operation suspends while the first clause is still active.
+    build(
+        r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { let a = Ask::ask(); wrapping_add(a, Ask::ask()) } with {
+        return x => wrapping_add(x, 1),
+        ask(k) => { let f = || k(41); f() },
+    }
+}"#,
+        PREVIEW_3,
+    );
+    run(RUN_P3, "main()", b"", "83");
+    let alias = std::fs::read_to_string(
+        repo().join("tests/fixtures/lockstep/accept_continuation_alias.ves"),
+    )
+    .unwrap();
+    build(&alias, "wasip3");
+    run(RUN_P3, "main()", b"", "7");
+    std::fs::write(
+        dir.join("invalid.ves"),
+        r#"linear effect Stdin { fn read_byte() -> u64; }
+fn main() -> u64 eff [Stdin] { Stdin::read_byte() }"#,
+    )
+    .unwrap();
+    let bad = compile("invalid.ves", PREVIEW_3);
+    assert_ne!(bad.code, 0);
+    assert!(
+        String::from_utf8_lossy(&bad.stderr)
+            .contains("wasm32-wasip3: entry: host capability Stdin")
+    );
+    std::fs::write(
+        dir.join("twice.ves"),
+        r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => { let f = || k(41); wrapping_add(f(), f()) },
+    }
+}"#,
+    )
+    .unwrap();
+    let twice = compile("twice.ves", PREVIEW_3);
+    assert_ne!(twice.code, 0);
+    assert!(String::from_utf8_lossy(&twice.stderr).contains("E0303"));
+
+    build(
+        r#"linear effect Stdout { fn write(s: String); }
+linear effect Clock { fn now_ns() -> u64; }
+fn main() -> u64 eff [Stdout,Clock] { Stdout::write("hello"); Clock::now_ns() }"#,
+        PREVIEW_3,
+    );
+    run(RUN_P3, "", b"", "hello");
+
+    for (target, flags) in [(WASM_TARGET, &[][..]), (PREVIEW_3, RUN_P3)] {
+        let with_dir = [flags, &["--dir", "."]].concat();
+        build(
+            r#"linear effect Stdin { fn read_byte() -> i64; }
+fn main() -> i64 eff [Stdin] {
+    Stdin::read_byte()
+}"#,
+            target,
+        );
+        run(flags, "main()", b"\xff", "255");
+        run(flags, "main()", b"", "-1");
+
+        let package = dir.join("copy");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            package.join("src/main.ves"),
+            r#"use @vesper-std/process::{read_wait, stdin_handle};
+use @vesper-std/fs::{write_path, read_path, create_dir, remove_dir_all, IoError};
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(12, 0);
+    let n = match read_wait(stdin_handle(), inout buf.as_slice_mut(), 1000) {
+        Result::Ok(x) => wrapping_u64(x),
+        Result::Err(_) => return 99,
+    };
+    handle Fail[IoError] in {
+        write_path(in "copy.txt".as_bytes(), in buf[0..n]);
+        create_dir(in "temporary");
+        create_dir(in "temporary/sub");
+        write_path(in "temporary/sub/nested.txt".as_bytes(), in buf[0..n]);
+        remove_dir_all(in "temporary");
+        read_path(in "copy.txt".as_bytes()).len()
+    } with {
+        return v => v,
+        raise(_, _) => 100,
+    }
+}"#,
+        )
+        .unwrap();
+        let manifest = |ceiling: &str| {
+            let stdlib = repo().join("packages/vesper-std");
+            let stdlib = stdlib.to_string_lossy().replace('\\', "/");
+            std::fs::write(
+                package.join("Loom.toml"),
+                format!(
+                    r#"[package]
+name = "@test/copy"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = [{ceiling}]
+
+[dependencies]
+"@vesper-std/process" = {{ version = "^0.1", path = "{stdlib}/process" }}
+"@vesper-std/fs" = {{ version = "^0.1", path = "{stdlib}/fs" }}
+"#
+                ),
+            )
+            .unwrap();
+        };
+        manifest(r#""Fail","Alloc","Ffi[StdProcess]","Ffi[StdFs]""#);
+        let copied = compile("copy", target);
+        assert_eq!(
+            copied.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&copied.stderr)
+        );
+        if target == PREVIEW_3 {
+            let bytes = std::fs::read(&artifact).unwrap();
+            let names = String::from_utf8_lossy(&bytes);
+            for import in [
+                "wasi:cli/stdin",
+                "wasi:filesystem/types",
+                "wasi:clocks/monotonic-clock",
+            ] {
+                assert!(names.contains(&format!("{import}@0.3.0")), "{import}");
+            }
+            assert!(!names.contains("@0.2."));
+        }
+        let data = b"hello\0world!";
+        run(flags, "main()", data, "100");
+        assert!(!dir.join("copy.txt").exists());
+        run(&with_dir, "main()", data, "12");
+        assert!(!dir.join("temporary").exists());
+        assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), data);
+        run(&with_dir, "main()", b"ab", "2");
+        assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), b"ab");
+        run(&with_dir, "main()", b"", "0");
+        std::fs::remove_file(dir.join("copy.txt")).unwrap();
+        let before = std::fs::read(&artifact).unwrap();
+        manifest(r#""Fail","Alloc","Ffi[StdProcess]""#);
+        let denied = compile("copy", target);
+        assert_ne!(denied.code, 0);
+        assert!(
+            String::from_utf8_lossy(&denied.stderr)
+                .contains("capability_ceiling: entry requires Ffi[StdFs]")
+        );
+        assert_eq!(std::fs::read(&artifact).unwrap(), before);
+        std::fs::write(
+            package.join("src/main.ves"),
+            r#"use @vesper-std/process::{read_wait, stdin_handle};
+pub fn main(wait: i64) -> i64 eff [Ffi[StdProcess]] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(12, 0);
+    if wait == 25 {
+        // Repeated cancellation must release both ends of the race.
+        for _i in 0..4 {
+            match read_wait(stdin_handle(), inout buf.as_slice_mut(), wait) {
+                Result::Ok(x) => if x != -1 { return -8; },
+                Result::Err(_) => return -9,
+            }
+        }
+    }
+    if wait == 100 {
+        let mut total: i64 = 0;
+        loop {
+            match read_wait(stdin_handle(), inout buf.as_slice_mut(), wait) {
+                Result::Ok(x) => {
+                    if x <= 0 { return if x == 0 { total } else { -8 }; }
+                    total = wrapping_add(total, x);
+                },
+                Result::Err(_) => return -9,
+            }
+        }
+    }
+    match read_wait(stdin_handle(), inout buf.as_slice_mut(), wait) {
+        Result::Ok(x) => x,
+        Result::Err(_) => -9,
+    }
+}"#,
+        )
+        .unwrap();
+        let timed = compile("copy", target);
+        assert_eq!(timed.code, 0, "{}", String::from_utf8_lossy(&timed.stderr));
+        run(flags, "main(-1)", b"abc", "3");
+        run(flags, "main(100)", b"abcdefghijklxyz", "15");
+        run(flags, "main(1000)", b"abc", "3");
+        run(flags, "main(1000)", b"", "0");
+        // A directory opened as stdin reports last-operation-failed. Dropping
+        // the error resource is required before the instance can exit cleanly.
+        #[cfg(target_os = "linux")]
+        {
+            let failed = Command::new(runtime)
+                .arg("run")
+                .args(flags)
+                .args(["--invoke", "main(1000)"])
+                .arg(&artifact)
+                .stdin(std::fs::File::open(dir).unwrap())
+                .output()
+                .unwrap();
+            assert!(failed.status.success());
+            assert_eq!(String::from_utf8_lossy(&failed.stdout).trim(), "-9");
+        }
+        // Keep a pipe open without supplying data. Close it on a deadline so a
+        // regression to a blocking read yields EOF instead of hanging the test.
+        let mut child = Command::new(runtime)
+            .arg("run")
+            .args(flags)
+            .args(["--invoke", "main(25)"])
+            .arg(&artifact)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = child.stdin.take().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        const PIPE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+        let guard = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(PIPE_DEADLINE);
+            drop(writer);
+        });
+        let output = child.wait_with_output().unwrap();
+        let _ = done.send(());
+        guard.join().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "-1");
+    }
+
+    // One instance, many calls. Canonical post-return must wait until the
+    // host owns every string, then release input, result and guest scratch.
+    build(
+        "fn main(sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }",
+        WASM_TARGET,
+    );
+    const PAYLOAD_BYTES: usize = 2048;
+    check_repeated_echo(&artifact, MEMORY_LIMIT_BYTES, PAYLOAD_BYTES);
+}
+
+fn check_wide_allocations(core: &[u8]) {
+    // Reserve virtual pages without constructing a GiB-sized host value.
+    // Touch both ends to catch growth of the wrong memory.
+    const PAGE: u32 = 65536;
+    const LARGE: u32 = (1 << 30) + PAGE;
+    const ALIGNMENT: u32 = 8;
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, core).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let realloc = instance
+        .get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "cabi_realloc")
+        .unwrap();
+    let ptr = realloc.call(&mut store, (0, 0, ALIGNMENT, LARGE)).unwrap();
+    let last = ptr.checked_add(LARGE - 1).unwrap();
+    for at in [ptr, last] {
+        memory.write(&mut store, at as usize, &[42]).unwrap();
+    }
+    let next = realloc.call(&mut store, (0, 0, ALIGNMENT, PAGE)).unwrap();
+    assert_eq!(next, last + 1);
+    assert!(
+        realloc
+            .call(&mut store, (0, 0, ALIGNMENT, u32::MAX))
+            .is_err()
+    );
+}
+
+fn check_repeated_echo(artifact: &Path, limit: usize, payload: usize) {
+    let engine = wasmtime::Engine::default();
+    let component = wasmtime::component::Component::from_file(&engine, artifact).unwrap();
+    let linker = wasmtime::component::Linker::new(&engine);
+    let limits = wasmtime::StoreLimitsBuilder::new()
+        .memory_size(limit)
+        .build();
+    let mut store = wasmtime::Store::new(&engine, limits);
+    store.limiter(|limits| limits);
+    let instance = linker.instantiate(&mut store, &component).unwrap();
+    const ENTRY_INTERFACE: &str = "vesper:program/entry@0.1.0";
+    let entry = instance
+        .get_export_index(&mut store, None, ENTRY_INTERFACE)
+        .unwrap();
+    let main = instance
+        .get_export_index(&mut store, Some(&entry), "main")
+        .unwrap();
+    let echo = instance
+        .get_typed_func::<(Vec<String>,), (Vec<String>,)>(&mut store, main)
+        .unwrap();
+    const CALLS: usize = 256;
+    let input = vec!["λ".to_owned(), String::new(), "x".repeat(payload)];
+    for _ in 0..CALLS {
+        let (result,) = echo.call(&mut store, (input.clone(),)).unwrap();
+        assert_eq!(result, input);
+    }
+}
+
 #[test]
 fn cli_front_answers_as_recorded() {
     if std::env::var_os(goldens::RECORD_ENV).is_some() {
@@ -4086,6 +5300,11 @@ fn cli_front_answers_as_recorded() {
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         check_forge_routes(&cli, &dir);
+        // Reuse the gate's compiler so the test only builds one CLI at a
+        // time within its memory reservation.
+        if let Some(runtime) = wasmtime_cli_bin() {
+            check_components(&cli, &fresh("wasm-targets"), &runtime);
+        }
         let mut families = Families(BTreeMap::new());
         let mut forge_answered = {
             let mut judge = Judge::new(Some(&cli), None, &repo, &dir, &mut families);

@@ -112,6 +112,14 @@ pub const OP_I64_EXTEND_I32_U: u8 = 173;
 pub const OP_I64_REINTERPRET_F64: u8 = 189;
 pub const OP_F64_REINTERPRET_I64: u8 = 191;
 pub const OP_REF_FUNC: u8 = 210;
+const OP_REF_NULL: u8 = 208;
+const OP_TABLE_GET: u8 = 37;
+const OP_TABLE_SET: u8 = 38;
+const TABLE_GROW: u64 = 15;
+const TABLE_SIZE: u64 = 16;
+// Table zero holds function pointers. Table one is present only when a
+// clause captures a continuation.
+const CONTINUATIONS: u64 = 1;
 pub const OP_CONT_NEW: u8 = 224;
 pub const OP_SUSPEND: u8 = 226;
 pub const OP_RESUME: u8 = 227;
@@ -140,6 +148,8 @@ const VIEW_BASE_OFFSET: u64 = 0;
 const VIEW_LEN_OFFSET: u64 = 8;
 const VIEW_DESCRIPTOR_BYTES: u64 = 16;
 pub const ABI_MEMORY: u8 = 1;
+// A MemArg with this flag has a memory index between alignment and offset.
+const MEMARG_HAS_MEMORY: u64 = 64;
 
 fn extended_view_tag() -> u64 {
     wrapping_shl_u64(EXTENDED_VIEW_LEN, wrapping_u32(wrapping_u64(WIDE_VIEW_LEN_SHIFT)))
@@ -429,6 +439,37 @@ impl Code {
         self.op_u(OP_CONT_NEW, widen_u64(cont_ty));
     }
 
+    pub fn get_continuation(inout self) {
+        self.op_u(OP_TABLE_GET, CONTINUATIONS);
+    }
+
+    pub fn set_continuation(inout self) {
+        self.op_u(OP_TABLE_SET, CONTINUATIONS);
+    }
+
+    pub fn clear_continuation(inout self, ct: u32) {
+        self.op(OP_REF_NULL);
+        sleb(inout self.bytes, wrapping_i64(widen_u64(ct)));
+        self.set_continuation();
+    }
+
+    pub fn reserve_continuation(inout self, ct: u32, depth: u32) {
+        self.global_get(depth);
+        self.op(OP_I32_WRAP_I64);
+        self.op_u(OP_PREFIX_FC, TABLE_SIZE);
+        uleb(inout self.bytes, CONTINUATIONS);
+        self.op(OP_I32_EQ);
+        self.open(OP_IF);
+        self.op(OP_REF_NULL);
+        sleb(inout self.bytes, wrapping_i64(widen_u64(ct)));
+        self.i32_const(1);
+        self.op_u(OP_PREFIX_FC, TABLE_GROW);
+        uleb(inout self.bytes, CONTINUATIONS);
+        // A failed grow traps on the immediately following table.set.
+        self.op(OP_DROP);
+        self.op(OP_END);
+    }
+
     pub fn suspend(inout self, tag: u32) {
         self.op_u(OP_SUSPEND, widen_u64(tag));
     }
@@ -464,6 +505,20 @@ impl Code {
     pub fn mem(inout self, op: u8, align: u64, offset: u64) {
         self.bytes.push(op);
         uleb(inout self.bytes, align);
+        uleb(inout self.bytes, offset);
+        self.count = wrapping_add(self.count, 1);
+    }
+
+    // Component records always use i32 addresses. On a wide heap they
+    // live in a separate memory from Vesper's i64-addressed objects.
+    pub fn cabi_mem(inout self, op: u8, align: u64, offset: u64) {
+        if !self.wide {
+            self.mem(op, align, offset);
+            return;
+        }
+        self.bytes.push(op);
+        uleb(inout self.bytes, MEMARG_HAS_MEMORY | align);
+        self.bytes.push(ABI_MEMORY);
         uleb(inout self.bytes, offset);
         self.count = wrapping_add(self.count, 1);
     }
@@ -515,14 +570,22 @@ impl Code {
     }
 
     pub fn memory_size(inout self) {
+        self.memory_size_at(HEAP_MEMORY);
+    }
+
+    pub fn memory_size_at(inout self, memory: u8) {
         self.bytes.push(OP_MEMORY_SIZE);
-        self.bytes.push(0);
+        uleb(inout self.bytes, widen_u64(memory));
         self.count = wrapping_add(self.count, 1);
     }
 
     pub fn memory_grow(inout self) {
+        self.memory_grow_at(HEAP_MEMORY);
+    }
+
+    pub fn memory_grow_at(inout self, memory: u8) {
         self.bytes.push(OP_MEMORY_GROW);
-        self.bytes.push(0);
+        uleb(inout self.bytes, widen_u64(memory));
         self.count = wrapping_add(self.count, 1);
     }
 

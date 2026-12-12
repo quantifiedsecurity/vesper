@@ -1,0 +1,204 @@
+// WASI 0.3 core signatures. The [canon] imports are resolved by the
+// component encoder to intrinsics, with the guest's memory and realloc.
+// All capabilities are selected from the reachable entry effect row.
+use self::module::{Builder};
+use self::host::{Host, i32s, i64s, sig};
+use self::err::{WErr};
+
+const NONE32: u32 = 4294967295;
+const CLI_TYPES: Str = "wasi:cli/types@0.3.0";
+const STDIN: Str = "wasi:cli/stdin@0.3.0";
+const STDOUT: Str = "wasi:cli/stdout@0.3.0";
+const STDERR: Str = "wasi:cli/stderr@0.3.0";
+const ENV: Str = "wasi:cli/environment@0.3.0";
+const CLOCK_TYPES: Str = "wasi:clocks/types@0.3.0";
+const CLOCK: Str = "wasi:clocks/monotonic-clock@0.3.0";
+const SYSTEM: Str = "wasi:clocks/system-clock@0.3.0";
+const FS: Str = "wasi:filesystem/types@0.3.0";
+const PREOPENS: Str = "wasi:filesystem/preopens@0.3.0";
+const VCL: Str = "vesper:cranelift/vcl@0.1.0";
+const WRITE: Str = "write-via-stream";
+const STREAM_ARGS: u64 = 3;
+const PAIR_ARGS: u64 = 2;
+const OPEN_ARGS: u64 = 7;
+const STAT_AT_ARGS: u64 = 5;
+const PATH_ARGS: u64 = 4;
+const READ_OFFSET: u64 = 1;
+const WRITE_OFFSET: u64 = 2;
+
+pub struct AsyncIo {
+    enabled: bool,
+    set_new: u32,
+    set_wait: u32,
+    set_drop: u32,
+    join: u32,
+    timer: u32,
+    cancel_task: u32,
+    drop_task: u32,
+    cancel_read: u32,
+    stream_new: u32,
+    cli_read: u32,
+    cli_drop: u32,
+    fs_read: u32,
+    fs_drop: u32,
+}
+
+pub fn async_io(enabled: bool) -> AsyncIo {
+    AsyncIo {
+        enabled,
+        set_new: NONE32,
+        set_wait: NONE32,
+        set_drop: NONE32,
+        join: NONE32,
+        timer: NONE32,
+        cancel_task: NONE32,
+        drop_task: NONE32,
+        cancel_read: NONE32,
+        stream_new: NONE32,
+        cli_read: NONE32,
+        cli_drop: NONE32,
+        fs_read: NONE32,
+        fs_drop: NONE32
+    }
+}
+
+fn line(inout dst: ChunkSeq[u8], in name: Str) {
+    dst.extend(in "  import ".as_bytes());
+    dst.extend(in name.as_bytes());
+    dst.extend(in ";\n".as_bytes());
+}
+
+pub fn world(in h: Host, inout dst: ChunkSeq[u8]) {
+    if h.i_stdin != NONE32 || h.i_stdout != NONE32 {
+        line(inout dst, in CLI_TYPES);
+    }
+    if h.i_stdin != NONE32 {
+        line(inout dst, in STDIN);
+    }
+    if h.i_stdout != NONE32 {
+        line(inout dst, in STDOUT);
+    }
+    if h.fs {
+        line(inout dst, in STDERR);
+    }
+    if h.env {
+        line(inout dst, in ENV);
+    }
+    let clock = h.i_clock != NONE32 || h.p3.timer != NONE32;
+    if clock || h.fs {
+        line(inout dst, in CLOCK_TYPES);
+    }
+    if clock {
+        line(inout dst, in CLOCK);
+    }
+    if h.fs {
+        line(inout dst, in SYSTEM);
+        line(inout dst, in FS);
+        line(inout dst, in PREOPENS);
+    }
+    if h.vcl {
+        line(inout dst, in VCL);
+    }
+}
+
+fn canon(inout b: Builder, in name: Str, params: u64, results: u64) -> u32 eff [Fail[WErr]] {
+    b.import(in CLI_TYPES.as_bytes(), in name.as_bytes(), in i32s(params), in i32s(results))
+}
+
+fn method(inout b: Builder, in name: Str, params: u64) -> u32 eff [Fail[WErr]] {
+    b.import(in FS.as_bytes(), in name.as_bytes(), in i32s(params), in i32s(0))
+}
+
+fn get_list(inout b: Builder, in iface: Str, in name: Str) -> u32 eff [Fail[WErr]] {
+    b.import(in iface.as_bytes(), in name.as_bytes(), in i32s(1), in i32s(0))
+}
+
+pub fn async_imports(
+    inout h: Host,
+    inout b: Builder,
+    stdin: bool,
+    polling: bool,
+    stdout: bool,
+    clock: bool
+) eff [Fail[WErr]] {
+    if clock {
+        h.i_clock = b.import(in CLOCK.as_bytes(), in "now".as_bytes(), in i32s(0), in i64s(1));
+    }
+    if h.env {
+        h.i_args = get_list(inout b, in ENV, in "get-arguments");
+        h.i_environ = get_list(inout b, in ENV, in "get-environment");
+        h.i_cwd = get_list(inout b, in ENV, in "get-initial-cwd");
+    }
+    if !stdin && !stdout && !h.fs {
+        return;
+    }
+    h.p3.set_new = canon(inout b, in "[canon]set.new", 0, 1);
+    h.p3.set_wait = canon(inout b, in "[canon]set.wait", PAIR_ARGS, 1);
+    h.p3.set_drop = canon(inout b, in "[canon]set.drop", 1, 0);
+    h.p3.join = canon(inout b, in "[canon]join", PAIR_ARGS, 0);
+    h.p3.cli_read = canon(inout b, in "[canon]cli.read", PAIR_ARGS, 1);
+    h.p3.cli_drop = canon(inout b, in "[canon]cli.drop", 1, 0);
+    if stdin {
+        h.i_stdin = get_list(inout b, in STDIN, in "read-via-stream");
+    }
+    if stdin || h.fs {
+        h.i_read_stream = canon(inout b, in "[canon]stream.read", STREAM_ARGS, 1);
+        h.i_drop_input = canon(inout b, in "[canon]stream.drop-readable", 1, 0);
+    }
+    if polling {
+        h.p3.timer = b.import(
+            in CLOCK.as_bytes(),
+            in "wait-for".as_bytes(),
+            in i64s(1),
+            in i32s(1)
+        );
+        h.p3.cancel_task = canon(inout b, in "[canon]task.cancel", 1, 1);
+        h.p3.drop_task = canon(inout b, in "[canon]task.drop", 1, 0);
+        h.p3.cancel_read = canon(inout b, in "[canon]stream.cancel-read", 1, 1);
+    }
+    if stdout {
+        h.stdout_slot = 0;
+    }
+    if stdout || h.fs {
+        h.i_stdout = b.import(in STDOUT.as_bytes(), in WRITE.as_bytes(), in i32s(1), in i32s(1));
+        h.p3.stream_new = b.import(
+            in CLI_TYPES.as_bytes(),
+            in "[canon]stream.new".as_bytes(),
+            in i32s(0),
+            in i64s(1)
+        );
+        h.i_write_stream = canon(inout b, in "[canon]stream.write", STREAM_ARGS, 1);
+        h.i_drop_out_stream = canon(inout b, in "[canon]stream.drop-writable", 1, 0);
+    }
+    if !h.fs {
+        return;
+    }
+    h.i_stderr = b.import(in STDERR.as_bytes(), in WRITE.as_bytes(), in i32s(1), in i32s(1));
+    h.p3.fs_read = canon(inout b, in "[canon]fs.read", PAIR_ARGS, 1);
+    h.p3.fs_drop = canon(inout b, in "[canon]fs.drop", 1, 0);
+    h.i_preopens = get_list(inout b, in PREOPENS, in "get-directories");
+    h.i_open_at = method(inout b, in "[method]descriptor.open-at", OPEN_ARGS);
+    h.i_read = b.import(
+        in FS.as_bytes(),
+        in "[method]descriptor.read-via-stream".as_bytes(),
+        in sig(STREAM_ARGS, READ_OFFSET, READ_OFFSET),
+        in i32s(0)
+    );
+    h.i_write = b.import(
+        in FS.as_bytes(),
+        in "[method]descriptor.write-via-stream".as_bytes(),
+        in sig(STREAM_ARGS, WRITE_OFFSET, WRITE_OFFSET),
+        in i32s(1)
+    );
+    h.i_stat = method(inout b, in "[method]descriptor.stat", PAIR_ARGS);
+    h.i_stat_at = method(inout b, in "[method]descriptor.stat-at", STAT_AT_ARGS);
+    h.i_sync = method(inout b, in "[method]descriptor.sync", PAIR_ARGS);
+    h.i_mkdir = method(inout b, in "[method]descriptor.create-directory-at", PATH_ARGS);
+    h.i_rmdir = method(inout b, in "[method]descriptor.remove-directory-at", PATH_ARGS);
+    h.i_unlink = method(inout b, in "[method]descriptor.unlink-file-at", PATH_ARGS);
+    h.i_rename = method(inout b, in "[method]descriptor.rename-at", OPEN_ARGS);
+    h.i_readdir = method(inout b, in "[method]descriptor.read-directory", PAIR_ARGS);
+    h.i_read_entry = canon(inout b, in "[canon]entries.read", STREAM_ARGS, 1);
+    h.i_drop_desc = method(inout b, in "[resource-drop]descriptor", 1);
+    h.i_drop_stream = canon(inout b, in "[canon]entries.drop", 1, 0);
+}

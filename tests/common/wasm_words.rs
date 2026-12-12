@@ -24,6 +24,18 @@ use vesper::wasm_backend::{
     WasmWorld,
 };
 
+/// Optimized and unoptimized, each with both effect lowerings.
+pub const WASM_CONFIG_COUNT: usize = 4;
+
+/// Pin the exact code from both emitters when an additional lowering
+/// changes the layout. Include the sizes and function counts so the two
+/// inputs have an unambiguous boundary.
+pub fn hash_core(hash: &mut blake3::Hasher, functions: usize, core: &[u8]) {
+    hash.update(&(functions as u64).to_le_bytes());
+    hash.update(&(core.len() as u64).to_le_bytes());
+    hash.update(core);
+}
+
 // ------------------------------------------------------------------ input
 
 /// Words of the wasm section, interning names and types through `enc`.

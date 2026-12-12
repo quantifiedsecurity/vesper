@@ -16,10 +16,10 @@
 
 use @vesper/check-data::util::{add, inc, u32_at, u64_at};
 use @vesper/check-data::types::{TyPass};
-use self::enc::{ValTy, vt};
+use self::enc::{ABI_MEMORY, HEAP_MEMORY, OP_I64_LOAD, ValTy, vt};
 use self::err::{WErr, werr};
 use self::lower::{Cell, L};
-use self::host::{abi_call, abi_reset_code};
+use self::host::{abi_reset_code};
 use self::module::{Builder};
 use self::vcl::{vcl_count, vcl_row};
 
@@ -82,6 +82,7 @@ const LIST_BYTES: u64 = 8;
 const LIST_PTR_OFFSET: u64 = 0;
 const LIST_LEN_OFFSET: u64 = 4;
 const ALIGN_WORD32: u64 = 2;
+const ALIGN_WORD64: u64 = 3;
 const OPTION_BLOCK_BYTES: u64 = 16;
 // `WErr` sites of the vcl lowering.
 const E_VCL_PASS_COUNT: u64 = 250;
@@ -275,11 +276,11 @@ pub fn result_offsets(row: u64) -> ChunkSeq[u64] {
 }
 
 impl L {
-    // The heap address `offset` bytes into the return area: a constant, or in
+    // The canonical address `offset` bytes into the return area: a constant, or in
     // a threaded module the running thread's own (`Host::ret_global`).
     fn ret_area_at(inout self, offset: u64) {
         if self.host.ret_global == NONE32 {
-            self.cur_fn.code.addr_const(add(self.host.ret_area, offset));
+            self.cur_fn.code.i32_const(wrapping_i64(add(self.host.ret_area, offset)));
             return;
         }
         self.cur_fn.code.global_get(self.host.ret_global);
@@ -287,7 +288,7 @@ impl L {
             self.cur_fn.code.i64_const(wrapping_i64(offset));
             self.cur_fn.code.op(OP_I64_ADD);
         }
-        self.cur_fn.code.addr();
+        self.cur_fn.code.op(OP_I32_WRAP_I64);
     }
 
     // A call of a Cranelift function (#2210): the import of its row
@@ -426,21 +427,16 @@ impl L {
         }
         let import = wrapping_add(self.host.i_vcl, wrapping_u32(row));
         let ret_val = self.local();
-        if wide {
-            let saved = self.local();
-            abi_call(inout self.cur_fn.code, in self.host, import, saved);
-        } else {
-            self.cur_fn.code.call(import);
-        }
+        self.cur_fn.code.call(import);
         if through_memory {
             let offsets = result_offsets(row);
             let mut part: u64 = 0;
             if ret == RET_WORD32 || ret == RET_WORD64 || ret == RET_OPTION {
                 self.ret_area_at(0);
                 if ret == RET_WORD32 {
-                    self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, 0);
+                    self.cur_fn.code.cabi_mem(OP_I64_LOAD32_U, ALIGN_WORD32, 0);
                 } else {
-                    self.cur_fn.code.load(0);
+                    self.cur_fn.code.cabi_mem(OP_I64_LOAD, ALIGN_WORD64, 0);
                 }
                 self.cur_fn.code.set(ret_val);
                 part = 1;
@@ -458,14 +454,18 @@ impl L {
                     self.cur_fn.code.op(OP_I32_WRAP_I64);
                 }
                 self.ret_area_at(at);
-                self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_PTR_OFFSET);
-                self.cur_fn.code.addr();
+                self.cur_fn.code.cabi_mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_PTR_OFFSET);
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
                 self.ret_area_at(at);
-                self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_LEN_OFFSET);
+                self.cur_fn.code.cabi_mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_LEN_OFFSET);
                 self.cur_fn.code.i64_const(wrapping_i64(u64_at(in back_sizes, j)));
                 self.cur_fn.code.op(OP_I64_MUL);
-                self.cur_fn.code.addr();
-                self.cur_fn.code.memory_copy();
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+                if wide {
+                    self.cur_fn.code.memory_copy_between(HEAP_MEMORY, ABI_MEMORY);
+                } else {
+                    self.cur_fn.code.memory_copy();
+                }
             }
         } else if ret == RET_WORD32 {
             self.cur_fn.code.op(OP_I64_EXTEND_I32_U);

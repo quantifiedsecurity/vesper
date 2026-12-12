@@ -362,6 +362,10 @@ pub fn replace_compiler_output(
     replace_path_inner(in path, in data, inout staged, false);
 }
 
+// WASI instances have independent counters, so concurrent writers can
+// choose the same staging name. Bound retries in a prepopulated directory.
+const STAGING_ATTEMPTS: u64 = 64;
+
 fn replace_path_inner(
     in path: Slice[u8],
     in data: Slice[u8],
@@ -371,25 +375,28 @@ fn replace_path_inner(
     staged = false;
     // The temporary file goes beside `path`, under a short name of its own
     // (so a target name near the file system's limit still works):
-    // "<dir>.vst-<16 hex digits>.tmp", the process id and a per-process
-    // counter. The host splits off the directory by the platform's rules.
+    // "<dir>.vst-<16 hex digits>.tmp", using the instance's counter.
     let cut = StdFs::vstd_fs_parent_len(in path);
     let mut temp: ChunkSeq[u8] = ChunkSeq::new[u8]();
     temp.extend(in path[0..cut]);
-    temp.push(46);
-    temp.push(118);
-    temp.push(115);
-    temp.push(116);
-    temp.push(45);
-    push_hex(inout temp, StdFs::vstd_fs_unique());
-    temp.push(46);
-    temp.push(116);
-    temp.push(109);
-    temp.push(112);
+    temp.extend(in ".vst-".as_bytes());
+    let prefix = temp.len();
     let mut err: u64 = 0;
-    let mut f = match StdFs::vstd_fs_open(in temp.as_slice(), mode_create_new(), inout err) {
-        Option::Some(f) => f,
-        Option::None => return raise_io(err),
+    let mut attempts: u64 = 0;
+    let mut f = loop {
+        temp.truncate(prefix);
+        push_hex(inout temp, StdFs::vstd_fs_unique());
+        temp.extend(in ".tmp".as_bytes());
+        attempts = wrapping_add(attempts, 1);
+        err = 0;
+        match StdFs::vstd_fs_open(in temp.as_slice(), mode_create_new(), inout err) {
+            Option::Some(file) => break file,
+            Option::None => {
+                if error_of(err).kind != already_exists() || attempts >= STAGING_ATTEMPTS {
+                    return raise_io(err);
+                }
+            },
+        }
     };
     staged = true;
     let failed = StdFs::vstd_fs_write(inout f, in data, inout err);

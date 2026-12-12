@@ -6,10 +6,12 @@
 //! For every single-file corpus program with a `main`, under each of the four
 //! option settings of tests/self_host_wasm_backend.rs, the Vesper backend fed
 //! by the package must produce the module (core, WIT, function count and
-//! handlers) it produces from the Rust input, or the same error, or the
-//! package must decline the program (the checker or the lowering the Vesper
-//! chain does not cover). `wasm_input_from_source_matches_rust_input` fails on
-//! any difference and reports what the declined programs lack.
+//! handlers) it produces from the Rust input, or the same error.
+//! `wasm_input_from_source_matches_rust_input` also fails on declines.
+//! The separate hand-written programs include erased streams for which
+//! the CLI uses the full package checker instead of this entry.
+//! The two generator pairs in `reviewed_outputs` require exact reviewed
+//! cores, matching interfaces and the evaluator's answer on both inputs.
 #[path = "common/check_harness.rs"]
 mod check_harness;
 #[path = "common/check_words.rs"]
@@ -55,7 +57,7 @@ fn backend_package() -> &'static Package {
 }
 
 /// The option settings of tests/self_host_wasm_backend.rs `configs`.
-fn configs() -> [WasmOptions; 4] {
+fn configs() -> [WasmOptions; WASM_CONFIG_COUNT] {
     let mk = |optimize, effects| WasmOptions {
         optimize,
         effects,
@@ -222,6 +224,98 @@ fn compare(rust: &Outcome, vesper: &Outcome) -> Option<String> {
     }
 }
 
+fn run_generator(core: &[u8], wit: &str, options: &WasmOptions) -> String {
+    use wasmtime::component::{Component, Linker, Val};
+    let engine = wasmtime::Engine::default();
+    let bytes = wrap(core.to_vec(), wit, options.world);
+    let component = Component::new(&engine, bytes).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = Linker::new(&engine)
+        .instantiate(&mut store, &component)
+        .unwrap();
+    let iface = instance
+        .get_export_index(&mut store, None, vesper::wasm_backend::ENTRY_INTERFACE)
+        .unwrap();
+    let index = instance
+        .get_export_index(&mut store, Some(&iface), ENTRY)
+        .unwrap();
+    let mut result = [Val::Bool(false)];
+    instance
+        .get_func(&mut store, index)
+        .unwrap()
+        .call(&mut store, &[], &mut result)
+        .unwrap();
+    match result[0] {
+        Val::S64(n) => n.to_string(),
+        Val::U64(n) => n.to_string(),
+        _ => panic!("unexpected generator result {result:?}"),
+    }
+}
+
+/// Two previously declined inputs have different, intentional lowerings.
+/// Vesper's EffStream::next calls the specialized frame directly. Rust
+/// also emits a forwarding trait shim. For the owned linear stream Vesper
+/// lowers the loop in Place IR, whereas Rust first desugars it to a match.
+/// Pin both outputs in configs() order and execute both for each setting.
+fn reviewed_outputs(name: &str) -> Option<[&'static str; WASM_CONFIG_COUNT]> {
+    const SCOPED_ROWS: &str = "tests/fixtures/bounded_generics/generator_scoped_rows.ves";
+    const LINEAR: &str = "tests/fixtures/lean_extract/linear_generator.ves";
+    const LINEAR_SWITCHING: &str =
+        "d5cc8fec3d951aeab0a060c812e96f2bb66be551f3263beb35afe595bac85561";
+    const LINEAR_PORTABLE: &str =
+        "2e2dcd18a6efbc1c47433dc477f4542cc286165afa0981c9c29941e84e453265";
+    let path = std::path::Path::new(name);
+    if path.ends_with(SCOPED_ROWS) {
+        Some([
+            "37ab4db26b1f49ddf261c800b9454edbf610134f78e8f49e0700860e431ce896",
+            "2a8b7ee24aa82aa33b2154b1ce7c70a86a62c91d0411b281aadebccad66c25d2",
+            "f4090098b1fbf2c05b947849f4695ecb656fd8a6d3351bc8711f227c97a54421",
+            "4908aa531c25c5e2a40ae50263b4994475884d4d743569de6378035bf75c325d",
+        ])
+    } else if path.ends_with(LINEAR) {
+        Some([
+            LINEAR_SWITCHING,
+            LINEAR_SWITCHING,
+            LINEAR_PORTABLE,
+            LINEAR_PORTABLE,
+        ])
+    } else {
+        None
+    }
+}
+
+fn check_reviewed_pair(
+    rust: &Outcome,
+    vesper: &Outcome,
+    expected_hash: &str,
+    world: &vesper::check::World,
+    options: &WasmOptions,
+) {
+    let expected = vesper::runtime::Runtime::new(world)
+        .run(ENTRY, vec![])
+        .unwrap()
+        .to_string();
+    let mut hash = blake3::Hasher::new();
+    let mut interface = None;
+    for module in [rust, vesper] {
+        let Outcome::Module {
+            core,
+            functions,
+            wit,
+            handlers,
+        } = module
+        else {
+            panic!("expected generator module, got {module:?}");
+        };
+        if let Some(previous) = interface.replace((wit, handlers)) {
+            assert_eq!(previous, (wit, handlers));
+        }
+        hash_core(&mut hash, *functions, core);
+        assert_eq!(run_generator(core, wit, options), expected);
+    }
+    assert_eq!(hash.finalize().to_hex().as_str(), expected_hash);
+}
+
 #[test]
 fn wasm_input_from_source_matches_rust_input() {
     on_compiler_stack(differential);
@@ -248,6 +342,7 @@ struct Tally {
     cases: usize,
     compared: usize,
     identical: usize,
+    reviewed: usize,
     declined: BTreeMap<(u64, u64), usize>,
     diffs: Vec<String>,
 }
@@ -262,11 +357,16 @@ impl Tally {
             return;
         }
         self.cases += 1;
+        let reviewed = reviewed_outputs(name);
         for (k, o) in configs().iter().enumerate() {
             let Some(program) = backend_program(&world, o) else {
+                self.diffs
+                    .push(format!("{name} [{k}]: missing reference program"));
                 continue;
             };
             let Some(rust_input) = wasm_input(&world, &program, ENTRY, o) else {
+                self.diffs
+                    .push(format!("{name} [{k}]: missing reference input"));
                 continue;
             };
             let vesper_bytes = match vesper_input(source, o) {
@@ -284,6 +384,12 @@ impl Tally {
                 dump(name, k, &rust_input, &vesper_bytes);
             }
             let (rust_out, vesper_out) = (backend(&rust_input), backend(&vesper_bytes));
+            if let Some(expected) = reviewed {
+                dump_cores(name, k, &rust_out, &vesper_out);
+                check_reviewed_pair(&rust_out, &vesper_out, expected[k], &world, o);
+                self.reviewed += 1;
+                continue;
+            }
             match compare(&rust_out, &vesper_out) {
                 None => self.identical += 1,
                 Some(why) => {
@@ -296,8 +402,8 @@ impl Tally {
 
     fn finish(&self) {
         eprintln!(
-            "programs {}, compared {}, identical {}, declined by (status, code) {:?}",
-            self.cases, self.compared, self.identical, self.declined
+            "programs {}, compared {}, identical {}, reviewed {}, declined by (status, code) {:?}",
+            self.cases, self.compared, self.identical, self.reviewed, self.declined
         );
         for d in self.diffs.iter().take(MAX_REPORTED_DIFFS) {
             eprintln!("DIFF {d}");
@@ -321,6 +427,11 @@ fn differential() {
         }
     }
     t.finish();
+    assert!(
+        t.declined.is_empty(),
+        "single-file corpus declines: {:?}",
+        t.declined
+    );
 }
 
 /// Programs that reach each part of the section: arithmetic, data, a closure,

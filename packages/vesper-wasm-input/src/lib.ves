@@ -4,7 +4,7 @@
 // Rust-free `vesper build --target wasm32-wasip2` (slice E of #6558).
 //
 // The chain: @vesper/check-lower-input's typed world and Place IR lowering
-// (`lowered_with_calls`, which also gives the checker's call type arguments),
+// (`lowered_with_facts`, which also gives the checker's call type arguments),
 // then the optimizer the driver runs over the program, then the bytes the
 // backend reads: the names, types, world and program of @vesper/place-ir,
 // and the wasm section (@vesper/wasm-backend's `read_facts`): the options,
@@ -24,7 +24,7 @@ use @vesper/check-data::util::{add, inc, inc32, n32, put_text_words, u32_at, u64
 use @vesper/check-data::world::{
     Adt, EffectRow, Field, Generic, SpanRow, Variant, World, set_by_symbol
 };
-use @vesper/check-lower-input::{lowered_with_calls};
+use @vesper/check-lower-input::{lowered_with_facts};
 use @vesper/driver-front::ir::{IrStatus, optimize_program};
 use @vesper/place-ir::{
     FnRow, InstRow, PathRow, PoolRow, Program, kept_functions_by_name, put_names,
@@ -97,8 +97,7 @@ pub enum WasmInputStatus: _ {
     OptimizerDeclined = 2,
     // The world has the `Box` prelude, which the IR optimizer does not run on
     // (`IrStatus::BoxActive`): `input` holds the unoptimized program's input.
-    // It is no component's input, but an export the backend refuses is
-    // refused whatever the optimizer does.
+    // The component backend can still consume this checked IR.
     BoxUnoptimized = 3,
 }
 
@@ -630,7 +629,7 @@ fn renumber_words(
 
 // The wasm section after the program: the options, the entry, the capability
 // effects, the signatures, the call type arguments (`calls`, as
-// `lowered_with_calls` gives them) and the payload facts.
+// `lowered_with_facts` gives them) and the payload facts.
 fn put_section(
     inout r#out: Words,
     inout l: L,
@@ -1261,7 +1260,7 @@ pub fn wasm_input_source(
     inout code: u64
 ) -> u64 {
     let mut calls = ChunkSeq::new[u64]();
-    let mut l = match lowered_with_calls(in source, in a, inout code, inout calls) {
+    let mut l = match lowered_with_facts(in source, in a, true, inout code, inout calls) {
         Option::Some(l) => l,
         Option::None => return WasmInputStatus::LoweringDeclined,
     };
@@ -1329,10 +1328,13 @@ pub fn wasm_input_case(in case: Str) -> ChunkSeq[u64] {
         inout input,
         inout code
     );
-    r#out.push(status);
-    if status == WasmInputStatus::Written {
+    // Exercise the same checked input as the CLI when Box prevents IR
+    // optimization. A decline here would skip the backend comparison.
+    if status == WasmInputStatus::Written || status == WasmInputStatus::BoxUnoptimized {
+        r#out.push(WasmInputStatus::Written);
         put_text_words(inout r#out, in input.as_slice());
     } else {
+        r#out.push(status);
         r#out.push(code);
     }
     r#out

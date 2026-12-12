@@ -22,6 +22,9 @@ use @vesper/check-collect::{
     Collected, Entry, Norm, entry_at, key_text, label_index, name_is, name_text, norm_of,
     region_active, shift_of, sorted_keys, source_name, word32
 };
+use @vesper/check-core-typing::exprs::{
+    Ck, ANSWER_START, ANSWER_END, ANSWER_WIDTH, answered_function
+};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{RECEIVER_MARKER_PREFIX};
 use @vesper/check-data::types::{EffNode, TyKind};
@@ -179,7 +182,15 @@ const SRC_REGION: u8 = 9;
 // whole) or a handler's outer bindings its state or body could move, and a
 // handler's outgoing effects (an empty function type carrying the row, or
 // NONE32 when unknown).
+copy struct Method {
+    start: u64,
+    end: u64,
+    name: u64,
+    pass: u64
+}
+
 pub struct Facts {
+    methods: ChunkSeq[Method],
     starts: ChunkSeq[u64],
     ends: ChunkSeq[u64],
     exact: ChunkSeq[bool],
@@ -194,6 +205,7 @@ pub struct Facts {
 
 pub fn facts_new() -> Facts {
     Facts {
+        methods: ChunkSeq::new[Method](),
         starts: ChunkSeq::new[u64](),
         ends: ChunkSeq::new[u64](),
         exact: ChunkSeq::new[bool](),
@@ -203,6 +215,41 @@ pub fn facts_new() -> Facts {
         rows: ChunkSeq::new[u32](),
         known: ChunkSeq::new[bool]()
     }
+}
+
+// Pass two selects the conformance in scope at each call. Preserve that
+// selection before the section loses the checker and its model scopes.
+pub fn method_facts(inout f: Facts, in ck: Ck) {
+    for i in 0..(ck.answers.len() / ANSWER_WIDTH) {
+        let row = wrapping_mul(i, ANSWER_WIDTH);
+        let start = u64_or(in ck.answers, wrapping_add(row, ANSWER_START));
+        let end = u64_or(in ck.answers, wrapping_add(row, ANSWER_END));
+        let index = answered_function(in ck, start, end);
+        if index != NONE32 {
+            let sig = ck.fsig(index);
+            let pass = if sig.param_count == 0 {
+                0
+            } else {
+                widen_u64(ck.param(widen_u64(sig.param_start)).pass)
+            };
+            f.methods
+                .push(Method { start: start, end: end, name: widen_u64(sig.name), pass: pass });
+        }
+    }
+}
+
+fn method_at(in f: Facts, start: u64, end: u64) -> Option[Method] {
+    for i in 0..f.methods.len() {
+        match f.methods.try_get(i) {
+            Option::Some(m) => {
+                if m.start == start && m.end == end {
+                    return Option::Some(m);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
 }
 
 // Adds the facts of the closure or handler at `start..end`.
@@ -877,8 +924,27 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         w.push(tail);
         kind = X_BLOCK;
     } else if n.kind == A_CALL {
-        let c = expr(inout lw, inout ctx, in a, n.a, shift);
         let callee = expr_at(in a, n.a);
+        let mut kids = ChunkSeq::new[u64]();
+        let mut count = list_len(in a, n.c);
+        let c = match method_at(in lw.facts, s, t) {
+            Option::Some(method) => {
+                let target = lw.expr_count;
+                lw.exprs.push(X_NAME);
+                lw.exprs.push(widen_u64(wrapping_add(callee.start, shift)));
+                lw.exprs.push(widen_u64(wrapping_add(callee.end, shift)));
+                lw.exprs.push(method.name);
+                lw.expr_count = wrapping_add(target, 1);
+                if callee.kind == A_FIELD {
+                    let receiver = unmarked_receiver(in a, callee.a);
+                    kids.push(method.pass);
+                    kids.push(expr(inout lw, inout ctx, in a, receiver, shift));
+                    count = wrapping_add(count, 1);
+                }
+                target
+            },
+            Option::None => expr(inout lw, inout ctx, in a, n.a, shift),
+        };
         let class = if callee.kind == A_NAME {
             let t = name_text(in a, callee.a);
             intrinsic_class(in t.as_str())
@@ -886,7 +952,6 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
             0
         };
         let m = list_len(in a, n.c);
-        let mut kids = ChunkSeq::new[u64]();
         for i in 0..m {
             let arg = arg_node(in a, list_at(in a, n.c, i));
             kids.push(widen_u64(arg.pass));
@@ -899,7 +964,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         }
         w.push(c);
         w.push(class);
-        w.push(m);
+        w.push(count);
         w.extend(in kids.as_slice());
         w.push(k);
         w.extend(in ts.as_slice());

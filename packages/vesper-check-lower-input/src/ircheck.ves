@@ -20,6 +20,7 @@ use @vesper/ast::{Ast};
 use @vesper/check-core-typing::exprs::{Ck, actual_arg};
 use @vesper/check-data::names::{Names, OUT_INITIALIZE};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, substitute_row, vars_new};
+use @vesper/place-ir::codes::{PoolKind};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::{effectful_row};
 use @vesper/check-diagnostics::projections::{
@@ -619,6 +620,31 @@ fn view_pass(in views: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
         }
     }
     NO_VIEW
+}
+
+// Both view methods become TryGet. Only a mutable view needs a cell
+// pointing back to the original element when Wasm lowers the match.
+const SEQ_RECEIVER_PASS: u64 = 2;
+const TRY_GET: Str = "TryGet";
+
+pub fn mark_element_views(inout l: L, in views: ChunkSeq[u64]) {
+    if views.len() == 0 {
+        return;
+    }
+    for pos in 0..l.program.insts.len() {
+        let inst = l.program.inst(pos);
+        if inst.op != Op::Seq || inst.n <= SEQ_RECEIVER_PASS {
+            continue;
+        }
+        let pass = view_pass(in views, inst.s0, inst.s1);
+        if pass == NO_VIEW || pass == VIEW_PASS_IN {
+            continue;
+        }
+        let row = l.program.pool_row(l.program.op(inst.a));
+        if row.kind == PoolKind::MakeSeq && l.ctx.names.spells(row.label, in TRY_GET.as_bytes()) {
+            l.program.ops.try_set(add(inst.a, SEQ_RECEIVER_PASS), widen_u64(TyPass::Inout));
+        }
+    }
 }
 
 // The variables the call at span `s0..s1` instantiates (`world.calls`).
