@@ -73,6 +73,8 @@ fn main() -> i64 {
 ";
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn fuzzing_a_non_terminating_target_reports_invalid_runs() {
     let temp = Temp::new();
     let file = temp.write("spin.ves", MAGIC_SOURCE);
@@ -96,6 +98,8 @@ fn fuzzing_a_non_terminating_target_reports_invalid_runs() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn native_differential_compares_results_native_code_does_not_report() {
     // f64 results have no native result word; the evaluator's outcomes
     // (cross-checked against native code) still decide the comparison.

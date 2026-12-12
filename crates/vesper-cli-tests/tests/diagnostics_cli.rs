@@ -370,10 +370,11 @@ fn lsp(mut messages: Vec<Value>) -> Vec<Value> {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    writer.join().unwrap().unwrap();
+    let written = writer.join().unwrap();
     let bytes = reader.join().unwrap();
     let errors = errors.join().unwrap();
     assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+    written.unwrap();
     assert!(bytes.len() <= 8 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     let mut input = std::io::Cursor::new(bytes);
     let mut messages = Vec::new();
@@ -500,6 +501,8 @@ fn shadowed_binding_causes_do_not_point_back_to_consumed_outer_owner() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn eof_and_empty_metadata_stay_exact_in_stdio_and_client_labels_are_not_authority() {
     for source in [
         "// 🦀\r\nfn main(){\r\n",
@@ -534,6 +537,8 @@ fn eof_and_empty_metadata_stay_exact_in_stdio_and_client_labels_are_not_authorit
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn oversized_causal_batch_is_explicit_unavailable_without_partial_or_clamped_causes() {
     let source = format!(
         "// 🦀\r\nlinear struct Tx{{}} fn bad(sink tx:Tx){{{}}}",
@@ -557,6 +562,8 @@ fn oversized_causal_batch_is_explicit_unavailable_without_partial_or_clamped_cau
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn publication_capabilities_filter_only_optional_fields_independently() {
     let case = cases().remove(0);
     let file = File::new(case.source);

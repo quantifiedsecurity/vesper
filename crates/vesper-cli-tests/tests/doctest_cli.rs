@@ -38,6 +38,8 @@ fn help_and_argument_errors_follow_the_requested_output_contract() {
     }
 }
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn cli_runs_multiple_entries_once_with_shared_helper_and_exact_locations() {
     let source = "//! ```vesper,entry=first\n//! fn first() -> i64 { helper(41) }\n//! ```\n/// ```vesper,entry=second\n/// fn second() -> i64 { helper(8) }\n/// ```\nfn helper(x: i64) -> i64 { wrapping_add(x, 1) }\n";
     let out = invoke(source);
@@ -58,6 +60,8 @@ fn cli_runs_multiple_entries_once_with_shared_helper_and_exact_locations() {
     assert_eq!(r["examples"][1]["line"], 4);
 }
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn linear_leak_exact_code_passes_wrong_code_and_base_errors_fail() {
     let code = "/// ```vesper,compile_fail(E0302)\n/// fn bad() { let tx = Tx {}; }\n/// ```\nlinear struct Tx {}\n";
     let out = invoke(code);

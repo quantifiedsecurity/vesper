@@ -75,6 +75,8 @@ fn ok(output: &Output) {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lint` is not available in the Rust-free vesper yet")]
 fn lint_without_a_path_finds_the_package_root_from_a_subdirectory() {
     let package = Scratch::package();
     let out = vesper(&package.path("src"), &["lint", "--json"]);
@@ -110,6 +112,8 @@ fn lint_without_a_path_finds_the_package_root_from_a_subdirectory() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lint` is not available in the Rust-free vesper yet")]
 fn package_lint_reports_every_file_and_fails_after_all_of_them() {
     let package = Scratch::new(&[
         ("a_good.ves", "fn one() -> u64 {\n    1\n}\n"),
@@ -143,6 +147,8 @@ fn package_lint_reports_every_file_and_fails_after_all_of_them() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn doctests_without_a_path_run_native_compile_fail_and_simulated_examples() {
     let package = Scratch::package();
     let out = vesper(&package.path("src"), &["test", "--doc", "--json"]);
@@ -194,6 +200,8 @@ fn doctests_without_a_path_run_native_compile_fail_and_simulated_examples() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn package_doctests_skip_files_without_examples_and_require_at_least_one() {
     let package = Scratch::new(&[
         ("Loom.toml", MANIFEST),
@@ -228,6 +236,8 @@ fn codex_sections(html: &str) -> &str {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn rendered_doc_snapshot_has_badges_wire_rulers_and_typestate_graph() {
     let package = Scratch::new(&[
         ("src/ledger.ves", LEDGER),

@@ -435,6 +435,17 @@ fn masm_source_is_refused_for_other_targets() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+// Hosts outside `host_jit()` skip the body, so only the `.vsys` hosts expect the refusal.
+#[cfg_attr(
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    ),
+    should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")
+)]
 fn test_runner_refuses_a_called_assembly_backed_library() {
     if !host_jit() {
         return;

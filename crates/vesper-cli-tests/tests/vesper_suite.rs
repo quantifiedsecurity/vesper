@@ -129,6 +129,8 @@ fn run_suite() -> Value {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn every_vesper_test_passes_on_every_engine() {
     let report = run_suite();
     // Each converted family keeps the cases the converter wrote.

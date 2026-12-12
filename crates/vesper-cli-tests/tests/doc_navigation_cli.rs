@@ -166,11 +166,12 @@ impl Fixture {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        writer.join().unwrap().unwrap();
+        let written = writer.join().unwrap();
         let bytes = reader.join().unwrap();
         let errors = errors.join().unwrap();
         assert!(bytes.len() <= 16 * 1024 * 1024 && errors.len() <= 2 * 1024 * 1024);
         assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+        written.unwrap();
         let mut tail = bytes.as_slice();
         let mut replies = Vec::new();
         while !tail.is_empty() {
@@ -211,6 +212,8 @@ impl Drop for Fixture {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn current_unicode_crlf_doc_links_select_exact_original_declaration_names() {
     for source in [LOCAL.to_owned(), LOCAL.replace('\n', "\r\n")] {
         let fixture = Fixture::new();
@@ -268,6 +271,8 @@ fn current_unicode_crlf_doc_links_select_exact_original_declaration_names() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn rejected_and_excluded_links_return_null_while_other_resolved_links_navigate() {
     let fixture = Fixture::new();
     let uri = &fixture.uri;
@@ -389,6 +394,8 @@ fn current_edits_rejected_stale_transactions_close_and_reopen_keep_exact_identit
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn doc_resource_refusal_preserves_ordinary_lexical_definition_priority() {
     let fixture = Fixture::new();
     let uri = &fixture.uri;
@@ -409,6 +416,8 @@ fn doc_resource_refusal_preserves_ordinary_lexical_definition_priority() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn macro_preview_never_authorizes_original_source_doc_navigation_or_semantic_errors() {
     let fixture = Fixture::new();
     let uri = &fixture.uri;

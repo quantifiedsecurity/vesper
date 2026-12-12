@@ -47,6 +47,8 @@ fn text(o: &Output) -> String {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn planted_magic_value_is_found_only_with_native_coverage() {
     let file = fixture();
     let file = file.to_str().unwrap();
@@ -83,6 +85,8 @@ fn planted_magic_value_is_found_only_with_native_coverage() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn native_coverage_writes_regression_cases_and_saves_the_corpus() {
     let temp = Temp::new();
     let regressions = temp.path("regressions.ves");

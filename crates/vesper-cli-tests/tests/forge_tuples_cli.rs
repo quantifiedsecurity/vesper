@@ -285,6 +285,8 @@ const DUPLICATE: &str =
 const LEAK: &str = include_str!("../../../tests/fixtures/source_macro_tuples/linear_leak.ves");
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn real_unit_group_singleton_multiple_nested_and_slot_values_run_42() {
     for source in POSITIVE {
         let fixture = Fixture::new(source);
@@ -296,6 +298,8 @@ fn real_unit_group_singleton_multiple_nested_and_slot_values_run_42() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn tuple_repetition_preserves_distinct_actual_argument_and_header_anchors() {
     let report = Fixture::new(REPEATED).check(&[]);
     let expanded = report["expanded_source"].as_str().unwrap();
@@ -377,6 +381,8 @@ fn malformed_and_bounded_tuple_refusals_never_emit_partial_source() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn nested_generated_calls_cannot_hide_authority_but_source_slots_keep_their_origin() {
     Fixture::new(PURE).check(&[]);
     for (old, new) in [
@@ -469,11 +475,12 @@ fn run(mut messages: Vec<Value>) -> Vec<Value> {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    writer.join().unwrap().unwrap();
+    let written = writer.join().unwrap();
     let bytes = reader.join().unwrap();
     let errors = errors.join().unwrap();
     assert!(bytes.len() <= 16 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+    written.unwrap();
     let mut rest = bytes.as_slice();
     let mut replies = Vec::new();
     while !rest.is_empty() {
@@ -520,6 +527,8 @@ fn error(replies: &[Value], id: i32, code: i32) {
     assert!(response(replies, id).get("result").is_none());
 }
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn current_unsaved_tuple_previews_preserve_original_semantic_boundaries() {
     let uri = format!("untitled:tuples/{}", std::process::id());
     let changed = PURE.replace("wrapping_add(left, 1)", "left + 1");

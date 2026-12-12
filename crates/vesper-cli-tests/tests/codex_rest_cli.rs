@@ -91,6 +91,8 @@ fn pretty(v: &Value) -> String {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn heatmaps_and_search_index_match_their_goldens() {
     let dir = Scratch::new(&[("broker.ves", BROKER.as_bytes())]);
     let out = vesper(&dir.0, &["doc", "broker.ves", "--json"]);
@@ -158,6 +160,8 @@ const QUERIES: &[(&str, &[&str])] = &[
 ];
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn text_search_is_variance_aware_and_ranks_exact_and_proved_first() {
     let dir = Scratch::new(&[("broker.ves", BROKER.as_bytes())]);
     for (query, expected) in QUERIES {
@@ -211,6 +215,8 @@ fn text_search_is_variance_aware_and_ranks_exact_and_proved_first() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn bundle_ships_a_self_contained_search_page_with_the_same_matcher() {
     let dir = Scratch::new(&[("broker.ves", BROKER.as_bytes())]);
     ok(&vesper(&dir.0, &["doc", "broker.ves", "--bundle", "site"]));
@@ -294,6 +300,8 @@ fn audit_for(module: &str, olean: &[u8]) -> String {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn olean_certificates_link_from_a_loom_store_into_badges_and_bundles() {
     let olean = b"\x00olean certificate bytes";
     let audit = audit_for("CodexBroker", olean);
@@ -447,6 +455,8 @@ fn olean_certificates_link_from_a_loom_store_into_badges_and_bundles() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn heatmaps_explain_enums_unused_types_and_opaque_leaves() {
     let source = "copy enum Mode {\n    Fast,\n    Slow\n}\ncopy struct Cfg {\n    mode: Mode,\n    pair: (u64, u64),\n    n: u64\n}\nfn bump(inout c.{pair}: Cfg) {\n    let p = c.pair;\n}\nfn pick(in m: Mode) -> u64 {\n    0\n}\ncopy struct Unused {\n    a: u64\n}\n";
     let dir = Scratch::new(&[("cfg.ves", source.as_bytes())]);

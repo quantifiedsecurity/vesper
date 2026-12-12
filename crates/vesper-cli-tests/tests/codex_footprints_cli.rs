@@ -130,6 +130,8 @@ fn find<'a>(items: &'a Value, key: &str, value: &str) -> &'a Value {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn footprints_modes_and_capabilities_match_their_goldens() {
     let dir = Scratch::new(&[("account.ves", ACCOUNT.as_bytes())]);
     let out = vesper(&dir.0, &["doc", "account.ves", "--json"]);
@@ -318,6 +320,8 @@ const PACKAGE_QUERIES: &[(&str, &[&str])] = &[
 ];
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn package_index_spans_files_impls_models_and_generic_instantiation() {
     let dir = Scratch::package();
     let out = vesper(&dir.0, &["doc", ".", "--json"]);
@@ -396,6 +400,8 @@ fn package_index_spans_files_impls_models_and_generic_instantiation() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn package_bundle_links_every_page_and_matches_the_page_script() {
     let dir = Scratch::package();
     let out = vesper(&dir.0, &["doc", ".", "--bundle", "site"]);
@@ -491,6 +497,8 @@ fn audit_for(module: &str, olean: &[u8]) -> String {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn olean_certificates_publish_from_the_proof_audit_in_one_step() {
     let broker = include_str!("../../../crates/vesper-doc/examples/broker.ves");
     let olean = b"\x00one-step olean bytes";
@@ -586,6 +594,8 @@ fn olean_certificates_publish_from_the_proof_audit_in_one_step() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn package_doctests_share_one_module_across_files() {
     let dir = Scratch::package();
     let out = vesper(&dir.0, &["test", "--doc", "--json"]);
@@ -630,6 +640,8 @@ fn package_doctests_share_one_module_across_files() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn package_doctests_fall_back_per_file_when_names_collide() {
     let file = |entry: &str| {
         format!(
@@ -664,6 +676,8 @@ fn package_doctests_fall_back_per_file_when_names_collide() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn package_links_escape_file_names_and_generic_trait_impls_stay_distinct() {
     let source = "/// A value.\ncopy struct X {\n    v: i64\n}\n\n/// Converts a value.\ntrait Convert[T] {\n    fn convert(in self) -> T;\n}\n\nimpl Convert[i64] for X {\n    fn convert(in self) -> i64 {\n        self.v\n    }\n}\n\nimpl Convert[bool] for X {\n    fn convert(in self) -> bool {\n        true\n    }\n}\n";
     let manifest = PACKAGE_FILES[0].1.as_bytes();

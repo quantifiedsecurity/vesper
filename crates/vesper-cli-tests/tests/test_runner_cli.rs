@@ -203,6 +203,8 @@ fn directory_discovery_uses_loom_manifest_and_skips_non_test_helpers() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn package_tests_resolve_imports_for_cases_and_anvil_modes() {
     let temp = Temp::new(&[
         (
@@ -297,6 +299,8 @@ fn package_tests_resolve_imports_for_cases_and_anvil_modes() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn package_tests_call_vsys_from_a_path_dependency() {
     let temp = Temp::new(&[
         (
@@ -406,6 +410,8 @@ test {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn bad_imported_case_arguments_are_reported_at_the_row() {
     let temp = Temp::new(&[
         (
@@ -430,6 +436,8 @@ fn bad_imported_case_arguments_are_reported_at_the_row() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_kills_strong_suite_and_fails_on_surviving_mutant() {
     let strong = r#"
 fn add_positive(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] {
@@ -516,6 +524,8 @@ fn test_add_positive_weak() -> bool eff [Fail[ArithOverflow]] {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_replays_tests_against_a_dependency() {
     let temp = Temp::new(&[
         (
@@ -555,6 +565,8 @@ fn mutation_gate_replays_tests_against_a_dependency() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_validates_baseline_with_same_fuel_and_engine() {
     let source = r#"
 fn unused_helper() -> bool {
@@ -586,6 +598,8 @@ fn test_ok() -> bool {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_collects_and_tests_trait_impl_and_model_methods() {
     let strong = r#"
 copy struct Pair { a: i64, b: i64 }
@@ -666,6 +680,8 @@ fn test_only_positive() -> bool {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn parameterized_cases_report_separate_outcomes_and_can_be_filtered() {
     let source = r#"
 fn __vesper_test_case_0(a: i64, b: i64) -> i64 {
@@ -709,6 +725,8 @@ fn ordinary() -> bool { true }
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn invalid_parameterized_rows_report_the_case_location() {
     for (rows, expected) in [
         (
@@ -753,6 +771,8 @@ fn check_source_unit_tests(suites: &[(&str, usize)]) {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn standard_library_core_and_byte_source_unit_tests_pass() {
     check_source_unit_tests(&[
         ("packages/vesper-std/bytes/src/ct.ves", 17),
@@ -767,6 +787,8 @@ fn standard_library_core_and_byte_source_unit_tests_pass() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn standard_library_collection_source_unit_tests_pass() {
     check_source_unit_tests(&[
         ("packages/vesper-std/arena/src/lib.ves", 23),
@@ -780,6 +802,8 @@ fn standard_library_collection_source_unit_tests_pass() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn frontend_source_unit_tests_pass() {
     check_source_unit_tests(&[
         ("packages/vesper-ast/src/text.ves", 64),
@@ -788,6 +812,8 @@ fn frontend_source_unit_tests_pass() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn ported_crate_source_unit_tests_pass() {
     check_source_unit_tests(&[
         ("crates/vesper-crucible/vesper/src/lib.ves", 239),
@@ -829,6 +855,8 @@ test {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn test_blocks_keep_private_helpers_and_cases_in_the_module() {
     let source = r#"
 fn offset(value: i64) -> i64 { if value >= 0 { 5 } else { 0 } }

@@ -93,6 +93,8 @@ test {
 "#;
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn anvil_unifies_unit_property_simpulse_and_expect_error_via_cli() {
     let temp = TempDir::new(&[("anvil.ves", ANVIL_SUITE)]);
     let file = temp.path("anvil.ves");
@@ -148,6 +150,8 @@ fn property_result(temp: &TempDir) -> Value {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn property_cache_follows_the_selected_model() {
     let manifest =
         "[package]\nname = \"@test/model-cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
@@ -189,6 +193,8 @@ test { @test(cases = 4) fn prop_model(n: i64) -> bool { helper(n) } }
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn property_cache_tracks_reachable_functions_in_packages() {
     let manifest = "[package]\nname = \"@test/cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
     let source = r#"
@@ -244,6 +250,8 @@ test {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn standalone_negative_cache_tracks_type_declarations() {
     let temp = TempDir::new(&[("suite.ves", ANVIL_SUITE)]);
     let run = || {
@@ -274,6 +282,8 @@ fn standalone_negative_cache_tracks_type_declarations() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn anvil_property_failure_emits_shrunk_pin_and_vchrono_capsule() {
     let src = r#"
 @test(cases = 64)
@@ -305,6 +315,8 @@ fn prop_must_be_small(x: i64) -> bool {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn anvil_mutation_gate_replays_property_tests() {
     // A property-only suite: before property replay, every well-typed
     // mutant of `max_of` survived because no test ran against it.

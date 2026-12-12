@@ -147,6 +147,8 @@ fn top_trace_computes_latency_histograms_obligations_and_wait_cycles() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn top_executes_ves_module_and_reads_env_trace_path() {
     let f = Fixture::new();
     f.write_str("prog.ves", "fn main() -> i64 {\n    42\n}\n");
@@ -233,6 +235,8 @@ fn top_preserves_alternate_wait_for_cycles_sharing_a_suffix() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn top_source_module_observes_live_obligations_and_active_effects() {
     let f = Fixture::new();
     f.write_str(
@@ -436,6 +440,8 @@ fn top_chrono_uses_scheduler_transition_time_when_drained_at_end() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn top_source_module_does_not_abort_when_linear_count_exceeds_observer_capacity() {
     let f = Fixture::new();
     f.write_str(

@@ -289,6 +289,8 @@ fn extract_rejects_invalid_flags_and_forbidden_axiom_policies() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn extract_rejects_bad_source_empty_proofs_missing_lean_and_symlinks_without_writing_store() {
     // Parse error.
     let bad_syntax = Fixture::new(b"fn broken( {");

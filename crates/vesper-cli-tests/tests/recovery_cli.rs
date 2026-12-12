@@ -109,10 +109,12 @@ fn run(mut messages: Vec<Value>) -> Vec<Value> {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    writer.join().unwrap().unwrap();
+    let written = writer.join().unwrap();
     let bytes = reader.join().unwrap();
     let errors = errors.join().unwrap();
+    // A server that exits early may close stdin first; report its stderr before the write error.
     assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+    written.unwrap();
     assert!(bytes.len() <= 16 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     let mut cursor = std::io::Cursor::new(bytes);
     let mut output = Vec::new();
@@ -334,6 +336,8 @@ fn assert_independent_leak(publication: &Value, source: &str, uri: &str, status:
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn actual_member_recovery_preserves_real_leak_and_repairs_restore_strict_exhaustion() {
     let uri = "untitled:recovery/😀";
     let at = position(DAMAGED, span(DAMAGED, "tx.").start);
@@ -474,6 +478,8 @@ fn actual_member_recovery_preserves_real_leak_and_repairs_restore_strict_exhaust
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn incomplete_calls_and_missing_braces_keep_real_independent_siblings() {
     for damaged_body in ["unknown(}", "\r\n"] {
         let source = format!(
@@ -501,6 +507,8 @@ fn incomplete_calls_and_missing_braces_keep_real_independent_siblings() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn comments_strings_and_opaque_payloads_cannot_mint_sibling_declarations() {
     for (source, expected, opaque_kind) in [
         (
@@ -561,6 +569,8 @@ fn comments_strings_and_opaque_payloads_cannot_mint_sibling_declarations() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn lexical_and_generic_context_uncertainty_full_reparse_while_noop_is_unchanged() {
     for (source, next, kind) in [
         (
@@ -606,6 +616,8 @@ fn lexical_and_generic_context_uncertainty_full_reparse_while_noop_is_unchanged(
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn periodic_reset_and_closing_other_buffers_do_not_expose_old_recovery_snapshots() {
     let uri = "untitled:periodic";
     let other = "untitled:retained";
@@ -638,6 +650,8 @@ fn periodic_reset_and_closing_other_buffers_do_not_expose_old_recovery_snapshots
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn valid_body_reparse_header_fallback_and_rejected_edits_have_truthful_current_identity() {
     let uri = "untitled:incremental/🦀";
     let first = "//😀\r\nfn value()->u64{1}\r\nfn sibling()->u64{7}\r\n";
@@ -724,6 +738,8 @@ fn valid_body_reparse_header_fallback_and_rejected_edits_have_truthful_current_i
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn failed_recovery_update_discards_old_snapshot_and_resource_refusal_is_explicit() {
     let uri = "untitled:recovery-budget";
     let storm = format!("fn storm(){{{}}}", ";".repeat(20_000));

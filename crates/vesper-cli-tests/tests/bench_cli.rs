@@ -89,6 +89,8 @@ fn path(path: &Path) -> &str {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn real_source_arms_compile_once_then_execute_exact_counts() {
     let fixture = Fixture::new();
     let candidate_text = "fn helper()->u64{42} fn main()->u64{helper()}";
@@ -141,6 +143,8 @@ fn real_source_arms_compile_once_then_execute_exact_counts() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn signed_rank_reports_the_actual_measured_pairs_without_changing_the_gate() {
     let fixture = Fixture::new();
     let source = fixture.source("signed-rank.ves", "fn main()->u64{42}");
@@ -203,6 +207,8 @@ fn signed_rank_reports_the_actual_measured_pairs_without_changing_the_gate() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#2831); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn measurement_only_and_requested_insufficient_gate_have_different_exit_contracts() {
     let fixture = Fixture::new();
     let source = fixture.source("main.ves", "fn main()->u64{42}");
