@@ -17,8 +17,9 @@ use @vesper/ast::{
 use @vesper/ast::{ExprNode, GenericNode, ImplNode};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-collect::{
-    name_text, name_is, checked_collected_of, entry_at, key_text, sorted_keys, Entry, Srcs,
-    SRC_MODULE, SRC_STRINGS, SRC_OPTION, SRC_WIDTH, SRC_ATOMICS, SRC_FLOATS, SRC_SECRET, SRC_REGION
+    name_text, name_is, checked_collected_of, entry_at, key_text, sorted_keys, Entry, Collected,
+    closed_type_mode, SRC_MODULE, SRC_STRINGS, SRC_OPTION, SRC_WIDTH, SRC_ATOMICS, SRC_FLOATS,
+    SRC_SECRET, SRC_REGION
 };
 use @vesper/check-data::util::{push_decimal};
 use @vesper/doc::{pretty_json};
@@ -42,8 +43,8 @@ use self::emit::{
 use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::preflight::{extend_range};
 use self::walk::{
-    adt_node, variant_node, arg_node, clause_node, effect_node, effects_node, fn_node, item_node,
-    param_node, stmt_node
+    adt_node, field_node, variant_node, arg_node, clause_node, effect_node, effects_node, fn_node,
+    item_node, param_node, stmt_node
 };
 
 // How many functions, and how long a name, the report covers: far below
@@ -115,11 +116,6 @@ const EFFECT_FAIL: Str = "Fail";
 const EFFECT_ALLOC: Str = "Alloc";
 const EFFECT_CANCEL: Str = "Cancel";
 const TYPE_UNIT: Str = "Unit";
-const TYPE_STRING: Str = "String";
-const TYPE_STR: Str = "Str";
-const TYPE_OPTION: Str = "Option";
-const TYPE_RESULT: Str = "Result";
-const RESULT_ARGUMENTS: u64 = 2;
 const TYPE_SLICE: Str = "Slice";
 const TYPE_CHUNK_SEQ: Str = "ChunkSeq";
 const TYPE_RUNTIME_ERROR: Str = "RuntimeError";
@@ -248,17 +244,11 @@ fn generic_bound(in a: Ast, gens: u32, sym: u32) -> u8 {
 // covered types, the builtin `RuntimeError` and `ArithOverflow`, type
 // parameters, and `Slice` and `ChunkSeq` of one covered type.
 fn type_mode(in a: Ast, gens: u32, t: u32) -> u8 {
-    signature_mode(in a, gens, t, false)
-}
-
-// Search receives an already checked module. Its local non-generic
-// declarations carry the concrete mode even inside tuple signatures.
-fn signature_mode(in a: Ast, gens: u32, t: u32, search: bool) -> u8 {
     let n = type_at(in a, t);
     if n.kind == TYPE_TUPLE {
         let mut mode = MODE_COPY;
         for i in 0..list_len(in a, n.a) {
-            let part = signature_mode(in a, gens, list_at(in a, n.a, i), search);
+            let part = type_mode(in a, gens, list_at(in a, n.a, i));
             if part == NO_MODE {
                 return NO_MODE;
             }
@@ -266,25 +256,12 @@ fn signature_mode(in a: Ast, gens: u32, t: u32, search: bool) -> u8 {
         }
         return mode;
     }
-    if search && n.kind == TYPE_FUNCTION {
-        return wrapping_u8(n.d);
-    }
     if n.kind != TYPE_NAMED || n.a == none() {
         return NO_MODE;
     }
     let name = name_text(in a, n.a);
     let argc = list_len(in a, n.b);
     if argc == 0 {
-        if search {
-            if bytes_equal(in name.as_bytes(), in TYPE_UNIT.as_bytes()) {
-                return MODE_COPY;
-            }
-            if bytes_equal(in name.as_bytes(), in TYPE_STRING.as_bytes())
-                || bytes_equal(in name.as_bytes(), in TYPE_STR.as_bytes())
-            {
-                return MODE_AFFINE;
-            }
-        }
         if is_scalar(in name.as_bytes()) {
             return MODE_COPY;
         }
@@ -297,38 +274,13 @@ fn signature_mode(in a: Ast, gens: u32, t: u32, search: bool) -> u8 {
         {
             return MODE_COPY;
         }
-        if search {
-            for i in 0..a.m_items.len() {
-                let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
-                if item.kind == ITEM_ADT {
-                    let decl = adt_node(in a, item.node);
-                    if decl.name == n.a && list_len(in a, decl.generics) == 0 {
-                        return decl.mode;
-                    }
-                }
-            }
-        }
         return NO_MODE;
-    }
-    // Option and Result have one field of each type argument, with a
-    // copy lower bound. A non-copy payload raises the whole sum's mode.
-    if search
-        && ((argc == 1 && bytes_equal(in name.as_bytes(), in TYPE_OPTION.as_bytes()))
-            || (argc == RESULT_ARGUMENTS
-                && bytes_equal(in name.as_bytes(), in TYPE_RESULT.as_bytes())))
-    {
-        let mut mode = MODE_COPY;
-        for i in 0..argc {
-            let arg = signature_mode(in a, gens, list_at(in a, n.b, i), true);
-            mode = max_u8(mode, arg);
-        }
-        return mode;
     }
     if argc == 1
         && (bytes_equal(in name.as_bytes(), in TYPE_SLICE.as_bytes())
             || bytes_equal(in name.as_bytes(), in TYPE_CHUNK_SEQ.as_bytes()))
     {
-        let part = signature_mode(in a, gens, list_at(in a, n.b, 0), search);
+        let part = type_mode(in a, gens, list_at(in a, n.b, 0));
         if part == NO_MODE {
             return NO_MODE;
         }
@@ -693,12 +645,13 @@ fn plain_function(in a: Ast, id: u32, op: bool, search: bool) -> bool {
     if list_len(in a, f.generics) > MAX_GENERICS || list_len(in a, f.params) > MAX_PARAMETERS {
         return false;
     }
-    // Rust lists generic functions in unsupported_functions without
-    // attempting to instantiate or compare their parameter and result types.
-    let excluded = search && !op && unsupported_signature(in a, id);
-    let result = signature_mode(in a, f.generics, f.result, search);
-    if !excluded && (result == NO_MODE || (!search && result == MODE_LINEAR)) {
-        return false;
+    // Search uses the checked world's mode for closed signatures and
+    // lists functions with binders separately, without instantiating them.
+    if !search {
+        let result = type_mode(in a, f.generics, f.result);
+        if result == NO_MODE || result == MODE_LINEAR {
+            return false;
+        }
     }
     // Only the rendered report needs badges for known effects. Checked
     // search compares every instance structurally, including its label.
@@ -720,9 +673,11 @@ fn plain_function(in a: Ast, id: u32, op: bool, search: bool) -> bool {
         {
             return false;
         }
-        let mode = signature_mode(in a, f.generics, p.ty, search);
-        if !excluded && (mode == NO_MODE || (!search && mode == MODE_LINEAR)) {
-            return false;
+        if !search {
+            let mode = type_mode(in a, f.generics, p.ty);
+            if mode == NO_MODE || mode == MODE_LINEAR {
+                return false;
+            }
         }
     }
     true
@@ -775,7 +730,28 @@ fn admits(in a: Ast, in source: Slice[u8], search: bool) -> bool {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT {
             types = wrapping_add(types, 1);
-            if (!search && types > max_types()) || !plain_adt(in a, item.node) {
+            if search {
+                // The layout renderer needs concrete word sizes. Search
+                // needs only the modes of instantiated fields. Restrict
+                // field types to bounded trees without local ADT edges
+                // so the mode walk cannot expand an unbounded graph.
+                let decl = adt_node(in a, item.node);
+                if decl.wire || decl.tiled || list_len(in a, decl.generics) > MAX_GENERICS {
+                    return false;
+                }
+                for j in 0..list_len(in a, decl.variants) {
+                    let v = variant_node(in a, list_at(in a, decl.variants, j));
+                    for k in 0..list_len(in a, v.fields) {
+                        let f = field_node(in a, list_at(in a, v.fields, k));
+                        nodes = wrapping_add(nodes, type_nodes(in a, f.ty, 0));
+                        if nodes > MAX_MODULE_TYPE_NODES
+                            || type_mode(in a, decl.generics, f.ty) == NO_MODE
+                        {
+                            return false;
+                        }
+                    }
+                }
+            } else if types > max_types() || !plain_adt(in a, item.node) {
                 return false;
             }
             continue;
@@ -2439,6 +2415,7 @@ const SEARCH_EXACT_SCORE: u64 = 10;
 const SEARCH_COMPATIBLE_SCORE: u64 = 0;
 
 fn signature_matches(
+    in world: Collected,
     in a: Ast,
     id: u32,
     receiver: u32,
@@ -2446,7 +2423,7 @@ fn signature_matches(
     inout exact: bool
 ) -> bool {
     let f = fn_node(in a, id);
-    let result_mode = signature_mode(in a, f.generics, f.result, true);
+    let result_mode = closed_type_mode(in world, in a, f.result);
     if list_len(in a, f.params) != query.modes.len() || result_mode > query.result_mode {
         return false;
     }
@@ -2469,7 +2446,7 @@ fn signature_matches(
         } else {
             p.ty
         };
-        let required = signature_mode(in a, f.generics, ty, true);
+        let required = closed_type_mode(in world, in a, ty);
         let offered = query.modes.try_get(i).unwrap_or(NO_MODE);
         if offered > required {
             return false;
@@ -2528,7 +2505,7 @@ enum Candidate {
 
 // Resolve an implicit method receiver against the impl type. Generic
 // methods inherit the impl's binders even without binders of their own.
-fn compare_entry(in a: Ast, e: Entry, in query: SignatureQuery) -> Candidate {
+fn compare_entry(in world: Collected, in a: Ast, e: Entry, in query: SignatureQuery) -> Candidate {
     let mut receiver = none();
     if e.imp != none() {
         let block = a.impls.get_or(
@@ -2544,7 +2521,7 @@ fn compare_entry(in a: Ast, e: Entry, in query: SignatureQuery) -> Candidate {
         return Candidate::SearchUnsupported;
     }
     let mut exact = false;
-    if !signature_matches(in a, e.node, receiver, in query, inout exact) {
+    if !signature_matches(in world, in a, e.node, receiver, in query, inout exact) {
         return Candidate::SearchDifferent;
     }
     if exact {
@@ -2556,32 +2533,32 @@ fn compare_entry(in a: Ast, e: Entry, in query: SignatureQuery) -> Candidate {
 
 // A checker's function table includes the preludes selected by the source.
 // Each entry's type and symbol indices belong to its own lowered AST.
-fn compare_collected(in s: Srcs, e: Entry, in query: SignatureQuery) -> Candidate {
+fn compare_collected(in world: Collected, e: Entry, in query: SignatureQuery) -> Candidate {
     if e.src == SRC_MODULE {
-        return compare_entry(in s.module, e, in query);
+        return compare_entry(in world, in world.s.module, e, in query);
     }
     if e.src == SRC_STRINGS {
-        return compare_entry(in s.strings, e, in query);
+        return compare_entry(in world, in world.s.strings, e, in query);
     }
     if e.src == SRC_OPTION {
-        return compare_entry(in s.option, e, in query);
+        return compare_entry(in world, in world.s.option, e, in query);
     }
     if e.src == SRC_WIDTH {
-        return compare_entry(in s.width, e, in query);
+        return compare_entry(in world, in world.s.width, e, in query);
     }
     if e.src == SRC_ATOMICS {
-        return compare_entry(in s.atomics, e, in query);
+        return compare_entry(in world, in world.s.atomics, e, in query);
     }
     if e.src == SRC_FLOATS {
-        return compare_entry(in s.floats, e, in query);
+        return compare_entry(in world, in world.s.floats, e, in query);
     }
     if e.src == SRC_SECRET {
-        return compare_entry(in s.secret, e, in query);
+        return compare_entry(in world, in world.s.secret, e, in query);
     }
     if e.src == SRC_REGION {
-        return compare_entry(in s.region, e, in query);
+        return compare_entry(in world, in world.s.region, e, in query);
     }
-    compare_entry(in s.base, e, in query)
+    compare_entry(in world, in world.s.base, e, in query)
 }
 
 pub fn search_signatures(
@@ -2602,7 +2579,7 @@ pub fn search_signatures(
         let id = order.try_get(i).unwrap_or(none());
         let name = key_text(in world.c.functions, id);
         let entry = entry_at(in world.c.functions, id);
-        match compare_collected(in world.s, entry, in query) {
+        match compare_collected(in world, entry, in query) {
             Candidate::SearchUnsupported => {
                 if unsupported.len() != 0 {
                     unsupported.push(JSON_COMMA);
