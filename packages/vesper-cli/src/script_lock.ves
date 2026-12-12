@@ -9,7 +9,9 @@ use @vesper-std/hash::blake3::{Blake3, blake3_new_derive_key, digest_hex};
 use @vesper-std/toml::{Doc, parse};
 use @vesper/driver::{eq};
 use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
-use self::frontmatter::{Front, front_new, front_none, lock_entries, table_len, valid_utf8};
+use self::frontmatter::{
+    Front, front_new, front_none, invalid_package, lock_entries, table_len, valid_utf8
+};
 
 const DEPENDENCY_CONTEXT: Str = "vesper.script.dependency.v1";
 const INTERFACE_CONTEXT: Str = "vesper.script.interface.v1";
@@ -262,29 +264,41 @@ pub fn needs_digests(in path: Slice[u8], in front: Front, locked: bool) -> bool 
     locked || front.lock_count != 0 || front.has_lock_name || has_companion(in path)
 }
 
-// The lock entries of the companion `PATH.lock` into `entries`; false when
-// it does not read or has any shape this port leaves to the Rust launcher.
-fn companion_entries(in path: Slice[u8], inout entries: Front) -> bool eff [Ffi[StdFs]] {
+// Parse the companion as its own TOML document so syntax errors retain
+// the line, column and highlight in the lock file.
+fn companion_entries(in text: Slice[u8], inout entries: Front) -> LockCheck {
+    let d = parse(in text);
+    let root = match d.root_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            let message = d.error_text();
+            return LockCheck::LockError(invalid_package(in message.as_slice()));
+        },
+    };
+    // `Companion { lock }` takes the `lock` table and nothing else.
+    if !has_one_field(in d, root) {
+        return LockCheck::LockDeclined;
+    }
+    match d.field(root, KEY_LOCK) {
+        Option::Some(id) => {
+            if lock_entries(in d, id, inout entries) {
+                return LockCheck::LockOk;
+            }
+        },
+        Option::None => (),
+    }
+    LockCheck::LockDeclined
+}
+
+fn read_companion(in path: Slice[u8], inout entries: Front) -> LockCheck eff [Ffi[StdFs]] {
     let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
     lock.extend(in path);
     lock.extend(in COMPANION_SUFFIX.as_bytes());
     let text = match read_text(in lock.as_slice()) {
         Option::Some(t) => t,
-        Option::None => return false,
+        Option::None => return LockCheck::LockDeclined,
     };
-    let d = parse(in text.as_slice());
-    let root = match d.root_id() {
-        Option::Some(id) => id,
-        Option::None => return false,
-    };
-    // `Companion { lock }` takes the `lock` table and nothing else.
-    if !has_one_field(in d, root) {
-        return false;
-    }
-    match d.field(root, KEY_LOCK) {
-        Option::Some(id) => lock_entries(in d, id, inout entries),
-        Option::None => false,
-    }
+    companion_entries(in text.as_slice(), inout entries)
 }
 
 fn has_one_field(in d: Doc, id: u32) -> bool {
@@ -330,7 +344,7 @@ fn record_count(in records: Slice[u8]) -> u64 {
 }
 
 // Whether the name at `a` orders before the one at `b` in `records`.
-fn name_before(in records: Slice[u8], a: u64, b: u64) -> bool {
+pub fn name_before(in records: Slice[u8], a: u64, b: u64) -> bool {
     let mut x = a;
     let mut y = b;
     let (a_start, a_end) = field(in records, inout x);
@@ -393,10 +407,11 @@ pub fn verify_lock(
             return LockCheck::LockError(copy_text(in LOCK_BOTH));
         }
         let mut read = front_new(front_none());
-        if !companion_entries(in path, inout read) {
-            return LockCheck::LockDeclined;
+        match read_companion(in path, inout read) {
+            LockCheck::LockOk => entries = read,
+            LockCheck::LockError(message) => return LockCheck::LockError(sink message),
+            LockCheck::LockDeclined => return LockCheck::LockDeclined,
         }
-        entries = read;
     }
     if !locked && entries.lock_count == 0 {
         return LockCheck::LockOk;
@@ -478,4 +493,20 @@ fn copy_text(in text: Str) -> ChunkSeq[u8] {
     let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r.extend(in text.as_bytes());
     r
+}
+
+test {
+    fn test_invalid_companion_retains_toml_error() -> bool {
+        let mut entries = front_new(front_none());
+        match companion_entries(in "# lock\nincomplete\n".as_bytes(), inout entries) {
+            LockCheck::LockError(message) =>
+                message
+                    .as_slice()
+                    .eq(
+                        in "E0115: TOML parse error at line 2, column 11\n  |\n2 | incomplete\n  |           ^\nexpected `.`, `=`\n"
+                            .as_bytes()
+                    ),
+            _ => false,
+        }
+    }
 }

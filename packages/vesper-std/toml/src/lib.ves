@@ -216,10 +216,7 @@ impl Doc {
         Option::Some(fields)
     }
 
-    // The key of the `index`th entry of table `id`, in source order. Read
-    // one entry at a time: a `TableField` copied out of `table_fields`
-    // aliases its name in a native build.
-    pub fn entry_name(in self, id: u32, index: u64) -> Option[ChunkSeq[u8]] {
+    fn entry_at(in self, id: u32, index: u64) -> Option[Ent] {
         let table = node(in self.nodes, id);
         if table.kind != K_TABLE && table.kind != K_INLINE {
             return Option::None;
@@ -232,33 +229,50 @@ impl Doc {
             }
             let row = ent(in self.ents, entry);
             if at == index {
-                let mut name = ChunkSeq::new[u8]();
-                name.extend(in self.text[row.koff..wrapping_add(row.koff, row.klen)]);
-                return Option::Some(name);
+                return Option::Some(row);
             }
             at = wrapping_add(at, 1);
             entry = row.next;
         }
     }
 
+    // The key of the `index`th entry of table `id`, in source order. Read
+    // one entry at a time: a `TableField` copied out of `table_fields`
+    // aliases its name in a native build.
+    pub fn entry_name(in self, id: u32, index: u64) -> Option[ChunkSeq[u8]] {
+        let row = match self.entry_at(id, index) {
+            Option::Some(row) => row,
+            Option::None => return Option::None,
+        };
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in self.text[row.koff..wrapping_add(row.koff, row.klen)]);
+        Option::Some(name)
+    }
+
     // The value of the `index`th entry of table `id`.
     pub fn entry_value(in self, id: u32, index: u64) -> Option[u32] {
-        let table = node(in self.nodes, id);
-        if table.kind != K_TABLE && table.kind != K_INLINE {
-            return Option::None;
+        match self.entry_at(id, index) {
+            Option::Some(row) => Option::Some(row.child),
+            Option::None => Option::None,
         }
-        let mut entry = table.first;
-        let mut at: u64 = 0;
-        loop {
-            if entry == NONE {
-                return Option::None;
-            }
-            let row = ent(in self.ents, entry);
-            if at == index {
-                return Option::Some(row.child);
-            }
-            at = wrapping_add(at, 1);
-            entry = row.next;
+    }
+
+    // Half-open byte range of the key as written, including any quotes.
+    pub fn entry_key_span(in self, id: u32, index: u64) -> Option[(u64, u64)] {
+        match self.entry_at(id, index) {
+            Option::Some(row) => Option::Some((row.ks, row.ke)),
+            Option::None => Option::None,
+        }
+    }
+
+    // Half-open byte range in the original source. An implicit table can
+    // have no source range of its own.
+    pub fn value_span(in self, id: u32) -> Option[(u64, u64)] {
+        let item = node(in self.nodes, id);
+        if item.has_span {
+            Option::Some((item.s, item.e))
+        } else {
+            Option::None
         }
     }
 
@@ -319,6 +333,27 @@ impl Doc {
             Option::Some(value.a != 0)
         } else {
             Option::None
+        }
+    }
+}
+
+test {
+    fn test_table_entry_spans_keep_the_source_spelling() -> bool {
+        let text = "first = 0\n'key.name' = { path = 'lib' } # comment\n".as_bytes();
+        let d = parse(in text);
+        let root = match d.root_id() {
+            Option::Some(id) => id,
+            Option::None => return false,
+        };
+        let value = match d.entry_value(root, 1) {
+            Option::Some(id) => id,
+            Option::None => return false,
+        };
+        match (d.entry_key_span(root, 1), d.value_span(value)) {
+            (Option::Some((a, b)), Option::Some((c, e))) =>
+                text[a..b].eq(in "'key.name'".as_bytes())
+                    && text[c..e].eq(in "{ path = 'lib' }".as_bytes()),
+            _ => false,
         }
     }
 }

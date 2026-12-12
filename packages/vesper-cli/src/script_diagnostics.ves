@@ -1,0 +1,188 @@
+// A script's checked errors are printed twice by script_commands::execute.
+// The terminal report uses the script's display name and localized spans.
+// FfiError::fmt then lists the original primary diagnostics in checker order.
+use @vesper/check-data::util::{push_decimal};
+use @vesper/driver-front::{error};
+use @vesper/driver-front::check::{DIAG_WORD_BYTES, diagnostic_row, emit_diagnostics, emit_report};
+use @vesper/driver-front::front::{report_of};
+use @vesper/driver-front::host::{HostSession, dh_check_fields, dh_localize_fields, dh_root_files};
+
+const CHECK_PREFIX: Str = "Check: ";
+const CHECK_COUNT: Str = " semantic error(s)";
+const SCRIPT_ROOT_FILES: u64 = 1;
+
+fn check_summary(in fields: Slice[u8], count: u64) -> Option[ChunkSeq[u8]] {
+    if count == 0 || fields.try_read_u64_le(0) != Option::Some(count) {
+        return Option::None;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in CHECK_PREFIX.as_bytes());
+    push_decimal(inout message, count);
+    message.extend(in CHECK_COUNT.as_bytes());
+    let mut at = DIAG_WORD_BYTES;
+    for _ in 0..count {
+        let row = diagnostic_row(in fields, inout at)?;
+        message.extend(in "\n  [".as_bytes());
+        message.extend(in fields[row.code_start..row.code_end]);
+        message.extend(in "] ".as_bytes());
+        message.extend(in fields[row.message_start..row.message_end]);
+        message.extend(in " at ".as_bytes());
+        push_decimal(inout message, row.start);
+        message.extend(in "..".as_bytes());
+        push_decimal(inout message, row.end);
+    }
+    if at != fields.len() {
+        return Option::None;
+    }
+    Option::Some(message)
+}
+
+// The standalone front already rendered the report into the session.
+pub fn script_check_error(
+    in session: HostSession,
+    count: u64
+) -> Option[u64] eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let fields = dh_check_fields(in session);
+    let summary = check_summary(in fields.as_slice(), count)?;
+    emit_diagnostics(in session);
+    Option::Some(wrapping_u64(error(in summary.as_slice())))
+}
+
+// A single-file scratch package has exactly one root module. Strip the
+// localized file names only if every diagnostic really belongs to that
+// module. A dependency with its own src/main.ves must keep its identity.
+fn root_fields(
+    in roots: Slice[u8],
+    in localized: Slice[u8],
+    source_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if roots.try_read_u64_le(0) != Option::Some(SCRIPT_ROOT_FILES) {
+        return Option::None;
+    }
+    let name_len = roots.try_read_u64_le(DIAG_WORD_BYTES)?;
+    let name_at = wrapping_add(DIAG_WORD_BYTES, DIAG_WORD_BYTES);
+    if name_len == 0 || name_len != wrapping_sub(roots.len(), name_at) {
+        return Option::None;
+    }
+    let count = localized.try_read_u64_le(0)?;
+    let mut fields = ChunkSeq::new[u8]();
+    fields.extend(in localized[0..DIAG_WORD_BYTES]);
+    let mut at = DIAG_WORD_BYTES;
+    for _ in 0..count {
+        let len = localized.try_read_u64_le(at)?;
+        at = wrapping_add(at, DIAG_WORD_BYTES);
+        if len != name_len || len > wrapping_sub(localized.len(), at) {
+            return Option::None;
+        }
+        let start = wrapping_add(at, len);
+        if !localized[at..start].eq(in roots[name_at..roots.len()]) {
+            return Option::None;
+        }
+        at = start;
+        let row = diagnostic_row(in localized, inout at)?;
+        if row.start > row.end || row.end > source_bytes {
+            return Option::None;
+        }
+        fields.extend(in localized[start..at]);
+    }
+    if at != localized.len() {
+        return Option::None;
+    }
+    Option::Some(fields)
+}
+
+// A package check may have run outside the session, e.g. on the module
+// after Bridge lowering. Use the same graph to localize its raw fields.
+pub fn script_package_error(
+    in session: HostSession,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in fields: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let count = fields.try_read_u64_le(0)?;
+    let summary = check_summary(in fields, count)?;
+    let roots = dh_root_files(in session);
+    let localized = dh_localize_fields(in session, in fields);
+    let rows = root_fields(in roots.as_slice(), in localized.as_slice(), source.len())?;
+    let text = String::from_utf8(in source)?;
+    let report = report_of(in text.as_str(), in path, in rows, false);
+    emit_report(in report.as_slice());
+    Option::Some(wrapping_u64(error(in summary.as_slice())))
+}
+
+test {
+    fn put_word(inout stream: ChunkSeq[u8], value: u64) {
+        let start = stream.len();
+        stream.resize(wrapping_add(start, DIAG_WORD_BYTES), 0);
+        let _ = stream.try_write_u64_le(start, value);
+    }
+
+    fn put_text(inout stream: ChunkSeq[u8], in text: Str) {
+        put_word(inout stream, text.len());
+        stream.extend(in text.as_bytes());
+    }
+
+    fn test_summary_keeps_primary_spans_after_labels_and_help() -> bool {
+        let mut fields = ChunkSeq::new[u8]();
+        put_word(inout fields, 2);
+        put_text(inout fields, in "E0313");
+        put_text(inout fields, in "cannot mutate");
+        put_word(inout fields, 41);
+        put_word(inout fields, 45);
+        put_word(inout fields, 1);
+        put_word(inout fields, 12);
+        put_word(inout fields, 16);
+        put_text(inout fields, in "bound here");
+        put_word(inout fields, 1);
+        put_text(inout fields, in "declare mutable");
+        put_text(inout fields, in "E0201");
+        put_text(inout fields, in "unknown name");
+        put_word(inout fields, 103);
+        put_word(inout fields, 111);
+        put_word(inout fields, 0);
+        put_word(inout fields, 0);
+        let summary = match check_summary(in fields.as_slice(), 2) {
+            Option::Some(text) => text,
+            Option::None => return false,
+        };
+        let expected = "Check: 2 semantic error(s)\n  [E0313] cannot mutate at 41..45\n  [E0201] unknown name at 103..111";
+        fields.truncate(wrapping_sub(fields.len(), 1));
+        summary.eq(in expected.as_bytes()) && match check_summary(in fields.as_slice(), 2) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_package_diagnostics_only_remap_the_script_root() -> bool {
+        let mut roots = ChunkSeq::new[u8]();
+        put_word(inout roots, 1);
+        put_text(inout roots, in "pkg/src/main.ves");
+        let mut localized = ChunkSeq::new[u8]();
+        put_word(inout localized, 1);
+        put_text(inout localized, in "pkg/src/main.ves");
+        put_text(inout localized, in "E0201");
+        put_text(inout localized, in "unknown name");
+        put_word(inout localized, 10);
+        put_word(inout localized, 12);
+        put_word(inout localized, 0);
+        put_word(inout localized, 0);
+        let rows = match root_fields(in roots.as_slice(), in localized.as_slice(), 12) {
+            Option::Some(rows) => rows,
+            Option::None => return false,
+        };
+        let summary = match check_summary(in rows.as_slice(), 1) {
+            Option::Some(text) => text,
+            Option::None => return false,
+        };
+        roots.clear();
+        put_word(inout roots, 1);
+        put_text(inout roots, in "dep/src/main.ves");
+        let wrong_file = match root_fields(in roots.as_slice(), in localized.as_slice(), 12) {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        !wrong_file
+            && summary
+                .eq(in "Check: 1 semantic error(s)\n  [E0201] unknown name at 10..12".as_bytes())
+    }
+}

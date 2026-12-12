@@ -8,6 +8,14 @@
 // ceiling and the libraries as path dependencies (the implicit standard
 // dependencies of a script with no fence); the front end of that build is
 // the check. Whatever does not build is a decline.
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all_of};
+use @vesper/driver-front::assemble::{assembled_words_from};
+use @vesper/driver-front::host::{
+    dh_assembled, dh_has_vsys, dh_session_ast, dh_session_text, dh_set_quiet, dh_vsys_ast,
+    host_session_new
+};
+use @vesper/driver-front::load::{GraphRead, read_graph};
 use @vesper-std/env::{current_dir_bytes, current_exe_bytes, var_bytes};
 use @vesper-std/fs::{IoError, is_file_path, remove_file};
 use @vesper-std/process::{
@@ -15,6 +23,8 @@ use @vesper-std/process::{
     stdout_stream, wait
 };
 use super::frontmatter::{Front, contains, starts_with, trim};
+use super::script_diagnostics::{script_package_error};
+use super::script_lock::{name_before};
 use super::single::{package_new_with, package_remove, scratch_directory};
 
 const STD_SCOPE: Str = "@vesper-std/";
@@ -55,6 +65,10 @@ const EFFECT_FAIL_ROW: Str = "Fail[";
 const EFFECT_FS: Str = "Ffi[StdFs]";
 const EFFECT_ENV: Str = "Ffi[StdEnv]";
 const EFFECT_PROCESS: Str = "Ffi[StdProcess]";
+const MANIFEST_ERROR: Str = "E0115: ";
+const REQUESTS: Str = " requests ";
+const OUTSIDE_CEILING: Str = " outside its capability ceiling";
+const SCRIPT_MANIFEST: Str = "script manifest";
 const ROW_KEYWORD: Str = "eff";
 const DIRECT_FFI_SYS: Str = "::sys";
 const DIRECT_FFI_FS: Str = "StdFs::";
@@ -449,6 +463,134 @@ fn has_effect(in list: Slice[u8], in name: Str) -> bool {
     has_name(in list, in name.as_bytes())
 }
 
+// The loader checks declared effects before loading a dependency. Its
+// ordered map and sets select the first offending package, then the first
+// missing effect, irrespective of declaration order in the fence.
+pub fn std_ceiling_error(in front: Front) -> ChunkSeq[u8] {
+    dependency_ceiling_error(in front.std_deps.as_slice(), in front.ceiling.as_slice())
+}
+
+pub fn dependency_ceiling_error(in records: Slice[u8], in allowed: Slice[u8]) -> ChunkSeq[u8] {
+    let mut package = records.len();
+    let mut effect = records.len();
+    let mut at: u64 = 0;
+    loop {
+        if at >= records.len() {
+            break;
+        }
+        let start = at;
+        at = wrapping_add(field_end(in records, at), 1);
+        loop {
+            let end = field_end(in records, at);
+            if at == end {
+                at = wrapping_add(at, 1);
+                break;
+            }
+            if !has_name(in allowed, in records[at..end])
+                && (package == records.len()
+                    || name_before(in records, start, package)
+                    || (start == package && name_before(in records, at, effect)))
+            {
+                package = start;
+                effect = at;
+            }
+            at = wrapping_add(end, 1);
+        }
+    }
+    if package != records.len() {
+        let limit = field_end(in records, effect);
+        return outside_ceiling(
+            in records[package..field_end(in records, package)],
+            in records[effect ..limit]
+        );
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn outside_ceiling(in subject: Slice[u8], in missing: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    push_str(inout message, in MANIFEST_ERROR);
+    message.extend(in subject);
+    push_str(inout message, in REQUESTS);
+    message.extend(in missing);
+    push_str(inout message, in OUTSIDE_CEILING);
+    message
+}
+
+// As in the loader, an explicit manifest must fit the CLI ceiling. A
+// command-line ceiling never adds capabilities to that manifest.
+pub fn manifest_ceiling_error(in required: Slice[u8], in allowed: Slice[u8]) -> ChunkSeq[u8] {
+    let mut missing = required.len();
+    let mut at: u64 = 0;
+    loop {
+        if at >= required.len() {
+            break;
+        }
+        let end = field_end(in required, at);
+        if !has_name(in allowed, in required[at..end])
+            && (missing == required.len() || name_before(in required, at, missing))
+        {
+            missing = at;
+        }
+        at = wrapping_add(end, 1);
+    }
+    if missing != required.len() {
+        return outside_ceiling(
+            in SCRIPT_MANIFEST.as_bytes(),
+            in required[missing..field_end(in required, missing)]
+        );
+    }
+    ChunkSeq::new[u8]()
+}
+
+test {
+    use super::frontmatter::{front_new, front_none};
+
+    fn test_manifest_ceiling_respects_nested_names_and_order() -> bool {
+        let allowed = match @vesper/driver::script_ceiling_names(
+            in " Ffi[A,B] , Alloc ".as_bytes()
+        ) {
+            Option::Some(names) => names,
+            Option::None => return false,
+        };
+        let ok = manifest_ceiling_error(in "Alloc\0Ffi[A,B]\0".as_bytes(), in allowed.as_slice());
+        let problem = manifest_ceiling_error(
+            in "Z\0Alloc\0Fail\0".as_bytes(),
+            in allowed.as_slice()
+        );
+        ok.len() == 0
+            && problem
+                .as_slice()
+                .eq(
+                    in "E0115: script manifest requests Fail outside its capability ceiling"
+                        .as_bytes()
+                )
+    }
+
+    fn test_std_ceiling_selects_package_then_effect() -> bool {
+        let mut front = front_new(front_none());
+        front.std_deps.extend(in "@vesper-std/fs\0Ffi[StdFs]\0Alloc\0\0".as_bytes());
+        front.std_deps.extend(in "@vesper-std/env\0Fail\0Alloc\0\0".as_bytes());
+        let first = std_ceiling_error(in front);
+        front.ceiling.extend(in "Alloc\0Fail\0".as_bytes());
+        let second = std_ceiling_error(in front);
+        front.ceiling.extend(in "Ffi[StdFs]\0".as_bytes());
+        let ok = std_ceiling_error(in front);
+        first
+            .as_slice()
+            .eq(
+                in "E0115: @vesper-std/env requests Alloc outside its capability ceiling".as_bytes()
+            )
+            && second
+                .as_slice()
+                .eq(
+                    in "E0115: @vesper-std/fs requests Ffi[StdFs] outside its capability ceiling"
+                        .as_bytes()
+                )
+            && ok.len() == 0
+    }
+}
+
 fn add_name(inout list: ChunkSeq[u8], in name: Str) {
     push_str(inout list, in name);
     list.push(0);
@@ -456,7 +598,7 @@ fn add_name(inout list: ChunkSeq[u8], in name: Str) {
 
 // The ceiling of a script with no fence: `Fail`, `Alloc` and the capability
 // of each standard scripting library.
-fn default_ceiling() -> ChunkSeq[u8] {
+pub fn default_ceiling() -> ChunkSeq[u8] {
     let mut list: ChunkSeq[u8] = ChunkSeq::new[u8]();
     add_name(inout list, in EFFECT_ALLOC);
     add_name(inout list, in EFFECT_FAIL);
@@ -659,6 +801,42 @@ fn ceiling_line(in list: Slice[u8]) -> Option[ChunkSeq[u8]] {
     Option::Some(line)
 }
 
+// The compiler's scratch package has different filenames and coordinates
+// from the script. On failure recover its checked fields while the package
+// still exists and report only diagnostics mapped back to this source.
+fn package_failure(
+    in root: Slice[u8],
+    in path: Slice[u8],
+    in source: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut session = host_session_new();
+    match read_graph(inout session, in root, false, in "".as_bytes(), false, false) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
+                return Option::None;
+            }
+        },
+        _ => return Option::None,
+    }
+    let joined = dh_session_text(in session)?;
+    let merged = if dh_has_vsys(in session) {
+        dh_vsys_ast(in session)?
+    } else {
+        dh_session_ast(in session, in joined.as_str())?
+    };
+    match checked_all_of(in joined.as_str(), in merged) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 {
+                return Option::None;
+            }
+            script_package_error(in session, in path, in source, in fields.as_slice())
+        },
+        CheckedFields::Declined(_) => Option::None,
+    }
+}
+
 // The exit status of the script `source` (read from `path`) built and run
 // natively, or None when it is not built here. `front` is the script's
 // fence (none, or the standard dependencies and ceiling it declares) and
@@ -669,7 +847,7 @@ pub fn run_native(
     in used: StdUse,
     in front: Front,
     in trailing: Slice[u8]
-) -> Option[u64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> Option[u64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
     let mut ceiling: ChunkSeq[u8] = default_ceiling();
     let mut forbid = true;
     let mut libraries = StdUse {
@@ -741,6 +919,8 @@ pub fn run_native(
         && is_file_path(in target.as_slice())
     {
         status = run_built(in target.as_slice(), in path, in trailing);
+    } else {
+        status = package_failure(in root.as_slice(), in path, in source);
     }
     remove_quietly(in target.as_slice());
     package_remove(in root.as_slice());

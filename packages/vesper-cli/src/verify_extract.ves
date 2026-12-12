@@ -5,41 +5,61 @@
 // extraction report, the Lean run and the audit are @vesper/lean-extract and
 // @vesper/verify again (`extract_run`).
 //
-// A program the front end finds faulty is declined (`delegate()`): Rust
-// reports the first diagnostic as a rejection document, which the Rust-free
-// front does not give yet.
+// Front-end diagnostics are extraction failures. Preserve the first
+// diagnostic before the session closes and let @vesper/verify render it.
 use @vesper/cli-commands::{PrintFailed, delegate, fail, print, stdout_stream};
 use @vesper/cli-commands::proof_audit::{audit_args};
 use @vesper/driver::{Args, Options, args_count, args_new, args_push, parse, parsed_ok};
 use @vesper/driver-front::{is_failure, load_input, step_emit_lean, step_with, text};
-use @vesper/driver-front::check::{check};
+use @vesper/driver-front::check::{check, first_report_diagnostic};
 use @vesper/driver-front::front::{FrontParse, parse_front};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, host_session_new
+    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, dh_parsed_sugar,
+    host_session_new
 };
+use @vesper/front::util::{push_decimal};
 use @vesper/lean-extract::{extract_report_bytes_from_lowering};
 use @vesper/verify::{extract_run, extract_source};
-use @vesper-std/fs::{IoError};
+use @vesper/verify::extract::{extract_rejection};
+use @vesper/verify::run::{CHECK, EXPAND, PARSE};
 
 // The compile command that gives the host session its source.
 const FRONT_COMMAND: Str = "emit";
 const FRONT_FORMAT_OPTION: Str = "--emit";
 const FRONT_FORMAT: Str = "lean";
+const FRONT_JSON: Str = "--json";
+const SYNTAX_ERRORS: Str = " syntax error(s); first: ";
+const SEMANTIC_ERRORS: Str = " semantic error(s); first: ";
 // `EmitLean`'s request byte for the lowering input and the return code of a
 // session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
 // of @vesper/driver-passes).
 const EMIT_LEAN_LOWER_INPUT: u8 = 1;
 const EMIT_LEAN_LOWER_RESULT: i64 = 1;
 
-// What the front end gave: the extraction report, or nothing when the
-// program is one the front declines.
-struct Reported {
-    ok: bool,
-    report: ChunkSeq[u8]
+enum Reported {
+    ExtractReady(ChunkSeq[u8]),
+    ExtractRejected(u8, ChunkSeq[u8]),
+    ExtractDeclined
 }
 
-fn declined_report() -> Reported {
-    Reported { ok: false, report: ChunkSeq::new[u8]() }
+// Both the parser and checker supply a single-source diagnostic stream.
+// The CLI emits only the count and the first diagnostic, without a span.
+fn diagnostic_report(stage: u8, count: u64, in report: Slice[u8]) -> Reported {
+    let row = match first_report_diagnostic(in report, count) {
+        Option::Some(row) => row,
+        Option::None => return Reported::ExtractDeclined,
+    };
+    let mut message = ChunkSeq::new[u8]();
+    push_decimal(inout message, count);
+    if stage == PARSE {
+        message.extend(in SYNTAX_ERRORS.as_bytes());
+    } else {
+        message.extend(in SEMANTIC_ERRORS.as_bytes());
+    }
+    message.extend(in report[row.code_start..row.code_end]);
+    message.extend(in " ".as_bytes());
+    message.extend(in report[row.message_start..row.message_end]);
+    Reported::ExtractRejected(stage, message)
 }
 
 // The report of the source at `path`: parse, check, lower, extract.
@@ -52,14 +72,16 @@ fn front_report(
     args_push(inout front_args, in path);
     args_push(inout front_args, in FRONT_FORMAT_OPTION.as_bytes());
     args_push(inout front_args, in FRONT_FORMAT.as_bytes());
+    // Request structured diagnostic fields even when verify prints text.
+    args_push(inout front_args, in FRONT_JSON.as_bytes());
     let p = parse(in front_args);
     if p.status != parsed_ok() {
-        return declined_report();
+        return Reported::ExtractDeclined;
     }
     let o = p.options;
     let mut s = host_session_new();
     if !dh_open_args(inout s, in front_args) {
-        return declined_report();
+        return Reported::ExtractDeclined;
     }
     let got = report_in_session(inout s, in o, in path, in source);
     dh_close(inout s);
@@ -75,28 +97,47 @@ fn report_in_session(
     let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
     if load_input(inout s, in o, inout loaded, inout package) != 0 || package {
-        return declined_report();
+        return Reported::ExtractDeclined;
     }
     dh_front_begin();
-    match parse_front(in source, in path, false, false) {
+    match parse_front(in source, in path, true, false) {
         FrontParse::ParsedClean(words) => {
             if is_failure(dh_parsed(inout s, in words.as_slice(), in source.as_slice())) {
-                return declined_report();
+                return Reported::ExtractDeclined;
             }
         },
-        _ => return declined_report(),
+        FrontParse::ParsedSugar(words, expansion) => {
+            let parsed = dh_parsed_sugar(
+                inout s,
+                in words.as_slice(),
+                in expansion.as_slice(),
+                in source.as_slice()
+            );
+            if is_failure(parsed) {
+                return Reported::ExtractDeclined;
+            }
+        },
+        FrontParse::ExpansionError(_, message) => return Reported::ExtractRejected(EXPAND, message),
+        FrontParse::SyntaxErrors(count, report) =>
+            return diagnostic_report(PARSE, count, in report.as_slice()),
+        FrontParse::ParseInvalid => return Reported::ExtractDeclined,
     }
-    if check(inout s) != 0 {
-        return declined_report();
+    let checked = check(inout s);
+    if is_failure(checked) {
+        return Reported::ExtractDeclined;
+    }
+    if checked != 0 {
+        let report = text(in s);
+        return diagnostic_report(CHECK, wrapping_u64(checked), in report.as_slice());
     }
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
     flags.push(EMIT_LEAN_LOWER_INPUT);
     let r = step_with(inout s, step_emit_lean(), in flags.as_slice());
     if is_failure(r) || r != EMIT_LEAN_LOWER_RESULT {
-        return declined_report();
+        return Reported::ExtractDeclined;
     }
     let input = text(in s);
-    Reported { ok: true, report: extract_report_bytes_from_lowering(in input.as_slice()) }
+    Reported::ExtractReady(extract_report_bytes_from_lowering(in input.as_slice()))
 }
 
 // The command's exit status, or `delegate()` for an input this build does
@@ -121,11 +162,13 @@ pub fn run_extract(
     if sourced.declined {
         return delegate();
     }
-    let got = front_report(in sourced.path.as_slice(), in sourced.source);
-    if !got.ok {
-        return delegate();
-    }
-    let ran = extract_run(in strs, in sourced.source.as_slice(), in got.report.as_slice());
+    let ran = match front_report(in sourced.path.as_slice(), in sourced.source) {
+        Reported::ExtractReady(report) =>
+            extract_run(in strs, in sourced.source.as_slice(), in report.as_slice()),
+        Reported::ExtractRejected(stage, message) =>
+            extract_rejection(in strs, stage, in message.as_slice()),
+        Reported::ExtractDeclined => return delegate(),
+    };
     print(stdout_stream(), in ran.r#out.as_slice());
     if ran.failed {
         return fail(in ran.err.as_slice());

@@ -1,10 +1,12 @@
 // The script frontmatter (`Frontmatter::read` of src/packages/script.rs,
 // #6624): the loom fence in a script's leading `//!` header, its TOML body
-// and the keys a dependency-free script can use. `read_front` answers the
-// fence's own errors in Rust's words; a manifest that needs the dependency
-// graph, a lock, or the TOML schema's own error wording is a decline.
+// and the keys the launcher can read. Report header errors in script
+// coordinates and TOML errors in the extracted document's coordinates.
 use @vesper/driver::{eq, script_tier_aot, script_tier_jit, script_tier_none, script_tier_sandbox};
-use @vesper-std/toml::{Doc, parse};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{k_comment};
+use @vesper/front::lex::{lex_raw, max_source_bytes};
+use @vesper-std/toml::{Doc, parse, put_u64, render_error};
 
 const UTF8_BOM: Str = "\u{feff}";
 const SHEBANG: Str = "#!";
@@ -16,6 +18,10 @@ const FENCE_MARKER: Str = "```";
 const INVALID_PACKAGE: Str = "E0115: ";
 const DUPLICATE_FENCE: Str = "duplicate loom fence";
 const UNTERMINATED_FENCE: Str = "unterminated loom fence";
+const LATE_DOC: Str = ": inner doc comment outside script header";
+const UNKNOWN_KEY: Str = "unknown field `";
+const EXPECTED_KEYS: Str = "`, expected one of `edition`, `capability_ceiling`, `forbid_unsafe_ffi`, `dependencies`, `script`, `lock`";
+const MISSING_VERSION: Str = "missing field `version`";
 const KEY_EDITION: Str = "edition";
 const KEY_CEILING: Str = "capability_ceiling";
 const KEY_FORBID_UNSAFE_FFI: Str = "forbid_unsafe_ffi";
@@ -171,10 +177,16 @@ fn declined() -> Front {
     front_new(front_declined())
 }
 
+pub fn invalid_package(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in INVALID_PACKAGE.as_bytes());
+    message.extend(in text);
+    message
+}
+
 fn fault(in text: Slice[u8]) -> Front {
     let mut f = front_new(front_error());
-    f.message.extend(in INVALID_PACKAGE.as_bytes());
-    f.message.extend(in text);
+    f.message = invalid_package(in text);
     f
 }
 
@@ -348,6 +360,34 @@ fn line_end(in source: Slice[u8], from: u64) -> u64 {
     }
 }
 
+// Only a line-comment token can introduce an inner doc. A string, block
+// comment or ordinary line comment may contain the same marker.
+fn late_doc_line(in source: Slice[u8], header_end: u64) -> Option[u64] {
+    if source.len() > max_source_bytes()
+        || !contains(in source[header_end..source.len()], in INNER_DOC_PREFIX)
+    {
+        return Option::None;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in source, inout diagnostics);
+    for i in 0..tokens.kind.len() {
+        if tokens.kind.try_get(i).unwrap_or(0) != k_comment() {
+            continue;
+        }
+        let at = widen_u64(tokens.start.try_get(i).unwrap_or(0));
+        if at >= header_end && starts_with(in source[at..source.len()], in INNER_DOC_PREFIX) {
+            let mut line: u64 = 1;
+            for byte in source[0..at] {
+                if byte == LF {
+                    line = wrapping_add(line, 1);
+                }
+            }
+            return Option::Some(line);
+        }
+    }
+    Option::None
+}
+
 pub fn read_front(in source: Slice[u8]) -> Front {
     let start = match header_start(in source) {
         Option::Some(at) => at,
@@ -407,10 +447,15 @@ pub fn read_front(in source: Slice[u8]) -> Front {
     if open {
         return fault(in UNTERMINATED_FENCE.as_bytes());
     }
-    // An inner doc comment after the header is an error whose line the
-    // lexer finds; any `//!` there is left to the Rust launcher.
-    if contains(in source[pos..source.len()], in INNER_DOC_PREFIX) {
-        return declined();
+    match late_doc_line(in source, pos) {
+        Option::Some(line) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "line ".as_bytes());
+            put_u64(inout message, line);
+            message.extend(in LATE_DOC.as_bytes());
+            return fault(in message.as_slice());
+        },
+        Option::None => (),
     }
     if !has_body {
         let mut none = front_new(front_none());
@@ -434,6 +479,17 @@ pub fn table_len(in d: Doc, id: u32) -> Option[u64] {
     }
 }
 
+fn schema_fault(in text: Slice[u8], span: Option[(u64, u64)], in message: ChunkSeq[u8]) -> Front {
+    let (start, end) = match span {
+        Option::Some(range) => range,
+        Option::None => return declined(),
+    };
+    let keys = ChunkSeq::new[u8]();
+    let mut rendered = ChunkSeq::new[u8]();
+    render_error(inout rendered, in text, true, start, end, in message, in keys);
+    fault(in rendered.as_slice())
+}
+
 fn manifest(in text: Slice[u8]) -> Front {
     let d = parse(in text);
     let root = match d.root_id() {
@@ -447,14 +503,57 @@ fn manifest(in text: Slice[u8]) -> Front {
         Option::Some(n) => n,
         Option::None => return declined(),
     };
+    // The schema rejects an unknown field at its key, but a missing
+    // required field at the enclosing table. Visit entries in source order.
+    for i in 0..total {
+        let key = match d.entry_name(root, i) {
+            Option::Some(name) => name,
+            Option::None => return declined(),
+        };
+        let name = key.as_slice();
+        if eq(in name, in KEY_DEPENDENCIES) {
+            let id = match d.entry_value(root, i) {
+                Option::Some(id) => id,
+                Option::None => return declined(),
+            };
+            let entries = match d.table_values(id) {
+                Option::Some(values) => values,
+                Option::None => return declined(),
+            };
+            for j in 0..entries.len() {
+                let value = match entries.try_get(j) {
+                    Option::Some(value) => value,
+                    Option::None => return declined(),
+                };
+                if d.is_table(value) && d.field(value, KEY_VERSION) == Option::None {
+                    // Dotted keys create implicit tables without a span.
+                    // The deserializer then points to the package name.
+                    let span = match d.value_span(value) {
+                        Option::Some(range) => Option::Some(range),
+                        Option::None => d.entry_key_span(id, j),
+                    };
+                    let mut message = ChunkSeq::new[u8]();
+                    message.extend(in MISSING_VERSION.as_bytes());
+                    return schema_fault(in text, span, in message);
+                }
+            }
+        } else if !eq(in name, in KEY_EDITION)
+            && !eq(in name, in KEY_CEILING)
+            && !eq(in name, in KEY_FORBID_UNSAFE_FFI)
+            && !eq(in name, in KEY_SCRIPT)
+            && !eq(in name, in KEY_LOCK)
+        {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in UNKNOWN_KEY.as_bytes());
+            message.extend(in name);
+            message.extend(in EXPECTED_KEYS.as_bytes());
+            return schema_fault(in text, d.entry_key_span(root, i), in message);
+        }
+    }
     let mut f = front_new(front_ok());
     f.explicit = true;
-    // The keys read below must be every key there is: another is the Rust
-    // loader's own error.
-    let mut known: u64 = 0;
     match d.field(root, KEY_EDITION) {
         Option::Some(id) => {
-            known = wrapping_add(known, 1);
             match d.string_bytes(id) {
                 Option::Some(v) => {
                     f.has_edition = true;
@@ -467,7 +566,6 @@ fn manifest(in text: Slice[u8]) -> Front {
     }
     match d.field(root, KEY_CEILING) {
         Option::Some(id) => {
-            known = wrapping_add(known, 1);
             f.has_ceiling = true;
             let names = match d.array_values(id) {
                 Option::Some(v) => v,
@@ -488,7 +586,6 @@ fn manifest(in text: Slice[u8]) -> Front {
     }
     match d.field(root, KEY_FORBID_UNSAFE_FFI) {
         Option::Some(id) => {
-            known = wrapping_add(known, 1);
             f.has_forbid = true;
             match d.boolean(id) {
                 Option::Some(forbidden) => f.forbid = forbidden,
@@ -499,7 +596,6 @@ fn manifest(in text: Slice[u8]) -> Front {
     }
     match d.field(root, KEY_DEPENDENCIES) {
         Option::Some(id) => {
-            known = wrapping_add(known, 1);
             if !dependencies(in d, id, inout f) {
                 return declined();
             }
@@ -508,7 +604,6 @@ fn manifest(in text: Slice[u8]) -> Front {
     }
     match d.field(root, KEY_LOCK) {
         Option::Some(id) => {
-            known = wrapping_add(known, 1);
             if !lock_entries(in d, id, inout f) {
                 return declined();
             }
@@ -517,15 +612,11 @@ fn manifest(in text: Slice[u8]) -> Front {
     }
     match d.field(root, KEY_SCRIPT) {
         Option::Some(id) => {
-            known = wrapping_add(known, 1);
             if !script_options(in d, id, inout f) {
                 return declined();
             }
         },
         Option::None => (),
-    }
-    if known != total {
-        return declined();
     }
     f
 }
@@ -903,5 +994,65 @@ pub fn has_fields(in d: Doc, id: u32, count: u64) -> bool {
     match table_len(in d, id) {
         Option::Some(n) => n == count,
         Option::None => false,
+    }
+}
+
+test {
+    fn test_unknown_header_field_reports_quoted_key() -> bool {
+        let front = read_front(
+            in "//! ```loom\n//! edition = \"2026\"\n//!   'other.key' = 2\n//! ```\n".as_bytes()
+        );
+        front.kind == front_error()
+            && front
+                .message
+                .as_slice()
+                .eq(
+                    in "E0115: TOML parse error at line 2, column 3\n  |\n2 |   'other.key' = 2\n  |   ^^^^^^^^^^^\nunknown field `other.key`, expected one of `edition`, `capability_ceiling`, `forbid_unsafe_ffi`, `dependencies`, `script`, `lock`\n"
+                        .as_bytes()
+                )
+    }
+
+    fn test_missing_dependency_version_highlights_only_the_table() -> bool {
+        let front = read_front(
+            in "//! ```loom\n//! [dependencies]\n//! \"@team/data\" = { path = 'sub' } # local\n//! ```\n"
+                .as_bytes()
+        );
+        front.kind == front_error()
+            && front
+                .message
+                .as_slice()
+                .eq(
+                    in "E0115: TOML parse error at line 2, column 16\n  |\n2 | \"@team/data\" = { path = 'sub' } # local\n  |                ^^^^^^^^^^^^^^^^\nmissing field `version`\n"
+                        .as_bytes()
+                )
+    }
+
+    fn test_missing_dependency_version_on_a_dotted_key() -> bool {
+        let front = read_front(
+            in "//! ```loom\n//! dependencies.\"@x/y\".path = \"y\"\n//! ```\n".as_bytes()
+        );
+        front.kind == front_error()
+            && front
+                .message
+                .as_slice()
+                .eq(
+                    in "E0115: TOML parse error at line 1, column 14\n  |\n1 | dependencies.\"@x/y\".path = \"y\"\n  |              ^^^^^^\nmissing field `version`\n"
+                        .as_bytes()
+                )
+    }
+
+    fn test_late_doc_uses_only_line_comment_tokens() -> bool {
+        let valid = read_front(
+            in "//! header\nfn text() -> Str { \"//!\" } // //! harmless\n".as_bytes()
+        );
+        let late = read_front(
+            in "//! header\r\n/* //! */\r\nfn text() -> Str { \"//!\" }\r\n  //! misplaced\r\n"
+                .as_bytes()
+        );
+        valid.kind == front_none()
+            && late.kind == front_error()
+            && late.message
+                .as_slice()
+                .eq(in "E0115: line 4: inner doc comment outside script header".as_bytes())
     }
 }

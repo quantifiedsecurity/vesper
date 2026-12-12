@@ -66,13 +66,14 @@ fn part(inout s: HostSession, which: u32) -> i64 eff [Ffi[HybridDriver]] {
 //    Beacon rules (§22) and the `use`-outside-a-package diagnostics.
 // 4. The diagnostics are printed unless the library export path reports
 //    them.
+const DIAG_JSON_SINGLE: u8 = 0;
 const DIAG_JSON_PACKAGE: u8 = 1;
 const DIAG_TEXT_STREAM: u8 = 2;
 const DIAG_CHUNK_LITERAL: u8 = 0;
 const DIAG_CHUNK_RAW: u8 = 1;
 const DIAG_CHUNK_MANIFEST: u8 = 2;
 const DIAG_CHUNK_UNLOCATED: u8 = 3;
-const DIAG_WORD_BYTES: u64 = 8;
+pub const DIAG_WORD_BYTES: u64 = 8;
 const DIAG_BYTE_BITS: u64 = 8;
 const DIAG_BYTE_MASK: u64 = 255;
 const DIAG_MAP_SEG_WORDS: u64 = 5;
@@ -93,6 +94,87 @@ fn diag_read_u64(in s: Slice[u8], inout at: u64) -> u64 {
     }
     at = wrapping_add(at, DIAG_WORD_BYTES);
     v
+}
+
+// Offsets of a primary diagnostic in push_diag_fields' byte stream. Some
+// commands need the unrendered code and message in their own reports.
+pub copy struct DiagnosticRow {
+    code_start: u64,
+    code_end: u64,
+    message_start: u64,
+    message_end: u64,
+    start: u64,
+    end: u64
+}
+
+fn field_word(in fields: Slice[u8], inout at: u64) -> Option[u64] {
+    let value = fields.try_read_u64_le(at)?;
+    at = wrapping_add(at, DIAG_WORD_BYTES);
+    Option::Some(value)
+}
+
+// Return the text's start and move to its end.
+fn field_text(in fields: Slice[u8], inout at: u64) -> Option[u64] {
+    let len = field_word(in fields, inout at)?;
+    if len > wrapping_sub(fields.len(), at) {
+        return Option::None;
+    }
+    let start = at;
+    at = wrapping_add(start, len);
+    Option::Some(start)
+}
+
+// Start at the code length (after the count for the first row). Advance
+// past related labels and optional help only if the row was complete.
+pub fn diagnostic_row(in fields: Slice[u8], inout at: u64) -> Option[DiagnosticRow] {
+    let mut pos = at;
+    let code_start = field_text(in fields, inout pos)?;
+    let code_end = pos;
+    let message_start = field_text(in fields, inout pos)?;
+    let message_end = pos;
+    let start = field_word(in fields, inout pos)?;
+    let end = field_word(in fields, inout pos)?;
+    let related = field_word(in fields, inout pos)?;
+    for _ in 0..related {
+        let _ = field_word(in fields, inout pos)?;
+        let _ = field_word(in fields, inout pos)?;
+        let _ = field_text(in fields, inout pos)?;
+    }
+    let help = field_word(in fields, inout pos)?;
+    if help != 0 {
+        let _ = field_text(in fields, inout pos)?;
+    }
+    at = pos;
+    Option::Some(DiagnosticRow {
+        code_start: code_start,
+        code_end: code_end,
+        message_start: message_start,
+        message_end: message_end,
+        start: start,
+        end: end
+    })
+}
+
+// A single-source JSON report prefixes the fields with a type byte and
+// optional sugar map. Span remapping leaves codes and messages untouched.
+pub fn first_report_diagnostic(in report: Slice[u8], count: u64) -> Option[DiagnosticRow] {
+    if count == 0 || report.try_get(0) != Option::Some(DIAG_JSON_SINGLE) {
+        return Option::None;
+    }
+    let mut at: u64 = 1;
+    let segments = field_word(in report, inout at)?;
+    if segments > wrapping_sub(report.len(), at) / DIAG_WORD_BYTES / DIAG_MAP_SEG_WORDS {
+        return Option::None;
+    }
+    at = wrapping_add(
+        at,
+        wrapping_mul(segments, wrapping_mul(DIAG_MAP_SEG_WORDS, DIAG_WORD_BYTES))
+    );
+    let rows = field_word(in report, inout at)?;
+    if count != rows {
+        return Option::None;
+    }
+    diagnostic_row(in report, inout at)
 }
 
 // Emit diagnostics encoded in `s`'s text buffer by

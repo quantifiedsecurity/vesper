@@ -2,18 +2,27 @@
 // #6921): the script's loom fence rewritten with an inline lock, as the Rust
 // launcher writes it (`toml::to_string_pretty` of the frontmatter, each line
 // behind `//!`). Only the fences this port reads are written: an edition,
-// plain path dependencies, `[script]` and the lock; a script with no fence
-// gets the default one.
+// an optional capability ceiling and unsafe-FFI policy, plain path
+// dependencies, `[script]` and the lock. A script with no fence gets
+// the same default ceiling as the launcher.
 use @vesper/driver::{script_tier_aot, script_tier_jit, script_tier_none, script_tier_sandbox};
+use @vesper/loom-calculus::check::{capability_valid};
+use @vesper/loom-calculus::decode::{decode_tables, new_l};
+use @vesper/loom-calculus::util::{slen, soff};
 use self::frontmatter::{Front, bom_len, has_bom};
 use self::script_lock::{digest_of, field};
+use self::script_std::{default_ceiling};
 
 const INNER_DOC_PREFIX: Str = "//!";
 const OPEN_FENCE: Str = "```loom";
 const CLOSE_FENCE: Str = "```";
 const EDITION_LINE: Str = "edition = \"2026\"";
-// `Script::ceiling` of a script that asks for nothing: the default set.
-const CEILING_LINES: Str = "capability_ceiling = [\n    \"Alloc\",\n    \"Fail\",\n    \"Ffi[StdEnv]\",\n    \"Ffi[StdFs]\",\n    \"Ffi[StdProcess]\",\n]";
+const CEILING_HEAD: Str = "capability_ceiling = [";
+const CEILING_INDENT: Str = "    ";
+const CEILING_TAIL: Str = "]";
+const FORBID_UNSAFE: Str = "forbid_unsafe_ffi = true";
+const ALLOW_UNSAFE: Str = "forbid_unsafe_ffi = false";
+const COMMA: u8 = 44;
 const DEPENDENCIES_EMPTY: Str = "[dependencies]";
 const DEPENDENCY_HEAD: Str = "[dependencies.\"";
 const LOCK_EMPTY: Str = "[lock]";
@@ -40,6 +49,7 @@ const CARET: u8 = 94;
 const TILDE: u8 = 126;
 const EQUALS: u8 = 61;
 const NUL: u8 = 0;
+const DEPENDENCY_FIELDS: u64 = 3;
 
 fn put(inout target: ChunkSeq[u8], in text: Str) {
     target.extend(in text.as_bytes());
@@ -57,6 +67,11 @@ fn quoted_line(inout body: ChunkSeq[u8], in head: Str, in value: Slice[u8], in t
     body.extend(in value);
     put(inout body, in tail);
     body.push(LF);
+}
+
+// Name, version and path, in the package loader's dependency order.
+pub fn sorted_dependencies(in records: Slice[u8]) -> ChunkSeq[u64] {
+    sorted_starts(in records, DEPENDENCY_FIELDS)
 }
 
 // The start of each record of `records` (`fields` NUL-terminated fields
@@ -132,16 +147,92 @@ fn tier_text(tier: u64) -> Str {
     }
 }
 
+// Loom's string table assigns a single id to each distinct name in byte
+// order, as in Frontmatter's BTreeSet. Its canonical spelling check also
+// excludes quotes, escapes and control characters from the generated TOML.
+fn write_ceiling(inout body: ChunkSeq[u8], in names: Slice[u8], in front: Front) -> bool {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    let mut at: u64 = 0;
+    let mut count: u64 = 0;
+    while at < names.len() {
+        let (start, end) = field(in names, inout at);
+        if start == end || at > names.len() {
+            return false;
+        }
+        words.push(start);
+        words.push(wrapping_sub(end, start));
+        count = wrapping_add(count, 1);
+    }
+    // A NUL in a decoded TOML string must never turn one capability into two.
+    if front.explicit && count != front.ceiling_count {
+        return false;
+    }
+    let _set = words.try_set(0, count);
+    words
+        .push(0); // no versions
+    words
+        .push(0); // no requirements
+    let mut table = new_l(in words.as_slice(), in names);
+    decode_tables(inout table);
+    put(inout body, in CEILING_HEAD);
+    // Pretty TOML keeps empty and singleton arrays on one line.
+    let multiline = slen(in table, 1) != 0;
+    if multiline {
+        body.push(LF);
+    }
+    for id in 0..count {
+        let len = slen(in table, id);
+        if len == 0 {
+            break;
+        }
+        if !capability_valid(in table, id) {
+            return false;
+        }
+        let start = soff(in table, id);
+        if multiline {
+            put(inout body, in CEILING_INDENT);
+        }
+        body.push(QUOTE);
+        body.extend(in names[start..wrapping_add(start, len)]);
+        body.push(QUOTE);
+        if multiline {
+            body.push(COMMA);
+            body.push(LF);
+        }
+    }
+    line(inout body, in CEILING_TAIL);
+    true
+}
+
 // The TOML of the embedded fence: `digests` (`name NUL hex NUL`) are the
 // closure's packages, `interfaces` (`name NUL mif NUL`) their interface
 // digests, empty for a script with no dependency.
-fn manifest_text(in front: Front, in digests: Slice[u8], in interfaces: Slice[u8]) -> ChunkSeq[u8] {
+fn manifest_text(
+    in front: Front,
+    in digests: Slice[u8],
+    in interfaces: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
     let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if front.has_edition || !front.explicit {
         line(inout body, in EDITION_LINE);
     }
     if !front.explicit {
-        line(inout body, in CEILING_LINES);
+        let names = default_ceiling();
+        if !write_ceiling(inout body, in names.as_slice(), in front) {
+            return Option::None;
+        }
+    } else if front.has_ceiling
+        && !write_ceiling(inout body, in front.ceiling.as_slice(), in front)
+    {
+        return Option::None;
+    }
+    if front.has_forbid {
+        if front.forbid {
+            line(inout body, in FORBID_UNSAFE);
+        } else {
+            line(inout body, in ALLOW_UNSAFE);
+        }
     }
     if body.len() != 0 {
         body.push(LF);
@@ -150,7 +241,7 @@ fn manifest_text(in front: Front, in digests: Slice[u8], in interfaces: Slice[u8
     if front.dep_count == 0 {
         line(inout body, in DEPENDENCIES_EMPTY);
     } else {
-        let order = sorted_starts(in deps, 3);
+        let order = sorted_dependencies(in deps);
         for k in 0..order.len() {
             if k != 0 {
                 body.push(LF);
@@ -199,7 +290,7 @@ fn manifest_text(in front: Front, in digests: Slice[u8], in interfaces: Slice[u8
             }
         }
     }
-    body
+    Option::Some(body)
 }
 
 // The whole fence: `//! ```loom`, each line of `body` behind `//!`, the
@@ -258,9 +349,12 @@ pub fn embedded_source(
     in front: Front,
     in digests: Slice[u8],
     in interfaces: Slice[u8]
-) -> ChunkSeq[u8] {
+) -> Option[ChunkSeq[u8]] {
     let eol = line_ending(in source);
-    let body = manifest_text(in front, in digests, in interfaces);
+    let body = match manifest_text(in front, in digests, in interfaces) {
+        Option::Some(body) => body,
+        Option::None => return Option::None,
+    };
     let mut start = front.header_end;
     let mut end = front.header_end;
     if front.has_fence {
@@ -279,5 +373,5 @@ pub fn embedded_source(
     let header = fence_text(in body.as_slice(), in eol.as_slice());
     result.extend(in header.as_slice());
     result.extend(in source[end..source.len()]);
-    result
+    Option::Some(result)
 }

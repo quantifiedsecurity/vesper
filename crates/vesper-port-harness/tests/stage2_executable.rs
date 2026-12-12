@@ -555,8 +555,8 @@ fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
 }
 
 /// The sources of `vesper verify --extract` (#6621): a program with a
-/// contract, a program with structs and its Lean proofs, and a source the
-/// Vesper front end faults (declined, not compared).
+/// contract, a program with structs and its Lean proofs, and sources with
+/// syntax and type errors. SH7 must match the full rejection documents.
 const EXTRACT_CONTRACT: &str = "fn answer() -> u64 { 7 }\nfn ensures_answer(r: u64) -> bool { r == 7 }\nfn main() -> u64 { answer() }\n";
 const EXTRACT_STRUCTS: &str = include_str!("../../../tests/fixtures/lean_extract/structs.ves");
 const EXTRACT_STRUCTS_PROOFS: &str =
@@ -603,6 +603,7 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     let contract = write("contract.ves", EXTRACT_CONTRACT);
     let structs = write("structs.ves", EXTRACT_STRUCTS);
     let faulty = write("faulty.ves", "fn main( -> u64 { 1 }\n");
+    let typing = write("typing.ves", "fn main() -> u64 { true }\n");
     let structs_proofs = write("structs.proofs.lean", EXTRACT_STRUCTS_PROOFS);
     let contract_proofs = write("contract.proofs.lean", EXTRACT_CONTRACT_PROOFS);
     let strs = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
@@ -611,7 +612,7 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     for json in [None, Some("--json")] {
         let mut tail: Vec<&str> = missing_lean.to_vec();
         tail.extend(json);
-        for source in [&contract, &structs, &faulty] {
+        for source in [&contract, &structs, &faulty, &typing] {
             let mut case = strs(&["verify", source, "--extract"]);
             case.extend(strs(&tail));
             cases.push(case);
@@ -1309,6 +1310,22 @@ const EMBED_FIXTURES: &[(&str, &[u8])] = &[
     ("e_bom.ves", b"\xef\xbb\xbffn main() -> i64 { 7 }\n"),
     ("e_nonl.ves", b"//! A doc.\nfn main() -> i64 { 7 }\n"),
     (
+        "e_empty_ceiling.ves",
+        b"//! ```loom\n//! capability_ceiling = []\n//! forbid_unsafe_ffi = true\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_single_ceiling.ves",
+        b"//! ```loom\n//! capability_ceiling = [\"Fail\", \"Fail\"]\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_restricted_ceiling.ves",
+        b"//! ```loom\r\n//! capability_ceiling = [\"Ffi[StdFs]\", \"Fail\", \"Alloc\", \"Fail\"]\r\n//! forbid_unsafe_ffi = false\r\n//! ```\r\nfn main() -> i64 { 7 }\r\n",
+    ),
+    (
+        "e_ceiling_deps.ves",
+        b"//! ```loom\n//! capability_ceiling = [\"Fail\", \"Alloc\"]\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
         "e_edition.ves",
         b"//! ```loom\n//! edition = \"2026\"\n//! # comment\n//! [script]\n//! tier = \"jit\"\n//! ```\nfn main() -> i64 { 7 }\n",
     ),
@@ -1396,8 +1413,8 @@ fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
 }
 
 /// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
-/// native Rust-free `vesper` answers as the Rust compiler does; the sandbox,
-/// manifest and dependency forms decline and are skipped.
+/// native Rust-free `vesper` answers as the Rust compiler does. Some of the
+/// inputs select the sandbox through the manifest alone.
 fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("script");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1406,13 +1423,21 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     }
+    let path = sandbox_path(scratch);
     let mut compared = 0;
     for case in SCRIPT_CASES {
-        let ours = run(Command::new(exe).args(*case).current_dir(&dir)).unwrap();
+        let invoke = |program: &Path| {
+            let mut command = Command::new(program);
+            if let Some(path) = &path {
+                command.env("PATH", path);
+            }
+            run(command.args(*case).current_dir(&dir)).unwrap()
+        };
+        let ours = invoke(exe);
         if declined(&ours, SCRIPT_NOT_YET_TEXT) {
             continue;
         }
-        let theirs = run(Command::new(compiler).args(*case).current_dir(&dir)).unwrap();
+        let theirs = invoke(compiler);
         assert_eq!(
             (ours.status.code(), &ours.stdout, &ours.stderr),
             (theirs.status.code(), &theirs.stdout, &theirs.stderr),
@@ -1647,28 +1672,36 @@ const SANDBOX_CASES: &[(&[&str], bool)] = &[
 /// The fewest sandbox cases the Rust-free `vesper` must run.
 const SANDBOX_MIN_COMPARED: usize = 16;
 
-/// The sandbox tier and agent mode: the native Rust-free `vesper` builds a
-/// pure script to a component and runs it with the Rust host, as the Rust
-/// compiler does. Needs the host ([`SANDBOX_HOST_ENV`]); a decline is
-/// skipped.
-fn check_sandbox_script(exe: &Path, compiler: &Path, scratch: &Path) {
+/// Install the same host for both compilers, including the ordinary launcher
+/// tests. The host is found beside the compiler or on PATH under its own name.
+fn sandbox_path(scratch: &Path) -> Option<std::ffi::OsString> {
     let Some(host) = env_path(SANDBOX_HOST_ENV) else {
         assert_ne!(
             Backend::from_environment().unwrap(),
             Backend::Sh7,
             "missing {SANDBOX_HOST_ENV}"
         );
+        return None;
+    };
+    let bin = scratch.join("sandbox-bin");
+    if !bin.exists() {
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::copy(&host, bin.join("vesper-script-sandbox")).unwrap();
+    }
+    Some(
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap(),
+    )
+}
+
+/// The sandbox tier and agent mode. Run the same component host as Rust.
+fn check_sandbox_script(exe: &Path, compiler: &Path, scratch: &Path) {
+    let Some(path) = sandbox_path(scratch) else {
         eprintln!("skipped the sandbox scripts: set {SANDBOX_HOST_ENV}");
         return;
     };
-    // The host is found beside the compiler or on PATH, under its own name.
-    let bin = scratch.join("sandbox-bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(&host, bin.join("vesper-script-sandbox")).unwrap();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
     let dir = scratch.join("sandbox-script");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, text) in SANDBOX_FIXTURES {

@@ -6,11 +6,16 @@
 // libraries or anything else the script loader checks on its own is left to
 // the Rust launcher.
 use @vesper-std/env::{current_dir_bytes};
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper-std/toml::{Doc, parse};
+use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
+use super::script_std::{dependency_ceiling_error};
+use super::script_embed::{sorted_dependencies};
 use super::frontmatter::{plain_package_name, plain_path, plain_version, table_len, valid_utf8};
 
 const MANIFEST_FILE: Str = "/Loom.toml";
+const MISSING_DEPENDENCY: Str = "error[E0115]: dependency ";
+const MISSING_MANIFEST: Str = ": no Loom.toml in '";
 const KEY_PACKAGE: Str = "package";
 const KEY_DEPENDENCIES: Str = "dependencies";
 const KEY_NAME: Str = "name";
@@ -141,6 +146,38 @@ pub fn scratch_manifest(in base: Slice[u8], in records: Slice[u8]) -> ChunkSeq[u
     result
 }
 
+// The package loader reports missing manifests in package-name order
+// against the script. Use the path as written for the diagnostic, and
+// resolve it against the script directory only for the filesystem check.
+pub fn missing_manifests(
+    in path: Slice[u8],
+    in base: Slice[u8],
+    in records: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut lines = ChunkSeq::new[u8]();
+    let order = sorted_dependencies(in records);
+    for i in 0..order.len() {
+        let at = order.try_get(i).unwrap_or(0);
+        let name_end = field_end(in records, at);
+        let version_end = field_end(in records, wrapping_add(name_end, 1));
+        let path_start = wrapping_add(version_end, 1);
+        let path_end = field_end(in records, path_start);
+        let written = records[path_start..path_end];
+        let mut manifest = joined(in base, in written);
+        push_str(inout manifest, in MANIFEST_FILE);
+        if !is_file_path(in manifest.as_slice()) {
+            push_str(inout lines, in MISSING_DEPENDENCY);
+            lines.extend(in records[at..name_end]);
+            push_str(inout lines, in MISSING_MANIFEST);
+            lines.extend(in written);
+            push_str(inout lines, in "' (");
+            lines.extend(in path);
+            push_str(inout lines, in ")\n");
+        }
+    }
+    lines
+}
+
 // Whether every package the dependencies of `records` reach (from `base`)
 // is a plain library: no ceiling, no unsafe FFI, nothing but `[package]`
 // and path dependencies.
@@ -172,6 +209,57 @@ fn manifest_text(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     } with {
         return v => v,
         raise(_e, _) => Option::None,
+    }
+}
+
+// Front.deps accepts only path dependencies with no declared effects.
+// The package loader checks each direct dependency's ceiling against that
+// empty set, even if the script itself has a more permissive ceiling.
+pub fn path_ceiling_error(
+    in base: Slice[u8],
+    in records: Slice[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut required = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= records.len() {
+            break;
+        }
+        let name_end = field_end(in records, at);
+        let version_end = field_end(in records, wrapping_add(name_end, 1));
+        let start = wrapping_add(version_end, 1);
+        let end = field_end(in records, start);
+        let dir = joined(in base, in records[start..end]);
+        let text = manifest_text(in dir.as_slice())?;
+        let (ok, _json) = manifest_from_toml(in text.as_slice());
+        if !ok {
+            return Option::None;
+        }
+        let d = parse(in text.as_slice());
+        let root = d.root_id()?;
+        let pkg = d.field(root, KEY_PACKAGE)?;
+        let name = string_field(in d, pkg, in KEY_NAME)?;
+        if !name.as_slice().eq(in records[at..name_end]) {
+            return Option::None;
+        }
+        if let Option::Some(value) = d.field(pkg, KEY_CEILING) {
+            required.extend(in name.as_slice());
+            required.push(FIELD_END);
+            let names = d.array_values(value)?;
+            for i in 0..names.len() {
+                let item = d.string_bytes(names.get(i))?;
+                required.extend(in item.as_slice());
+                required.push(FIELD_END);
+            }
+            required.push(FIELD_END);
+        }
+        at = wrapping_add(end, 1);
+    }
+    let problem = dependency_ceiling_error(in required.as_slice(), in "".as_bytes());
+    if problem.len() == 0 {
+        Option::None
+    } else {
+        Option::Some(problem)
     }
 }
 

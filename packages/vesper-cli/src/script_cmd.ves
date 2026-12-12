@@ -1,19 +1,22 @@
-// `cmd"..."` command literals of a script, lowered to the process library's
-// calls as src/packages/script/command.rs does (`command::lower`). Only the
-// plain cooked literals that Rust accepts are lowered here; a pipeline
-// (`cmd"a" | cmd"b"`), an escape this port does not decode and every
-// literal Rust rejects (its E0116 text) stay with the Rust launcher, which
-// is why there are no diagnostics and no span mappings.
+// Lower a script's command literals as src/packages/script/command.rs does.
+// The surface tree identifies tagged literals. Its binary expressions
+// decide which commands form a pipeline, respecting operator precedence.
+use @vesper/ast::{Ast, EX_BINARY, expr_at};
+use @vesper/ast::lower::{lower_surface_source_limits};
+use @vesper/ast::text::{try_decode_string};
 use @vesper/front::diag::{diags_new};
-use @vesper/front::kinds::{k_l_brace, k_lower, k_pipe, k_r_brace, k_string};
-use @vesper/front::lex::{hard_source_bytes, lex, token_end, trivia_kind};
+use @vesper/front::kinds::{k_l_brace, k_lower, k_r_brace, k_string};
+use @vesper/front::lex::{hard_source_bytes, lex, max_source_bytes, max_tokens, token_end};
+use @vesper/front::tree::{Event, NodeKind};
 
 pub enum CmdLowering {
     // No command literal in the source.
     CmdNone,
     // The source with every literal replaced.
     CmdText(ChunkSeq[u8]),
-    // A literal or a pipeline this port leaves to the Rust launcher.
+    // A command diagnostic in the driver’s diagnostic field stream.
+    CmdInvalid(ChunkSeq[u8]),
+    // A source the surface parser could not lower.
     CmdDecline
 }
 
@@ -25,8 +28,15 @@ const MAX_INTERPOLATIONS: u64 = 256;
 // The bytes of literal text all interpolation scans together may cover
 // (`MAX_TEMPLATE_WORK_BYTES`).
 const MAX_TEMPLATE_WORK_BYTES: u64 = 33554432;
-// The shortest token of a triple-quoted string: its two delimiters.
-const TRIPLE_QUOTED_MIN_BYTES: u64 = 6;
+const INVALID_COMMAND: Str = "E0116";
+const NO_EXECUTABLE: Str = "a command literal needs an executable";
+const INVALID_ESCAPE: Str = "invalid string escape in command literal";
+const EXPANSION_LIMIT: Str = "expanded command source exceeds the compiler source limit";
+const BAD_SPLICE: Str = "a command splice must occupy a complete unquoted argument";
+const PIPE: Str = "|";
+const FIELD_BYTES: u64 = 8;
+const TAG_EVENT_OFFSET: u64 = 1;
+const PAYLOAD_EVENT_OFFSET: u64 = 2;
 const MAX_PREFIX_TRIES: u64 = 64;
 const DECIMAL_BASE: u64 = 10;
 const ASCII_ZERO: u64 = 48;
@@ -46,16 +56,6 @@ const FIRST_PRINTABLE: u8 = 32;
 const NIBBLE_BITS: u8 = 4;
 const NIBBLE_MASK: u8 = 15;
 const HEX_DIGITS: Str = "0123456789abcdef";
-const LETTER_N: u8 = 110;
-const LETTER_R: u8 = 114;
-const LETTER_T: u8 = 116;
-const DIGIT_ZERO: u8 = 48;
-
-copy struct Tok {
-    kind: u8,
-    start: u64,
-    end: u64
-}
 
 // A literal: where it is in the source and where its decoded text is in
 // the shared text buffer (a copy struct: a struct holding a sequence is not
@@ -64,7 +64,9 @@ copy struct Literal {
     start: u64,
     end: u64,
     text_start: u64,
-    text_end: u64
+    text_end: u64,
+    // Index of the final stage of the pipeline rooted at this literal.
+    last: u64
 }
 
 // A found interpolation: the expression's range in the text.
@@ -145,78 +147,25 @@ fn has_slice(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
     }
 }
 
-// The tokens that are not trivia.
-fn code_tokens(in source: Slice[u8]) -> ChunkSeq[Tok] {
-    let mut diagnostics = diags_new();
-    let lexed = lex(in source, inout diagnostics);
-    let mut tokens = ChunkSeq::new[Tok]();
-    for i in 0..lexed.kind.len() {
-        let kind = match lexed.kind.try_get(i) {
-            Option::Some(k) => k,
-            Option::None => continue,
-        };
-        if trivia_kind(kind) {
-            continue;
-        }
-        let start = match lexed.start.try_get(i) {
-            Option::Some(s) => widen_u64(s),
-            Option::None => continue,
-        };
-        tokens.push(Tok { kind: kind, start: start, end: token_end(in lexed, i) });
-    }
-    tokens
+fn put_field(inout fields: ChunkSeq[u8], value: u64) {
+    let at = fields.len();
+    fields.resize(wrapping_add(at, FIELD_BYTES), 0);
+    let _ = fields.try_write_u64_le(at, value);
 }
 
-// The text of a plain cooked string token (`string_literal_value`): the
-// escapes `\"`, `\'`, `\\`, `\n`, `\r`, `\t` and `\0`; anything else (raw
-// and multi-line strings, `\x` and `\u`, a control byte) is not decoded.
-fn decode(in token: Slice[u8]) -> Option[ChunkSeq[u8]] {
-    let n = token.len();
-    if n < 2
-        || token.try_get(0).unwrap_or(0) != QUOTE
-        || token.try_get(wrapping_sub(n, 1)).unwrap_or(0) != QUOTE
-    {
-        return Option::None;
-    }
-    if n >= TRIPLE_QUOTED_MIN_BYTES
-        && token.try_get(1).unwrap_or(0) == QUOTE
-        && token.try_get(2).unwrap_or(0) == QUOTE
-    {
-        return Option::None;
-    }
-    let mut text = ChunkSeq::new[u8]();
-    let mut i: u64 = 1;
-    let end = wrapping_sub(n, 1);
-    loop {
-        if i >= end {
-            break;
-        }
-        let c = token.try_get(i).unwrap_or(0);
-        if c < FIRST_PRINTABLE {
-            return Option::None;
-        }
-        if c != BACKSLASH {
-            text.push(c);
-            i = wrapping_add(i, 1);
-            continue;
-        }
-        let e = token.try_get(wrapping_add(i, 1)).unwrap_or(0);
-        i = wrapping_add(i, 2);
-        if e == QUOTE || e == SINGLE_QUOTE || e == BACKSLASH {
-            text.push(e);
-        } else if e == LETTER_N {
-            text.push(NEWLINE);
-        } else if e == LETTER_R {
-            text.push(CARRIAGE_RETURN);
-        } else if e == LETTER_T {
-            text.push(TAB);
-        } else if e == DIGIT_ZERO {
-            text.push(NUL);
-        } else {
-            return Option::None;
-        }
-    }
-    Option::Some(text)
+// One diagnostic, with the original literal span, no related labels and no help.
+fn invalid(start: u64, end: u64, in message: Str) -> CmdLowering {
+    let mut fields = ChunkSeq::new[u8]();
+    put_field(inout fields, 1);
+    put_field(inout fields, INVALID_COMMAND.len());
+    push_str(inout fields, in INVALID_COMMAND);
+    put_field(inout fields, message.len());
+    push_str(inout fields, in message);
+    put_field(inout fields, start);
+    put_field(inout fields, end);
+    put_field(inout fields, 0);
+    put_field(inout fields, 0);
+    CmdLowering::CmdInvalid(fields)
 }
 
 fn is_space(c: u8) -> bool {
@@ -256,7 +205,7 @@ fn interpolation(in text: Slice[u8], opening: u64) -> Interpolation {
                     }
                 }
                 if a >= b {
-                    return Interpolation { ok: false, start: 0, end: 0 };
+                    return Interpolation { ok: true, start: end, end: end };
                 }
                 return Interpolation { ok: true, start: a, end: end };
             }
@@ -352,13 +301,13 @@ fn finish_word(inout st: Split) -> bool {
     true
 }
 
-// `prepare_command` over `split_words`: false for every text Rust rejects.
+// Prepare each word in source order. An empty result means success.
 fn prepare(
     in text: Slice[u8],
     in prefix: Slice[u8],
     inout work: u64,
     inout prepared: ChunkSeq[u8]
-) -> bool {
+) -> Str {
     let mut st = Split {
         prefix: ChunkSeq::new[u8](),
         emitted: ChunkSeq::new[u8](),
@@ -379,13 +328,13 @@ fn prepare(
         let next = text.try_get(wrapping_add(at, 1)).unwrap_or(0);
         if is_space(ch) && quote == 0 {
             if st.started && !finish_word(inout st) {
-                return false;
+                return NO_EXECUTABLE;
             }
             at = wrapping_add(at, 1);
             continue;
         }
         if ch == NUL {
-            return false;
+            return "NUL is not allowed in a command literal";
         }
         if ch == OPEN_BRACE && next == OPEN_BRACE {
             push_text(inout st, OPEN_BRACE);
@@ -401,31 +350,34 @@ fn prepare(
         if splice || ch == OPEN_BRACE {
             interpolations = wrapping_add(interpolations, 1);
             if interpolations > MAX_INTERPOLATIONS {
-                return false;
+                return "too many command interpolations";
             }
             let opening = if splice { wrapping_add(at, 1) } else { at };
             // Each scan covers the rest of the text: the budget is shared by
             // every literal, as Rust's is.
             let scan = wrapping_sub(text.len(), opening);
             if scan > work {
-                return false;
+                return "command interpolation scan exhausted its source budget";
             }
             work = wrapping_sub(work, scan);
             let found = interpolation(in text, opening);
             if !found.ok {
-                return false;
+                return "unterminated command interpolation";
+            }
+            if found.start == found.end {
+                return "empty command interpolation";
             }
             at = wrapping_add(found.end, 1);
             if splice {
                 if st.started || quote != 0 {
-                    return false;
+                    return BAD_SPLICE;
                 }
                 if at < text.len() && !is_space(text.try_get(at).unwrap_or(0)) {
-                    return false;
+                    return BAD_SPLICE;
                 }
                 // The executable cannot be a splice.
                 if st.words == 0 {
-                    return false;
+                    return "the executable cannot be an argument splice";
                 }
                 st.emitted.extend(in st.prefix.as_slice());
                 push_str(inout st.emitted, in "splice(inout ");
@@ -447,7 +399,7 @@ fn prepare(
             continue;
         }
         if ch == CLOSE_BRACE {
-            return false;
+            return "unmatched closing brace in command literal";
         }
         if quote == ch {
             quote = 0;
@@ -461,13 +413,13 @@ fn prepare(
         at = wrapping_add(at, 1);
     }
     if quote != 0 {
-        return false;
+        return "unterminated static quote in command literal";
     }
     if st.started && !finish_word(inout st) {
-        return false;
+        return NO_EXECUTABLE;
     }
     if st.words == 0 {
-        return false;
+        return NO_EXECUTABLE;
     }
     push_str(inout prepared, in "({ ");
     prepared.extend(in st.emitted.as_slice());
@@ -476,7 +428,7 @@ fn prepare(
     push_str(inout prepared, in "program, ");
     prepared.extend(in prefix);
     push_str(inout prepared, in "args) })");
-    true
+    ""
 }
 
 fn count_lines(in text: Slice[u8]) -> u64 {
@@ -490,7 +442,7 @@ fn count_lines(in text: Slice[u8]) -> u64 {
 }
 
 // A name for the lowering's own bindings that the source does not use.
-fn fresh_prefix(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
+fn fresh_prefix(in source: Slice[u8], in decoded: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut index: u64 = 0;
     loop {
         if index >= MAX_PREFIX_TRIES {
@@ -500,84 +452,150 @@ fn fresh_prefix(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
         push_str(inout prefix, in FRESH_PREFIX);
         push_number(inout prefix, index);
         push_str(inout prefix, in FRESH_SUFFIX);
-        if !has_slice(in source, in prefix.as_slice()) {
+        if !has_slice(in source, in prefix.as_slice())
+            && !has_slice(in decoded, in prefix.as_slice())
+        {
             return Option::Some(prefix);
         }
         index = wrapping_add(index, 1);
     }
 }
 
-// The command literals of `source` and the text of the source with each
-// replaced by the process library's calls.
+// The AST allocates children before their parent. Look up the group
+// already formed for either operand by its entire source span. This
+// excludes a literal merely adjacent to a pipe in a larger expression.
+fn operand(in literals: ChunkSeq[Literal], start: u64, end: u64) -> Option[u64] {
+    let mut lo: u64 = 0;
+    let mut hi = literals.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let lit = literals.try_get(mid)?;
+        if lit.start < start {
+            lo = wrapping_add(mid, 1);
+        } else if lit.start > start {
+            hi = mid;
+        } else {
+            let final_stage = literals.try_get(lit.last)?;
+            if final_stage.end == end {
+                return Option::Some(mid);
+            }
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+fn group_pipelines(in ast: Ast, pipe: u32, inout literals: ChunkSeq[Literal]) -> bool {
+    let mut found = false;
+    for i in 0..ast.exprs.len() {
+        let expr = expr_at(in ast, wrapping_u32(i));
+        if expr.kind != EX_BINARY || expr.a != pipe {
+            continue;
+        }
+        let left = expr_at(in ast, expr.b);
+        let right = expr_at(in ast, expr.c);
+        let a = match operand(in literals, widen_u64(left.start), widen_u64(left.end)) {
+            Option::Some(at) => at,
+            Option::None => continue,
+        };
+        let b = match operand(in literals, widen_u64(right.start), widen_u64(right.end)) {
+            Option::Some(at) => at,
+            Option::None => continue,
+        };
+        let mut first = match literals.try_get(a) {
+            Option::Some(lit) => lit,
+            Option::None => continue,
+        };
+        if wrapping_add(first.last, 1) != b {
+            continue;
+        }
+        match literals.try_get(b) {
+            Option::Some(next) => {
+                first.last = next.last;
+                let _ = literals.try_set(a, first);
+                found = true;
+            },
+            Option::None => (),
+        }
+    }
+    found
+}
+
 pub fn lower_commands(in source: Slice[u8], header_end: u64) -> CmdLowering {
     if !has_bytes(in source, in TAG_STRING) {
         return CmdLowering::CmdNone;
     }
-    let tokens = code_tokens(in source);
+    let text = match String::from_utf8(in source) {
+        Option::Some(s) => s,
+        Option::None => return CmdLowering::CmdDecline,
+    };
+    let mut surface = lower_surface_source_limits(
+        in text.as_str(),
+        max_source_bytes(),
+        max_tokens(),
+        false
+    );
+    if surface.p.d.code.len() != 0
+        || surface.p.halted
+        || surface.p.t.rejected
+        || surface.p.t.limited
+        || surface.desync != 0
+    {
+        return CmdLowering::CmdDecline;
+    }
     let mut literals = ChunkSeq::new[Literal]();
     let mut texts = ChunkSeq::new[u8]();
     let tag = TAG_NAME.as_bytes();
-    for i in 0..tokens.len() {
-        let t = match tokens.try_get(i) {
-            Option::Some(t) => t,
-            Option::None => continue,
-        };
-        if t.kind != k_lower() || wrapping_sub(t.end, t.start) != tag.len() {
+    let tagged: u32 = wrapping_add(Event::NodeStartBase, NodeKind::TaggedLiteral);
+    let mut decoded = String::new();
+    for i in 0..surface.p.ev.len() {
+        if surface.p.ev.try_get(i).unwrap_or(0) != tagged {
             continue;
         }
-        if !has_slice(in source[t.start..t.end], in tag) {
+        let name = widen_u64(
+            surface.p.ev.try_get(wrapping_add(i, TAG_EVENT_OFFSET)).unwrap_or(Event::NodeFinish)
+        );
+        let payload = widen_u64(
+            surface.p.ev.try_get(wrapping_add(i, PAYLOAD_EVENT_OFFSET)).unwrap_or(Event::NodeFinish)
+        );
+        if surface.p.t.kind.try_get(name) != Option::Some(k_lower())
+            || surface.p.t.kind.try_get(payload) != Option::Some(k_string())
+        {
             continue;
         }
-        let literal = match tokens.try_get(wrapping_add(i, 1)) {
-            Option::Some(l) => l,
-            Option::None => continue,
-        };
-        if literal.kind != k_string() || literal.start != t.end {
+        let start = widen_u64(surface.p.t.start.try_get(name).unwrap_or(0));
+        let quote = widen_u64(surface.p.t.start.try_get(payload).unwrap_or(0));
+        if quote != wrapping_add(start, tag.len()) || !has_slice(in source[start..quote], in tag) {
             continue;
         }
-        // A pipeline: Rust groups the literals around `|` into one.
-        if i > 0 {
-            match tokens.try_get(wrapping_sub(i, 1)) {
-                Option::Some(before) => {
-                    if before.kind == k_pipe() {
-                        return CmdLowering::CmdDecline;
-                    }
-                },
-                Option::None => (),
-            }
+        let end = token_end(in surface.p.t, payload);
+        decoded.clear();
+        if !try_decode_string(in text, quote, end, inout decoded) {
+            return invalid(start, end, in INVALID_ESCAPE);
         }
-        match tokens.try_get(wrapping_add(i, 2)) {
-            Option::Some(after) => {
-                if after.kind == k_pipe() {
-                    return CmdLowering::CmdDecline;
-                }
-            },
-            Option::None => (),
-        }
-        let decoded = match decode(in source[literal.start..literal.end]) {
-            Option::Some(d) => d,
-            Option::None => return CmdLowering::CmdDecline,
-        };
         let text_start = texts.len();
-        texts.extend(in decoded.as_slice());
+        texts.extend(in decoded.as_bytes());
+        let index = literals.len();
         literals.push(Literal {
-            start: t.start,
-            end: literal.end,
+            start: start,
+            end: end,
             text_start: text_start,
-            text_end: texts.len()
+            text_end: texts.len(),
+            last: index
         });
     }
     if literals.len() == 0 {
         return CmdLowering::CmdNone;
     }
-    let prefix = match fresh_prefix(in source) {
+    let pipe = surface.ast.names.intern(in PIPE).id();
+    let pipelines = group_pipelines(in surface.ast, pipe, inout literals);
+    let prefix = match fresh_prefix(in source, in texts.as_slice()) {
         Option::Some(p) => p,
         Option::None => return CmdLowering::CmdDecline,
     };
     let mut lowered = ChunkSeq::new[u8]();
     lowered.extend(in source[0..header_end]);
-    // The lowering's own bindings; the process packages still go through
-    // the script manifest's ordinary dependency checks.
+    // The process packages go through the script's manifest checks.
     push_str(inout lowered, in "use @vesper-std/process::{command_path as ");
     lowered.extend(in prefix.as_slice());
     push_str(inout lowered, in "make, arg_bytes as ");
@@ -587,68 +605,116 @@ pub fn lower_commands(in source: Slice[u8], header_end: u64) -> CmdLowering {
     push_str(inout lowered, in "write, append_splice as ");
     lowered.extend(in prefix.as_slice());
     push_str(inout lowered, in "splice}; ");
+    if pipelines {
+        push_str(inout lowered, in "use @vesper-std/process::{pipeline as ");
+        lowered.extend(in prefix.as_slice());
+        push_str(inout lowered, in "pipe_start, pipe_append as ");
+        lowered.extend(in prefix.as_slice());
+        push_str(inout lowered, in "pipe_append}; ");
+    }
     let mut work = MAX_TEMPLATE_WORK_BYTES;
     let mut at = header_end;
-    for i in 0..literals.len() {
-        let literal = match literals.try_get(i) {
+    let mut i: u64 = 0;
+    while i < literals.len() {
+        let first = match literals.try_get(i) {
             Option::Some(l) => l,
             Option::None => return CmdLowering::CmdDecline,
         };
-        let mut prepared = ChunkSeq::new[u8]();
-        if !prepare(
-            in texts.as_slice()[literal.text_start..literal.text_end],
-            in prefix.as_slice(),
-            inout work,
-            inout prepared
-        ) {
-            return CmdLowering::CmdDecline;
-        }
+        let stop = wrapping_add(first.last, 1);
         let mut replacement = ChunkSeq::new[u8]();
-        push_str(inout replacement, in "({ let (");
-        replacement.extend(in prefix.as_slice());
-        push_str(inout replacement, in "prepared_program, ");
-        replacement.extend(in prefix.as_slice());
-        push_str(inout replacement, in "prepared_args) = ");
-        replacement.extend(in prepared.as_slice());
-        push_str(inout replacement, in "; ");
-        push_make_with(inout replacement, in prefix.as_slice());
-        push_str(inout replacement, in " })");
-        lowered.extend(in source[at..literal.start]);
-        lowered.extend(in replacement.as_slice());
-        // Keep the later lines where they were.
-        let before = count_lines(in source[literal.start..literal.end]);
-        let after = count_lines(in replacement.as_slice());
-        let mut pad = before;
-        if after >= pad {
-            pad = 0;
-        } else {
-            pad = wrapping_sub(pad, after);
+        push_str(inout replacement, in "({ ");
+        let mut end = first.end;
+        // Interpolations can fail. Evaluate all of them left-to-right
+        // before creating even the first linear process command.
+        for stage in i..stop {
+            let literal = match literals.try_get(stage) {
+                Option::Some(l) => l,
+                Option::None => return CmdLowering::CmdDecline,
+            };
+            end = literal.end;
+            let index = wrapping_sub(stage, i);
+            push_str(inout replacement, in "let (");
+            binding(inout replacement, in prefix.as_slice(), in PROGRAM, index);
+            push_str(inout replacement, in ", ");
+            binding(inout replacement, in prefix.as_slice(), in ARGS, index);
+            push_str(inout replacement, in ") = ");
+            let problem = prepare(
+                in texts[literal.text_start..literal.text_end],
+                in prefix.as_slice(),
+                inout work,
+                inout replacement
+            );
+            if problem.len() != 0 {
+                return invalid(literal.start, end, in problem);
+            }
+            push_str(inout replacement, in "; ");
+            if replacement.len() > hard_source_bytes() {
+                return invalid(literal.start, end, in EXPANSION_LIMIT);
+            }
         }
-        for _k in 0..pad {
+        push_commands(inout replacement, in prefix.as_slice(), wrapping_sub(stop, i));
+        push_str(inout replacement, in " })");
+        lowered.extend(in source[at..first.start]);
+        lowered.extend(in replacement.as_slice());
+        // Preserve later source lines across a multiline pipeline.
+        let before = count_lines(in source[first.start..end]);
+        let after = count_lines(in replacement.as_slice());
+        for _k in after..before {
             lowered.push(NEWLINE);
         }
-        at = literal.end;
-        // Rust refuses an expansion past the compiler's source limit.
+        at = end;
+        i = stop;
         if lowered.len() > hard_source_bytes() {
-            return CmdLowering::CmdDecline;
+            return invalid(header_end, header_end, in EXPANSION_LIMIT);
         }
     }
     lowered.extend(in source[at..source.len()]);
     if lowered.len() > hard_source_bytes() {
-        return CmdLowering::CmdDecline;
+        return invalid(header_end, header_end, in EXPANSION_LIMIT);
     }
     CmdLowering::CmdText(lowered)
 }
 
-// The command of the prepared program and arguments.
-fn push_make_with(inout emitted: ChunkSeq[u8], in prefix: Slice[u8]) {
-    let mut program = ChunkSeq::new[u8]();
-    program.extend(in prefix);
-    push_str(inout program, in "prepared_program");
-    let mut args = ChunkSeq::new[u8]();
-    args.extend(in prefix);
-    push_str(inout args, in "prepared_args");
-    push_make_bytes(inout emitted, in prefix, in program.as_slice(), in args.as_slice());
+const PROGRAM: Str = "program_";
+const ARGS: Str = "args_";
+
+fn binding(inout emitted: ChunkSeq[u8], in prefix: Slice[u8], in name: Str, index: u64) {
+    emitted.extend(in prefix);
+    push_str(inout emitted, in name);
+    push_number(inout emitted, index);
+}
+
+// A lone command keeps its Command type. Each stage of a pipeline moves
+// its prepared arguments into a command and its command into the pipeline.
+fn push_commands(inout emitted: ChunkSeq[u8], in prefix: Slice[u8], count: u64) {
+    for index in 0..count {
+        if count > 1 {
+            if index == 0 {
+                push_str(inout emitted, in "let mut ");
+                emitted.extend(in prefix);
+                push_str(inout emitted, in "pipeline = ");
+                emitted.extend(in prefix);
+                push_str(inout emitted, in "pipe_start(");
+            } else {
+                emitted.extend(in prefix);
+                push_str(inout emitted, in "pipe_append(inout ");
+                emitted.extend(in prefix);
+                push_str(inout emitted, in "pipeline, ");
+            }
+        }
+        let mut program = ChunkSeq::new[u8]();
+        binding(inout program, in prefix, in PROGRAM, index);
+        let mut args = ChunkSeq::new[u8]();
+        binding(inout args, in prefix, in ARGS, index);
+        push_make_bytes(inout emitted, in prefix, in program.as_slice(), in args.as_slice());
+        if count > 1 {
+            push_str(inout emitted, in "); ");
+        }
+    }
+    if count > 1 {
+        emitted.extend(in prefix);
+        push_str(inout emitted, in "pipeline");
+    }
 }
 
 fn push_make_bytes(
@@ -676,4 +742,71 @@ fn push_make_bytes(
     push_str(inout emitted, in "arg.as_slice()); } ");
     emitted.extend(in prefix);
     push_str(inout emitted, in "command }");
+}
+
+test {
+    fn find(in text: Slice[u8], in part: Str) -> u64 {
+        for i in 0..text.len() {
+            let end = wrapping_add(i, part.len());
+            if end <= text.len() && has_bytes(in text[i..end], in part) {
+                return i;
+            }
+        }
+        text.len()
+    }
+
+    fn test_pipeline_evaluates_all_arguments_before_starting() -> bool {
+        let source = "fn f() { cmd\"a {first()}\" | /* stage */ cmd\"b *{second()}\"\n | cmd\"c {last()}\" }";
+        let lowered = match lower_commands(in source.as_bytes(), 0) {
+            CmdLowering::CmdText(bytes) => bytes,
+            _ => return false,
+        };
+        let text = lowered.as_slice();
+        let first = find(in text, in "first()");
+        let second = find(in text, in "second()");
+        let final_arg = find(in text, in "last()");
+        let start = find(in text, in "pipe_start(");
+        let make = find(in text, in "make(in ");
+        let append = find(in text, in "pipe_append(inout ");
+        first < second
+            && second < final_arg
+            && final_arg < start
+            && start < make
+            && make < append
+            && append < text.len()
+            && has_bytes(in text[wrapping_add(append, 1)..text.len()], in "pipe_append(inout ")
+            && !has_bytes(in text, in TAG_STRING)
+            && count_lines(in text) == count_lines(in source.as_bytes())
+    }
+
+    fn test_pipeline_obeys_binary_precedence() -> bool {
+        let source = "fn f() { cmd\"a\" | cmd\"b\" + more }";
+        match lower_commands(in source.as_bytes(), 0) {
+            CmdLowering::CmdText(bytes) =>
+                !has_bytes(in bytes.as_slice(), in "pipe_start")
+                    && has_bytes(in bytes.as_slice(), in " | ")
+                    && has_bytes(in bytes.as_slice(), in " + more"),
+            _ => false,
+        }
+    }
+
+    fn test_pipeline_diagnostic_points_to_empty_stage() -> bool {
+        let source = "fn f() { cmd\"a\" | cmd\"  '' \" }";
+        let empty = "cmd\"  '' \"";
+        let start = find(in source.as_bytes(), in empty);
+        let fields = match lower_commands(in source.as_bytes(), 0) {
+            CmdLowering::CmdInvalid(data) => data,
+            _ => return false,
+        };
+        // The span follows the count, two length prefixes and their text.
+        let span = wrapping_add(
+            wrapping_mul(FIELD_BYTES, 3),
+            wrapping_add(INVALID_COMMAND.len(), NO_EXECUTABLE.len())
+        );
+        has_bytes(in fields.as_slice(), in INVALID_COMMAND)
+            && has_bytes(in fields.as_slice(), in NO_EXECUTABLE)
+            && fields.try_read_u64_le(span) == Option::Some(start)
+            && fields.try_read_u64_le(wrapping_add(span, FIELD_BYTES))
+                == Option::Some(wrapping_add(start, empty.len()))
+    }
 }
