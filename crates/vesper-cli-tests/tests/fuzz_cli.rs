@@ -38,6 +38,97 @@ impl Drop for Temp {
     }
 }
 
+// Keep a single session alive through a failed call, both kinds of
+// diagnostics, switches between targets, and a final unterminated request.
+#[test]
+fn fuzz_service_answers_a_campaign_byte_for_byte() {
+    use std::{io::Write, process::Stdio};
+    const SOURCE: &str = r#"fn positive(x: i64) -> bool { x > 0 }
+fn midpoint(a: u8, b: u8) -> u8 eff [Fail[ArithOverflow]] { (a + b) / 2 }
+fn word(x: u64) -> u64 { x }
+fn generic[T](x: T) -> bool { true }
+fn tuple(pair: (i64, i64)) -> i64 { 0 }
+fn increment(x: u32) -> u32 { x }
+fn truth(b: bool) -> bool { b }
+struct Math {}
+impl Math {
+    fn positive(x: i64) -> bool { x >= 0 }
+}
+"#;
+    const REQUESTS: &str = r#"{"op":"target","name":"midpoint","role":"target"}
+{"op":"tail","name":"midpoint"}
+{"op":"eval","name":"midpoint","args":[{"carrier":"u8","value":255},{"carrier":"u8","value":7}]}
+{"op":"eval","name":"midpoint","args":[{"carrier":"u8","value":2},{"carrier":"u8","value":8}]}
+{"op":"target","name":"positive","role":"contract"}
+{"op":"eval","name":"positive","args":[{"carrier":"i64","value":18446744073709551615}]}
+{"op":"eval","name":"truth","args":[{"carrier":"bool","value":1}]}
+{"op":"eval","name":"word","args":[{"carrier":"u64","value":18446744073709551615}]}
+{"op":"eval","name":"increment","args":[{"carrier":"u32","value":4294967295}]}
+{"op":"target","name":"Math::positive","role":"predicate"}
+{"op":"tail","name":"Math::positive"}
+{"op":"eval","name":"Math::positive","args":[{"carrier":"i64","value":0}]}
+{"op":"eval","name":"positive","args":[{"carrier":"i64","value":0}]}
+{"op":"eval","name":"x","args":[]}
+{"op":"target","name":"generic","role":"contract"}
+{"op":"target","name":"tuple","role":"target"}
+{"op":"target","name":"unknown","role":"contract"}
+{"op":"check","text":"fn z() {} fn a() {}"}
+{"op":"check","text":"fn bad() -> i64 { false }"}
+{"op":"check","text":"fn broken("}
+{"op":"eval","name":"positive","args":[{"carrier":"i64","value":42}]}"#;
+    const ANSWERS: &str = r#"{"ready":true}
+{"carriers":["u8","u8"],"effectful":true,"result":"u8"}
+{"tail":"-> u8 eff [Fail[ArithOverflow]]"}
+{"err":"unhandled effect Fail::raise"}
+{"ok":"5","machine":5}
+{"carriers":["i64"],"effectful":false,"result":"bool"}
+{"ok":"false","machine":0,"bool":false}
+{"ok":"true","machine":1,"bool":true}
+{"ok":"18446744073709551615","machine":18446744073709551615}
+{"ok":"4294967295","machine":4294967295}
+{"carriers":["i64"],"effectful":false,"result":"bool"}
+{"tail":"-> bool"}
+{"ok":"true","machine":1,"bool":true}
+{"ok":"false","machine":0,"bool":false}
+{"err":"unknown function 'x'"}
+{"error":"contract 'generic' is generic; fuzz a concrete instance"}
+{"error":"target 'tuple' parameter 'pair' has type ; supported: i64, u64, u32, u8, bool"}
+{"error":"contract 'unknown' is not a function of the module"}
+{"functions":["a","z"]}
+{"error":"2 semantic error(s); first: E0200 expected i64, found bool"}
+{"error":"3 syntax error(s); first: E0002 expected RParen, found Eof"}
+{"ok":"true","machine":1,"bool":true}
+"#;
+
+    let dir = Temp::new();
+    let path = dir.path("campaign.ves");
+    fs::write(&path, SOURCE).unwrap();
+    let mut child = support::vesper()
+        .args([
+            "tool-facts",
+            "fuzz-serve",
+            "--source",
+            &path,
+            "--fuel",
+            "1000",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(REQUESTS.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), ANSWERS);
+    assert!(result.stderr.is_empty());
+}
+
 fn vesper(args: &[&str]) -> Output {
     support::vesper().args(args).output().unwrap()
 }
@@ -51,8 +142,6 @@ fn text(o: &Output) -> String {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn fuzz_finds_shrinks_and_writes_an_overflow_regression() {
     let temp = Temp::new();
     let regressions = temp.path("regressions.ves");
@@ -110,8 +199,6 @@ fn fuzz_finds_shrinks_and_writes_an_overflow_regression() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn fuzz_reports_no_failure_within_budget_deterministically() {
     let file = fixture();
     let run = || {
@@ -138,8 +225,6 @@ fn fuzz_reports_no_failure_within_budget_deterministically() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn differential_fuzzing_finds_the_magic_divergence() {
     let file = fixture();
     let o = vesper(&[
@@ -210,8 +295,6 @@ fn native_fuzzing_compares_the_jit_with_the_evaluator() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn corpus_tapes_are_saved_and_replayed_first() {
     let temp = Temp::new();
     let corpus = temp.path("corpus");
@@ -255,8 +338,6 @@ fn corpus_tapes_are_saved_and_replayed_first() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn fuzz_rejects_unsupported_targets_with_typed_messages() {
     let file = fixture();
     for (args, message) in [
@@ -286,8 +367,6 @@ fn fuzz_rejects_unsupported_targets_with_typed_messages() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn refute_finds_a_magic_counterexample_and_materializes_it() {
     let temp = Temp::new();
     let regressions = temp.path("refuted.ves");
@@ -339,8 +418,6 @@ fn refute_finds_a_magic_counterexample_and_materializes_it() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn refute_reports_survival_preconditions_and_crashes() {
     let file = fixture();
     let o = vesper(&[

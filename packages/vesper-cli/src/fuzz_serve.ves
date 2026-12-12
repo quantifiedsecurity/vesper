@@ -1,0 +1,573 @@
+// The long-lived compiler session of vesper-fuzz and vesper-refute (#7489).
+// One checked module, one reply per input line. Lower a requested entry
+// once and start a fresh evaluator with the original fuel for each draw.
+use @vesper/ast::{Ast, EffectsNode, FnNode, ParamNode, expr_at, list_at, list_len, none, type_name};
+use @vesper/check-collect::{Collected, SRC_MODULE, collected, decls_bytes, entry_at, name_text};
+use @vesper/check-data::input::{Reader};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all};
+use @vesper/cli-commands::{
+    PrintFailed, byte_at, delegate, fail, io_error_text, stdout_stream, write_stream
+};
+use @vesper/driver::{eq};
+use @vesper/driver-front::{error_word};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/driver-front::world::{world_of};
+use @vesper/json-doc::json::{
+    Doc, STRING, failed, field, item, items, kind, parse, put, put_error, put_str_of, put_string,
+    put_u64, root, str_is, u64_value
+};
+use @vesper/run::{
+    K_I32, K_I64, K_U8, K_U32, K_U64, STOP_DONE, STOP_ERROR, bool_val, foreign_message, int_val,
+    push_argument, task_begin, task_start
+};
+use @vesper/run::machine::{T_BOOL, display};
+use @vesper/run-input::{run_input_bytes};
+use @vesper/sim-host::{next_line};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/env::{os};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/process::{read_wait, stdin_handle};
+
+const PASS_IN: u8 = 0;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CR: u8 = 13;
+const LF: u8 = 10;
+const WAIT_FOREVER: i64 = -1;
+// The WASI implementation of StdProcess does not provide streaming stdin.
+const WASI_OS: u32 = 0;
+const READ_CHUNK: u64 = 65536;
+const IO_ERROR_BASE: u64 = 2;
+const KEY_NAME: Str = "name";
+const KEY_ROLE: Str = "role";
+const KEY_ARGS: Str = "args";
+const OP_TARGET: Str = "target";
+const OP_TAIL: Str = "tail";
+const OP_CHECK: Str = "check";
+const OP_EVAL: Str = "eval";
+const OP_NATIVE: Str = "native";
+const OP_COVERAGE: Str = "coverage";
+const OP_COVERAGE_RUN: Str = "coverage_run";
+const CARRIER_I64: Str = "i64";
+const CARRIER_U64: Str = "u64";
+const CARRIER_U32: Str = "u32";
+const CARRIER_U8: Str = "u8";
+const CARRIER_BOOL: Str = "bool";
+
+fn quoted(in prefix: Str, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = ChunkSeq::new[u8]();
+    put(inout reply, in prefix);
+    put_string(inout reply, in text);
+    put(inout reply, in "}");
+    reply
+}
+
+fn error(in message: Slice[u8]) -> ChunkSeq[u8] {
+    quoted(in "{\"error\":", in message)
+}
+
+fn diagnostic(in fields: Slice[u8], in category: Str) -> ChunkSeq[u8] {
+    let mut reader = Reader { pos: 0 };
+    let mut message = ChunkSeq::new[u8]();
+    put_u64(inout message, reader.word(in fields));
+    put(inout message, in category);
+    let code = reader.word(in fields);
+    let end = wrapping_add(reader.pos, code);
+    message.extend(in fields[reader.pos..end]);
+    reader.pos = end;
+    message.push(SPACE);
+    let length = reader.word(in fields);
+    message.extend(in fields[reader.pos..wrapping_add(reader.pos, length)]);
+    error(in message.as_slice())
+}
+
+// An empty reply means the program checks. A declined check must never
+// be interpreted as permission to execute the program.
+fn check_source(in source: Str) -> Option[ChunkSeq[u8]] {
+    let words = parse_for(in source, false);
+    if diagnostic_count(in words) != 0 {
+        let fields = syntax_fields(in words);
+        return Option::Some(diagnostic(in fields.as_slice(), in " syntax error(s); first: "));
+    }
+    match checked_all(in source) {
+        CheckedFields::Declined(_) => Option::None,
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 {
+                Option::Some(ChunkSeq::new[u8]())
+            } else {
+                Option::Some(diagnostic(in fields.as_slice(), in " semantic error(s); first: "))
+            }
+        },
+    }
+}
+
+fn checked_names(in source: Str) -> Option[ChunkSeq[u8]] {
+    let mut reply = check_source(in source)?;
+    if reply.len() != 0 {
+        return Option::Some(reply);
+    }
+    let declarations = decls_bytes(in source)?;
+    let world = world_of(sink declarations);
+    put(inout reply, in "{\"functions\":[");
+    for i in 0..world.fn_start.len() {
+        if i != 0 {
+            put(inout reply, in ",");
+        }
+        let start = world.fn_start.try_get(i)?;
+        let end = wrapping_add(start, world.fn_len.try_get(i)?);
+        put_string(inout reply, in world.b[start..end]);
+    }
+    put(inout reply, in "]}");
+    Option::Some(reply)
+}
+
+// The collector owns qualified method keys. AST symbols only contain
+// their unqualified names, so use the function node as the cache key.
+fn function_id(in world: Collected, in name: Str) -> Option[u32] {
+    let key = world.c.functions.keys.lookup(in name)?;
+    let entry = entry_at(in world.c.functions, key.id());
+    if entry.src != SRC_MODULE {
+        return Option::None;
+    }
+    Option::Some(entry.node)
+}
+
+fn find_function(in world: Collected, in name: Str) -> Option[FnNode] {
+    let node = function_id(in world, in name)?;
+    world.s.module.fns.get(idx_from_raw[FnNode](node))
+}
+
+fn type_head(in a: Ast, ty: u32) -> String {
+    let sym = type_name(in a, ty);
+    if sym == none() {
+        String::new()
+    } else {
+        name_text(in a, sym)
+    }
+}
+
+fn carrier(in name: Slice[u8]) -> u8 {
+    if eq(in name, in CARRIER_I64) {
+        K_I64
+    } else if eq(in name, in CARRIER_U64) {
+        K_U64
+    } else if eq(in name, in CARRIER_U32) {
+        K_U32
+    } else if eq(in name, in CARRIER_U8) {
+        K_U8
+    } else if eq(in name, in CARRIER_BOOL) {
+        T_BOOL
+    } else {
+        UNKNOWN_CARRIER
+    }
+}
+
+const UNKNOWN_CARRIER: u8 = 255;
+
+fn target(in world: Collected, in name: Str, in role: Str) -> Option[ChunkSeq[u8]] {
+    let mut why = ChunkSeq::new[u8]();
+    put(inout why, in role);
+    put(inout why, in " '");
+    put(inout why, in name);
+    put(inout why, in "'");
+    let f = match find_function(in world, in name) {
+        Option::Some(node) => node,
+        Option::None => {
+            put(inout why, in " is not a function of the module");
+            return Option::Some(error(in why.as_slice()));
+        },
+    };
+    if list_len(in world.s.module, f.generics) != 0 {
+        put(inout why, in " is generic; fuzz a concrete instance");
+        return Option::Some(error(in why.as_slice()));
+    }
+    let mut reply = ChunkSeq::new[u8]();
+    put(inout reply, in "{\"carriers\":[");
+    for i in 0..list_len(in world.s.module, f.params) {
+        let param = world
+            .s
+            .module
+            .params
+            .get(idx_from_raw[ParamNode](list_at(in world.s.module, f.params, i)))?;
+        let ty = type_head(in world.s.module, param.ty);
+        if param.pass != PASS_IN || carrier(in ty.as_bytes()) == UNKNOWN_CARRIER {
+            put(inout why, in " parameter '");
+            put(inout why, in name_text(in world.s.module, param.name).as_str());
+            if param.pass != PASS_IN {
+                put(inout why, in "' is not passed by value");
+            } else {
+                put(inout why, in "' has type ");
+                put(inout why, in ty.as_str());
+                put(inout why, in "; supported: i64, u64, u32, u8, bool");
+            }
+            return Option::Some(error(in why.as_slice()));
+        }
+        if i != 0 {
+            put(inout reply, in ",");
+        }
+        put_string(inout reply, in ty.as_bytes());
+    }
+    if f.body == none() {
+        put(inout why, in " has no body");
+        return Option::Some(error(in why.as_slice()));
+    }
+    let row = world.s.module.effects.get(idx_from_raw[EffectsNode](f.effects))?;
+    let effectful = list_len(in world.s.module, row.instances) != 0 || row.tail != none();
+    put(inout reply, in "],\"effectful\":");
+    put_bool(inout reply, effectful);
+    put(inout reply, in ",\"result\":");
+    put_string(inout reply, in type_head(in world.s.module, f.result).as_bytes());
+    put(inout reply, in "}");
+    Option::Some(reply)
+}
+
+fn put_bool(inout reply: ChunkSeq[u8], value: bool) {
+    if value {
+        put(inout reply, in "true");
+    } else {
+        put(inout reply, in "false");
+    }
+}
+
+fn space(b: u8) -> bool {
+    b == SPACE || (b >= TAB && b <= CR)
+}
+
+fn tail(in world: Collected, in source: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let f = match find_function(in world, in name) {
+        Option::Some(node) => node,
+        Option::None => return error(in "target is not a function of the module".as_bytes()),
+    };
+    if f.body == none() {
+        return error(in "target has no body".as_bytes());
+    }
+    let mut end = widen_u64(expr_at(in world.s.module, f.body).start);
+    if end > source.len() || end < widen_u64(f.start) {
+        return error(in "target span is outside the source".as_bytes());
+    }
+    let mut depth: u64 = 0;
+    for i in widen_u64(f.start)..end {
+        let b = byte_at(in source, i);
+        if b == OPEN_PAREN {
+            depth = wrapping_add(depth, 1);
+        } else if b == CLOSE_PAREN && depth != 0 {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                let mut start = wrapping_add(i, 1);
+                loop {
+                    if start >= end || !space(byte_at(in source, start)) {
+                        break;
+                    }
+                    start = wrapping_add(start, 1);
+                }
+                loop {
+                    if start >= end || !space(byte_at(in source, wrapping_sub(end, 1))) {
+                        break;
+                    }
+                    end = wrapping_sub(end, 1);
+                }
+                return quoted(in "{\"tail\":", in source[start..end]);
+            }
+        }
+    }
+    if depth == 0 {
+        error(in "target header has no parameter list".as_bytes())
+    } else {
+        error(in "unbalanced target parameter list".as_bytes())
+    }
+}
+
+copy struct Entry {
+    node: u32,
+    start: u64,
+    end: u64,
+}
+
+struct Campaign {
+    source: String,
+    world: Collected,
+    fuel: u64,
+    entries: ChunkSeq[Entry],
+    programs: ChunkSeq[u8],
+}
+
+fn string_of(in doc: Doc, node: u64) -> Option[String] {
+    if kind(in doc, node) != STRING {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    put_str_of(inout bytes, in doc, node);
+    String::from_utf8(in bytes.as_slice())
+}
+
+fn evaluate(in program: Slice[u8], in doc: Doc, arguments: u64) -> Option[ChunkSeq[u8]] {
+    let mut machine = task_begin(in program, in "".as_bytes());
+    for i in 0..items(in doc, arguments) {
+        let arg = item(in doc, arguments, i);
+        let label = match string_of(in doc, field(in doc, arg, "carrier")) {
+            Option::Some(s) => s,
+            Option::None =>
+                return Option::Some(error(in "fuzz-serve: argument without a carrier".as_bytes())),
+        };
+        let tag = carrier(in label.as_bytes());
+        let value = u64_value(in doc, field(in doc, arg, "value"))?;
+        if tag == UNKNOWN_CARRIER {
+            let mut why = ChunkSeq::new[u8]();
+            put(inout why, in "fuzz-serve: unknown carrier '");
+            put(inout why, in label.as_str());
+            put(inout why, in "'");
+            return Option::Some(error(in why.as_slice()));
+        }
+        let v = if tag == T_BOOL {
+            bool_val(value != 0)
+        } else if tag == K_I64 {
+            int_val(tag, widen_i128(wrapping_i64(value)))
+        } else {
+            int_val(tag, widen_i128(value))
+        };
+        push_argument(inout machine, v);
+    }
+    let status = task_start(inout machine);
+    if status == STOP_ERROR {
+        let text = foreign_message(in machine);
+        return Option::Some(quoted(in "{\"err\":", in text.as_slice()));
+    }
+    if status != STOP_DONE {
+        return Option::None;
+    }
+    let result = machine.ret_value;
+    let mut text = ChunkSeq::new[u8]();
+    display(in machine, result, inout text, 0);
+    let mut reply = ChunkSeq::new[u8]();
+    put(inout reply, in "{\"ok\":");
+    put_string(inout reply, in text.as_slice());
+    if result.tag <= K_I32 || result.tag == T_BOOL {
+        put(inout reply, in ",\"machine\":");
+        put_u64(inout reply, result.payload);
+    }
+    if result.tag == T_BOOL {
+        put(inout reply, in ",\"bool\":");
+        put_bool(inout reply, result.payload != 0);
+    }
+    put(inout reply, in "}");
+    Option::Some(reply)
+}
+
+fn program_for(inout session: Campaign, in name: Str, node: u32) -> Option[Entry] {
+    for i in 0..session.entries.len() {
+        let e = session.entries.try_get(i)?;
+        if e.node == node {
+            return Option::Some(e);
+        }
+    }
+    let input = run_input_bytes(in session.source.as_str(), in name, session.fuel)?;
+    let start = session.programs.len();
+    session.programs.extend(in input.as_slice());
+    let e = Entry { node: node, start: start, end: session.programs.len() };
+    session.entries.push(e);
+    Option::Some(e)
+}
+
+fn missing(in key: Str) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, in "fuzz-serve request without '");
+    put(inout message, in key);
+    put(inout message, in "'");
+    error(in message.as_slice())
+}
+
+fn answer(inout session: Campaign, in doc: Doc) -> Option[ChunkSeq[u8]] {
+    let request = root(in doc);
+    let op = field(in doc, request, "op");
+    if str_is(in doc, op, in OP_CHECK.as_bytes()) {
+        let text = match string_of(in doc, field(in doc, request, "text")) {
+            Option::Some(t) => t,
+            Option::None => return Option::Some(missing(in "text")),
+        };
+        return checked_names(in text.as_str());
+    }
+    // These requests require native execution. Never satisfy a differential
+    // or a coverage request by returning a second evaluator result.
+    if str_is(in doc, op, in OP_NATIVE.as_bytes())
+        || str_is(in doc, op, in OP_COVERAGE.as_bytes())
+        || str_is(in doc, op, in OP_COVERAGE_RUN.as_bytes())
+    {
+        return Option::None;
+    }
+    let name = string_of(in doc, field(in doc, request, KEY_NAME));
+    if str_is(in doc, op, in OP_TARGET.as_bytes()) {
+        let entry = match name {
+            Option::Some(n) => n,
+            Option::None => return Option::Some(missing(in KEY_NAME)),
+        };
+        let role = match string_of(in doc, field(in doc, request, KEY_ROLE)) {
+            Option::Some(s) => s,
+            Option::None => return Option::Some(missing(in KEY_ROLE)),
+        };
+        return target(in session.world, in entry.as_str(), in role.as_str());
+    }
+    if str_is(in doc, op, in OP_TAIL.as_bytes()) {
+        let entry = match name {
+            Option::Some(n) => n,
+            Option::None => return Option::Some(missing(in KEY_NAME)),
+        };
+        return Option::Some(tail(
+            in session.world,
+            in session.source.as_bytes(),
+            in entry.as_str()
+        ));
+    }
+    if str_is(in doc, op, in OP_EVAL.as_bytes()) {
+        let entry = match name {
+            Option::Some(n) => n,
+            Option::None => return Option::Some(missing(in KEY_NAME)),
+        };
+        let node = match function_id(in session.world, in entry.as_str()) {
+            Option::Some(n) => n,
+            Option::None => {
+                let mut why = ChunkSeq::new[u8]();
+                put(inout why, in "unknown function '");
+                put(inout why, in entry.as_str());
+                put(inout why, in "'");
+                return Option::Some(quoted(in "{\"err\":", in why.as_slice()));
+            },
+        };
+        let e = program_for(inout session, in entry.as_str(), node)?;
+        let arguments = field(in doc, request, KEY_ARGS);
+        return evaluate(in session.programs[e.start..e.end], in doc, arguments);
+    }
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, in "fuzz-serve: unknown request '");
+    put_str_of(inout message, in doc, op);
+    put(inout message, in "'");
+    Option::Some(error(in message.as_slice()))
+}
+
+fn send(sink reply: ChunkSeq[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let mut line = reply;
+    line.push(LF);
+    write_stream(stdout_stream(), in line.as_slice());
+    0
+}
+
+fn respond(inout session: Campaign, in line: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let doc = parse(in line);
+    if failed(in doc) {
+        let mut message = ChunkSeq::new[u8]();
+        put(inout message, in "fuzz-serve: ");
+        put_error(inout message, in doc, in line);
+        return fail(in message.as_slice());
+    }
+    match answer(inout session, in doc) {
+        Option::Some(reply) => send(sink reply),
+        Option::None => delegate(),
+    }
+}
+
+fn serve(inout session: Campaign) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
+    if os() == WASI_OS {
+        return delegate();
+    }
+    let mut ready = ChunkSeq::new[u8]();
+    put(inout ready, in "{\"ready\":true}");
+    let sent = send(sink ready);
+    if sent != 0 {
+        return sent;
+    }
+    let input = stdin_handle();
+    let mut pending = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    let mut ended = false;
+    loop {
+        let line = next_line(in pending[start..pending.len()], 0);
+        if line.found && (line.terminated || ended) {
+            if !line.text {
+                return fail(in "stream did not contain valid UTF-8".as_bytes());
+            }
+            // A new entry retains its lowered input. All other requests
+            // have no escaping objects, even after many thousands of draws.
+            let count = session.entries.len();
+            let mark = stage2_heap_mark();
+            let status = respond(inout session, in pending[start..wrapping_add(start, line.end)]);
+            if session.entries.len() == count {
+                stage2_heap_reset(mark);
+            }
+            if status != 0 {
+                return status;
+            }
+            start = wrapping_add(start, line.next);
+        } else if ended {
+            return 0;
+        } else {
+            if start == pending.len() {
+                pending.clear();
+                start = 0;
+            } else if start >= READ_CHUNK {
+                let mut rest = ChunkSeq::new[u8]();
+                rest.extend(in pending[start..pending.len()]);
+                pending = rest;
+                start = 0;
+            }
+            let at = pending.len();
+            pending.resize(wrapping_add(at, READ_CHUNK), 0);
+            match read_wait(input, inout pending[at..pending.len()], WAIT_FOREVER) {
+                Result::Ok(n) => {
+                    ended = n <= 0;
+                    if ended {
+                        pending.truncate(at);
+                    } else {
+                        pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                    }
+                },
+                Result::Err(_) => return delegate(),
+            }
+        }
+    }
+}
+
+pub fn fuzz_serve(
+    in path: Slice[u8],
+    fuel: u64
+) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let read_error = handle Fail[IoError] in {
+        bytes = read_path(in path);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if read_error != 0 {
+        let message = io_error_text(wrapping_sub(read_error, IO_ERROR_BASE));
+        let reply = error(in message.as_slice());
+        return send(sink reply);
+    }
+    let source = match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => {
+            let reply = error(in "stream did not contain valid UTF-8".as_bytes());
+            return send(sink reply);
+        },
+    };
+    match check_source(in source.as_str()) {
+        Option::Some(reply) => {
+            if reply.len() != 0 {
+                return send(sink reply);
+            }
+        },
+        Option::None => return delegate(),
+    }
+    let world = collected(in source.as_str());
+    let mut session = Campaign {
+        source: source,
+        world: world,
+        fuel: fuel,
+        entries: ChunkSeq::new[Entry](),
+        programs: ChunkSeq::new[u8]()
+    };
+    serve(inout session)
+}
