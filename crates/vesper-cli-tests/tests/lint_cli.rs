@@ -72,6 +72,8 @@ fn check(path: &Path) {
     );
 }
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn field_shorthand_fixes_local_names_and_preserves_comments() {
     let source = "copy struct Pair { a: u64, b: u64 }
 fn main() -> u64 {
@@ -113,6 +115,8 @@ fn main() -> u64 eff [PairEffects] {
 }
 
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn unused_effects_fix_rechecks_disappears_and_is_semver_compatible() {
     let source = "effect Audit { fn event(); }\nfn identity(x: u64) -> u64 eff [/* keep */ Audit] { x }\nfn main() -> u64 eff [Audit] { identity(42) }\n";
     let f = Fixture::new(source);
@@ -135,6 +139,8 @@ fn unused_effects_fix_rechecks_disappears_and_is_semver_compatible() {
     assert_eq!(f.json(&["--fix", "--json"])["changed"], false);
 }
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn direct_and_transitive_performed_effects_remain() {
     let f = Fixture::new(
         "linear effect Clock { fn tick() -> u64; } effect Spare { fn idle(); }\nfn leaf() -> u64 eff [Clock, Spare] { Clock::tick() }\nfn middle() -> u64 eff [Clock, Spare] { leaf() }\nfn main() -> u64 eff [Clock, Spare] { middle() }\n",
@@ -200,6 +206,8 @@ fn handlers_closures_indirect_open_rows_and_recursion_are_conservative() {
     assert_eq!(f.text(), source);
 }
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn checked_projection_accesses_include_callee_selectors_and_shadowed_locals() {
     let source = "copy struct Pair { left: u64, right: u64 }\nfn write_left(inout p.{left}: Pair) { p.left = 7; }\nfn update(inout p: Pair) { write_left(inout p); let p = 0; p; }\n";
     let f = Fixture::new(source);
@@ -230,6 +238,8 @@ fn projection_read_siblings_and_whole_root_calls_are_not_guessed() {
     assert_eq!(d[0]["detail"]["read_paths"], serde_json::json!([["right"]]));
 }
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn arithmetic_effects_and_linear_cleanup_are_not_removed() {
     let source = "linear struct Ticket { value: u64 } effect Spare { fn no(); } fn consume(sink t: Ticket) -> u64 eff [Spare] { let Ticket { value } = t; value } fn add(x:u64,y:u64) -> u64 eff [Fail[ArithOverflow], Spare] { x+y }";
     let f = Fixture::new(source);
@@ -370,6 +380,8 @@ fn compact_nominal_expansion_dags_are_refused_before_checking() {
     assert_eq!(f.text(), source);
 }
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn proved_total_checked_arithmetic_does_not_keep_unused_failure_authority() {
     let f = Fixture::new("fn main()->u64 eff[Fail[ArithOverflow]]{1+2}");
     let before = f.json(&["--json"]);
@@ -401,6 +413,8 @@ fn generic_nominal_dag_budget_and_small_instantiations_are_distinguished() {
 }
 
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn result_propagation_retains_the_actual_checked_error_instance() {
     let source = "fn propagate(r:Result[u64,u32])->u64 eff[Fail[u32],Fail[u64]]{r?}";
     let f = Fixture::new(source);
@@ -453,6 +467,8 @@ fn inferred_type_doubling_and_brace_reset_expression_chains_fail_before_checking
 }
 
 #[test]
+// Refused until the Rust-free lint checks exported interface compatibility; remove this mark then.
+#[should_panic(expected = "lint --semver-safe is unavailable in Stage 2")]
 fn result_construction_is_supported_only_with_explicit_closed_types() {
     let supported =
         "effect Spare{fn no();} fn result()->Result[u64,u32] eff[Spare]{Result::Ok[u64,u32](42)}";
