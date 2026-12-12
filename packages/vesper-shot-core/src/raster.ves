@@ -1,7 +1,4 @@
-// Paints a card scene into an RGBA pixmap the way crates/vesper-highlight's
-// raster.rs does with tiny-skia: rectangles, rounded rectangles, shadow rings,
-// circles, triangles, wavy underlines and glyph outlines, anti-aliased, at
-// a whole-number scale.
+// Paints a card scene into an RGBA pixmap at a whole-number scale.
 use self::callouts::at_u64;
 use self::fixed::{at_f32, at_u64 as seq_u64};
 use self::font::Font;
@@ -10,12 +7,15 @@ use self::rpath::{
     RPath, path_close, path_cubic_to, path_line_to, path_map, path_move_to, path_push_circle,
     path_push_rect, path_quad_to, rect_valid, rpath_new
 };
-use self::rscan::{Paint, Pixmap, fill_path, paint_rgba8, pixmap_fill, pixmap_new};
+use self::rscan::{
+    Paint, Pixmap, fill_path, fill_rect_aa, paint_rgba8, pixmap_fill, pixmap_new, stretch
+};
 use self::scene::{
     PRIM_CIRCLE, PRIM_RECT, PRIM_SHADOW, PRIM_SLOTS, PRIM_TEXT, PRIM_TRIANGLE, PRIM_WAVY,
     SLOT_CORNER, SLOT_FONT_SIZE, SLOT_HEIGHT, SLOT_RADIUS, SLOT_WAVE_Y, SLOT_WIDTH, SLOT_X, SLOT_Y,
     Scene
 };
+use self::scripts::{ARABIC, HEBREW, DEVANAGARI, THAI, GLYPH_BITS, GLYPH_MASK};
 use self::stroke::wavy_path;
 
 const OPAQUE: u64 = 255;
@@ -81,7 +81,7 @@ fn is_aligned(v: f32, scale: f32) -> bool {
     scaled - floor(scaled) == 0.0
 }
 
-// `fill_rect` with the scale transform: a path of the rectangle.
+// At 1x, fractional rectangles use finer coverage than the path supersampler.
 fn fill_rect_user(
     inout pm: Pixmap,
     x: f32,
@@ -92,6 +92,10 @@ fn fill_rect_user(
     in paint: Paint,
     aa: bool
 ) {
+    if aa && scale == 1.0 {
+        fill_rect_aa(inout pm, x, y, x + w, y + h, in paint);
+        return;
+    }
     let mut p = rpath_new();
     path_push_rect(inout p, x, y, w, h);
     fill_user(inout pm, inout p, scale, false, in paint, aa);
@@ -181,6 +185,92 @@ fn fill_rounded(
     }
 }
 
+fn shadow_path(in scene: Scene, i: u64) -> RPath {
+    let mut p = rpath_new();
+    push_rounded_rect(
+        inout p,
+        nums_at(in scene, i, SLOT_X),
+        nums_at(in scene, i, SLOT_Y),
+        nums_at(in scene, i, SLOT_WIDTH),
+        nums_at(in scene, i, SLOT_HEIGHT),
+        nums_at(in scene, i, SLOT_CORNER)
+    );
+    push_rounded_rect(
+        inout p,
+        scene.card_x,
+        scene.card_y,
+        scene.card_w,
+        scene.card_h,
+        scene.card_radius
+    );
+    p
+}
+
+// The canvas is uniform and all shadow rings have a common straight
+// interior. Rasterize the corners once with a one-pixel strip between
+// them. Translating the device control points by integral pixels preserves
+// subpixel rounding. Fall back to normal painting if there is no such strip.
+fn background(
+    inout pm.{data, height, width}: Pixmap,
+    in scene: Scene,
+    first: u64,
+    scale: f32,
+    in canvas: Paint
+) -> u64 {
+    let mut left = scene.card_x + scene.card_radius;
+    let mut top = scene.card_y + scene.card_radius;
+    let mut right = scene.card_x + scene.card_w - scene.card_radius;
+    let mut bottom = scene.card_y + scene.card_h - scene.card_radius;
+    let mut end = first;
+    while end < scene.kinds.len() && at_u64(in scene.kinds, end) == PRIM_SHADOW {
+        let x = nums_at(in scene, end, SLOT_X);
+        let y = nums_at(in scene, end, SLOT_Y);
+        let r = nums_at(in scene, end, SLOT_CORNER);
+        left = max(left, x + r);
+        right = min(right, x + nums_at(in scene, end, SLOT_WIDTH) - r);
+        top = max(top, y + r);
+        bottom = min(bottom, y + nums_at(in scene, end, SLOT_HEIGHT) - r);
+        end = wrapping_add(end, 1);
+    }
+    let u = ceil(left * scale);
+    let v = ceil(top * scale);
+    let dx = floor(right * scale) - u - 1.0;
+    let dy = floor(bottom * scale) - v - 1.0;
+    if first == end
+        || dx <= 0.0
+        || dy <= 0.0
+        || u < 0.0
+        || v < 0.0
+        || dx >= nearest_f32(pm.width)
+        || dy >= nearest_f32(pm.height)
+    {
+        return first;
+    }
+    let mut patch = pixmap_new(
+        wrapping_sub(pm.width, saturating_u64(dx)),
+        wrapping_sub(pm.height, saturating_u64(dy))
+    );
+    pixmap_fill(inout patch, in canvas);
+    for i in first..end {
+        let mut p = shadow_path(in scene, i);
+        to_device(inout p, scale);
+        for j in 0..p.xs.len() {
+            let x = at_f32(in p.xs, j);
+            let y = at_f32(in p.ys, j);
+            if x > u {
+                p.xs.try_set(j, x - dx);
+            }
+            if y > v {
+                p.ys.try_set(j, y - dy);
+            }
+        }
+        let paint = paint_rgba8(at_u64(in scene.rgbs, i), at_u64(in scene.alphas, i));
+        fill_path(inout patch, in p, true, in paint, true);
+    }
+    stretch(inout pm, in patch, saturating_u64(u), saturating_u64(v));
+    end
+}
+
 // Paints `scene` at `scale` (1 to 4) over a fresh pixmap.
 pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
     let width = wrapping_mul(scene.width_px, scale_px);
@@ -203,7 +293,13 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
             let covers = x <= 0.0 && y <= 0.0 && w >= canvas_w && h >= canvas_h;
             if covers && alpha == OPAQUE {
                 let paint = paint_rgba8(rgb, OPAQUE);
-                pixmap_fill(inout pm, in paint);
+                let next = wrapping_add(i, 1);
+                let end = background(inout pm, in scene, next, scale, in paint);
+                if end == next {
+                    pixmap_fill(inout pm, in paint);
+                } else {
+                    i = wrapping_sub(end, 1);
+                }
             } else {
                 fill_rounded(
                     inout pm,
@@ -218,23 +314,7 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
                 );
             }
         } else if kind == PRIM_SHADOW {
-            let mut p = rpath_new();
-            push_rounded_rect(
-                inout p,
-                nums_at(in scene, i, SLOT_X),
-                nums_at(in scene, i, SLOT_Y),
-                nums_at(in scene, i, SLOT_WIDTH),
-                nums_at(in scene, i, SLOT_HEIGHT),
-                nums_at(in scene, i, SLOT_CORNER)
-            );
-            push_rounded_rect(
-                inout p,
-                scene.card_x,
-                scene.card_y,
-                scene.card_w,
-                scene.card_h,
-                scene.card_radius
-            );
+            let mut p = shadow_path(in scene, i);
             let paint = paint_rgba8(rgb, alpha);
             fill_user(inout pm, inout p, scale, true, in paint, true);
         } else if kind == PRIM_CIRCLE {
@@ -283,7 +363,20 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
                 let gx = at_f32(in scene.glyph_xs, g);
                 let gy = at_f32(in scene.glyph_ys, g);
                 let mut glyph = rpath_new();
-                if glyph_path(in font, id, inout glyph) {
+                let face = wrapping_shr_u64(id, GLYPH_BITS);
+                let gid = id & GLYPH_MASK;
+                let drawn = if face == ARABIC {
+                    glyph_path(in scene.faces.arabic, gid, inout glyph)
+                } else if face == HEBREW {
+                    glyph_path(in scene.faces.hebrew, gid, inout glyph)
+                } else if face == DEVANAGARI {
+                    glyph_path(in scene.faces.deva, gid, inout glyph)
+                } else if face == THAI {
+                    glyph_path(in scene.faces.thai, gid, inout glyph)
+                } else {
+                    glyph_path(in font, gid, inout glyph)
+                };
+                if drawn {
                     if scale == 1.0 {
                         path_map(inout glyph, k, 0.0 - k, gx, gy);
                     } else {

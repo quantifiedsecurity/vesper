@@ -1,9 +1,9 @@
-// The card font (crates/vesper-highlight/src/shot/font.rs): an OpenType
-// (TrueType outlines) face read from its bytes, the `cmap`, `hmtx`, `name`,
-// `GDEF`, `GSUB` and `GPOS` facts the card needs. Shaping itself (the
+// Read the card's OpenType font with TrueType outlines, extracting the
+// `cmap`, `hmtx`, `name`, `GDEF`, `GSUB` and `GPOS` tables. Shaping itself (the
 // HarfBuzz default shaper's normalisation, GSUB and GPOS passes) is in
 // shaper.ves and layout.ves; this file opens the face and reads its tables.
-use self::ucd::{Ucd, ucd_empty, ucd_new};
+use self::scripts::{PRIMARY, ARABIC, DEVANAGARI, script_tag};
+use self::ucd::{numbers, Ucd, ucd_empty, ucd_new};
 
 pub const NONE: u64 = 18446744073709551615;
 // Sizes and positions fixed by the OpenType and Unicode specifications.
@@ -19,7 +19,6 @@ pub const FIELD_2: u64 = 4;
 pub const FIELD_3: u64 = 6;
 pub const FIELD_4: u64 = 8;
 pub const FIELD_5: u64 = 10;
-pub const FIELD_6: u64 = 12;
 // A range record (start, end, value) of a coverage or class table.
 const CMAP_ENTRY_WORDS: u64 = 2;
 pub const RANGE_RECORD_BYTES: u64 = 6;
@@ -109,13 +108,13 @@ pub const GLYPH_CLASS_MARK: u64 = 3;
 const GSUB_SCRIPTS_AT: u64 = 4;
 const GSUB_FEATURES_AT: u64 = 6;
 const GSUB_LOOKUPS_AT: u64 = 8;
-const TAG_LATN: Str = "latn";
 const TAG_DFLT: Str = "DFLT";
 const NO_REQUIRED_FEATURE: u64 = 65535;
 const SCRIPT_RECORD_BYTES: u64 = 6;
 const FEATURE_RECORD_BYTES: u64 = 6;
 pub const LOOKUP_TYPE_SINGLE: u64 = 1;
 pub const LOOKUP_TYPE_LIGATURE: u64 = 4;
+pub const LOOKUP_TYPE_CONTEXT: u64 = 5;
 pub const LOOKUP_TYPE_CHAIN: u64 = 6;
 pub const LOOKUP_TYPE_EXTENSION: u64 = 7;
 pub const EXTENSION_TYPE_AT: u64 = 2;
@@ -127,7 +126,7 @@ pub const CHAIN_FORMAT_GLYPHS: u64 = 1;
 pub const CHAIN_FORMAT_CLASSES: u64 = 2;
 pub const CHAIN_FORMAT_COVERAGE: u64 = 3;
 pub const SINGLE_FORMAT_DELTA: u64 = 1;
-const COVERAGE_FORMAT_LIST: u64 = 1;
+pub const COVERAGE_FORMAT_LIST: u64 = 1;
 const COVERAGE_FORMAT_RANGES: u64 = 2;
 const CLASS_FORMAT_ARRAY: u64 = 1;
 const CLASS_FORMAT_RANGES: u64 = 2;
@@ -144,6 +143,19 @@ pub const MASK_GLOBAL: u64 = 1;
 pub const MASK_FRAC: u64 = 2;
 pub const MASK_NUMR: u64 = 4;
 pub const MASK_DNOM: u64 = 8;
+pub const MASK_ISOL: u64 = 16;
+pub const MASK_INIT: u64 = 32;
+pub const MASK_MEDI: u64 = 64;
+pub const MASK_FINA: u64 = 128;
+pub const MASK_REPH: u64 = 256;
+pub const MASK_HALF: u64 = 512;
+const FEATURE_ISOL: Str = "isol";
+const FEATURE_INIT: Str = "init";
+const FEATURE_MEDI: Str = "medi";
+const FEATURE_FINA: Str = "fina";
+const FEATURE_REPH: Str = "rphf";
+const FEATURE_HALF: Str = "half";
+const INDIC_TAGS: Str = "nuktakhnrkrfblwfcjctpresabvsblwspsts";
 const PAIR: u64 = 2;
 // A chain rule matches at most this many glyphs of input, so a corrupt
 // table cannot make the matcher run away.
@@ -151,6 +163,8 @@ pub const MATCH_LIMIT: u64 = 64;
 pub const SPACE: u64 = 32;
 
 pub struct Font {
+    pub face: u64,
+    pub joining: ChunkSeq[u64],
     pub bytes: ChunkSeq[u8],
     pub units_per_em: u64,
     pub ascender: i64,
@@ -163,7 +177,6 @@ pub struct Font {
     pub cmaps: ChunkSeq[u64],
     pub lookup_list: u64,
     pub class_def: u64,
-    pub space_glyph: u64,
     // The outline tables: `glyf`, `loca` and whether `loca` holds 32-bit offsets.
     pub glyf: u64,
     pub loca: u64,
@@ -586,6 +599,7 @@ fn collect_lookups(
     inout frac_mask: u64,
     inout numr_mask: u64,
     inout dnom_mask: u64,
+    face: u64,
     without_calt: bool
 ) {
     if table == 0 {
@@ -600,7 +614,7 @@ fn collect_lookups(
     while i < script_count {
         let r = wrapping_add(wrapping_add(scripts, FIELD_1), wrapping_mul(i, SCRIPT_RECORD_BYTES));
         let tag = tag_at(in b, r);
-        if tag == tag_of(in TAG_LATN) {
+        if tag == tag_of(in script_tag(face)) {
             script = wrapping_add(scripts, u16_at(in b, wrapping_add(r, FIELD_2)));
             found = true;
         } else if tag == tag_of(in TAG_DFLT) && !found {
@@ -642,7 +656,7 @@ fn collect_lookups(
         if without_calt && tag == tag_of(in FEATURE_CALT) {
             continue;
         }
-        let mut mask = feature_mask(tag);
+        let mut mask = feature_mask(tag, face);
         if tag == tag_of(in FEATURE_FRAC) {
             frac_mask = MASK_FRAC;
         } else if tag == tag_of(in FEATURE_NUMR) {
@@ -705,7 +719,37 @@ const STAGE_TAGS: Str = "ltraltrmabvmblwmccmploclmarkmkmkrligcaltcligcursdistker
 // The mask bits of a feature's lookups: the global bit for the features the
 // plan enables everywhere (`rvrn` too), one bit of its own for `frac`,
 // `numr` and `dnom`, 0 for the rest.
-fn feature_mask(tag: u64) -> u64 {
+fn feature_mask(tag: u64, face: u64) -> u64 {
+    if face == ARABIC {
+        if tag == tag_of(in FEATURE_ISOL) {
+            return MASK_ISOL;
+        }
+        if tag == tag_of(in FEATURE_INIT) {
+            return MASK_INIT;
+        }
+        if tag == tag_of(in FEATURE_MEDI) {
+            return MASK_MEDI;
+        }
+        if tag == tag_of(in FEATURE_FINA) {
+            return MASK_FINA;
+        }
+    }
+    if face == DEVANAGARI {
+        if tag == tag_of(in FEATURE_REPH) {
+            return MASK_REPH;
+        }
+        if tag == tag_of(in FEATURE_HALF) {
+            return MASK_HALF;
+        }
+        let tags = INDIC_TAGS.as_bytes();
+        let mut at: u64 = 0;
+        while at < tags.len() {
+            if u32_at(in tags, at) == tag {
+                return MASK_GLOBAL;
+            }
+            at = wrapping_add(at, SFNT_TAG_BYTES);
+        }
+    }
     if tag == tag_of(in FEATURE_RVRN) {
         return MASK_GLOBAL;
     }
@@ -736,6 +780,11 @@ fn tag_of(in text: Str) -> u64 {
 
 // Parses face 0 of the font bytes, with the checks `ShotFont::parse` makes.
 pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
+    open_face(bytes, PRIMARY, inout font)
+}
+
+// Select the script before collecting the face's OpenType features.
+pub fn open_face(bytes: ChunkSeq[u8], face: u64, inout font: Font) -> Str {
     let b = bytes.as_slice();
     let head = table(in b, tag_of(in TAG_HEAD));
     let hhea = table(in b, tag_of(in TAG_HHEA));
@@ -809,6 +858,7 @@ pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
         inout frac_mask,
         inout numr_mask,
         inout dnom_mask,
+        face,
         false
     );
     let mut hangul_first = ChunkSeq::new[u64]();
@@ -824,6 +874,7 @@ pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
         inout hangul_frac,
         inout hangul_numr,
         inout hangul_dnom,
+        face,
         true
     );
     let gpos = table(in b, tag_of(in TAG_GPOS));
@@ -844,6 +895,7 @@ pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
         inout gpos_frac,
         inout gpos_numr,
         inout gpos_dnom,
+        face,
         false
     );
     let mut mark_sets: u64 = 0;
@@ -877,13 +929,22 @@ pub fn open(bytes: ChunkSeq[u8], inout font: Font) -> Str {
     font.frac_mask = frac_mask;
     font.numr_mask = numr_mask;
     font.dnom_mask = dnom_mask;
+    font.face = face;
+    font.joining = if face == ARABIC {
+        numbers(include_str("data/ucd-joining.txt"))
+    } else {
+        ChunkSeq::new[u64]()
+    };
     font.ucd = ucd_new();
+    font.bytes = ChunkSeq::with_capacity[u8](b.len());
     font.bytes.extend(in b);
     ""
 }
 
 pub fn font_empty() -> Font {
     Font {
+        face: PRIMARY,
+        joining: ChunkSeq::new[u64](),
         bytes: ChunkSeq::new[u8](),
         units_per_em: 0,
         ascender: 0,
@@ -895,7 +956,6 @@ pub fn font_empty() -> Font {
         cmaps: ChunkSeq::new[u64](),
         lookup_list: 0,
         class_def: 0,
-        space_glyph: 0,
         glyf: 0,
         loca: 0,
         loca_long: false,

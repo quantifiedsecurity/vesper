@@ -4,17 +4,16 @@
 // skipping iterator (default-ignorable characters are skipped unless they
 // match).
 //
-// GSUB: single (1), ligature (4) and chaining-context (6) substitutions, the
-// lookup types this font's `calt`, `ccmp` and `frac` use, all with lookup
-// flags 0. GPOS: mark-to-base (4) and mark-to-mark (6) attachment, the types
+// GSUB: single (1), ligature (4), contextual class rules (5) and chaining
+// context (6). GPOS: mark-to-base (4) and mark-to-mark (6) attachment, the types
 // of its `mark` and `mkmk`; mark-to-mark lookups use a mark filtering set.
 use self::font::{
-    CHAIN_FORMAT_CLASSES, CHAIN_FORMAT_COVERAGE, CHAIN_FORMAT_GLYPHS, EXTENSION_OFFSET_AT,
-    EXTENSION_TYPE_AT, FIELD_1, FIELD_2, FIELD_3, FIELD_4, FIELD_5, FIELD_6, Font, GLYPH_CLASS_MARK,
-    GLYPH_MODULUS_SIGNED, LOOKUP_FLAGS_AT, LOOKUP_RECORD_BYTES, LOOKUP_SUBTABLES_AT,
-    LOOKUP_SUBTABLE_COUNT_AT, LOOKUP_TYPE_CHAIN, LOOKUP_TYPE_EXTENSION, LOOKUP_TYPE_LIGATURE,
-    LOOKUP_TYPE_SINGLE, MATCH_LIMIT, NONE, SINGLE_FORMAT_DELTA, Shaped, U16_BYTES, at_seq, class_of,
-    coverage_index, i16_at, u16_at, u32_at
+    COVERAGE_FORMAT_LIST, CHAIN_FORMAT_CLASSES, CHAIN_FORMAT_COVERAGE, CHAIN_FORMAT_GLYPHS,
+    EXTENSION_OFFSET_AT, EXTENSION_TYPE_AT, FIELD_1, FIELD_2, FIELD_3, FIELD_4, FIELD_5, Font,
+    GLYPH_CLASS_MARK, GLYPH_MODULUS_SIGNED, LOOKUP_FLAGS_AT, LOOKUP_RECORD_BYTES,
+    LOOKUP_SUBTABLES_AT, LOOKUP_SUBTABLE_COUNT_AT, LOOKUP_TYPE_CHAIN, LOOKUP_TYPE_CONTEXT,
+    LOOKUP_TYPE_EXTENSION, LOOKUP_TYPE_LIGATURE, LOOKUP_TYPE_SINGLE, MATCH_LIMIT, NONE,
+    SINGLE_FORMAT_DELTA, Shaped, U16_BYTES, at_seq, class_of, coverage_index, i16_at, u16_at, u32_at
 };
 use self::props::{
     PROP_HIDDEN, PROP_LIGATED, PROP_SUBSTITUTED, PROP_ZWJ, PROP_ZWNJ, has_prop,
@@ -27,6 +26,7 @@ const GPOS_TYPE_MARK_BASE: u64 = 4;
 const GPOS_TYPE_MARK_MARK: u64 = 6;
 const GPOS_TYPE_EXTENSION: u64 = 9;
 // Lookup flag bits.
+const FLAG_RTL: u64 = 1;
 const FLAG_IGNORE_ALL: u64 = 14;
 const FLAG_IGNORE_MARKS: u64 = 8;
 const FLAG_USE_MARK_FILTERING_SET: u64 = 16;
@@ -94,7 +94,7 @@ fn at_i64(in s: ChunkSeq[i64], i: u64) -> i64 {
 // `hb_buffer_t::merge_clusters` of the glyphs `start..end`, while the
 // current glyph is `idx` (rustybuzz's version, which never extends the
 // start).
-pub fn merge_clusters(inout s: Shaped, idx: u64, start: u64, end_in: u64) {
+pub fn merge_clusters(inout s.{clusters}: Shaped, idx: u64, start: u64, end_in: u64) {
     let mut end = end_in;
     if wrapping_sub(end, start) < MIN_MERGE_SPAN {
         return;
@@ -231,7 +231,7 @@ fn prev_match(
 // ------------------------------------------------------------ GSUB
 
 // Applies the single substitution subtable `sub` to the glyph at `pos`.
-fn single_apply(in b: Slice[u8], sub: u64, inout s: Shaped, pos: u64) -> bool {
+fn single_apply(in b: Slice[u8], sub: u64, inout s.{glyphs, props}: Shaped, pos: u64) -> bool {
     let glyph = at_seq(in s.glyphs, pos);
     let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
     let index = coverage_index(in b, cov, glyph);
@@ -258,8 +258,12 @@ fn single_apply(in b: Slice[u8], sub: u64, inout s: Shaped, pos: u64) -> bool {
     true
 }
 
-// Applies one nested lookup (single substitution) at `pos`.
-fn apply_nested(in font: Font, index: u64, inout s: Shaped, pos: u64) {
+// Bound contextual recursion even when a lookup refers back to itself.
+const MAX_LOOKUP_DEPTH: u64 = 6;
+fn apply_nested(in font: Font, index: u64, inout s: Shaped, pos: u64, depth: u64) {
+    if depth >= MAX_LOOKUP_DEPTH {
+        return;
+    }
     let b = font.bytes.as_slice();
     let lookup = lookup_at(in b, font.lookup_list, index);
     if lookup == 0 {
@@ -272,6 +276,20 @@ fn apply_nested(in font: Font, index: u64, inout s: Shaped, pos: u64) {
         let mut sub_type: u64 = 0;
         let sub = subtable_of(in b, lookup, i, kind, LOOKUP_TYPE_EXTENSION, inout sub_type);
         if sub_type == LOOKUP_TYPE_SINGLE && single_apply(in b, sub, inout s, pos) {
+            return;
+        }
+        if (sub_type == LOOKUP_TYPE_CONTEXT || sub_type == LOOKUP_TYPE_CHAIN)
+            && chain_apply(
+                in font,
+                sub,
+                sub_type == LOOKUP_TYPE_CONTEXT,
+                NONE,
+                inout s,
+                pos,
+                wrapping_add(depth, 1)
+            )
+                != 0
+        {
             return;
         }
         i = wrapping_add(i, 1);
@@ -290,6 +308,8 @@ fn chain_match(
     mode: u64,
     base: u64,
     rule: u64,
+    contextual: bool,
+    depth: u64,
     back_def: u64,
     input_def: u64,
     ahead_def: u64,
@@ -298,19 +318,29 @@ fn chain_match(
     pos: u64
 ) -> u64 {
     let b = font.bytes.as_slice();
-    let back_count = u16_at(in b, rule);
+    let back_count = if contextual { 0 } else { u16_at(in b, rule) };
     let back_at = wrapping_add(rule, FIELD_1);
-    let input_count_at = wrapping_add(back_at, wrapping_mul(back_count, U16_BYTES));
+    let input_count_at = if contextual {
+        rule
+    } else {
+        wrapping_add(back_at, wrapping_mul(back_count, U16_BYTES))
+    };
     let input_count = u16_at(in b, input_count_at);
     // Format 1 and 2 rules store the input without its first glyph.
-    let input_at = wrapping_add(input_count_at, FIELD_1);
+    // A ContextSubst class rule stores the record count directly after
+    // the glyph count and has no backtrack or lookahead.
+    let input_at = wrapping_add(input_count_at, if contextual { FIELD_2 } else { FIELD_1 });
     let mut input_skip: u64 = 0;
     if mode != CHAIN_FORMAT_COVERAGE {
         input_skip = 1;
     }
     let stored = wrapping_sub(input_count, input_skip);
     let ahead_count_at = wrapping_add(input_at, wrapping_mul(stored, U16_BYTES));
-    let ahead_count = u16_at(in b, ahead_count_at);
+    let ahead_count = if contextual {
+        0
+    } else {
+        u16_at(in b, ahead_count_at)
+    };
     let ahead_at = wrapping_add(ahead_count_at, FIELD_1);
     let records_at = wrapping_add(ahead_at, wrapping_mul(ahead_count, U16_BYTES));
     if input_count == 0 || input_count > MATCH_LIMIT {
@@ -378,17 +408,23 @@ fn chain_match(
         back_from = found;
         k = wrapping_add(k, 1);
     }
-    let record_count = u16_at(in b, records_at);
+    let record_count = if contextual {
+        u16_at(in b, wrapping_add(rule, FIELD_1))
+    } else {
+        u16_at(in b, records_at)
+    };
+    let first_record = if contextual {
+        ahead_count_at
+    } else {
+        wrapping_add(records_at, FIELD_1)
+    };
     let mut r: u64 = 0;
     while r < record_count {
-        let record = wrapping_add(
-            wrapping_add(records_at, FIELD_1),
-            wrapping_mul(r, LOOKUP_RECORD_BYTES)
-        );
+        let record = wrapping_add(first_record, wrapping_mul(r, LOOKUP_RECORD_BYTES));
         let sequence = u16_at(in b, record);
         let target = u16_at(in b, wrapping_add(record, FIELD_1));
         if sequence < input_count {
-            apply_nested(in font, target, inout s, at_seq(in positions, sequence));
+            apply_nested(in font, target, inout s, at_seq(in positions, sequence), depth);
         }
         r = wrapping_add(r, 1);
     }
@@ -397,15 +433,28 @@ fn chain_match(
 
 // Applies the chain-context subtable `sub` at `pos`; the glyphs consumed
 // from `pos`, or 0.
-fn chain_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) -> u64 {
+fn chain_apply(
+    in font: Font,
+    sub: u64,
+    contextual: bool,
+    mask: u64,
+    inout s: Shaped,
+    pos: u64,
+    depth: u64
+) -> u64 {
     let b = font.bytes.as_slice();
     let format = u16_at(in b, sub);
+    if contextual && format != CHAIN_FORMAT_CLASSES {
+        return 0;
+    }
     if format == CHAIN_FORMAT_COVERAGE {
         return chain_match(
             in font,
             format,
             sub,
             wrapping_add(sub, FIELD_1),
+            false,
+            depth,
             0,
             0,
             0,
@@ -440,7 +489,20 @@ fn chain_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) ->
                 set,
                 u16_at(in b, wrapping_add(wrapping_add(set, FIELD_1), wrapping_mul(r, U16_BYTES)))
             );
-            let used = chain_match(in font, format, sub, rule, 0, 0, 0, mask, inout s, pos);
+            let used = chain_match(
+                in font,
+                format,
+                sub,
+                rule,
+                false,
+                depth,
+                0,
+                0,
+                0,
+                mask,
+                inout s,
+                pos
+            );
             if used > 0 {
                 return used;
             }
@@ -450,16 +512,21 @@ fn chain_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) ->
     }
     if format == CHAIN_FORMAT_CLASSES {
         let back_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_2)));
-        let input_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_3)));
+        let input_def = if contextual {
+            back_def
+        } else {
+            wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_3)))
+        };
         let ahead_def = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_4)));
-        let sets = u16_at(in b, wrapping_add(sub, FIELD_5));
+        let sets_at = wrapping_add(sub, if contextual { FIELD_3 } else { FIELD_5 });
+        let sets = u16_at(in b, sets_at);
         let class = class_of(in b, input_def, glyph);
         if class >= sets {
             return 0;
         }
         let set_at = u16_at(
             in b,
-            wrapping_add(wrapping_add(sub, FIELD_6), wrapping_mul(class, U16_BYTES))
+            wrapping_add(wrapping_add(sets_at, U16_BYTES), wrapping_mul(class, U16_BYTES))
         );
         if set_at == 0 {
             return 0;
@@ -477,6 +544,8 @@ fn chain_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) ->
                 format,
                 sub,
                 rule,
+                contextual,
+                depth,
                 back_def,
                 input_def,
                 ahead_def,
@@ -494,7 +563,7 @@ fn chain_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) ->
 }
 
 // Removes the glyph at `at` from every parallel array of `s`.
-fn remove_glyph(inout s: Shaped, at: u64) {
+fn remove_glyph(inout s.{clusters, glyphs, masks, props, unis}: Shaped, at: u64) {
     let total = s.glyphs.len();
     let mut i = at;
     while wrapping_add(i, 1) < total {
@@ -517,7 +586,14 @@ fn remove_glyph(inout s: Shaped, at: u64) {
 // the ligature glyph, keeping the glyphs skipped between them after it.
 // Returns how far to move on from `pos` (the ligature and the glyphs kept
 // after it), or 0.
-fn ligature_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) -> u64 {
+fn ligature_apply(
+    in font: Font,
+    sub: u64,
+    mask: u64,
+    flags: u64,
+    inout s: Shaped,
+    pos: u64
+) -> u64 {
     let b = font.bytes.as_slice();
     let glyph = at_seq(in s.glyphs, pos);
     let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
@@ -553,10 +629,19 @@ fn ligature_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64)
         let mut ok = true;
         while ok && i < components {
             let want_at = wrapping_add(wrapping_add(lig, FIELD_1), wrapping_mul(i, U16_BYTES));
+            let mut cursor = last;
+            if (flags & FLAG_IGNORE_MARKS) != 0 {
+                while wrapping_add(cursor, 1) < s.glyphs.len()
+                    && class_of(in b, font.class_def, at_seq(in s.glyphs, wrapping_add(cursor, 1)))
+                        == GLYPH_CLASS_MARK
+                {
+                    cursor = wrapping_add(cursor, 1);
+                }
+            }
             let found = next_match(
                 in font,
                 in s,
-                last,
+                cursor,
                 mask,
                 false,
                 CHAIN_FORMAT_GLYPHS,
@@ -601,6 +686,35 @@ fn ligated_flag(components: u64) -> u64 {
     0
 }
 
+// A negative coverage test for contextual substitutions. Collisions
+// merely take the normal coverage path. All bits set disables the test.
+const FILTER_MASK: u64 = 63;
+fn glyph_bit(glyph: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(glyph & FILTER_MASK))
+}
+
+fn first_glyphs(in b: Slice[u8], lookup: u64, count: u64, kind: u64) -> u64 {
+    if count != 1 || kind != LOOKUP_TYPE_CHAIN {
+        return NONE;
+    }
+    let sub = wrapping_add(lookup, u16_at(in b, wrapping_add(lookup, LOOKUP_SUBTABLES_AT)));
+    if u16_at(in b, sub) == CHAIN_FORMAT_COVERAGE {
+        return NONE;
+    }
+    let cov = wrapping_add(sub, u16_at(in b, wrapping_add(sub, FIELD_1)));
+    let n = u16_at(in b, wrapping_add(cov, FIELD_1));
+    if u16_at(in b, cov) != COVERAGE_FORMAT_LIST || n > FILTER_MASK {
+        return NONE;
+    }
+    let mut bits: u64 = 0;
+    let mut at = wrapping_add(cov, FIELD_2);
+    for i in 0..n {
+        bits = bits | glyph_bit(u16_at(in b, at));
+        at = wrapping_add(at, U16_BYTES);
+    }
+    bits
+}
+
 // Runs the GSUB lookup `index` over the whole run for the glyphs whose mask
 // has a bit of `mask`.
 pub fn gsub_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
@@ -611,14 +725,22 @@ pub fn gsub_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
     }
     let kind = u16_at(in b, lookup);
     let flags = u16_at(in b, wrapping_add(lookup, LOOKUP_FLAGS_AT));
-    if flags != 0 {
+    // RightToLeft only affects cursive positioning, never GSUB.
+    if (flags | FLAG_RTL | FLAG_IGNORE_MARKS) != (FLAG_RTL | FLAG_IGNORE_MARKS) {
         return;
     }
     let count = u16_at(in b, wrapping_add(lookup, LOOKUP_SUBTABLE_COUNT_AT));
+    let coverage = first_glyphs(in b, lookup, count, kind);
     let mut pos: u64 = 0;
     while pos < s.glyphs.len() {
+        if (coverage & glyph_bit(at_seq(in s.glyphs, pos))) == 0 {
+            pos = wrapping_add(pos, 1);
+            continue;
+        }
         let mut used: u64 = 0;
-        if (at_seq(in s.masks, pos) & mask) != 0 {
+        if (at_seq(in s.masks, pos) & mask) != 0
+            && (flags == 0 || passes(in font, at_seq(in s.glyphs, pos), flags, 0))
+        {
             let mut i: u64 = 0;
             while i < count && used == 0 {
                 let mut sub_type: u64 = 0;
@@ -627,10 +749,18 @@ pub fn gsub_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
                     if single_apply(in b, sub, inout s, pos) {
                         used = 1;
                     }
-                } else if sub_type == LOOKUP_TYPE_CHAIN {
-                    used = chain_apply(in font, sub, mask, inout s, pos);
+                } else if sub_type == LOOKUP_TYPE_CHAIN || sub_type == LOOKUP_TYPE_CONTEXT {
+                    used = chain_apply(
+                        in font,
+                        sub,
+                        sub_type == LOOKUP_TYPE_CONTEXT,
+                        mask,
+                        inout s,
+                        pos,
+                        0
+                    );
                 } else if sub_type == LOOKUP_TYPE_LIGATURE {
-                    used = ligature_apply(in font, sub, mask, inout s, pos);
+                    used = ligature_apply(in font, sub, mask, flags, inout s, pos);
                 }
                 i = wrapping_add(i, 1);
             }
@@ -739,7 +869,7 @@ fn base_anchor(
 // Attaches the mark at `pos` to the glyph at `base_pos`: offsets so that its
 // anchor lands on the base's, and the link `propagate_attachments` follows.
 fn attach(
-    inout s: Shaped,
+    inout s.{attach, xoffs, yoffs}: Shaped,
     pos: u64,
     base_pos: u64,
     base_x: i64,
@@ -753,7 +883,13 @@ fn attach(
 }
 
 // Mark-to-base attachment (format 1) of the mark at `pos`.
-fn mark_base_apply(in font: Font, sub: u64, mask: u64, inout s: Shaped, pos: u64) -> bool {
+fn mark_base_apply(
+    in font: Font,
+    sub: u64,
+    mask: u64,
+    inout s.{attach, xoffs, yoffs, glyphs, masks, props}: Shaped,
+    pos: u64
+) -> bool {
     let b = font.bytes.as_slice();
     let mark_glyph = at_seq(in s.glyphs, pos);
     let mark_index = coverage_index(
@@ -814,7 +950,7 @@ fn mark_mark_apply(
     mask: u64,
     flags: u64,
     filter: u64,
-    inout s: Shaped,
+    inout s.{attach, xoffs, yoffs, glyphs, masks, props}: Shaped,
     pos: u64
 ) -> bool {
     let b = font.bytes.as_slice();
@@ -878,7 +1014,12 @@ fn mark_mark_apply(
 }
 
 // Runs the GPOS lookup `index` over the whole run.
-pub fn gpos_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
+pub fn gpos_run(
+    in font: Font,
+    index: u64,
+    mask: u64,
+    inout s.{attach, xoffs, yoffs, glyphs, masks, props}: Shaped
+) {
     let b = font.bytes.as_slice();
     let lookup = lookup_at(in b, font.gpos_lookup_list, index);
     if lookup == 0 {
@@ -917,16 +1058,16 @@ pub fn gpos_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
 
 // `propagate_attachment_offsets` for every glyph: an attached mark takes its
 // base's offsets and moves back over the advances between them.
-pub fn propagate_attachments(inout s: Shaped) {
+pub fn propagate_attachments(inout s: Shaped, rtl: bool) {
     let total = s.glyphs.len();
     let mut i: u64 = 0;
     while i < total {
-        propagate_one(inout s, total, i);
+        propagate_one(inout s, total, i, rtl);
         i = wrapping_add(i, 1);
     }
 }
 
-fn propagate_one(inout s: Shaped, total: u64, i: u64) {
+fn propagate_one(inout s: Shaped, total: u64, i: u64, rtl: bool) {
     let chain = at_i64(in s.attach, i);
     if chain == NO_ATTACHMENT {
         return;
@@ -940,9 +1081,22 @@ fn propagate_one(inout s: Shaped, total: u64, i: u64) {
     if j >= total {
         return;
     }
-    propagate_one(inout s, total, j);
+    propagate_one(inout s, total, j, rtl);
     s.xoffs.try_set(i, wrapping_add(at_i64(in s.xoffs, i), at_i64(in s.xoffs, j)));
     s.yoffs.try_set(i, wrapping_add(at_i64(in s.yoffs, i), at_i64(in s.yoffs, j)));
+    if rtl {
+        // In a reversed run the base follows its marks. Only advances
+        // between the mark (inclusive) and its base move the mark's pen.
+        let mut n = i;
+        while n > j {
+            s.xoffs.try_set(
+                i,
+                wrapping_add(at_i64(in s.xoffs, i), wrapping_i64(at_seq(in s.advances, n)))
+            );
+            n = wrapping_sub(n, 1);
+        }
+        return;
+    }
     let mut k = j;
     while k < i {
         s.xoffs.try_set(

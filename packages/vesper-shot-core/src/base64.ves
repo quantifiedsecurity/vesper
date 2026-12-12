@@ -12,18 +12,7 @@ const THIRD: u64 = 2;
 const FOURTH: u64 = 3;
 const GROUP_BYTES: u64 = 3;
 const GROUP_CHARS: u64 = 4;
-const UPPER_A: u8 = 65;
-const UPPER_Z: u8 = 90;
-const LOWER_A: u8 = 97;
-const LOWER_Z: u8 = 122;
-const DIGIT_ZERO: u8 = 48;
-const DIGIT_NINE: u8 = 57;
-const PLUS: u8 = 43;
-const SLASH: u8 = 47;
-const LETTERS: u64 = 26;
-const FIRST_DIGIT_VALUE: u64 = 52;
-const PLUS_VALUE: u64 = 62;
-const SLASH_VALUE: u64 = 63;
+const ALPHABET_BYTES: u64 = 256;
 const INVALID: u64 = 255;
 
 fn sextet(v: u64) -> u8 {
@@ -72,54 +61,88 @@ fn byte(in data: Slice[u8], at: u64) -> u8 {
     }
 }
 
-fn value_of(c: u8) -> u64 {
-    if c >= UPPER_A && c <= UPPER_Z {
-        return widen_u64(wrapping_sub(c, UPPER_A));
+fn values() -> ChunkSeq[u64] {
+    let mut values = ChunkSeq::new[u64]();
+    values.resize(ALPHABET_BYTES, INVALID);
+    let alphabet = ALPHABET.as_bytes();
+    for i in 0..alphabet.len() {
+        values.try_set(widen_u64(byte(in alphabet, i)), i);
     }
-    if c >= LOWER_A && c <= LOWER_Z {
-        return wrapping_add(LETTERS, widen_u64(wrapping_sub(c, LOWER_A)));
+    values
+}
+
+fn value_of(in table: Slice[u64], c: u8) -> u64 {
+    match table.try_get(widen_u64(c)) {
+        Option::Some(v) => v,
+        Option::None => INVALID,
     }
-    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-        return wrapping_add(FIRST_DIGIT_VALUE, widen_u64(wrapping_sub(c, DIGIT_ZERO)));
-    }
-    if c == PLUS {
-        return PLUS_VALUE;
-    }
-    if c == SLASH {
-        return SLASH_VALUE;
-    }
-    INVALID
 }
 
 // Decodes padded base64 text without line breaks; false on any other byte.
 pub fn decode(in text: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
+    let lookup = values();
+    let table = lookup.as_slice();
     let n = text.len();
     if n % GROUP_CHARS != 0 {
         return false;
     }
     let mut i: u64 = 0;
-    while i < n {
+    // Decode the unpadded prefix into preallocated storage. The last
+    // group takes the checked padding path below.
+    let start = r#out.len();
+    let prefix = if n > GROUP_CHARS {
+        wrapping_sub(n, GROUP_CHARS)
+    } else {
+        0
+    };
+    let mut dst = start;
+    if prefix > 0 {
+        let groups = prefix / GROUP_CHARS;
+        r#out.resize(wrapping_add(start, wrapping_mul(groups, GROUP_BYTES)), 0);
+    }
+    while i < prefix {
+        let a = value_of(in table, byte(in text, i));
+        let b = value_of(in table, byte(in text, wrapping_add(i, 1)));
+        let c = value_of(in table, byte(in text, wrapping_add(i, THIRD)));
+        let d = value_of(in table, byte(in text, wrapping_add(i, FOURTH)));
+        if (a | b | c | d) > SEXTET_MASK {
+            return false;
+        }
+        let word = wrapping_shl_u64(a, THREE_SEXTETS_BITS)
+            | wrapping_shl_u64(b, TWO_SEXTETS_BITS)
+            | wrapping_shl_u64(c, SEXTET_BITS)
+            | d;
+        r#out.try_set(dst, wrapping_u8(wrapping_shr_u64(word, TWO_BYTES_BITS)));
+        r#out.try_set(wrapping_add(dst, 1), wrapping_u8(wrapping_shr_u64(word, BYTE_BITS)));
+        r#out.try_set(wrapping_add(dst, THIRD), wrapping_u8(word));
+        dst = wrapping_add(dst, GROUP_BYTES);
+        i = wrapping_add(i, GROUP_CHARS);
+    }
+    if i < n {
         let c0 = byte(in text, i);
         let c1 = byte(in text, wrapping_add(i, 1));
         let c2 = byte(in text, wrapping_add(i, THIRD));
         let c3 = byte(in text, wrapping_add(i, FOURTH));
-        let v0 = value_of(c0);
-        let v1 = value_of(c1);
+        let v0 = value_of(in table, c0);
+        let v1 = value_of(in table, c1);
         if v0 == INVALID || v1 == INVALID {
             return false;
         }
         let two_pad = c2 == PAD;
         let one_pad = c3 == PAD;
+        if two_pad && !one_pad {
+            return false;
+        }
         let mut v2: u64 = 0;
         let mut v3: u64 = 0;
         if !two_pad {
-            v2 = value_of(c2);
+            v2 = value_of(in table, c2);
             if v2 == INVALID {
                 return false;
             }
         }
         if !one_pad {
-            v3 = value_of(c3);
+            v3 = value_of(in table, c3);
             if v3 == INVALID {
                 return false;
             }
@@ -135,7 +158,6 @@ pub fn decode(in text: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
         if !one_pad {
             r#out.push(wrapping_u8(word));
         }
-        i = wrapping_add(i, GROUP_CHARS);
     }
     true
 }

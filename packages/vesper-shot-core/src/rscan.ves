@@ -2,7 +2,7 @@
 // src/scan/path.rs, src/alpha_runs.rs, src/pipeline/blitter.rs with the
 // low-precision pipeline), for solid colours over a premultiplied RGBA8
 // pixmap. Paths are in device space already.
-use self::fixed::{add, at_i32, at_u8, fdot16_round_to_i32, max32, min32, mul, shl, sub, widen};
+use self::fixed::{add, at_i32, fdot16_round_to_i32, max32, min32, mul, shl, sub, widen};
 use self::redge::{Edges, NO_EDGE, build_edges, edges_new};
 use self::rpath::{RPath, path_bounds, path_map, path_usable};
 
@@ -22,7 +22,12 @@ const RED_SHIFT: u32 = 16;
 const ALPHA_BASE: i32 = 64;
 const BYTES_PER_PIXEL: u64 = 4;
 const OPAQUE: u64 = 255;
-const DIV255_BIAS: u64 = 255;
+// Four independent byte channels in 16-bit lanes. A multiply by an
+// 8-bit coverage plus the rounding bias fits in each lane.
+const CHANNELS: u64 = 0x00ff00ff00ff00ff;
+const GREEN_TO_HIGH: u32 = 24;
+const PIXEL_BITS: u32 = 32;
+const PAIR_BYTES: u64 = 8;
 const COLOR_SCALE: f32 = 255.0;
 const COLOR_ROUND: f32 = 0.5;
 // SCALAR_NEARLY_ZERO: 1 / 4096.
@@ -31,6 +36,12 @@ const NEARLY_ZERO: f32 = 0.000244140625;
 // The largest pixmap side filled without tiling: 8K is one too big.
 const TILE_MAX: u64 = 8191;
 const CONSERVATIVE_BIAS: f64 = 0.5234375;
+
+// Untransformed rectangles use 8 fractional bits per edge, rounded from 16.
+const FIXED_SCALE: f32 = 65536.0;
+const RECT_SHIFT: i32 = 8;
+const RECT_HALF: i32 = 128;
+const RECT_UNIT: i32 = 256;
 
 pub struct Pixmap {
     pub width: u64,
@@ -81,52 +92,107 @@ pub fn paint_rgba8(rgb: u64, alpha: u64) -> Paint {
     Paint { r: channel(r * a), g: channel(g * a), b: channel(b * a), a: channel(a) }
 }
 
-fn div255(v: u64) -> u64 {
-    wrapping_shr_u64(wrapping_add(v, DIV255_BIAS), 8)
+fn packed(in p: Paint) -> u64 {
+    p.r
+        | wrapping_shl_u64(p.g, BYTE_SHIFT)
+        | wrapping_shl_u64(p.b, RED_SHIFT)
+        | wrapping_shl_u64(p.a, GREEN_TO_HIGH)
 }
 
-// `Pixmap::fill`.
-pub fn pixmap_fill(inout pm: Pixmap, in p: Paint) {
-    let n = wrapping_mul(pm.width, pm.height);
-    let mut i: u64 = 0;
-    while i < n {
-        let at = wrapping_mul(i, BYTES_PER_PIXEL);
-        let ok0 = pm.data.try_set(at, wrapping_u8(p.r));
-        let ok1 = pm.data.try_set(wrapping_add(at, 1), wrapping_u8(p.g));
-        let ok2 = pm.data.try_set(wrapping_add(at, 2), wrapping_u8(p.b));
-        let ok3 = pm.data.try_set(wrapping_add(at, 3), wrapping_u8(p.a));
-        i = wrapping_add(i, 1);
+fn solid(inout data: ChunkSeq[u8], start: u64, end: u64, pixel: u64) {
+    let pair = pixel | wrapping_shl_u64(pixel, PIXEL_BITS);
+    let mut at = start;
+    while wrapping_add(at, PAIR_BYTES) <= end {
+        let written = data.try_write_u64_le(at, pair);
+        at = wrapping_add(at, PAIR_BYTES);
+    }
+    if at < end {
+        let written = data.try_write_u32_le(at, wrapping_u32(pixel));
     }
 }
 
-// Blends the paint into the pixel at byte `at` with `cov` of coverage.
-fn blend(inout pm: Pixmap, at: u64, in p: Paint, cov: u64) {
-    let mut c: u64 = 0;
-    while c < BYTES_PER_PIXEL {
-        let s = match c {
-            0 => p.r,
-            1 => p.g,
-            2 => p.b,
-            _ => p.a,
-        };
-        let d = widen_u64(at_u8(in pm.data, wrapping_add(at, c)));
-        let shaded = if p.a == OPAQUE {
-            div255(wrapping_add(
-                wrapping_mul(d, wrapping_sub(MAX_ALPHA, cov)),
-                wrapping_mul(s, cov)
-            ))
-        } else {
-            let ss = div255(wrapping_mul(s, cov));
-            let sa = div255(wrapping_mul(p.a, cov));
-            wrapping_add(ss, div255(wrapping_mul(d, wrapping_sub(MAX_ALPHA, sa))))
-        };
-        let ok = pm.data.try_set(wrapping_add(at, c), wrapping_u8(shaded));
-        c = wrapping_add(c, 1);
+pub fn pixmap_fill(inout pm.{data}: Pixmap, in p: Paint) {
+    let end = pm.data.len();
+    solid(inout pm.data, 0, end, packed(in p));
+}
+
+// Expand the single repeatable column and row of a nine-slice background.
+pub fn stretch(inout pm.{data, height, width}: Pixmap, in patch: Pixmap, left: u64, top: u64) {
+    let dx = wrapping_sub(pm.width, patch.width);
+    let dy = wrapping_sub(pm.height, patch.height);
+    let bytes = patch.data.as_slice();
+    for y in 0..pm.height {
+        let mut sy = y;
+        if y > top {
+            sy = if y < wrapping_add(top, dy) {
+                top
+            } else {
+                wrapping_sub(y, dy)
+            };
+        }
+        let mut src = wrapping_mul(wrapping_mul(sy, patch.width), BYTES_PER_PIXEL);
+        let mut dst = wrapping_mul(wrapping_mul(y, pm.width), BYTES_PER_PIXEL);
+        for x in 0..patch.width {
+            let pixel = match bytes.try_read_u32_le(src) {
+                Option::Some(v) => v,
+                Option::None => return,
+            };
+            if x == left {
+                let end = wrapping_add(dst, wrapping_mul(dx, BYTES_PER_PIXEL));
+                solid(inout pm.data, dst, end, widen_u64(pixel));
+                dst = end;
+            }
+            pm.data.try_write_u32_le(dst, pixel);
+            dst = wrapping_add(dst, BYTES_PER_PIXEL);
+            src = wrapping_add(src, BYTES_PER_PIXEL);
+        }
     }
+}
+
+fn split_channels(pixel: u64) -> u64 {
+    (pixel | wrapping_shl_u64(pixel, GREEN_TO_HIGH)) & CHANNELS
+}
+
+fn div255_channels(v: u64) -> u64 {
+    wrapping_shr_u64(wrapping_add(v, CHANNELS), BYTE_SHIFT) & CHANNELS
+}
+
+// Premultiplied source-over with the same byte rounding as the lowp
+// pipeline. Opaque paint interpolates before rounding. Translucent paint
+// rounds the masked source and destination separately.
+fn blend(inout pm.{data}: Pixmap, at: u64, in p: Paint, cov: u64) {
+    let pixel = packed(in p);
+    if p.a == OPAQUE && cov == MAX_ALPHA {
+        let written = pm.data.try_write_u32_le(at, wrapping_u32(pixel));
+        return;
+    }
+    let dest = match pm.data.as_slice().try_read_u32_le(at) {
+        Option::Some(v) => split_channels(widen_u64(v)),
+        Option::None => return,
+    };
+    let source = wrapping_mul(split_channels(pixel), cov);
+    let shaded = if p.a == OPAQUE {
+        div255_channels(wrapping_add(source, wrapping_mul(dest, wrapping_sub(MAX_ALPHA, cov))))
+    } else {
+        let sa = wrapping_shr_u64(wrapping_add(wrapping_mul(p.a, cov), MAX_ALPHA), BYTE_SHIFT);
+        wrapping_add(
+            div255_channels(source),
+            div255_channels(wrapping_mul(dest, wrapping_sub(MAX_ALPHA, sa)))
+        )
+            & CHANNELS
+    };
+    let rgba = shaded | wrapping_shr_u64(shaded, GREEN_TO_HIGH);
+    let written = pm.data.try_write_u32_le(at, wrapping_u32(rgba));
 }
 
 // Blits the pixel (`x`, `y`) with `cov` coverage when it is inside.
-fn blit_pixel(inout pm: Pixmap, x: i32, y: i32, in p: Paint, cov: u64) {
+fn blit_pixel(
+    inout pm.{data, width, win_h, win_w, win_x, win_y}: Pixmap,
+    x: i32,
+    y: i32,
+    in p: Paint,
+    cov: u64
+) {
     if x < 0 || y < 0 {
         return;
     }
@@ -143,6 +209,61 @@ fn blit_pixel(inout pm: Pixmap, x: i32, y: i32, in p: Paint, cov: u64) {
     blend(inout pm, at, in p, cov);
 }
 
+fn rect_edge(v: f32, limit: u64) -> i32 {
+    let clipped = max(min(v, nearest_f32(limit)), 0.0);
+    add(saturating_i32(clipped * FIXED_SCALE), RECT_HALF) >> RECT_SHIFT
+}
+
+fn rect_overlap(lo: i32, hi: i32, pixel: i32) -> i32 {
+    let start = shl(pixel, RECT_SHIFT);
+    sub(min32(hi, add(start, RECT_UNIT)), max32(lo, start))
+}
+
+// tiny-skia's hairline_aa::fill_dot8 for an unscaled card. A single row
+// converts its height to byte alpha before applying horizontal coverage.
+// A full row instead converts a single-column width directly to byte alpha.
+pub fn fill_rect_aa(
+    inout pm.{data, width, height, win_h, win_w, win_x, win_y}: Pixmap,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    in p: Paint
+) {
+    let l = rect_edge(left, pm.width);
+    let t = rect_edge(top, pm.height);
+    let r = rect_edge(right, pm.width);
+    let b = rect_edge(bottom, pm.height);
+    if l >= r || t >= b {
+        return;
+    }
+    let first_x = l >> RECT_SHIFT;
+    let last_x = sub(r, 1) >> RECT_SHIFT;
+    let first_y = t >> RECT_SHIFT;
+    let last_y = sub(b, 1) >> RECT_SHIFT;
+    let mut y = first_y;
+    while y <= last_y {
+        let height = rect_overlap(t, b, y);
+        let alpha = if first_y == last_y {
+            sub(height, 1)
+        } else {
+            height
+        };
+        let mut x = first_x;
+        while x <= last_x {
+            let width = rect_overlap(l, r, x);
+            let cov = if alpha == RECT_UNIT && (first_x == last_x || width == RECT_UNIT) {
+                sub(width, 1)
+            } else {
+                mul(alpha, width) >> RECT_SHIFT
+            };
+            blit_pixel(inout pm, x, y, in p, widen(cov));
+            x = add(x, 1);
+        }
+        y = add(y, 1);
+    }
+}
+
 // The state of one fill: the accumulated alpha of the current pixel row.
 struct Rows {
     // Alpha per pixel of the row being collected, from `left`.
@@ -152,15 +273,26 @@ struct Rows {
     iy: i32,
     dirty_from: u64,
     dirty_to: u64,
+    // The untouched interval around the midpoint of a hollow shape.
+    gap_start: u64,
+    gap_end: u64,
     started: bool
 }
 
-fn flush_row(inout pm: Pixmap, inout r: Rows, in p: Paint) {
+fn flush_row(
+    inout pm.{data, width, win_h, win_w, win_x, win_y}: Pixmap,
+    inout r.{alpha, dirty_from, dirty_to, gap_end, gap_start, started, iy, left}: Rows,
+    in p: Paint
+) {
     if r.started == false {
         return;
     }
     let mut x = r.dirty_from;
     while x < r.dirty_to {
+        if x >= r.gap_start && x < r.gap_end {
+            x = r.gap_end;
+            continue;
+        }
         let a = at_u64_row(in r.alpha, x);
         if a != 0 {
             blit_pixel(inout pm, add(r.left, wrapping_i32(x)), r.iy, in p, a);
@@ -171,13 +303,20 @@ fn flush_row(inout pm: Pixmap, inout r: Rows, in p: Paint) {
     r.started = false;
     r.dirty_from = wrapping_add(r.alpha.len(), 1);
     r.dirty_to = 0;
+    r.gap_start = 0;
+    r.gap_end = r.alpha.len();
 }
 
 fn at_u64_row(in s: ChunkSeq[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
-fn add_alpha(inout r: Rows, x: u64, amount: u64, catch_overflow: bool) {
+fn add_alpha(
+    inout r.{alpha, dirty_from, dirty_to}: Rows,
+    x: u64,
+    amount: u64,
+    catch_overflow: bool
+) {
     let cur = at_u64_row(in r.alpha, x);
     let tmp = wrapping_add(cur, amount);
     let mut next = tmp;
@@ -197,7 +336,7 @@ fn add_alpha(inout r: Rows, x: u64, amount: u64, catch_overflow: bool) {
 // `SuperBlitter::blit_h`: a span of `width` sub-columns at super `x`, super
 // scanline `y`.
 fn blit_super(
-    inout pm: Pixmap,
+    inout pm.{data, width, win_h, win_w, win_x, win_y}: Pixmap,
     inout r: Rows,
     in p: Paint,
     super_left: i32,
@@ -237,6 +376,16 @@ fn blit_super(
     }
     let max_value = widen(sub(ALPHA_BASE, add(y & SUPER_MASK, 1) >> SUPERSAMPLE_SHIFT));
     let mut px = widen(start >> SUPERSAMPLE_SHIFT);
+    // Shadow rings cover two narrow strips separated by the entire card.
+    // Record the union of touched spans on each side of the midpoint.
+    let middle = wrapping_shr_u64(r.alpha.len(), 1);
+    let past = wrapping_add(widen(stop >> SUPERSAMPLE_SHIFT), 1);
+    if px <= middle && past > r.gap_start {
+        r.gap_start = past;
+    }
+    if past > middle && px < r.gap_end {
+        r.gap_end = px;
+    }
     let start_alpha = wrapping_mul(widen(fb), PARTIAL_ALPHA_SHIFT);
     let stop_alpha = wrapping_mul(widen(fe), PARTIAL_ALPHA_SHIFT);
     if start_alpha != 0 {
@@ -268,7 +417,13 @@ fn ceil_i32(v: f32) -> i32 {
 }
 
 // Fills `path` (device space) with `paint` inside the pixmap window.
-fn fill_clip(inout pm: Pixmap, in path: RPath, even_odd: bool, in p: Paint, anti_alias: bool) {
+fn fill_clip(
+    inout pm.{data, width, win_h, win_w, win_x, win_y}: Pixmap,
+    in path: RPath,
+    even_odd: bool,
+    in p: Paint,
+    anti_alias: bool
+) {
     if path_usable(in path) == false {
         return;
     }
@@ -315,7 +470,7 @@ fn fill_clip(inout pm: Pixmap, in path: RPath, even_odd: bool, in p: Paint, anti
     if aa {
         shift = SUPERSAMPLE_SHIFT;
     }
-    let mut e = edges_new();
+    let mut e = edges_new(path.xs.len());
     let mut clip_edge_w: f32 = 0.0;
     let mut clip_edge_h: f32 = 0.0;
     // A path that reaches outside the clip has its edges clipped first.
@@ -363,10 +518,13 @@ fn fill_clip(inout pm: Pixmap, in path: RPath, even_odd: bool, in p: Paint, anti
         iy: 0,
         dirty_from: 0,
         dirty_to: 0,
+        gap_start: 0,
+        gap_end: 0,
         started: false
     };
     if aa {
         rows.alpha.resize(wrapping_add(widen(sub(min32(ir, clip_w), sect_left)), 1), 0);
+        rows.gap_end = rows.alpha.len();
         rows.dirty_from = wrapping_add(rows.alpha.len(), 1);
     }
     let mut act = ChunkSeq::new[u64]();
@@ -392,11 +550,13 @@ fn fill_clip(inout pm: Pixmap, in path: RPath, even_odd: bool, in p: Paint, anti
                 );
                 act.push(idx);
                 actx.push(x16);
-                ripple(inout act, inout actx);
+                let last = sub_u(act.len());
+                ripple(inout act, inout actx, last);
             }
         }
-        let mut nact = ChunkSeq::new[u64]();
-        let mut nactx = ChunkSeq::new[i32]();
+        // Each active edge has at most one successor. Compact the next
+        // scanline in the already-consumed prefix, preserving tie order.
+        let mut kept: u64 = 0;
         // Walk the edges in x order, then advance them to the next scanline.
         let mut w: i32 = 0;
         let mut span_left: i32 = 0;
@@ -430,19 +590,21 @@ fn fill_clip(inout pm: Pixmap, in path: RPath, even_odd: bool, in p: Paint, anti
                 let follow = at_i32(in e.succ, idx);
                 if follow != NO_EDGE {
                     let fi = wrapping_u64(follow);
-                    nact.push(fi);
-                    nactx.push(at_i32(in e.x, fi));
-                    ripple(inout nact, inout nactx);
+                    act.try_set(kept, fi);
+                    actx.try_set(kept, at_i32(in e.x, fi));
+                    ripple(inout act, inout actx, kept);
+                    kept = wrapping_add(kept, 1);
                 }
             } else {
-                nact.push(idx);
-                nactx.push(add(x16, at_i32(in e.dx, idx)));
-                ripple(inout nact, inout nactx);
+                act.try_set(kept, idx);
+                actx.try_set(kept, add(x16, at_i32(in e.dx, idx)));
+                ripple(inout act, inout actx, kept);
+                kept = wrapping_add(kept, 1);
             }
             m = wrapping_add(m, 1);
         }
-        act = nact;
-        actx = nactx;
+        act.truncate(kept);
+        actx.truncate(kept);
         let inside_end = if even_odd { (w & 1) != 0 } else { w != 0 };
         if inside_end && right_clip > span_left {
             if aa {
@@ -467,8 +629,8 @@ fn fill_clip(inout pm: Pixmap, in path: RPath, even_odd: bool, in p: Paint, anti
 }
 
 // Moves the last entry back past every entry with a larger x.
-fn ripple(inout act: ChunkSeq[u64], inout actx: ChunkSeq[i32]) {
-    let mut j = sub_u(act.len());
+fn ripple(inout act: ChunkSeq[u64], inout actx: ChunkSeq[i32], last: u64) {
+    let mut j = last;
     while j > 0 {
         let px = at_i32(in actx, wrapping_sub(j, 1));
         let cx = at_i32(in actx, j);
@@ -489,7 +651,13 @@ fn ripple(inout act: ChunkSeq[u64], inout actx: ChunkSeq[i32]) {
 // `PixmapMut::fill_path` with an identity transform: a pixmap larger than a
 // tile is filled tile by tile, the path moved by each tile origin in turn
 // (and back, with the rounding that brings).
-pub fn fill_path(inout pm: Pixmap, in path: RPath, even_odd: bool, in p: Paint, anti_alias: bool) {
+pub fn fill_path(
+    inout pm.{data, width, height, win_h, win_w, win_x, win_y}: Pixmap,
+    in path: RPath,
+    even_odd: bool,
+    in p: Paint,
+    anti_alias: bool
+) {
     if pm.width <= TILE_MAX && pm.height <= TILE_MAX {
         fill_clip(inout pm, in path, even_odd, in p, anti_alias);
         return;
@@ -544,7 +712,27 @@ fn sub_u(n: u64) -> u64 {
 }
 
 // A non-anti-aliased span of full coverage.
-fn blit_span(inout pm: Pixmap, x: i32, y: i32, width: i32, in p: Paint) {
+fn blit_span(
+    inout pm.{data, width, win_h, win_w, win_x, win_y}: Pixmap,
+    x: i32,
+    y: i32,
+    width: i32,
+    in p: Paint
+) {
+    if p.a == OPAQUE {
+        let l = max32(x, 0);
+        let r = min32(add(x, width), wrapping_i32(pm.win_w));
+        if l < r && y >= 0 && widen(y) < pm.win_h {
+            let row = wrapping_add(
+                pm.win_x,
+                wrapping_mul(wrapping_add(pm.win_y, widen(y)), pm.width)
+            );
+            let start = wrapping_mul(wrapping_add(row, widen(l)), BYTES_PER_PIXEL);
+            let end = wrapping_mul(wrapping_add(row, widen(r)), BYTES_PER_PIXEL);
+            solid(inout pm.data, start, end, packed(in p));
+        }
+        return;
+    }
     let mut i: i32 = 0;
     while i < width {
         blit_pixel(inout pm, add(x, i), y, in p, MAX_ALPHA);

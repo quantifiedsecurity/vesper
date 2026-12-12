@@ -1,0 +1,283 @@
+// Each title, annotation or syntax token is an isolated paragraph. Resolve
+// implicit bidi levels within it, preserving logical source offsets for pins.
+use self::faces::Faces;
+use self::font::{Font, NONE, Shaped, at_seq, nominal_glyph, shaped_new};
+use self::scripts::{ARABIC, DEVANAGARI, HEBREW, THAI, PRIMARY, GLYPH_BITS, face_for};
+use self::shaper::shape;
+use self::text::decode_char;
+use self::ucd::range_value;
+
+// Unicode bidi classes encoded by .aspect/shot-unicode.axl.
+const L: u64 = 0;
+const R: u64 = 1;
+const AL: u64 = 2;
+const EN: u64 = 3;
+const AN: u64 = 4;
+const ES: u64 = 5;
+const ET: u64 = 6;
+const CS: u64 = 7;
+const NSM: u64 = 8;
+const BN: u64 = 9;
+const NEUTRAL: u64 = 10;
+const NESTED_LTR: u64 = 2;
+
+pub fn rtl_text(in faces: Faces, in text: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < text.len() && faces.used != 0 {
+        let mut size: u64 = 1;
+        let t = range_value(in faces.bidi, decode_char(in text, at, inout size));
+        if t == L || t == R || t == AL {
+            return t != L;
+        }
+        at = wrapping_add(at, size);
+    }
+    false
+}
+
+fn direction(t: u64) -> u64 {
+    if t == L { L } else { R }
+}
+
+// UAX #9 W1-W7, N1-N2, I1-I2. Join controls stay in the shaping
+// buffer with the surrounding letters even though they have no ink.
+fn levels(inout types: ChunkSeq[u64], base: u64) {
+    let n = types.len();
+    let mut prev = base;
+    let mut strong = base;
+    for i in 0..n {
+        let mut t = at_seq(in types, i);
+        if t == NSM || t == BN {
+            t = prev;
+        }
+        prev = t;
+        if t == L || t == R || t == AL {
+            strong = t;
+        }
+        if t == EN && strong == AL {
+            t = AN;
+        } else if t == AL {
+            t = R;
+        }
+        types.try_set(i, t);
+    }
+    let mut j: u64 = 0;
+    while j < n {
+        let t = at_seq(in types, j);
+        let left = if j == 0 {
+            base
+        } else {
+            at_seq(in types, wrapping_sub(j, 1))
+        };
+        let mut end = wrapping_add(j, 1);
+        if t == ET {
+            while end < n && at_seq(in types, end) == ET {
+                end = wrapping_add(end, 1);
+            }
+        }
+        let right = if end == n {
+            base
+        } else {
+            at_seq(in types, end)
+        };
+        if t == ET && (left == EN || right == EN) {
+            for k in j..end {
+                types.try_set(k, EN);
+            }
+        } else if left == right
+            && (t == CS && (left == EN || left == AN) || t == ES && left == EN)
+        {
+            types.try_set(j, left);
+        }
+        j = end;
+    }
+    strong = base;
+    for i in 0..n {
+        let t = at_seq(in types, i);
+        if t == L || t == R {
+            strong = t;
+        } else if t == EN && strong == L {
+            types.try_set(i, L);
+        } else if t == ES || t == ET || t == CS {
+            types.try_set(i, NEUTRAL);
+        }
+    }
+    let mut start: u64 = 0;
+    prev = base;
+    while start < n {
+        let mut stop = start;
+        while stop < n && at_seq(in types, stop) == NEUTRAL {
+            stop = wrapping_add(stop, 1);
+        }
+        let next = if stop == n {
+            base
+        } else {
+            direction(at_seq(in types, stop))
+        };
+        let resolved = if prev == next { next } else { base };
+        for k in start..stop {
+            types.try_set(k, resolved);
+        }
+        prev = next;
+        start = wrapping_add(stop, 1);
+    }
+    for i in 0..n {
+        let t = at_seq(in types, i);
+        if t != R && (base == R || t != L) {
+            types.try_set(i, NESTED_LTR);
+        }
+    }
+}
+
+// L2. Move pens, not records: callers still binary-search logical clusters.
+fn position(inout s.{xoffs, advances}: Shaped, first: u64, in level: ChunkSeq[u64]) {
+    let n = level.len();
+    let mut order = ChunkSeq::new[u64]();
+    let mut logical = ChunkSeq::new[u64]();
+    let mut pen: u64 = 0;
+    for i in 0..n {
+        order.push(i);
+        logical.push(pen);
+        pen = wrapping_add(pen, at_seq(in s.advances, wrapping_add(first, i)));
+    }
+    let mut threshold = NESTED_LTR;
+    while threshold > 0 {
+        let mut i: u64 = 0;
+        while i < n {
+            let mut end = i;
+            while end < n && at_seq(in level, at_seq(in order, end)) >= threshold {
+                end = wrapping_add(end, 1);
+            }
+            let mut back = end;
+            while wrapping_add(i, 1) < back {
+                back = wrapping_sub(back, 1);
+                let a = at_seq(in order, i);
+                let b = at_seq(in order, back);
+                order.try_set(i, b);
+                order.try_set(back, a);
+                i = wrapping_add(i, 1);
+            }
+            i = wrapping_add(end, 1);
+        }
+        threshold = wrapping_sub(threshold, 1);
+    }
+    pen = 0;
+    for j in 0..n {
+        let local = at_seq(in order, j);
+        let g = wrapping_add(first, local);
+        let shift = wrapping_i64(wrapping_sub(pen, at_seq(in logical, local)));
+        let x = s.xoffs.try_get(g).unwrap_or(0);
+        s.xoffs.try_set(g, wrapping_add(x, shift));
+        pen = wrapping_add(pen, at_seq(in s.advances, g));
+    }
+}
+
+fn append_run(
+    in font: Font,
+    in faces: Faces,
+    face: u64,
+    in text: Slice[u8],
+    offset: u64,
+    level: u64,
+    inout s.{advances, chars, clusters, glyphs, props, xoffs, yoffs}: Shaped,
+    inout glyph_levels: ChunkSeq[u64]
+) {
+    let mut run = shaped_new();
+    if face == ARABIC {
+        shape(in faces.arabic, in text, inout run);
+    } else if face == HEBREW {
+        shape(in faces.hebrew, in text, inout run);
+    } else if face == DEVANAGARI {
+        shape(in faces.deva, in text, inout run);
+    } else if face == THAI {
+        shape(in faces.thai, in text, inout run);
+    } else {
+        shape(in font, in text, inout run);
+    }
+    let tag = wrapping_shl_u64(face, GLYPH_BITS);
+    for i in 0..run.glyphs.len() {
+        let mut glyph = at_seq(in run.glyphs, i);
+        let mut c = at_seq(in run.chars, i);
+        if level == R && face == PRIMARY {
+            let mirror = range_value(in faces.mirror, c);
+            if mirror != 0 {
+                let alternate = nominal_glyph(in font, mirror);
+                if alternate != NONE {
+                    glyph = alternate;
+                    c = mirror;
+                }
+            }
+        }
+        s.glyphs.push(tag | glyph);
+        s.chars.push(c);
+        s.clusters.push(wrapping_add(offset, at_seq(in run.clusters, i)));
+        glyph_levels.push(level);
+    }
+    s.props.extend(in run.props.as_slice());
+    s.advances.extend(in run.advances.as_slice());
+    s.xoffs.extend(in run.xoffs.as_slice());
+    s.yoffs.extend(in run.yoffs.as_slice());
+}
+
+pub fn append_text(
+    in font: Font,
+    in faces: Faces,
+    in text: Slice[u8],
+    offset: u64,
+    inout s.{advances, chars, clusters, glyphs, props, xoffs, yoffs}: Shaped
+) {
+    let first = s.glyphs.len();
+    let base = if rtl_text(in faces, in text) { R } else { L };
+    let mut types = ChunkSeq::new[u64]();
+    let mut ids = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    let mut prev = PRIMARY;
+    while at < text.len() {
+        let mut size: u64 = 1;
+        let c = decode_char(in text, at, inout size);
+        let t = range_value(in faces.bidi, c);
+        let mut id = face_for(c);
+        if (t == NSM || t == BN) && id == PRIMARY {
+            id = prev;
+        }
+        prev = id;
+        starts.push(at);
+        types.push(t);
+        ids.push(id);
+        at = wrapping_add(at, size);
+    }
+    starts.push(at);
+    levels(inout types, base);
+    let mut glyph_levels = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    while i < types.len() {
+        let level = at_seq(in types, i);
+        let face = at_seq(in ids, i);
+        let mut end = wrapping_add(i, 1);
+        while end < types.len() && at_seq(in types, end) == level && at_seq(in ids, end) == face {
+            end = wrapping_add(end, 1);
+        }
+        let from = at_seq(in starts, i);
+        let to = at_seq(in starts, end);
+        append_run(
+            in font,
+            in faces,
+            face,
+            in text[from..to],
+            wrapping_add(offset, from),
+            level,
+            inout s,
+            inout glyph_levels
+        );
+        i = end;
+    }
+    position(inout s, first, in glyph_levels);
+}
+
+pub fn shape_text(in font: Font, in faces: Faces, in text: Slice[u8], inout s: Shaped) {
+    if faces.used == 0 {
+        shape(in font, in text, inout s);
+    } else {
+        append_text(in font, in faces, in text, 0, inout s);
+    }
+}

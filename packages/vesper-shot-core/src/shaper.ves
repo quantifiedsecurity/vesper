@@ -7,8 +7,9 @@
 // `hmtx` (fallback widths for spaces the font lacks), through GPOS mark
 // attachment, and last default-ignorable characters become blanks.
 use self::font::{
-    Font, MASK_DNOM, MASK_FRAC, MASK_GLOBAL, MASK_NUMR, NONE, Shaped, advance_of, at_seq, class_of,
-    nominal_glyph, GLYPH_CLASS_MARK
+    Font, MASK_ISOL, MASK_INIT, MASK_MEDI, MASK_FINA, MASK_REPH, MASK_HALF, MASK_DNOM, MASK_FRAC,
+    MASK_GLOBAL, MASK_NUMR, NONE, Shaped, advance_of, at_seq, class_of, nominal_glyph,
+    GLYPH_CLASS_MARK
 };
 use self::layout::{gpos_run, gsub_run, merge_clusters, propagate_attachments};
 use self::props::{
@@ -17,11 +18,12 @@ use self::props::{
     is_other_grapheme_extend, is_regional_indicator, is_unicode_mark, is_unicode_space, is_zwj_char,
     gc_of, scratch_copy, scratch_new, space_type, udiv, with_space_type
 };
+use self::scripts::{ARABIC, DEVANAGARI, THAI, ZWJ, GLYPH_MASK, is_rtl};
 use self::text::decode_char;
 use self::ucd::{
-    is_hangul_text, GC_DIGIT, GC_LETTER, GC_MODIFIER_SYMBOL, GC_SPACE, NOT_SPACE, SPACE_4_EM_18,
-    SPACE_EM, SPACE_EM_16, SPACE_FIGURE, SPACE_NARROW, SPACE_PUNCTUATION, compose, decompose,
-    is_extended_pictographic, is_variation_selector, space_fallback
+    range_value, is_hangul_text, GC_DIGIT, GC_LETTER, GC_MODIFIER_SYMBOL, GC_SPACE, NOT_SPACE,
+    SPACE_4_EM_18, SPACE_EM, SPACE_EM_16, SPACE_FIGURE, SPACE_NARROW, SPACE_PUNCTUATION, compose,
+    decompose, is_extended_pictographic, is_variation_selector, space_fallback
 };
 
 const TWO_CHARS: u64 = 2;
@@ -46,7 +48,7 @@ const HALF: u64 = 2;
 // ------------------------------------------------------------ buffers
 
 // The info at `i` of `from`, appended to `to`.
-fn push_info(in from: Shaped, i: u64, inout to: Shaped) {
+fn push_info(in from: Shaped, i: u64, inout to.{clusters, glyphs, masks, props, unis}: Shaped) {
     to.glyphs.push(at_seq(in from.glyphs, i));
     to.unis.push(at_seq(in from.unis, i));
     to.clusters.push(at_seq(in from.clusters, i));
@@ -83,7 +85,13 @@ fn norm_new() -> Norm {
 
 // `output_char`: the character `c` with glyph `glyph`, taking cluster and
 // mask from the current input glyph, its properties from `c`.
-fn output_char(in font: Font, in s: Shaped, inout n: Norm, c: u64, glyph: u64) {
+fn output_char(
+    in font: Font,
+    in s: Shaped,
+    inout n.{flags, idx, outbuf}: Norm,
+    c: u64,
+    glyph: u64
+) {
     n.outbuf.glyphs.push(glyph);
     n.outbuf.unis.push(c);
     n.outbuf.clusters.push(at_seq(in s.clusters, n.idx));
@@ -92,7 +100,7 @@ fn output_char(in font: Font, in s: Shaped, inout n: Norm, c: u64, glyph: u64) {
 }
 
 // `next_char`: the current input glyph with glyph `glyph`.
-fn next_char(in s: Shaped, inout n: Norm, glyph: u64) {
+fn next_char(in s: Shaped, inout n.{idx, outbuf}: Norm, glyph: u64) {
     n.outbuf.glyphs.push(glyph);
     n.outbuf.unis.push(at_seq(in s.unis, n.idx));
     n.outbuf.clusters.push(at_seq(in s.clusters, n.idx));
@@ -178,7 +186,7 @@ fn decompose_current(in font: Font, in s: Shaped, inout n: Norm, shortest: bool)
 }
 
 // `set_glyph`: the input glyph gets its nominal glyph when it has one.
-fn set_glyph(in font: Font, inout s: Shaped, i: u64) {
+fn set_glyph(in font: Font, inout s.{glyphs, unis}: Shaped, i: u64) {
     let g = nominal_glyph(in font, at_seq(in s.unis, i));
     if g != NONE {
         s.glyphs.try_set(i, g);
@@ -186,7 +194,7 @@ fn set_glyph(in font: Font, inout s: Shaped, i: u64) {
 }
 
 // `handle_variation_selector_cluster`: the characters pass on as they are.
-fn variation_cluster(in font: Font, inout s: Shaped, inout n: Norm, end: u64) {
+fn variation_cluster(in font: Font, inout s: Shaped, inout n.{idx, outbuf}: Norm, end: u64) {
     while wrapping_add(n.idx, 1) < end {
         let next = at_seq(in s.unis, wrapping_add(n.idx, 1));
         if is_variation_selector(next) {
@@ -225,7 +233,7 @@ fn decompose_cluster(in font: Font, inout s: Shaped, inout n: Norm, end: u64, sh
 }
 
 // Moves the info at `from` to `to` (< `from`), shifting what lies between.
-fn move_info(inout s: Shaped, from: u64, to: u64) {
+fn move_info(inout s.{clusters, glyphs, masks, props, unis}: Shaped, from: u64, to: u64) {
     let glyph = at_seq(in s.glyphs, from);
     let uni = at_seq(in s.unis, from);
     let cluster = at_seq(in s.clusters, from);
@@ -249,7 +257,7 @@ fn move_info(inout s: Shaped, from: u64, to: u64) {
 }
 
 // `hb_buffer_t::sort` of `start..end` by combining class (stable).
-fn sort_marks(inout s: Shaped, start: u64, end: u64) {
+fn sort_marks(inout s.{clusters, glyphs, masks, props, unis}: Shaped, start: u64, end: u64) {
     let mut i = wrapping_add(start, 1);
     while i < end {
         let mut j = i;
@@ -267,7 +275,13 @@ fn sort_marks(inout s: Shaped, start: u64, end: u64) {
 
 // `merge_out_clusters` of `start..end` of the output `o`, the input `s`
 // being at `idx`.
-fn merge_out_clusters(inout o: Shaped, inout s: Shaped, idx: u64, start_in: u64, end_in: u64) {
+fn merge_out_clusters(
+    inout o.{clusters}: Shaped,
+    inout s.{clusters}: Shaped,
+    idx: u64,
+    start_in: u64,
+    end_in: u64
+) {
     let mut start = start_in;
     let mut end = end_in;
     if wrapping_sub(end, start) < MIN_MERGE_SPAN {
@@ -451,7 +465,11 @@ fn normalize(in font: Font, inout s: Shaped, inout flags: Scratch, compose_marks
 // ------------------------------------------------------------ properties
 
 // `set_unicode_props` and `form_clusters` of the characters of `s`.
-fn set_unicode_props(in font: Font, inout s: Shaped, inout flags: Scratch) {
+fn set_unicode_props(
+    in font: Font,
+    inout s.{clusters, props, glyphs, unis}: Shaped,
+    inout flags.{cgj, ignorables, non_ascii}: Scratch
+) {
     let len = s.glyphs.len();
     let mut i: u64 = 0;
     while i < len {
@@ -500,7 +518,7 @@ fn set_unicode_props(in font: Font, inout s: Shaped, inout flags: Scratch) {
 
 // `setup_masks_fraction`: the digits around a fraction slash take the
 // fraction features' bits.
-fn setup_fraction(in font: Font, inout s: Shaped) {
+fn setup_fraction(in font: Font, inout s.{masks, glyphs, props, unis}: Shaped) {
     let has_frac = font.frac_mask != 0 || (font.numr_mask != 0 && font.dnom_mask != 0);
     if !has_frac {
         return;
@@ -587,6 +605,129 @@ fn run_stage(in font: Font, in stage: ChunkSeq[u64], inout s: Shaped) {
     }
 }
 
+// Arabic joining types are the right/left connections a letter permits.
+// Transparent marks do not break a join. ZWJ and ZWNJ are respectively
+// join-causing and non-joining in DerivedJoiningType.
+const JOIN_RIGHT: u64 = 1;
+const JOIN_LEFT: u64 = 2;
+const TRANSPARENT: u64 = 4;
+
+fn arabic_forms(in font: Font, inout s.{masks, unis}: Shaped) {
+    let mut prev = NONE;
+    let mut connects = false;
+    let mut joined = false;
+    for i in 0..s.unis.len() {
+        let t = range_value(in font.joining, at_seq(in s.unis, i));
+        if t != TRANSPARENT {
+            let join = connects && (t & JOIN_RIGHT) != 0;
+            if join && prev != NONE {
+                let form = if joined { MASK_MEDI } else { MASK_INIT };
+                s.masks.try_set(prev, MASK_GLOBAL | form);
+            }
+            let form = if join { MASK_FINA } else { MASK_ISOL };
+            s.masks.try_set(i, MASK_GLOBAL | form);
+            prev = i;
+            connects = (t & JOIN_LEFT) != 0;
+            joined = join;
+        }
+    }
+}
+
+const RA: u64 = 0x0930;
+const VIRAMA: u64 = 0x094d;
+const NUKTA: u64 = 0x093c;
+const VOWEL_I: u64 = 0x093f;
+const KA: u64 = 0x0915;
+const HA: u64 = 0x0939;
+const QA: u64 = 0x0958;
+const YYA: u64 = 0x095f;
+const RA_VIRAMA: u64 = 2;
+
+fn consonant(c: u64) -> bool {
+    c >= KA && c <= HA || c >= QA && c <= YYA
+}
+
+// Mark consonant + virama pairs before the syllable's base for half
+// forms. An initial Ra + virama instead becomes a reph. Move short i
+// before the consonant group, retaining the source cluster.
+fn deva_initial(inout s.{clusters, glyphs, masks, props, unis}: Shaped) {
+    let mut i: u64 = 0;
+    let n = s.unis.len();
+    while i < n {
+        let start = i;
+        let mut reph = false;
+        while i < n && consonant(at_seq(in s.unis, i)) {
+            let c = i;
+            i = wrapping_add(i, 1);
+            if i < n && at_seq(in s.unis, i) == NUKTA {
+                i = wrapping_add(i, 1);
+            }
+            let next = wrapping_add(i, 1);
+            if next >= n
+                || at_seq(in s.unis, i) != VIRAMA
+                || (!consonant(at_seq(in s.unis, next)) && at_seq(in s.unis, next) != ZWJ)
+            {
+                break;
+            }
+            let mut mask = MASK_HALF;
+            if c == start && at_seq(in s.unis, c) == RA && at_seq(in s.unis, next) != ZWJ {
+                mask = MASK_REPH;
+                reph = true;
+            }
+            for j in c..next {
+                s.masks.try_set(j, MASK_GLOBAL | mask);
+            }
+            i = next;
+        }
+        if i == start {
+            i = wrapping_add(i, 1);
+        } else if i < n && at_seq(in s.unis, i) == VOWEL_I {
+            let dest = if reph {
+                wrapping_add(start, RA_VIRAMA)
+            } else {
+                start
+            };
+            merge_clusters(inout s, dest, dest, wrapping_add(i, 1));
+            move_info(inout s, i, dest);
+            i = wrapping_add(i, 1);
+        }
+    }
+}
+
+fn deva_final(inout s.{clusters, glyphs, masks, props, unis}: Shaped) {
+    for i in 0..s.glyphs.len() {
+        if (at_seq(in s.masks, i) & MASK_REPH) != 0
+            && has_prop(at_seq(in s.props, i), PROP_LIGATED)
+        {
+            let mut j = wrapping_add(i, 1);
+            while j < s.glyphs.len() {
+                let last = (at_seq(in s.masks, j) & MASK_HALF) == 0
+                    && at_seq(in s.unis, j) != VOWEL_I;
+                merge_clusters(inout s, i, i, wrapping_add(j, 1));
+                move_info(inout s, j, wrapping_sub(j, 1));
+                if last {
+                    break;
+                }
+                j = wrapping_add(j, 1);
+            }
+        }
+    }
+}
+
+const SARA_AM: u64 = 0x0e33;
+const NIKHAHIT: u64 = 0x0e4d;
+const SARA_AA: u64 = 0x0e32;
+const MAI_EK: u64 = 0x0e48;
+const MAI_CHATTAWA: u64 = 0x0e4b;
+
+fn add_char(inout s.{clusters, glyphs, masks, props, unis}: Shaped, c: u64, at: u64) {
+    s.glyphs.push(NOTDEF);
+    s.unis.push(c);
+    s.clusters.push(at);
+    s.props.push(0);
+    s.masks.push(MASK_GLOBAL);
+}
+
 // Shapes `text` (UTF-8, one line) into `s`.
 pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
     let mut flags = scratch_new();
@@ -594,16 +735,38 @@ pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
     while at < text.len() {
         let mut length: u64 = 1;
         let c = decode_char(in text, at, inout length);
-        s.glyphs.push(NOTDEF);
-        s.unis.push(c);
-        s.clusters.push(at);
-        s.props.push(0);
-        s.masks.push(MASK_GLOBAL);
+        if font.face == THAI && c == SARA_AM {
+            // Split sara am and place its above-base mark before tone marks.
+            let index = s.unis.len();
+            let mut dest = index;
+            while dest > 0 {
+                let prev = at_seq(in s.unis, wrapping_sub(dest, 1));
+                if prev < MAI_EK || prev > MAI_CHATTAWA {
+                    break;
+                }
+                dest = wrapping_sub(dest, 1);
+            }
+            let cluster = if dest == 0 {
+                at
+            } else {
+                at_seq(in s.clusters, wrapping_sub(dest, 1))
+            };
+            add_char(inout s, NIKHAHIT, cluster);
+            move_info(inout s, index, dest);
+            add_char(inout s, SARA_AA, cluster);
+        } else {
+            add_char(inout s, c, at);
+        }
         at = wrapping_add(at, length);
     }
     set_unicode_props(in font, inout s, inout flags);
     let hangul = is_hangul_text(in font.ucd, in s.unis);
     normalize(in font, inout s, inout flags, hangul == false);
+    if font.face == ARABIC {
+        arabic_forms(in font, inout s);
+    } else if font.face == DEVANAGARI {
+        deva_initial(inout s);
+    }
     setup_fraction(in font, inout s);
     // GSUB: the `rvrn` stage, then the rest.
     let mut i: u64 = 0;
@@ -621,6 +784,10 @@ pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
     } else {
         run_stage(in font, in font.second_stage, inout s);
     }
+    if font.face == DEVANAGARI {
+        deva_final(inout s);
+    }
+    let mut has_marks = false;
     // Advances, with the fallback widths of the spaces the font lacks.
     let total = s.glyphs.len();
     let mut g: u64 = 0;
@@ -631,6 +798,12 @@ pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
         if flags.space_fallback && is_unicode_space(props) && !has_prop(props, PROP_LIGATED) {
             advance = fallback_space_advance(in font, space_type(props), advance);
         }
+        if class_of(in font.bytes.as_slice(), font.class_def, glyph) == GLYPH_CLASS_MARK {
+            has_marks = true;
+            if !hangul && font.face != DEVANAGARI && font.face != THAI {
+                advance = 0;
+            }
+        }
         s.advances.push(advance);
         s.xoffs.push(0);
         s.yoffs.push(0);
@@ -639,7 +812,7 @@ pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
     }
     // GPOS: mark attachment.
     let mut p: u64 = 0;
-    while p < font.gpos_stage.len() {
+    while has_marks && p < font.gpos_stage.len() {
         gpos_run(
             in font,
             at_seq(in font.gpos_stage, p),
@@ -648,16 +821,7 @@ pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
         );
         p = wrapping_add(p, PAIR);
     }
-    // Marks (by GDEF) take no room; default-ignorables neither.
-    let mut z: u64 = 0;
-    while z < total {
-        let glyph = at_seq(in s.glyphs, z);
-        let b = font.bytes.as_slice();
-        if hangul == false && class_of(in b, font.class_def, glyph) == GLYPH_CLASS_MARK {
-            s.advances.try_set(z, 0);
-        }
-        z = wrapping_add(z, 1);
-    }
+    // Default-ignorables occupy no space.
     if flags.ignorables {
         let mut q: u64 = 0;
         while q < total {
@@ -669,7 +833,7 @@ pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
             q = wrapping_add(q, 1);
         }
     }
-    propagate_attachments(inout s);
+    propagate_attachments(inout s, is_rtl(font.face));
     // Hide default-ignorables behind the font's space glyph.
     if flags.ignorables {
         let blank = nominal_glyph(in font, SPACE);
@@ -693,6 +857,9 @@ pub fn shape(in font: Font, in text: Slice[u8], inout s: Shaped) {
 // Whether shaping replaced the nominal glyph of the glyph's character (a
 // `liga`/`calt` substitution), as `substituted` of scene.rs asks.
 pub fn is_substituted(in font: Font, in s: Shaped, i: u64) -> bool {
+    if at_seq(in s.glyphs, i) > GLYPH_MASK {
+        return has_prop(at_seq(in s.props, i), PROP_LIGATED);
+    }
     let c = at_seq(in s.chars, i);
     let nominal = nominal_glyph(in font, c);
     nominal != at_seq(in s.glyphs, i)

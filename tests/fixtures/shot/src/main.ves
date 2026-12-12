@@ -1,0 +1,173 @@
+// Renderer for the original Tier 0 card goldens. Keep the checker out of
+// these inputs. The separate CLI cases exercise real hovers and diagnostics.
+use self::checks::{check_library, check_scripts};
+use @vesper/chroma-kit::compiler::write_text;
+use @vesper/chroma-kit::model::{TIER_LOSSLESS, no_fallback, tier0_highlight};
+use @vesper/shot-core::callouts::{
+    Pins, Spans, at_u64, knowledge_empty, pins_empty, resolve_callouts, spans_of
+};
+use @vesper/shot-core::card_font::open_card_font;
+use @vesper/shot-core::directives::{ShotDocument, document_empty, parse_shot_source, theme_named};
+use @vesper/shot-core::font::{Font, font_empty};
+use @vesper/shot-core::limits::MAX_SOURCE_BYTES;
+use @vesper/shot-core::png::encode_png;
+use @vesper/shot-core::raster::paint_scene;
+use @vesper/shot-core::scene::{build_code_card_scene, scene_empty};
+use @vesper/shot-core::svg::render_svg;
+use @vesper/shot-core::text::NO_OFFSET;
+use @vesper/tool-kit::{
+    EXIT_FAILED, EXIT_OK, argument, argument_count, arguments, parse_decimal, read_bounded,
+    report_error
+};
+
+const SOURCE_ARG: u64 = 0;
+const THEME_ARG: u64 = 1;
+const SCALE_ARG: u64 = 2;
+const OUTPUT_ARG: u64 = 3;
+const RENDER_ARGS: u64 = 4;
+const SVG: u64 = 0;
+
+// Resolve the same query spans as the tool, always answering with the
+// token and the fixed suffix used to record the library fixtures.
+fn fixture_pins(
+    in doc: ShotDocument,
+    in spans: Spans,
+    inout pins: Pins,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let mut k = knowledge_empty();
+    let mut scratch = pins_empty();
+    if !resolve_callouts(
+        in doc,
+        in spans,
+        in knowledge_empty(),
+        true,
+        inout k.asked_starts,
+        inout k.asked_ends,
+        inout scratch,
+        inout error
+    ) {
+        return false;
+    }
+    for i in 0..k.asked_starts.len() {
+        let start = at_u64(in k.asked_starts, i);
+        let end = at_u64(in k.asked_ends, i);
+        k.reply_has.push(1);
+        k.reply_at.push(k.reply_text.len());
+        k.reply_text.extend(in doc.display[start..end]);
+        k.reply_text.extend(in " : (query)".as_bytes());
+        k.reply_end.push(k.reply_text.len());
+    }
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    resolve_callouts(
+        in doc,
+        in spans,
+        in k,
+        false,
+        inout starts,
+        inout ends,
+        inout pins,
+        inout error
+    )
+}
+
+fn render(
+    in font: Font,
+    in source: Slice[u8],
+    theme: u64,
+    scale: u64,
+    in output: Slice[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let mut doc = document_empty();
+    if !parse_shot_source(in source, inout doc, inout error) {
+        return false;
+    }
+    let text = match String::from_utf8(in doc.display.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let h = match tier0_highlight(in text.as_str(), TIER_LOSSLESS, sink no_fallback()) {
+        Option::Some(h) => h,
+        Option::None => return false,
+    };
+    let spans = spans_of(in h);
+    let mut pins = pins_empty();
+    if !fixture_pins(in doc, in spans, inout pins, inout error) {
+        return false;
+    }
+    let mut scene = scene_empty();
+    if !build_code_card_scene(
+        in doc.title.as_slice(),
+        in doc.display.as_slice(),
+        in doc.line_starts,
+        in spans,
+        in h.live,
+        in pins,
+        theme,
+        if scale == SVG { 1 } else { scale },
+        in font,
+        inout scene,
+        inout error
+    ) {
+        return false;
+    }
+    let image = if scale == SVG {
+        render_svg(in scene, in font, false)
+    } else {
+        let pm = paint_scene(in scene, in font, scale);
+        encode_png(in pm.data.as_slice(), pm.width, pm.height)
+    };
+    match write_text(in output, in image.as_slice()) {
+        Option::Some(_) => {
+            error.extend(in "cannot write card".as_bytes());
+            false
+        },
+        Option::None => true,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut font = font_empty();
+    let reason = open_card_font(inout font);
+    if reason.len() != 0 {
+        report_error(in reason.as_bytes());
+        return EXIT_FAILED;
+    }
+    let args = arguments();
+    if argument_count(in args) == 0 {
+        let failure = check_library(in font);
+        if failure.len() != 0 {
+            report_error(in failure.as_bytes());
+            return EXIT_FAILED;
+        }
+        let scripts = check_scripts(in font);
+        if scripts.len() != 0 {
+            report_error(in scripts.as_bytes());
+            return EXIT_FAILED;
+        }
+        return EXIT_OK;
+    }
+    if argument_count(in args) != RENDER_ARGS {
+        return EXIT_FAILED;
+    }
+    let path = argument(in args, SOURCE_ARG);
+    let name = argument(in args, THEME_ARG);
+    let scale = argument(in args, SCALE_ARG);
+    let output = argument(in args, OUTPUT_ARG);
+    let theme = theme_named(in name.as_slice());
+    let mut dpi: u64 = 0;
+    if theme == NO_OFFSET || !parse_decimal(in scale.as_slice(), inout dpi) {
+        return EXIT_FAILED;
+    }
+    let mut source = ChunkSeq::new[u8]();
+    let mut error = ChunkSeq::new[u8]();
+    if !read_bounded(in path.as_slice(), MAX_SOURCE_BYTES, inout source, inout error)
+        || !render(in font, in source.as_slice(), theme, dpi, in output.as_slice(), inout error)
+    {
+        report_error(in error.as_slice());
+        return EXIT_FAILED;
+    }
+    EXIT_OK
+}

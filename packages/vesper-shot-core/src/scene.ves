@@ -1,8 +1,8 @@
-// The resolution-independent code-card scene (crates/vesper-highlight/src/
-// shot/scene.rs): a display list in CSS pixels at 1x that the SVG writer
-// paints in order. Every number is an `f32` computed in the order the Rust
-// code computes it, so the printed coordinates agree to the digit.
-use self::callouts::{NO_CLASS, Pins, Spans, at_u64, span_index};
+// The resolution-independent code-card scene is a display list in CSS
+// pixels at 1x. Preserve the order of f32 operations for the SVG goldens.
+use self::bidi::{append_text, shape_text};
+use self::faces::{Faces, faces_new, load_faces, used_faces};
+use self::callouts::{NO_CLASS, Pins, Spans, at_u64, check_spans, span_index};
 use self::directives::{THEME_DAWN, THEME_DUSK, ShotDocument};
 use self::font::{Font, Shaped, shaped_new};
 use self::shaper::{is_substituted, shape};
@@ -176,6 +176,7 @@ fn palette_for(theme: u64) -> Palette {
 // `alpha` of 255), token class (`NO_CLASS` for none), ligature flag and, for
 // text, the text in `texts[text_at..text_end]`.
 pub struct Scene {
+    pub faces: Faces,
     pub title: ChunkSeq[u8],
     pub theme: u64,
     pub width_px: u64,
@@ -208,6 +209,7 @@ pub struct Scene {
 
 pub fn scene_empty() -> Scene {
     Scene {
+        faces: faces_new(),
         title: ChunkSeq::new[u8](),
         theme: THEME_DUSK,
         width_px: 0,
@@ -237,7 +239,20 @@ pub fn scene_empty() -> Scene {
 
 // One primitive under construction.
 fn prim(
-    inout s: Scene,
+    inout s.{
+        alphas,
+        classes,
+        glyph_at,
+        glyph_end,
+        kinds,
+        ligatures,
+        nums,
+        rgbs,
+        text_at,
+        text_end,
+        glyph_ids,
+        texts
+    }: Scene,
     kind: u64,
     a: f32,
     b: f32,
@@ -266,21 +281,84 @@ fn prim(
 }
 
 // Records one shaped glyph of the primitive being built.
-fn push_glyph(inout s: Scene, id: u64, x: f32, y: f32) {
+fn push_glyph(inout s.{glyph_ids, glyph_xs, glyph_ys}: Scene, id: u64, x: f32, y: f32) {
     s.glyph_ids.push(id);
     s.glyph_xs.push(x);
     s.glyph_ys.push(y);
 }
 
-fn shadow(inout s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u64, alpha: u64) {
+fn shadow(
+    inout s.{
+        alphas,
+        classes,
+        glyph_at,
+        glyph_end,
+        glyph_ids,
+        kinds,
+        ligatures,
+        nums,
+        rgbs,
+        text_at,
+        text_end,
+        texts
+    }: Scene,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    rgb: u64,
+    alpha: u64
+) {
     prim(inout s, PRIM_SHADOW, x, y, w, h, radius, 0.0, rgb, alpha);
 }
 
-fn rect(inout s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u64, alpha: u64) {
+fn rect(
+    inout s.{
+        alphas,
+        classes,
+        glyph_at,
+        glyph_end,
+        glyph_ids,
+        kinds,
+        ligatures,
+        nums,
+        rgbs,
+        text_at,
+        text_end,
+        texts
+    }: Scene,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    rgb: u64,
+    alpha: u64
+) {
     prim(inout s, PRIM_RECT, x, y, w, h, radius, 0.0, rgb, alpha);
 }
 
-fn circle(inout s: Scene, cx: f32, cy: f32, r: f32, rgb: u64) {
+fn circle(
+    inout s.{
+        alphas,
+        classes,
+        glyph_at,
+        glyph_end,
+        glyph_ids,
+        kinds,
+        ligatures,
+        nums,
+        rgbs,
+        text_at,
+        text_end,
+        texts
+    }: Scene,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    rgb: u64
+) {
     prim(inout s, PRIM_CIRCLE, cx, cy, r, 0.0, 0.0, 0.0, rgb, OPAQUE);
 }
 
@@ -290,7 +368,23 @@ fn run_width(units: u64, k: f32) -> f32 {
 
 // Shapes `text` as its own run (`Layout::run`) and appends it.
 fn text_run(
-    inout s: Scene,
+    in faces: Faces,
+    inout s.{
+        alphas,
+        classes,
+        glyph_at,
+        glyph_end,
+        glyph_ids,
+        kinds,
+        ligatures,
+        nums,
+        rgbs,
+        text_at,
+        text_end,
+        texts,
+        glyph_xs,
+        glyph_ys
+    }: Scene,
     in font: Font,
     in text: Slice[u8],
     x: f32,
@@ -301,7 +395,7 @@ fn text_run(
 ) {
     let k = font_px / nearest_f32(font.units_per_em);
     let mut shaped = shaped_new();
-    shape(in font, in text, inout shaped);
+    shape_text(in font, in faces, in text, inout shaped);
     let mut units: u64 = 0;
     let mut ligature = false;
     let mut i: u64 = 0;
@@ -337,10 +431,10 @@ fn text_run(
 }
 
 // Width of `text` as a run, without appending it.
-fn measure(in font: Font, in text: Slice[u8], font_px: f32) -> f32 {
+fn measure(in faces: Faces, in font: Font, in text: Slice[u8], font_px: f32) -> f32 {
     let k = font_px / nearest_f32(font.units_per_em);
     let mut shaped = shaped_new();
-    shape(in font, in text, inout shaped);
+    shape_text(in font, in faces, in text, inout shaped);
     let mut units: u64 = 0;
     let mut i: u64 = 0;
     while i < shaped.glyphs.len() {
@@ -400,6 +494,9 @@ pub fn build_code_card_scene(
     inout scene: Scene,
     inout error: ChunkSeq[u8]
 ) -> bool {
+    if !check_spans(in spans, display.len(), inout error) {
+        return false;
+    }
     if dpi_scale < MIN_DPI || dpi_scale > MAX_DPI {
         error.extend(in "shot limit exceeded: ".as_bytes());
         error.extend(in DPI_LIMIT_TEXT.as_bytes());
@@ -419,6 +516,12 @@ pub fn build_code_card_scene(
     if pins.lines.len() > MAX_CALLOUTS {
         error.extend(in "shot limit exceeded: ".as_bytes());
         error.extend(in LIMIT_CALLOUT_COUNT.as_bytes());
+        return false;
+    }
+    let mut faces = faces_new();
+    let used = used_faces(in display) | used_faces(in title) | used_faces(in pins.text.as_slice());
+    if !load_faces(used, font.units_per_em, inout faces) {
+        error.extend(in "cannot open bundled script font".as_bytes());
         return false;
     }
     let scale_units = nearest_f32(font.units_per_em);
@@ -451,7 +554,26 @@ pub fn build_code_card_scene(
         }
         let baseline = row_top + code_base;
         let mut shaped = shaped_new();
-        shape(in font, in text, inout shaped);
+        if faces.used == 0 || used_faces(in text) == 0 {
+            shape(in font, in text, inout shaped);
+        } else {
+            // Keep RTL text inside its syntax span. Code punctuation outside
+            // a string or comment must never move across the token boundary.
+            let mut at = line_start;
+            while at < line_end {
+                let span = span_index(in spans, at);
+                let end = at_u64(in spans.ends, span);
+                let stop = if end < line_end { end } else { line_end };
+                append_text(
+                    in font,
+                    in faces,
+                    in display[at..stop],
+                    wrapping_sub(at, line_start),
+                    inout shaped
+                );
+                at = stop;
+            }
+        }
         let k = FONT_PX / scale_units;
         // Pen x (px) at each glyph and at the end of the line.
         let mut pen = ChunkSeq::new[f32]();
@@ -551,7 +673,7 @@ pub fn build_code_card_scene(
             if at_u64(in pins.lines, q) == line && !below_at(in pins, q) {
                 let box_top = row_top + (line_h - PIN_H) / HALVES;
                 let ptext = pins.text[at_u64(in pins.text_at, q)..at_u64(in pins.text_end, q)];
-                let w = measure(in font, in ptext, PIN_PX) + NOTE_LABEL_EXTRA;
+                let w = measure(in faces, in font, in ptext, PIN_PX) + NOTE_LABEL_EXTRA;
                 rect(inout pin_prims, note_x, box_top, w, PIN_H, PIN_H / HALVES, p.canvas, OPAQUE);
                 circle(
                     inout pin_prims,
@@ -562,6 +684,7 @@ pub fn build_code_card_scene(
                 );
                 let mut ignored: f32 = 0.0;
                 text_run(
+                    in faces,
                     inout pin_prims,
                     in font,
                     in ptext,
@@ -602,7 +725,7 @@ pub fn build_code_card_scene(
                     label.extend(in NOTE_PREFIX.as_bytes());
                 }
                 label.extend(in pins.text[at_u64(in pins.text_at, r)..at_u64(in pins.text_end, r)]);
-                let w = measure(in font, in label.as_slice(), PIN_PX) + CARET_LABEL_EXTRA;
+                let w = measure(in faces, in font, in label.as_slice(), PIN_PX) + CARET_LABEL_EXTRA;
                 let mid = (token_x + token_end) / HALVES;
                 prim(
                     inout pin_prims,
@@ -629,6 +752,7 @@ pub fn build_code_card_scene(
                 );
                 let mut ignored: f32 = 0.0;
                 text_run(
+                    in faces,
                     inout pin_prims,
                     in font,
                     in label.as_slice(),
@@ -676,7 +800,7 @@ pub fn build_code_card_scene(
     let mut l: u64 = 0;
     while l < legend_labels.len() {
         let label = legend_label(in legend_labels, l);
-        let width = measure(in font, in label.as_bytes(), LEGEND_PX);
+        let width = measure(in faces, in font, in label.as_bytes(), LEGEND_PX);
         legend_widths.push(width);
         legend_w = legend_w + (width + LEGEND_WIDTH_EXTRA);
         l = wrapping_add(l, 1);
@@ -684,7 +808,7 @@ pub fn build_code_card_scene(
     let has_title = title.len() > 0;
     let mut title_w: f32 = 0.0;
     if has_title {
-        title_w = measure(in font, in title, TITLE_PX) + BOTH_SIDES * TITLE_SIDE;
+        title_w = measure(in faces, in font, in title, TITLE_PX) + BOTH_SIDES * TITLE_SIDE;
     }
     let card_w = ceil(max(
         max(max(content_w + BOTH_SIDES * PAD_X, MIN_CARD_W), title_w),
@@ -746,11 +870,21 @@ pub fn build_code_card_scene(
         n = wrapping_add(n, 1);
     }
     if has_title {
-        let tw = measure(in font, in title, TITLE_PX);
+        let tw = measure(in faces, in font, in title, TITLE_PX);
         let tx = card_x + (card_w - tw) / HALVES;
         let ty = card_y + baseline_offset(in font, TITLE_PX, HEADER);
         let mut ignored: f32 = 0.0;
-        text_run(inout scene, in font, in title, tx, ty, TITLE_PX, p.slate, inout ignored);
+        text_run(
+            in faces,
+            inout scene,
+            in font,
+            in title,
+            tx,
+            ty,
+            TITLE_PX,
+            p.slate,
+            inout ignored
+        );
     }
     rect(inout scene, card_x, card_y + HEADER - 1.0, card_w, 1.0, 0.0, fg, DIVIDER_ALPHA);
     append(inout scene, in code);
@@ -768,6 +902,7 @@ pub fn build_code_card_scene(
             circle(inout scene, x + PILL_DOT_X, top + PILL_H / HALVES, PILL_DOT_R, color);
             let mut ignored: f32 = 0.0;
             text_run(
+                in faces,
                 inout scene,
                 in font,
                 in label.as_bytes(),
@@ -789,6 +924,7 @@ pub fn build_code_card_scene(
     scene.card_w = card_w;
     scene.card_h = card_h;
     scene.card_radius = RADIUS;
+    scene.faces = faces;
     true
 }
 
@@ -851,7 +987,25 @@ fn glyph_index(in shaped: Shaped, rel: u64) -> u64 {
 }
 
 // Appends every primitive of `src` to `s`.
-fn append(inout s: Scene, in src: Scene) {
+fn append(
+    inout s.{
+        alphas,
+        classes,
+        glyph_at,
+        glyph_end,
+        glyph_ids,
+        kinds,
+        ligatures,
+        nums,
+        rgbs,
+        text_at,
+        text_end,
+        texts,
+        glyph_xs,
+        glyph_ys
+    }: Scene,
+    in src: Scene
+) {
     let mut i: u64 = 0;
     while i < src.kinds.len() {
         s.kinds.push(at_u64(in src.kinds, i));

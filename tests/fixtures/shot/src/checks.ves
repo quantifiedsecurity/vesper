@@ -1,0 +1,307 @@
+// Font and scene invariants that aren't directly observable in a PNG.
+use @vesper/chroma-kit::model::{TIER_LOSSLESS, no_fallback, tier0_highlight};
+use @vesper/shot-core::bidi::shape_text;
+use @vesper/shot-core::faces::{Faces, faces_new, load_faces, used_faces};
+use @vesper/shot-core::scripts::{ARABIC, HEBREW, DEVANAGARI, THAI, GLYPH_BITS, GLYPH_MASK};
+use @vesper/shot-core::ucd::numbers;
+use @vesper/shot-core::callouts::{NO_CLASS, at_u64, pins_empty, spans_of};
+use @vesper/shot-core::directives::{
+    CALLOUT_NOTE, CALLOUT_QUERY, THEME_DAWN, document_empty, parse_shot_source, same_text
+};
+use @vesper/shot-core::fixed::at_f32;
+use @vesper/shot-core::font::{Font, font_empty, open, shaped_new};
+use @vesper/shot-core::scene::{
+    PRIM_SLOTS, SLOT_FONT_SIZE, SLOT_TEXT_LENGTH, SLOT_X, Scene, build_code_card_scene, scene_empty
+};
+use @vesper/shot-core::shaper::{is_substituted, shape};
+
+// JetBrains Mono 2.304 glyph IDs, clusters and positions from rustybuzz 0.20.1.
+const SPACER: u64 = 1742;
+const HYPHEN_GREATER: u64 = 881;
+const EQUAL_GREATER: u64 = 1574;
+const COLON_COLON: u64 = 900;
+const ADVANCE: u64 = 600;
+const EPSILON: f32 = 0.01;
+
+fn ligature(in font: Font, in text: Str, id: u64) -> bool {
+    let mut s = shaped_new();
+    shape(in font, in text.as_bytes(), inout s);
+    s.glyphs.len() == 2
+        && at_u64(in s.glyphs, 0) == SPACER
+        && at_u64(in s.glyphs, 1) == id
+        && is_substituted(in font, in s, 0)
+        && is_substituted(in font, in s, 1)
+        && at_u64(in s.advances, 0) == ADVANCE
+        && at_u64(in s.advances, 1) == ADVANCE
+}
+
+fn check_marks(in font: Font) -> bool {
+    let mut composed = shaped_new();
+    shape(in font, in "é".as_bytes(), inout composed);
+    let mut mark = shaped_new();
+    shape(in font, in "x́".as_bytes(), inout mark);
+    let mut thin_space = shaped_new();
+    shape(in font, in "a b".as_bytes(), inout thin_space);
+    composed.glyphs.len() == 1
+        && at_u64(in composed.glyphs, 0) == 226
+        && mark.glyphs.len() == 2
+        && at_u64(in mark.glyphs, 1) == 1643
+        && at_u64(in mark.clusters, 1) == 0
+        && at_u64(in mark.advances, 1) == 0
+        && mark.xoffs.try_get(1) == Option::Some(10)
+        && at_u64(in thin_space.advances, 1) == 200
+        && at_u64(in thin_space.clusters, 2) == 4
+}
+
+fn check_header() -> bool {
+    let input = "\n@shot(title = 'a \\'b\\'', theme = \"dawn\", dpi = 2,)\nfn main() -> i64 {\n    let x = 1;\n    //  ^? i64\n    x //^! the result\n}\n\n";
+    let mut doc = document_empty();
+    let mut error = ChunkSeq::new[u8]();
+    parse_shot_source(in input.as_bytes(), inout doc, inout error)
+        && same_text(in doc.title.as_slice(), in "a 'b'")
+        && doc.theme == THEME_DAWN
+        && doc.dpi == 2
+        && same_text(in doc.display.as_slice(), in "fn main() -> i64 {\n    let x = 1;\n    x\n}")
+        && at_u64(in doc.source_lines, 0) == 3
+        && at_u64(in doc.source_lines, 2) == 6
+        && doc.callout_kinds.len() == 2
+        && at_u64(in doc.callout_kinds, 0) == CALLOUT_QUERY
+        && at_u64(in doc.callout_columns, 0) == 8
+        && at_u64(in doc.callout_kinds, 1) == CALLOUT_NOTE
+}
+
+fn slot(in scene: Scene, i: u64, field: u64) -> f32 {
+    at_f32(in scene.nums, wrapping_add(wrapping_mul(i, PRIM_SLOTS), field))
+}
+
+fn advances(in scene: Scene, in font: Font) -> bool {
+    let mut arrow = false;
+    let mut start: f32 = 0.0;
+    let mut commit: f32 = 0.0;
+    for i in 0..scene.kinds.len() {
+        if at_u64(in scene.classes, i) != NO_CLASS {
+            let a = at_u64(in scene.text_at, i);
+            let b = at_u64(in scene.text_end, i);
+            let text = scene.texts[a..b];
+            let mut s = shaped_new();
+            shape(in font, in text, inout s);
+            let mut units: u64 = 0;
+            for j in 0..s.glyphs.len() {
+                units = wrapping_add(units, at_u64(in s.advances, j));
+            }
+            let width = nearest_f32(units)
+                * slot(in scene, i, SLOT_FONT_SIZE)
+                / nearest_f32(font.units_per_em);
+            let at = at_u64(in scene.glyph_at, i);
+            if wrapping_add(at, s.glyphs.len()) != at_u64(in scene.glyph_end, i)
+                || abs(slot(in scene, i, SLOT_TEXT_LENGTH) - width) >= EPSILON
+            {
+                return false;
+            }
+            if same_text(in text, in "->") {
+                arrow = scene.ligatures.try_get(i) == Option::Some(true)
+                    && at_u64(in scene.glyph_ids, wrapping_add(at, 1)) == HYPHEN_GREATER;
+            } else if same_text(in text, in "fn") {
+                start = slot(in scene, i, SLOT_X);
+            } else if same_text(in text, in "commit") {
+                commit = slot(in scene, i, SLOT_X);
+            }
+        }
+    }
+    // The gap is the shaped width of "fn " at the code font size.
+    arrow && abs(commit - start - 25.2) < EPSILON
+}
+
+fn check_scene(in font: Font) -> Str {
+    let text = "fn commit() -> u64 { 0 }";
+    let mut doc = document_empty();
+    let mut error = ChunkSeq::new[u8]();
+    if !parse_shot_source(in text.as_bytes(), inout doc, inout error) {
+        return "parse signature";
+    }
+    let h = match tier0_highlight(in text, TIER_LOSSLESS, sink no_fallback()) {
+        Option::Some(h) => h,
+        Option::None => return "highlight signature",
+    };
+    let mut spans = spans_of(in h);
+    let pins = pins_empty();
+    let mut scene = scene_empty();
+    if !build_code_card_scene(
+        in doc.title.as_slice(),
+        in doc.display.as_slice(),
+        in doc.line_starts,
+        in spans,
+        in h.live,
+        in pins,
+        THEME_DAWN,
+        1,
+        in font,
+        inout scene,
+        inout error
+    )
+        || !advances(in scene, in font)
+    {
+        return "glyph runs, advances or ligatures";
+    }
+    spans.ends.try_set(wrapping_sub(spans.ends.len(), 1), wrapping_sub(doc.display.len(), 1));
+    let mut invalid = scene_empty();
+    if build_code_card_scene(
+        in doc.title.as_slice(),
+        in doc.display.as_slice(),
+        in doc.line_starts,
+        in spans,
+        in h.live,
+        in pins,
+        THEME_DAWN,
+        1,
+        in font,
+        inout invalid,
+        inout error
+    )
+        || error.len() == 0
+    {
+        return "incomplete spans accepted";
+    }
+    ""
+}
+
+// Noto Sans Regular shaped with HarfBuzz, kern disabled. Each tuple
+// gives the glyph, source byte cluster, absolute x and advance in font
+// units. RTL tuples are in logical order to exercise source mapping too.
+const STRIDE: u64 = 4;
+const X_FIELD: u64 = 2;
+const ADVANCE_FIELD: u64 = 3;
+
+fn positions(in font: Font, in faces: Faces, face: u64, in text: Str, in expected: Str) -> bool {
+    let mut s = shaped_new();
+    shape_text(in font, in faces, in text.as_bytes(), inout s);
+    let values = numbers(in expected);
+    if values.len() != wrapping_mul(STRIDE, s.glyphs.len()) {
+        return false;
+    }
+    let mut pen: i64 = 0;
+    for i in 0..s.glyphs.len() {
+        let start = wrapping_mul(i, STRIDE);
+        let id = at_u64(in s.glyphs, i);
+        let x = wrapping_add(pen, s.xoffs.try_get(i).unwrap_or(0));
+        let adv = at_u64(in s.advances, i);
+        if wrapping_shr_u64(id, GLYPH_BITS) != face
+            || (id & GLYPH_MASK) != at_u64(in values, start)
+            || at_u64(in s.clusters, i) != at_u64(in values, wrapping_add(start, 1))
+            || x != wrapping_i64(at_u64(in values, wrapping_add(start, X_FIELD)))
+            || adv != at_u64(in values, wrapping_add(start, ADVANCE_FIELD))
+        {
+            return false;
+        }
+        pen = wrapping_add(pen, wrapping_i64(adv));
+    }
+    true
+}
+
+pub fn check_scripts(in font: Font) -> Str {
+    let mut faces = faces_new();
+    if !load_faces(used_faces(in "مאकส".as_bytes()), font.units_per_em, inout faces) {
+        return "fallback fonts";
+    }
+    if !positions(
+        in font,
+        in faces,
+        ARABIC,
+        in "السلام",
+        in "46 0 2193 238  667 2 1933 260  1079 4 1083 850  705 6 484 599  769 10 0 484"
+    ) {
+        return "Arabic joins and lam-alef";
+    }
+    let mut marks = shaped_new();
+    shape_text(in font, in faces, in "مَرْحَبًا".as_bytes(), inout marks);
+    if marks.yoffs.try_get(1) != Option::Some(-100)
+        || marks.yoffs.try_get(7) != Option::Some(-174)
+    {
+        return "Arabic diacritics";
+    }
+    if !positions(
+        in font,
+        in faces,
+        HEBREW,
+        in "שָׁלוֹם",
+        in "96 0 1507 730  100 0 2046 0  79 0 1734 0  55 6 985 522  124 8 684 301  46 8 776 0  23 12 0 684"
+    ) {
+        return "Hebrew marks";
+    }
+    if !positions(
+        in font,
+        in faces,
+        DEVANAGARI,
+        in "नमस्ते",
+        in "44 0 0 555  50 3 555 598  215 6 1153 389  40 12 1542 570  75 12 2112 0"
+    )
+        || !positions(in font, in faces, DEVANAGARI, in "क्ष", in "179 0 0 712")
+        || !positions(
+            in font,
+            in faces,
+            DEVANAGARI,
+            in "किरण",
+            in "607 0 0 259  25 0 259 762  52 6 1021 409  39 9 1430 723"
+        )
+        || !positions(
+            in font,
+            in faces,
+            DEVANAGARI,
+            in "धर्म",
+            in "43 0 0 615  50 3 615 598  181 3 1213 0"
+        )
+    {
+        return "Devanagari conjuncts, pre-base vowel and reph";
+    }
+    if !positions(
+        in font,
+        in faces,
+        THAI,
+        in "สวัสดี",
+        in "110 0 0 572  134 3 572 492  45 3 1074 0  110 9 1064 572  12 12 1636 616  94 12 2252 0"
+    )
+        || !positions(
+            in font,
+            in faces,
+            THAI,
+            in "น้ำ",
+            in "71 0 0 613  59 0 613 0  49 0 584 0  86 0 613 406"
+        )
+    {
+        return "Thai above-base vowels and sara am";
+    }
+    let mut mixed = shaped_new();
+    shape_text(in font, in faces, in "אב (12) ג".as_bytes(), inout mixed);
+    if at_u64(in mixed.glyphs, 3) != 836
+        || at_u64(in mixed.glyphs, 6) != 835
+        || mixed.xoffs.try_get(0) != Option::Some(4546)
+        || mixed.xoffs.try_get(4) != mixed.xoffs.try_get(5)
+        || mixed.xoffs.try_get(8) != Option::Some(-4804)
+    {
+        return "RTL mirrored punctuation and LTR numerals";
+    }
+    ""
+}
+
+pub fn check_library(in font: Font) -> Str {
+    let mut bad = font_empty();
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in "not a font".as_bytes());
+    if open(bytes, inout bad).len() == 0 {
+        return "invalid font accepted";
+    }
+    if !same_text(in font.family.as_slice(), in "JetBrains Mono")
+        || !ligature(in font, in "->", HYPHEN_GREATER)
+        || !ligature(in font, in "=>", EQUAL_GREATER)
+        || !ligature(in font, in "::", COLON_COLON)
+    {
+        return "bundled font or ligatures";
+    }
+    if !check_marks(in font) {
+        return "normalization, mark positioning or space fallback";
+    }
+    if !check_header() {
+        return "header and callout coordinates";
+    }
+    check_scene(in font)
+}

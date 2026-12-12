@@ -1,9 +1,9 @@
-// Callouts resolved against the highlighted spans (`resolve_callouts` of
-// crates/vesper-highlight/src/shot/scene.rs).
+// Callouts resolved against the highlighted spans.
 use self::directives::{CALLOUT_QUERY, ShotDocument};
 use self::limits::LIMIT_CALLOUT_TEXT;
 use self::text::{NO_OFFSET, byte_at, count_chars, trim_start};
-use @vesper/chroma-kit::model::CLASS_WHITESPACE;
+use @vesper/chroma-kit::model::{CLASS_WHITESPACE, Highlight};
+use @vesper/highlight::verify_lossless_spans;
 
 // A pin's token class when its callout has no caret.
 pub const NO_CLASS: u64 = 18446744073709551615;
@@ -19,6 +19,40 @@ pub struct Spans {
     pub starts: ChunkSeq[u64],
     pub ends: ChunkSeq[u64],
     pub classes: ChunkSeq[u64]
+}
+
+pub fn spans_of(in h: Highlight) -> Spans {
+    let mut spans = Spans {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        classes: ChunkSeq::new[u64]()
+    };
+    spans.starts.extend(in h.starts.as_slice());
+    spans.ends.extend(in h.ends.as_slice());
+    spans.classes.extend(in h.classes.as_slice());
+    spans
+}
+
+// Both callout lookup and glyph grouping search the ends by byte offset.
+// Reject gaps and mismatched columns before either indexes the source.
+const ERROR_OFFSETS: u64 = 2;
+pub fn check_spans(in spans: Spans, length: u64, inout error: ChunkSeq[u8]) -> bool {
+    let mut offsets = ChunkSeq::with_capacity[u64](ERROR_OFFSETS);
+    offsets.push(0);
+    offsets.push(0);
+    if spans.classes.len() != spans.starts.len()
+        || verify_lossless_spans(
+            length,
+            in spans.starts.as_slice(),
+            in spans.ends.as_slice(),
+            inout offsets[0..ERROR_OFFSETS]
+        )
+            != 0
+    {
+        error.extend(in "chroma: spans do not cover the displayed source".as_bytes());
+        return false;
+    }
+    true
 }
 
 // What the compiler said about each `//^?` query span it was asked about,
@@ -194,6 +228,9 @@ pub fn resolve_callouts(
     inout error: ChunkSeq[u8]
 ) -> bool {
     let display = doc.display.as_slice();
+    if !check_spans(in spans, display.len(), inout error) {
+        return false;
+    }
     let mut c: u64 = 0;
     while c < doc.callout_kinds.len() {
         let display_line = at_u64(in doc.callout_display_lines, c);

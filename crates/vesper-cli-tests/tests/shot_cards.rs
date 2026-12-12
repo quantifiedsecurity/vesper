@@ -4,291 +4,142 @@
 //! rejections and content-addressed cache hits.
 //!
 //! Set `VESPER_BLESS_SHOT=1` to rewrite the goldens after an intended change
-//! (and bump `SHOT_CACHE_SCHEMA`).
+//! (and bump `KEY_CONTEXT` in the shot tool).
 
 mod support;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use vesper_highlight::HighlightSpan;
-use vesper_highlight::shot::{
-    self, RasterOptions, SceneOptions, ShotDocument, ShotError, ShotFont, ShotLimits, ShotTheme,
-    SvgOptions,
-};
 
-const FONT: &[u8] =
-    include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf");
-const CARDS: [&str; 3] = ["wal_txn", "transaction", "counter"];
-
-fn root() -> PathBuf {
-    support::repo_root()
-}
+const MULTILINGUAL: &str = "multilingual";
+const CARDS: [&str; 4] = ["wal_txn", "transaction", "counter", MULTILINGUAL];
+const THEMES: [&str; 2] = ["vesper-dusk", "vesper-dawn"];
+const SCALES: [u32; 2] = [1, 4];
+const SVG: u32 = 0;
 
 fn fixture(name: &str) -> PathBuf {
-    root().join("tests/fixtures/shot").join(name)
+    support::repo_root().join("tests/fixtures/shot").join(name)
 }
 
-fn spans(display: &str) -> Vec<HighlightSpan> {
-    vesper_highlight::highlight_tier0(display).unwrap()
+fn success(output: std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
-fn load(name: &str) -> (ShotDocument, Vec<HighlightSpan>) {
-    let src = std::fs::read_to_string(fixture(&format!("{name}.vsp"))).unwrap();
-    let doc = shot::parse_shot_source(&src, ShotLimits::default()).unwrap();
-    let spans = spans(&doc.display);
-    (doc, spans)
+// The original library fixtures use Tier 0 and fixed query strings. Build
+// that client of @vesper/shot-core with the same compiler as the CLI.
+fn build_renderer(dir: &Path) -> PathBuf {
+    let exe = dir.join(format!("shot-goldens{}", std::env::consts::EXE_SUFFIX));
+    success(
+        support::vesper()
+            .arg("build")
+            .arg(fixture(""))
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap(),
+    );
+    exe
 }
 
-fn scene(name: &str, theme: ShotTheme, font: &ShotFont<'_>) -> shot::CodeCardScene {
-    let (doc, spans) = load(name);
-    // The library test has no checker; queries use the authors' fallback text
-    // or, for a bare `//^?`, a fixed stand-in (the CLI test covers the checker).
-    let pins = shot::resolve_callouts(&doc, &spans, |token, _, _| {
-        Some(format!("{token} : (query)"))
-    })
-    .unwrap();
-    let title = doc.config.title.clone().unwrap_or_default();
-    shot::build_code_card_scene(
-        &title,
-        &doc.display,
-        &spans,
-        &pins,
-        &theme.palette(),
-        font,
-        SceneOptions::default(),
-    )
-    .unwrap()
+fn rendered(exe: &Path, name: &str, theme: &str, scale: u32) -> Vec<u8> {
+    let path = exe.with_file_name("card");
+    let render = || {
+        success(
+            support::command(exe)
+                .arg(fixture(&format!("{name}.vsp")))
+                .arg(theme)
+                .arg(scale.to_string())
+                .arg(&path)
+                .output()
+                .unwrap(),
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        bytes
+    };
+    let bytes = render();
+    assert!(
+        bytes == render(),
+        "{name} {theme} scale {scale} changed on re-render"
+    );
+    bytes
 }
 
-fn bless() -> bool {
-    std::env::var_os("VESPER_BLESS_SHOT").is_some()
+fn compare_golden(path: &Path, actual: &[u8]) {
+    if std::env::var_os("VESPER_BLESS_SHOT").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, actual).unwrap();
+    } else {
+        let expected = std::fs::read(path).unwrap();
+        assert_eq!(
+            std::str::from_utf8(actual).unwrap(),
+            std::str::from_utf8(&expected).unwrap(),
+            "{}",
+            path.display()
+        );
+    }
 }
 
 #[test]
 fn golden_svg_bytes_and_png_pixel_hashes() {
-    let font = ShotFont::parse(FONT).unwrap();
+    let dir = temp_dir("golden");
+    let exe = build_renderer(&dir);
+    // Without arguments the client checks glyph IDs and positions, advances,
+    // callout coordinates, malformed fonts and incomplete span coverage.
+    success(support::command(&exe).output().unwrap());
     let mut hashes = String::new();
+    let mut cases = 0;
     for name in CARDS {
-        for theme in [ShotTheme::Dusk, ShotTheme::Dawn] {
-            let scene = scene(name, theme, &font);
-            assert_eq!(
-                scene,
-                self::scene(name, theme, &font),
-                "scene is deterministic"
-            );
-            let svg = shot::render_svg(&scene, &font, SvgOptions::default());
-            assert_eq!(svg, shot::render_svg(&scene, &font, SvgOptions::default()));
-            let golden = fixture(&format!("golden/{name}-{}.svg", theme.id()));
-            if bless() {
-                std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
-                std::fs::write(&golden, &svg).unwrap();
-            } else {
-                let expected = std::fs::read_to_string(&golden).unwrap();
+        for theme in THEMES {
+            let svg = rendered(&exe, name, theme, SVG);
+            compare_golden(&fixture(&format!("golden/{name}-{theme}.svg")), &svg);
+            let svg = std::str::from_utf8(&svg).unwrap();
+            if name == MULTILINGUAL {
                 assert!(
-                    svg == expected,
-                    "{name} {} SVG differs from {}",
-                    theme.id(),
-                    golden.display()
+                    svg.contains("direction=\"rtl\" unicode-bidi=\"isolate\" text-anchor=\"end\"")
                 );
+                assert!(svg.contains("السلام عليكم (12)"));
+                assert!(svg.contains("שָׁלוֹם 123"));
+                assert!(svg.contains("नमस्ते क्ष"));
+                assert!(svg.contains("สวัสดี"));
             }
-            for dpi in [1, 4] {
-                let options = RasterOptions {
-                    dpi_scale: Some(dpi),
-                    ..RasterOptions::default()
-                };
-                let (w, h, rgba) = shot::render_rgba(&scene, &font, options).unwrap();
-                assert_eq!((w, h), (scene.width_px * dpi, scene.height_px * dpi));
-                let again = shot::render_rgba(&scene, &font, options).unwrap();
-                assert!(again.2 == rgba, "re-rendering is bit-identical");
-                let png = shot::render_png(&scene, &font, options).unwrap();
-                assert_eq!(png, shot::render_png(&scene, &font, options).unwrap());
-                assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-                hashes.push_str(&format!(
-                    "{name} {} {dpi}x {w}x{h} {}\n",
-                    theme.id(),
-                    blake3::hash(&rgba).to_hex()
-                ));
+            if name == "wal_txn" {
+                assert!(svg.contains("data-ligature=\"1\">-&gt;</text>"));
+                assert!(svg.contains(">tx : (query)</text>"));
+                assert!(svg.contains("Discharges linear tx across uncancellable Storage + Fail"));
+                assert!(svg.contains("wal_txn.vsp — Disjoint Projections &amp; Linear Exhaustion"));
+                assert!(svg.contains("<path "), "callout pointer");
+                assert!(svg.matches("<circle ").count() >= 3, "window chrome");
+            }
+            cases += 1;
+            for dpi in SCALES {
+                // Independently decode the actual PNG. Compression can
+                // change, but the sample layout and every pixel are pinned.
+                let png = rendered(&exe, name, theme, dpi);
+                let mut reader = png::Decoder::new(png.as_slice()).read_info().unwrap();
+                let mut rgba = vec![0; reader.output_buffer_size()];
+                let frame = reader.next_frame(&mut rgba).unwrap();
+                assert_eq!(frame.color_type, png::ColorType::Rgba);
+                assert_eq!(frame.bit_depth, png::BitDepth::Eight);
+                let (w, h) = (frame.width, frame.height);
+                assert_eq!((w % dpi, h % dpi), (0, 0));
+                let dimensions = format!("width=\"{}\" height=\"{}\"", w / dpi, h / dpi);
+                assert!(svg.lines().next().unwrap().contains(&dimensions));
+                let digest = blake3::hash(&rgba[..frame.buffer_size()]);
+                hashes.push_str(&format!("{name} {theme} {dpi}x {w}x{h} {digest}\n"));
+                cases += 1;
             }
         }
     }
-    let golden = fixture("golden/pixels.txt");
-    if bless() {
-        std::fs::write(&golden, &hashes).unwrap();
-    } else {
-        assert_eq!(
-            hashes,
-            std::fs::read_to_string(&golden).unwrap(),
-            "PNG pixel hashes"
-        );
-    }
-}
-
-#[test]
-fn ligatures_use_the_fonts_ligature_glyphs() {
-    let font = ShotFont::parse(FONT).unwrap();
-    assert_eq!(font.family(), "JetBrains Mono");
-    for (text, liga) in [
-        ("->", "hyphen_greater.liga"),
-        ("=>", "equal_greater.liga"),
-        ("::", "colon_colon.liga"),
-    ] {
-        let glyphs = font.shape(text);
-        let names: Vec<_> = glyphs
-            .iter()
-            .map(|g| font.glyph_name(g.glyph_id).unwrap())
-            .collect();
-        assert!(names.contains(&liga), "{text}: {names:?}");
-        // Neither glyph is the character's nominal glyph.
-        for (g, c) in glyphs.iter().zip(text.chars()) {
-            assert_ne!(font.nominal_glyph(c), Some(g.glyph_id));
-        }
-    }
-    // In a card, the `->` of a signature is one run holding the ligature glyph.
-    let scene = scene("transaction", ShotTheme::Dusk, &font);
-    let arrow = scene
-        .code_runs()
-        .find(|r| r.text == "->")
-        .expect("an -> run");
-    assert!(arrow.ligature);
-    let liga = font.shape("->")[1].glyph_id;
-    assert!(arrow.glyphs.iter().any(|g| g.glyph_id == liga));
-    let svg = shot::render_svg(&scene, &font, SvgOptions::default());
-    assert!(svg.contains("data-ligature=\"1\">-&gt;</text>"));
-    let scene = self::scene("counter", ShotTheme::Dusk, &font);
-    for text in ["::", "=>"] {
-        assert!(
-            scene.code_runs().any(|r| r.text == text && r.ligature),
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn advances_come_from_the_font() {
-    let font = ShotFont::parse(FONT).unwrap();
-    let scene = scene("transaction", ShotTheme::Dusk, &font);
-    let upem = f32::from(font.units_per_em());
-    for run in scene.code_runs() {
-        let shaped = font.shape(&run.text);
-        let units: i32 = shaped.iter().map(|g| g.x_advance).sum();
-        let expected = units as f32 * run.font_px / upem;
-        assert!((run.width_px - expected).abs() < 0.01, "{:?}", run.text);
-        assert_eq!(run.glyphs.len(), shaped.len());
-    }
-    // A run starts where the previous text on its line ends.
-    let commit = scene.code_runs().find(|r| r.text == "commit").unwrap();
-    let fn_kw = scene
-        .code_runs()
-        .find(|r| r.text == "fn" && (r.y_px - commit.y_px).abs() < 0.01)
-        .unwrap();
-    let gap = font.measure("fn ", 14.0);
-    assert!((commit.x_px - fn_kw.x_px - gap).abs() < 0.01);
-}
-
-#[test]
-fn callout_pins_and_window_chrome_are_drawn() {
-    let font = ShotFont::parse(FONT).unwrap();
-    let scene = scene("wal_txn", ShotTheme::Dusk, &font);
-    let texts: Vec<_> = scene.runs().map(|r| r.text.as_str()).collect();
-    // This test's resolver answers every query; the CLI prefers the checker
-    // and falls back to the author's text.
-    assert!(texts.contains(&"tx : (query)"));
-    assert!(texts.contains(&"Discharges linear tx across uncancellable Storage + Fail"));
-    assert!(texts.contains(&"wal_txn.vsp — Disjoint Projections & Linear Exhaustion"));
-    // The displayed code has no directive or callout comment left in it.
-    assert!(
-        !texts
-            .iter()
-            .any(|t| t.contains("@shot") || t.contains("//^") || t.contains("^?"))
-    );
-    let circles = scene
-        .primitives
-        .iter()
-        .filter(|p| matches!(p, shot::Primitive::Circle { .. }))
-        .count();
-    assert!(circles >= 3, "window chrome dots");
-    assert!(
-        scene
-            .primitives
-            .iter()
-            .any(|p| matches!(p, shot::Primitive::ShadowLayer { .. })),
-        "elevation shadow"
-    );
-}
-
-#[test]
-fn bad_inputs_are_typed_errors() {
-    let font = ShotFont::parse(FONT).unwrap();
-    assert!(matches!(
-        ShotFont::parse(b"not a font"),
-        Err(ShotError::Font(_))
-    ));
-    let (doc, spans) = load("transaction");
-    let mut broken = spans.clone();
-    broken.pop();
-    assert!(matches!(
-        shot::build_code_card_scene(
-            "t",
-            &doc.display,
-            &broken,
-            &[],
-            &ShotTheme::Dusk.palette(),
-            &font,
-            SceneOptions::default()
-        ),
-        Err(ShotError::Chroma(_))
-    ));
-    let options = SceneOptions {
-        dpi_scale: 5,
-        ..SceneOptions::default()
-    };
-    assert_eq!(
-        shot::build_code_card_scene(
-            "t",
-            &doc.display,
-            &spans,
-            &[],
-            &ShotTheme::Dusk.palette(),
-            &font,
-            options
-        ),
-        Err(ShotError::Limit("dpi scale must be 1-4"))
-    );
-    let wide = "x".repeat(300);
-    let doc = shot::parse_shot_source(&wide, ShotLimits::default()).unwrap();
-    let spans = self::spans(&doc.display);
-    let limits = ShotLimits {
-        max_card_edge_px: 1000,
-        ..ShotLimits::default()
-    };
-    let options = SceneOptions {
-        limits,
-        ..SceneOptions::default()
-    };
-    assert_eq!(
-        shot::build_code_card_scene(
-            "t",
-            &doc.display,
-            &spans,
-            &[],
-            &ShotTheme::Dusk.palette(),
-            &font,
-            options
-        ),
-        Err(ShotError::Limit("card size"))
-    );
-    // A query with neither a checker answer nor fallback text is refused.
-    let doc = shot::parse_shot_source("let x = 1;\n//  ^?", ShotLimits::default()).unwrap();
-    let spans = self::spans(&doc.display);
-    assert!(matches!(
-        shot::resolve_callouts(&doc, &spans, |_, _, _| None),
-        Err(ShotError::Callout { line: 2, .. })
-    ));
-    let doc = shot::parse_shot_source("let  x = 1;\n//  ^?", ShotLimits::default()).unwrap();
-    assert!(matches!(
-        shot::resolve_callouts(&doc, &self::spans(&doc.display), |_, _, _| Some("t".into())),
-        Err(ShotError::Callout { .. })
-    ));
+    compare_golden(&fixture("golden/pixels.txt"), hashes.as_bytes());
+    std::fs::remove_dir_all(dir).unwrap();
+    eprintln!("flip-gate differential differences=0 cases={cases}");
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -321,6 +172,89 @@ fn shot_json(input: &Path, output: &Path, extra: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn directives_only_apply_in_code() {
+    let dir = temp_dir("directives");
+    let source = dir.join("card.vsp");
+    let output = dir.join("card.svg");
+    for code in [
+        "let s = \"//^! no\"; // plain\n",
+        "fn main() { /* //^! ordinary comment */ }",
+        "fn main() {\n    /* nested /* x */\n    //^! still inside */\n}",
+        "let s = \"a\n//^! in a string\";",
+        "/*\n@shot(dpi = 9)\n*/\nx",
+    ] {
+        std::fs::write(&source, code).unwrap();
+        let report = shot_json(&source, &output, &["--no-cache"]);
+        assert_eq!(report["callouts"], 0, "{code}");
+    }
+    std::fs::write(&source, "/* a */ x //^! note").unwrap();
+    assert_eq!(shot_json(&source, &output, &["--no-cache"])["callouts"], 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_pins_and_oversize_cards_produce_no_output() {
+    let dir = temp_dir("invalid");
+    let source = dir.join("card.vsp");
+    let output = dir.join("card.png");
+    for (text, reason) in [
+        (
+            "let  x = 1;\n//  ^?".to_owned(),
+            "caret points at whitespace",
+        ),
+        (
+            "let x = 1;\n//  ^?".to_owned(),
+            "query has no fallback text",
+        ),
+        ("x\n".repeat(200), "card size"),
+    ] {
+        std::fs::write(&source, text).unwrap();
+        let out = vesper(&[
+            source.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "--no-cache".as_ref(),
+        ]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(reason),
+            "{reason}: {error}"
+        );
+        assert!(!output.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Measure the renderer in its own process. The test allocator only sees
+// the parent process and cannot measure the Vesper tool's heap.
+#[test]
+#[ignore = "manual rendering measurements"]
+fn render_time_per_card() {
+    let dir = temp_dir("measure");
+    for (file, dpi) in [
+        ("card.svg", "1"),
+        ("card.png", "1"),
+        ("card.png", "2"),
+        ("card.png", "4"),
+    ] {
+        let path = dir.join(file);
+        let report = shot_json(
+            &fixture("wal_txn.vsp"),
+            &path,
+            &["--no-cache", "--dpi", dpi],
+        );
+        eprintln!(
+            "{file} {}x{} pixels, {} µs, {} bytes",
+            report["width"],
+            report["height"],
+            report["render_us"],
+            path.metadata().unwrap().len()
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -379,6 +313,41 @@ fn checker_answers_bare_queries() {
     // Tier 1 marks the live linear binding with the wavy obligation underline.
     assert!(svg.contains("class=\"vc-lin-live\""), "{svg}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn multilingual_cards_embed_only_the_faces_they_use() {
+    let dir = temp_dir("fonts");
+    let src = fixture("multilingual.vsp");
+    let output = dir.join("mixed.svg");
+    let plain = shot_json(&src, &output, &["--no-cache"]);
+    assert!(
+        !std::fs::read_to_string(&output)
+            .unwrap()
+            .contains("@font-face")
+    );
+    let embedded = shot_json(&src, &output, &["--embed-font", "--no-cache"]);
+    assert_ne!(plain["key"], embedded["key"]);
+    let svg = std::fs::read_to_string(&output).unwrap();
+    let faces = [
+        "JetBrains Mono",
+        "Noto Sans Arabic",
+        "Noto Sans Hebrew",
+        "Noto Sans Devanagari",
+        "Noto Sans Thai",
+    ];
+    assert_eq!(svg.matches("data:font/ttf;base64,").count(), faces.len());
+    for face in faces {
+        assert!(svg.contains(&format!("@font-face{{font-family:'{face}'")));
+    }
+    let single = dir.join("single.vsp");
+    std::fs::write(&single, "fn main() {} //^! שלום\n").unwrap();
+    shot_json(&single, &output, &["--embed-font", "--no-cache"]);
+    let svg = std::fs::read_to_string(output).unwrap();
+    assert!(svg.contains("Noto Sans Hebrew"));
+    assert!(!svg.contains("Noto Sans Arabic"));
+    assert_eq!(svg.matches("@font-face").count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
