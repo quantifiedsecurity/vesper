@@ -22,15 +22,8 @@
 //!   the kernel records written pages and `GetWriteWatch` with
 //!   `WRITE_WATCH_FLAG_RESET` reads and clears them. No handler runs.
 //!
-//! Not used: Linux `userfaultfd` write-protect (needs `CAP_SYS_PTRACE` or
-//! `vm.unprivileged_userfaultfd=1`, which CI runners usually lack, and a
-//! fault-servicing thread or a 6.7+ kernel for asynchronous mode), the
-//! soft-dirty bit (process-wide, absent on some kernels) and Mach
-//! `vm_copy` snapshots (the region is checkpointed by copying only the dirty
-//! pages instead).
-//!
-//! Limits: at most [`MAX_REGIONS`] regions are tracked at once per process
-//! on Unix; memory must be written by the process itself (a `read(2)` into
+//! The Unix handler walks a growable, reusable registry of stable slots.
+//! On the signal path memory must be written by the process itself (a `read(2)` into
 //! an armed page fails with `EFAULT` on Unix instead of faulting, since the
 //! kernel does not raise signals for its own accesses; on Windows the write
 //! watch records such writes); the Unix handler runs on the faulting
@@ -39,13 +32,17 @@
 //! page) is benign: the bit is set again and the page stays writable.
 use std::io;
 
-/// Most tracked regions alive at once on Unix (slots of the fault handler's
-/// lock-free table).
-pub const MAX_REGIONS: usize = 64;
+mod snapshot;
+pub use snapshot::PageSnapshot;
+#[cfg(target_os = "linux")]
+mod async_wp;
 
 /// How a region's writes are recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mechanism {
+    /// Asynchronous userfaultfd write protection, explicitly requested.
+    #[cfg(target_os = "linux")]
+    AsyncWriteProtect,
     /// `mprotect(PROT_READ)` plus a `SIGSEGV`/`SIGBUS` handler (Linux,
     /// macOS).
     MprotectFaults,
@@ -62,6 +59,8 @@ impl Mechanism {
     };
     pub fn name(self) -> &'static str {
         match self {
+            #[cfg(target_os = "linux")]
+            Mechanism::AsyncWriteProtect => "userfaultfd-wp-async",
             Mechanism::MprotectFaults => "mprotect-faults",
             Mechanism::WindowsWriteWatch => "windows-write-watch",
         }
@@ -91,7 +90,9 @@ pub struct TrackedRegion {
     armed: bool,
     stats: TrackingStats,
     #[cfg(unix)]
-    slot: usize,
+    slot: &'static sys::Slot,
+    #[cfg(target_os = "linux")]
+    async_wp: Option<async_wp::Watch>,
 }
 
 impl std::fmt::Debug for TrackedRegion {
@@ -101,7 +102,7 @@ impl std::fmt::Debug for TrackedRegion {
             .field("len", &self.len)
             .field("page", &self.page)
             .field("armed", &self.armed)
-            .field("mechanism", &Mechanism::HOST)
+            .field("mechanism", &self.mechanism())
             .finish()
     }
 }
@@ -123,8 +124,21 @@ impl TrackedRegion {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "region too large"))?;
         sys::create(len, page)
     }
+    /// Require Linux asynchronous WP. Older or restricted kernels report
+    /// the setup error so a caller can choose the portable backend.
+    #[cfg(target_os = "linux")]
+    pub fn new_async_wp(len: usize) -> io::Result<Self> {
+        let mut region = Self::new(len)?;
+        region.async_wp = Some(async_wp::Watch::new(&region)?);
+        Ok(region)
+    }
+
     /// The tracking mechanism in use.
     pub fn mechanism(&self) -> Mechanism {
+        #[cfg(target_os = "linux")]
+        if self.async_wp.is_some() {
+            return Mechanism::AsyncWriteProtect;
+        }
         Mechanism::HOST
     }
     pub fn len(&self) -> usize {
@@ -222,13 +236,15 @@ impl TrackedRegion {
 
 impl Drop for TrackedRegion {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        drop(self.async_wp.take());
         sys::destroy(self);
     }
 }
 
 #[cfg(unix)]
 mod sys {
-    use super::{MAX_REGIONS, TrackedRegion};
+    use super::TrackedRegion;
     use std::io;
     use std::sync::Once;
     use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -249,7 +265,7 @@ mod sys {
 
     /// One handler-visible region. `start == 0` is a free slot. A slot is
     /// claimed by CAS on `state` (`SLOT_FREE`, `SLOT_CLAIMED`, `SLOT_LIVE`).
-    struct Slot {
+    pub(super) struct Slot {
         state: AtomicUsize,
         start: AtomicUsize,
         len: AtomicUsize,
@@ -273,7 +289,36 @@ mod sys {
         faults: AtomicU64::new(0),
         readers: AtomicUsize::new(0),
     };
-    static SLOTS: [Slot; MAX_REGIONS] = [FREE; MAX_REGIONS];
+    // Published blocks are permanent. Fault handlers only load already
+    // published pointers. Regions release their slot and bitmap at drop.
+    const SLOTS_PER_BLOCK: usize = 64;
+    struct Block {
+        slots: [Slot; SLOTS_PER_BLOCK],
+        next: std::sync::OnceLock<Box<Block>>,
+    }
+    impl Block {
+        const fn new() -> Self {
+            Self {
+                slots: [FREE; SLOTS_PER_BLOCK],
+                next: std::sync::OnceLock::new(),
+            }
+        }
+    }
+    static SLOTS: Block = Block::new();
+
+    fn claim_slot() -> &'static Slot {
+        let mut block = &SLOTS;
+        loop {
+            if let Some(slot) = block.slots.iter().find(|s| {
+                s.state
+                    .compare_exchange(SLOT_FREE, SLOT_CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            }) {
+                return slot;
+            }
+            block = block.next.get_or_init(|| Box::new(Block::new()));
+        }
+    }
 
     /// Previous dispositions of SIGSEGV and SIGBUS, saved once.
     static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; SIGNALS.len()] =
@@ -370,7 +415,9 @@ mod sys {
     /// Record and unprotect the tracked page containing `address`; false if
     /// no live region contains it or the page cannot be unprotected.
     fn service(address: usize) -> bool {
-        for slot in &SLOTS {
+        // OnceLock::get never initializes, allocates or waits.
+        let blocks = std::iter::successors(Some(&SLOTS), |b| b.next.get().map(Box::as_ref));
+        for slot in blocks.flat_map(|b| &b.slots) {
             slot.readers.fetch_add(1, Ordering::SeqCst);
             let mut done = None;
             if slot.state.load(Ordering::SeqCst) == SLOT_LIVE {
@@ -485,18 +532,7 @@ mod sys {
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let Some(slot) = SLOTS.iter().position(|s| {
-            s.state
-                .compare_exchange(SLOT_FREE, SLOT_CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        }) else {
-            // SAFETY: unmapping the mapping created above.
-            unsafe { libc::munmap(base, len) };
-            return Err(io::Error::other(format!(
-                "more than {MAX_REGIONS} tracked regions"
-            )));
-        };
-        let s = &SLOTS[slot];
+        let s = claim_slot();
         s.start.store(base as usize, Ordering::Relaxed);
         s.len.store(len, Ordering::Relaxed);
         s.page.store(page, Ordering::Relaxed);
@@ -510,13 +546,15 @@ mod sys {
             page,
             armed: false,
             stats: Default::default(),
-            slot,
+            slot: s,
+            #[cfg(target_os = "linux")]
+            async_wp: None,
         })
     }
 
     fn bits(region: &TrackedRegion) -> &'static [AtomicU64] {
         let words = region.pages().div_ceil(PAGES_PER_WORD);
-        let ptr = SLOTS[region.slot].bits.load(Ordering::Relaxed);
+        let ptr = region.slot.bits.load(Ordering::Relaxed);
         // SAFETY: allocated in `create` with `words` entries, freed only in
         // `destroy` after the slot is released.
         unsafe { std::slice::from_raw_parts(ptr, words) }
@@ -531,6 +569,10 @@ mod sys {
     }
 
     pub(super) fn arm(region: &mut TrackedRegion) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &region.async_wp {
+            return watch.protect(true);
+        }
         // Clear, then protect: the epoch begins once every page is
         // read-only, so nothing written after `arm` returns is missed.
         for w in bits(region) {
@@ -540,6 +582,14 @@ mod sys {
     }
 
     pub(super) fn collect(region: &mut TrackedRegion, rearm: bool) -> io::Result<Vec<usize>> {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &region.async_wp {
+            return if region.armed {
+                watch.collect(rearm)
+            } else {
+                Ok(vec![])
+            };
+        }
         let mut dirty = vec![];
         for (i, w) in bits(region).iter().enumerate() {
             let mut word = w.swap(0, Ordering::AcqRel);
@@ -565,7 +615,7 @@ mod sys {
     }
 
     pub(super) fn destroy(region: &mut TrackedRegion) {
-        let s = &SLOTS[region.slot];
+        let s = region.slot;
         // Unpublish, then wait for handlers already reading the slot: after
         // that none can see this region's fields, so unmapping, freeing the
         // bitmap and reusing the slot are safe.
@@ -590,7 +640,7 @@ mod sys {
 
     /// Faults the handler serviced for `region` (for tests and probes).
     pub(super) fn faults(region: &TrackedRegion) -> u64 {
-        SLOTS[region.slot].faults.load(Ordering::Relaxed)
+        region.slot.faults.load(Ordering::Relaxed)
     }
 }
 

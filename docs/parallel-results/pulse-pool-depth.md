@@ -11,7 +11,110 @@ report. Part 1 (PR #1058) built the deques, the long-lived pool and pinning;
 part 2 the driver items (pollable descriptor, sends, IOCP socket mode and
 offload cap).
 
-## What was built
+## Current runtime and cancellation checks (#7353)
+
+The historical results below predate the port of the queues to Vesper.
+The current worker uses the Vesper single-producer atomic FIFO ring and
+LIFO slot. A segmented concurrent queue handles overflow and outside
+submissions. The compiler seed uses the segmented queue and a one-element
+atomic slot. A displaced child becomes stealable during its parent's
+resumption. Only pinned work uses a locked queue, which serializes local
+submission against driver failure. Worker parking, startup and result
+collection still involve synchronization. The original throughput figures
+below apply only to the version measured there.
+
+The Unix pollable descriptors are the epoll or kqueue descriptor and
+the registered io_uring eventfd. A short ring submission signals the
+eventfd again so an outside loop can flush remaining work. A cancellation
+acknowledgement and a completion with `IORING_CQE_F_MORE` both leave the
+original request, buffer and parked owner quarantined. The original
+request's terminal completion releases them. If a driver cannot establish
+quiescence at close it deliberately retains outstanding owners. The final
+Vesper drain can complete additional requests after Rust's last poll.
+Rust checks the remaining tokens before dropping those completed owners.
+If the count or tokens disagree with the Rust table, it keeps the
+remaining owners to prevent premature stack reuse. Native
+reads use driver-owned storage and copy back on completion.
+
+Each Vesper ring attempts to register one 16 KiB iovec. Four independent
+4 KiB subranges are returned on the original terminal CQE. Requests
+that are larger, arrive when all slots are busy or run without memlock
+permission use individual allocations. The Rust seed keeps its existing
+owned buffers. Each native worker can retain four guarded default-size
+stack mappings. It discards the usable pages on Linux or zeroes them
+before reuse elsewhere. Unix can convert a covering idle reservation
+in place for a fixed-address restore. Live stacks never enter the cache.
+
+### Cancellation evidence
+
+The outer Linux host denied `io_uring_setup` with EPERM. A Debian Linux
+6.12.117 x86-64 guest under QEMU TCG ran the same Rust test binaries
+against actual rings and epoll. The driver suite passed eight tests and
+the pollable suite passed two. The native lifecycle test verified that
+a second fixed-address reservation fails after cancellation and succeeds
+after the drained task is dropped on both drivers. The Vesper ring test
+exhausted all four slots, submitted a fifth read and verified all five
+continuations and all four slots returned exactly once. A live multishot
+poll retained ownership through a successful nonterminal CQE. A split
+submission gave the kernel one of two outstanding reads before shutdown.
+Both owners returned once. A late cancellation returned ENOENT after the
+read completed, preserving the read result. Fifteen focused ring tests
+passed in the guest. Two additional unit tests simulate a partial close
+and inconsistent tokens. They verify that owners drained during close
+are dropped once and that duplicate, absent or miscounted tokens cannot
+authorize releasing the remaining owners.
+
+For the alignment check, the guest mounted a
+virtio block image with the ext4 driver. Five simultaneous `O_DIRECT`
+reads returned the expected 4 KiB from each of four registered slots
+and one fallback allocation. All eight long-lived pool tests passed in
+the guest. On both io_uring and epoll, eight workers resumed 2,048
+fibers exactly 43,008 times. Two pinned workers reported distinct cores.
+The pool suite also passed with a 1,024 descriptor limit on the outer
+host. The registered-buffer implementation matched
+the Rust reference on all 40,000 steps of
+`port_matches_the_rust_io_uring_driver` in the same guest kernel.
+Ledger fixtures independently force both acknowledgement orders.
+These checks exercise the kernel ownership protocol with emulated CPUs. They do not
+measure physical device DMA.
+
+### Paired queue benchmark
+
+The [80 raw runs](pulse-pool-queue-latency.csv) compare the previous
+mutex-backed overflow, spill and injector paths at `6f8ef985a` with this
+branch. Both builds used Rust 1.100.0 in release mode with
+`CARGO_PROFILE_RELEASE_LTO=false`. The Linux x86-64 container reported
+an Intel Xeon Platinum 8573C, five visible CPUs and a four-CPU quota.
+The driver was epoll. Background build and guest jobs were paused
+during measurement.
+
+| Median of 40 runs | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Previous | 14,879,895 | 37.87 µs | 224.91 µs |
+| Current | 15,136,230 | 37.54 µs | 244.97 µs |
+
+Throughput rose 1.7% and median time queued fell 0.9%. **The median
+per-run p99 worsened by 8.9%.** The interquartile ranges of p99 were
+169–384 µs and 174–541 µs respectively. Variability in the shared
+environment exceeds the measured changes. The data do not establish a
+consistent improvement in tail latency.
+
+To repeat, use the same `crates/vesper-pulse/tests/pool_throughput.rs`
+on both revisions and build each with a separate target directory.
+
+```
+cargo +1.100.0 test --locked --release -p vesper-pulse --test pool_throughput --no-run
+```
+
+Run each emitted test binary with `queue_latency --ignored --nocapture`
+once to warm up. Repeat the order previous, current, current, previous
+20 times. Each trial uses four workers, 64 roots with 15 children each
+and 256 yields per fiber. Every sixteenth yield records elapsed time
+until the next poll. The throughput timer includes worker startup,
+shutdown and collection. The reported percentiles come from the 16,384
+samples in each trial, before taking medians across trials.
+
+## Original wave-nine results
 
 ### Lock-free run queues
 
@@ -192,10 +295,6 @@ Tests (Windows CI only, since this container has no Wine):
 
 ## Remaining
 
-* Per-worker registered buffers (io_uring fixed buffers) and fiber stack
-  slabs. Registered buffers need `Request` to carry a buffer index instead of
-  an owned `Vec`; stack slabs belong with `vesper-fiber-abi`, which still
-  drives the single-threaded `Scheduler`.
 * Scoped workers for compiled Vesper (`@vesper-std/sync` `scope`/`spawn`,
   #1037) can now be built on `Pool::start` and `Spawner`. That work belongs
   to the atomics lane, not this one.

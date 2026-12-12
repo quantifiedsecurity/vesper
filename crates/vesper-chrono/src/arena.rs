@@ -553,13 +553,22 @@ pub fn probe_write_tracking() -> Vec<TrackingProbe> {
         out.push(linux::soft_dirty());
     }
     #[cfg(target_os = "macos")]
-    out.push(TrackingProbe {
-        mechanism: WriteTracking::MachVmCopy,
-        host_permits: Some(true),
-        exercised: false,
-        used: false,
-        detail: "vm_copy is available on macOS; TrackedArena copies dirty pages found by mprotect faults instead".into(),
-    });
+    {
+        let probe = (|| -> std::io::Result<bool> {
+            let mut r = vesper_fiber_abi::write_watch::TrackedRegion::new(1)?;
+            r.write(0, &[1])?;
+            let snapshot = r.snapshot_pages(0, r.len())?;
+            r.write(0, &[2])?;
+            Ok(snapshot.bytes()[0] == 1)
+        })();
+        out.push(TrackingProbe {
+            mechanism: WriteTracking::MachVmCopy,
+            host_permits: Some(matches!(probe, Ok(true))),
+            exercised: true,
+            used: false,
+            detail: format!("optional shared snapshot isolation: {probe:?}"),
+        });
+    }
     out
 }
 
@@ -570,6 +579,8 @@ pub fn probe_write_tracking() -> Vec<TrackingProbe> {
 fn host_tracking() -> TrackingProbe {
     use vesper_fiber_abi::write_watch::{Mechanism, TrackedRegion};
     let mechanism = match Mechanism::HOST {
+        #[cfg(target_os = "linux")]
+        Mechanism::AsyncWriteProtect => WriteTracking::UserfaultfdWriteProtect,
         Mechanism::MprotectFaults => WriteTracking::MprotectFaults,
         Mechanism::WindowsWriteWatch => WriteTracking::WindowsWriteWatch,
     };
@@ -610,8 +621,6 @@ mod linux {
     use super::{TrackingProbe, WriteTracking};
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    /// `CAP_SYS_PTRACE`, a bit of the `CapEff` mask.
-    const CAP_SYS_PTRACE: u32 = 19;
     /// The page size the soft-dirty probe assumes (4 KiB).
     const PAGE_BYTES: usize = 4096;
     /// One `/proc/self/pagemap` entry per page.
@@ -623,33 +632,19 @@ mod linux {
     /// An smaps line of a mapping with 4 KiB kernel pages.
     const SMAPS_4K_PAGES: &str = "KernelPageSize:        4 kB";
 
-    fn cap_sys_ptrace() -> Option<bool> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find(|l| l.starts_with("CapEff:"))?;
-        let caps = u64::from_str_radix(line.split_whitespace().nth(1)?, 16).ok()?;
-        Some(caps & (1 << CAP_SYS_PTRACE) != 0)
-    }
-
     pub(super) fn userfaultfd() -> TrackingProbe {
-        let unprivileged = std::fs::read_to_string("/proc/sys/vm/unprivileged_userfaultfd")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        let ptrace = cap_sys_ptrace();
-        let device = std::fs::File::open("/dev/userfaultfd").is_ok();
-        let host_permits = match (unprivileged, ptrace) {
-            (Some(1), _) | (_, Some(true)) => Some(true),
-            _ if device => Some(true),
-            (Some(0), Some(false)) => Some(false),
-            _ => None,
-        };
+        let attempt = (|| -> std::io::Result<bool> {
+            let mut region = vesper_fiber_abi::write_watch::TrackedRegion::new_async_wp(1)?;
+            region.arm()?;
+            region.write(0, &[1])?;
+            Ok(region.take_dirty()? == [0] && region.take_dirty()?.is_empty())
+        })();
         TrackingProbe {
             mechanism: WriteTracking::UserfaultfdWriteProtect,
-            host_permits,
-            exercised: false,
+            host_permits: Some(matches!(attempt, Ok(true))),
+            exercised: attempt.is_ok(),
             used: false,
-            detail: format!(
-                "unprivileged_userfaultfd={unprivileged:?}, CAP_SYS_PTRACE={ptrace:?}, /dev/userfaultfd openable={device}; not used: TrackedArena uses mprotect faults, which need no privilege; CI runners usually lack CAP_SYS_PTRACE"
-            ),
+            detail: format!("optional asynchronous WP store and rearm: {attempt:?}"),
         }
     }
 

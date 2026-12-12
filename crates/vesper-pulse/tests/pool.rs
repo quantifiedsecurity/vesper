@@ -87,14 +87,14 @@ fn io<T>(file: File, operation: Operation, buffer: Vec<u8>, offset: u64, k: T) -
 enum Job {
     /// Write 8 bytes at `slot * 8`, read them back, yield `yields` times.
     File {
-        file: Option<File>,
+        file: Option<Arc<File>>,
         slot: u64,
         yields: u32,
         stage: u8,
     },
     /// Spawn `n` file jobs from inside the pool (they land on this worker).
     FanOut {
-        file: File,
+        file: Arc<File>,
         first: u64,
         n: u64,
         spawner: Spawner<Job>,
@@ -128,7 +128,7 @@ impl Resume for Job {
                 },
                 Event::Start,
             ) => Step::Io(io(
-                file.unwrap(),
+                file.unwrap().try_clone().unwrap(),
                 Operation::Write,
                 payload(slot),
                 slot * 8,
@@ -210,7 +210,7 @@ impl Resume for Job {
             ) => {
                 for slot in first..first + n {
                     let job = Job::File {
-                        file: Some(file.try_clone().unwrap()),
+                        file: Some(Arc::clone(&file)),
                         slot,
                         yields: (slot % 3) as u32,
                         stage: 0,
@@ -308,16 +308,19 @@ fn stress_pool(workers: usize, seed: u64, files: u64, pipes: usize, temp: &TempF
     // Half the file jobs come from outside (the injector), half from one
     // fan-out fiber (one worker's queue, so the others must steal them).
     let outside = files / 2;
+    // The stress workload has more jobs than a typical soft descriptor
+    // limit. Only duplicate the shared descriptor when a job starts I/O.
+    let file = Arc::new(temp.1.try_clone().unwrap());
     for slot in 0..outside {
         pool.spawn(Job::File {
-            file: Some(temp.1.try_clone().unwrap()),
+            file: Some(Arc::clone(&file)),
             slot,
             yields: (slot % 4) as u32,
             stage: 0,
         });
     }
     pool.spawn(Job::FanOut {
-        file: temp.1.try_clone().unwrap(),
+        file,
         first: outside,
         n: files - outside,
         spawner: pool.spawner(),

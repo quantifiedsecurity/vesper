@@ -6,10 +6,9 @@
 //! workers may steal from, a pinned queue that is never stolen (the
 //! `spawn_local` half of §12.4) and a cache-hot LIFO slot for fibers spawned
 //! from inside a running fiber. Fibers that nobody spawned from a worker go
-//! to a shared injector queue. The run queues and the injector are
-//! first-in first-out queues behind a lock (`crate::pool_queue`, whose order
-//! is kept in Vesper); only the worker that owns a queue pushes onto it, and
-//! a thief moves a batch without holding two locks.
+//! to a shared lock-free injector. Only the owning worker pushes onto a
+//! run queue. Thieves take from the same end as the owner. Only the pinned
+//! queue keeps its lock, to synchronize spawn with driver failure.
 //!
 //! * A fiber's I/O request is submitted to the driver of the worker that ran
 //!   it; when it completes, the continuation is queued on that worker, where
@@ -50,12 +49,12 @@ use crate::pin::pin_current_thread;
 use crate::pool_deque::{Deque, LifoSlot};
 use crate::pool_lifecycle as life;
 use crate::pool_policy as policy;
-use crate::pool_queue::Queue;
+use crate::pool_queue::{Fifo, Order};
 use crate::pool_rng::Rng;
 use crate::scheduler::{Event, IoEvent, Resume, Step};
+use crossbeam_queue::SegQueue;
 use std::{
     cell::Cell,
-    collections::VecDeque,
     fmt,
     fs::File,
     io::{self, Write},
@@ -316,26 +315,19 @@ const PARKED_CV: u8 = life::STATE_PARKED_CV as u8;
 const PARKED_DRIVER: u8 = life::STATE_PARKED_DRIVER as u8;
 
 struct WorkerShared<C> {
-    /// The thieves' end of this worker's run queue, a lock-free Chase-Lev
-    /// deque. Only the worker itself pushes and pops at the owner's end.
+    /// Shared handle to this worker's lock-free FIFO run queue.
     stealer: Deque<Ready<C>>,
     /// The owner's end while no run holds it.
     owner: Mutex<Option<Deque<Ready<C>>>>,
-    /// Fibers spawned from inside a fiber that this worker is resuming and
-    /// that did not stay in the LIFO slot. The worker moves them onto its
-    /// deque when the resumption returns (only it can push there).
-    spill: Mutex<Vec<Ready<C>>>,
-    pinned: Mutex<VecDeque<Ready<C>>>,
+    pinned: Mutex<Fifo<Ready<C>>>,
     lifo: LifoSlot<Ready<C>>,
     state: AtomicU8,
     wake: Mutex<Option<File>>,
     wake_armed: AtomicBool,
     /// Set (under the `pinned` lock) when this worker's driver failed.
     gone: AtomicBool,
-    /// Lengths of `spill` and `pinned`, updated under their locks,
-    /// so the worker's hot path skips empty side queues without locking.
+    /// Updated under the pinned lock so picks skip the lock when empty.
     /// The park/notify recheck ([`Shared::has_own`]) locks for real.
-    spill_len: AtomicUsize,
     pinned_len: AtomicUsize,
 }
 
@@ -346,20 +338,7 @@ impl<C> WorkerShared<C> {
     fn put_lifo(&self, ready: Ready<C>) -> Option<Ready<C>> {
         self.lifo.put(ready)
     }
-    fn push_spill(&self, ready: Ready<C>) {
-        let mut spill = lock(&self.spill);
-        spill.push(ready);
-        self.spill_len.store(spill.len(), SeqCst);
-    }
-    fn take_spill(&self) -> Vec<Ready<C>> {
-        if self.spill_len.load(SeqCst) == 0 {
-            return vec![];
-        }
-        let mut spill = lock(&self.spill);
-        self.spill_len.store(0, SeqCst);
-        std::mem::take(&mut *spill)
-    }
-    fn push_pinned(q: &mut VecDeque<Ready<C>>, len: &AtomicUsize, ready: Ready<C>) {
+    fn push_pinned(q: &mut Fifo<Ready<C>>, len: &AtomicUsize, ready: Ready<C>) {
         q.push_back(ready);
         len.store(q.len(), SeqCst);
     }
@@ -376,7 +355,7 @@ impl<C> WorkerShared<C> {
 
 struct Shared<C> {
     workers: Vec<WorkerShared<C>>,
-    injector: Queue<Ready<C>>,
+    injector: SegQueue<Ready<C>>,
     lifo_slot: bool,
     keep_results: bool,
     /// Live fibers (plus the open bit while a [`RunningPool`] holds the pool
@@ -444,6 +423,16 @@ thread_local! {
     static CURRENT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
+// A nested pool or an unwinding resumption must restore the real owner.
+// A stale identity could otherwise let another thread push to a single-
+// producer ring after the allocator reused a pool address.
+struct CurrentWorker(Option<(usize, usize)>);
+impl Drop for CurrentWorker {
+    fn drop(&mut self) {
+        CURRENT.set(self.0);
+    }
+}
+
 impl<C> Shared<C> {
     fn identity(self: &Arc<Self>) -> usize {
         Arc::as_ptr(self) as *const () as usize
@@ -495,10 +484,7 @@ impl<C> Shared<C> {
     }
     fn has_own(&self, me: usize) -> bool {
         let w = &self.workers[me];
-        w.lifo.is_full()
-            || !lock(&w.pinned).is_empty()
-            || !w.stealer.is_empty()
-            || !lock(&w.spill).is_empty()
+        w.lifo.is_full() || lock(&w.pinned).len() != 0 || !w.stealer.is_empty()
     }
     fn wake_worker(&self, i: usize) {
         let w = &self.workers[i];
@@ -548,20 +534,22 @@ impl<C> Shared<C> {
     }
     fn drain_stranded(&self) -> Vec<Stranded<C>> {
         let mut out = vec![];
-        let mut take = |q: &mut VecDeque<Ready<C>>| {
-            out.extend(q.drain(..).map(|r| Stranded {
+        let mut take = |r: Ready<C>| {
+            out.push(Stranded {
                 id: r.id,
                 continuation: r.continuation,
                 event: r.event,
-            }))
+            })
         };
-        take(&mut std::iter::from_fn(|| self.injector.pop()).collect());
+        std::iter::from_fn(|| self.injector.pop()).for_each(&mut take);
         for w in &self.workers {
-            take(&mut std::iter::from_fn(|| w.stealer.pop()).collect());
-            take(&mut w.take_spill().into());
-            take(&mut lock(&w.pinned));
+            std::iter::from_fn(|| w.stealer.pop()).for_each(&mut take);
+            let mut pinned = lock(&w.pinned);
+            std::iter::from_fn(|| pinned.pop_front()).for_each(&mut take);
             w.pinned_len.store(0, SeqCst);
-            take(&mut w.take_lifo().into_iter().collect());
+            if let Some(r) = w.take_lifo() {
+                take(r);
+            }
         }
         out.sort_by_key(|s| s.id);
         out
@@ -575,10 +563,7 @@ impl<C> Drop for Shared<C> {
     fn drop(&mut self) {
         let mut n = self.injector.len();
         for w in &self.workers {
-            n += w.stealer.len()
-                + lock(&w.spill).len()
-                + lock(&w.pinned).len()
-                + usize::from(w.lifo.is_full());
+            n += w.stealer.len() + lock(&w.pinned).len() + usize::from(w.lifo.is_full());
         }
         crate::driver::note_abandoned(n);
     }
@@ -621,15 +606,21 @@ impl<C> Spawner<C> {
             continuation,
             event: Event::Start,
         };
-        match shared.current_worker() {
-            Some(w) if shared.lifo_slot => {
-                let worker = &shared.workers[w];
-                if let Some(previous) = worker.put_lifo(ready) {
-                    worker.push_spill(previous);
-                }
+        if let Some(w) = shared.current_worker() {
+            let worker = &shared.workers[w];
+            // Only this thread owns the producer end. Publish immediately
+            // so a sibling can run the child even before the parent yields.
+            let queued = if shared.lifo_slot {
+                worker.put_lifo(ready)
+            } else {
+                Some(ready)
+            };
+            if let Some(r) = queued {
+                worker.stealer.push(r);
+                shared.notify_one();
             }
-            Some(w) => shared.workers[w].push_spill(ready),
-            None => shared.push_injector(ready),
+        } else {
+            shared.push_injector(ready);
         }
         Ok(id)
     }
@@ -693,14 +684,12 @@ impl<C> Pool<C> {
                 WorkerShared {
                     stealer: deque.clone(),
                     owner: Mutex::new(Some(deque)),
-                    spill: Mutex::new(vec![]),
-                    pinned: Mutex::new(VecDeque::new()),
+                    pinned: Mutex::new(Fifo::new()),
                     lifo: LifoSlot::new(),
                     state: AtomicU8::new(RUNNING),
                     wake: Mutex::new(None),
                     wake_armed: AtomicBool::new(false),
                     gone: AtomicBool::new(false),
-                    spill_len: AtomicUsize::new(0),
                     pinned_len: AtomicUsize::new(0),
                 }
             })
@@ -708,7 +697,7 @@ impl<C> Pool<C> {
         Ok(Self {
             shared: Arc::new(Shared {
                 workers,
-                injector: Queue::new(),
+                injector: SegQueue::new(),
                 lifo_slot: config.lifo_slot,
                 keep_results: config.keep_results,
                 flags: life::PoolFlags::new(),
@@ -804,17 +793,6 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         self.local
             .as_ref()
             .expect("a running worker owns its deque")
-    }
-    /// Move fibers spawned during the last resumption onto the deque.
-    fn flush_spill(&self, shared: &Shared<C>) {
-        let spill = shared.workers[self.index].take_spill();
-        if spill.is_empty() {
-            return;
-        }
-        for r in spill {
-            self.local().push(r);
-        }
-        shared.notify_one();
     }
     fn driver(&mut self) -> &mut D {
         self.driver
@@ -948,7 +926,6 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         self.abandoned += lost;
         let me = &shared.workers[self.index];
         let mut moved: Vec<Ready<C>> = std::iter::from_fn(|| self.local().pop()).collect();
-        moved.extend(me.take_spill());
         moved.extend(me.take_lifo());
         // Pinned fibers cannot move and nobody else may run them: they stay
         // queued, come back as stranded, and no longer count as live.
@@ -1065,10 +1042,9 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             });
         }
         self.stats.resumed += 1;
-        CURRENT.with(|c| c.set(Some((shared.identity(), self.index))));
+        let owner = CurrentWorker(CURRENT.replace(Some((shared.identity(), self.index))));
         let step = continuation.resume(event);
-        CURRENT.with(|c| c.set(None));
-        self.flush_spill(shared);
+        drop(owner);
         match step {
             Step::Complete(value) => {
                 if shared.keep_results {

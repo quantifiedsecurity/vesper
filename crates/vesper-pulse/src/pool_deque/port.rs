@@ -1,23 +1,17 @@
 //! The worker queue in Vesper (`vesper/src/pool_deque.ves`): a bounded
-//! lock-free ring of boxed fibers, with a mutex-guarded overflow behind it for
+//! lock-free ring of boxed fibers, with a lock-free segmented overflow for
 //! the rare push that finds the ring full. Order is first in, first out across
 //! both: a push goes behind the overflow while it holds anything.
 use crate::port::pool_deque as port;
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering::SeqCst},
-    },
-};
+use crossbeam_queue::SegQueue;
+use std::sync::Arc;
 
 /// Slots in a worker's ring (a power of two).
 pub const RING_CAPACITY: u64 = 1024;
 
 struct Inner<T> {
     ring: port::Deque,
-    overflow: Mutex<VecDeque<T>>,
-    overflow_len: AtomicUsize,
+    overflow: SegQueue<T>,
 }
 
 pub struct Deque<T>(Arc<Inner<T>>);
@@ -51,11 +45,6 @@ unsafe fn from_word<T>(word: u64) -> T {
 }
 
 impl<T> Inner<T> {
-    fn lock(&self) -> MutexGuard<'_, VecDeque<T>> {
-        // A poisoned lock only means a fiber panicked while the pool held it;
-        // every operation is one push or pop, so the queue is consistent.
-        self.overflow.lock().unwrap_or_else(|e| e.into_inner())
-    }
     fn take_ring(&self) -> Option<T> {
         let word = port::deque_take(&self.ring).expect("deque_take cannot fail");
         // SAFETY: a nonzero word taken from the ring was pushed by `push`
@@ -69,14 +58,13 @@ impl<T> Deque<T> {
     pub fn new() -> Self {
         Self(Arc::new(Inner {
             ring: port::deque_new(RING_CAPACITY),
-            overflow: Mutex::new(VecDeque::new()),
-            overflow_len: AtomicUsize::new(0),
+            overflow: SegQueue::new(),
         }))
     }
     /// Push at the back. Owner only.
     pub fn push(&self, value: T) {
         let inner = &*self.0;
-        if inner.overflow_len.load(SeqCst) == 0 {
+        if inner.overflow.is_empty() {
             let word = into_word(value);
             let pushed = port::deque_push(&inner.ring, word).expect("deque_push cannot fail");
             if pushed {
@@ -85,31 +73,20 @@ impl<T> Deque<T> {
             // SAFETY: the ring refused the word, so nothing else holds it.
             #[allow(unsafe_code)]
             let value = unsafe { from_word(word) };
-            self.push_overflow(value);
+            inner.overflow.push(value);
         } else {
-            self.push_overflow(value);
+            inner.overflow.push(value);
         }
-    }
-    fn push_overflow(&self, value: T) {
-        let mut q = self.0.lock();
-        q.push_back(value);
-        self.0.overflow_len.store(q.len(), SeqCst);
     }
     pub fn pop(&self) -> Option<T> {
         let inner = &*self.0;
         if let Some(v) = inner.take_ring() {
             return Some(v);
         }
-        if inner.overflow_len.load(SeqCst) == 0 {
-            return None;
-        }
-        let mut q = inner.lock();
-        let v = q.pop_front();
-        inner.overflow_len.store(q.len(), SeqCst);
-        v
+        inner.overflow.pop()
     }
     pub fn len(&self) -> usize {
-        port::deque_len(&self.0.ring) as usize + self.0.overflow_len.load(SeqCst)
+        port::deque_len(&self.0.ring) as usize + self.0.overflow.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -142,7 +119,7 @@ impl<T> Drop for Inner<T> {
 #[allow(unsafe_code)]
 unsafe impl<T: Send> Send for Inner<T> {}
 // SAFETY: as for `Send`; every shared operation goes through atomics or the
-// overflow mutex.
+// concurrent overflow queue.
 #[allow(unsafe_code)]
 unsafe impl<T: Send> Sync for Inner<T> {}
 

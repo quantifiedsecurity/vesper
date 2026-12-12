@@ -16,6 +16,34 @@ use std::mem::{align_of, offset_of, size_of};
 ///   version still changes because the runtime-side switch frame and the
 ///   lifecycle contract changed.
 pub const ABI_VERSION: u32 = 2;
+/// Standalone session driver. A mismatched runtime fails at link time.
+pub const SESSION_RUN_SYMBOL: &str = "vesper_pulse_run_v2";
+/// Extended process boundary for structured results and failure payloads.
+pub const TYPED_RUN_SYMBOL: &str = "vesper_pulse_run_typed_v2";
+
+/// The compiler emits this read-only descriptor next to main, outside
+/// the fiber data frame. The runtime only reads active, named fields.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SessionOutputs {
+    pub result: Option<OutputSlot>,
+    pub failures: Vec<OutputSlot>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct OutputSlot {
+    pub name: String,
+    pub offset: u32,
+    pub shape: OutputShape,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum OutputShape {
+    Integer { signed: bool, bits: u32 },
+    Bool,
+    Unit,
+    Product(Vec<OutputSlot>),
+    Enum(Vec<(String, Vec<OutputSlot>)>),
+}
 
 /// Effect tag for an asynchronous Pulse operation.
 pub const EFFECT_ASYNC: u32 = 2;
@@ -28,7 +56,7 @@ pub const CONTEXT_MAGIC: u32 = u32::from_le_bytes(*b"VFIB");
 
 /// Bytes in one machine word: a stack slot, a data-frame word or a pointer
 /// stored as `u64` (ABI v1/v2 are 64-bit only).
-pub(crate) const WORD_BYTES: usize = size_of::<u64>();
+pub const WORD_BYTES: usize = size_of::<u64>();
 /// Stack-pointer alignment every supported target ABI requires at a call.
 #[cfg(vesper_direct_fibers)]
 pub(crate) const STACK_ALIGN: u64 = 16;

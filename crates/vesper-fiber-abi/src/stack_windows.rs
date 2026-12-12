@@ -155,6 +155,10 @@ impl FiberStack {
                 "fixed stack reservation overflows the address space",
             ));
         }
+        crate::fiber::stack_slab::release_overlapping(
+            reservation_base,
+            reservation_base + mapping_len,
+        );
         // SAFETY: an explicit-address reservation fails instead of replacing
         // memory owned by anyone else.
         let mapping = unsafe {

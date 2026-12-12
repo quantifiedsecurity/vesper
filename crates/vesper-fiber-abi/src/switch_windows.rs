@@ -58,6 +58,7 @@ unsafe extern "C" {
     /// pointer produced by this function or by [`initial_stack`].
     pub fn vesper_fiber_switch(save_sp: *mut u64, load_sp: u64, arg: u64) -> u64;
     fn vesper_fiber_start();
+    pub(crate) fn vesper_fiber_start_return();
 }
 
 std::arch::global_asm!(
@@ -150,6 +151,8 @@ std::arch::global_asm!(
     "mov rcx, r12",
     "mov rdx, rax",
     "call rbx",
+    ".globl vesper_fiber_start_return",
+    "vesper_fiber_start_return:",
     "ud2",
     ".seh_endproc",
 );

@@ -1,50 +1,56 @@
-//! The worker queue in Rust: the pool's mutex-guarded first-in first-out queue.
-pub use crate::pool_queue::Queue as Deque;
+//! Lock-free queues for the compiler seed. The same FIFO order and batch
+//! limits as the Vesper ring keep seeded executions reproducible.
+use crossbeam_queue::{ArrayQueue, SegQueue};
+use std::sync::Arc;
 
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering::SeqCst},
-};
+pub struct Deque<T>(Arc<SegQueue<T>>);
 
-/// A worker's LIFO slot in Rust: one value behind a mutex, with a flag so the
-/// empty case does not lock.
-pub struct LifoSlot<T> {
-    value: Mutex<Option<T>>,
-    full: AtomicBool,
-}
-
-impl<T> Default for LifoSlot<T> {
-    fn default() -> Self {
-        Self::new()
+impl<T> Clone for Deque<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
 }
 
+impl<T> Deque<T> {
+    pub fn new() -> Self {
+        Self(Arc::default())
+    }
+    pub fn push(&self, value: T) {
+        self.0.push(value);
+    }
+    pub fn pop(&self) -> Option<T> {
+        self.0.pop()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn steal_batch_with_limit_and_pop(&self, dest: &Self, limit: usize) -> Option<T> {
+        let first = self.pop()?;
+        if !Arc::ptr_eq(&self.0, &dest.0) {
+            for _ in 1..limit {
+                let Some(next) = self.pop() else { break };
+                dest.push(next);
+            }
+        }
+        Some(first)
+    }
+}
+
+pub struct LifoSlot<T>(ArrayQueue<T>);
 impl<T> LifoSlot<T> {
     pub fn new() -> Self {
-        Self {
-            value: Mutex::new(None),
-            full: AtomicBool::new(false),
-        }
+        Self(ArrayQueue::new(1))
     }
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<T>> {
-        self.value.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    /// Put `value` in the slot and return what it held.
     pub fn put(&self, value: T) -> Option<T> {
-        let mut slot = self.lock();
-        self.full.store(true, SeqCst);
-        slot.replace(value)
+        self.0.force_push(value)
     }
-    /// Empty the slot and return what it held.
     pub fn take(&self) -> Option<T> {
-        if !self.full.load(SeqCst) {
-            return None;
-        }
-        let mut slot = self.lock();
-        self.full.store(false, SeqCst);
-        slot.take()
+        self.0.pop()
     }
     pub fn is_full(&self) -> bool {
-        self.full.load(SeqCst)
+        self.0.is_full()
     }
 }

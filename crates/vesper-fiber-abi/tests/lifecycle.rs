@@ -117,6 +117,38 @@ impl Driver<NativeTask> for DelayedDriver {
     }
 }
 
+fn fixed_read(
+    jit: &JitPrototype,
+    evidence: &Rc<EvidenceVector>,
+) -> (vesper_fiber_abi::Fiber, vesper_fiber_abi::FiberConfig) {
+    // A probe releases its mapping. Only retry a real collision with a
+    // concurrent mapping, and always run this test with a fixed stack.
+    const PROBE_ATTEMPTS: usize = 16;
+    (0..PROBE_ATTEMPTS)
+        .find_map(|_| {
+            let config = vesper_fiber_abi::FiberConfig {
+                data_bytes: prototype::DATA_BYTES,
+                ..Default::default()
+            }
+            .at_free_fixed_base()
+            .unwrap();
+            match jit.spawn_pulse_read_with(1, evidence.clone(), config) {
+                Ok(fiber) => Some((fiber, config)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("fixed stack: {e}"),
+            }
+        })
+        .expect("could not reserve a fixed stack")
+}
+
+fn assert_stack_reserved(config: vesper_fiber_abi::FiberConfig) {
+    let collision = vesper_fiber_abi::stack::FiberStack::with_fixed_base(
+        config.fixed_stack_base.unwrap(),
+        config.stack_size,
+    );
+    assert!(matches!(collision, Err(e) if e.kind() == io::ErrorKind::AlreadyExists));
+}
+
 #[test]
 fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
     let (jit, evidence, clock) = setup();
@@ -126,10 +158,8 @@ fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
         payload: vec![1; 8],
         ..Default::default()
     });
-    let io_fiber = rt.spawn(
-        jit.spawn_pulse_read(1, evidence.clone()).unwrap(),
-        Some(dev_null()),
-    );
+    let (fiber, config) = fixed_read(&jit, &evidence);
+    let io_fiber = rt.spawn(fiber, Some(dev_null()));
     let yield_fiber = rt.spawn(
         jit.spawn_pulse_read(2, evidence.clone()).unwrap(),
         Some(dev_null()),
@@ -160,6 +190,9 @@ fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
     assert_eq!(rt.driver().released, 0);
     assert!(code.upgrade().is_some());
     assert_eq!(rt.live(), vec![io_fiber]);
+    // SYS-01: even after the cancel acknowledgement and dropping the JIT,
+    // the stack must remain reserved until the read's own completion.
+    assert_stack_reserved(config);
     // Cancelling again is idempotent per task.
     rt.cancel().unwrap();
 
@@ -445,7 +478,8 @@ fn kernel_cancellation_during_io_on_every_host_driver() {
         let (reader, writer) = quiet_pipe();
         let (jit, evidence, _) = setup();
         let mut rt = NativeRuntime::new(driver);
-        let id = rt.spawn(jit.spawn_pulse_read(1, evidence).unwrap(), Some(reader));
+        let (fiber, config) = fixed_read(&jit, &evidence);
+        let id = rt.spawn(fiber, Some(reader));
         for _ in 0..4 {
             rt.tick(false).unwrap();
         }
@@ -454,12 +488,21 @@ fn kernel_cancellation_during_io_on_every_host_driver() {
             1,
             "{kind}: the read must stay owned by the driver"
         );
-        let drained = rt.shutdown(64, true).unwrap();
+        rt.cancel().unwrap();
+        assert_stack_reserved(config);
+        let drained = rt.drain(64, true).unwrap();
         let r = &drained.records[0];
         assert_eq!(r.fiber_id, id);
         assert_eq!(r.cancelled, Some(CancelPoint::DuringIo), "{kind}");
         assert_eq!(r.status, exit::CANCELLED, "{kind}");
         assert_eq!(drained.driver.pending(), 0);
+        assert_eq!(drained.completed.len(), 1);
+        drop(drained);
+        let _reused = vesper_fiber_abi::stack::FiberStack::with_fixed_base(
+            config.fixed_stack_base.unwrap(),
+            config.stack_size,
+        )
+        .expect("the terminal completion releases the stack for reuse");
         drop(writer);
         eprintln!("{kind} kernel cancellation during I/O validated");
         validated += 1;

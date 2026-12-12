@@ -55,6 +55,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vesper_cranelift_sys::fiber_codegen as clif;
 use vesper_fiber_abi::abi::{OP_READ, OP_YIELD, ResumeKind, exit, offsets};
 
+#[path = "native_session/executable.rs"]
+mod executable;
+pub use executable::{
+    BuildError, ExecutableOptions, build_executable, executable_object, pulse_bindings,
+    runtime_path,
+};
+
 /// Largest read buffer, matching the scheduler adapter's limit.
 pub const MAX_READ: u32 = 4096;
 /// Error code conventionally used for a cancelled operation.
@@ -1404,14 +1411,34 @@ pub fn object(
     let isa = builder
         .finish(isa_flags(world, true, true)?)
         .map_err(|e| e.to_string())?;
+    emit_object(world, &plan, isa, false, true)
+}
+
+fn emit_object(
+    world: &World,
+    plan: &Plan,
+    isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
+    standalone: bool,
+    optimize: bool,
+) -> Result<(Vec<u8>, String), String> {
+    // Own the module's read-only data pool through main emission as well.
+    // Typed entries intern their output descriptor after the session body.
+    let _data = crate::codegen_swap::readonly_data_scope();
     // Windows x64 COFF with unwind tables (lane 24, #347).
     if super::windows::is_windows(isa.triple()) {
         return super::windows::emit_with(isa, "vesper-session", |m| {
-            Ok(compile_session(m, world, &plan, true)?.1)
+            let (entry, text) = compile_session(m, world, plan, optimize)?;
+            if standalone {
+                executable::define_main(m, entry, plan, world)?;
+            }
+            Ok(text)
         });
     }
     let mut m = super::elf::ObjectModule::for_emission(isa, "vesper-session", false)?;
-    let (_, clif) = compile_session(&mut m, world, &plan, true)?;
+    let (entry, clif) = compile_session(&mut m, world, plan, optimize)?;
+    if standalone {
+        executable::define_main(&mut m, entry, plan, world)?;
+    }
     let bytes = m.emit().map_err(|e| e.to_string())?;
     Ok((bytes, clif))
 }
@@ -1421,15 +1448,23 @@ pub fn entry_symbol(entry: &str) -> String {
     symbol(entry)
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 pub use host::*;
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod host {
     use super::*;
@@ -1577,7 +1612,12 @@ mod host {
             runtime: &mut NativeRuntime<D>,
             file: Option<File>,
         ) -> io::Result<u64> {
-            Ok(runtime.spawn(self.fiber()?, file))
+            let fiber = self.fiber()?;
+            Ok(if self.plan.fails.is_empty() {
+                runtime.spawn(fiber, file)
+            } else {
+                runtime.spawn_fallible(fiber, file)
+            })
         }
         fn decode_parts(
             &self,

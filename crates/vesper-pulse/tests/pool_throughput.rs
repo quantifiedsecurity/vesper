@@ -48,6 +48,96 @@ impl Resume for Spin {
     }
 }
 
+/// Replay this test unchanged on the parent revision. Measure latency
+/// between successive polls of a runnable fiber, including time queued.
+/// Per-fiber samples travel in completion data, off the scheduling path.
+#[test]
+#[ignore = "paired throughput and queue latency measurement"]
+fn queue_latency() {
+    const WORKERS: usize = 4;
+    const ROOTS: usize = 64;
+    const CHILDREN: usize = 15;
+    const ROUNDS: usize = 256;
+    const SAMPLE_INTERVAL: usize = 16;
+    const DRIVER_ENTRIES: u32 = 64;
+    const SAMPLE_BYTES: usize = size_of::<u64>();
+    const MEDIAN: usize = 50;
+    const P99: usize = 99;
+    const PERCENT: usize = 100;
+    struct Probe {
+        fork: Option<Spawner<Self>>,
+        rounds: usize,
+        last: Option<Instant>,
+        samples: Vec<u8>,
+    }
+    impl Probe {
+        fn new(fork: Option<Spawner<Self>>) -> Self {
+            Self {
+                fork,
+                rounds: ROUNDS,
+                last: None,
+                samples: Vec::with_capacity(ROUNDS / SAMPLE_INTERVAL * SAMPLE_BYTES),
+            }
+        }
+    }
+    impl Resume for Probe {
+        fn resume(mut self, _: Event) -> Step<Self> {
+            if let Some(last) = self.last.take() {
+                let ns = last.elapsed().as_nanos() as u64;
+                self.samples.extend_from_slice(&ns.to_le_bytes());
+            }
+            if let Some(spawner) = self.fork.take() {
+                for _ in 0..CHILDREN {
+                    assert!(spawner.spawn(Self::new(None)).is_ok());
+                }
+            }
+            if self.rounds == 0 {
+                return Step::Complete(self.samples);
+            }
+            if self.rounds.is_multiple_of(SAMPLE_INTERVAL) {
+                self.last = Some(Instant::now());
+            }
+            self.rounds -= 1;
+            Step::Yield(self)
+        }
+    }
+    let driver = kind();
+    let pool = Pool::new(PoolConfig::new(WORKERS).seed(1)).unwrap();
+    for _ in 0..ROOTS {
+        pool.spawn(Probe::new(Some(pool.spawner())));
+    }
+    let start = Instant::now();
+    let out = pool
+        .run(move |_| -> io::Result<AnyDriver<Task<Probe>>> {
+            AnyDriver::start(driver, DRIVER_ENTRIES).map_err(io::Error::other)
+        })
+        .unwrap();
+    let elapsed = start.elapsed();
+    let fibers = ROOTS * (CHILDREN + 1);
+    assert_eq!(out.completed.len(), fibers);
+    let mut samples: Vec<_> = out
+        .completed
+        .iter()
+        .flat_map(|(_, bytes)| {
+            bytes
+                .as_chunks::<SAMPLE_BYTES>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+        })
+        .collect();
+    assert_eq!(samples.len(), fibers * ROUNDS / SAMPLE_INTERVAL);
+    samples.sort_unstable();
+    let percentile = |p: usize| samples[samples.len() * p / PERCENT];
+    let rate = (fibers * (ROUNDS + 1)) as f64 / elapsed.as_secs_f64();
+    eprintln!(
+        "driver={driver} polls_per_second={rate:.0} p50_ns={} p99_ns={}",
+        percentile(MEDIAN),
+        percentile(P99)
+    );
+}
+
 fn kind() -> DriverKind {
     *host_order()
         .iter()

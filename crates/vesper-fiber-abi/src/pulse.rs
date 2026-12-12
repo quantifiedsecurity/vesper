@@ -138,6 +138,9 @@ pub struct NativeTask {
     state: Option<State>,
     file: Option<File>,
     read_offset: u64,
+    stream: bool,
+    // Only checked session entries have an output plan for exit::FAILED.
+    typed_failures: bool,
     cancel: Option<CancelPoint>,
     scope: Option<Scope>,
 }
@@ -167,11 +170,18 @@ impl Drop for NativeTask {
 
 impl NativeTask {
     pub fn new(fiber: Fiber, file: Option<File>) -> Self {
+        // Readiness drivers reject positional reads on pipes and terminals.
+        // Preserve positional semantics for ordinary files.
+        let stream = file
+            .as_ref()
+            .is_some_and(|f| !f.metadata().is_ok_and(|m| m.is_file()));
         Self {
             state: Some(State::Fresh(fiber)),
             file,
             read_offset: 0,
+            stream,
             cancel: None,
+            typed_failures: false,
             scope: None,
         }
     }
@@ -326,6 +336,7 @@ impl NativeTask {
                     self.record_exit(&e);
                     return match e.status {
                         exit::COMPLETE | exit::CANCELLED => Step::Complete(encode_exit(&e)),
+                        exit::FAILED if self.typed_failures => Step::Complete(encode_exit(&e)),
                         exit::FAILED => Step::Failed(format!(
                             "native fiber {} failed with code {}",
                             e.fiber_id, e.result
@@ -394,7 +405,9 @@ impl NativeTask {
                 } else if let Some(offset) = self.read_offset.checked_add(n as u64) {
                     match deliver(k, &io.buffer[..n]) {
                         Ok(()) => {
-                            self.read_offset = offset;
+                            if !self.stream {
+                                self.read_offset = offset;
+                            }
                             Resumption::value(evidence, n as u64)
                         }
                         Err(code) => Resumption::error(evidence, code),
@@ -600,6 +613,17 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
     /// [`Self::cancel`] is cancelled before it starts.
     pub fn spawn(&mut self, fiber: Fiber, file: Option<File>) -> u64 {
         let task = NativeTask::scoped(fiber, file, &self.scope);
+        self.schedule(task)
+    }
+    /// Keep the failure index and data frame of a checked fallible entry
+    /// in its completion so the session can decode the declared Fail type.
+    /// Scheduler and ABI faults still use the ordinary failure channel.
+    pub fn spawn_fallible(&mut self, fiber: Fiber, file: Option<File>) -> u64 {
+        let mut task = NativeTask::scoped(fiber, file, &self.scope);
+        task.typed_failures = true;
+        self.schedule(task)
+    }
+    fn schedule(&mut self, task: NativeTask) -> u64 {
         let id = task.fiber_id();
         self.scheduler.spawn(task);
         id

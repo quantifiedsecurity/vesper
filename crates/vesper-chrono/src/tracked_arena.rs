@@ -11,19 +11,17 @@
 //! [`ArenaDelta::apply`], [`crate::arena::rebuild_arena`] and flight-recorder
 //! snapshot epochs work unchanged.
 //!
-//! Unlike [`crate::ShardArena`] this arena does not share shards with its
-//! checkpoints copy-on-write: the delta owns copies of the dirty shards
-//! (its cost is one copy per written shard per epoch, the same bytes the
-//! delta must hold anyway). Shards are whole pages (a power of two, at least
-//! the page size and at most 1 MiB).
+//! `checkpoint_shared` retains immutable page snapshots and reuses the
+//! untouched shards across epochs. The serialized delta owns its bytes.
+//! Shards are whole pages (a power of two, up to 1 MiB).
 //!
 //! This crate contains no unsafe code; it hands out a raw pointer
 //! ([`TrackedArena::as_mut_ptr`]) and the caller's own unsafe stores are what
 //! the tracking catches. Rust ownership of the arena is not evidence that
 //! the Vesper source rules for region writes are implemented.
-use std::io;
+use std::{io, rc::Rc};
 
-use vesper_fiber_abi::write_watch::{Mechanism, TrackedRegion};
+use vesper_fiber_abi::write_watch::{Mechanism, PageSnapshot, TrackedRegion};
 
 use crate::arena::{ArenaDelta, ArenaError, MAX_SHARD_LEN, MIN_SHARD_LEN};
 use crate::ring::{FlightRecorder, RecordError};
@@ -69,6 +67,53 @@ impl From<io::Error> for TrackedArenaError {
     }
 }
 
+/// An immutable point-in-time view. Each new capture replaces only the
+/// shards that the MMU reported dirty. Clones share all their storage.
+#[derive(Debug, Clone)]
+pub struct TrackedCheckpoint {
+    pub epoch: u64,
+    len: usize,
+    shard_len: usize,
+    shards: Vec<Rc<PageSnapshot>>,
+    dirty: Vec<u32>,
+}
+
+impl TrackedCheckpoint {
+    pub fn shard(&self, index: usize) -> Option<&[u8]> {
+        self.shards.get(index).map(|s| s.bytes())
+    }
+
+    pub fn shared_with(&self, previous: &Self) -> usize {
+        self.shards
+            .iter()
+            .zip(&previous.shards)
+            .filter(|(a, b)| Rc::ptr_eq(a, b))
+            .count()
+    }
+
+    pub fn delta(&self) -> ArenaDelta {
+        self.image(false)
+    }
+    pub fn keyframe(&self) -> ArenaDelta {
+        self.image(true)
+    }
+
+    fn image(&self, keyframe: bool) -> ArenaDelta {
+        let entry = |i: u32| (i, self.shards[i as usize].bytes().to_vec());
+        ArenaDelta {
+            keyframe,
+            epoch: self.epoch,
+            len: self.len as u64,
+            shard_len: self.shard_len as u32,
+            shards: if keyframe {
+                (0..self.shards.len() as u32).map(entry).collect()
+            } else {
+                self.dirty.iter().copied().map(entry).collect()
+            },
+        }
+    }
+}
+
 /// Checkpointable memory tracked by the kernel. See the module docs.
 #[derive(Debug)]
 pub struct TrackedArena {
@@ -77,15 +122,31 @@ pub struct TrackedArena {
     shard_len: usize,
     epoch: u64,
     shards: usize,
+    retained: Option<Vec<Rc<PageSnapshot>>>,
+    pending: Vec<u32>,
 }
 
 impl TrackedArena {
     /// `len` bytes in shards of `shard_len` (a power of two in
     /// `page..=1 MiB`), zeroed and armed at epoch 0.
     pub fn new(len: usize, shard_len: usize) -> Result<Self, TrackedArenaError> {
+        Self::with_region(len, shard_len, TrackedRegion::new)
+    }
+
+    /// Require the asynchronous Linux kernel backend for this arena.
+    #[cfg(target_os = "linux")]
+    pub fn new_async_wp(len: usize, shard_len: usize) -> Result<Self, TrackedArenaError> {
+        Self::with_region(len, shard_len, TrackedRegion::new_async_wp)
+    }
+
+    fn with_region(
+        len: usize,
+        shard_len: usize,
+        create: fn(usize) -> io::Result<TrackedRegion>,
+    ) -> Result<Self, TrackedArenaError> {
         let page = vesper_fiber_abi::write_watch::page_size();
         let count = Self::shard_count_for(len, shard_len, page)?;
-        let mut region = TrackedRegion::new(count * shard_len)?;
+        let mut region = create(count * shard_len)?;
         region.arm()?;
         Ok(Self {
             region,
@@ -93,6 +154,8 @@ impl TrackedArena {
             shard_len,
             epoch: 0,
             shards: count,
+            retained: None,
+            pending: vec![],
         })
     }
 
@@ -294,6 +357,9 @@ impl TrackedArena {
     fn dirty_shards(&mut self) -> Result<Vec<u32>, TrackedArenaError> {
         let per_shard = self.shard_len / self.region.page_size();
         let mut dirty = vec![false; self.shards];
+        for &index in &self.pending {
+            dirty[index as usize] = true;
+        }
         for page in self.region.take_dirty()? {
             if let Some(d) = dirty.get_mut(page / per_shard) {
                 *d = true;
@@ -312,10 +378,43 @@ impl TrackedArena {
             .read(index as usize * self.shard_len, &mut bytes)?;
         Ok(bytes)
     }
+    /// End an epoch without serializing a full image. A failed OS snapshot
+    /// leaves the dirty set pending for the next attempt.
+    pub fn checkpoint_shared(&mut self) -> Result<TrackedCheckpoint, TrackedArenaError> {
+        self.pending = self.dirty_shards()?;
+        let capture = |i: usize| {
+            self.region
+                .snapshot_pages(i * self.shard_len, self.shard_len)
+                .map(Rc::new)
+        };
+        let shards = if let Some(previous) = &self.retained {
+            let mut shards = previous.clone();
+            for &i in &self.pending {
+                shards[i as usize] = capture(i as usize)?;
+            }
+            shards
+        } else {
+            (0..self.shards)
+                .map(capture)
+                .collect::<io::Result<Vec<_>>>()?
+        };
+        self.epoch += 1;
+        self.retained = Some(shards.clone());
+        Ok(TrackedCheckpoint {
+            epoch: self.epoch,
+            len: self.len,
+            shard_len: self.shard_len,
+            shards,
+            dirty: std::mem::take(&mut self.pending),
+        })
+    }
+
     /// End the epoch: the delta of every shard written (by any means) since
     /// the previous checkpoint, with its bytes now, ascending by shard.
     pub fn checkpoint(&mut self) -> Result<ArenaDelta, TrackedArenaError> {
         let dirty = self.dirty_shards()?;
+        self.pending.clear();
+        self.retained = None;
         self.epoch += 1;
         let shards = dirty
             .into_iter()
@@ -361,6 +460,8 @@ impl TrackedArena {
         // from tracking as well, so a replica should not mix local writes
         // with replay.
         self.region.take_dirty()?;
+        self.retained = None;
+        self.pending.clear();
         self.epoch = delta.epoch;
         Ok(())
     }
@@ -383,6 +484,8 @@ impl TrackedArena {
             }
         }
         self.region.take_dirty()?;
+        self.retained = None;
+        self.pending.clear();
         self.epoch = image.epoch;
         Ok(())
     }

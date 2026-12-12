@@ -611,6 +611,105 @@ fn port_matches_the_rust_io_uring_driver() {
 }
 
 #[test]
+fn direct_reads_preserve_alignment_after_registered_slots_run_out() {
+    const ENTRIES: u32 = 16;
+    const BLOCK: usize = 4096;
+    const DIRECT_FILE: u64 = u64::MAX;
+    let Some(_reference) = open_reference(ENTRIES) else {
+        return;
+    };
+    let mut worker = Port::<usize>::new(ENTRIES).unwrap();
+    let slots = worker.fixed_available();
+    let file = tempfile(DIRECT_FILE);
+    let expected = vec![0x5a; BLOCK];
+    file.write_all_at(&expected, 0).unwrap();
+    file.sync_all().unwrap();
+    // SAFETY: the file is open and private to this test. F_SETFL only
+    // changes mutable status flags, leaving the access mode unchanged.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_DIRECT) } < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
+            eprintln!("temporary filesystem lacks direct I/O: {error}");
+            return;
+        }
+        panic!("enable direct I/O: {error}");
+    }
+    // Queue all slots and one fallback before polling. The driver copies
+    // into its own storage, so the Vec's alignment must not matter.
+    for tag in 0..=slots {
+        worker
+            .submit(Request {
+                file: file.try_clone().unwrap(),
+                buffer: vec![0; BLOCK],
+                continuation: tag,
+                operation: Operation::Read,
+                offset: 0,
+            })
+            .map_err(|(e, _)| e)
+            .unwrap();
+    }
+    assert_eq!(worker.fixed_available(), 0);
+    let mut tags = Vec::new();
+    while worker.pending() > 0 {
+        for c in worker.poll(true).unwrap() {
+            assert_eq!(c.result.unwrap(), BLOCK);
+            assert_eq!(c.request.buffer, expected);
+            tags.push(c.request.continuation);
+        }
+    }
+    tags.sort_unstable();
+    assert_eq!(tags, (0..=slots).collect::<Vec<_>>());
+    assert_eq!(worker.fixed_available(), slots);
+    eprintln!("direct reads validated on {slots} registered slots and one fallback");
+}
+
+#[test]
+fn registered_slots_are_local_and_return_on_terminal_completion() {
+    let Some(_reference) = open_reference(8) else {
+        return;
+    };
+    let mut worker = Port::<usize>::new(8).unwrap();
+    let capacity = worker.fixed_available();
+    if capacity == 0 {
+        eprintln!("kernel refused fixed buffer registration");
+        return;
+    }
+    let other = Port::<usize>::new(8).unwrap();
+    let independent = other.fixed_available();
+    let mut writers = Vec::new();
+    // One more than the registered capacity exercises the owned fallback.
+    for tag in 0..=capacity {
+        let (reader, writer) = pipe();
+        worker
+            .submit(Request {
+                file: reader,
+                buffer: vec![0; 4],
+                continuation: tag,
+                operation: Operation::Read,
+                offset: 0,
+            })
+            .map_err(|(e, _)| e)
+            .unwrap();
+        writers.push(writer);
+        assert_eq!(worker.fixed_available(), capacity.saturating_sub(tag + 1));
+    }
+    assert_eq!(other.fixed_available(), independent);
+    worker.cancel_all().unwrap();
+    assert_eq!(worker.fixed_available(), 0);
+    let mut released = Vec::new();
+    while worker.pending() > 0 {
+        for c in worker.poll(true).unwrap() {
+            assert!(c.result.is_err());
+            released.push(c.request.continuation);
+        }
+    }
+    released.sort_unstable();
+    assert_eq!(released, (0..=capacity).collect::<Vec<_>>());
+    assert_eq!(worker.fixed_available(), capacity);
+    eprintln!("validated {capacity} registered slots and one fallback");
+}
+
+#[test]
 fn shutdown_returns_every_owner_cancelled() {
     let Some(mut a) = open_reference(8) else {
         return;

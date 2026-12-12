@@ -185,3 +185,31 @@ fn a_rejected_capture_hands_the_image_back_for_retry() {
     .unwrap();
     assert_eq!(shard_bytes(&rebuilt), bytes(&arena));
 }
+
+#[test]
+fn shared_checkpoints_preserve_old_bytes_and_refresh_only_dirty_shards() {
+    let s = shard();
+    let mut arena = TrackedArena::new(3 * s, s).unwrap();
+    arena.write(s, &[7]).unwrap();
+    let first = arena.checkpoint_shared().unwrap();
+    assert_eq!(first.delta().shards.len(), 1);
+    // SAFETY: in bounds of the live mapping, outside any borrowed slice.
+    unsafe {
+        arena.as_mut_ptr().add(s).write_volatile(9);
+    }
+    let second = arena.checkpoint_shared().unwrap();
+    assert_eq!(second.shared_with(&first), 2);
+    assert_eq!(second.shard(1).unwrap()[0], 9);
+    assert_eq!(first.shard(1).unwrap()[0], 7);
+    let quiet = arena.checkpoint_shared().unwrap();
+    assert_eq!(quiet.shared_with(&second), 3);
+    assert!(quiet.delta().shards.is_empty());
+    arena.restore(&first.keyframe()).unwrap();
+    assert_eq!(arena.checkpoint_shared().unwrap().shard(1).unwrap()[0], 7);
+    arena.write(0, &[8]).unwrap();
+    arena.checkpoint().unwrap();
+    let last = arena.checkpoint_shared().unwrap();
+    drop(arena);
+    assert_eq!(last.shard(0).unwrap()[0], 8);
+    assert_eq!(second.shard(1).unwrap()[0], 9);
+}

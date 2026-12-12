@@ -111,6 +111,37 @@ impl FiberStack {
                 "fixed stack reservation overflows the address space",
             ));
         }
+        if let Some(mut idle) =
+            crate::fiber::stack_slab::take_covering(reservation_base, mapping_len)
+        {
+            // Move the guard above the new context page without ever
+            // unmapping the requested range. The cached stack is scrubbed.
+            // SAFETY: both ranges are page-aligned and owned by idle.
+            unsafe {
+                if libc::mprotect(idle.mapping.add(header_len).cast(), page, libc::PROT_NONE) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::mprotect(
+                    idle.mapping.cast(),
+                    header_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let tail = idle.mapping_len - mapping_len;
+                if tail != 0 && libc::munmap(idle.mapping.add(mapping_len).cast(), tail) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            idle.mapping_len = mapping_len;
+            idle.header_len = header_len;
+            return Ok(idle);
+        }
+        crate::fiber::stack_slab::release_overlapping(
+            reservation_base,
+            reservation_base + mapping_len,
+        );
         #[cfg(target_os = "linux")]
         let flags = MAP_FLAGS | libc::MAP_FIXED_NOREPLACE;
         #[cfg(target_os = "macos")]

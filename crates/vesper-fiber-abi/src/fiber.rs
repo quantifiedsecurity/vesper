@@ -32,6 +32,7 @@ use crate::data::DataFrame;
 use crate::evidence::EvidenceVector;
 use crate::image::{FiberImage, ImageError, RegisterFrame, StackImage};
 use crate::stack::FiberStack;
+pub(crate) mod stack_slab;
 use crate::switch::{initial_stack, vesper_fiber_switch};
 use std::any::Any;
 use std::cell::Cell;
@@ -187,6 +188,7 @@ unsafe extern "C" fn park_prepare(ctx: *mut FiberContext) -> u64 {
         };
         (*ctx).state = FiberState::Parked as u32;
         (*ctx).generation = generation;
+        crate::unwind::capture_on_park((*ctx).scheduler_sp);
     }
     1
 }
@@ -244,7 +246,7 @@ impl FiberConfig {
 
 pub struct Fiber {
     ctx: NonNull<FiberContext>,
-    stack: FiberStack,
+    stack: stack_slab::Lease,
     data: DataFrame,
     evidence: Rc<EvidenceVector>,
     /// Keeps the machine code alive while any frame on `stack` may return into
@@ -255,6 +257,8 @@ pub struct Fiber {
     /// The context lives in the stack reservation's context page (fixed
     /// stacks) rather than in its own heap allocation.
     ctx_in_stack: bool,
+    capture_scheduler: bool,
+    scheduler_image: Option<Box<StackImage>>,
 }
 
 impl fmt::Debug for Fiber {
@@ -280,10 +284,7 @@ impl Fiber {
         config: FiberConfig,
     ) -> io::Result<Self> {
         let fiber_id = allocate_fiber_id(&NEXT_FIBER)?;
-        let stack = match config.fixed_stack_base {
-            Some(base) => FiberStack::with_fixed_base(base, config.stack_size)?,
-            None => FiberStack::new(config.stack_size)?,
-        };
+        let stack = stack_slab::Lease::new(config.stack_size, config.fixed_stack_base)?;
         let data = DataFrame::new(config.data_bytes);
         let context = FiberContext {
             magic: CONTEXT_MAGIC,
@@ -341,7 +342,14 @@ impl Fiber {
             parks: 0,
             cancel_on_drop: true,
             ctx_in_stack,
+            capture_scheduler: false,
+            scheduler_image: None,
         })
+    }
+    /// Save the scheduler's active stack at each park, for host backtraces.
+    /// Opt-in because it copies stack memory. Never serialized in FiberImage.
+    pub fn capture_scheduler(&mut self, capture: bool) {
+        self.capture_scheduler = capture;
     }
     /// Whether this fiber's stack and context are at a fixed address, so
     /// that it can be imaged ([`Parked::image`]) and restored.
@@ -509,6 +517,8 @@ impl Fiber {
     /// Switch onto the fiber stack until it parks or exits.
     fn run(&mut self, signal: Option<ResumeSignal>) {
         let c = self.ctx.as_ptr();
+        let capture =
+            crate::unwind::capture::begin(self.capture_scheduler, self.stack.top() as u64);
         // SAFETY: the fiber is Created or Parked (checked by callers), so its
         // saved_sp holds a valid switch frame on the pinned stack.
         unsafe {
@@ -531,6 +541,7 @@ impl Fiber {
                 &raw const (*c).resume as u64,
             );
         }
+        self.scheduler_image = capture.finish();
         // The fiber has run past every reload point that could observe a
         // retired allocation.
         self.data.release_retired();
@@ -732,6 +743,21 @@ pub struct Parked {
 }
 
 impl Parked {
+    /// Include the last scheduler stack when captured and the table was
+    /// extended with `CfiTable::with_host`.
+    pub fn backtrace(
+        &self,
+        table: &crate::unwind::CfiTable,
+        max_frames: usize,
+    ) -> Result<crate::unwind::Backtrace, crate::unwind::UnwindError> {
+        crate::unwind::walk(
+            &self.stack_image(),
+            &self.register_frame(),
+            table,
+            max_frames,
+            self.fiber.scheduler_image.as_deref(),
+        )
+    }
     pub fn request(&self) -> ParkRequest {
         self.fiber.ctx().park
     }

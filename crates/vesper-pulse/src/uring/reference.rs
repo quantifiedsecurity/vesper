@@ -4,7 +4,7 @@
 //!
 //! `T` is the scheduler's owned one-shot continuation. `shutdown` returns every
 //! outstanding continuation for resumption with its completion/cancellation
-//! result. This module is not yet wired into native effect suspension.
+//! result. Native tasks can retain a parked fiber in that continuation.
 #![allow(unsafe_code)]
 use super::ShutdownError;
 use crate::driver::{
@@ -19,9 +19,6 @@ use std::{
 };
 
 const CANCEL_BIT: u64 = 1 << 63;
-const fn libc_eintr() -> i32 {
-    4 // EINTR on Linux
-}
 struct Ledger<T> {
     next: u64,
     requests: BTreeMap<RequestId, Request<T>>,
@@ -51,11 +48,25 @@ impl<T> Ledger<T> {
     }
     fn harvest(
         &mut self,
-        events: impl IntoIterator<Item = (u64, i32)>,
+        events: impl IntoIterator<Item = (u64, i32, u32)>,
     ) -> Result<Vec<Completion<T>>, PollError<T>> {
         let mut completed = vec![];
         let mut error = None;
-        for (id, result) in events {
+        for (id, result, flags) in events {
+            // SYS-01: F_MORE leaves the kernel free to use the same buffer
+            // again. Even a successful partial result is not a handoff.
+            if io_uring::cqueue::more(flags) {
+                let request = RequestId(id & !CANCEL_BIT);
+                let known = if id & CANCEL_BIT != 0 {
+                    self.cancellations.contains(&request)
+                } else {
+                    self.requests.contains_key(&request)
+                };
+                if !known {
+                    error.get_or_insert_with(|| io::Error::other("unknown nonterminal completion"));
+                }
+                continue;
+            }
             match self.complete(id, result) {
                 Ok(Some(completion)) => completed.push(completion),
                 Ok(None) => {}
@@ -85,11 +96,14 @@ impl<T> Ledger<T> {
             .requests
             .remove(&id)
             .ok_or_else(|| io::Error::other("unknown or duplicate I/O completion"))?;
-        let interrupted_by_cancel = self.cancel_requested.remove(&id) && result == -libc_eintr();
+        let interrupted_by_cancel = self.cancel_requested.remove(&id) && result == -libc::EINTR;
         let result = if interrupted_by_cancel {
             Err(crate::driver::cancelled_error())
         } else if result < 0 {
-            Err(io::Error::from_raw_os_error(-result))
+            Err(match result.checked_neg() {
+                Some(errno) => io::Error::from_raw_os_error(errno),
+                None => io::Error::other("invalid io_uring errno"),
+            })
         } else if result as usize > request.buffer.len() {
             Err(io::Error::other("kernel returned an invalid I/O length"))
         } else {
@@ -194,7 +208,7 @@ impl<T> IoDriver<T> {
         let Some(fd) = self.eventfd.get() else {
             return;
         };
-        if self.ring.submit().is_err() {
+        if self.ring.submit().is_err() || !self.ring.submission().is_empty() {
             signal(fd);
         }
     }
@@ -207,7 +221,7 @@ impl<T> IoDriver<T> {
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "I/O submission queue is full"))
     }
     pub fn cancel(&mut self, id: RequestId) -> io::Result<bool> {
-        if !self.ledger.requests.contains_key(&id) || self.ledger.cancellations.contains(&id) {
+        if !self.ledger.requests.contains_key(&id) || self.ledger.cancel_requested.contains(&id) {
             return Ok(false);
         }
         let entry = opcode::AsyncCancel::new(id.0)
@@ -265,10 +279,17 @@ impl<T> IoDriver<T> {
                 }
             }
         }
+        // A short submit can leave an SQE (including a cancellation)
+        // unpublished. Re-arm external pollers even if no CQE is due yet.
+        if let Some(fd) = self.eventfd.get()
+            && !self.ring.submission().is_empty()
+        {
+            signal(fd);
+        }
         let events = self
             .ring
             .completion()
-            .map(|e| (e.user_data(), e.result()))
+            .map(|e| (e.user_data(), e.result(), e.flags()))
             .collect::<Vec<_>>();
         self.ledger.harvest(events)
     }
@@ -342,17 +363,26 @@ impl<T> Drop for IoDriver<T> {
     fn drop(&mut self) {
         // Native typed owners will call shutdown explicitly. This defensive
         // path also makes ordinary Rust embedding memory safe on early errors.
-        let ids = self.ledger.requests.keys().copied().collect::<Vec<_>>();
-        for id in ids {
-            let _ = self.cancel(id);
-        }
+        // Defer arbitrary continuation destructors until every other buffer
+        // is either returned or quarantined. A panicking destructor must
+        // never unwind through a ledger of live kernel pointers.
+        let mut retired = Vec::new();
+        let cancelled = self.cancel_all().is_ok();
         while !self.ledger.requests.is_empty() {
-            if self.poll(true).is_err() {
-                // The kernel may still hold these addresses. Retain allocations
-                // on an irrecoverable driver error rather than freeing them.
-                std::mem::forget(std::mem::take(&mut self.ledger.requests));
+            match self.poll(cancelled) {
+                Ok(mut batch) => retired.append(&mut batch),
+                Err(mut e) => {
+                    retired.append(&mut e.completed);
+                    break;
+                }
+            }
+            // An unsubmitted cancellation may leave a read blocked forever.
+            if !cancelled {
                 break;
             }
+        }
+        if !self.ledger.requests.is_empty() {
+            std::mem::forget(std::mem::take(&mut self.ledger.requests));
         }
     }
 }
@@ -421,7 +451,7 @@ mod tests {
     fn failed_batch_keeps_all_harvested_continuations() {
         let mut ledger = Ledger::new();
         let id = ledger.insert(request(42)).unwrap_or_else(|_| panic!());
-        let failed = match ledger.harvest([(u64::MAX, 0), (id.0, 3)]) {
+        let failed = match ledger.harvest([(u64::MAX, 0, 0), (id.0, 3, 0)]) {
             Err(e) => e,
             Ok(_) => panic!("expected batch error"),
         };
@@ -430,14 +460,168 @@ mod tests {
         assert!(ledger.requests.is_empty());
     }
     #[test]
-    fn kernel_roundtrip_when_available() {
-        let mut driver = match IoDriver::new(8) {
-            Ok(driver) => driver,
-            Err(e) if matches!(e.raw_os_error(), Some(1 | 38 | 95)) => {
+    fn only_terminal_io_releases_the_continuation_in_either_cancel_order() {
+        const IORING_CQE_F_MORE: u32 = 1 << 1;
+        for ack_first in [true, false] {
+            let mut ledger = Ledger::new();
+            let id = ledger.insert(request(42)).unwrap_or_else(|_| panic!());
+            ledger.cancellations.insert(id);
+            ledger.cancel_requested.insert(id);
+            let ack = (id.0 | CANCEL_BIT, -libc::ENOENT, 0);
+            let more = (id.0, 3, IORING_CQE_F_MORE);
+            if ack_first {
+                assert!(ledger.harvest([ack]).unwrap().is_empty());
+            }
+            assert!(ledger.harvest([more, more]).unwrap().is_empty());
+            assert_eq!(ledger.requests[&id].buffer.len(), 16);
+            assert!(ledger.cancel_requested.contains(&id));
+            let done = ledger.harvest([(id.0, 5, 0)]).unwrap();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].request.continuation, 42);
+            assert_eq!(done[0].request.buffer.len(), 5);
+            if !ack_first {
+                assert!(ledger.harvest([ack]).unwrap().is_empty());
+            }
+            assert!(ledger.cancellations.is_empty());
+            assert!(ledger.cancel_requested.is_empty());
+            assert!(ledger.harvest([more]).is_err());
+        }
+    }
+    fn kernel_driver() -> Option<IoDriver<u64>> {
+        match IoDriver::new(8) {
+            Ok(driver) => Some(driver),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP)
+                ) =>
+            {
                 eprintln!("kernel io_uring validation unavailable: {e}");
-                return;
+                None
             }
             Err(e) => panic!("io_uring setup failed: {e}"),
+        }
+    }
+
+    #[test]
+    fn kernel_partial_submission_shutdown_reclaims_each_owner_once() {
+        use std::os::unix::net::UnixStream;
+        let Some(mut driver) = kernel_driver() else {
+            return;
+        };
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let mut reads = Vec::new();
+        for token in [1, 2] {
+            let mut owner = request(token);
+            owner.file = File::from(OwnedFd::from(reader.try_clone().unwrap()));
+            reads.push(driver.submit(owner).map_err(|(e, _)| e).unwrap());
+        }
+        // Hand the kernel only the first SQE. Shutdown must also submit
+        // and cancel the second one, which still references its owner.
+        // SAFETY: both SQEs are live and the signal mask is null.
+        let submitted = unsafe {
+            driver
+                .ring
+                .submitter()
+                .enter::<libc::sigset_t>(1, 0, 0, None)
+        }
+        .unwrap();
+        assert_eq!(submitted, 1);
+        assert_eq!(driver.ring.submission().len(), 1);
+        assert!(driver.cancel(reads[0]).unwrap());
+        assert_eq!(driver.pending(), 2);
+        let mut done = driver.shutdown().unwrap();
+        done.sort_by_key(|c| c.request.continuation);
+        assert_eq!(done.len(), 2);
+        for (c, token) in done.into_iter().zip([1, 2]) {
+            assert_eq!(c.request.continuation, token);
+            assert!(crate::driver::is_cancelled(&c.result.unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn kernel_cancel_after_completion_reports_no_match_and_keeps_the_result() {
+        let Some(mut driver) = kernel_driver() else {
+            return;
+        };
+        let id = driver.submit(request(7)).map_err(|(e, _)| e).unwrap();
+        driver.ring.submit_and_wait(1).unwrap();
+        // The read completed, but the scheduler has not harvested it yet.
+        assert!(driver.cancel(id).unwrap());
+        driver.ring.submit_and_wait(2).unwrap();
+        let events: Vec<_> = driver
+            .ring
+            .completion()
+            .map(|c| (c.user_data(), c.result(), c.flags()))
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, id.0);
+        assert_eq!(
+            (events[1].0, events[1].1),
+            (id.0 | CANCEL_BIT, -libc::ENOENT)
+        );
+        let done = driver.ledger.harvest(events).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].request.continuation, 7);
+        assert_eq!(done[0].result.as_ref().unwrap(), &0);
+        assert!(driver.shutdown().unwrap().is_empty());
+    }
+
+    #[test]
+    fn kernel_multishot_poll_keeps_its_owner_until_cancelled() {
+        use std::{io::Write, os::unix::net::UnixStream};
+        let Some(mut driver) = kernel_driver() else {
+            return;
+        };
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let mut owner = request(42);
+        owner.file = File::from(OwnedFd::from(reader));
+        let fd = types::Fd(owner.file.as_raw_fd());
+        let id = driver
+            .ledger
+            .insert(owner)
+            .unwrap_or_else(|_| panic!("ledger insert"));
+        let entry = opcode::PollAdd::new(fd, libc::POLLIN as u32)
+            .multi(true)
+            .build()
+            .user_data(id.0);
+        driver.push(&entry).unwrap();
+        writer.write_all(b"x").unwrap();
+        driver.ring.submit_and_wait(1).unwrap();
+        let first = driver.ring.completion().next().unwrap();
+        if first.result() == -libc::EINVAL {
+            driver
+                .ledger
+                .complete(first.user_data(), first.result())
+                .unwrap();
+            eprintln!("kernel lacks multishot poll");
+            return;
+        }
+        assert!(io_uring::cqueue::more(first.flags()));
+        assert!(first.result() & i32::from(libc::POLLIN) != 0);
+        assert!(
+            driver
+                .ledger
+                .harvest([(first.user_data(), first.result(), first.flags())])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(driver.pending(), 1);
+        assert!(driver.cancel(id).unwrap());
+        assert!(!driver.cancel(id).unwrap());
+        let done = driver.shutdown().unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].request.continuation, 42);
+        assert_eq!(
+            done[0].result.as_ref().unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+    }
+
+    #[test]
+    fn kernel_roundtrip_when_available() {
+        let Some(mut driver) = kernel_driver() else {
+            return;
         };
         let path = std::env::temp_dir().join(format!("vesper-uring-{}", std::process::id()));
         let file = std::fs::OpenOptions::new()

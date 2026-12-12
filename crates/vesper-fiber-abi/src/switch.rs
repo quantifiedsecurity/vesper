@@ -35,6 +35,7 @@ unsafe extern "C" {
     /// pointer produced by this function or by [`initial_stack`].
     pub fn vesper_fiber_switch(save_sp: *mut u64, load_sp: u64, arg: u64) -> u64;
     fn vesper_fiber_start();
+    pub(crate) fn vesper_fiber_start_return();
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -79,6 +80,9 @@ std::arch::global_asm!(
     "mov rdi, r12",
     "mov rsi, rax",
     "call rbx",
+    ".globl vesper_fiber_start_return",
+    ".hidden vesper_fiber_start_return",
+    "vesper_fiber_start_return:",
     "ud2",
     ".size vesper_fiber_start, .-vesper_fiber_start",
 );
@@ -132,7 +136,7 @@ macro_rules! aarch64_switch_body {
 #[cfg(target_arch = "aarch64")]
 macro_rules! aarch64_start_body {
     () => {
-        concat!("mov x1, x0\n", "mov x0, x20\n", "blr x19\n", "brk #0\n",)
+        concat!("mov x1, x0\n", "mov x0, x20\n", "blr x19\n")
     };
 }
 
@@ -152,6 +156,10 @@ std::arch::global_asm!(
     ".type vesper_fiber_start,%function",
     "vesper_fiber_start:",
     aarch64_start_body!(),
+    ".globl vesper_fiber_start_return",
+    ".hidden vesper_fiber_start_return",
+    "vesper_fiber_start_return:",
+    "brk #0",
     ".size vesper_fiber_start, .-vesper_fiber_start",
 );
 
@@ -173,6 +181,10 @@ std::arch::global_asm!(
     ".private_extern _vesper_fiber_start",
     "_vesper_fiber_start:",
     aarch64_start_body!(),
+    ".globl _vesper_fiber_start_return",
+    ".private_extern _vesper_fiber_start_return",
+    "_vesper_fiber_start_return:",
+    "brk #0",
 );
 
 /// Size of the saved switch frame in bytes (ABI v2).

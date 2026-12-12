@@ -18,18 +18,21 @@
 //!   switch), so the switch frame's return address is the park call site.
 //!
 //! The walk ends at the first return address that no CFI covers (normally
-//! the host's `fiber_main`, which calls the generated entry), at a zero
-//! return address, at a frame limit, or when the stack does not grow toward
-//! the top. Host Rust frames are not unwound: their CFI lives in the host
-//! binary's own sections (and on macOS mostly in compact unwind), which this
-//! table does not load. Only registers the target ABI makes callee-saved are
-//! reported; caller-saved registers have no recoverable value in a caller.
-//! Vector callee-saved registers (AArch64 d8–d15, Windows xmm6–xmm15) are
-//! reported for frame 0 from the switch frame but not unwound further.
+//! the host's `fiber_main`), at a zero return address or at the frame limit.
+//! [`CfiTable::with_host`] adds the current executable's unwind metadata.
+//! [`crate::Fiber::capture_scheduler`] and [`crate::Parked::backtrace`] also
+//! follow the switch back to the scheduler that last resumed the fiber.
+//! Only the saved ABI portions of vector registers are recoverable.
+use crate::abi::WORD_BYTES;
 use crate::image::{FrameAbi, RegisterFrame, StackImage};
 use crate::switch::SWITCH_FRAME_BYTES;
 use gimli::{BaseAddresses, CfaRule, EhFrame, LittleEndian, Register, RegisterRule, UnwindSection};
 use std::fmt;
+use std::sync::Arc;
+
+pub(crate) mod capture;
+mod host;
+pub(crate) use capture::capture_on_park;
 
 /// One function with CFI.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub struct CfiFunction {
 pub struct CfiTable {
     eh_frame: Vec<u8>,
     functions: Vec<CfiFunction>,
+    host: Option<Arc<host::Host>>,
 }
 
 impl fmt::Debug for CfiTable {
@@ -51,6 +55,7 @@ impl fmt::Debug for CfiTable {
         f.debug_struct("CfiTable")
             .field("eh_frame_bytes", &self.eh_frame.len())
             .field("functions", &self.functions)
+            .field("host", &self.host.is_some())
             .finish()
     }
 }
@@ -65,6 +70,7 @@ pub enum CfiError {
     /// Overlapping or empty function ranges.
     BadRange(String),
     Write(String),
+    Host(String),
 }
 
 impl fmt::Display for CfiError {
@@ -95,7 +101,14 @@ impl CfiTable {
         Ok(Self {
             eh_frame,
             functions,
+            host: None,
         })
+    }
+    /// Include unwind information from this process's main executable.
+    /// Generated ranges take precedence. Only walk images of this process.
+    pub fn with_host(mut self) -> Result<Self, CfiError> {
+        self.host = Some(Arc::new(host::Host::load().map_err(CfiError::Host)?));
+        Ok(self)
     }
     /// The raw `.eh_frame` bytes (absolute FDE addresses).
     pub fn eh_frame(&self) -> &[u8] {
@@ -128,9 +141,17 @@ pub struct UnwoundFrame {
     /// ABI order (rbp/x29 included). A register is listed only if its value
     /// is known.
     pub registers: Vec<(&'static str, u64)>,
+    /// Low 64 bits of d8–d15 or all 128 bits of xmm6–xmm15.
+    pub vector: Vec<(&'static str, u128)>,
 }
 
 impl UnwoundFrame {
+    pub fn get_vector(&self, name: &str) -> Option<u128> {
+        self.vector
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
+    }
     pub fn get(&self, name: &str) -> Option<u64> {
         self.registers
             .iter()
@@ -160,8 +181,7 @@ pub enum UnwindError {
     Truncated,
     /// A CFI rule needed memory outside the stack image.
     Unreadable { frame: usize, address: u64 },
-    /// A CFI rule this unwinder does not evaluate (DWARF expressions,
-    /// architectural rules), or a CFA register with no known value.
+    /// An unsupported CFI rule, or a CFA register with no known value.
     Unsupported { frame: usize, detail: String },
     /// The CFA did not move toward the stack top, or left the stack.
     BadCfa { frame: usize, cfa: u64 },
@@ -229,7 +249,9 @@ const ARCH: Arch = Arch {
     ra: gimli::X86_64::RA.0,
 };
 #[cfg(target_arch = "aarch64")]
-const ARCH: Arch = Arch {
+const ARCH: Arch = AARCH64;
+#[cfg(any(test, target_arch = "aarch64"))]
+const AARCH64: Arch = Arch {
     callee_saved: &[
         (gimli::AArch64::X19.0, "x19"),
         (gimli::AArch64::X20.0, "x20"),
@@ -247,136 +269,350 @@ const ARCH: Arch = Arch {
     ra: gimli::AArch64::X30.0,
 };
 
-/// Callee-saved state of one frame: DWARF register number to value.
-type Regs = Vec<(u16, u64)>;
+#[cfg(target_arch = "aarch64")]
+const VECTOR: &[(u16, &str)] = ARM_VECTOR;
+#[cfg(any(test, target_arch = "aarch64"))]
+const ARM_VECTOR: &[(u16, &str)] = &[
+    (gimli::AArch64::V8.0, "d8"),
+    (gimli::AArch64::V9.0, "d9"),
+    (gimli::AArch64::V10.0, "d10"),
+    (gimli::AArch64::V11.0, "d11"),
+    (gimli::AArch64::V12.0, "d12"),
+    (gimli::AArch64::V13.0, "d13"),
+    (gimli::AArch64::V14.0, "d14"),
+    (gimli::AArch64::V15.0, "d15"),
+];
+#[cfg(windows)]
+const VECTOR: &[(u16, &str)] = &[
+    (gimli::X86_64::XMM6.0, "xmm6"),
+    (gimli::X86_64::XMM7.0, "xmm7"),
+    (gimli::X86_64::XMM8.0, "xmm8"),
+    (gimli::X86_64::XMM9.0, "xmm9"),
+    (gimli::X86_64::XMM10.0, "xmm10"),
+    (gimli::X86_64::XMM11.0, "xmm11"),
+    (gimli::X86_64::XMM12.0, "xmm12"),
+    (gimli::X86_64::XMM13.0, "xmm13"),
+    (gimli::X86_64::XMM14.0, "xmm14"),
+    (gimli::X86_64::XMM15.0, "xmm15"),
+];
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+const VECTOR: &[(u16, &str)] = &[];
+const VECTOR_BYTES: usize = if cfg!(windows) {
+    crate::image::XMM_BYTES
+} else {
+    WORD_BYTES
+};
+const EXPRESSION_STEPS: u32 = 256;
 
-fn get(regs: &Regs, r: u16) -> Option<u64> {
-    regs.iter().find(|(n, _)| *n == r).map(|(_, v)| *v)
+type Regs = std::collections::BTreeMap<u16, u128>;
+type Eh<'a> = EhFrame<gimli::EndianSlice<'a, LittleEndian>>;
+
+struct Cursor<'a> {
+    stack: &'a StackImage,
+    index: usize,
+    sp: u64,
+    pc: u64,
+    regs: Regs,
 }
 
-/// Walk the frames of a parked fiber below its switch frame. `max_frames`
-/// bounds the walk (frame 0 included).
+struct Caller {
+    cfa: u64,
+    pc: u64,
+    regs: Regs,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(
+        stack: &'a StackImage,
+        frame: &RegisterFrame,
+        index: usize,
+    ) -> Result<Self, UnwindError> {
+        if frame.abi != FrameAbi::HOST {
+            return Err(UnwindError::WrongAbi(frame.abi));
+        }
+        let sp = stack
+            .saved_sp
+            .checked_add(SWITCH_FRAME_BYTES as u64)
+            .ok_or(UnwindError::Truncated)?;
+        if stack.bytes.len() < SWITCH_FRAME_BYTES || sp > stack.top {
+            return Err(UnwindError::Truncated);
+        }
+        let mut regs: Regs = ARCH
+            .callee_saved
+            .iter()
+            .filter_map(|(n, name)| frame.get(name).map(|v| (*n, u128::from(v))))
+            .collect();
+        for &(n, name) in VECTOR {
+            if let Some((_, value)) = frame.vector.iter().find(|(key, _)| *key == name) {
+                regs.insert(n, *value);
+            }
+        }
+        Ok(Self {
+            stack,
+            index,
+            sp,
+            pc: frame.return_address,
+            regs,
+        })
+    }
+
+    fn value(&self, r: Register) -> Option<u128> {
+        if r.0 == ARCH.sp {
+            Some(self.sp.into())
+        } else {
+            self.regs.get(&r.0).copied()
+        }
+    }
+
+    fn scalar(&self, r: Register) -> Result<u64, UnwindError> {
+        self.value(r)
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| self.unsupported(format!("unknown scalar register {}", r.0)))
+    }
+
+    fn read(&self, address: u64, width: usize) -> Result<u128, UnwindError> {
+        let bad = UnwindError::Unreadable {
+            frame: self.index,
+            address,
+        };
+        let Some(start) = address.checked_sub(self.stack.saved_sp) else {
+            return Err(bad);
+        };
+        if width == 0
+            || width > size_of::<u128>()
+            || address
+                .checked_add(width as u64)
+                .is_none_or(|end| end > self.stack.top)
+        {
+            return Err(bad);
+        }
+        let Some(bytes) = self.stack.bytes.get(start as usize..start as usize + width) else {
+            return Err(bad);
+        };
+        let mut value = [0; size_of::<u128>()];
+        value[..width].copy_from_slice(bytes);
+        Ok(u128::from_le_bytes(value))
+    }
+
+    fn unsupported(&self, detail: impl Into<String>) -> UnwindError {
+        UnwindError::Unsupported {
+            frame: self.index,
+            detail: detail.into(),
+        }
+    }
+    fn error(&self, e: gimli::Error) -> UnwindError {
+        UnwindError::Cfi {
+            frame: self.index,
+            detail: e.to_string(),
+        }
+    }
+
+    // Resolve a single DWARF location. No access to live process memory,
+    // including for DW_OP_deref. Bound back edges in untrusted expressions.
+    fn expression(
+        &self,
+        eh: &Eh<'_>,
+        encoding: gimli::Encoding,
+        expr: gimli::UnwindExpression<usize>,
+        cfa: Option<u64>,
+        load: Option<usize>,
+    ) -> Result<u128, UnwindError> {
+        use gimli::{EvaluationResult as Eval, Location, Value};
+        let mut eval = expr
+            .get(eh)
+            .map_err(|e| self.error(e))?
+            .evaluation(encoding);
+        eval.set_max_iterations(EXPRESSION_STEPS);
+        if let Some(cfa) = cfa {
+            eval.set_initial_value(cfa);
+        }
+        let mut status = eval.evaluate().map_err(|e| self.error(e))?;
+        loop {
+            status = match status {
+                Eval::Complete => break,
+                Eval::RequiresRegister { register, .. } => {
+                    eval.resume_with_register(Value::Generic(self.scalar(register)?))
+                }
+                Eval::RequiresMemory {
+                    address,
+                    size,
+                    space: None,
+                    ..
+                } => eval.resume_with_memory(Value::Generic(
+                    self.read(address, usize::from(size))? as u64,
+                )),
+                Eval::RequiresCallFrameCfa => eval.resume_with_call_frame_cfa(
+                    cfa.ok_or_else(|| self.unsupported("recursive CFA expression"))?,
+                ),
+                _ => return Err(self.unsupported("unsupported expression input")),
+            }
+            .map_err(|e| self.error(e))?;
+        }
+        let [piece] = eval.as_result() else {
+            return Err(self.unsupported("composite location"));
+        };
+        match piece.location {
+            Location::Address { address } => match load {
+                Some(width) => self.read(address, width),
+                None => Ok(address.into()),
+            },
+            Location::Register { register } => self
+                .value(register)
+                .ok_or_else(|| self.unsupported("unknown expression register")),
+            Location::Value { value } => value
+                .to_u64(u64::MAX)
+                .map(u128::from)
+                .map_err(|e| self.error(e)),
+            _ => Err(self.unsupported("unsupported expression location")),
+        }
+    }
+
+    fn dwarf(
+        &self,
+        eh: &Eh<'_>,
+        encoding: gimli::Encoding,
+        row: &gimli::UnwindTableRow<usize>,
+    ) -> Result<Caller, UnwindError> {
+        let cfa = match row.cfa() {
+            CfaRule::RegisterAndOffset { register, offset } => {
+                self.scalar(*register)?.wrapping_add_signed(*offset)
+            }
+            CfaRule::Expression(expr) => self.expression(eh, encoding, *expr, None, None)? as u64,
+        };
+        self.check_cfa(cfa)?;
+        let recover = |n: u16, width: usize| -> Result<Option<u128>, UnwindError> {
+            let r = Register(n);
+            let v = match row.register(r) {
+                RegisterRule::Undefined if n == ARCH.ra => None,
+                RegisterRule::SameValue | RegisterRule::Undefined => self.value(r),
+                RegisterRule::Offset(o) => Some(self.read(cfa.wrapping_add_signed(o), width)?),
+                RegisterRule::ValOffset(o) => Some(cfa.wrapping_add_signed(o).into()),
+                RegisterRule::Register(other) => self.value(other),
+                RegisterRule::Constant(v) => Some(v.into()),
+                RegisterRule::Expression(expr) => {
+                    Some(self.expression(eh, encoding, expr, Some(cfa), Some(width))?)
+                }
+                RegisterRule::ValExpression(expr) => {
+                    Some(self.expression(eh, encoding, expr, Some(cfa), None)?)
+                }
+                other => return Err(self.unsupported(format!("register {n} rule {other:?}"))),
+            };
+            Ok(v.map(|x| {
+                if width == WORD_BYTES {
+                    u128::from(x as u64)
+                } else {
+                    x
+                }
+            }))
+        };
+        let mut regs = Regs::new();
+        for (set, width) in [(ARCH.callee_saved, WORD_BYTES), (VECTOR, VECTOR_BYTES)] {
+            for &(n, _) in set {
+                if let Some(value) = recover(n, width)? {
+                    regs.insert(n, value);
+                }
+            }
+        }
+        let pc = recover(ARCH.ra, WORD_BYTES)?.unwrap_or_default() as u64;
+        Ok(Caller { cfa, pc, regs })
+    }
+
+    fn check_cfa(&self, cfa: u64) -> Result<(), UnwindError> {
+        if cfa <= self.sp || cfa > self.stack.top {
+            return Err(UnwindError::BadCfa {
+                frame: self.index,
+                cfa,
+            });
+        }
+        Ok(())
+    }
+
+    fn frame(&self, function: String, cfa: u64) -> UnwoundFrame {
+        UnwoundFrame {
+            pc: self.pc,
+            sp: self.sp,
+            cfa,
+            function,
+            registers: ARCH
+                .callee_saved
+                .iter()
+                .filter_map(|(n, name)| self.regs.get(n).map(|v| (*name, *v as u64)))
+                .collect(),
+            vector: VECTOR
+                .iter()
+                .filter_map(|(n, name)| self.regs.get(n).map(|v| (*name, *v)))
+                .collect(),
+        }
+    }
+}
+
+/// Walk a parked stack. A generated-only table still stops at the first
+/// unknown address. Use `with_host` to opt into host frames.
 pub fn unwind(
     stack: &StackImage,
     frame: &RegisterFrame,
     cfi: &CfiTable,
     max_frames: usize,
 ) -> Result<Backtrace, UnwindError> {
-    if frame.abi != FrameAbi::HOST {
-        return Err(UnwindError::WrongAbi(frame.abi));
-    }
-    if stack.bytes.len() < SWITCH_FRAME_BYTES {
-        return Err(UnwindError::Truncated);
-    }
-    let eh = EhFrame::new(&cfi.eh_frame, LittleEndian);
-    let bases = BaseAddresses::default().set_eh_frame(cfi.eh_frame.as_ptr() as u64);
-    let mut ctx = gimli::UnwindContext::new();
+    walk(stack, frame, cfi, max_frames, None)
+}
 
-    // Frame 0: the switch frame's registers; the switch returns to `pc`
-    // with the stack pointer just above the frame.
-    let mut regs: Regs = ARCH
-        .callee_saved
-        .iter()
-        .filter_map(|(n, name)| frame.get(name).map(|v| (*n, v)))
-        .collect();
-    let mut pc = frame.return_address;
-    let mut sp = stack.saved_sp + SWITCH_FRAME_BYTES as u64;
-    let mut frames = vec![];
+pub(crate) fn walk(
+    stack: &StackImage,
+    frame: &RegisterFrame,
+    cfi: &CfiTable,
+    max_frames: usize,
+    mut scheduler: Option<&StackImage>,
+) -> Result<Backtrace, UnwindError> {
+    let mut cursor = Cursor::new(stack, frame, 0)?;
+    let mut ctx = gimli::UnwindContext::new();
+    let mut frames = Vec::new();
     let stop = loop {
-        if pc == 0 {
+        if cursor.pc == 0 {
             break Stop::End;
         }
         if frames.len() == max_frames {
             break Stop::FrameLimit;
         }
-        let index = frames.len();
-        // `pc` is a return address: the call is the instruction before it.
-        let Some(function) = cfi.function_at(pc - 1) else {
+        let pc = cursor.pc;
+        let address = pc - 1;
+        let (function, next) = if let Some(function) = cfi.function_at(address) {
+            let eh = EhFrame::new(&cfi.eh_frame, LittleEndian);
+            let bases = BaseAddresses::default().set_eh_frame(cfi.eh_frame.as_ptr() as u64);
+            let fde = eh
+                .fde_for_address(&bases, address, EhFrame::cie_from_offset)
+                .map_err(|e| cursor.error(e))?;
+            let row = fde
+                .unwind_info_for_address(&eh, &bases, &mut ctx, address)
+                .map_err(|e| cursor.error(e))?;
+            (
+                function.name.clone(),
+                cursor.dwarf(&eh, fde.cie().encoding(), row)?,
+            )
+        } else if let Some(host) = &cfi.host {
+            if pc == crate::switch::vesper_fiber_start_return as *const () as u64 {
+                // Only this exact trampoline return site connects the stacks.
+                // The scheduler SP in a parked context is already stale.
+                let Some(saved) = scheduler.take() else {
+                    break Stop::End;
+                };
+                let registers = saved.register_frame().ok_or(UnwindError::Truncated)?;
+                cursor = Cursor::new(saved, &registers, frames.len())?;
+                continue;
+            }
+            let Some(step) = host.step(&cursor, address, &mut ctx)? else {
+                break Stop::NoCfi { pc };
+            };
+            step
+        } else {
             break Stop::NoCfi { pc };
         };
-        let fde = eh
-            .fde_for_address(&bases, pc - 1, EhFrame::cie_from_offset)
-            .map_err(|e| UnwindError::Cfi {
-                frame: index,
-                detail: e.to_string(),
-            })?;
-        let row = fde
-            .unwind_info_for_address(&eh, &bases, &mut ctx, pc - 1)
-            .map_err(|e| UnwindError::Cfi {
-                frame: index,
-                detail: e.to_string(),
-            })?;
-        let value_of = |r: Register| {
-            if r.0 == ARCH.sp {
-                Some(sp)
-            } else {
-                get(&regs, r.0)
-            }
-        };
-        let cfa = match row.cfa() {
-            CfaRule::RegisterAndOffset { register, offset } => value_of(*register)
-                .ok_or_else(|| UnwindError::Unsupported {
-                    frame: index,
-                    detail: format!("CFA register {} has no known value", register.0),
-                })?
-                .wrapping_add_signed(*offset),
-            CfaRule::Expression(_) => {
-                return Err(UnwindError::Unsupported {
-                    frame: index,
-                    detail: "CFA expression".into(),
-                });
-            }
-        };
-        if cfa <= sp || cfa > stack.top {
-            return Err(UnwindError::BadCfa { frame: index, cfa });
-        }
-        let read = |address: u64| {
-            stack.word_at(address).ok_or(UnwindError::Unreadable {
-                frame: index,
-                address,
-            })
-        };
-        let recover = |r: u16| -> Result<Option<u64>, UnwindError> {
-            Ok(match row.register(Register(r)) {
-                RegisterRule::Undefined => {
-                    // Callee-saved registers keep their value unless a rule
-                    // says otherwise; the return-address column has none.
-                    if r == ARCH.ra { None } else { get(&regs, r) }
-                }
-                RegisterRule::SameValue => value_of(Register(r)),
-                RegisterRule::Offset(o) => Some(read(cfa.wrapping_add_signed(o))?),
-                RegisterRule::ValOffset(o) => Some(cfa.wrapping_add_signed(o)),
-                RegisterRule::Register(other) => value_of(other),
-                RegisterRule::Constant(v) => Some(v),
-                other => {
-                    return Err(UnwindError::Unsupported {
-                        frame: index,
-                        detail: format!("register {r} rule {other:?}"),
-                    });
-                }
-            })
-        };
-        let mut caller: Regs = vec![];
-        for (n, _) in ARCH.callee_saved {
-            if let Some(v) = recover(*n)? {
-                caller.push((*n, v));
-            }
-        }
-        let ra = recover(ARCH.ra)?.unwrap_or(0);
-        frames.push(UnwoundFrame {
-            pc,
-            sp,
-            cfa,
-            function: function.name.clone(),
-            registers: ARCH
-                .callee_saved
-                .iter()
-                .filter_map(|(n, name)| get(&regs, *n).map(|v| (*name, v)))
-                .collect(),
-        });
-        regs = caller;
-        sp = cfa;
-        pc = ra;
+        cursor.check_cfa(next.cfa)?;
+        frames.push(cursor.frame(function, next.cfa));
+        cursor.index += 1;
+        cursor.regs = next.regs;
+        cursor.sp = next.cfa;
+        cursor.pc = next.pc;
     };
     Ok(Backtrace {
         frames,

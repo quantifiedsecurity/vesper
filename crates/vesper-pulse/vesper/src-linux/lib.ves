@@ -2384,7 +2384,7 @@ pub fn epoll_driver_close(in d: EpollDriver) -> u64 eff [Ffi[PulseSys]] {
 // The io_uring completion driver (`uring.rs`).
 //
 // The kernel performs each request itself, so a request's buffer is an
-// allocation (`malloc`, an address) the driver owns until the request's
+// allocation the driver owns until the request's
 // completion: the submitted bytes are copied in at submit and the result
 // copied out at completion. The submission and completion rings and the
 // submission entries are `mmap`ed from the ring descriptor; ring indices
@@ -2470,6 +2470,55 @@ pub struct UringDriver {
     cancellations: ChunkSeq[u64],
     cancel_requested: ChunkSeq[u64],
     eventfd: i32,
+    fixed_base: u64,
+    fixed_free: ChunkSeq[u64],
+}
+
+// One registered iovec per worker ring. Subranges all use buf_index
+// zero. A low memlock limit or an older kernel can refuse registration.
+const FIXED_SLOTS: u64 = 4;
+const FIXED_SLOT_BYTES: u64 = 4096;
+const DIRECT_IO_SECTOR_BYTES: u64 = 512;
+
+fn uring_fixed_bytes() -> u64 {
+    wrapping_mul(FIXED_SLOTS, FIXED_SLOT_BYTES)
+}
+
+fn uring_register_slab(fd: i32, inout free_slots: ChunkSeq[u64]) -> u64 eff [Ffi[PulseSys]] {
+    // O_DIRECT checks the kernel-facing address, not the caller's slice.
+    // Align the slab so every slot starts on a block boundary.
+    let base = PulseSys::memalign(FIXED_SLOT_BYTES, uring_fixed_bytes());
+    if base == 0 {
+        return 0;
+    }
+    let region = UringIoVec { base: base, len: uring_fixed_bytes() };
+    let (rc, _) = PulseSys::uring_register_buffers(
+        PulseSys::SYS_IO_URING_REGISTER,
+        widen_i64(fd),
+        PulseSys::IORING_REGISTER_BUFFERS,
+        in region,
+        1
+    );
+    if rc < 0 {
+        let _ = PulseSys::free(base);
+        return 0;
+    }
+    for slot in 0..FIXED_SLOTS {
+        free_slots.push(wrapping_add(base, wrapping_mul(slot, FIXED_SLOT_BYTES)));
+    }
+    base
+}
+
+pub fn uring_driver_fixed_available(in d: UringDriver) -> u64 {
+    d.fixed_free.len()
+}
+
+fn uring_release_buffer(inout d: UringDriver, buf: u64) eff [Ffi[PulseSys]] {
+    if d.fixed_base != 0 && wrapping_sub(buf, d.fixed_base) < uring_fixed_bytes() {
+        d.fixed_free.push(buf);
+    } else {
+        let _ = PulseSys::free(buf);
+    }
 }
 
 fn uring_request_at(in seq: ChunkSeq[UringRequest], idx: u64) -> UringRequest {
@@ -2633,6 +2682,8 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
     };
     let sq_tail = wrapping_add(sq_map, widen_u64(p.sq_tail));
     let tail = uring_get_word(sq_tail);
+    let mut fixed_free = ChunkSeq::new[u64]();
+    let fixed_base = uring_register_slab(fd, inout fixed_free);
     Result::Ok(UringDriver {
         fd: fd,
         sq_map: sq_map,
@@ -2657,6 +2708,8 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
         cancellations: ChunkSeq::new[u64](),
         cancel_requested: ChunkSeq::new[u64](),
         eventfd: -1,
+        fixed_base: fixed_base,
+        fixed_free: fixed_free,
     })
 }
 
@@ -2757,7 +2810,7 @@ fn uring_flush_for_outside_loop(in d: UringDriver) eff [Ffi[PulseSys]] {
     if d.eventfd < 0 {
         return;
     }
-    if uring_enter(in d, 0) != 0 {
+    if uring_enter(in d, 0) != 0 || uring_queued(in d) != 0 {
         uring_signal(d.eventfd);
     }
 }
@@ -2790,7 +2843,22 @@ pub fn uring_driver_submit(
     if d.next >= uring_cancel_bit() {
         return Result::Err(io_error_ids_exhausted());
     }
-    let buf = PulseSys::malloc(if len == 0 { 1 } else { len });
+    let fixed = if len > 0 && len <= FIXED_SLOT_BYTES {
+        match d.fixed_free.pop() {
+            Option::Some(addr) => addr,
+            Option::None => 0,
+        }
+    } else {
+        0
+    };
+    let buf = if fixed != 0 {
+        fixed
+    } else if len != 0 && len % DIRECT_IO_SECTOR_BYTES == 0 {
+        // A full ring or a large request must preserve the same alignment.
+        PulseSys::memalign(FIXED_SLOT_BYTES, len)
+    } else {
+        PulseSys::malloc(if len == 0 { 1 } else { len })
+    };
     if buf == 0 {
         return Result::Err(PulseSys::ENOMEM_ERR);
     }
@@ -2799,7 +2867,13 @@ pub fn uring_driver_submit(
     }
     let id = RequestId { bits: d.next };
     d.next = wrapping_add(d.next, 1);
-    let opcode = if is_read(op) {
+    let opcode = if fixed != 0 {
+        if is_read(op) {
+            PulseSys::IORING_OP_READ_FIXED
+        } else {
+            PulseSys::IORING_OP_WRITE_FIXED
+        }
+    } else if is_read(op) {
         PulseSys::IORING_OP_READ
     } else {
         PulseSys::IORING_OP_WRITE
@@ -2809,7 +2883,7 @@ pub fn uring_driver_submit(
         uring_sqe(opcode, fd, offset, buf, wrapping_u32(len), id.bits)
     );
     if pushed != 0 {
-        let _ = PulseSys::free(buf);
+        uring_release_buffer(inout d, buf);
         return Result::Err(io_error_queue_full());
     }
     d.requests.push(UringRequest {
@@ -2843,7 +2917,7 @@ pub fn uring_driver_cancel(
     id: RequestId
 ) -> Result[bool, u32] eff [Ffi[PulseSys]] {
     if uring_request_index(in d, id.bits) >= d.requests.len()
-        || uring_u64_index(in d.cancellations, id.bits) < d.cancellations.len()
+        || uring_u64_index(in d.cancel_requested, id.bits) < d.cancel_requested.len()
     {
         return Result::Ok(false);
     }
@@ -2910,6 +2984,8 @@ pub fn uring_driver_eventfd(inout d: UringDriver) -> Result[i32, u32] eff [Ffi[P
     Result::Ok(efd)
 }
 
+const IORING_CQE_F_MORE: u32 = 2;
+
 // Account for one completion (`user_data`, `res`): appends the request's
 // completion and buffer to `out`, or nothing for a cancellation's own
 // completion; 0 or the error.
@@ -2917,10 +2993,18 @@ fn uring_complete(
     inout d: UringDriver,
     user_data: u64,
     res: i32,
+    flags: u32,
     inout r#out: UringPoll
 ) -> u32 eff [Ffi[PulseSys]] {
+    let more = (flags & IORING_CQE_F_MORE) != 0;
     if (user_data & uring_cancel_bit()) != 0 {
         let id = user_data ^ uring_cancel_bit();
+        if more {
+            if uring_u64_index(in d.cancellations, id) >= d.cancellations.len() {
+                return io_error_unexpected_cancel();
+            }
+            return 0;
+        }
         if !uring_u64_remove(inout d.cancellations, id) {
             return io_error_unexpected_cancel();
         }
@@ -2930,13 +3014,19 @@ fn uring_complete(
     if i >= d.requests.len() {
         return io_error_unknown_event();
     }
+    // SYS-01: only a terminal CQE for this request ends kernel ownership.
+    // Never read, free or hand out the buffer while another shot is possible.
+    if more {
+        return 0;
+    }
     let r = uring_request_at(in d.requests, i);
     let n = d.requests.len();
     for j in i..wrapping_sub(n, 1) {
         let _ok = d.requests.try_set(j, uring_request_at(in d.requests, wrapping_add(j, 1)));
     }
     let _popped = d.requests.pop();
-    let interrupted = uring_u64_remove(inout d.cancel_requested, r.id.bits) && res == -4;
+    let interrupted = uring_u64_remove(inout d.cancel_requested, r.id.bits)
+        && res == wrapping_sub(0, wrapping_i32(PulseSys::EINTR_ERR));
     let (ok, bytes, errno) = if interrupted {
         (false, 0, PulseSys::ECANCELED_ERR)
     } else if res < 0 {
@@ -2952,7 +3042,7 @@ fn uring_complete(
     if keep > 0 {
         let _ = PulseSys::get_bytes(r.buf, inout r#out.data[at..wrapping_add(at, keep)]);
     }
-    let _ = PulseSys::free(r.buf);
+    uring_release_buffer(inout d, r.buf);
     r#out.completions.push(IoCompletion {
         id: r.id,
         token: r.token,
@@ -2996,6 +3086,10 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
         }
         break;
     }
+    // A short submit must wake an outside loop to flush the remaining SQEs.
+    if d.eventfd >= 0 && uring_queued(in d) != 0 {
+        uring_signal(d.eventfd);
+    }
     let head = uring_get_word(d.cq_head);
     let tail = uring_get_word(d.cq_tail);
     PulseSys::ring_fence();
@@ -3031,7 +3125,7 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
                     flags: 0,
                 },
         };
-        let e = uring_complete(inout d, c.user_data, c.res, inout r#out);
+        let e = uring_complete(inout d, c.user_data, c.res, c.flags, inout r#out);
         if e != 0 && r#out.error == 0 {
             r#out.error = e;
         }
@@ -3079,20 +3173,14 @@ pub fn uring_driver_shutdown(inout d: UringDriver) -> UringPoll eff [Ffi[PulseSy
 // fails the kernel may still hold the remaining buffers, which are kept
 // (not freed); the result is how many.
 pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
-    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..d.requests.len() {
-        ids.push(uring_request_at(in d.requests, i).id.bits);
-    }
-    for i in 0..ids.len() {
-        let rid = RequestId { bits: u64_at(in ids, i) };
-        let _ = uring_driver_cancel(inout d, rid);
-    }
+    // Do not block on a read whose cancellation could not be queued.
+    let cancelled = uring_driver_cancel_all(inout d) == 0;
     loop {
         if d.requests.len() == 0 {
             break;
         }
-        let p = uring_driver_poll(inout d, true);
-        if p.error != 0 {
+        let p = uring_driver_poll(inout d, cancelled);
+        if p.error != 0 || !cancelled {
             break;
         }
     }
@@ -3104,6 +3192,12 @@ pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
         let _ = PulseSys::close(d.eventfd);
     }
     let _ = PulseSys::close(d.fd);
+    // The last terminal CQE returns the last slot. Never free a slab
+    // containing even one subrange the kernel could still access.
+    if d.fixed_base != 0 && d.fixed_free.len() == FIXED_SLOTS {
+        let _ = PulseSys::free(d.fixed_base);
+        d.fixed_base = 0;
+    }
     kept
 }
 

@@ -760,6 +760,18 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         }
     }
 
+    let session = if command == "build" || (command == "emit" && format == "object") {
+        native::session::pulse_bindings(&checked.world, &entry)
+    } else {
+        None
+    };
+    if session.is_some()
+        && (!verifiers.is_empty()
+            || verifier_policy.is_some()
+            || !vesper::native_verifiers::capability_verifiers(&checked.world).is_empty())
+    {
+        return Err("native verification is unavailable for Pulse sessions".into());
+    }
     match command.as_str() {
         "run" => {
             let f = checked
@@ -867,7 +879,8 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
                 .get("main")
                 .ok_or("missing main function")?;
             if !f.params.is_empty()
-                || !(vesper::numeric::is_integer_name(f.result.name())
+                || !(session.is_some()
+                    || vesper::numeric::is_integer_name(f.result.name())
                     || matches!(f.result.name(), "Unit" | ""))
             {
                 return Err(
@@ -875,6 +888,29 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
                 );
             }
             let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
+            if let Some(bindings) = session {
+                let runtime = native::session::runtime_path().map_err(|e| e.to_string())?;
+                let explicit = (linker != DEFAULT_C_DRIVER).then(|| std::path::Path::new(&linker));
+                native::session::build_executable(
+                    &checked.world,
+                    &entry,
+                    &bindings,
+                    &runtime,
+                    &path,
+                    native::session::ExecutableOptions {
+                        target: target.as_deref(),
+                        linker: explicit,
+                        optimize: opt,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                ui.artifact(&path);
+                println!("built {}", path.display());
+                if tee_measure {
+                    measure_tee(&path)?;
+                }
+                return Ok(());
+            }
             let partition = native_dependencies.as_ref().and_then(|deps| {
                 deps.aot_partition(
                     &module,
@@ -931,6 +967,17 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
             "lean" => write(output, lean::extract(&checked.world)?.as_bytes())?,
             "object" => {
                 let path = output.ok_or("object output requires -o <path>")?;
+                if let Some(bindings) = session {
+                    let bytes = native::session::executable_object(
+                        &checked.world,
+                        &entry,
+                        &bindings,
+                        target.as_deref(),
+                        opt,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    return vesper::atomic_file::atomic_write(&path, &bytes);
+                }
                 let (bytes, _) = native_code(
                     checked.ir_input(),
                     &entry,

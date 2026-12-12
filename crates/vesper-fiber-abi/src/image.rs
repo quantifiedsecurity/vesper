@@ -151,7 +151,7 @@ const WINDOWS_GENERAL: usize = 216;
 const WINDOWS_RBP: usize = 272;
 const WINDOWS_RETURN_ADDRESS: usize = 280;
 /// Bytes of one saved xmm register.
-const XMM_BYTES: usize = size_of::<u128>();
+pub(crate) const XMM_BYTES: usize = size_of::<u128>();
 
 const fn host_abi() -> FrameAbi {
     #[cfg(all(target_arch = "x86_64", not(windows)))]

@@ -171,6 +171,39 @@ fn collect(rx: &mpsc::Receiver<(u64, Vec<u8>)>, n: usize) -> Vec<(u64, Vec<u8>)>
 }
 
 #[test]
+fn a_thief_can_start_a_child_before_the_parent_returns() {
+    const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+    enum Fork {
+        Parent(Spawner<Self>),
+        Child(mpsc::Sender<()>),
+    }
+    impl Resume for Fork {
+        fn resume(self, _: Event) -> Step<Self> {
+            match self {
+                Self::Parent(spawner) => {
+                    let (tx, rx) = mpsc::channel();
+                    spawner.spawn(Self::Child(tx)).map_err(|(e, _)| e).unwrap();
+                    rx.recv_timeout(CHILD_TIMEOUT)
+                        .expect("child was not published for stealing");
+                }
+                Self::Child(tx) => tx.send(()).unwrap(),
+            }
+            Step::Complete(vec![])
+        }
+    }
+    for kind in kinds() {
+        let pool = Pool::new(PoolConfig::new(2).lifo_slot(false))
+            .unwrap()
+            .start(factory::<Fork>(kind))
+            .unwrap();
+        pool.spawn(Fork::Parent(pool.spawner()))
+            .map_err(|(e, _)| e)
+            .unwrap();
+        pool.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn an_idle_pool_stays_alive_and_takes_spawns_from_many_threads() {
     for kind in kinds() {
         eprintln!("long-lived pool on {kind}");

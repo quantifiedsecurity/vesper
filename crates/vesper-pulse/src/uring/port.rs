@@ -65,6 +65,11 @@ impl<T> IoDriver<T> {
     pub fn pending(&self) -> usize {
         port::uring_pending(&self.inner.borrow()) as usize
     }
+    /// Immediately available subranges of this ring's registered buffer.
+    /// Registration is optional on systems with a low locked-memory limit.
+    pub fn fixed_available(&self) -> usize {
+        port::uring_fixed_available(&self.inner.borrow()) as usize
+    }
     pub fn submit(&mut self, request: Request<T>) -> Result<RequestId, (io::Error, Request<T>)> {
         let token = self.slab.next_token();
         let write = request.operation == Operation::Write;
@@ -181,9 +186,33 @@ impl<T> CompletionDriver<T> for IoDriver<T> {
 
 impl<T> Drop for IoDriver<T> {
     fn drop(&mut self) {
-        // The Vesper driver cancels and waits out every request, then unmaps
-        // the rings; when a wait fails it keeps the buffers the kernel may
-        // still hold (they are its own allocations, not the slab's).
-        port::uring_close(self.inner.get_mut());
+        // Retire each terminal CQE from the slab even if the rest of its
+        // batch failed. Delay user destructors until the live owners have
+        // been quarantined, in case a destructor unwinds.
+        let mut retired = Vec::new();
+        let cancelled = self.cancel_all().is_ok();
+        while self.pending() != 0 {
+            match self.poll(cancelled) {
+                Ok(mut batch) => retired.append(&mut batch),
+                Err(mut failure) => {
+                    retired.append(&mut failure.completed);
+                    break;
+                }
+            }
+            if !cancelled {
+                break;
+            }
+        }
+        // The Vesper driver owns the actual kernel buffers and keeps any
+        // whose original requests are still outstanding on close.
+        let inner = self.inner.get_mut();
+        let kept = port::uring_close(inner);
+        if kept != 0 {
+            // Close makes one last drain attempt. Its remaining request
+            // table lives in the driver handle, independent of the mappings.
+            let pending = inner.as_ref().requests();
+            self.slab
+                .quarantine_pending(kept, pending.iter().map(|r| r.token));
+        }
     }
 }

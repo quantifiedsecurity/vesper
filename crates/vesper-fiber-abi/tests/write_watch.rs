@@ -256,3 +256,65 @@ fn reading_untouched_pages_is_not_a_write() {
     region.read(0, &mut all).unwrap();
     assert_eq!(region.take_dirty().unwrap(), vec![2]);
 }
+
+#[test]
+fn the_registry_grows_beyond_the_first_block_and_snapshots_survive_unmap() {
+    let page = page_size();
+    let mut regions: Vec<_> = (0..150)
+        .map(|_| TrackedRegion::new(page).unwrap())
+        .collect();
+    for region in &mut regions {
+        region.arm().unwrap();
+    }
+    for (i, region) in regions.iter_mut().enumerate() {
+        region.write(0, &[i as u8]).unwrap();
+    }
+    for region in &mut regions {
+        assert_eq!(region.take_dirty().unwrap(), [0]);
+    }
+    let last = regions.last_mut().unwrap();
+    assert!(last.snapshot_pages(1, page - 1).is_err());
+    let image = last.snapshot_pages(0, page).unwrap();
+    last.write(0, &[255]).unwrap();
+    drop(regions);
+    assert_eq!(image.bytes()[0], 149);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn async_write_protect_tracks_unpopulated_pages_in_multiple_scan_batches() {
+    const PAGES: usize = 300;
+    const STRIDE: usize = 2;
+    let page = page_size();
+    let mut region = match TrackedRegion::new_async_wp(PAGES * page) {
+        Ok(region) => region,
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EINVAL | libc::ENOTTY)
+            ) || e.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            eprintln!("asynchronous write protection unavailable: {e}");
+            return;
+        }
+        Err(e) => panic!("async_wp setup: {e}"),
+    };
+    assert_eq!(region.mechanism(), Mechanism::AsyncWriteProtect);
+    region.arm().unwrap();
+    let touched: Vec<_> = (0..PAGES).step_by(STRIDE).collect();
+    for &index in &touched {
+        // SAFETY: the page is inside the live, exclusively held mapping.
+        unsafe {
+            region.as_mut_ptr().add(index * page).write_volatile(1);
+        }
+    }
+    assert_eq!(region.take_dirty().unwrap(), touched);
+    assert_eq!(region.serviced_faults(), 0);
+    assert!(region.take_dirty().unwrap().is_empty());
+    region.write(page, &[3]).unwrap();
+    assert_eq!(region.disarm().unwrap(), [1]);
+    region.write(page, &[4]).unwrap();
+    region.arm().unwrap();
+    assert!(region.take_dirty().unwrap().is_empty());
+    eprintln!("exercised userfaultfd WP_ASYNC and PAGEMAP_SCAN");
+}

@@ -372,11 +372,15 @@ impl Linker {
 
     /// The command that links `objects` into `output`.
     pub fn command(&self, objects: &[PathBuf], output: &Path) -> Command {
+        self.command_for(objects, output, &RUNTIME_LIBRARIES)
+    }
+
+    fn command_for(&self, objects: &[PathBuf], output: &Path, libraries: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
         if self.flavor == LinkerFlavor::RustLld {
             command.args(["-flavor", "link"]);
         }
-        command.args(link_args(objects, output));
+        command.args(console_args(objects, output, libraries));
         for (key, value) in &self.env {
             command.env(key, value);
         }
@@ -422,6 +426,10 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 /// MSVC-style arguments that link `objects` into the console executable
 /// `output` against [`RUNTIME_LIBRARIES`].
 pub fn link_args(objects: &[PathBuf], output: &Path) -> Vec<OsString> {
+    console_args(objects, output, &RUNTIME_LIBRARIES)
+}
+
+fn console_args(objects: &[PathBuf], output: &Path, libraries: &[&str]) -> Vec<OsString> {
     let mut out = OsString::from("/OUT:");
     out.push(output.as_os_str());
     let mut args: Vec<OsString> = [
@@ -436,7 +444,7 @@ pub fn link_args(objects: &[PathBuf], output: &Path) -> Vec<OsString> {
     .collect();
     args.push(out);
     args.extend(objects.iter().map(|o| o.as_os_str().to_os_string()));
-    args.extend(RUNTIME_LIBRARIES.iter().map(OsString::from));
+    args.extend(libraries.iter().map(OsString::from));
     args
 }
 
@@ -459,12 +467,44 @@ pub fn link(
     output: &Path,
     linker: Option<&Path>,
 ) -> Result<PathBuf, WindowsNativeError> {
+    link_with_runtime(objects, output, linker, None)
+}
+
+pub(super) fn link_with_runtime(
+    objects: &[PathBuf],
+    output: &Path,
+    linker: Option<&Path>,
+    runtime: Option<&Path>,
+) -> Result<PathBuf, WindowsNativeError> {
     let linker = match linker {
         Some(path) => Linker::explicit(path).with_library_environment(),
         None => Linker::find()?,
     };
     let output = output.to_path_buf();
-    let result = linker.command(objects, &output).output().map_err(|e| {
+    let mut command = if let Some(runtime) = runtime {
+        // From vesper-pulse-rt's --print=native-static-libs, with the
+        // dynamic CRT used by the standard MSVC target.
+        const SESSION_LIBRARIES: &[&str] = &[
+            "advapi32.lib",
+            "cfgmgr32.lib",
+            "kernel32.lib",
+            "user32.lib",
+            "msvcrt.lib",
+            "ucrt.lib",
+            "vcruntime.lib",
+            "ntdll.lib",
+            "userenv.lib",
+            "ws2_32.lib",
+            "dbghelp.lib",
+            "synchronization.lib",
+        ];
+        let mut command = linker.command_for(objects, &output, SESSION_LIBRARIES);
+        command.arg(runtime);
+        command
+    } else {
+        linker.command(objects, &output)
+    };
+    let result = command.output().map_err(|e| {
         WindowsNativeError::Io(format!(
             "could not invoke native linker '{}': {e}",
             linker.program.display()
