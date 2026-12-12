@@ -29,6 +29,8 @@ mod binding;
 #[cfg(vesper_port)]
 mod ported;
 #[cfg(vesper_port)]
+pub use binding::{Dispatch, Workers};
+#[cfg(vesper_port)]
 pub use ported::Simulator;
 
 /// Which build this is: `"vesper"` for the port, `"rust"` for the seed.

@@ -46,6 +46,8 @@ pub const TEE_TOOL: &str = "tee";
 
 /// The tool binary `vesper verify --refute` runs (it links Crucible).
 pub const REFUTE_TOOL: &str = "refute";
+pub const SIM_TOOL: &str = "sim";
+pub const SIM_OPTION: &str = "--sim";
 
 /// The Wasmtime host lives in Loom's sandbox crate.
 pub const SANDBOX_TOOL: &str = "script-sandbox";
@@ -75,6 +77,8 @@ pub fn locate(tool: &str) -> Option<PathBuf> {
         }
         let crate_dir = if tool == SANDBOX_TOOL {
             "../crates/vesper-loom-sandbox/bin"
+        } else if tool == SIM_TOOL {
+            "../crates/vesper-sim-session/bin"
         } else {
             "../crates/vesper-tools/bin"
         };
@@ -114,6 +118,9 @@ fn executable(path: &Path) -> bool {
 
 /// The error for a known tool whose binary is missing.
 pub fn missing(tool: &str) -> String {
+    if tool == SIM_TOOL {
+        return "missing vesper-sim for test --sim; build it with cargo build -p vesper-sim-session and install it beside vesper".into();
+    }
     if tool == SANDBOX_TOOL {
         return "script sandbox host `vesper-script-sandbox` is missing; build it with \
             `cargo build -p vesper-loom-sandbox --bin vesper-script-sandbox` and install it beside vesper".into();

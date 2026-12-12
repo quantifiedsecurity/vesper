@@ -32,8 +32,12 @@ What is proved, about this model only:
   sleep set, every Mazurkiewicz trace class of maximal executions within the
   depth bound is visited by at least one explored execution.
 
-Not modelled, and not proved: FG05 persistent (backtracking) sets, which
-Crucible uses on top of sleep sets to avoid starting most branches at all;
+* `backtrack_complete` also permits a state-specific backtracking list,
+  assuming each nonempty maximal execution meets a selected action after
+  a prefix independent of that action.
+
+Remaining obligations include proving that FG05 race discovery in Crucible
+constructs lists with this property for every explored prefix,
 preemption bounding; state caching; timers that are disabled by deliveries
 (Crucible makes them dependent with everything, so `Commutes` is only needed
 for pairs it calls independent); and the agreement of Crucible's declared
@@ -227,13 +231,14 @@ variable {step acts indep}
 
 theorem exploreAt_complete
     (hcomm : Commutes step indep) (m : Nat)
+    {search : σ → List α → List (List α)}
     (IH : ∀ (s : σ) (sl w : List α) (t : σ), run step s w = some t →
       maximal step acts t = true → w.length ≤ m → (∀ q ∈ sl, ¬ CanStart indep w q) →
-      ∃ v ∈ explore step acts indep m s sl, Equiv indep w v)
+      ∃ v ∈ search s sl, Equiv indep w v)
     {s t : σ} {w : List α} (hw : run step s w = some t) (ht : maximal step acts t = true)
     (hlen : w.length ≤ m + 1) :
     ∀ (L sl : List α), (∀ q ∈ sl, ¬ CanStart indep w q) → (∃ p ∈ L, CanStart indep w p) →
-      ∃ v ∈ exploreAt step indep (explore step acts indep m) s L sl, Equiv indep w v := by
+      ∃ v ∈ exploreAt step indep search s L sl, Equiv indep w v := by
   intro L
   induction L with
   | nil =>
@@ -382,6 +387,66 @@ theorem every_trace_class_visited
     explore_complete hcomm hacts n s0 [] w t hw ht hlen (fun _ h => by cases h)
   ⟨v, hv, he, run_equiv hcomm he hw⟩
 
+/-- A sufficient persistence condition on the *final* backtracking lists.
+The state may include a history. The first selected action in an execution
+can cross the preceding actions without changing the trace class. -/
+def Persistent (step : σ → α → Option σ) (acts : List α)
+    (indep : α → α → Bool) (pick : σ → List α) : Prop :=
+  ∀ s t a w, run step s (a :: w) = some t → maximal step acts t = true →
+    ∃ u q v, a :: w = u ++ q :: v ∧ q ∈ pick s ∧ ∀ x ∈ u, indep x q = true
+
+omit [DecidableEq α] in
+theorem move_selected (u v : List α) (q : α) (h : ∀ x ∈ u, indep x q = true) :
+    CanStart indep (u ++ q :: v) q := by
+  induction u with
+  | nil => exact ⟨v, Equiv.refl _⟩
+  | cons a u ih =>
+    obtain ⟨z, hz⟩ := ih (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    exact ⟨a :: z, front_swap (Equiv.refl _) hz (h a List.mem_cons_self)⟩
+
+def backtrack (step : σ → α → Option σ) (acts : List α)
+    (indep : α → α → Bool) (pick : σ → List α) : Nat → σ → List α → List (List α)
+  | 0, s, _ => if maximal step acts s then [[]] else []
+  | n + 1, s, sl =>
+    if maximal step acts s then [[]]
+    else exploreAt step indep (backtrack step acts indep pick n) s (pick s) sl
+
+theorem backtrack_complete
+    (hcomm : Commutes step indep)
+    (hacts : ∀ (s s' : σ) (a : α), step s a = some s' → a ∈ acts)
+    {pick : σ → List α} (hp : Persistent step acts indep pick) :
+    ∀ (n : Nat) (s : σ) (sl w : List α) (t : σ), run step s w = some t →
+      maximal step acts t = true → w.length ≤ n → (∀ q ∈ sl, ¬ CanStart indep w q) →
+      ∃ v ∈ backtrack step acts indep pick n s sl, Equiv indep w v := by
+  intro n
+  induction n with
+  | zero =>
+    intro s sl w t hw ht hlen _
+    cases w with
+    | nil =>
+      simp only [run, Option.some.injEq] at hw
+      subst t
+      exact ⟨[], by simp [backtrack, ht], Equiv.refl _⟩
+    | cons => simp at hlen
+  | succ m ih =>
+    intro s sl w t hw ht hlen hsl
+    cases w with
+    | nil =>
+      simp only [run, Option.some.injEq] at hw
+      subst t
+      exact ⟨[], by simp [backtrack, ht], Equiv.refl _⟩
+    | cons a w =>
+      obtain ⟨s1, h1, _⟩ := run_cons hw
+      have hnm : maximal step acts s = false := by
+        unfold maximal
+        rw [List.all_eq_false]
+        exact ⟨a, hacts s s1 a h1, by simp [h1]⟩
+      obtain ⟨u, q, v, he, hq, hind⟩ := hp s t a w hw ht
+      unfold backtrack
+      rw [ite_eq_right (by simp [hnm])]
+      apply exploreAt_complete hcomm m ih hw ht hlen (pick s) sl hsl
+      exact ⟨q, hq, he.symm ▸ move_selected u v q hind⟩
+
 end Model
 
 end CrucibleDpor
@@ -393,3 +458,4 @@ end CrucibleDpor
 #print axioms CrucibleDpor.explore_sound
 #print axioms CrucibleDpor.explore_complete
 #print axioms CrucibleDpor.every_trace_class_visited
+#print axioms CrucibleDpor.backtrack_complete

@@ -6,6 +6,23 @@
 use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dispatch { pub task: u64, pub worker: u64, pub victim: u64, pub stolen: u64, pub pinned: bool }
+
+impl Abi for Dispatch {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.task, &mut out[0..]);
+        Abi::put(&self.worker, &mut out[1..]);
+        Abi::put(&self.victim, &mut out[2..]);
+        Abi::put(&self.stolen, &mut out[3..]);
+        Abi::put(&self.pinned, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        Dispatch { task: Abi::get(&words[0..]), worker: Abi::get(&words[1..]), victim: Abi::get(&words[2..]), stolen: Abi::get(&words[3..]), pinned: Abi::get(&words[4..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ev { pub kind: u64, pub task: u64, pub completion: u64, pub a: u64, pub b: u64, pub rk: u64, pub rv: u64 }
 
 impl Abi for Ev {
@@ -277,6 +294,100 @@ impl<'a> KernelRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `Workers` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_simpulse_Workers_drop`.
+pub struct Workers {
+    words: [u64; 15],
+}
+
+impl Workers {
+    /// # Safety
+    /// `words` must hold a `Workers` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 15];
+        owned.copy_from_slice(&words[..15]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> WorkersRef<'_> {
+        WorkersRef { words: &self.words }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_simpulse_Workers_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for Workers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Workers { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for Workers {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for Workers {}
+
+/// A borrowed view of a Vesper `Workers` value, read in place.
+#[derive(Clone, Copy)]
+pub struct WorkersRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> WorkersRef<'a> {
+    pub fn chooser(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn streams(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn ticks(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn streak(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn lifo(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn heads(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn tails(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+    pub fn sizes(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[7]) }
+    }
+    pub fn links(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[8]) }
+    }
+    pub fn parked(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[9]) }
+    }
+    pub fn current(&self) -> Dispatch {
+        let w: &'a [u64] = self.words;
+        <Dispatch as Abi>::get(&w[10..])
+    }
+}
+
+const _: () = assert!(<Dispatch as Abi>::WORDS == 5);
 const _: () = assert!(<Ev as Abi>::WORDS == 7);
 const _: () = assert!(<Next as Abi>::WORDS == 7);
 const _: () = assert!(<Ret as Abi>::WORDS == 2);
@@ -289,6 +400,7 @@ unsafe extern "C" {
     fn vesper_simpulse_seq_free(seq: i64) -> i64;
     fn vesper_simpulse_live_allocations() -> i64;
     fn vesper_simpulse_Kernel_drop(value: *mut u64) -> i64;
+    fn vesper_simpulse_Workers_drop(value: *mut u64) -> i64;
     fn vesper_simpulse_kernel_cancel_requested(k: *mut u64, task: i64) -> i64;
     fn vesper_simpulse_kernel_complete_io(result: *mut u64, k: *mut u64, completion: i64, rk: i64, rv: i64) -> i64;
     fn vesper_simpulse_kernel_finish(result: *mut u64, k: *mut u64, task: i64, own: i64) -> i64;
@@ -307,6 +419,13 @@ unsafe extern "C" {
     fn vesper_simpulse_kernel_task_state(result: *mut u64, k: *mut u64, task: i64) -> i64;
     fn vesper_simpulse_kernel_unconsumed(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_yield_task(result: *mut u64, k: *mut u64, task: i64, own: i64) -> i64;
+    fn vesper_simpulse_workers_inject(w: *mut u64) -> i64;
+    fn vesper_simpulse_workers_new(result: *mut u64, seed: i64, count: i64) -> i64;
+    fn vesper_simpulse_workers_next(result: *mut u64, w: *mut u64) -> i64;
+    fn vesper_simpulse_workers_park(w: *mut u64) -> i64;
+    fn vesper_simpulse_workers_retire(w: *mut u64, runnable: i64) -> i64;
+    fn vesper_simpulse_workers_spawn(w: *mut u64, worker: i64, pinned: i64, use_slot: i64) -> i64;
+    fn vesper_simpulse_workers_wake(w: *mut u64, task: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `simpulse`.
@@ -503,6 +622,71 @@ pub fn kernel_yield_task(k: &mut Kernel, task: u64, own: bool) -> Ret {
     <Ret as Abi>::get(&result[0..])
 }
 
+/// Calls `workers_inject` of the Vesper library `simpulse` (`vesper_simpulse_workers_inject`).
+pub fn workers_inject(w: &mut Workers) -> u64 {
+    // SAFETY: `vesper_simpulse_workers_inject` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_workers_inject(w.words.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `workers_new` of the Vesper library `simpulse` (`vesper_simpulse_workers_new`).
+pub fn workers_new(seed: u64, count: u64) -> Workers {
+    let mut result = [0u64; 15];
+    // SAFETY: `vesper_simpulse_workers_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_workers_new(result.as_mut_ptr(), seed as i64, count as i64) };
+    unsafe { Workers::from_words(&result[0..]) }
+}
+
+/// Calls `workers_next` of the Vesper library `simpulse` (`vesper_simpulse_workers_next`).
+pub fn workers_next(w: &mut Workers) -> Dispatch {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_simpulse_workers_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_workers_next(result.as_mut_ptr(), w.words.as_mut_ptr()) };
+    <Dispatch as Abi>::get(&result[0..])
+}
+
+/// Calls `workers_park` of the Vesper library `simpulse` (`vesper_simpulse_workers_park`).
+pub fn workers_park(w: &mut Workers) -> bool {
+    // SAFETY: `vesper_simpulse_workers_park` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_workers_park(w.words.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `workers_retire` of the Vesper library `simpulse` (`vesper_simpulse_workers_retire`).
+pub fn workers_retire(w: &mut Workers, runnable: bool) -> bool {
+    // SAFETY: `vesper_simpulse_workers_retire` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_workers_retire(w.words.as_mut_ptr(), runnable as i64) };
+    raw != 0
+}
+
+/// Calls `workers_spawn` of the Vesper library `simpulse` (`vesper_simpulse_workers_spawn`).
+pub fn workers_spawn(w: &mut Workers, worker: u64, pinned: bool, use_slot: bool) -> u64 {
+    // SAFETY: `vesper_simpulse_workers_spawn` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_workers_spawn(w.words.as_mut_ptr(), worker as i64, pinned as i64, use_slot as i64) };
+    raw as u64
+}
+
+/// Calls `workers_wake` of the Vesper library `simpulse` (`vesper_simpulse_workers_wake`).
+pub fn workers_wake(w: &mut Workers, task: u64) -> bool {
+    // SAFETY: `vesper_simpulse_workers_wake` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_workers_wake(w.words.as_mut_ptr(), task as i64) };
+    raw != 0
+}
+
 impl Kernel {
     /// `kernel_cancel_requested` (`vesper_simpulse_kernel_cancel_requested`).
     pub fn cancel_requested(&self, task: u64) -> u64 {
@@ -592,5 +776,42 @@ impl Kernel {
     /// `kernel_yield_task` (`vesper_simpulse_kernel_yield_task`).
     pub fn yield_task(&mut self, task: u64, own: bool) -> Ret {
         kernel_yield_task(self, task, own)
+    }
+}
+
+impl Workers {
+    /// `workers_inject` (`vesper_simpulse_workers_inject`).
+    pub fn inject(&mut self) -> u64 {
+        workers_inject(self)
+    }
+
+    /// `workers_new` (`vesper_simpulse_workers_new`).
+    pub fn new(seed: u64, count: u64) -> Workers {
+        workers_new(seed, count)
+    }
+
+    /// `workers_next` (`vesper_simpulse_workers_next`).
+    pub fn next(&mut self) -> Dispatch {
+        workers_next(self)
+    }
+
+    /// `workers_park` (`vesper_simpulse_workers_park`).
+    pub fn park(&mut self) -> bool {
+        workers_park(self)
+    }
+
+    /// `workers_retire` (`vesper_simpulse_workers_retire`).
+    pub fn retire(&mut self, runnable: bool) -> bool {
+        workers_retire(self, runnable)
+    }
+
+    /// `workers_spawn` (`vesper_simpulse_workers_spawn`).
+    pub fn spawn(&mut self, worker: u64, pinned: bool, use_slot: bool) -> u64 {
+        workers_spawn(self, worker, pinned, use_slot)
+    }
+
+    /// `workers_wake` (`vesper_simpulse_workers_wake`).
+    pub fn wake(&mut self, task: u64) -> bool {
+        workers_wake(self, task)
     }
 }

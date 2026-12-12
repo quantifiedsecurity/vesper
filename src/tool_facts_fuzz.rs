@@ -46,6 +46,10 @@ const CARRIERS: [&str; 5] = ["i64", "u64", "u32", "u8", "bool"];
 
 /// The wrapper the `native` request compiles around one call.
 const CASE: &str = "__vesper_fuzz_case";
+const PROTECTED_COVERAGE: &str = "coverage_protected";
+const SHADOW_RUN: &str = "shadow_run";
+const SHADOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_SHADOW_REPLY: usize = 1 << 20;
 
 /// The bits of each unsigned carrier.
 const U64_BITS: u32 = 64;
@@ -175,6 +179,8 @@ struct Request<'a> {
     id: Option<usize>,
     #[serde(default)]
     shadow: bool,
+    #[serde(default)]
+    protect: Option<usize>,
 }
 
 /// An argument: `{carrier, value}` for the evaluator and the native batch,
@@ -324,11 +330,13 @@ impl Session<'_> {
                 Ok(tail) => json!({ "tail": tail }),
                 Err(error) => json!({ "error": error }),
             },
-            "coverage" => match self.compile_coverage(request.name()?) {
-                Ok(answer) => answer,
-                Err(error) => json!({ "error": error }),
-            },
-            "coverage_run" => self.coverage_run(request)?,
+            "coverage" | PROTECTED_COVERAGE => {
+                match self.compile_coverage(request.name()?, request.op == PROTECTED_COVERAGE) {
+                    Ok(answer) => answer,
+                    Err(error) => json!({ "error": error }),
+                }
+            }
+            "coverage_run" | SHADOW_RUN => self.coverage_run(request)?,
             "check" => match check_source(request.field(&request.text, "text")?) {
                 Ok(world) => json!({ "functions": world.functions.keys().collect::<Vec<_>>() }),
                 Err(error) => json!({ "error": error }),
@@ -428,17 +436,26 @@ impl Session<'_> {
         Ok(batch.run(CASE))
     }
 
-    fn compile_coverage(&mut self, name: &str) -> Result<Json, String> {
-        let mut compiled = NativeCoverage::compile(&self.source, self.world, name)?;
+    fn compile_coverage(&mut self, name: &str, protected: bool) -> Result<Json, String> {
+        let mut compiled = if protected {
+            NativeCoverage::compile_protected(&self.source, self.world, name)?
+        } else {
+            NativeCoverage::compile(&self.source, self.world, name)?
+        };
+        let mechanism = compiled.domain().map(|d| format!("{:?}", d.mechanism()));
         compiled.set_fuel(self.fuel);
         let stats = compiled.stats();
         self.coverage.push(compiled);
-        Ok(json!({
+        let mut answer = json!({
             "id": self.coverage.len() - 1,
             "functions": stats.functions,
             "edges": stats.edges,
             "comparisons": stats.comparisons,
-        }))
+        });
+        if let Some(name) = mechanism {
+            answer["mechanism"] = json!(name);
+        }
+        Ok(answer)
     }
 
     fn coverage_run(&mut self, request: &Request<'_>) -> Result<Json, String> {
@@ -447,13 +464,36 @@ impl Session<'_> {
             .ok_or_else(|| format!("{KIND} request without 'id'"))?;
         let shadow = request.shadow;
         let machine = request.machine()?;
+        if request.op == SHADOW_RUN {
+            let protect = request.protect.ok_or("missing protected target")?;
+            let Ok([target, legacy]) = self.coverage.get_disjoint_mut([protect, id]) else {
+                return Err("invalid or repeated coverage target ids".into());
+            };
+            let domain = target.domain().ok_or("target has no protected buffer")?;
+            let bytes = vesper_ffi::isolation::protected_call(
+                domain,
+                SHADOW_TIMEOUT,
+                MAX_SHADOW_REPLY,
+                || {
+                    let reply = Self::collect_coverage(legacy, &machine, true);
+                    serde_json::to_vec(&reply).unwrap_or_default()
+                },
+            )
+            .map_err(|e| format!("shadow isolation failed: {e:?}"))?;
+            return serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid shadow reply: {e}"));
+        }
         let coverage = self
             .coverage
             .get_mut(id)
             .ok_or_else(|| format!("{KIND}: no coverage target {id}"))?;
-        let outcome = match coverage.run(&machine) {
+        Ok(Self::collect_coverage(coverage, &machine, shadow))
+    }
+
+    fn collect_coverage(coverage: &mut NativeCoverage, machine: &[u64], shadow: bool) -> Json {
+        let outcome = match coverage.run(machine) {
             Ok(outcome) => outcome,
-            Err(error) => return Ok(json!({ "run_error": error })),
+            Err(error) => return json!({ "run_error": error }),
         };
         let mut answer = match outcome {
             NativeOutcome::Returned => json!({ "outcome": "returned" }),
@@ -466,7 +506,7 @@ impl Session<'_> {
             answer["result"] = json!(result);
         }
         answer["feed"] = feed_json(&coverage.feed_events(shadow));
-        Ok(answer)
+        answer
     }
 }
 

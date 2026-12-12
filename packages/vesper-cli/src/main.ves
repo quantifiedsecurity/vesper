@@ -39,7 +39,7 @@ use @vesper/cli-commands::graph::{run_graph};
 use @vesper/cli-commands::proof_audit::{run_proof_audit};
 use @vesper/cli-commands::verify::{run_verify};
 use @vesper/cli-commands::tool::{
-    compiler_command, has_arg, locate, missing, run_tool, run_tool_command, unknown_command
+    compiler_command, has_arg, run_crucible, run_tool_command, sim_requested, unknown_command
 };
 use @vesper/cli-engine-commands::doc::{run_doc};
 use @vesper/cli-engine-commands::forge::{run_forge};
@@ -81,7 +81,6 @@ const TOOL_FACTS: Str = "tool-facts";
 // `verify --refute` runs the `vesper-refute` tool (it links Crucible), as the
 // hybrid's driver does (@vesper/driver-commands).
 const REFUTE_OPTION: Str = "--refute";
-const REFUTE_TOOL: Str = "refute";
 const EBPF: Str = "ebpf";
 // `vesper lsp`: the Vesper session of @vesper/lsp-server (#6625). The Rust
 // server's lens configuration reads this variable (background proof runs);
@@ -259,18 +258,6 @@ fn engine_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[H
     wrapping_u64(code)
 }
 
-// `vesper verify --refute ...`: the `vesper-refute` tool beside the
-// executable or on `PATH` with the same arguments, streams and exit status.
-fn run_refute(
-    in args: Args
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
-    let found = locate(in REFUTE_TOOL.as_bytes());
-    if found.len() == 0 {
-        return missing(in REFUTE_TOOL.as_bytes());
-    }
-    run_tool(in found.as_slice(), in args)
-}
-
 // The exit status of the Vesper command `name` (`FMT`, `GRAPH`, `VERIFY`,
 // `PROOF_AUDIT` or `EBPF`): a
 // failed print panics as Rust's `print!` does, and a hand-back to the Rust
@@ -294,7 +281,7 @@ fn shared_command(
             run_graph(in args)
         } else if eq(in name, in VERIFY) {
             if has_arg(in args, in REFUTE_OPTION) {
-                run_refute(in args)
+                run_crucible(false, in args)
             } else {
                 let verified = run_verify(in args);
                 // `--extract` is the one mode `run_verify` leaves to its
@@ -430,6 +417,18 @@ fn route()
             SimRun::SimExit(code) => code,
             SimRun::SimNotYet => not_yet(in name),
         };
+    }
+    if eq(in name, in TEST) {
+        let args = command_args();
+        if sim_requested(in args) {
+            let code = handle Fail[PrintFailed] in {
+                run_crucible(true, in args)
+            } with {
+                return v => v,
+                raise(failure, _) => print_panic(failure),
+            };
+            return wrapping_u64(code);
+        }
     }
     if eq(in name, in TEST) {
         if let Option::Some(code) = integration(in launch_args) {

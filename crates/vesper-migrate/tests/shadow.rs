@@ -25,6 +25,11 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 type Observed = (Result<i64, ParseError>, (u32, i32));
+type WireObservation = (Result<i64, u32>, (u32, i32));
+
+fn encode_observation((result, stats): Observed) -> WireObservation {
+    (result.map_err(|error| error as u32), stats)
+}
 
 fn layout() -> WireLayout {
     let be = |bits, signed| {
@@ -225,8 +230,9 @@ fn isolated(
     out: Option<RegionId>,
     bug: Option<&'static str>,
     stray_write: bool,
-) -> ShadowReport<Vec<u8>, Observed> {
+) -> ShadowReport<Vec<u8>, WireObservation> {
     let l = layout();
+    let parent = std::process::id();
     shadow::run_isolated(
         ShadowConfig {
             seed: 0xC0DEC,
@@ -235,13 +241,14 @@ fn isolated(
         boundary(),
         generator,
         |raw: &Vec<u8>| {
+            assert_ne!(std::process::id(), parent, "legacy ran in parent");
             if stray_write && raw.len() == HEADER_LEN + 3 {
                 // A legacy bug writing past its own buffer into Vesper memory.
                 if let (Ok(d), Some(r)) = (domain, out) {
                     d.write(r, 0, &[0xEE]).unwrap();
                 }
             }
-            legacy(raw)
+            encode_observation(legacy(raw))
         },
         |raw: &Vec<u8>| {
             let o = migrated(&l, raw, bug);
@@ -250,7 +257,7 @@ fn isolated(
                 d.write(r, 0, &crc.to_le_bytes()).unwrap();
                 d.write(r, 4, &count.to_le_bytes()).unwrap();
             }
-            o
+            encode_observation(o)
         },
         domain,
         std::time::Duration::from_secs(120),
@@ -340,11 +347,30 @@ fn without_pku_or_poe_the_isolated_harness_says_so() {
         detail: "test host".into(),
     };
     let report = isolated(Err(&u), None, None, false);
-    assert!(report.agreed(), "{report}");
+    assert!(!report.agreed() && report.cases_run == 0, "{report}");
+    assert!(matches!(
+        report.isolation_error,
+        Some(vesper_ffi::isolation::CallError::Setup(_))
+    ));
     assert!(
         matches!(report.isolation, Isolation::Unavailable { reason } if reason.contains("lacks PKU/POE"))
     );
     assert!(report.to_string().contains("isolation unavailable"));
+    let mut calls = 0;
+    let report = shadow::run_isolated(
+        ShadowConfig { seed: 0, cases: 0 },
+        vec![0],
+        |_| 0,
+        |_| {
+            calls += 1;
+            0
+        },
+        |_| 0,
+        Err(&u),
+        CALL_TIMEOUT,
+    );
+    assert_eq!(calls, 0);
+    assert!(!report.agreed());
 }
 
 /// Written straight to the stderr handle, which the test harness does not
@@ -352,4 +378,246 @@ fn without_pku_or_poe_the_isolated_harness_says_so() {
 fn note(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[test]
+fn live_shadow_returns_the_childs_bytes_or_refuses_before_running_either_side() {
+    use vesper_ffi::isolation::{CallError, DomainError};
+    let _serial = serial();
+    let config = ShadowConfig { seed: 0, cases: 0 };
+    let input = vec![1, 2, 3];
+    let hardware = vesper_ffi::isolation::probe().is_ok();
+    let report = shadow::run_live(
+        config,
+        [input.clone()],
+        generator,
+        input.len(),
+        CALL_TIMEOUT,
+        |buf| {
+            buf.reverse();
+            u64::MAX
+        },
+        |_| {
+            assert!(hardware, "replacement ran after hardware probe failed");
+            u64::MAX
+        },
+    );
+    if !hardware {
+        assert!(matches!(
+            report,
+            Err(CallError::Setup(DomainError::Unavailable(_)))
+        ));
+        return;
+    }
+    let report = report.unwrap();
+    assert_eq!(report.cases_run, 1);
+    let mismatch = report.divergence.unwrap();
+    assert_eq!(mismatch.input, input);
+    assert_eq!(
+        mismatch.legacy,
+        Outcome::Returned(shadow::BufferOutcome {
+            result: u64::MAX,
+            bytes: vec![3, 2, 1]
+        })
+    );
+    assert_eq!(
+        mismatch.replacement,
+        Outcome::Returned(shadow::BufferOutcome {
+            result: u64::MAX,
+            bytes: input
+        })
+    );
+}
+
+#[test]
+fn live_shadow_exercises_the_legacy_codec_on_boundary_and_generated_inputs() {
+    let _serial = serial();
+    if vesper_ffi::isolation::probe().is_err() {
+        return;
+    }
+    let layout = layout();
+    let encode = |(result, (crc, count)): Observed, buf: &mut [u8]| {
+        if let Ok(offset) = result {
+            let (left, right) = buf.split_at_mut(size_of_val(&crc));
+            left.copy_from_slice(&crc.to_le_bytes());
+            right[..size_of_val(&count)].copy_from_slice(&count.to_le_bytes());
+            offset as u64
+        } else {
+            u64::MAX
+        }
+    };
+    const EXTRA: usize = 8;
+    let config = ShadowConfig { seed: 42, cases: 8 };
+    let expected = boundary().len() as u64 + config.cases;
+    let report = shadow::run_live(
+        config,
+        boundary(),
+        generator,
+        HEADER_LEN + EXTRA,
+        CALL_TIMEOUT,
+        |buf| encode(legacy(buf), buf),
+        |buf| encode(migrated(&layout, buf, None), buf),
+    )
+    .unwrap();
+    assert!(report.agreed(), "{report:?}");
+    assert_eq!(report.cases_run, expected);
+}
+
+#[test]
+fn protected_call_rejects_oversized_replies_and_contains_a_real_write_fault() {
+    let _serial = serial();
+    let Some((d, r)) = domain() else {
+        return;
+    };
+    check_write_fault(d, r);
+}
+
+fn check_write_fault(d: IsolationDomain, r: RegionId) {
+    use vesper_ffi::isolation::{CallError, ChildExit, protected_call};
+    assert_eq!(
+        protected_call(&d, CALL_TIMEOUT, 1, || vec![1, 2]),
+        Err(CallError::InvalidReply)
+    );
+    let result = protected_call(&d, CALL_TIMEOUT, 0, || {
+        d.write(r, 0, &[1]).unwrap();
+        vec![]
+    });
+    assert!(
+        matches!(
+            result,
+            Err(CallError::Exit(ChildExit::Fault {
+                protection_key: true,
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    d.write(r, 0, &[1]).unwrap();
+}
+
+#[test]
+fn live_return_only_divergence_crash_and_timeout_are_never_retried() {
+    let _serial = serial();
+    if vesper_ffi::isolation::probe().is_err() {
+        return;
+    }
+    run_child_checks();
+}
+
+fn run_child_checks() {
+    use vesper_ffi::isolation::ChildExit;
+    let parent = std::process::id();
+    const SHORT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+    let run = |timeout, legacy: fn() -> u64| {
+        let mut calls = 0;
+        let report = shadow::run_live(
+            ShadowConfig { seed: 42, cases: 0 },
+            [vec![], vec![1]],
+            generator,
+            1,
+            timeout,
+            |_| {
+                assert_ne!(std::process::id(), parent, "legacy ran outside the child");
+                legacy()
+            },
+            |_| {
+                calls += 1;
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!((calls, report.cases_run), (1, 1));
+        assert!(!report.agreed());
+        report
+    };
+    let mismatch = run(CALL_TIMEOUT, || 1).divergence.unwrap();
+    assert_eq!(
+        mismatch.legacy,
+        Outcome::Returned(shadow::BufferOutcome {
+            result: 1,
+            bytes: vec![]
+        })
+    );
+    let crash = run(CALL_TIMEOUT, || std::process::abort())
+        .isolation_failure
+        .unwrap();
+    assert!(matches!(crash.exit, ChildExit::Signaled(_)), "{crash:?}");
+    let timeout = run(SHORT_TIMEOUT, || {
+        loop {
+            std::hint::spin_loop()
+        }
+    })
+    .isolation_failure
+    .unwrap();
+    assert_eq!(timeout.exit, ChildExit::TimedOut);
+}
+
+/// Explicit hardware gate. Never report a missing protection key as a pass.
+#[test]
+#[ignore = "requires Linux PKU or POE and a single-threaded test runner"]
+fn hardware_required_live_overhead() {
+    use std::{hint::black_box, time::Instant};
+    let _serial = serial();
+    let mechanism = vesper_ffi::isolation::probe().expect("usable protection keys required");
+    let (domain, region) = domain().expect("keyed memory required");
+    check_write_fault(domain, region);
+    run_child_checks();
+    const CASES: u64 = 128;
+    const SIZE: usize = 256;
+    fn transform(bytes: &mut [u8]) -> u64 {
+        bytes.reverse();
+        bytes.iter().map(|&v| u64::from(v)).sum()
+    }
+    let inputs = || {
+        (0..CASES).map(|i| {
+            (0..SIZE)
+                .map(|n| (n as u8).wrapping_add(i as u8))
+                .collect::<Vec<_>>()
+        })
+    };
+    let changed = shadow::run_live(
+        ShadowConfig { seed: 0, cases: 0 },
+        inputs().take(1),
+        generator,
+        SIZE,
+        CALL_TIMEOUT,
+        transform,
+        |buf| buf.iter().map(|&v| u64::from(v)).sum(),
+    )
+    .unwrap();
+    assert!(
+        changed.divergence.is_some(),
+        "byte-only divergence went undetected"
+    );
+    let start = Instant::now();
+    for mut input in inputs() {
+        let mut arg = input.clone();
+        assert_eq!(
+            black_box(transform(&mut input)),
+            black_box(transform(&mut arg))
+        );
+        assert_eq!(input, arg);
+    }
+    let baseline = start.elapsed();
+    let start = Instant::now();
+    let report = shadow::run_live(
+        ShadowConfig { seed: 0, cases: 0 },
+        inputs(),
+        generator,
+        SIZE,
+        CALL_TIMEOUT,
+        transform,
+        transform,
+    )
+    .unwrap();
+    let protected = start.elapsed();
+    assert!(report.agreed() && report.cases_run == CASES);
+    println!(
+        "{mechanism:?} {CASES} cases of {SIZE} bytes, paired calls {} ns/case, live {} ns/case, {:.2}x",
+        baseline.as_nanos() / u128::from(CASES),
+        protected.as_nanos() / u128::from(CASES),
+        protected.as_secs_f64() / baseline.as_secs_f64()
+    );
 }

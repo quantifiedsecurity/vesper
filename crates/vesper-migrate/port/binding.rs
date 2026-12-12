@@ -244,13 +244,13 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_sys_value_action(ty_kind: i64, enum_carrier_state: i64) -> i64;
     fn vesper_migrate_migrate_safe_idents_underscores(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_underscores: *mut u64) -> i64;
     fn vesper_migrate_migrate_saturating_add_u64(a: i64, b: i64) -> i64;
-    fn vesper_migrate_migrate_shadow_decode_isolated_outcome(has_last: i64, last_msg: i64, exit_returned: i64, out_vals: *mut u64) -> i64;
     fn vesper_migrate_migrate_shadow_encode_progress(val: i64, tag: i64) -> i64;
     fn vesper_migrate_migrate_shadow_report_agreed(has_divergence: i64, has_isolation_failure: i64) -> i64;
     fn vesper_migrate_migrate_shadow_shrink_byte_mid(lo: i64, hi: i64) -> i64;
     fn vesper_migrate_migrate_shadow_shrink_halve_chunk(chunk: i64) -> i64;
     fn vesper_migrate_migrate_shadow_shrink_init_chunk(len: i64) -> i64;
     fn vesper_migrate_migrate_shadow_unavailable_reason_id(reason_kind: i64) -> i64;
+    fn vesper_migrate_migrate_shadow_validate_progress(words: *mut u64, total: i64, returned: i64, started: *mut u64) -> i64;
     fn vesper_migrate_migrate_sorted_paths_antichain(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_indices: *mut u64) -> i64;
     fn vesper_migrate_migrate_splitmix64_below_or_eq(state_buf: *mut u64, max: i64) -> i64;
     fn vesper_migrate_migrate_splitmix64_bytes(state_buf: *mut u64, max_len: i64, prefix: *mut u64, out: *mut u64) -> i64;
@@ -1389,17 +1389,8 @@ pub fn migrate_saturating_add_u64(a: u64, b: u64) -> u64 {
     raw as u64
 }
 
-/// Calls `migrate_shadow_decode_isolated_outcome` of the Vesper library `migrate` (`vesper_migrate_migrate_shadow_decode_isolated_outcome`).
-pub fn migrate_shadow_decode_isolated_outcome(has_last: bool, last_msg: u64, exit_returned: bool, out_vals: &mut [u64]) -> u8 {
-    // SAFETY: `vesper_migrate_migrate_shadow_decode_isolated_outcome` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice_mut(out_vals, |view_out_vals| unsafe { vesper_migrate_migrate_shadow_decode_isolated_outcome(has_last as i64, last_msg as i64, exit_returned as i64, view_out_vals) });
-    raw as u8
-}
-
 /// Calls `migrate_shadow_encode_progress` of the Vesper library `migrate` (`vesper_migrate_migrate_shadow_encode_progress`).
-pub fn migrate_shadow_encode_progress(val: u64, tag: u8) -> u64 {
+pub fn migrate_shadow_encode_progress(val: u64, tag: u64) -> u64 {
     // SAFETY: `vesper_migrate_migrate_shadow_encode_progress` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
@@ -1449,6 +1440,15 @@ pub fn migrate_shadow_unavailable_reason_id(reason_kind: u8) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_shadow_unavailable_reason_id(reason_kind as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_shadow_validate_progress` of the Vesper library `migrate` (`vesper_migrate_migrate_shadow_validate_progress`).
+pub fn migrate_shadow_validate_progress(words: &[u64], total: u64, returned: bool, started: &mut [u64]) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_shadow_validate_progress` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| vesper_port_abi::with_slice_mut(started, |view_started| unsafe { vesper_migrate_migrate_shadow_validate_progress(view_words, total as i64, returned as i64, view_started) }));
     raw as u8
 }
 

@@ -4385,55 +4385,75 @@ pub fn migrate_rust_is_local_path(seg_count: u64, in first_seg: Slice[u8]) -> bo
     false
 }
 
-// Decode the last child-to-parent progress message (`value * 4 + tag`) and exit status.
-// out_vals[0] = cases_run, out_vals[1] = case (for Diverged or Started-case IsolationFailure).
-// Returns: 0 = Done, 1 = Diverged, 2 = IsolationFailure(None), 3 = IsolationFailure(Some).
-pub fn migrate_shadow_decode_isolated_outcome(
-    has_last: bool,
-    last_msg: u64,
-    exit_returned: bool,
-    inout out_vals: Slice[u64],
+// Follow the ordered progress prefix. A successful stream ends with
+// Done, or Diverged and one frame. A killed child can leave a partial
+// frame, but the last Started record still identifies its input.
+enum ShadowProgress: u64 {
+    Started,
+    Diverged,
+    Done
+}
+
+enum ShadowStatus: u8 {
+    Complete,
+    Mismatch,
+    Failed,
+    Invalid
+}
+
+const SHADOW_TAG_BITS: u64 = 2;
+
+pub fn migrate_shadow_encode_progress(val: u64, tag: u64) -> u64 {
+    (val << SHADOW_TAG_BITS) | tag
+}
+
+fn is_shadow_word(in words: Slice[u64], n: u64, expected: u64) -> bool {
+    match words.try_get(n) {
+        Some(word) => word == expected,
+        None => false
+    }
+}
+
+pub fn migrate_shadow_validate_progress(
+    in words: Slice[u64],
+    total: u64,
+    returned: bool,
+    inout started: Slice[u64]
 ) -> u8 {
-    if !has_last {
-        let _ = out_vals.try_set(0, 0);
-        let _ = out_vals.try_set(1, 0);
-        return 2;
+    let mut n: u64 = 0;
+    loop {
+        if n == total || n >= words.len() {
+            break;
+        }
+        let tag = migrate_shadow_encode_progress(n, ShadowProgress::Started);
+        if !is_shadow_word(in words, n, tag) {
+            break;
+        }
+        n = wrapping_add(n, 1);
     }
-    let val = last_msg >> 2;
-    let tag = last_msg & 3;
-    if exit_returned && tag == 2 {
-        let _ = out_vals.try_set(0, val);
-        let _ = out_vals.try_set(1, 0);
-        return 0;
+    let _ = started.try_set(0, n);
+    if !returned {
+        return ShadowStatus::Failed;
     }
-    if exit_returned && tag == 1 {
-        let _ = out_vals.try_set(0, wrapping_add(val, 1));
-        let _ = out_vals.try_set(1, val);
-        return 1;
+    if n == total
+        && words.len() == wrapping_add(n, 1)
+        && is_shadow_word(in words, n, migrate_shadow_encode_progress(n, ShadowProgress::Done))
+    {
+        return ShadowStatus::Complete;
     }
-    if tag == 0 {
-        let _ = out_vals.try_set(0, wrapping_add(val, 1));
-        let _ = out_vals.try_set(1, val);
-        return 3;
+    if n != 0
+        && n < words.len()
+        && is_shadow_word(
+            in words,
+            n,
+            migrate_shadow_encode_progress(wrapping_sub(n, 1), ShadowProgress::Diverged)
+        )
+    {
+        return ShadowStatus::Mismatch;
     }
-    let _ = out_vals.try_set(0, 0);
-    let _ = out_vals.try_set(1, 0);
-    2
+    ShadowStatus::Invalid
 }
 
-// Encode a child-to-parent progress message (`(val << 2) | (tag & 3)`).
-pub fn migrate_shadow_encode_progress(val: u64, tag: u8) -> u64 {
-    let t: u64 = if tag == 1 {
-        1
-    } else if tag == 2 {
-        2
-    } else {
-        0
-    };
-    (val << 2) | t
-}
-
-// Initial chunk size for `shrink_bytes`: `max(1, ceil(len / 2))`.
 pub fn migrate_shadow_shrink_init_chunk(len: u64) -> u64 {
     let half = wrapping_add(len >> 1, len & 1);
     if half < 1 {

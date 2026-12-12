@@ -197,7 +197,13 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         return lint_commands::run(args.collect());
     }
     if command == "test" {
-        return doctest_commands::run(args.collect());
+        let args: Vec<_> = args.collect();
+        if args.iter().any(|arg| arg == tool_commands::SIM_OPTION) {
+            let args: Vec<_> = args.into_iter().map(std::ffi::OsString::from).collect();
+            let status = tool_commands::run(tool_commands::SIM_TOOL, &args)?;
+            process::exit(tool_commands::exit_code(status));
+        }
+        return doctest_commands::run(args);
     }
     if command == "doc" {
         return doc_commands::run(args.collect());

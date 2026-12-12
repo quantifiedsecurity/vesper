@@ -64,6 +64,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vesper_crucible::{CmpKind, Probe};
+use vesper_ffi::isolation::{IsolationDomain, RegionId};
 
 /// Edge map slots (a power of two).
 pub const EDGE_SLOTS: usize = 1 << 13;
@@ -778,6 +779,7 @@ pub struct NativeCoverage {
     // Field order: the JIT is dropped before the buffer it writes.
     jit: InstrumentedJit,
     buffer: Box<CoverageBuffer>,
+    protected: Option<ProtectedBuffer>,
     params: Vec<NativeParam>,
     result: Option<NativeParam>,
     fails: Vec<String>,
@@ -809,6 +811,28 @@ fn effect_text(name: &str, args: &[Type]) -> String {
     }
 }
 
+/// With isolation enabled the emitted code addresses real keyed pages.
+/// Keep a host mirror for the existing coverage reader and transfer words
+/// only outside the JIT call, with no Rust references into keyed memory.
+struct ProtectedBuffer {
+    domain: IsolationDomain,
+    region: RegionId,
+    bytes: Vec<u8>,
+}
+
+impl ProtectedBuffer {
+    fn new() -> Result<Self, String> {
+        let mut domain = IsolationDomain::new().map_err(|e| e.to_string())?;
+        let bytes = vec![0; WORDS * size_of::<u64>()];
+        let region = domain.add_region(bytes.len()).map_err(|e| e.to_string())?;
+        Ok(Self {
+            domain,
+            region,
+            bytes,
+        })
+    }
+}
+
 impl NativeCoverage {
     /// Compile `target` of the checked module `source` with coverage
     /// instrumentation. The target must be non-generic, take only `i64`,
@@ -817,6 +841,25 @@ impl NativeCoverage {
     /// wrapper passes it to a result sink and [`Self::last_result`] returns
     /// it after a run.
     pub fn compile(source: &str, world: &World, target: &str) -> Result<Self, String> {
+        Self::compile_with_buffer(source, world, target, None)
+    }
+
+    /// Compile the replacement with a protection-key-backed argument,
+    /// result and coverage buffer. Unavailable hardware is a hard error.
+    pub fn compile_protected(source: &str, world: &World, target: &str) -> Result<Self, String> {
+        Self::compile_with_buffer(source, world, target, Some(ProtectedBuffer::new()?))
+    }
+
+    pub fn domain(&self) -> Option<&IsolationDomain> {
+        self.protected.as_ref().map(|p| &p.domain)
+    }
+
+    fn compile_with_buffer(
+        source: &str,
+        world: &World,
+        target: &str,
+        protected: Option<ProtectedBuffer>,
+    ) -> Result<Self, String> {
         let f: &Function = world
             .functions
             .get(target)
@@ -905,7 +948,14 @@ impl NativeCoverage {
             format!("--native-coverage: wrapper for '{target}' does not check: {e}")
         })?;
         let buffer = Box::new(CoverageBuffer::new());
-        let mut instrumenter = Instrumenter::new(buffer.base());
+        let base = match &protected {
+            None => buffer.base(),
+            Some(p) => p
+                .domain
+                .region_address(p.region)
+                .map_err(|e| e.to_string())? as i64,
+        };
+        let mut instrumenter = Instrumenter::new(base);
         for i in 0..params.len() {
             instrumenter = instrumenter.with_arg_stub(&format!("{STUB_PREFIX}arg_{i}"), i);
         }
@@ -918,7 +968,8 @@ impl NativeCoverage {
         // below `EDGE_SLOTS`, log slots clamped to `MAX_CMP_LOG`). The boxed
         // buffer never moves, is owned by the returned value, is never
         // handed out mutably, and is dropped after `jit` (field order). Its
-        // words are atomics, so the host only touches them atomically.
+        // words are atomics. In protected mode the identical WORDS layout
+        // lives in a page-aligned domain owned until after jit is dropped.
         let jit = unsafe { InstrumentedJit::compile(&wrapped, CASE, &mut hook) }
             .map_err(|e| format!("--native-coverage: '{target}' does not compile natively: {e}"))?;
         if instrumenter.stats().stubs != params.len()
@@ -929,6 +980,7 @@ impl NativeCoverage {
         Ok(Self {
             jit,
             buffer,
+            protected,
             params,
             result,
             fails,
@@ -1011,8 +1063,34 @@ impl NativeCoverage {
         let here = std::ptr::addr_of!(marker) as u64;
         self.buffer
             .arm(self.fuel, here.saturating_sub(self.stack_budget));
+        if let Some(p) = &mut self.protected {
+            for (word, bytes) in self
+                .buffer
+                .words
+                .iter()
+                .zip(p.bytes.as_chunks_mut::<{ size_of::<u64>() }>().0)
+            {
+                *bytes = word.load(Ordering::Relaxed).to_ne_bytes();
+            }
+            p.domain
+                .write(p.region, 0, &p.bytes)
+                .map_err(|e| e.to_string())?;
+        }
         let code = self.jit.run();
         std::hint::black_box(&marker);
+        if let Some(p) = &mut self.protected {
+            p.domain
+                .read(p.region, 0, &mut p.bytes)
+                .map_err(|e| e.to_string())?;
+            for (word, bytes) in self
+                .buffer
+                .words
+                .iter()
+                .zip(p.bytes.as_chunks::<{ size_of::<u64>() }>().0)
+            {
+                word.store(u64::from_ne_bytes(*bytes), Ordering::Relaxed);
+            }
+        }
         if self.buffer.exhausted() {
             return Ok(NativeOutcome::Exhausted {
                 stack: self.buffer.stack_hit(),

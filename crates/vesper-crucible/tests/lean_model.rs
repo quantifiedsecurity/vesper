@@ -248,7 +248,7 @@ fn lean_model_order_matches_rust_shrink_key() {
 
 const DPOR_MODEL_ID: &str = "vesper.crucible.dpor-model/1";
 const DPOR_MODEL_CLAIM: &str = "Lean model of sleep-set exploration; every trace class is visited; proofs cover the model, not Rust";
-const DPOR_AUDITED_THEOREMS: usize = 7;
+const DPOR_AUDITED_THEOREMS: usize = 8;
 
 fn audit_source(source: &str) {
     let code = strip_lean_comments(source);
@@ -289,6 +289,9 @@ fn dpor_model_source_audit() {
         "theorem explore_sound",
         "theorem explore_complete",
         "theorem every_trace_class_visited",
+        "def Persistent",
+        "theorem move_selected",
+        "theorem backtrack_complete",
     ] {
         assert!(source.contains(item), "missing {item}");
     }

@@ -260,6 +260,7 @@ impl IsolationDomain {
     /// Run `f` with this thread's `revoke` rights to every region of the
     /// domain removed; the previous rights register value is restored when
     /// `f` returns or unwinds. Nested calls restore in order.
+    /// Panics before calling `f` if the hardware still reports a revoked right.
     pub fn with_revoked<R>(&self, revoke: Revoke, f: impl FnOnce() -> R) -> R {
         struct Restore(u64);
         impl Drop for Restore {
@@ -270,6 +271,11 @@ impl IsolationDomain {
         let saved = hw::read_register();
         let _restore = Restore(saved);
         hw::write_register(hw::revoked(saved, self.key, revoke));
+        let rights = self.rights();
+        assert!(
+            !rights.write && (revoke == Revoke::Write || !rights.read),
+            "hardware did not apply protection-key restrictions"
+        );
         f()
     }
 }
@@ -318,6 +324,20 @@ pub struct Reporter {
     fd: i32,
 }
 impl Reporter {
+    /// Write the final length-prefixed frame. An oversized frame sends
+    /// only its length, so the receiver can reject it without allocation.
+    pub fn send_frame(&mut self, bytes: &[u8], max_bytes: usize) {
+        const WORD: usize = size_of::<u64>();
+        self.send(bytes.len() as u64);
+        if bytes.len() <= max_bytes {
+            for chunk in bytes.chunks(WORD) {
+                let mut buf = [0; WORD];
+                buf[..chunk.len()].copy_from_slice(chunk);
+                self.send(u64::from_le_bytes(buf));
+            }
+        }
+    }
+
     /// Send one value. Values sent before a fault are still delivered.
     pub fn send(&mut self, value: u64) {
         hw::send(self.fd, value);
@@ -344,6 +364,63 @@ pub fn contain(
     hw::contain(timeout, f)
 }
 
+/// A fault, an incomplete result, or failure to establish containment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallError {
+    Setup(DomainError),
+    Exit(ChildExit),
+    InvalidReply,
+}
+
+/// Run a legacy call with this domain write-protected and return its bytes
+/// through the child pipe. Never retries in the parent, including after a
+/// fault. The closure has the same restrictions as [`contain`].
+pub fn protected_call(
+    domain: &IsolationDomain,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+    legacy: impl FnOnce() -> Vec<u8>,
+) -> Result<Vec<u8>, CallError> {
+    let result = contain(timeout, |tx| {
+        let bytes = domain.with_revoked(Revoke::Write, legacy);
+        tx.send_frame(&bytes, max_bytes);
+    })
+    .map_err(CallError::Setup)?;
+    decode_reply(result, max_bytes)
+}
+
+/// Decode the final frame sent with [`Reporter::send_frame`], after any
+/// separately validated progress words have been removed.
+pub fn decode_reply(result: Contained, max_bytes: usize) -> Result<Vec<u8>, CallError> {
+    const WORD: usize = size_of::<u64>();
+    if result.exit != ChildExit::Returned {
+        return Err(CallError::Exit(result.exit));
+    }
+    let (&len, words) = result
+        .messages
+        .split_first()
+        .ok_or(CallError::InvalidReply)?;
+    let len = usize::try_from(len).map_err(|_| CallError::InvalidReply)?;
+    if len > max_bytes || words.len() != len.div_ceil(WORD) {
+        return Err(CallError::InvalidReply);
+    }
+    // The sender pads its final word with zeroes. Reject bytes outside
+    // the declared frame, including a partial final word with extra data.
+    let tail = len % WORD;
+    if tail != 0
+        && words.last().unwrap().to_le_bytes()[tail..]
+            .iter()
+            .any(|&b| b != 0)
+    {
+        return Err(CallError::InvalidReply);
+    }
+    Ok(words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take(len)
+        .collect())
+}
+
 /// The single module allowed to use `unsafe` in this crate. It compiles only
 /// on Linux x86_64 (PKU) and Linux AArch64 (POE); every other target gets
 /// the safe `hw` stub below, which reports [`UnavailableReason::UnsupportedTarget`].
@@ -361,6 +438,10 @@ mod hw {
     const SEGV_PKUERR: i32 = 4;
     /// Child exit status after the fault handler reported a fault.
     const FAULT_EXIT: i32 = 86;
+    /// Could not close inherited descriptors or install the fault handlers.
+    const CHILD_SETUP_EXIT: i32 = 87;
+    /// An early EOF does not guarantee the child has exited.
+    const REAP_INTERVAL: std::time::Duration = std::time::Duration::from_micros(100);
     const PANIC_EXIT: i32 = 101;
     /// Message tag preceding a fault record (never a progress value the
     /// shadow harness sends, which are case numbers below 2^63).
@@ -682,6 +763,14 @@ mod hw {
     ) -> Result<Contained, DomainError> {
         // Containment exists for protection-key faults.
         probe()?;
+        run_child(timeout, f)
+    }
+
+    // Kept private. The production entry point always probes before fork.
+    fn run_child(
+        timeout: std::time::Duration,
+        f: impl FnOnce(&mut Reporter),
+    ) -> Result<Contained, DomainError> {
         let os = |operation| DomainError::Os {
             operation,
             errno: errno(),
@@ -711,12 +800,12 @@ mod hw {
         // Parent.
         // SAFETY: closes the child's write end in the parent.
         unsafe { libc::close(write_fd) };
-        let deadline = std::time::Instant::now() + timeout;
+        let started = std::time::Instant::now();
         let mut bytes = vec![];
         let mut buf = [0u8; READ_CHUNK_BYTES];
         let mut timed_out = false;
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() {
                 timed_out = true;
                 break;
@@ -746,22 +835,39 @@ mod hw {
                 break;
             }
         }
-        if timed_out {
-            // SAFETY: kills the child forked above (it may already be gone).
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
         // SAFETY: closing the read end created above.
         unsafe { libc::close(read_fd) };
         let mut status = 0i32;
         loop {
+            if timed_out {
+                // SAFETY: the child has not been reaped and its PID cannot be reused.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let flags = if timed_out { 0 } else { libc::WNOHANG };
             // SAFETY: waits for the child forked above.
-            let r = unsafe { libc::waitpid(pid, &mut status, 0) };
+            let r = unsafe { libc::waitpid(pid, &mut status, flags) };
             if r == pid {
                 break;
             }
             if r < 0 && errno() != libc::EINTR {
                 return Err(os("waitpid"));
             }
+            // A premature close or a read error must not disable the deadline.
+            let left = timeout.saturating_sub(started.elapsed());
+            timed_out = left.is_zero();
+            if !timed_out {
+                std::thread::sleep(REAP_INTERVAL.min(left));
+            }
+        }
+        if !bytes.len().is_multiple_of(MESSAGE_BYTES)
+            && libc::WIFEXITED(status)
+            && libc::WEXITSTATUS(status) == 0
+            && !timed_out
+        {
+            return Err(DomainError::Os {
+                operation: "truncated child report",
+                errno: libc::EPROTO,
+            });
         }
         let mut messages: Vec<u64> = bytes
             .as_chunks::<MESSAGE_BYTES>()
@@ -769,9 +875,12 @@ mod hw {
             .iter()
             .map(|c| u64::from_le_bytes(*c))
             .collect();
+        // Arbitrary result bytes can contain FAULT_TAG. Only the signal
+        // handler exits with FAULT_EXIT, so never strip a normal reply.
         let fault = messages
             .len()
             .checked_sub(FAULT_RECORD_WORDS)
+            .filter(|_| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == FAULT_EXIT)
             .filter(|i| messages[*i] == FAULT_TAG)
             .map(|i| {
                 let record = messages.split_off(i);
@@ -803,29 +912,105 @@ mod hw {
         Ok(Contained { messages, exit })
     }
 
+    #[test]
+    fn child_transport_detects_crashes_timeouts_and_malformed_frames() {
+        use super::{CallError, decode_reply};
+        use std::time::Duration;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const SHORT: Duration = Duration::from_millis(100);
+        const CAPACITY: usize = 32;
+        let parent = std::process::id();
+        let reply = run_child(TIMEOUT, |tx| {
+            tx.send(size_of::<u64>() as u64);
+            tx.send(u64::from(std::process::id()));
+        })
+        .unwrap();
+        let bytes = decode_reply(reply, CAPACITY).unwrap();
+        assert_ne!(
+            u64::from_le_bytes(bytes.try_into().unwrap()),
+            u64::from(parent)
+        );
+        let bad = run_child(TIMEOUT, |tx| tx.send(1)).unwrap();
+        assert_eq!(decode_reply(bad, CAPACITY), Err(CallError::InvalidReply));
+        let crash = run_child(TIMEOUT, |tx| {
+            tx.send(0);
+            std::process::abort()
+        })
+        .unwrap();
+        assert_eq!(
+            decode_reply(crash, CAPACITY),
+            Err(CallError::Exit(ChildExit::Signaled(libc::SIGABRT)))
+        );
+        let timeout = run_child(SHORT, |tx| {
+            tx.send(0);
+            loop {
+                std::hint::spin_loop()
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            decode_reply(timeout, CAPACITY),
+            Err(CallError::Exit(ChildExit::TimedOut))
+        );
+        let early_eof = run_child(SHORT, |tx| {
+            // SAFETY: simulate an unexpected close of the child's own pipe.
+            unsafe { libc::close(tx.fd) };
+            std::thread::sleep(TIMEOUT);
+        })
+        .unwrap();
+        assert_eq!(early_eof.exit, ChildExit::TimedOut);
+    }
+
+    #[test]
+    #[ignore = "Linux process and frame overhead only, no protection keys"]
+    fn child_transport_overhead() {
+        use std::time::{Duration, Instant};
+        const CASES: u128 = 128;
+        const SIZE: usize = 256;
+        const DEADLINE: Duration = Duration::from_secs(5);
+        let payload = [u8::MAX; SIZE];
+        let start = Instant::now();
+        for _ in 0..CASES {
+            let result = run_child(DEADLINE, |tx| tx.send_frame(&payload, SIZE)).unwrap();
+            assert_eq!(super::decode_reply(result, SIZE).unwrap(), payload);
+        }
+        println!(
+            "fork and {SIZE}-byte reply, {CASES} cases, {} ns/case (no keys)",
+            start.elapsed().as_nanos() / CASES
+        );
+    }
+
     fn child(read_fd: i32, write_fd: i32, f: impl FnOnce(&mut Reporter)) -> ! {
         // SAFETY: in the forked child: drop inherited descriptors except
         // stdio and the report pipe (so other contained runs see EOF), and
         // install SIGSEGV/SIGBUS handlers that use only async-signal-safe
-        // calls. close_range errors (old kernels) are harmless.
+        // calls. A failed setup must stop before invoking the closure.
         unsafe {
             libc::close(read_fd);
-            if write_fd > FIRST_NON_STDIO_FD {
-                libc::syscall(
+            if write_fd > FIRST_NON_STDIO_FD
+                && libc::syscall(
                     libc::SYS_close_range,
                     FIRST_NON_STDIO_FD as u32,
                     (write_fd - 1) as u32,
                     0u32,
-                );
+                ) != 0
+            {
+                libc::_exit(CHILD_SETUP_EXIT);
             }
-            libc::syscall(libc::SYS_close_range, (write_fd + 1) as u32, u32::MAX, 0u32);
+            let after_pipe = FIRST_NON_STDIO_FD.max(write_fd + 1);
+            if libc::syscall(libc::SYS_close_range, after_pipe as u32, u32::MAX, 0u32) != 0 {
+                libc::_exit(CHILD_SETUP_EXIT);
+            }
             FAULT_FD.store(write_fd, Ordering::Relaxed);
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_fault as *const () as usize;
             action.sa_flags = libc::SA_SIGINFO;
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut());
-            libc::sigaction(libc::SIGBUS, &action, std::ptr::null_mut());
+            if libc::sigemptyset(&mut action.sa_mask) != 0
+                || libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut()) != 0
+                || libc::sigaction(libc::SIGBUS, &action, std::ptr::null_mut()) != 0
+            {
+                libc::_exit(CHILD_SETUP_EXIT);
+            }
         }
         let mut reporter = Reporter { fd: write_fd };
         let status = match catch_unwind(AssertUnwindSafe(|| f(&mut reporter))) {
@@ -884,5 +1069,44 @@ mod hw {
         _: impl FnOnce(&mut Reporter),
     ) -> Result<Contained, DomainError> {
         Err(unsupported().into())
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn replies_require_a_complete_bounded_frame_and_clean_exit() {
+        const LIMIT: usize = 16;
+        let decode = |messages, exit| decode_reply(Contained { messages, exit }, LIMIT);
+        for malformed in [
+            vec![],
+            vec![1],
+            vec![0, 0],
+            vec![1, 256],
+            vec![9, 1],
+            vec![1, 1, 2],
+            vec![17, 0, 0, 0],
+            vec![u64::MAX],
+        ] {
+            assert_eq!(
+                decode(malformed, ChildExit::Returned),
+                Err(CallError::InvalidReply)
+            );
+        }
+        for exit in [
+            ChildExit::Signaled(6),
+            ChildExit::TimedOut,
+            ChildExit::Panicked,
+            ChildExit::Exited(1),
+        ] {
+            assert_eq!(decode(vec![1, 1], exit.clone()), Err(CallError::Exit(exit)));
+        }
+        assert_eq!(decode(vec![0], ChildExit::Returned), Ok(vec![]));
+        assert_eq!(
+            decode(vec![9, u64::MAX, 255], ChildExit::Returned),
+            Ok(vec![255; 9])
+        );
     }
 }

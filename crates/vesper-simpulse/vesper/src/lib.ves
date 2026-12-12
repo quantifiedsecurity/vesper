@@ -1035,6 +1035,272 @@ pub fn kernel_next_task(inout k: Kernel) -> Next {
     next
 }
 
+// Single-threaded model of Pulse's seeded pool. The injector, portable
+// FIFO and pinned FIFO use intrusive links indexed by one-based task id.
+// Neither a pinned task nor a worker's LIFO slot is visible to thieves.
+const INJECTOR: u64 = 0;
+const QUEUES_PER_WORKER: u64 = 2;
+const INJECTOR_PERIOD: u64 = 61;
+const MAX_LIFO_STREAK: u64 = 3;
+const MAX_STEAL_BATCH: u64 = 32;
+const STREAM_MIX: u64 = 0xa0761d6478bd642f;
+const MAX_WORKERS: u64 = 256;
+
+pub copy struct Dispatch {
+    task: u64,
+    worker: u64,
+    victim: u64,
+    stolen: u64,
+    pinned: bool
+}
+
+pub struct Workers {
+    chooser: u64,
+    streams: ChunkSeq[u64],
+    ticks: ChunkSeq[u64],
+    streak: ChunkSeq[u64],
+    lifo: ChunkSeq[u64],
+    heads: ChunkSeq[u64],
+    tails: ChunkSeq[u64],
+    sizes: ChunkSeq[u64],
+    links: ChunkSeq[u64],
+    // Zero unless parked. One plus the wake queue preserves pinning.
+    parked: ChunkSeq[u64],
+    current: Dispatch
+}
+
+fn empty_pick(worker: u64) -> Dispatch {
+    Dispatch { task: 0, worker: worker, victim: worker, stolen: 0, pinned: false }
+}
+
+fn local_queue(worker: u64) -> u64 {
+    inc(wrapping_mul(worker, QUEUES_PER_WORKER))
+}
+
+pub fn workers_new(seed: u64, count: u64) -> Workers {
+    let mut w = Workers {
+        chooser: wrapping_add(seed, SplitMix::Gamma),
+        streams: ChunkSeq::new[u64](),
+        ticks: ChunkSeq::new[u64](),
+        streak: ChunkSeq::new[u64](),
+        lifo: ChunkSeq::new[u64](),
+        heads: ChunkSeq::new[u64](),
+        tails: ChunkSeq::new[u64](),
+        sizes: ChunkSeq::new[u64](),
+        links: ChunkSeq::new[u64](),
+        parked: ChunkSeq::new[u64](),
+        current: empty_pick(0)
+    };
+    w.links.push(0);
+    w.parked.push(0);
+    let n = if count > MAX_WORKERS { 0 } else { count };
+    for i in 0..n {
+        let stream = seed ^ wrapping_mul(inc(i), STREAM_MIX);
+        w.streams.push(wrapping_add(stream, SplitMix::Gamma));
+        w.ticks.push(0);
+        w.streak.push(0);
+        w.lifo.push(0);
+    }
+    for _ in 0..local_queue(n) {
+        w.heads.push(0);
+        w.tails.push(0);
+        w.sizes.push(0);
+    }
+    w
+}
+
+fn enqueue(inout w: Workers, q: u64, task: u64) {
+    let tail = at(in w.tails.as_slice(), q);
+    if tail == 0 {
+        w.heads.try_set(q, task);
+    } else {
+        w.links.try_set(tail, task);
+    }
+    w.tails.try_set(q, task);
+    let size = at(in w.sizes.as_slice(), q);
+    w.sizes.try_set(q, inc(size));
+}
+
+fn dequeue(inout w: Workers, q: u64) -> u64 {
+    let task = at(in w.heads.as_slice(), q);
+    if task != 0 {
+        let next = at(in w.links.as_slice(), task);
+        w.heads.try_set(q, next);
+        if next == 0 {
+            w.tails.try_set(q, 0);
+        }
+        w.links.try_set(task, 0);
+        let size = at(in w.sizes.as_slice(), q);
+        w.sizes.try_set(q, dec(size));
+    }
+    task
+}
+
+pub fn workers_inject(inout w: Workers) -> u64 {
+    if w.streams.len() == 0 {
+        return 0;
+    }
+    let id = w.links.len();
+    w.links.push(0);
+    w.parked.push(0);
+    enqueue(inout w, INJECTOR, id);
+    id
+}
+
+pub fn workers_spawn(inout w: Workers, worker: u64, pinned: bool, use_slot: bool) -> u64 {
+    if worker >= w.streams.len() {
+        return 0;
+    }
+    let id = w.links.len();
+    w.links.push(0);
+    w.parked.push(0);
+    let q = local_queue(worker);
+    if pinned {
+        enqueue(inout w, inc(q), id);
+    } else if use_slot {
+        let prior = at(in w.lifo.as_slice(), worker);
+        w.lifo.try_set(worker, id);
+        if prior != 0 {
+            enqueue(inout w, q, prior);
+        }
+    } else {
+        enqueue(inout w, q, id);
+    }
+    id
+}
+
+pub fn workers_park(inout w: Workers) -> bool {
+    let job = w.current;
+    if job.task == 0 {
+        return false;
+    }
+    let q = if job.pinned {
+        inc(local_queue(job.worker))
+    } else {
+        INJECTOR
+    };
+    w.parked.try_set(job.task, inc(q));
+    w.current = empty_pick(0);
+    true
+}
+
+pub fn workers_wake(inout w: Workers, task: u64) -> bool {
+    if task >= w.parked.len() {
+        return false;
+    }
+    let token = at(in w.parked.as_slice(), task);
+    if token == 0 {
+        return false;
+    }
+    w.parked.try_set(task, 0);
+    enqueue(inout w, dec(token), task);
+    true
+}
+
+pub fn workers_retire(inout w: Workers, runnable: bool) -> bool {
+    let job = w.current;
+    if job.task == 0 {
+        return false;
+    }
+    if runnable {
+        let q = local_queue(job.worker);
+        enqueue(inout w, if job.pinned { inc(q) } else { q }, job.task);
+    }
+    w.current = empty_pick(0);
+    true
+}
+
+fn steal(inout w: Workers, me: u64) -> Dispatch {
+    let n = w.streams.len();
+    if n > 1 {
+        let state = wrapping_add(at(in w.streams.as_slice(), me), SplitMix::Gamma);
+        w.streams.try_set(me, state);
+        let start = rem(random(state), n);
+        for k in 0..n {
+            let victim = rem(wrapping_add(start, k), n);
+            let q = local_queue(victim);
+            let size = at(in w.sizes.as_slice(), q);
+            if victim != me && size > 0 {
+                let half = inc(dec(size) >> 1);
+                let count = if half > MAX_STEAL_BATCH {
+                    MAX_STEAL_BATCH
+                } else {
+                    half
+                };
+                let first = dequeue(inout w, q);
+                for _ in 1..count {
+                    let extra = dequeue(inout w, q);
+                    enqueue(inout w, local_queue(me), extra);
+                }
+                return Dispatch {
+                    task: first,
+                    worker: me,
+                    victim: victim,
+                    stolen: count,
+                    pinned: false
+                };
+            }
+        }
+    }
+    empty_pick(me)
+}
+
+fn pick(inout w: Workers, me: u64) -> Dispatch {
+    let tick = inc(at(in w.ticks.as_slice(), me));
+    w.ticks.try_set(me, tick);
+    let mut job = empty_pick(me);
+    if rem(tick, INJECTOR_PERIOD) == 0 {
+        job.task = dequeue(inout w, INJECTOR);
+        if job.task != 0 {
+            return job;
+        }
+    }
+    let slot = at(in w.lifo.as_slice(), me);
+    let streak = at(in w.streak.as_slice(), me);
+    if slot != 0 && streak < MAX_LIFO_STREAK {
+        w.streak.try_set(me, inc(streak));
+        w.lifo.try_set(me, 0);
+        job.task = slot;
+        return job;
+    }
+    w.streak.try_set(me, 0);
+    let q = local_queue(me);
+    let pinned_first = (tick & 1) == 0;
+    job.task = dequeue(inout w, if pinned_first { inc(q) } else { q });
+    job.pinned = pinned_first;
+    if job.task == 0 {
+        job.task = dequeue(inout w, if pinned_first { q } else { inc(q) });
+        job.pinned = !pinned_first;
+    }
+    if job.task != 0 {
+        return job;
+    }
+    job.pinned = false;
+    if slot != 0 {
+        w.lifo.try_set(me, 0);
+        job.task = slot;
+        return job;
+    }
+    job.task = dequeue(inout w, INJECTOR);
+    if job.task != 0 {
+        return job;
+    }
+    steal(inout w, me)
+}
+
+// One seeded worker attempt, including idle picks. A successful dispatch
+// must be retired before the next attempt.
+pub fn workers_next(inout w: Workers) -> Dispatch {
+    if w.current.task != 0 || w.streams.len() == 0 {
+        return empty_pick(0);
+    }
+    w.chooser = wrapping_add(w.chooser, SplitMix::Gamma);
+    let me = rem(random(w.chooser), w.streams.len());
+    let job = pick(inout w, me);
+    w.current = job;
+    job
+}
+
 test {
     // @case odd_tree_last(3, 2, 3)
     // @case even_tree_first(4, 0, 1)

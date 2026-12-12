@@ -32,6 +32,7 @@ pub(crate) mod port;
 pub mod program;
 pub mod scenario;
 pub mod session;
+pub mod source_fibers;
 pub mod value;
 pub mod world;
 

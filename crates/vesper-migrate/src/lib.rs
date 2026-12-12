@@ -19,7 +19,8 @@
 //!
 //! [`shadow`] runs a legacy implementation and its replacement over generated
 //! inputs and reports the first divergence. Finite differential testing is not
-//! an equivalence proof, and MPK/PKRU isolation is reported unavailable.
+//! an equivalence proof. [`shadow::run_live`] requires hardware isolation
+//! and compares return bits and buffer mutations without parent-side retries.
 //!
 //! The lifted modes are summaries of what a *signature and body scan* show.
 //! They are not an implementation of the Vesper source typing rules, and Rust

@@ -40,7 +40,7 @@ use std::{
 use vesper_crucible::{
     ChoiceTape, CmpKind, FuzzConfig, Invalid, PropError, Refutation, Source, Strategy, Verdict,
 };
-const FUZZ_HELP: &str = "Usage: vesper fuzz <file.ves> --target <fn> [options]\n\nRun Crucible coverage-guided fuzzing over a source function in the evaluator.\nParameters must be i64, u64, u32, u8 or bool.\n\nOptions:\n  --target <fn>          Function to fuzz (required)\n  --native               Also run each input through the Cranelift JIT and compare\n  --native-coverage      Run the target as instrumented native code: edge counters\n                         and comparison operands guide the corpus and solver\n                         (with --differential, the shadow runs natively too)\n  --differential <fn>    Compare every outcome with a shadow implementation\n  --corpus <dir>         Replay saved tapes first, then save the campaign corpus\n  --regressions <file>   Write found failures as @test regression cases\n  --execs <n>            Execution budget (default 2000, 200 with --native)\n  --seed <n>             Campaign seed (default 0xc0ffee)\n  --fuel <steps>         Evaluator step limit per run (default 100000); with\n                         --native-coverage also the native block-entry budget\n  --random               Unguided random search\n";
+const FUZZ_HELP: &str = "Usage: vesper fuzz <file.ves> --target <fn> [options]\n\nRun Crucible coverage-guided fuzzing over a source function in the evaluator.\nParameters must be i64, u64, u32, u8 or bool.\n\nOptions:\n  --target <fn>          Function to fuzz (required)\n  --native               Also run each input through the Cranelift JIT and compare\n  --native-coverage      Run the target as instrumented native code: edge counters\n                         and comparison operands guide the corpus and solver\n                         (with --differential, the shadow runs natively too)\n  --differential <fn>    Compare every outcome with a shadow implementation\n  --mpk                  Require hardware write protection and a contained child\n                         for the native --differential shadow (implies --native-coverage)\n  --corpus <dir>         Replay saved tapes first, then save the campaign corpus\n  --regressions <file>   Write found failures as @test regression cases\n  --execs <n>            Execution budget (default 2000, 200 with --native)\n  --seed <n>             Campaign seed (default 0xc0ffee)\n  --fuel <steps>         Evaluator step limit per run (default 100000); with\n                         --native-coverage also the native block-entry budget\n  --random               Unguided random search\n";
 const REFUTE_HELP: &str = "Usage: vesper verify --refute <file.ves> --contract <fn> [options]\n\nSearch for a counterexample to a bool-returning contract with Crucible before Lean proving.\n\nOptions:\n  --contract <fn>        Contract predicate (alias --target, required)\n  --requires <fn>        Precondition predicate over the same parameters\n  --native-coverage      Run the contract as instrumented native code whose edges\n                         and comparison operands guide the search; every result\n                         is cross-checked with the evaluator\n  --regressions <file>   Write a refutation as an @test regression case\n  --execs <n>            Execution budget (default 5000)\n  --seed <n>             Campaign seed (default 0xc0ffee)\n  --fuel <steps>         Evaluator step limit per run (default 100000)\n";
 
 /// Supported parameter carriers.
@@ -57,6 +57,9 @@ enum Carrier {
 const U64_BITS: u32 = 64;
 const U32_BITS: u32 = 32;
 const U8_BITS: u32 = 8;
+const MPK: &str = "--mpk";
+const PROTECTED_COVERAGE: &str = "coverage_protected";
+const SHADOW_RUN: &str = "shadow_run";
 
 impl Carrier {
     fn of(name: &str) -> Option<Self> {
@@ -711,6 +714,8 @@ impl CoverageRun {
 /// compiler process.
 struct NativeCoverage<'a> {
     compiler: &'a Compiler,
+    protect: Option<u64>,
+    mechanism: Option<String>,
     id: u64,
     functions: u64,
     edges: u64,
@@ -719,13 +724,32 @@ struct NativeCoverage<'a> {
 
 impl<'a> NativeCoverage<'a> {
     fn compile(compiler: &'a Compiler, target: &str) -> Result<Self, String> {
-        let answer = compiler.ask(json!({ "op": "coverage", "name": target }))?;
+        Self::compile_target(compiler, target, false)
+    }
+
+    fn compile_target(
+        compiler: &'a Compiler,
+        target: &str,
+        protected: bool,
+    ) -> Result<Self, String> {
+        let op = if protected {
+            PROTECTED_COVERAGE
+        } else {
+            "coverage"
+        };
+        let answer = compiler.ask(json!({ "op": op, "name": target }))?;
         if let Some(error) = answer.get("error") {
             return Err(error.as_str().unwrap_or_default().to_owned());
+        }
+        let mechanism = answer["mechanism"].as_str().map(str::to_owned);
+        if protected && mechanism.is_none() {
+            return Err("compiler has no hardware shadow support".into());
         }
         let count = |field: &str| answer[field].as_u64().unwrap_or_default();
         Ok(Self {
             compiler,
+            protect: None,
+            mechanism,
             id: count("id"),
             functions: count("functions"),
             edges: count("edges"),
@@ -736,9 +760,17 @@ impl<'a> NativeCoverage<'a> {
     /// Run the target on machine-value `args`; `shadow` labels the feed as
     /// the second target of a differential campaign.
     fn run(&self, args: &[u64], shadow: bool) -> Result<CoverageRun, String> {
+        let op = if self.protect.is_some() {
+            SHADOW_RUN
+        } else {
+            "coverage_run"
+        };
         let mut answer = self.compiler.must(json!({
-            "op": "coverage_run", "id": self.id, "args": args, "shadow": shadow,
+            "op": op, "id": self.id, "args": args, "shadow": shadow, "protect": self.protect,
         }));
+        if let Some(error) = answer["error"].as_str() {
+            return Err(error.to_owned());
+        }
         if let Some(error) = answer.get("run_error") {
             return Err(error.as_str().unwrap_or_default().to_owned());
         }
@@ -747,7 +779,8 @@ impl<'a> NativeCoverage<'a> {
             Some("failed") => NativeOutcome::Failed {
                 effect: answer["effect"].as_str().unwrap_or_default().to_owned(),
             },
-            _ => NativeOutcome::Exhausted,
+            Some("exhausted") => NativeOutcome::Exhausted,
+            _ => return Err("invalid native coverage response".into()),
         };
         Ok(CoverageRun {
             outcome,
@@ -962,6 +995,7 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
     let mut native = false;
     let mut native_coverage = false;
     let mut differential = None;
+    let mut mpk = false;
     let mut corpus = None;
     let mut random = false;
     let mut it = args.iter();
@@ -976,6 +1010,10 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
             "--native-coverage" => native_coverage = true,
             "--random" => random = true,
             "--differential" => differential = Some(next(&mut it, arg)?.clone()),
+            MPK => {
+                native_coverage = true;
+                mpk = true;
+            }
             "--corpus" => corpus = Some(PathBuf::from(next(&mut it, arg)?)),
             _ => {
                 if !common.take(arg, &mut it)? {
@@ -985,6 +1023,9 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
                 }
             }
         }
+    }
+    if mpk && differential.is_none() {
+        return Err("--mpk requires --differential <fn>".into());
     }
     if native_coverage && native {
         return Err("--native-coverage cannot be combined with --native".into());
@@ -997,8 +1038,16 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
         .target
         .clone()
         .ok_or("fuzz requires --target <fn>; see vesper fuzz --help")?;
+    // The replacement is trusted and runs in the parent. Never let the
+    // user accidentally select the legacy entry for that role too.
+    if mpk && differential.as_ref() == Some(&name) {
+        return Err("--mpk requires distinct replacement and legacy functions".into());
+    }
     let loaded = load(&input, common.fuel)?;
     let target = target(&loaded.compiler, &name, "fuzz target")?;
+    if mpk && Carrier::of(&target.result).is_none() {
+        return Err("--mpk requires a scalar native result".into());
+    }
     let tail = signature_tail(&loaded.compiler, &name)?;
     let shadow = match &differential {
         Some(shadow) => {
@@ -1033,8 +1082,8 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
             .map_err(|e| format!("--native: '{name}' is outside the native batch subset: {e}"))?
             .map_err(|e| format!("--native: '{name}' failed natively on zero arguments: {e}"))?;
     }
-    let compile_coverage = |target: &str| {
-        let compiled = NativeCoverage::compile(&loaded.compiler, target)?;
+    let compile_coverage = |target: &str, protected: bool| {
+        let compiled = NativeCoverage::compile_target(&loaded.compiler, target, protected)?;
         println!(
             "native coverage{}: {} function(s), {} edge counter(s), {} comparison site(s), fuel {} block(s)",
             if target == name {
@@ -1050,19 +1099,24 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
         Ok::<_, String>(compiled)
     };
     let coverage = if native_coverage {
-        Some(compile_coverage(&name)?)
+        Some(compile_coverage(&name, mpk)?)
     } else {
         None
     };
     // `--native-coverage --differential`: the shadow runs natively too.
     let shadow_coverage = match (&coverage, &shadow) {
-        (Some(_), Some(s)) => Some(compile_coverage(&s.name)?),
+        (Some(primary), Some(s)) => {
+            let mut other = compile_coverage(&s.name, false)?;
+            other.protect = mpk.then_some(primary.id);
+            Some(other)
+        }
         _ => None,
     };
     let execs = common.execs.unwrap_or(if native { 200 } else { 2000 });
     let evaluator = Evaluator::new(&loaded.compiler);
     let source = &loaded.source;
     let constants = literals(source);
+    let mut protected_runs = 0usize;
     let mut property = |src: &mut Source| -> Result<(), PropError> {
         let args = draw_args(&target.carriers, src)?;
         if let Some(coverage) = coverage.as_ref() {
@@ -1077,6 +1131,39 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
                     )),
                 };
             };
+            // Never invoke the protected legacy entry in the parent, even
+            // through the evaluator. Compare only complete native results.
+            if other.protect.is_some() {
+                let machine = args.iter().map(machine_value).collect::<Vec<_>>();
+                let run = other
+                    .run(&machine, true)
+                    .map_err(|e| PropError::fail("shadow-run", e))?;
+                protected_runs += 1;
+                run.feed(src.probe());
+                let theirs = match run.outcome {
+                    NativeOutcome::Exhausted => return Err(PropError::Invalid(Invalid::Rejected)),
+                    NativeOutcome::Failed { effect } => Err(effect),
+                    NativeOutcome::Returned => Ok(run.result),
+                };
+                if matches!(ours, Ok(None)) || matches!(theirs, Ok(None)) {
+                    return Err(PropError::fail(
+                        "shadow-run",
+                        "--mpk requires a scalar native result",
+                    ));
+                }
+                if ours != theirs {
+                    return Err(PropError::fail(
+                        "divergence",
+                        format!(
+                            "{name} {}, shadow {} {} (both native)",
+                            native_result_text(&ours),
+                            s.name,
+                            native_result_text(&theirs)
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
             let (theirs, their_value) =
                 native_coverage_run(other, &evaluator, &s.name, &args, src, true)?;
             // Native code reports scalar results only; the evaluator's
@@ -1219,7 +1306,19 @@ pub fn fuzz(args: Vec<String>) -> Result<(), String> {
             }
         }
     }
-    if let Some(s) = &shadow {
+    if let (Some(s), Some(mechanism)) = (
+        &shadow,
+        coverage.as_ref().and_then(|c| c.mechanism.as_ref()),
+    ) {
+        println!(
+            "differential against {}: {protected_runs} native shadow calls completed in contained children, target coverage buffer write-protected ({mechanism}); {}",
+            s.name,
+            vesper_migrate::shadow::ShadowReport::<(), ()>::LIMITATION
+        );
+        if protected_runs == 0 && found.is_none() {
+            return Err("no protected shadow calls completed".into());
+        }
+    } else if let Some(s) = &shadow {
         println!(
             "differential against {}: isolation unavailable (both sides ran in {}); {}",
             s.name,

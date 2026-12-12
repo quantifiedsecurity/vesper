@@ -1,4 +1,4 @@
-# Migration readers
+# Migration readers and shadow execution
 
 ## Vesper declaration readers
 
@@ -36,3 +36,27 @@ On Linux x86-64 the pre-retirement gate measured the following Vesper/Rust time 
 | C comment stripping and directive filtering | 1.35× | 1.33–1.37× |
 
 After retirement both release configurations passed. The gate compared declarations with the frozen reference and measured live preprocessing at 1.34× [1.31–1.36×]. The standalone release benchmark measured 330 µs per worked header and crate together. Five runs ranged from 303 to 476 µs. Each run takes the median of 30 windows of eight pairs. These are local measurements taken during a compiler build. [#7397](https://github.com/robot-head/vesper/issues/7397) tracks performance.
+
+## Strict hardware shadowing
+
+Use the Rust CLI with `vesper-fuzz` built alongside it. The native Stage 2 CLI still delegates `tool-facts fuzz-serve` and cannot host the JIT campaign. This restriction does not apply to the library harness. Pick distinct functions with matching scalar signatures. The replacement must be trusted and must never call the legacy implementation, directly or indirectly.
+
+```text
+cargo +1.100.0 build --locked -p vesper --bin vesper -p vesper-tools --bin vesper-fuzz
+target/debug/vesper fuzz tests/fixtures/sim_fibers/shadow.ves --target replacement --differential legacy --mpk --execs 2
+cargo +1.100.0 test --locked --release -p vesper-migrate --test shadow -- --test-threads=1
+cargo +1.100.0 test --locked --release -p vesper-migrate --test shadow hardware_required_live_overhead -- --ignored --nocapture --test-threads=1
+```
+
+`--mpk` implies native coverage. The replacement's live JIT buffer holds arguments, return bits and coverage counters in keyed pages. The shadow runs in a fresh child with write access to those pages revoked. The parent compares native outcomes and uses the normal fuzz tape and shrinker. A setup failure stops the campaign. Ordinary differential fuzzing without `--mpk` permits unprotected execution.
+
+For a stateless legacy shim, `shadow::run_live` gives both implementations a copy of the input. The replacement runs first. Its return word and mutated bytes are stored in the keyed region. The parent compares all bytes against the child's bounded reply. The generic `shadow::run_isolated` batches a stream in one child and now requires serializable, owned outcomes. On divergence the child returns both outcomes in a bounded Postcard frame. The parent can regenerate the input, and never re-executes legacy code. Check `isolation_error` for setup and frame errors and `isolation_failure` for child exits. Either makes `agreed()` false. Use `shadow::run` to explicitly opt into an in-process comparison.
+
+Live isolation requires Linux x86-64 PKU with OS support or Linux AArch64 POE, a free protection key and permission to map keyed pages, fork, close inherited descriptors with `close_range` and install signal handlers. The child verifies its rights register before entering the legacy call. A failed readback stops it. Observe the restrictions on child closures in [the containment API](../vesper-ffi/src/isolation.rs). The key protects selected pages against writes on the calling thread. Code that changes its own rights, other memory, inherited resources and external side effects are outside that guarantee. Treat this as a fault detector for cooperative native code, never as a sandbox for hostile code.
+
+The hardware-required test fails on a missing key, requires a genuine protection-key write fault, checks return and byte divergence, aborts and timeouts, and prints paired and protected timings. The development VM reported `CpuLacksFeature` and did not exercise PKU or POE. On that VM, the following tests checked frame rejection, real child crashes and timeout handling. For a fork and a 256-byte reply, the median of five 128-call averages was 211 µs per call (range 118–380 µs). It does not measure protection-key overhead.
+
+```text
+cargo +1.100.0 test --locked -p vesper-ffi --lib isolation -- --test-threads=1
+cargo +1.100.0 test --locked --release -p vesper-ffi --lib child_transport_overhead -- --ignored --nocapture --test-threads=1
+```

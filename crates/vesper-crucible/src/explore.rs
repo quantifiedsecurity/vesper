@@ -1036,6 +1036,94 @@ fn lift(e: StepError) -> PropError {
     }
 }
 
+/// A seeded Pulse worker run over the same spawn/yield/cancel machine as
+/// DPOR. Only actual steps enter the schedule (idle picks are bounded).
+/// The worker trace records the source and size of each stolen batch.
+#[cfg(vesper_port)]
+pub fn run_workers<W, F: SimFiber<W>>(
+    world: W,
+    fibers: Vec<F>,
+    workers: u64,
+    config: &ExploreConfig,
+) -> Result<(SimTrace<W>, Vec<vesper_simpulse::Dispatch>), PropError> {
+    let mut pool = vesper_simpulse::Workers::new(config.seed, workers);
+    let mut m = Machine::new(world, fibers, config.seed)?.with_max_fibers(config.max_fibers)?;
+    for _ in &m.fibers {
+        if pool.inject() == 0 {
+            return Err(PropError::fail(EXPLORE_KIND, "invalid worker count"));
+        }
+    }
+    const IDLE_ROUNDS: u64 = 64;
+    let mut idle = 0;
+    let mut schedule = Vec::new();
+    let mut trace = Vec::new();
+    let mut parked = std::collections::BTreeSet::new();
+    let mut events = crate::SplitMix64(config.seed);
+    while !m.complete() {
+        if schedule.len() == config.max_depth {
+            return Err(Invalid::Overrun.into());
+        }
+        // The step machine decides when the clock can advance. Draw only
+        // the event class here, leaving ready task selection to Pulse.
+        let external = if parked.is_empty() {
+            None
+        } else {
+            let enabled = m.enabled();
+            if enabled.is_empty() {
+                return Err(PropError::fail(EXPLORE_KIND, "quiescent worker run"));
+            }
+            match enabled[events.index(enabled.len())] {
+                Proc::Task(_) => None,
+                event => Some(event),
+            }
+        };
+        if let Some(event) = external {
+            m.execute(event).map_err(lift)?;
+            schedule.push(event);
+        } else {
+            let pick = pool.next();
+            if pick.task == 0 {
+                idle += 1;
+                if idle > workers.saturating_mul(IDLE_ROUNDS) {
+                    return Err(PropError::fail(
+                        EXPLORE_KIND,
+                        "worker idle budget exhausted",
+                    ));
+                }
+                continue;
+            }
+            let task = (pick.task - 1) as usize;
+            let before = m.fibers.len();
+            let p = Proc::Task(task);
+            m.execute(p).map_err(lift)?;
+            for _ in before..m.fibers.len() {
+                pool.spawn(pick.worker, false, true);
+            }
+            match m.state(task) {
+                TaskState::Ready => {
+                    pool.retire(true);
+                }
+                TaskState::Finished => {
+                    pool.retire(false);
+                }
+                _ => {
+                    pool.park();
+                    parked.insert(task);
+                }
+            }
+            schedule.push(p);
+            trace.push(pick);
+        }
+        idle = 0;
+        for task in parked.extract_if(.., |&t| m.state(t) == TaskState::Ready) {
+            if !pool.wake(task as u64 + 1) {
+                return Err(PropError::fail(EXPLORE_KIND, "lost worker wakeup"));
+            }
+        }
+    }
+    Ok((finish(m, schedule), trace))
+}
+
 /// Run `fibers` to completion, drawing every scheduling decision (which
 /// enabled process goes next, including I/O deliveries and clock advances)
 /// from `src` as an index into the canonical enabled list. Shrinking the

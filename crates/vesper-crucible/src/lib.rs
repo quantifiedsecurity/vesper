@@ -22,8 +22,8 @@
 //!   a preemption bound, [`explore_cached`] adds state caching, fibers can
 //!   spawn fibers and request cancellation, and the explorer chooses
 //!   external I/O results from declared [`IoChoices`] sets.
-//!   `lean/CrucibleDpor.lean` proves, about a model of sleep-set exploration
-//!   only, that every Mazurkiewicz trace class is visited.
+//!   `lean/CrucibleDpor.lean` proves trace coverage in a model of sleep sets
+//!   and backtracking under a sufficient persistence condition.
 //! * [`VirtualArena`]: a 64 KiB `vesper-alloc` region reset per execution,
 //!   with [`ArbitraryIn`] generators; warmed-up executions do not allocate.
 //! * [`refute`]: counterexample search for a predicate with a minimal
@@ -80,6 +80,8 @@ pub use arena::{
 };
 pub use dpor::{Exploration, Outcome, Search, explore_cached, explore_dpor, explore_exhaustive};
 pub use exec::{PANIC_KIND, Verdict};
+#[cfg(vesper_port)]
+pub use explore::run_workers;
 pub use explore::{
     Access, EXPLORE_KIND, ExploreConfig, ExploreError, Footprint, IoChoices, IoChoicesError,
     IoRequest, MAX_IO_CHOICES, ObjId, Proc, SimFiber, SimStep, SimTrace, StepCx, Wake,

@@ -32,6 +32,12 @@ fn read(path: &str) -> Result<String, String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    if args
+        .iter()
+        .any(|arg| arg == vesper_sim_session::source_fibers::SIM_OPTION)
+    {
+        return vesper_sim_session::source_fibers::run(args);
+    }
     let (mode, source, scenario, recording) = match args {
         [mode, source, scenario] if mode == MODE_RECORD => (mode, source, scenario, None),
         [mode, source, scenario, recording] if mode == MODE_RECORD || mode == MODE_REPLAY => {

@@ -15,8 +15,7 @@
 //!   contained child process and executes each legacy call with an
 //!   [`IsolationDomain`]'s regions (the Vesper-owned buffers) write-protected
 //!   by PKU (`WRPKRU`) or POE (`POR_EL0`). A stray legacy write is a typed
-//!   [`IsolationFailure`]. On hosts without PKU/POE it degrades to [`run`]
-//!   and says so. Protection keys are per-thread rights inside one address
+//!   [`IsolationFailure`]. Both isolated entry points fail closed on setup errors. Protection keys are per-thread rights inside one address
 //!   space: legacy code that rewrites PKRU itself is not contained.
 //!
 //! A legacy C function is driven through a Rust closure over a C-ABI shim;
@@ -146,7 +145,7 @@ impl<I> IsolationFailure<I> {
 }
 
 /// The observed result of running one side on one input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome<O> {
     Returned(O),
     Panicked(String),
@@ -188,6 +187,8 @@ pub struct ShadowReport<I, O> {
     pub isolation: Isolation,
     /// Set by [`run_isolated`] when the legacy side faulted or the child died.
     pub isolation_failure: Option<IsolationFailure<I>>,
+    /// Isolation could not start or its result frame was invalid.
+    pub isolation_error: Option<isolation::CallError>,
 }
 
 impl<I, O> ShadowReport<I, O> {
@@ -195,7 +196,8 @@ impl<I, O> ShadowReport<I, O> {
         "finite differential testing over generated inputs is not an equivalence proof";
     pub fn agreed(&self) -> bool {
         let has_divergence = self.divergence.is_some();
-        let has_isolation_failure = self.isolation_failure.is_some();
+        let has_isolation_failure =
+            self.isolation_failure.is_some() || self.isolation_error.is_some();
         #[cfg(feature = "vesper-port")]
         {
             crate::binding::migrate_shadow_report_agreed(has_divergence, has_isolation_failure)
@@ -209,6 +211,9 @@ impl<I, O> ShadowReport<I, O> {
 
 impl<I: fmt::Debug, O: fmt::Debug> fmt::Display for ShadowReport<I, O> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(error) = &self.isolation_error {
+            write!(f, "isolation failure: {error:?}; ")?;
+        }
         if let Some(v) = &self.isolation_failure {
             write!(
                 f,
@@ -285,6 +290,7 @@ pub fn run<I: Clone, O: PartialEq>(
                 divergence: Some(d),
                 isolation,
                 isolation_failure: None,
+                isolation_error: None,
             };
         }
         case += 1;
@@ -298,6 +304,7 @@ pub fn run<I: Clone, O: PartialEq>(
                 divergence: Some(d),
                 isolation,
                 isolation_failure: None,
+                isolation_error: None,
             };
         }
         case += 1;
@@ -308,6 +315,7 @@ pub fn run<I: Clone, O: PartialEq>(
         divergence: None,
         isolation,
         isolation_failure: None,
+        isolation_error: None,
     }
 }
 
@@ -324,42 +332,30 @@ fn unavailable_text(u: &Unavailable) -> &'static str {
     #[cfg(not(feature = "vesper-port"))]
     let id = reason_kind;
     match id {
-        0 => {
-            "hardware isolation needs Linux x86_64 (PKU) or Linux AArch64 (POE); legacy code ran in-process"
-        }
-        1 => "this CPU lacks PKU/POE; legacy code ran in-process without isolation",
-        2 => {
-            "the kernel does not enable protection keys; legacy code ran in-process without isolation"
-        }
-        3 => "no free protection key; legacy code ran in-process without isolation",
-        _ => {
-            "protection keys failed with an OS error; legacy code ran in-process without isolation"
-        }
+        0 => "hardware isolation needs Linux x86_64 (PKU) or Linux AArch64 (POE)",
+        1 => "this CPU lacks PKU/POE",
+        2 => "the kernel does not enable protection keys",
+        3 => "no free protection key",
+        _ => "protection keys failed with an OS error",
     }
 }
 
-// Child-to-parent progress messages: value * 4 + tag.
-#[cfg(not(feature = "vesper-port"))]
+// The progress prefix consists of consecutive Started records. A terminal
+// word is either Done or Diverged followed by one bounded result frame.
 const START: u64 = 0;
-#[cfg(not(feature = "vesper-port"))]
 const DIVERGED: u64 = 1;
-#[cfg(not(feature = "vesper-port"))]
 const DONE: u64 = 2;
+const COMPLETE: u8 = 0;
+const MISMATCH: u8 = 1;
+const FAILED: u8 = 2;
+const PROGRESS_TAG_BITS: u32 = 2;
+const MAX_OUTCOME_BYTES: usize = 1 << 20;
 
-/// [`run`], with every legacy call executed under `domain` with its regions
-/// write-protected, inside a contained child process that is killed after
-/// `timeout`. Put the replacement's (Vesper-owned) buffers in `domain`'s
-/// regions: a legacy write into them is a hardware fault, reported as an
-/// [`IsolationFailure`] with the case and its regenerated input.
-///
-/// When `domain` is `Err` (no PKU/POE) this is exactly [`run`] and the report
-/// says isolation was unavailable. Both sides and `generate` must be
-/// deterministic: a reported divergence is re-executed in the caller's
-/// process (without isolation) to recover its outcomes, and inputs are
-/// regenerated from the seed. See [`isolation::contain`] for what the child
-/// closure may do.
-#[allow(clippy::too_many_arguments)]
-pub fn run_isolated<I: Clone, O: PartialEq>(
+/// Run one seeded stream in a contained child with legacy writes revoked.
+/// The parent regenerates the input only. It never calls either side.
+/// The two differing outcomes must fit in one serialized reply frame.
+/// Call [`run`] explicitly for unprotected execution.
+pub fn run_isolated<I: Clone, O: PartialEq + serde::Serialize + serde::de::DeserializeOwned>(
     config: ShadowConfig,
     boundary: Vec<I>,
     mut generate: impl FnMut(&mut SplitMix64) -> I,
@@ -368,71 +364,184 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
     domain: Result<&IsolationDomain, &Unavailable>,
     timeout: Duration,
 ) -> ShadowReport<I, O> {
+    use crate::binding::migrate_shadow_encode_progress as progress;
+    use isolation::CallError;
+    let mut report = ShadowReport {
+        seed: config.seed,
+        cases_run: 0,
+        divergence: None,
+        isolation_failure: None,
+        isolation_error: None,
+        isolation: Isolation::Unavailable {
+            reason: "child could not start",
+        },
+    };
     let domain = match domain {
         Ok(d) => d,
         Err(u) => {
-            let mut r = run(config, boundary, generate, legacy, replacement);
-            r.isolation = Isolation::Unavailable {
+            report.isolation = Isolation::Unavailable {
                 reason: unavailable_text(u),
             };
-            return r;
+            report.isolation_error = Some(CallError::Setup(u.clone().into()));
+            return report;
         }
     };
     let boundary_len = boundary.len() as u64;
-    let total = boundary_len + config.cases;
+    let Some(total) = boundary_len
+        .checked_add(config.cases)
+        .filter(|&n| n <= u64::MAX >> PROGRESS_TAG_BITS)
+    else {
+        report.isolation_error = Some(CallError::InvalidReply);
+        return report;
+    };
     let contained = isolation::contain(timeout, |tx| {
         let mut rng = SplitMix64::new(config.seed);
         for case in 0..total {
-            let input = match boundary.get(case as usize) {
-                Some(b) => b.clone(),
-                None => generate(&mut rng),
-            };
-            #[cfg(feature = "vesper-port")]
-            tx.send(crate::binding::migrate_shadow_encode_progress(case, 0));
-            #[cfg(not(feature = "vesper-port"))]
-            tx.send(case * 4 + START);
+            let input = boundary
+                .get(case as usize)
+                .cloned()
+                .unwrap_or_else(|| generate(&mut rng));
+            tx.send(progress(case, START));
             let l = domain.with_revoked(Revoke::Write, || observe(&mut legacy, &input));
             let r = observe(&mut replacement, &input);
             if l != r {
-                #[cfg(feature = "vesper-port")]
-                tx.send(crate::binding::migrate_shadow_encode_progress(case, 1));
-                #[cfg(not(feature = "vesper-port"))]
-                tx.send(case * 4 + DIVERGED);
+                tx.send(progress(case, DIVERGED));
+                if let Ok(bytes) = postcard::to_allocvec(&(l, r)) {
+                    tx.send_frame(&bytes, MAX_OUTCOME_BYTES);
+                }
                 return;
             }
         }
-        #[cfg(feature = "vesper-port")]
-        tx.send(crate::binding::migrate_shadow_encode_progress(total, 2));
-        #[cfg(not(feature = "vesper-port"))]
-        tx.send(total * 4 + DONE);
+        tx.send(progress(total, DONE));
     });
-    let contained = match contained {
+    let mut child = match contained {
         Ok(c) => c,
         Err(e) => {
-            let mut r = run(config, boundary, generate, legacy, replacement);
-            r.isolation = Isolation::Unavailable {
-                reason: match e {
-                    isolation::DomainError::Unavailable(ref u) => unavailable_text(u),
-                    _ => {
-                        "the contained child could not be started; legacy code ran in-process without isolation"
-                    }
-                },
-            };
-            return r;
+            report.isolation_error = Some(CallError::Setup(e));
+            return report;
         }
     };
-    // Regenerate input `k` deterministically from the seed.
-    let mut input_at = |k: u64| -> I {
-        if let Some(b) = boundary.get(k as usize) {
+    report.isolation = Isolation::Hardware {
+        mechanism: domain.mechanism(),
+    };
+    let mut started = [0];
+    let status = crate::binding::migrate_shadow_validate_progress(
+        &child.messages,
+        total,
+        child.exit == ChildExit::Returned,
+        &mut started,
+    );
+    report.cases_run = started[0];
+    let mut input_at = |case: u64| {
+        if let Some(b) = boundary.get(case as usize) {
             return b.clone();
         }
         let mut rng = SplitMix64::new(config.seed);
-        let mut last = None;
-        for _ in boundary_len..=k {
-            last = Some(generate(&mut rng));
+        for _ in boundary_len..case {
+            let _ = generate(&mut rng);
         }
-        last.expect("k is at least the boundary length")
+        generate(&mut rng)
     };
+    let case = report.cases_run.checked_sub(1);
+    if status == FAILED {
+        report.isolation_failure = Some(IsolationFailure {
+            case,
+            input: case.map(input_at),
+            exit: child.exit,
+        });
+        return report;
+    }
+    if status == COMPLETE {
+        return report;
+    }
+    let Some(k) =
+        case.filter(|_| status == MISMATCH && report.cases_run < child.messages.len() as u64)
+    else {
+        report.isolation_error = Some(CallError::InvalidReply);
+        return report;
+    };
+    child.messages.drain(..=report.cases_run as usize);
+    match decode_outcomes(child) {
+        Ok((legacy, replacement)) if legacy != replacement => {
+            report.divergence = Some(Divergence {
+                case: k,
+                input: input_at(k),
+                legacy,
+                replacement,
+            });
+        }
+        _ => report.isolation_error = Some(CallError::InvalidReply),
+    }
+    report
+}
+
+fn decode_outcomes<O: serde::de::DeserializeOwned>(
+    child: isolation::Contained,
+) -> Result<(Outcome<O>, Outcome<O>), isolation::CallError> {
+    let bytes = isolation::decode_reply(child, MAX_OUTCOME_BYTES)?;
+    match postcard::take_from_bytes(&bytes) {
+        Ok((pair, [])) => Ok(pair),
+        _ => Err(isolation::CallError::InvalidReply),
+    }
+}
+
+/// Exact return bits followed by the full inout buffer after a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferOutcome {
+    pub result: u64,
+    pub bytes: Vec<u8>,
+}
+
+const PREFIX: usize = size_of::<u64>();
+
+fn compare_buffers(
+    case: u64,
+    input: Vec<u8>,
+    reply: &[u8],
+    expected: &[u8],
+) -> Result<Option<Divergence<Vec<u8>, BufferOutcome>>, isolation::CallError> {
+    if reply.len() != PREFIX + input.len() || reply.len() != expected.len() {
+        return Err(isolation::CallError::InvalidReply);
+    }
+    let outcome = |v: &[u8]| {
+        Outcome::Returned(BufferOutcome {
+            result: u64::from_le_bytes(v[..PREFIX].try_into().expect("checked result size")),
+            bytes: v[PREFIX..].to_vec(),
+        })
+    };
+    Ok((reply != expected).then(|| Divergence {
+        case,
+        input,
+        legacy: outcome(reply),
+        replacement: outcome(expected),
+    }))
+}
+
+/// Strict hardware shadowing for a stateless legacy shim. Each input is
+/// copied for the replacement. Its result and mutated bytes are held in a
+/// keyed region while the legacy call runs in a fresh contained child.
+/// A mismatch is reported from the child reply, without repeating a foreign
+/// call in the parent. Setup failures never fall back to unprotected code.
+/// See [`isolation::contain`] for the restrictions on the legacy shim.
+pub fn run_live(
+    config: ShadowConfig,
+    boundary: impl IntoIterator<Item = Vec<u8>>,
+    mut generate: impl FnMut(&mut SplitMix64) -> Vec<u8>,
+    max_bytes: usize,
+    timeout: Duration,
+    legacy: impl Fn(&mut [u8]) -> u64,
+    mut replacement: impl FnMut(&mut [u8]) -> u64,
+) -> Result<ShadowReport<Vec<u8>, BufferOutcome>, isolation::CallError> {
+    use isolation::{CallError, DomainError, protected_call};
+    let capacity =
+        max_bytes
+            .checked_add(PREFIX)
+            .ok_or(CallError::Setup(DomainError::RegionLength {
+                requested: max_bytes,
+            }))?;
+    let mut domain = IsolationDomain::new().map_err(|u| CallError::Setup(u.into()))?;
+    let region = domain.add_region(capacity).map_err(CallError::Setup)?;
+    let mut rng = SplitMix64::new(config.seed);
     let mut report = ShadowReport {
         seed: config.seed,
         cases_run: 0,
@@ -441,75 +550,55 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
             mechanism: domain.mechanism(),
         },
         isolation_failure: None,
+        isolation_error: None,
     };
-    let last = contained.messages.last().copied();
-    #[cfg(feature = "vesper-port")]
+    for input in boundary
+        .into_iter()
+        .chain((0..config.cases).map(|_| generate(&mut rng)))
     {
-        let mut out_vals = [0u64; 2];
-        let kind = crate::binding::migrate_shadow_decode_isolated_outcome(
-            last.is_some(),
-            last.unwrap_or(0),
-            matches!(&contained.exit, ChildExit::Returned),
-            &mut out_vals,
-        );
-        report.cases_run = out_vals[0];
-        match kind {
-            0 => {}
-            1 => {
-                let k = out_vals[1];
-                let input = input_at(k);
-                let l = observe(&mut legacy, &input);
-                let r = observe(&mut replacement, &input);
-                report.divergence = Some(Divergence {
-                    case: k,
-                    input,
-                    legacy: l,
-                    replacement: r,
-                });
-            }
-            2 => {
+        if input.len() > max_bytes {
+            return Err(CallError::Setup(DomainError::RegionLength {
+                requested: input.len(),
+            }));
+        }
+        let case = report.cases_run;
+        report.cases_run += 1;
+        let mut bytes = input.clone();
+        let result = replacement(&mut bytes);
+        domain
+            .write(region, 0, &result.to_le_bytes())
+            .map_err(CallError::Setup)?;
+        domain
+            .write(region, PREFIX, &bytes)
+            .map_err(CallError::Setup)?;
+        let reply = protected_call(&domain, timeout, capacity, || {
+            let mut arg = input.clone();
+            let mut reply = legacy(&mut arg).to_le_bytes().to_vec();
+            reply.extend_from_slice(&arg);
+            reply
+        });
+        let reply = match reply {
+            Ok(bytes) => bytes,
+            Err(CallError::Exit(exit)) => {
                 report.isolation_failure = Some(IsolationFailure {
-                    case: None,
-                    input: None,
-                    exit: contained.exit.clone(),
+                    case: Some(case),
+                    input: Some(input),
+                    exit,
                 });
+                break;
             }
-            _ => {
-                let k = out_vals[1];
-                report.isolation_failure = Some(IsolationFailure {
-                    case: Some(k),
-                    input: Some(input_at(k)),
-                    exit: contained.exit.clone(),
-                });
-            }
+            Err(e) => return Err(e),
+        };
+        let mut expected = vec![0; PREFIX + input.len()];
+        domain
+            .read(region, 0, &mut expected)
+            .map_err(CallError::Setup)?;
+        report.divergence = compare_buffers(case, input, &reply, &expected)?;
+        if report.divergence.is_some() {
+            break;
         }
     }
-    #[cfg(not(feature = "vesper-port"))]
-    match (last.map(|m| (m / 4, m % 4)), &contained.exit) {
-        (Some((n, DONE)), ChildExit::Returned) => report.cases_run = n,
-        (Some((k, DIVERGED)), ChildExit::Returned) => {
-            let input = input_at(k);
-            let l = observe(&mut legacy, &input);
-            let r = observe(&mut replacement, &input);
-            report.cases_run = k + 1;
-            report.divergence = Some(Divergence {
-                case: k,
-                input,
-                legacy: l,
-                replacement: r,
-            });
-        }
-        (started, exit) => {
-            let case = started.filter(|(_, tag)| *tag == START).map(|(k, _)| k);
-            report.cases_run = case.map_or(0, |k| k + 1);
-            report.isolation_failure = Some(IsolationFailure {
-                case,
-                input: case.map(&mut input_at),
-                exit: exit.clone(),
-            });
-        }
-    }
-    report
+    Ok(report)
 }
 
 /// Greedy shrink of a diverging byte input: delete chunks, then lower bytes,
@@ -562,4 +651,83 @@ pub fn shrink_bytes(input: &[u8], mut diverges: impl FnMut(&[u8]) -> bool) -> Ve
         }
     }
     best
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::binding::{
+        migrate_shadow_encode_progress as progress, migrate_shadow_validate_progress as validate,
+    };
+    use isolation::{CallError, Contained};
+
+    #[test]
+    fn progress_frames_cannot_claim_an_unstarted_or_out_of_range_case() {
+        let start = progress(0, START);
+        let done = progress(1, DONE);
+        let mismatch = progress(0, DIVERGED);
+        let mut count = [0];
+        for bad in [
+            &[][..],
+            &[mismatch],
+            &[done],
+            &[start, done, done],
+            &[start, progress(1, DIVERGED)],
+            &[start, progress(2, DONE)],
+        ] {
+            let result = validate(bad, 1, true, &mut count);
+            assert!(result != COMPLETE && result != MISMATCH);
+        }
+        assert_eq!(validate(&[start, done], 1, true, &mut count), COMPLETE);
+        assert_eq!(count, [1]);
+        assert_eq!(validate(&[start, mismatch], 1, true, &mut count), MISMATCH);
+        assert_eq!(validate(&[start, done], 1, false, &mut count), FAILED);
+        assert_eq!(count, [1]);
+    }
+
+    #[test]
+    fn typed_divergence_reply_and_trailing_garbage() {
+        let observations = (
+            Outcome::Returned(u64::MAX),
+            Outcome::Panicked("fixture".into()),
+        );
+        let mut data = postcard::to_allocvec(&observations).unwrap();
+        let frame = |bytes: &[u8]| {
+            const WORD: usize = size_of::<u64>();
+            let mut messages = vec![bytes.len() as u64];
+            for chunk in bytes.chunks(WORD) {
+                let mut word = [0; WORD];
+                word[..chunk.len()].copy_from_slice(chunk);
+                messages.push(u64::from_le_bytes(word));
+            }
+            Contained {
+                messages,
+                exit: ChildExit::Returned,
+            }
+        };
+        assert_eq!(decode_outcomes::<u64>(frame(&data)).unwrap(), observations);
+        data.push(0);
+        assert_eq!(
+            decode_outcomes::<u64>(frame(&data)),
+            Err(CallError::InvalidReply)
+        );
+    }
+
+    #[test]
+    fn return_word_and_mutations_are_independently_observable() {
+        let input = vec![1, 2];
+        let mut expected = u64::MAX.to_le_bytes().to_vec();
+        expected.extend_from_slice(&input);
+        let check = |data: &[u8]| compare_buffers(0, input.clone(), data, &expected);
+        assert_eq!(check(&expected), Ok(None));
+        for offset in [0, PREFIX, PREFIX + 1] {
+            let mut changed = expected.clone();
+            changed[offset] ^= 1;
+            let mismatch = check(&changed).unwrap().unwrap();
+            assert_eq!(mismatch.input, input);
+            assert_ne!(mismatch.legacy, mismatch.replacement);
+        }
+        assert_eq!(check(&expected[..PREFIX]), Err(CallError::InvalidReply));
+        assert_eq!(check(&[]), Err(CallError::InvalidReply));
+    }
 }
