@@ -221,6 +221,7 @@ const MOVED_CAUSE: Str = "earlier ownership-taking use of this place";
 const MOVED_HELP: Str = "A moved non-copy place cannot be used again, including through an overlapping projection.";
 const UNCONSUMED_CODE: Str = "E0302";
 const UNKNOWN_FIELD_CODE: Str = "E0202";
+const TYPE_MISMATCH_CODE: Str = "E0200";
 const NOT_CALLABLE_CODE: Str = "E0206";
 const FIELD_AND_CALL_ROWS: u64 = 2;
 const UNCONSUMED_MESSAGE_START: Str = "linear value '";
@@ -744,6 +745,46 @@ fn store_pass_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
         }
     }
     true
+}
+
+// A block's locals leave scope before its result is matched against the
+// expected type. Only order findings that close that very block.
+fn scope_precedes_mismatch(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    if d.rows.len() == 0 || unwinds.len() == 0 {
+        return false;
+    }
+    // The tail may have its own error. expr_expected and leave_function
+    // can also report the same mismatch twice before deduplication.
+    let row = diag_at(in d.rows, wrapping_sub(d.rows.len(), 1));
+    for i in 0..d.rows.len() {
+        let current = diag_at(in d.rows, i);
+        if current.start < row.start
+            || current.end > row.end
+            || !code_is(in d, current, in TYPE_MISMATCH_CODE)
+        {
+            return false;
+        }
+    }
+    for i in 0..unwinds.len() {
+        let u = match unwinds.try_get(i) {
+            Option::Some(item) => item,
+            Option::None => return false,
+        };
+        if !closes_block_local(u, row.start, row.end) {
+            return false;
+        }
+    }
+    true
+}
+
+// An unconsumed binding introduced inside the block `start..end` that the
+// block's exit reports. A parameter outlives the body's result check.
+fn closes_block_local(u: FailUnwind, start: u64, end: u64) -> bool {
+    u.kind == FINDING_UNCONSUMED
+        && u.start == start
+        && u.end == end
+        && u.binding_start >= start
+        && u.binding_end <= end
 }
 
 // A failed method lookup reports the missing field and then the call.
@@ -2759,6 +2800,11 @@ fn assemble_rows(
             let mut at: u64 = 0;
             for i in 0..group.len() {
                 let row = group.try_get(i).unwrap_or(no_diag());
+                if closes_block_local(unwind, row.start, row.end)
+                    && code_is(in d, row, in TYPE_MISMATCH_CODE)
+                {
+                    break;
+                }
                 if unwind.kind == FINDING_MOVED || unwind.kind == FINDING_BORROWED_MOVE {
                     let around = row.start <= unwind.start
                         && row.end >= unwind.end
@@ -4912,10 +4958,12 @@ fn checked_typed(
         && !moved_within_one_call(in ck, in unwinds)
         && !mismatch_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds);
+    let place_scope_exits = found.len() == 0 && scope_precedes_mismatch(in d, in unwinds);
     if !clean
         && found.len() == 0
         && unwinds.len() != 0
         && !place_moved_uses
+        && !place_scope_exits
         && !mismatch_precedes(in d, in unwinds)
         && !store_pass_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds)
@@ -4924,7 +4972,7 @@ fn checked_typed(
         // need their original evaluation order before the driver can print them.
         return reason_text(in REASON_UNWIND_ORDER);
     }
-    if found.len() != 0 || place_moved_uses {
+    if found.len() != 0 || place_moved_uses || place_scope_exits {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
         if !assemble_rows(inout d, in a, in ck, in found, in proof, collect_end) {

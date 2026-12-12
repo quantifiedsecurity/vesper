@@ -2189,6 +2189,8 @@ fn rejected_buffer_lens_matches_rust() {
     sweep_lens_documents(&rejected_lens_documents(), &mut completion, &mut inlay);
     completion.report("rejected completion");
     inlay.report("rejected inlay hints");
+    assert_eq!(completion.declined, 0);
+    assert_eq!(inlay.declined, 0);
     assert!(
         completion.results >= MIN_REJECTED_LENS_RESULTS
             && inlay.results >= MIN_REJECTED_LENS_RESULTS,
@@ -2196,6 +2198,35 @@ fn rejected_buffer_lens_matches_rust() {
         completion.results,
         inlay.results
     );
+}
+
+/// Semantic refusals must retain the exact checker diagnostics and any
+/// live obligations at each position, including invalid positions.
+#[test]
+fn rejected_buffer_hover_matches_rust() {
+    use serde_json::json;
+    let mut hover = Sweep::default();
+    let uri = "file:///rejected.ves";
+    for text in rejected_lens_documents() {
+        let docs = [Open {
+            uri,
+            version: 1,
+            text: &text,
+        }];
+        for (line, character) in hover_positions(&text) {
+            hover.compare(
+                json!({}),
+                0,
+                &docs,
+                "textDocument/hover",
+                json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
+            );
+        }
+    }
+    hover.report("rejected hover");
+    assert_eq!(hover.declined, 0);
+    assert!(hover.checker_differs.is_empty());
+    assert!(hover.errors > 0);
 }
 
 /// Syntax-damaged variants of the Lens documents: each body cut after an
@@ -2238,6 +2269,8 @@ fn damaged_buffer_lens_matches_rust() {
     sweep_lens_documents(&damaged_lens_documents(), &mut completion, &mut inlay);
     completion.report("damaged completion");
     inlay.report("damaged inlay hints");
+    assert_eq!(completion.declined, 0);
+    assert_eq!(inlay.declined, 0);
     assert!(
         completion.results >= MIN_DAMAGED_LENS_RESULTS && inlay.results >= MIN_DAMAGED_LENS_RESULTS,
         "only {} completion and {} inlay results",
