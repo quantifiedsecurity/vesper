@@ -26,6 +26,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-aura-swiftui/probe",
     "packages/vesper-backend-checks",
     "packages/vesper-backend-checks-input",
+    "packages/vesper-bench-kernel",
     "packages/vesper-bounds-hoist",
     "packages/vesper-build-viz",
     "packages/vesper-cas-fs",

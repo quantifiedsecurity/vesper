@@ -1,0 +1,167 @@
+// The native bench entry ABI from the compiler's scalar closure preflight.
+// Only accept trusted, host-linked compiler artifacts. The compiler must
+// vouch for the symbol and return kind together: dynamic loaders have no
+// way to inspect the signature. Never use client-supplied library paths.
+pub const MAX_RUNS: u64 = 1000000;
+const WORD_BITS: u32 = 64;
+const ABSOLUTE_PATH: u8 = 47;
+
+pub copy enum Width {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64
+}
+pub copy enum WordKind {
+    Signed(Width),
+    Unsigned(Width),
+    Boolean,
+    Nothing
+}
+pub copy enum ReturnKind {
+    Word(WordKind),
+    Single,
+    Double
+}
+pub copy enum Scalar {
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Float32(f32),
+    Flag(bool),
+    Empty
+}
+pub copy enum KernelError {
+    ImageUnavailable,
+    UnknownEntry,
+    CloseFailed,
+    RunLimit,
+    NoncanonicalSigned,
+    NoncanonicalUnsigned,
+    NoncanonicalBoolean,
+    NoncanonicalUnit
+}
+
+copy enum Target {
+    WordCall(WordEntry, WordKind),
+    SingleCall(SingleEntry),
+    DoubleCall(DoubleEntry)
+}
+
+// Keep the pointer private and the image alive throughout each exclusive
+// call. The image has exactly one owner and an explicit close operation.
+pub linear struct Kernel {
+    image: Image,
+    target: Target,
+    runs: u64
+}
+
+fn resolve(
+    in image: Image,
+    in symbol: Slice[u8],
+    kind: ReturnKind
+) -> Option[Target] eff [Ffi[BenchImage]] {
+    match kind {
+        ReturnKind::Word(tag) => match BenchImage::resolve_word(in image, in symbol) {
+            Result::Ok(Option::Some(f)) => Option::Some(Target::WordCall(f, tag)),
+            _ => Option::None,
+        },
+        ReturnKind::Single => match BenchImage::resolve_single(in image, in symbol) {
+            Result::Ok(Option::Some(f)) => Option::Some(Target::SingleCall(f)),
+            _ => Option::None,
+        },
+        ReturnKind::Double => match BenchImage::resolve_double(in image, in symbol) {
+            Result::Ok(Option::Some(f)) => Option::Some(Target::DoubleCall(f)),
+            _ => Option::None,
+        },
+    }
+}
+
+pub fn load_linked(
+    in path: Slice[u8],
+    in symbol: Slice[u8],
+    kind: ReturnKind
+) -> Result[Kernel, KernelError] eff [Ffi[BenchImage]] {
+    if path.try_get(0) != Option::Some(ABSOLUTE_PATH) {
+        return Result::Err(KernelError::ImageUnavailable);
+    }
+    let image = match BenchImage::dlopen(in path, BenchImage::RTLD_NOW) {
+        Result::Ok(Option::Some(handle)) => handle,
+        Result::Ok(Option::None) => return Result::Err(KernelError::ImageUnavailable),
+        Result::Err(_) => return Result::Err(KernelError::ImageUnavailable),
+    };
+    match resolve(in image, in symbol, kind) {
+        Option::Some(target) => Result::Ok(Kernel { image, target, runs: 0 }),
+        Option::None => {
+            let _ = BenchImage::dlclose(sink image);
+            Result::Err(KernelError::UnknownEntry)
+        },
+    }
+}
+
+pub fn unload(sink kernel: Kernel) -> Result[Unit, KernelError] eff [Ffi[BenchImage]] {
+    let Kernel { image, target, runs } = kernel;
+    if BenchImage::dlclose(sink image) != 0 {
+        return Result::Err(KernelError::CloseFailed);
+    }
+    Result::Ok(())
+}
+
+fn width(w: Width) -> u32 {
+    match w {
+        Width::Bits8 => 8,
+        Width::Bits16 => 16,
+        Width::Bits32 => 32,
+        Width::Bits64 => WORD_BITS,
+    }
+}
+
+fn canonical(kind: WordKind, n: i64) -> Result[Scalar, KernelError] {
+    match kind {
+        WordKind::Signed(w) => {
+            let shift = wrapping_sub(WORD_BITS, width(w));
+            let bits = wrapping_shl_u64(wrapping_u64(n), shift);
+            if wrapping_shr_i64(wrapping_i64(bits), shift) != n {
+                return Result::Err(KernelError::NoncanonicalSigned);
+            }
+            Result::Ok(Scalar::Int(n))
+        },
+        WordKind::Unsigned(w) => {
+            let bits = width(w);
+            let value = wrapping_u64(n);
+            if bits < WORD_BITS && wrapping_shr_u64(value, bits) != 0 {
+                return Result::Err(KernelError::NoncanonicalUnsigned);
+            }
+            Result::Ok(Scalar::UInt(value))
+        },
+        WordKind::Boolean => {
+            if n != 0 && n != 1 {
+                return Result::Err(KernelError::NoncanonicalBoolean);
+            }
+            Result::Ok(Scalar::Flag(n == 1))
+        },
+        WordKind::Nothing => {
+            if n != 0 {
+                return Result::Err(KernelError::NoncanonicalUnit);
+            }
+            Result::Ok(Scalar::Empty)
+        },
+    }
+}
+
+pub fn run_count(in kernel: Kernel) -> u64 {
+    kernel.runs
+}
+
+pub fn invoke(inout kernel: Kernel) -> Result[Scalar, KernelError] eff [Ffi[BenchImage]] {
+    if kernel.runs >= MAX_RUNS {
+        return Result::Err(KernelError::RunLimit);
+    }
+    // Count the call even when the returned word is noncanonical.
+    kernel.runs = wrapping_add(kernel.runs, 1);
+    match kernel.target {
+        Target::WordCall(f, tag) => canonical(tag, BenchImage::WordEntry(f)),
+        Target::SingleCall(f) => Result::Ok(Scalar::Float32(BenchImage::SingleEntry(f))),
+        Target::DoubleCall(f) => Result::Ok(Scalar::Float(BenchImage::DoubleEntry(f))),
+    }
+}
