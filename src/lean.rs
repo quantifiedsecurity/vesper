@@ -935,13 +935,12 @@ pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
     let program = crate::ir::lower_world(world);
     let mut functions = vec![];
     for f in world.functions.values() {
-        // Scalar reads are already literals in the checked definitions.
-        if crate::arrays::scalar_constant(f).is_some() {
+        // Scalar reads are already literals in the checked definitions, and
+        // copy constant tables are data: neither has a lowered body.
+        let Some(lowered) = program.functions.get(&f.name) else {
             continue;
-        }
-        if let Some(nodes) =
-            crate::lean_ir::extract_function_nodes(world, &program.functions[&f.name])
-        {
+        };
+        if let Some(nodes) = crate::lean_ir::extract_function_nodes(world, lowered) {
             for node in nodes? {
                 match node {
                     Declaration::Definition(definition) => {

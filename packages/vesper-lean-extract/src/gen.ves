@@ -12,13 +12,13 @@ use @vesper/check-data::types::{Types, Vars, substitute, vars_new, TyKind, TyPas
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, World, set_by_symbol};
 use self::ast::{
-    Ast, EffDecl, EffOp, Range, L_BOOL, L_FLOAT, L_INT, L_WIDE, NONE, NONE32, PK_BIND, PK_CTOR,
-    PK_LITERAL, PK_TUPLE, PK_WILD, Q_AS_SLICE, Q_CLEAR, Q_EXTEND, Q_FINISH, Q_GET, Q_LAST, Q_LEN,
-    Q_NEW, Q_POP, Q_PUSH, Q_RESERVE, Q_SET, Q_SUB_SLICE, Q_TRUNCATE, Q_TRY_GET, Q_TRY_SET,
-    Q_WITH_CAPACITY, SrcFn, TO_COL_GET, TO_COL_SET, TO_GET, TO_LEN, TO_LOAD_TILE_VEC, TO_NEW,
-    TO_PUSH, TO_SET, TO_TILE_COUNT, TO_WITH_CAPACITY, TO_WITH_REGION, X_ASSIGN, X_BINARY, X_BLOCK,
-    X_CALL, X_CLOSURE, X_FIELD, X_HANDLE, X_IF, X_INDEX, X_LITERAL, X_LOOP, X_MATCH, X_NAME,
-    X_STRUCT, X_TRY, X_TUPLE, X_UNARY, X_MUTABLE_VIEW_MATCH
+    Ast, EffDecl, EffOp, Range, L_BOOL, L_BYTE_STRING, L_FLOAT, L_INT, L_WIDE, NONE, NONE32,
+    PK_BIND, PK_CTOR, PK_LITERAL, PK_TUPLE, PK_WILD, Q_AS_SLICE, Q_CLEAR, Q_EXTEND, Q_FINISH, Q_GET,
+    Q_LAST, Q_LEN, Q_NEW, Q_POP, Q_PUSH, Q_RESERVE, Q_SET, Q_SUB_SLICE, Q_TRUNCATE, Q_TRY_GET,
+    Q_TRY_SET, Q_WITH_CAPACITY, SrcFn, TO_COL_GET, TO_COL_SET, TO_GET, TO_LEN, TO_LOAD_TILE_VEC,
+    TO_NEW, TO_PUSH, TO_SET, TO_TILE_COUNT, TO_WITH_CAPACITY, TO_WITH_REGION, X_ASSIGN, X_BINARY,
+    X_BLOCK, X_CALL, X_CLOSURE, X_FIELD, X_HANDLE, X_IF, X_INDEX, X_LITERAL, X_LOOP, X_MATCH,
+    X_NAME, X_STRUCT, X_TRY, X_TUPLE, X_UNARY, X_MUTABLE_VIEW_MATCH
 };
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DEF, K_PARTIAL, OP_ADD, OP_BOOL_AND, OP_BOOL_EQ,
@@ -70,6 +70,10 @@ const MATCH_PRESENT_BODY: u64 = 3;
 const MATCH_ABSENT_PATTERN: u64 = 4;
 const MATCH_ABSENT_BODY: u64 = 5;
 const CTOR_FIELD_COUNT: u64 = 2;
+// `=`, trimmed from the end of a compound-assignment operator.
+const ASSIGN_BYTE: u8 = 61;
+const BYTE_STRING_REFUSAL: Str = "byte strings are unsupported in Lean extraction";
+const BYTE_STRING_PATTERN_REFUSAL: Str = "byte string pattern";
 const CTOR_FIRST_PATTERN: u64 = 4;
 const CALL_FIRST_PASS: u64 = 2;
 const CALL_FIRST_VALUE: u64 = 3;
@@ -1149,11 +1153,15 @@ fn arith_term(inout builder: B, op: u32, kind: u64, a: T, x: T) -> T {
     binary(inout builder, code, a, x)
 }
 
-// The first byte of operator symbol `op` (`&op[..1]`).
+// Operator symbol `op` without its trailing `=`s (`op.trim_end_matches('=')`).
 fn op_head(inout builder: B, op: u32) -> u32 {
+    let mut end = builder.names.size(op);
+    while end > 0 && builder.names.byte(op, wrapping_sub(end, 1)) == ASSIGN_BYTE {
+        end = wrapping_sub(end, 1);
+    }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if builder.names.size(op) > 0 {
-        bytes.push(builder.names.byte(op, 0));
+    for i in 0..end {
+        bytes.push(builder.names.byte(op, i));
     }
     sym_of(inout builder, in bytes)
 }
@@ -1197,7 +1205,11 @@ fn literal(inout builder: B, in types: Types, kind: u64, lo: u64, hi: u64, sym: 
         return gapp1(inout builder, in "Float", in "ofBits", bits);
     }
     let mark = builder.at();
-    if kind == L_BOOL {
+    if kind == L_BYTE_STRING {
+        builder.fail(in BYTE_STRING_REFUSAL);
+        builder.w(T_BOOL);
+        builder.w(0);
+    } else if kind == L_BOOL {
         builder.w(T_BOOL);
         builder.w(lo);
     } else {
@@ -1587,6 +1599,9 @@ fn pat(
             builder.w(0);
         } else if lit_kind == L_WIDE {
             builder.fail(in "Lean extraction does not support 128-bit literal patterns");
+            builder.w(0);
+        } else if lit_kind == L_BYTE_STRING {
+            builder.fail(in BYTE_STRING_PATTERN_REFUSAL);
             builder.w(0);
         } else {
             builder.w(P_STRING);

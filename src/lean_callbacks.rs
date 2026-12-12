@@ -29,6 +29,8 @@ struct Capture {
     arrow: Type,
     result: Type,
     slot: String,
+    /// The frame holds the callback itself rather than an `Option` of it.
+    direct: bool,
     carriers: Vec<Carrier>,
     lifted: BTreeMap<String, Function>,
     construction: BTreeMap<Site, (usize, String)>,
@@ -161,8 +163,11 @@ impl Capture {
         else {
             return None;
         };
+        // A Copy callback parameter is captured directly under its own name;
+        // older frames saved it in an `Option` slot.
         let mut slots = frame.variants.iter().flat_map(|v| &v.fields).filter(|field| {
-            matches!(&field.ty, Type::Named(n,args) if n == "Option" && matches!(args.as_slice(), [item] if item == &callback.ty))
+            (field.name == callback.name && field.ty == callback.ty)
+                || matches!(&field.ty, Type::Named(n,args) if n == "Option" && matches!(args.as_slice(), [item] if item == &callback.ty))
         });
         let slot = slots.next()?;
         if slots.next().is_some()
@@ -181,6 +186,7 @@ impl Capture {
             arrow: callback.ty.clone(),
             result: result.as_ref().clone(),
             slot: slot.name.clone(),
+            direct: slot.ty == callback.ty,
             carriers: vec![],
             lifted: BTreeMap::new(),
             construction: BTreeMap::new(),
@@ -305,8 +311,13 @@ impl Capture {
                         _ => None,
                     })
                     .collect();
-                let initialized = matches!(stores.as_slice(), [slot] if matches!(&definitions[slot].op,
-                    Op::Data(n,fields) if n=="Option::Some" && matches!(fields.as_slice(), [(_,value)] if matches!(&definitions[value].op,Op::Read{root,path,..} if root==input && path.is_empty()))));
+                let reads_input = |value: &ir::ValueId| matches!(&definitions[value].op, Op::Read { root, path, .. } if root == input && path.is_empty());
+                let initialized = matches!(stores.as_slice(), [slot] if if self.direct {
+                    reads_input(slot)
+                } else {
+                    matches!(&definitions[slot].op,
+                        Op::Data(n,fields) if n=="Option::Some" && matches!(fields.as_slice(), [(_,value)] if reads_input(value)))
+                });
                 if !initialized {
                     return Err(format!(
                         "Lean extraction could not trace the constructor input to {}.{}",

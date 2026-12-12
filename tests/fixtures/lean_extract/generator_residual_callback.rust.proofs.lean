@@ -17,16 +17,16 @@ theorem changing_handlers {code : Type} {m : Type → Type} [Monad m] [LawfulMon
   let Frame := «_generator_frame_readings» code
   have one : «_generator_frame_readings::next» («$cap1» := first) (readings saved) =
       (do let x ← first.call saved; let a ← Effect_Read.adjust x
-          pure (some a, (⟨1, some saved⟩ : Frame)) : m _) := by
+          pure (some a, (⟨1, saved⟩ : Frame)) : m _) := by
     simp [«_generator_frame_readings::next», readings]
     rfl
-  have two : «_generator_frame_readings::next» («$cap1» := second) (⟨1, some saved⟩ : Frame) =
+  have two : «_generator_frame_readings::next» («$cap1» := second) (⟨1, saved⟩ : Frame) =
       (do let x ← second.call saved; let b ← Effect_Read.adjust x
-          pure (some b, (⟨0, none⟩ : Frame)) : m _) := by
+          pure (some b, (⟨2, saved⟩ : Frame)) : m _) := by
     simp [«_generator_frame_readings::next»]
     rfl
-  have done : «_generator_frame_readings::next» («$cap1» := second) (⟨0, none⟩ : Frame) =
-      pure (none, ⟨-1, none⟩) := rfl
+  have done : «_generator_frame_readings::next» («$cap1» := second) (⟨2, saved⟩ : Frame) =
+      pure (none, ⟨-1, saved⟩) := rfl
   simp only [one, bind_assoc, pure_bind, two, done]
 
 end Vesper.ResidualCallbackProof
