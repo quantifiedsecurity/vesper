@@ -48,6 +48,7 @@ pub mod lifecycle;
 pub mod multi_backend;
 mod plan;
 pub mod recording;
+pub mod scene;
 
 // The logic behind the shared types above is the Vesper port in
 // `vesper/src/`, called through its generated binding. The Rust engine it

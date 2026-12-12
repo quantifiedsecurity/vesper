@@ -1,0 +1,70 @@
+"""Build the trusted Slang guest separately from the runtime's shader cache."""
+
+load("./lib/process.axl", "capture", "check", "root_path")
+
+_VERSION = "2026.24"
+_ARCHIVE = "slang-" + _VERSION + "-wasm-libs.zip"
+_SHA256 = "a73e1ce4c13b1b10154d8e8ced6df4d26035753a2e2aa752d4d315d26c4160a6"
+_STACK_BYTES = 8388608
+_INITIAL_BYTES = 67108864
+_LIBS = ["slang-compiler", "compiler-core", "core", "cmark-gfm", "lz4", "miniz"]
+_FEATURES = [
+    "exception-handling",
+    "reference-types",
+    "multivalue",
+    "bulk-memory",
+    "nontrapping-float-to-int",
+    "sign-ext",
+    "mutable-globals",
+]
+
+def _build(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    dest = root + "/target/ignis"
+    ctx.std.fs.create_dir_all(dest)
+    stage = ctx.std.fs.mkdtemp(parent = dest, prefix = ".guest-")
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(stage))
+    archive = ctx.std.env.var("VESPER_IGNIS_SLANG_SDK")
+    if archive:
+        archive = root_path(root, archive)
+    else:
+        archive = stage + "/" + _ARCHIVE
+        url = "https://github.com/shader-slang/slang/releases/download/v" + _VERSION + "/" + _ARCHIVE
+        check(ctx, "curl", ["--fail", "--silent", "--show-error", "--location", "--output", archive, url], root)
+    if capture(ctx, "sha256sum", [archive], root).split()[0] != _SHA256:
+        ctx.std.process.exit(1, "Unexpected SHA256 for " + _ARCHIVE)
+    check(ctx, "unzip", ["-q", archive, "-d", stage], root)
+    emxx = ctx.std.env.var("EMXX") or "em++"
+    wasm_opt = ctx.std.env.var("WASM_OPT") or "wasm-opt"
+    intermediate = stage + "/legacy.wasm"
+    guest = "/slang-2026.wasm"
+    check(ctx, emxx, [
+        "-std=c++17",
+        "-Os",
+        "-fwasm-exceptions",
+        "-sSTANDALONE_WASM=1",
+        "-sALLOW_MEMORY_GROWTH=1",
+        "-sSTACK_SIZE=%d" % _STACK_BYTES,
+        "-sINITIAL_MEMORY=%d" % _INITIAL_BYTES,
+        "-sFILESYSTEM=0",
+        "-I" + stage + "/include",
+        "crates/vesper-ignis-shader/guest/compile.cpp",
+        "-L" + stage + "/lib",
+    ] + ["-l" + library for library in _LIBS] + ["-o", intermediate], root)
+    # Slang's archive uses the legacy exception encoding. Convert just that
+    # encoding, without opting into other experimental WebAssembly proposals.
+    check(ctx, wasm_opt, [intermediate] + ["--enable-" + feature for feature in _FEATURES] + [
+        "--translate-to-exnref",
+        "-o",
+        stage + guest,
+    ], root)
+    ctx.std.fs.rename(stage + guest, dest + guest)
+    ctx.std.io.stdout.write(dest + guest + "\n")
+    return 0
+
+ignis_slang = task(
+    kind = "slang",
+    group = ["crate", "ignis"],
+    summary = "Build the pinned WASI Slang compiler for Ignis",
+    implementation = _build,
+)

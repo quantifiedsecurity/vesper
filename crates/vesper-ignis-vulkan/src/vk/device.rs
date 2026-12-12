@@ -11,6 +11,8 @@ use crate::error::VulkanError;
 use crate::format::Format;
 use crate::shader::{BindingKind, CompiledShader, Stage, check_layout};
 use ash::{ext, khr, vk};
+pub(super) const DMA_BUF: vk::ExternalMemoryHandleTypeFlags =
+    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_void};
 use std::mem::ManuallyDrop;
@@ -106,11 +108,17 @@ impl DeviceConfig {
 /// What was selected and enabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
+    /// Enabled optional paths. Merely advertising an extension is insufficient.
+    pub native: NativeFeatures,
     pub name: String,
     pub driver_name: String,
     pub driver_info: String,
     /// Device API version (major, minor, patch).
     pub api_version: (u32, u32, u32),
+    /// API negotiated with both the loader and the physical device.
+    pub negotiated_api: (u32, u32),
+    /// SPIR-V version used by the scene kernels.
+    pub scene_spirv: (u8, u8),
     pub device_type: String,
     pub validation: bool,
     pub sync_validation: bool,
@@ -118,6 +126,8 @@ pub struct DeviceInfo {
     pub families: Vec<(u32, String, u32)>,
     /// `VK_KHR_swapchain` and `VK_KHR_xcb_surface` are enabled.
     pub presentation: bool,
+    /// `VK_KHR_swapchain` and `VK_KHR_wayland_surface` are enabled.
+    pub wayland_presentation: bool,
     /// Binary semaphores can be exported as Linux sync files
     /// (`VK_KHR_external_semaphore_fd`, `SYNC_FD`).
     pub sync_fd_export: bool,
@@ -125,6 +135,20 @@ pub struct DeviceInfo {
     /// may be in different layouts).
     pub separate_depth_stencil_layouts: bool,
     pub sharing: Sharing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeFeatures {
+    /// Direct heap indexing through SPV_EXT_descriptor_heap.
+    pub descriptor_heap: bool,
+    /// External memory, DMA-BUF file descriptors and foreign ownership.
+    pub dma_buf: bool,
+    pub mesh_shader: bool,
+    pub ray_query: bool,
+    pub descriptor_buffer: bool,
+    pub host_image_copy: bool,
+    pub local_read: bool,
+    pub cooperative_matrix: bool,
 }
 
 /// One validation-layer message of warning or error severity.
@@ -193,6 +217,8 @@ pub(crate) struct Inner {
     pub physical: vk::PhysicalDevice,
     pub surface: Option<khr::surface::Instance>,
     pub xcb: Option<khr::xcb_surface::Instance>,
+    #[cfg(target_os = "linux")]
+    pub wayland: Option<khr::wayland_surface::Instance>,
     pub swapchain: Option<khr::swapchain::Device>,
     pub semaphore_fd: Option<khr::external_semaphore_fd::Device>,
     pub separate_ds: bool,
@@ -339,6 +365,17 @@ impl Device {
         // is the documented use of `Entry::load`.
         let entry =
             unsafe { ash::Entry::load() }.map_err(|e| unavailable(format!("loader: {e}")))?;
+        // ash 0.38 predates the Vulkan 1.4 constant. Keep the 1.3 extension
+        // path on older loaders and on devices without core push descriptors.
+        const VULKAN_1_4: u32 = vk::make_api_version(0, 1, 4, 0);
+        // SAFETY: the entry owns the loader for the duration of the call.
+        let loader = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(|e| unavailable(format!("loader version: {e}")))?
+            .unwrap_or(vk::API_VERSION_1_0);
+        if loader < vk::API_VERSION_1_3 {
+            return Err(unavailable("loader below Vulkan 1.3"));
+        }
+        let requested = loader.min(VULKAN_1_4);
         // SAFETY: plain enumeration calls on a loaded entry.
         let layers = unsafe { entry.enumerate_instance_layer_properties() }
             .map_err(|e| unavailable(format!("layers: {e}")))?;
@@ -368,9 +405,10 @@ impl Device {
                 .any(|e| e.extension_name_as_c_str().ok() == Some(name))
         };
         let debug_utils = validation && has_ext(ext::debug_utils::NAME);
-        let surface_exts = cfg!(target_os = "linux")
-            && has_ext(khr::surface::NAME)
-            && has_ext(khr::xcb_surface::NAME);
+        let wsi = cfg!(target_os = "linux") && has_ext(khr::surface::NAME);
+        let has_xcb = wsi && has_ext(khr::xcb_surface::NAME);
+        let has_wayland = wsi && has_ext(khr::wayland_surface::NAME);
+        let surface_exts = has_xcb || has_wayland;
         let sync_validation = validation && has_ext(ext::validation_features::NAME);
         let mut ext_names = Vec::new();
         if debug_utils {
@@ -381,7 +419,12 @@ impl Device {
         }
         if surface_exts {
             ext_names.push(khr::surface::NAME.as_ptr());
+        }
+        if has_xcb {
             ext_names.push(khr::xcb_surface::NAME.as_ptr());
+        }
+        if has_wayland {
+            ext_names.push(khr::wayland_surface::NAME.as_ptr());
         }
         let layer_names = if validation {
             vec![VALIDATION_LAYER.as_ptr()]
@@ -392,7 +435,7 @@ impl Device {
         let app = vk::ApplicationInfo::default()
             .application_name(&app_name)
             .engine_name(&app_name)
-            .api_version(vk::API_VERSION_1_3);
+            .api_version(requested);
         let enables = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
         let mut features =
             vk::ValidationFeaturesEXT::default().enabled_validation_features(&enables);
@@ -507,22 +550,167 @@ impl Device {
         if sync_fd_export {
             device_exts.push(khr::external_semaphore_fd::NAME.as_ptr());
         }
+        let mut have11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have12);
+        let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut acceleration = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut ray = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+        let mut descriptors = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
+        let mut host = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
+        let mut local = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
+        let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut have = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut have11)
+            .push_next(&mut have12)
+            .push_next(&mut have13)
+            .push_next(&mut mesh)
+            .push_next(&mut acceleration)
+            .push_next(&mut ray)
+            .push_next(&mut descriptors)
+            .push_next(&mut host)
+            .push_next(&mut local)
+            .push_next(&mut matrix);
+        const HEAP: &CStr = c"VK_EXT_descriptor_heap";
+        const UNTYPED: &CStr = c"VK_KHR_shader_untyped_pointers";
+        let can_query_heap = props.0.api_version.min(requested) >= VULKAN_1_4
+            && has_dev_ext(HEAP)
+            && has_dev_ext(UNTYPED);
+        let mut heap = vulkanalia_sys::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
+        let mut untyped = vulkanalia_sys::PhysicalDeviceShaderUntypedPointersFeaturesKHR::default();
+        // Both new feature structs have the Vulkan C ABI. ash's older
+        // generated pNext trait does not yet list these two extensions.
+        if can_query_heap {
+            untyped.next = have.p_next;
+            heap.next = std::ptr::from_mut(&mut untyped).cast();
+            have.p_next = std::ptr::from_mut(&mut heap).cast();
+        }
         // SAFETY: valid physical device; the chain borrows locals.
         unsafe { instance.get_physical_device_features2(physical, &mut have) };
+        let core_features = have.features;
         let separate_ds = have12.separate_depth_stencil_layouts == vk::TRUE;
+        // LocalSizeId in SPIR-V 1.6 requires maintenance4. Retain the
+        // baseline shader target on 1.3 drivers that lack this feature.
+        let maintenance4 = have13.maintenance4 == vk::TRUE;
+        let address = have12.buffer_device_address == vk::TRUE;
+        let scalar = have12.scalar_block_layout == vk::TRUE;
+        let native = NativeFeatures {
+            descriptor_heap: can_query_heap
+                && address
+                && scalar
+                && maintenance4
+                && heap.descriptor_heap == vk::TRUE
+                && untyped.shader_untyped_pointers == vk::TRUE,
+            dma_buf: cfg!(target_os = "linux")
+                && has_dev_ext(khr::external_memory_fd::NAME)
+                && has_dev_ext(ext::external_memory_dma_buf::NAME)
+                && has_dev_ext(ext::queue_family_foreign::NAME),
+            mesh_shader: maintenance4
+                && scalar
+                && has_dev_ext(ext::mesh_shader::NAME)
+                && mesh.mesh_shader == vk::TRUE,
+            ray_query: address
+                && has_dev_ext(khr::deferred_host_operations::NAME)
+                && has_dev_ext(khr::acceleration_structure::NAME)
+                && has_dev_ext(khr::ray_query::NAME)
+                && ray.ray_query == vk::TRUE
+                && acceleration.acceleration_structure == vk::TRUE,
+            descriptor_buffer: address
+                && has_dev_ext(ext::descriptor_buffer::NAME)
+                && descriptors.descriptor_buffer == vk::TRUE,
+            host_image_copy: has_dev_ext(ext::host_image_copy::NAME)
+                && host.host_image_copy == vk::TRUE,
+            local_read: has_dev_ext(khr::dynamic_rendering_local_read::NAME)
+                && local.dynamic_rendering_local_read == vk::TRUE
+                && core_features.independent_blend == vk::TRUE
+                && have11.shader_draw_parameters == vk::TRUE,
+            cooperative_matrix: has_dev_ext(khr::cooperative_matrix::NAME)
+                && matrix.cooperative_matrix == vk::TRUE
+                && have12.vulkan_memory_model == vk::TRUE
+                && have12.shader_float16 == vk::TRUE
+                && have11.storage_buffer16_bit_access == vk::TRUE
+                && have11.uniform_and_storage_buffer16_bit_access == vk::TRUE
+                && maintenance4
+                && scalar,
+        };
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
+            .shader_draw_parameters(native.local_read)
+            .uniform_and_storage_buffer16_bit_access(native.cooperative_matrix)
+            .storage_buffer16_bit_access(native.cooperative_matrix);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
+            .buffer_device_address(address)
+            .scalar_block_layout(scalar)
+            .shader_float16(native.cooperative_matrix)
+            .vulkan_memory_model(native.cooperative_matrix)
             .separate_depth_stencil_layouts(separate_ds);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
+            .maintenance4(maintenance4)
             .dynamic_rendering(true);
-        let device_info = vk::DeviceCreateInfo::default()
+        let enabled = vk::PhysicalDeviceFeatures::default().independent_blend(native.local_read);
+        let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&device_exts)
+            .enabled_features(&enabled)
+            .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
+        // Use fresh structures. The query chain contains every supported
+        // feature, including features that require additional dependencies.
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+        let mut acceleration = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+            .acceleration_structure(true);
+        let mut ray = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+        let mut descriptors =
+            vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        let mut host = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default().host_image_copy(true);
+        let mut local = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default()
+            .dynamic_rendering_local_read(true);
+        let mut matrix =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        if native.dma_buf {
+            device_exts.extend([
+                khr::external_memory_fd::NAME.as_ptr(),
+                ext::external_memory_dma_buf::NAME.as_ptr(),
+                ext::queue_family_foreign::NAME.as_ptr(),
+            ]);
+        }
+        if native.mesh_shader {
+            device_exts.push(ext::mesh_shader::NAME.as_ptr());
+            device_info = device_info.push_next(&mut mesh);
+        }
+        if native.ray_query {
+            device_exts.extend([
+                khr::acceleration_structure::NAME.as_ptr(),
+                khr::deferred_host_operations::NAME.as_ptr(),
+                khr::ray_query::NAME.as_ptr(),
+            ]);
+            device_info = device_info.push_next(&mut acceleration).push_next(&mut ray);
+        }
+        if native.descriptor_buffer {
+            device_exts.push(ext::descriptor_buffer::NAME.as_ptr());
+            device_info = device_info.push_next(&mut descriptors);
+        }
+        if native.host_image_copy {
+            device_exts.push(ext::host_image_copy::NAME.as_ptr());
+            device_info = device_info.push_next(&mut host);
+        }
+        if native.local_read {
+            device_exts.push(khr::dynamic_rendering_local_read::NAME.as_ptr());
+            device_info = device_info.push_next(&mut local);
+        }
+        if native.cooperative_matrix {
+            device_exts.push(khr::cooperative_matrix::NAME.as_ptr());
+            device_info = device_info.push_next(&mut matrix);
+        }
+        if native.descriptor_heap {
+            device_exts.extend([HEAP.as_ptr(), UNTYPED.as_ptr()]);
+            heap.descriptor_heap_capture_replay = vk::FALSE;
+            untyped.next = device_info.p_next.cast_mut();
+            heap.next = std::ptr::from_mut(&mut untyped).cast();
+            device_info.p_next = std::ptr::from_ref(&heap).cast();
+        }
+        let device_info = device_info.enabled_extension_names(&device_exts);
         // SAFETY: features and extensions were checked in `pick_physical`.
         let device = unsafe { instance.create_device(physical, &device_info, None) }
             .map_err(|e| unavailable(format!("vkCreateDevice: {e}")))?;
@@ -544,7 +732,9 @@ impl Device {
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let push = khr::push_descriptor::Device::new(instance, &device);
         let surface = surface_exts.then(|| khr::surface::Instance::new(&entry, instance));
-        let xcb = surface_exts.then(|| khr::xcb_surface::Instance::new(&entry, instance));
+        let xcb = has_xcb.then(|| khr::xcb_surface::Instance::new(&entry, instance));
+        #[cfg(target_os = "linux")]
+        let wayland = has_wayland.then(|| khr::wayland_surface::Instance::new(&entry, instance));
         let swapchain = presentation.then(|| khr::swapchain::Device::new(instance, &device));
         let semaphore_fd =
             sync_fd_export.then(|| khr::external_semaphore_fd::Device::new(instance, &device));
@@ -555,6 +745,7 @@ impl Device {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let info = DeviceInfo {
+            native,
             name,
             driver_name: props
                 .1
@@ -571,6 +762,15 @@ impl Device {
                 vk::api_version_minor(props.0.api_version),
                 vk::api_version_patch(props.0.api_version),
             ),
+            negotiated_api: (
+                vk::api_version_major(props.0.api_version.min(requested)),
+                vk::api_version_minor(props.0.api_version.min(requested)),
+            ),
+            scene_spirv: if maintenance4 {
+                crate::shader::SPIRV_1_6
+            } else {
+                crate::shader::SPIRV_VERSION
+            },
             device_type: format!("{:?}", props.0.device_type),
             validation,
             sync_validation,
@@ -581,7 +781,8 @@ impl Device {
                     (*i, family_flags(f.queue_flags), f.queue_count)
                 })
                 .collect(),
-            presentation,
+            presentation: presentation && has_xcb,
+            wayland_presentation: presentation && has_wayland,
             sync_fd_export,
             separate_depth_stencil_layouts: separate_ds,
             sharing: config.sharing,
@@ -595,6 +796,8 @@ impl Device {
                 physical,
                 surface,
                 xcb,
+                #[cfg(target_os = "linux")]
+                wayland,
                 swapchain,
                 semaphore_fd,
                 separate_ds,
@@ -671,6 +874,14 @@ impl Device {
     /// A host-visible, coherent, persistently mapped buffer usable as a
     /// storage buffer and copy source/destination. Contents start zeroed.
     pub fn create_buffer(&self, size: u64) -> Result<GpuBuffer, VulkanError> {
+        self.buffer_with(size, vk::BufferUsageFlags::empty())
+    }
+
+    pub(crate) fn buffer_with(
+        &self,
+        size: u64,
+        extra: vk::BufferUsageFlags,
+    ) -> Result<GpuBuffer, VulkanError> {
         self.inner.ensure_live("vkCreateBuffer")?;
         if size == 0 || size > MAX_BUFFER_BYTES {
             return Err(VulkanError::InvalidDesc("buffer size must be in 1..=1 GiB"));
@@ -681,7 +892,8 @@ impl Device {
             .sharing(vk::BufferCreateInfo::default().size(size).usage(
                 vk::BufferUsageFlags::STORAGE_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | extra,
             ));
         // SAFETY: valid create info; destroyed on every error path below.
         let buffer = self
@@ -697,9 +909,14 @@ impl Device {
             destroy_buffer();
             return Err(VulkanError::NoMemoryType);
         };
-        let alloc = vk::MemoryAllocateInfo::default()
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty);
+        if extra.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            alloc = alloc.push_next(&mut flags);
+        }
         // SAFETY: valid allocate info.
         let memory = match self.inner.check("vkAllocateMemory", unsafe {
             d.allocate_memory(&alloc, None)
@@ -796,6 +1013,23 @@ impl Device {
     /// `UNDEFINED`. A format without copy support and an attachment usage is
     /// [`VulkanError::UnsupportedFormat`].
     pub fn create_texture(&self, desc: TextureInfo) -> Result<GpuTexture, VulkanError> {
+        self.texture_with(desc, vk::ImageUsageFlags::empty())
+    }
+
+    pub(crate) fn texture_with(
+        &self,
+        desc: TextureInfo,
+        extra: vk::ImageUsageFlags,
+    ) -> Result<GpuTexture, VulkanError> {
+        self.allocate_texture(desc, extra, false)
+    }
+
+    pub(crate) fn allocate_texture(
+        &self,
+        desc: TextureInfo,
+        extra: vk::ImageUsageFlags,
+        export: bool,
+    ) -> Result<GpuTexture, VulkanError> {
         self.inner.ensure_live("vkCreateImage")?;
         let max = self
             .inner
@@ -812,35 +1046,46 @@ impl Device {
         if desc.array_layers == 0 || desc.array_layers > MAX_ARRAY_LAYERS {
             return Err(VulkanError::InvalidDesc("array layers"));
         }
-        let usage = self.format_usage(desc.format);
+        let usage = if export {
+            extra
+        } else {
+            self.format_usage(desc.format) | extra
+        };
         let attachment = if desc.format.is_color() {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
         } else {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
         };
-        if !usage.contains(
-            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | attachment,
-        ) {
+        if !export
+            && !usage.contains(
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | attachment,
+            )
+        {
             return Err(VulkanError::UnsupportedFormat(desc.format));
         }
         let d = &self.inner.device;
         let format = desc.format.vk();
-        let info = self.inner.sharing(
-            vk::ImageCreateInfo::default()
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(format)
-                .extent(vk::Extent3D {
-                    width: desc.width,
-                    height: desc.height,
-                    depth: 1,
-                })
-                .mip_levels(desc.mip_levels)
-                .array_layers(desc.array_layers)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(usage)
-                .initial_layout(vk::ImageLayout::UNDEFINED),
-        );
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA_BUF);
+        let info = if export {
+            info.tiling(vk::ImageTiling::LINEAR)
+                .push_next(&mut external)
+        } else {
+            self.inner.sharing(info)
+        };
         // SAFETY: valid create info; destroyed on every error path below.
         let image = self
             .inner
@@ -859,9 +1104,14 @@ impl Device {
             unsafe { d.destroy_image(image, None) };
             return Err(VulkanError::NoMemoryType);
         };
-        let alloc = vk::MemoryAllocateInfo::default()
+        let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut fd = vk::ExportMemoryAllocateInfo::default().handle_types(DMA_BUF);
+        if export {
+            alloc = alloc.push_next(&mut fd).push_next(&mut dedicated);
+        }
         // SAFETY: valid allocate info.
         let memory = match self.inner.check("vkAllocateMemory", unsafe {
             d.allocate_memory(&alloc, None)
@@ -924,6 +1174,7 @@ impl Device {
         };
         let count = (desc.mip_levels * desc.array_layers * desc.format.plane_count()) as usize;
         Ok(GpuTexture {
+            export,
             inner: ManuallyDrop::new(self.inner.clone()),
             image,
             view,
@@ -1365,11 +1616,13 @@ impl GpuBuffer {
     /// their frame retires, and the backend ends every queue stream with a
     /// device-to-host memory barrier before its terminal signal.
     pub fn read(&self) -> Vec<u8> {
-        let mut out = vec![0; self.size as usize];
+        self.mapped_bytes().to_vec()
+    }
+
+    pub(crate) fn mapped_bytes(&self) -> &[u8] {
         // SAFETY: the mapping covers `size` bytes and no GPU work is pending
         // (see above); coherent memory needs no invalidation.
-        unsafe { std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), out.len()) };
-        out
+        unsafe { std::slice::from_raw_parts(self.ptr, self.size as usize) }
     }
     /// Copies `bytes` to `offset`. Host writes are visible to work submitted
     /// afterwards (queue submission is a host-to-device domain operation).
@@ -1415,13 +1668,14 @@ impl Drop for GpuBuffer {
 /// layout after all work submitted so far.
 #[must_use = "a GpuTexture must be released with destroy()"]
 pub struct GpuTexture {
+    pub(crate) export: bool,
     pub(crate) inner: ManuallyDrop<Arc<Inner>>,
     pub(crate) image: vk::Image,
     /// Every aspect, mip 0, layer 0 (attachments).
     pub(crate) view: vk::ImageView,
     /// The color or depth aspect only, mip 0, layer 0 (sampling).
     pub(crate) sampled_view: vk::ImageView,
-    memory: vk::DeviceMemory,
+    pub(crate) memory: vk::DeviceMemory,
     desc: TextureInfo,
     pub(crate) usage: vk::ImageUsageFlags,
     /// Indexed `mip + mips * (layer + layers * plane)`.

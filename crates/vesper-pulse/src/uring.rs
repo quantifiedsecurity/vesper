@@ -7,6 +7,7 @@
 use crate::driver::CompletionDriver;
 use std::io;
 
+pub mod fixed;
 mod reference;
 pub use reference::IoDriver as ReferenceIoDriver;
 #[cfg(vesper_port)]

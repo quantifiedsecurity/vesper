@@ -4,7 +4,13 @@ GPU-independent render graph and D3D12 enhanced-barrier planner (design
 section 19), with multi-backend barrier lowering, the owned command and fence
 lifecycle, and a deterministic CPU recording backend.
 
-Frozen since 2026-11-17: the Rust code takes bug fixes only while it is ported to Vesper ([#909](https://github.com/robot-head/vesper/issues/909)).
+The former Rust engine was frozen for the [Vesper port](https://github.com/robot-head/vesper/issues/909)
+on 2026-11-17. New planner logic belongs in Vesper.
+
+Chapter 41's [scene planner](vesper/src/scene.ves) supplies the ordered
+compute passes, depth-pyramid regions and descriptor roles. See the
+[Vulkan renderer](../vesper-ignis-vulkan/README.md) for a runnable
+meshlet example, Linux streaming, presentation and validation.
 
 The planner, the lowering, the lifecycle fence ledger and the recording model
 run in the Vesper library in `vesper/src/` (one library split over several

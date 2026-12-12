@@ -2,6 +2,79 @@ use vesper_ignis::*;
 
 const ALL: SubresourceRange = SubresourceRange::ALL;
 
+#[test]
+fn descriptor_words_keep_the_vesper_order_and_permissions() {
+    use scene::{SceneKernel, SceneView, SrvIdx, UavIdx, scene_views};
+    assert_eq!(size_of::<SrvIdx<BufferHandle>>(), 4);
+    assert_eq!(size_of::<UavIdx<TextureHandle>>(), 4);
+    let views: Vec<_> = scene_views(SceneKernel::Lighting)
+        .map(|(_, view)| view)
+        .collect();
+    let [
+        SceneView::ReadBuffer(params),
+        SceneView::ReadBuffer(tiles),
+        SceneView::ReadBuffer(triangles),
+        SceneView::ReadBuffer(hits),
+        SceneView::WriteTexture(color),
+    ] = views.as_slice()
+    else {
+        panic!("invalid lighting views");
+    };
+    assert_eq!(
+        [params.slot(), tiles.slot(), triangles.slot(), hits.slot()],
+        [0, 1, 2, 3]
+    );
+    assert_eq!(color.to_le_bytes(), [4, 0, 0, 0]);
+}
+
+#[test]
+fn scene_pyramid_packs_odd_and_singleton_axes() {
+    use scene::{SceneBinding, SceneKernel::*, scene_bindings, scene_steps};
+    for (width, height, instances) in [(0, 1, 1), (1, 0, 1), (4097, 1, 1), (1, 1, 0)] {
+        assert!(scene_steps(width, height, instances).is_empty());
+    }
+    for (width, height) in [(33, 17), (1, 1), (1, 7), (7, 1), (4096, 4096)] {
+        let steps = scene_steps(width, height, 17);
+        let [motion, depth, reductions @ .., cull, visibility, light] = steps.as_slice() else {
+            panic!("missing scene steps");
+        };
+        assert_eq!(
+            [
+                motion.kernel,
+                depth.kernel,
+                cull.kernel,
+                visibility.kernel,
+                light.kernel
+            ],
+            [Motion, Depth, Cull, Visibility, Lighting]
+        );
+        for pass in [motion, cull] {
+            assert_eq!((pass.width, pass.height), (17, 1));
+        }
+        for pass in [depth, visibility, light] {
+            assert_eq!((pass.width, pass.height), (width, height));
+        }
+        let (mut w, mut h, mut base) = (width, height, 0);
+        for step in reductions {
+            assert_eq!(step.kernel, Reduce);
+            assert!(w > 1 || h > 1);
+            assert_eq!(
+                (step.source_width, step.source_height, step.source),
+                (w, h, base)
+            );
+            base += w * h;
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
+            assert_eq!((step.width, step.height, step.destination), (w, h, base));
+        }
+        assert_eq!((w, h), (1, 1));
+    }
+    assert_eq!(
+        scene_bindings(Reduce),
+        [SceneBinding::Level, SceneBinding::WriteDepth]
+    );
+}
+
 fn buffer(g: &mut RenderGraph, name: &str, size: u64) -> BufferHandle {
     g.add_buffer(BufferDesc {
         name: name.into(),

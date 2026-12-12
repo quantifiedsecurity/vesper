@@ -3,7 +3,19 @@
 #![allow(unsafe_code)]
 
 mod backend;
+pub(crate) use backend::Replay;
 mod device;
+#[cfg(target_os = "linux")]
+mod dma_buf;
+#[cfg(target_os = "linux")]
+pub use dma_buf::DmaBufFrame;
+mod gdeflate;
+pub use gdeflate::CompressedPage;
+mod host_copy;
+mod kernel;
+mod material;
+pub use material::MaterialTile;
+pub(crate) mod native;
 #[cfg(target_os = "linux")]
 mod present;
 #[cfg(unix)]
@@ -15,7 +27,8 @@ pub use backend::{
 };
 pub use device::{
     CommandAllocator, Device, DeviceConfig, DeviceInfo, GpuBuffer, GpuTexture, GraphicsDesc,
-    Pipeline, Sharing, StencilDesc, TextureInfo, Validation, ValidationMessage, leaked_owners,
+    NativeFeatures, Pipeline, Sharing, StencilDesc, TextureInfo, Validation, ValidationMessage,
+    leaked_owners,
 };
 #[cfg(target_os = "linux")]
 pub use present::{Swapchain, SwapchainDesc, XcbWindow};

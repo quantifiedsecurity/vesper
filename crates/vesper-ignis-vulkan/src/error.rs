@@ -10,6 +10,10 @@ use vesper_ignis::{PassId, QueueKind, ResourceRef};
 /// callers can tell it from ordinary API errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VulkanError {
+    Graph(vesper_ignis::GraphError),
+    Plan(vesper_ignis::PlanError),
+    /// This frame belongs to a different renderer or its slot has been reused.
+    StaleFrame,
     /// No Vulkan loader, no instance, or no device with the required
     /// Vulkan 1.3 features. The string says which.
     Unavailable(String),
@@ -91,7 +95,7 @@ pub enum VulkanError {
     /// The swapchain no longer matches its surface
     /// (`VK_ERROR_OUT_OF_DATE_KHR`); recreate it.
     OutOfDate,
-    /// An I/O error from the sync-fd path (export, bridging or polling).
+    /// Asset I/O or sync-fd export, bridging or polling failed.
     Io(String),
 }
 
@@ -113,6 +117,9 @@ impl VulkanError {
 impl std::fmt::Display for VulkanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Graph(e) => e.fmt(f),
+            Self::Plan(e) => e.fmt(f),
+            Self::StaleFrame => f.write_str("frame is expired or belongs to another renderer"),
             Self::Unavailable(why) => write!(f, "Vulkan unavailable: {why}"),
             Self::ValidationLayerMissing => f.write_str("VK_LAYER_KHRONOS_validation is missing"),
             Self::DeviceLost { call } => write!(f, "device lost in {call}"),

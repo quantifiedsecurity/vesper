@@ -1,5 +1,4 @@
-//! Presentation to an X11 window through `VK_KHR_xcb_surface` and
-//! `VK_KHR_swapchain` (tested under Xvfb with lavapipe).
+//! Presentation through `VK_KHR_swapchain` on XCB or Wayland.
 //!
 //! `libxcb` is opened at run time (like the Vulkan loader), so the crate
 //! still builds and links without X11 development files; without the
@@ -352,7 +351,7 @@ impl Default for SwapchainDesc {
     }
 }
 
-/// A `VkSwapchainKHR` on an [`XcbWindow`], presenting from the direct
+/// A `VkSwapchainKHR` on an [`XcbWindow`] or Wayland surface, presenting from the direct
 /// queue. See the module docs.
 #[must_use = "a Swapchain must be released with destroy()"]
 pub struct Swapchain {
@@ -390,6 +389,10 @@ impl std::fmt::Debug for Swapchain {
 }
 
 impl Swapchain {
+    pub(super) fn copy_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
     /// Creates a surface for `window` and a swapchain of its size, format
     /// `B8G8R8A8_UNORM` (or the surface's first format), usable as a copy
     /// destination.
@@ -415,6 +418,62 @@ impl Swapchain {
         let surface = inner.check("vkCreateXcbSurfaceKHR", unsafe {
             xcb.create_xcb_surface(&info, None)
         })?;
+        Self::from_surface(
+            &inner,
+            surface,
+            surface_fns,
+            swap_fns,
+            window.extent(),
+            desc,
+        )
+    }
+
+    /// Present into a toolkit-owned Wayland viewport, using its physical
+    /// pixel size. The caller retains ownership of both Wayland handles.
+    ///
+    /// # Safety
+    ///
+    /// `display` must be a connected wl_display and `window` a live wl_surface
+    /// created on that connection. Keep both alive until [`Self::destroy`].
+    /// The surface must be dedicated to this swapchain, with no other buffer
+    /// attachments or concurrent painting by the toolkit.
+    pub unsafe fn from_wayland(
+        device: &Device,
+        display: *mut vk::wl_display,
+        window: *mut vk::wl_surface,
+        extent: (u32, u32),
+        desc: SwapchainDesc,
+    ) -> Result<Self, VulkanError> {
+        if display.is_null() || window.is_null() || extent.0 == 0 || extent.1 == 0 {
+            return Err(VulkanError::InvalidDesc("Wayland viewport"));
+        }
+        let inner = &device.inner;
+        inner.ensure_live("vkCreateWaylandSurfaceKHR")?;
+        let (Some(wayland), Some(surface_fns), Some(swap_fns)) =
+            (&inner.wayland, &inner.surface, &inner.swapchain)
+        else {
+            return Err(VulkanError::Unsupported(
+                "VK_KHR_wayland_surface and VK_KHR_swapchain",
+            ));
+        };
+        let info = vk::WaylandSurfaceCreateInfoKHR::default()
+            .display(display)
+            .surface(window);
+        // SAFETY: the caller keeps both objects alive for this surface.
+        let surface = inner.check("vkCreateWaylandSurfaceKHR", unsafe {
+            wayland.create_wayland_surface(&info, None)
+        })?;
+        Self::from_surface(inner, surface, surface_fns, swap_fns, extent, desc)
+    }
+
+    fn from_surface(
+        inner: &Arc<Inner>,
+        surface: vk::SurfaceKHR,
+        surface_fns: &ash::khr::surface::Instance,
+        swap_fns: &ash::khr::swapchain::Device,
+        extent: (u32, u32),
+        desc: SwapchainDesc,
+    ) -> Result<Self, VulkanError> {
         let mut chain = Swapchain {
             inner: ManuallyDrop::new(inner.clone()),
             surface,
@@ -433,7 +492,7 @@ impl Swapchain {
             live: true,
         };
         // From here on, `chain.release()` cleans up on errors.
-        match chain.init(surface_fns, swap_fns, window, desc) {
+        match chain.init(surface_fns, swap_fns, extent, desc) {
             Ok(()) => Ok(chain),
             Err(e) => {
                 chain.release();
@@ -446,7 +505,7 @@ impl Swapchain {
         &mut self,
         surface_fns: &ash::khr::surface::Instance,
         swap_fns: &ash::khr::swapchain::Device,
-        window: &XcbWindow,
+        (width, height): (u32, u32),
         desc: SwapchainDesc,
     ) -> Result<(), VulkanError> {
         let inner = self.inner.clone();
@@ -498,12 +557,8 @@ impl Swapchain {
             .ok_or(VulkanError::Unsupported("surface formats"))?;
         let extent = if caps.current_extent.width == EXTENT_FROM_SWAPCHAIN {
             vk::Extent2D {
-                width: window
-                    .width
-                    .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-                height: window
-                    .height
-                    .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+                width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
             }
         } else {
             caps.current_extent

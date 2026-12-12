@@ -10,6 +10,7 @@ pub use crate::graph::SubresourceRange;
 pub use crate::multi_backend::GpuApiTarget;
 pub use crate::plan::DependencyKind;
 pub use crate::recording::{RecordingError, SubmitMode};
+pub use crate::scene::{SceneBinding, SceneKernel, SceneStep};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AccessBits {

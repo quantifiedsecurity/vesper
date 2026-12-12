@@ -1,4 +1,4 @@
-//! Vesper Ignis Vulkan 1.3 backend (design §19.9), developed and tested on
+//! Vesper Ignis Vulkan 1.4 backend (1.3 compatible), developed and tested on
 //! Mesa lavapipe (llvmpipe), a CPU implementation of Vulkan.
 //!
 //! [`VulkanBackend`] implements [`vesper_ignis::lifecycle::Backend`]:
@@ -26,8 +26,8 @@
 //!   [`leaked_owners`]. Rust ownership is not evidence that the Vesper source
 //!   typing rules (§19.9 `linear extern type`s) are implemented; it is host
 //!   library discipline only.
-//! * **Shaders.** WGSL is compiled to SPIR-V 1.3 in-process with `naga`
-//!   ([`shader`]), so no external shader toolchain is needed.
+//! * **Shaders.** [`shader`] compiles WGSL in process with `naga`. Native
+//!   scenes also compile Slang in Wasmtime. They require SPIR-V 1.6.
 //! * **Device loss.** `VK_ERROR_DEVICE_LOST` from any call becomes
 //!   [`VulkanError::DeviceLost`], after which submissions are rejected and
 //!   polls report the error; pending frames never retire.
@@ -45,16 +45,18 @@
 //!   family's capabilities ([`translate::QueueCaps`]).
 //! * **Queue-family ownership transfers** ([`ownership`]) are recorded as
 //!   release/acquire pairs when [`Sharing::Exclusive`] is configured.
-//! * **Presentation.** [`Swapchain`] presents to an [`XcbWindow`] (tested
-//!   under Xvfb, read back from the X server and compared with a golden).
+//! * **Presentation.** [`Swapchain`] presents to an [`XcbWindow`] or to a
+//!   dedicated Wayland surface supplied by the host.
 //! * **Sync fds.** [`SyncFd`]s for timeline points are polled from a Pulse
 //!   epoll driver ([`pulse`]), natively (`SYNC_FD`) or through a bridge
 //!   thread where the extension is missing.
 //!
-//! Not implemented: DirectX 12 and Metal (deferred; this crate is the
-//! Vulkan path only), work-graph scratch (D3D12-only, rejected), ray
-//! tracing, transform feedback, VRS, descriptor heaps
-//! (`VK_EXT_descriptor_heap`), windowing systems other than X11/XCB, and
+//! [`scene`] provides portable compute and native mesh-shading paths for
+//! animated meshlets, depth culling, ray-traced shadows and presentation.
+//!
+//! Not implemented: DirectX 12 and Metal (this crate is the Vulkan path
+//! only), work-graph scratch (D3D12-only, rejected), transform feedback,
+//! VRS, windowing systems other than X11/XCB and Wayland, and
 //! multisampling. Only lavapipe has been exercised; no hardware GPU was
 //! available, and lavapipe has one queue family, so ownership transfers run
 //! only as no-ops on the device (the planner is unit-tested).
@@ -67,6 +69,7 @@ pub mod ownership;
 #[cfg(target_os = "linux")]
 pub mod pulse;
 pub mod ranges;
+pub mod scene;
 pub mod schedule;
 pub mod shader;
 pub mod split;

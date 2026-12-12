@@ -1,5 +1,8 @@
 //! The `vesper_ignis::lifecycle::Backend` implementation.
 
+mod replay;
+pub(crate) use replay::Replay;
+
 use super::device::{
     CommandAllocator, Device, GpuBuffer, GpuTexture, Inner, Pipeline, PipelineKind, count_leak,
     descriptor_type,
@@ -758,6 +761,7 @@ struct RenderDepth {
 
 /// A fully validated, translated command of a segment body.
 enum Cmd {
+    Secondary(vk::CommandBuffer),
     Barrier(Dep),
     /// `vkCmdSetEvent2` of the stream's event `event`.
     SetEvent {
@@ -906,6 +910,17 @@ fn work_resources(r: &FrameResources, w: &PassWork) -> Vec<Res> {
     out.into_iter().flatten().collect()
 }
 
+/// The same stream translator is used for ordinary and reusable command
+/// buffers. The caller supplies the segment's indices in execution order.
+struct Translation<'a> {
+    secondary: Option<(PassId, vk::CommandBuffer)>,
+    resources: &'a FrameResources,
+    commands: &'a [QueueCommand],
+    pairs: &'a split::Pairing,
+    caps: QueueCaps,
+    kind: QueueKind,
+}
+
 impl VulkanBackend {
     fn check_device(&self, other: &Arc<Inner>) -> Result<(), VulkanError> {
         if Arc::ptr_eq(&self.inner, other) {
@@ -920,12 +935,7 @@ impl VulkanBackend {
         self.last_stats
     }
 
-    fn prepare(
-        &self,
-        submission: &Submission,
-        owners: &OwnerViews<'_, CommandAllocator, FrameResources, NoScratch>,
-    ) -> Result<Prepared, VulkanError> {
-        let r = owners.resources;
+    fn check_resources(&self, r: &FrameResources) -> Result<(), VulkanError> {
         for (_, b) in &r.buffers {
             self.check_device(&b.inner)?;
         }
@@ -935,6 +945,46 @@ impl VulkanBackend {
         for p in &r.pipelines {
             self.check_device(&p.inner)?;
         }
+        Ok(())
+    }
+
+    fn translate_body(
+        &self,
+        stream: Translation<'_>,
+        body: &[usize],
+        layouts: &mut Layouts,
+        stats: &mut SubmitStats,
+        out: &mut Vec<Cmd>,
+    ) -> Result<(), VulkanError> {
+        for &at in body {
+            match &stream.commands[at] {
+                QueueCommand::Barriers(list) => {
+                    self.barriers(&stream, at, list, layouts, stats, out)?
+                }
+                QueueCommand::Execute(pass) => {
+                    if let Some((id, cb)) = stream.secondary
+                        && id == *pass
+                    {
+                        out.push(Cmd::Secondary(cb));
+                        continue;
+                    }
+                    if let Some(cmd) = self.work(stream.resources, *pass, stream.kind, layouts)? {
+                        out.push(cmd);
+                    }
+                }
+                _ => unreachable!("segment bodies hold barriers and passes only"),
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        submission: &Submission,
+        owners: &OwnerViews<'_, CommandAllocator, FrameResources, NoScratch>,
+    ) -> Result<Prepared, VulkanError> {
+        let r = owners.resources;
+        self.check_resources(r)?;
         for a in owners.allocators {
             self.check_device(&a.value().inner)?;
         }
@@ -1027,29 +1077,20 @@ impl VulkanBackend {
             if !acquire.is_empty() {
                 commands.push(Cmd::Barrier(acquire));
             }
-            for &c in &segment.body {
-                match &stream.commands[c] {
-                    QueueCommand::Barriers(list) => {
-                        self.barriers(
-                            r,
-                            &stream.commands,
-                            c,
-                            list,
-                            &pairings[segment.stream],
-                            caps,
-                            &mut layouts,
-                            &mut stats,
-                            &mut commands,
-                        )?;
-                    }
-                    QueueCommand::Execute(pass) => {
-                        if let Some(cmd) = self.work(r, *pass, stream.kind, &layouts)? {
-                            commands.push(cmd);
-                        }
-                    }
-                    _ => unreachable!("segment bodies hold barriers and passes only"),
-                }
-            }
+            self.translate_body(
+                Translation {
+                    secondary: None,
+                    resources: r,
+                    commands: &stream.commands,
+                    pairs: &pairings[segment.stream],
+                    caps,
+                    kind: stream.kind,
+                },
+                &segment.body,
+                &mut layouts,
+                &mut stats,
+                &mut commands,
+            )?;
             if caps.events() {
                 events[segment.stream] = pairings[segment.stream].pairs.len();
             }
@@ -1133,19 +1174,18 @@ impl VulkanBackend {
         (transfers, owners)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn barriers(
         &self,
-        r: &FrameResources,
-        stream: &[QueueCommand],
+        translation: &Translation<'_>,
         at: usize,
         list: &[Barrier],
-        pairing: &split::Pairing,
-        caps: QueueCaps,
         layouts: &mut Layouts,
         stats: &mut SubmitStats,
         out: &mut Vec<Cmd>,
     ) -> Result<(), VulkanError> {
+        let r = translation.resources;
+        let pairing = translation.pairs;
+        let caps = translation.caps;
         let separate_ds = self.inner.separate_ds;
         let touches = |pass: PassId| {
             pass_work(r, pass)
@@ -1180,7 +1220,8 @@ impl VulkanBackend {
                         stats.filtered_barriers += 1;
                     }
                     let buf = find_buffer(r, bb.resource)?;
-                    let mut range = barrier_range(stream, dst_at, bb.resource, touches);
+                    let mut range =
+                        barrier_range(translation.commands, dst_at, bb.resource, touches);
                     if !range.is_whole() {
                         range.size = range.size.min(buf.size().saturating_sub(range.offset));
                         if range.offset >= buf.size()
@@ -1660,10 +1701,10 @@ impl VulkanBackend {
         cb: vk::CommandBuffer,
         batch: &Batch,
         events: &[vk::Event],
+        usage: vk::CommandBufferUsageFlags,
     ) -> Result<(), VulkanError> {
         let d = &self.inner.device;
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let begin = vk::CommandBufferBeginInfo::default().flags(usage);
         // SAFETY: `cb` was freshly allocated from a reset pool.
         self.inner.check("vkBeginCommandBuffer", unsafe {
             d.begin_command_buffer(cb, &begin)
@@ -1773,6 +1814,7 @@ impl VulkanBackend {
         // signals of this submission complete; arrays borrow locals that
         // outlive each call.
         match cmd {
+            Cmd::Secondary(secondary) => unsafe { d.cmd_execute_commands(cb, &[*secondary]) },
             Cmd::Barrier(dep) => {
                 self.with_dependency(dep, |info| unsafe { d.cmd_pipeline_barrier2(cb, info) })
             }
@@ -2051,8 +2093,13 @@ impl VulkanBackend {
         }
         for (b, cb) in batches.iter().zip(&buffers) {
             if *cb != vk::CommandBuffer::null() {
-                self.record(*cb, b, &stream_events[b.segment.stream])
-                    .map_err(|e| (0, e))?;
+                self.record(
+                    *cb,
+                    b,
+                    &stream_events[b.segment.stream],
+                    vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+                )
+                .map_err(|e| (0, e))?;
             }
         }
         // Everything is validated and recorded; now publish in order.

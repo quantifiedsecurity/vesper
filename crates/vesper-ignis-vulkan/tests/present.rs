@@ -16,10 +16,57 @@ use vesper_ignis::{
     Sync, TextureDesc,
 };
 use vesper_ignis_vulkan::golden::{Image, diff};
+use vesper_ignis_vulkan::scene::{Instance, Renderer, Scene, SceneConfig, Triangle};
 use vesper_ignis_vulkan::*;
 
 const W: u32 = 64;
 const H: u32 = 64;
+const FRAME_TIMEOUT_NS: u64 = 30_000_000_000;
+const DISPLAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DISPLAY_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn check_display(window: &XcbWindow, rendered: &Image) -> Image {
+    let start = std::time::Instant::now();
+    loop {
+        let shown = window.read_pixels().unwrap();
+        let d = diff(&shown, rendered, 0).unwrap();
+        if d.differing == 0 {
+            return shown;
+        }
+        assert!(
+            start.elapsed() <= DISPLAY_TIMEOUT,
+            "window differs from the texture: {d:?}"
+        );
+        std::thread::sleep(DISPLAY_POLL);
+    }
+}
+
+fn present_scene(device: &Device, window: &XcbWindow, chain: &mut Swapchain) {
+    let scene = Scene::new(
+        &[Instance {
+            position: [0., 0., 0.5],
+            velocity: [1., 0., 0.],
+            first: 0,
+            count: 1,
+            occluder: true,
+        }],
+        &[Triangle {
+            vertices: [[-0.5, -0.5, 0.], [0.5, -0.5, 0.], [0., 0.5, 0.]],
+            albedo: [0., 1., 0.],
+        }],
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(device, SceneConfig::new(W, H, 1, 1)).unwrap();
+    for time in [0., 2., 0.] {
+        let frame = renderer.submit(&scene, time).unwrap();
+        assert_eq!(renderer.present(frame, chain), Err(VulkanError::Pending));
+        renderer.wait(frame, FRAME_TIMEOUT_NS).unwrap();
+        renderer.present(frame, chain).unwrap();
+        let actual = Image::new(W, H, renderer.pixels(frame).unwrap().to_vec()).unwrap();
+        let shown = check_display(window, &actual);
+        assert_eq!(shown.pixel(W / 2, H / 2).unwrap()[1] > 128, time == 0.);
+    }
+}
 
 fn required() -> bool {
     std::env::var_os("VESPER_IGNIS_VULKAN_REQUIRE_PRESENT").is_some()
@@ -186,16 +233,7 @@ fn rendered_triangle_is_presented_to_an_x11_window() {
 
     // What the X server shows is what was rendered. The WSI may still be
     // handing the last image to the server, so poll briefly.
-    let start = std::time::Instant::now();
-    let (shown, d) = loop {
-        let shown = window.read_pixels().unwrap();
-        let d = diff(&shown, &rendered, 0).unwrap();
-        if d.differing == 0 || start.elapsed() > std::time::Duration::from_secs(5) {
-            break (shown, d);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    assert_eq!(d.differing, 0, "window differs from the texture: {d:?}");
+    let shown = check_display(&window, &rendered);
     check_golden(
         "present_triangle",
         include_bytes!("goldens/present_triangle.pam"),
@@ -213,6 +251,9 @@ fn rendered_triangle_is_presented_to_an_x11_window() {
         Err(VulkanError::Unsupported(_))
     ));
     int_tex.destroy();
+
+    // Use the same window so parallel X11 tests cannot obscure one another.
+    present_scene(&device, &window, &mut swapchain);
 
     swapchain.destroy();
     window.destroy();

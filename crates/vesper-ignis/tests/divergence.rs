@@ -13,6 +13,7 @@ pub const EXPECTED: &[(&str, &[(&str, &str)])] = &[
         &[
             ("d3d12", "sync_aggregates_expand_as_specified"),
             ("graph", "declaration_errors_are_structured"),
+            ("scene", "scene_pyramid_packs_odd_and_singleton_axes"),
             (
                 "plan",
                 "buffer_writers_are_serialized_even_on_disjoint_ranges",

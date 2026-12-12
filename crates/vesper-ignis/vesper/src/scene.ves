@@ -1,0 +1,126 @@
+// Chapter 41.8–10: the explicit compute fallback for mesh and ray hardware.
+// One ordered contract drives graph accesses and native descriptor bindings.
+copy enum SceneKernel {
+    Motion,
+    Depth,
+    Reduce,
+    Cull,
+    Visibility,
+    Lighting
+}
+
+copy enum SceneBinding {
+    Frame,
+    ReadTiles,
+    WriteTiles,
+    Triangles,
+    Level,
+    ReadDepth,
+    WriteDepth,
+    ReadHits,
+    WriteHits,
+    WriteColor
+}
+
+copy struct SceneStep {
+    kernel: SceneKernel,
+    width: u32,
+    height: u32,
+    source_width: u32,
+    source_height: u32,
+    source: u32,
+    destination: u32
+}
+
+fn scene_step(kernel: SceneKernel, width: u32, height: u32) -> SceneStep {
+    SceneStep {
+        kernel,
+        width,
+        height,
+        source_width: 0,
+        source_height: 0,
+        source: 0,
+        destination: 0
+    }
+}
+
+// Bound the pyramid to u32 texel offsets, including the odd edge of each
+// level. The maximum packed chain is below twice the maximum base area.
+const MAX_SCENE_EXTENT: u32 = 4096;
+const REDUCTION_SIDE: u32 = 2;
+
+pub fn scene_steps(width: u32, height: u32, instances: u32) -> ChunkSeq[SceneStep] {
+    let mut steps = ChunkSeq::new[SceneStep]();
+    if width == 0 || height == 0 || width > MAX_SCENE_EXTENT || height > MAX_SCENE_EXTENT {
+        return steps;
+    }
+    if instances == 0 {
+        return steps;
+    }
+    steps.push(scene_step(SceneKernel::Motion, instances, 1));
+    steps.push(scene_step(SceneKernel::Depth, width, height));
+    let mut w = width;
+    let mut h = height;
+    let mut base: u32 = 0;
+    while w > 1 || h > 1 {
+        let next = wrapping_add(base, wrapping_mul(w, h));
+        let nw = wrapping_add(w, 1) / REDUCTION_SIDE;
+        let nh = wrapping_add(h, 1) / REDUCTION_SIDE;
+        steps.push(SceneStep {
+            kernel: SceneKernel::Reduce,
+            width: nw,
+            height: nh,
+            source_width: w,
+            source_height: h,
+            source: base,
+            destination: next
+        });
+        w = nw;
+        h = nh;
+        base = next;
+    }
+    steps.push(scene_step(SceneKernel::Cull, instances, 1));
+    steps.push(scene_step(SceneKernel::Visibility, width, height));
+    steps.push(scene_step(SceneKernel::Lighting, width, height));
+    steps
+}
+
+pub fn scene_bindings(kernel: SceneKernel) -> ChunkSeq[SceneBinding] {
+    let mut bindings = ChunkSeq::new[SceneBinding]();
+    match kernel {
+        SceneKernel::Motion => {
+            bindings.push(SceneBinding::Frame);
+            bindings.push(SceneBinding::WriteTiles);
+            bindings.push(SceneBinding::Triangles);
+        },
+        SceneKernel::Depth => {
+            bindings.push(SceneBinding::Frame);
+            bindings.push(SceneBinding::ReadTiles);
+            bindings.push(SceneBinding::Triangles);
+            bindings.push(SceneBinding::WriteDepth);
+        },
+        SceneKernel::Reduce => {
+            bindings.push(SceneBinding::Level);
+            bindings.push(SceneBinding::WriteDepth);
+        },
+        SceneKernel::Cull => {
+            bindings.push(SceneBinding::Frame);
+            bindings.push(SceneBinding::WriteTiles);
+            bindings.push(SceneBinding::ReadDepth);
+        },
+        SceneKernel::Visibility => {
+            bindings.push(SceneBinding::Frame);
+            bindings.push(SceneBinding::ReadTiles);
+            bindings.push(SceneBinding::Triangles);
+            bindings.push(SceneBinding::WriteHits);
+        },
+        SceneKernel::Lighting => {
+            bindings.push(SceneBinding::Frame);
+            bindings.push(SceneBinding::ReadTiles);
+            bindings.push(SceneBinding::Triangles);
+            bindings.push(SceneBinding::ReadHits);
+            bindings.push(SceneBinding::WriteColor);
+        },
+    }
+    bindings
+}

@@ -374,6 +374,10 @@ fn complete_call<T>(
 #[path = "quote_host.rs"]
 pub mod quote_runtime;
 
+#[cfg(vesper_port)]
+#[path = "compiler.rs"]
+pub mod compiler;
+
 enum Failure {
     Link(wasmtime::Error),
     Protocol(u32),

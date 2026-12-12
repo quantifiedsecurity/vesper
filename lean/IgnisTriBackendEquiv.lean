@@ -1,4 +1,4 @@
--- Vesper Ignis (§38.10): Tri-backend barrier hazard preservation across
+-- Vesper Ignis (§41.10): Tri-backend barrier hazard preservation across
 -- DirectX 12 Enhanced Barriers, Vulkan 1.4 Synchronization2 (plus split
 -- VkEvents), and Metal 4 stage-to-stage barriers (including TBDR layout-only
 -- elision).
@@ -14,7 +14,7 @@
 --   in `crates/vesper-ignis-vulkan/src/translate.rs`, including
 --   `VERTEX_ATTRIBUTE_INPUT`), or Metal 4 stage barriers (eliding layout-only
 --   edges while preserving all data hazards).
--- * `tri_backend_barriers_preserve_hazards` discharges the §38.10 manuscript
+-- * `tri_backend_barriers_preserve_hazards` discharges the §41.10 manuscript
 --   theorem by `cases cfg <;> decide`.
 -- * `lowerEdge_preserves_edge`, `lowerBarriers_sound`, and
 --   `tri_backend_barriers_preserve_any_dag` generalize hazard preservation to
@@ -178,17 +178,18 @@ def vkAccessMask : AccessScope → Nat
   | .copyDest => 0x1000
   | .copySource => 0x800
 
-/-- Metal 4 `MTL4Stages` bitmask model. -/
+/-- Metal 4 stage masks from mtl4_stage_bits in vesper/src/lower.ves.
+    The Vulkan integration suite compares these cases to the linked emitter. -/
 def mtl4StageMask : SyncScope → Nat
-  | .all => 0x3f
+  | .all => 0x38000007
   | .vertexShading => 0x1
   | .pixelShading => 0x2
   | .depthStencil => 0x2
-  | .renderTarget => 0x4
-  | .computeShading => 0x8
-  | .raytracing => 0x20
-  | .copy => 0x10
-  | .allShading => 0xf
+  | .renderTarget => 0x2
+  | .computeShading => 0x8000000
+  | .raytracing => 0x8000000
+  | .copy => 0x10000000
+  | .allShading => 0x8000007
 
 def compileIgnisRenderGraph : RenderFeatureFlags → List HazardEdge
   | .rasterOnly =>
@@ -254,8 +255,10 @@ def compileIgnisRenderGraph : RenderFeatureFlags → List HazardEdge
           beforeAccess := .renderTarget, afterAccess := .shaderResource
           beforeLayout := .renderTarget, afterLayout := .shaderRead } ]
 
+/-- Same-layout subset of the planner's split rule. Positions are on a
+    single queue and the producer is the resource's last touch. -/
 def isSplitEligible (ol nl : LayoutKind) (bp ap : Nat) : Bool :=
-  ol == nl && decide (bp + 3 <= ap)
+  ol == nl && decide (bp + 1 < ap)
 
 def lowerEdge : GpuBackend → HazardEdge → NativeBarrier
   | .d3d12, e =>
@@ -370,7 +373,7 @@ theorem compileIgnisRenderGraph_valid (cfg : RenderFeatureFlags) :
     (compileIgnisRenderGraph cfg).all HazardEdge.hasValidAccess = true := by
   cases cfg <;> decide
 
-/-- §38.10 canonical decidable theorem across all modeled render-graph configurations. -/
+/-- §41.10 canonical decidable theorem across all modeled render-graph configurations. -/
 theorem tri_backend_barriers_preserve_hazards (cfg : RenderFeatureFlags) :
     let dag := compileIgnisRenderGraph cfg
     HappensBeforeSound dag (lowerBarriers .d3d12 dag) ∧
@@ -430,6 +433,33 @@ theorem tri_backend_barriers_preserve_any_dag (dag : List HazardEdge)
    lowerBarriers_sound .vulkan14 dag h_valid,
    lowerBarriers_sound .metal4 dag h_valid⟩
 
+/-- The emitter omits an elided Metal transition entirely. Strip the
+    explanatory placeholders from the model's trace before checking it. -/
+def emittedBarriers (backend : GpuBackend) (dag : List HazardEdge) : List NativeBarrier :=
+  (lowerBarriers backend dag).filter fun b => match b with
+    | .metal4StageBarrier _ _ _ _ _ elided => !elided
+    | _ => true
+
+/-- Every ordered data dependency has a concrete barrier after elision.
+    Positions and resource identity, as well as both access scopes on
+    explicit-memory targets, are checked by edgePreservedBy. -/
+theorem emitted_data_hazards_sound (backend : GpuBackend) (dag : List HazardEdge)
+    (h_valid : dag.all HazardEdge.hasValidAccess = true) :
+    HappensBeforeSound (dag.filter fun e => e.kind.isDataHazard) (emittedBarriers backend dag) := by
+  simp only [HappensBeforeSound, happensBeforeSoundB, List.all_eq_true, List.any_eq_true]
+  intro e he
+  obtain ⟨member, data⟩ := List.mem_filter.mp he
+  refine ⟨lowerEdge backend e, ?_, lowerEdge_preserves_edge backend e
+    (List.all_eq_true.mp h_valid e member)⟩
+  apply List.mem_filter.mpr
+  refine ⟨List.mem_map.mpr ⟨e, member, rfl⟩, ?_⟩
+  cases backend with
+  | d3d12 => rfl
+  | metal4 => simp [lowerEdge, data]
+  | vulkan14 =>
+      cases h : isSplitEligible e.beforeLayout e.afterLayout e.beforePass e.afterPass <;>
+        simp [lowerEdge, h]
+
 /-- Regression check: a stage-only Vulkan barrier (`srcAccessMask = 0, dstAccessMask = 0`)
     is rejected on the same-layout compute WAW edge in `rasterPostCompute`. -/
 theorem stage_only_compute_waw_rejected :
@@ -485,6 +515,7 @@ end Vesper.IgnisTriBackendEquiv
 #print axioms Vesper.IgnisTriBackendEquiv.lowerEdge_preserves_edge
 #print axioms Vesper.IgnisTriBackendEquiv.lowerBarriers_sound
 #print axioms Vesper.IgnisTriBackendEquiv.tri_backend_barriers_preserve_any_dag
+#print axioms Vesper.IgnisTriBackendEquiv.emitted_data_hazards_sound
 #print axioms Vesper.IgnisTriBackendEquiv.stage_only_compute_waw_rejected
 #print axioms Vesper.IgnisTriBackendEquiv.read_only_access_compute_waw_rejected
 #print axioms Vesper.IgnisTriBackendEquiv.vk_shading_masks_cover_vertex_attribute_input

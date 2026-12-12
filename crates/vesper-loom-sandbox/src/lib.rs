@@ -46,6 +46,8 @@ pub mod quote_transport;
 pub mod transport;
 
 pub use artifact::{ArtifactKind, classify};
+#[cfg(vesper_port)]
+pub use host::compiler;
 pub use host::quote_runtime as quote_host;
 pub use host::{OutputFile, OutputViolation, SandboxError, SandboxHost, StepComponent, StepReport};
 pub use policy::{

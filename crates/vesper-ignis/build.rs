@@ -10,6 +10,7 @@
 const SOURCES: &[&str] = &[
     "d3d12.ves",
     "graph.ves",
+    "scene.ves",
     "plan_order.ves",
     "plan_state.ves",
     "plan_passes.ves",
@@ -61,6 +62,8 @@ const EDITS: &[(&str, &str, &str)] = &[
         "let differ = a.has_layout && b.has_layout && a.layout != b.layout;",
         "let differ = false;",
     ),
+    // scene: a reduction overwrites the level it is still reading.
+    ("scene", "destination: next", "destination: base"),
     // plan: a buffer write no longer orders after the previous writer.
     (
         "plan",

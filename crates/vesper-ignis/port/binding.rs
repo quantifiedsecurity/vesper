@@ -912,6 +912,112 @@ impl Abi for crate::port::ffi::ResourceOutcome {
     }
 }
 
+impl Abi for crate::port::ffi::SceneBinding {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port::ffi::SceneBinding::Frame => {
+                out[0] = 0;
+            }
+            crate::port::ffi::SceneBinding::ReadTiles => {
+                out[0] = 1;
+            }
+            crate::port::ffi::SceneBinding::WriteTiles => {
+                out[0] = 2;
+            }
+            crate::port::ffi::SceneBinding::Triangles => {
+                out[0] = 3;
+            }
+            crate::port::ffi::SceneBinding::Level => {
+                out[0] = 4;
+            }
+            crate::port::ffi::SceneBinding::ReadDepth => {
+                out[0] = 5;
+            }
+            crate::port::ffi::SceneBinding::WriteDepth => {
+                out[0] = 6;
+            }
+            crate::port::ffi::SceneBinding::ReadHits => {
+                out[0] = 7;
+            }
+            crate::port::ffi::SceneBinding::WriteHits => {
+                out[0] = 8;
+            }
+            crate::port::ffi::SceneBinding::WriteColor => {
+                out[0] = 9;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port::ffi::SceneBinding::Frame,
+            1 => crate::port::ffi::SceneBinding::ReadTiles,
+            2 => crate::port::ffi::SceneBinding::WriteTiles,
+            3 => crate::port::ffi::SceneBinding::Triangles,
+            4 => crate::port::ffi::SceneBinding::Level,
+            5 => crate::port::ffi::SceneBinding::ReadDepth,
+            6 => crate::port::ffi::SceneBinding::WriteDepth,
+            7 => crate::port::ffi::SceneBinding::ReadHits,
+            8 => crate::port::ffi::SceneBinding::WriteHits,
+            9 => crate::port::ffi::SceneBinding::WriteColor,
+            tag => panic!("invalid SceneBinding tag {tag} from Vesper"),
+        }
+    }
+}
+
+impl Abi for crate::port::ffi::SceneKernel {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port::ffi::SceneKernel::Motion => {
+                out[0] = 0;
+            }
+            crate::port::ffi::SceneKernel::Depth => {
+                out[0] = 1;
+            }
+            crate::port::ffi::SceneKernel::Reduce => {
+                out[0] = 2;
+            }
+            crate::port::ffi::SceneKernel::Cull => {
+                out[0] = 3;
+            }
+            crate::port::ffi::SceneKernel::Visibility => {
+                out[0] = 4;
+            }
+            crate::port::ffi::SceneKernel::Lighting => {
+                out[0] = 5;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port::ffi::SceneKernel::Motion,
+            1 => crate::port::ffi::SceneKernel::Depth,
+            2 => crate::port::ffi::SceneKernel::Reduce,
+            3 => crate::port::ffi::SceneKernel::Cull,
+            4 => crate::port::ffi::SceneKernel::Visibility,
+            5 => crate::port::ffi::SceneKernel::Lighting,
+            tag => panic!("invalid SceneKernel tag {tag} from Vesper"),
+        }
+    }
+}
+
+impl Abi for crate::port::ffi::SceneStep {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.kernel, &mut out[0..]);
+        Abi::put(&self.width, &mut out[1..]);
+        Abi::put(&self.height, &mut out[2..]);
+        Abi::put(&self.source_width, &mut out[3..]);
+        Abi::put(&self.source_height, &mut out[4..]);
+        Abi::put(&self.source, &mut out[5..]);
+        Abi::put(&self.destination, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port::ffi::SceneStep { kernel: Abi::get(&words[0..]), width: Abi::get(&words[1..]), height: Abi::get(&words[2..]), source_width: Abi::get(&words[3..]), source_height: Abi::get(&words[4..]), source: Abi::get(&words[5..]), destination: Abi::get(&words[6..]) }
+    }
+}
+
 impl Abi for crate::port::ffi::ScratchRec {
     const WORDS: usize = 3;
     fn put(&self, out: &mut [u64]) {
@@ -1716,6 +1822,19 @@ pub mod repr {
         pub final_layout: vesper_port_abi::Word<crate::port::ffi::Layout>,
     }
 
+    /// Mirror of the Vesper copy struct `SceneStep` (7 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SceneStep {
+        pub kernel: vesper_port_abi::Word<crate::port::ffi::SceneKernel>,
+        pub width: vesper_port_abi::Word<u32>,
+        pub height: vesper_port_abi::Word<u32>,
+        pub source_width: vesper_port_abi::Word<u32>,
+        pub source_height: vesper_port_abi::Word<u32>,
+        pub source: vesper_port_abi::Word<u32>,
+        pub destination: vesper_port_abi::Word<u32>,
+    }
+
     /// Mirror of the Vesper copy struct `ScratchRec` (3 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2332,6 +2451,39 @@ impl repr::Resource {
     }
 }
 
+// The mirror of `SceneStep` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::SceneStep>() == 7 * 8);
+    assert!(core::mem::align_of::<repr::SceneStep>() == 8);
+    assert!(core::mem::offset_of!(repr::SceneStep, kernel) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::SceneStep, width) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::SceneStep, height) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::SceneStep, source_width) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::SceneStep, source_height) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::SceneStep, source) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::SceneStep, destination) == 6 * 8);
+};
+
+// SAFETY: `repr::SceneStep` is `#[repr(C)]`, 7 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::SceneStep {
+    const WORDS: usize = 7;
+}
+
+impl repr::SceneStep {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &crate::port::ffi::SceneStep) -> Self {
+        let mut words = [0u64; 7];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> crate::port::ffi::SceneStep {
+        <crate::port::ffi::SceneStep as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `ScratchRec` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::ScratchRec>() == 3 * 8);
@@ -2619,6 +2771,9 @@ const _: () = assert!(<crate::port::ffi::RecorderVerdict as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::ffi::RecordingError as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::ffi::Resource as Abi>::WORDS == 8);
 const _: () = assert!(<crate::port::ffi::ResourceOutcome as Abi>::WORDS == 2);
+const _: () = assert!(<crate::port::ffi::SceneBinding as Abi>::WORDS == 1);
+const _: () = assert!(<crate::port::ffi::SceneKernel as Abi>::WORDS == 1);
+const _: () = assert!(<crate::port::ffi::SceneStep as Abi>::WORDS == 7);
 const _: () = assert!(<crate::port::ffi::ScratchRec as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::ffi::SimCmd as Abi>::WORDS == 5);
 const _: () = assert!(<crate::port::ffi::SimStream as Abi>::WORDS == 4);
@@ -2688,6 +2843,8 @@ unsafe extern "C" {
     fn vesper_ignis_recorder_push_mode(r: *mut u64, mode: *mut u64) -> i64;
     fn vesper_ignis_recorder_push_poll_failure(r: *mut u64, fail: i64) -> i64;
     fn vesper_ignis_recorder_submit(result: *mut u64, r: *mut u64, history_len: i64, streams: *mut u64, cmds: *mut u64) -> i64;
+    fn vesper_ignis_scene_bindings(kernel: *mut u64) -> i64;
+    fn vesper_ignis_scene_steps(width: i64, height: i64, instances: i64) -> i64;
     fn vesper_ignis_scratch_check(result: *mut u64, streams: *mut u64, cmds: *mut u64, pass_graph: i64, pass_index: i64, leases: i64, max_scratch: i64) -> i64;
     fn vesper_ignis_sync_covers(have: i64, need: i64) -> i64;
     fn vesper_ignis_sync_expanded(sync: i64) -> i64;
@@ -3173,6 +3330,26 @@ pub fn recorder_submit(r: &mut Recorder, history_len: u64, streams: &[repr::SimS
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_mirror_slice(streams, |view_streams| vesper_port_abi::with_mirror_slice(cmds, |view_cmds| unsafe { vesper_ignis_recorder_submit(result.as_mut_ptr(), r.words.as_mut_ptr(), history_len as i64, view_streams, view_cmds) }));
     <crate::port::ffi::RecorderVerdict as Abi>::get(&result[0..])
+}
+
+/// Calls `scene_bindings` of the Vesper library `ignis` (`vesper_ignis_scene_bindings`).
+pub fn scene_bindings(kernel: crate::port::ffi::SceneKernel) -> Vec<crate::port::ffi::SceneBinding> {
+    let mut arg_kernel = [0u64; <crate::port::ffi::SceneKernel as Abi>::WORDS];
+    Abi::put(&kernel, &mut arg_kernel);
+    // SAFETY: `vesper_ignis_scene_bindings` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ignis_scene_bindings(arg_kernel.as_mut_ptr()) };
+    unsafe { vesper_port_abi::seq_take::<crate::port::ffi::SceneBinding>(RUNTIME, raw as u64) }
+}
+
+/// Calls `scene_steps` of the Vesper library `ignis` (`vesper_ignis_scene_steps`).
+pub fn scene_steps(width: u32, height: u32, instances: u32) -> Vec<crate::port::ffi::SceneStep> {
+    // SAFETY: `vesper_ignis_scene_steps` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ignis_scene_steps(width as i64, height as i64, instances as i64) };
+    unsafe { vesper_port_abi::seq_take::<crate::port::ffi::SceneStep>(RUNTIME, raw as u64) }
 }
 
 /// Calls `scratch_check` of the Vesper library `ignis` (`vesper_ignis_scratch_check`).

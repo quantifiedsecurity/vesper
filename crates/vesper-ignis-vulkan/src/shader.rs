@@ -100,13 +100,25 @@ pub const MAX_WGSL_BYTES: usize = 1 << 20;
 /// Upper bound on the binding index this backend reflects.
 pub const MAX_BINDINGS: u32 = 16;
 /// SPIR-V version emitted, as (major, minor).
-const SPIRV_VERSION: (u8, u8) = (1, 3);
+pub(crate) const SPIRV_VERSION: (u8, u8) = (1, 3);
+pub(crate) const SPIRV_1_6: (u8, u8) = (1, 6);
 
 /// Parses, validates and compiles one entry point of `source` to SPIR-V 1.3.
 pub fn compile_wgsl(
     source: &str,
     stage: Stage,
     entry_point: &str,
+) -> Result<CompiledShader, ShaderError> {
+    compile_checked(source, stage, entry_point, SPIRV_VERSION, |_| Ok(()))
+}
+
+/// Run the host's wire and access checks on the very module to be emitted.
+pub(crate) fn compile_checked(
+    source: &str,
+    stage: Stage,
+    entry_point: &str,
+    version: (u8, u8),
+    check: impl FnOnce(&naga::Module) -> Result<(), ShaderError>,
 ) -> Result<CompiledShader, ShaderError> {
     if source.len() > MAX_WGSL_BYTES {
         return Err(ShaderError::Parse(format!(
@@ -129,8 +141,9 @@ pub fn compile_wgsl(
         });
     }
     let bindings = reflect(&module)?;
+    check(&module)?;
     let options = spv::Options {
-        lang_version: SPIRV_VERSION,
+        lang_version: version,
         ..spv::Options::default()
     };
     let pipeline = spv::PipelineOptions {
