@@ -3,6 +3,7 @@
 // Vesper, analyzed by @vesper/lint, @vesper/sugar::reverse, and self::idioms,
 // governed by hierarchical Loom.toml + scoped attribute policy, and
 // transactionally fixed via @vesper/lint::apply_edits + full recheck.
+use @vesper-std/hash::blake3::{blake3, digest_hex};
 use @vesper/ast::lower::{lower_source, lower_surface_source_limits};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
@@ -339,6 +340,82 @@ fn invocation_available(in pass: PassResult, rule: u64) -> bool {
         && !incomplete_rule(rule)
 }
 
+// Path-free callers render a policy kind. The file driver supplies its
+// path after analysis, before publishing any edit. These two boundaries
+// belong to the JSON writer. Their literal newlines cannot occur inside
+// a user string, even in a diagnostic containing JSON.
+const POLICY_HEADER: Str = "  \"policy\": {\n    \"provenance\": ";
+const POLICY_RULES: Str = ",\n    \"rules\": [";
+const CONFIGURED: Str = "{\"kind\": \"configured\"}";
+const DEFAULT: Str = "{\"kind\": \"default\"}";
+const EXPLICIT: Str = "explicit";
+const DISCOVERED: Str = "discovered";
+const MISSING_POLICY: Str = "lint policy report missing its provenance";
+
+pub fn with_file_policy(
+    sink run: LintRun,
+    in path: Slice[u8],
+    explicit: bool,
+    in config: Str
+) -> LintRun {
+    let mut result = run;
+    if result.declined || result.error.len() != 0 {
+        return result;
+    }
+    let buffer = {
+        let report = result.stdout.as_slice();
+        let mut at: u64 = 0;
+        while at < report.len()
+            && !same_text(
+                in report,
+                at,
+                wrapping_add(at, POLICY_HEADER.len()),
+                in POLICY_HEADER.as_bytes()
+            )
+        {
+            at = wrapping_add(at, 1);
+        }
+        if at == report.len() {
+            return failed_run(in MISSING_POLICY);
+        }
+        let start = wrapping_add(at, POLICY_HEADER.len());
+        let marker = if config.len() == 0 {
+            DEFAULT
+        } else {
+            CONFIGURED
+        };
+        let end = wrapping_add(start, marker.len());
+        if !same_text(in report, start, end, in marker.as_bytes())
+            || !same_text(
+                in report,
+                end,
+                wrapping_add(end, POLICY_RULES.len()),
+                in POLICY_RULES.as_bytes()
+            )
+        {
+            return failed_run(in MISSING_POLICY);
+        }
+        let mut hex = String::new();
+        digest_hex(blake3(in config.as_bytes()), inout hex);
+        let kind = if explicit { EXPLICIT } else { DISCOVERED };
+        let mut buffer = ChunkSeq::new[u8]();
+        buffer.extend(in report[0..start]);
+        put(inout buffer, in "{\n      \"kind\": ");
+        put_json_string(inout buffer, in kind.as_bytes());
+        put(inout buffer, in ",\n      \"path\": ");
+        put_json_string(inout buffer, in path);
+        put(inout buffer, in ",\n      \"bytes\": ");
+        put_number(inout buffer, config.len());
+        put(inout buffer, in ",\n      \"blake3\": ");
+        put_json_string(inout buffer, in hex.as_bytes());
+        put(inout buffer, in "\n    }");
+        buffer.extend(in report[end..report.len()]);
+        buffer
+    };
+    result.stdout = buffer;
+    result
+}
+
 fn put_policy(
     inout o: ChunkSeq[u8],
     in levels: Slice[u64],
@@ -346,18 +423,10 @@ fn put_policy(
     in pass: PassResult,
     default_policy: bool
 ) {
-    put(inout o, in "  \"policy\": {\n    \"provenance\": {\"kind\": ");
-    put_json_string(
-        inout o,
-        in (
-            if default_policy {
-                "default"
-            } else {
-                "configured"
-            }
-        ).as_bytes()
-    );
-    put(inout o, in "},\n    \"rules\": [");
+    put(inout o, in POLICY_HEADER);
+    let marker = if default_policy { DEFAULT } else { CONFIGURED };
+    put(inout o, in marker);
+    put(inout o, in POLICY_RULES);
     for id in 0..lint_count() {
         if id != 0 {
             o.push(44);
@@ -2165,6 +2234,11 @@ fn render_report(
         put(inout o, in ",\n  \"semver\": null,\n  \"work\": ");
         put_number(inout o, before.work);
         put(inout o, in ",\n");
+        let source_len = if config.len() == 0 {
+            source_len
+        } else {
+            config.len()
+        };
         put_policy(inout o, in levels, source_len, in outcome_from, config.as_bytes().len() == 0);
         put(inout o, in "  \"outcome\": {\n    \"remaining_denied\": ");
         put_number(inout o, denied);

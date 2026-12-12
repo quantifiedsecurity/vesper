@@ -509,6 +509,38 @@ fn policy_report(output: &Output) -> Value {
 const POLICY_SOURCE: &str = "effect Audit {fn event();} fn main()->u64 eff[Audit]{42}";
 const PROJECTION_POLICY_SOURCE: &str = "copy struct Pair{left:u64,right:u64} effect Audit{fn event();} fn update(inout p:Pair) eff[Audit]{p.left=p.right;}";
 #[test]
+fn file_policy_snapshot_distinguishes_an_empty_config_and_hashes_exact_bytes() {
+    let fixture = Fixture::new(POLICY_SOURCE);
+    let path = fixture.dir.join("policy λ.toml");
+    for config in [
+        "",
+        "# λ\r\n[lints.vesper]\r\nunused_effect_capability='warn'\r\n",
+    ] {
+        fs::write(&path, config).unwrap();
+        let output = support::vesper()
+            .arg("lint")
+            .arg(&fixture.path)
+            .arg("--config")
+            .arg(&path)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = policy_report(&output);
+        assert_eq!(
+            report["policy"]["provenance"],
+            serde_json::json!({
+                "kind": "explicit",
+                "path": path,
+                "bytes": config.len(),
+                "blake3": blake3::hash(config.as_bytes()).to_hex().to_string()
+            })
+        );
+        assert_eq!(fs::read(&path).unwrap(), config.as_bytes());
+    }
+}
+
+#[test]
 fn explicit_warn_and_deny_report_severity_provenance_and_exactly_one_outcome() {
     let f = Fixture::new(POLICY_SOURCE);
     let config = "[package]\nname='example'\n[lints.vesper]\nunused_effect_capability='warn'\n";
