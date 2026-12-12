@@ -106,6 +106,8 @@ fn evaluates(source: &str, expected: u64) {
 
 /// From `region_dereference_requires_a_copy_payload`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn deref_linear_payload() {
     rejects(
         r#"linear struct Ticket { id: u64 }
@@ -174,6 +176,8 @@ fn escape_in_tuple() {
 
 /// From `escape_is_rejected_inside_tuples_watermarks_and_closures`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn escape_watermark() {
     rejects(
         r#"fn main() -> i64 { region r { let m = r.checkpoint(); m }; 0 }
@@ -198,6 +202,8 @@ fn escape_in_closure() {
 
 /// From `the_capability_is_not_nameable_after_its_block`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn capability_after_block() {
     rejects(
         r#"fn main() -> i64 { let x = region r { 1 }; region q { r.box(1); 0 } }
@@ -210,6 +216,8 @@ fn capability_after_block() {
 
 /// From `signatures_cannot_name_a_region_they_do_not_receive`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn result_names_unreceived_region() {
     rejects(
         r#"fn leak() -> RegionBox[r, i64] { 0 } fn main() -> i64 { 0 }
@@ -234,6 +242,8 @@ fn field_names_region() {
 
 /// From `signatures_cannot_name_a_region_they_do_not_receive`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn tuple_result_names_region() {
     rejects(
         r#"fn main() -> (i64, Watermark[r]) { region r { (1, r.checkpoint()) } }
@@ -270,6 +280,8 @@ fn watermark_of_other_region() {
 
 /// From `get_and_set_need_copy_payloads_and_take_needs_unique_ones`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn get_linear_payload() {
     rejects(
         r#"linear struct T { v: i64 } fn main() -> i64 { region r { let b = r.box(T { v: 1 }); let T { v } = r.get(b); v } }
@@ -306,6 +318,8 @@ fn take_copy_payload() {
 
 /// From `affine_boxes_are_unique`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn affine_box_alias() {
     rejects(
         r#"affine struct A { v: i64 } fn main() -> i64 { region r { let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(sink b); v } }
@@ -330,6 +344,8 @@ fn linear_payload_not_taken() {
 
 /// From `rewind_is_rejected_while_a_linear_payload_is_live`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn rewind_with_linear_payload() {
     rejects(
         r#"linear struct T { v: i64 } fn main() -> i64 { region r { let b = r.box(T { v: 1 }); let m = r.checkpoint(); r.rewind(sink m); let T { v } = r.take(sink b); v } }
@@ -390,6 +406,8 @@ fn region_effect_redeclared() {
 
 /// From `the_built_in_region_effect_is_reserved`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn region_effect_handled() {
     rejects(
         r#"fn main() -> i64 { handle r: Region in { 1 } with { return x => x, } }
@@ -414,6 +432,8 @@ fn region_effect_called() {
 
 /// From `the_built_in_region_effect_is_reserved`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn unknown_region_operation() {
     rejects(
         r#"fn main() -> i64 { region r { r.frob(1); 0 } }
@@ -426,6 +446,8 @@ fn unknown_region_operation() {
 
 /// From `the_built_in_region_effect_is_reserved`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn region_operation_arity() {
     rejects(
         r#"fn main() -> i64 { region r { r.box(1, 2); 0 } }
@@ -450,6 +472,8 @@ fn alias_after_checkpoint_dies() {
 
 /// From `malformed_region_arguments_are_rejected`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn malformed_region_arguments_1() {
     rejects(
         r#"fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
@@ -466,6 +490,8 @@ fn main() -> i64 { region a { region s { one[a: Region, s: Region](1) } } }
 
 /// From `malformed_region_arguments_are_rejected`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn malformed_region_arguments_2() {
     rejects(
         r#"fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
@@ -482,6 +508,8 @@ fn main() -> i64 { region a { region s { two[a: Region, a: Region](1) } } }
 
 /// From `malformed_region_arguments_are_rejected`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn malformed_region_arguments_3() {
     rejects(
         r#"fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
@@ -498,6 +526,8 @@ fn main() -> i64 { region a { region s { two[s: Region](1) } } }
 
 /// From `malformed_region_arguments_are_rejected`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn malformed_region_arguments_4() {
     rejects(
         r#"fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
@@ -514,6 +544,8 @@ fn main() -> i64 { region a { region s { opens[a: Region](1) } } }
 
 /// From `malformed_region_arguments_are_rejected`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn malformed_region_arguments_5() {
     rejects(
         r#"fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
@@ -530,6 +562,8 @@ fn main() -> i64 { region a { region s { reads[a: Region](1) } } }
 
 /// From `errors_inside_a_specialized_clone_point_at_the_source_once`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn error_in_specialized_clone() {
     rejects(
         r#"fn bad[r: Region](x: i64) -> i64 { r.get(x) }
@@ -543,6 +577,8 @@ fn main() -> i64 { region a { bad[a: Region](1) } }
 
 /// From `region_arguments_specialize_recursive_callees`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn specialize_recursive_callee() {
     evaluates(
         r#"fn fill[r: Region](n: i64) -> i64 {

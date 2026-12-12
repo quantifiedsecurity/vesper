@@ -73,6 +73,8 @@ fn rejects(source: &str, code: &str, needle: &str, help: &str) -> Vec<serde_json
 
 /// From `field_of_a_lent_receiver_is_refused_clearly`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn lent_receiver_field_help() {
     rejects(
         r#"struct St { names: ChunkSeq[u32], err: u64 }

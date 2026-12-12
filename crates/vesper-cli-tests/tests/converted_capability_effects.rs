@@ -137,6 +137,8 @@ fn callee_may_not_carry_fewer() {
 
 /// From `capability_rows_take_no_type_arguments`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn row_with_type_arguments() {
     rejects(
         r#"fn f() -> u64 eff [Realtime[u64]] { 1 }
@@ -255,6 +257,8 @@ fn nested_pattern_opens_secret() {
 
 /// From `function_typed_fields_are_callable_values`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn function_field_without_capability() {
     rejects(
         r#"copy struct Holder { f: fn(f64) -> f64 } fn run(sink h: Holder, x: f64) -> f64 eff [DetFloat] { h.f(x) }
@@ -303,6 +307,8 @@ fn secret_state_initial_value() {
 
 /// From `secret_handler_state_reaches_the_return_clause`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn secret_state_resumed_value() {
     rejects(
         r#"copy struct Secret[T] { value: T } linear effect Ask { fn ask() -> u64; } fn leak(s: Secret[bool]) -> bool eff [ConstTime] { let Secret { value } = s; handle Ask state flag = false in { Ask::ask() } with { return (v, flag) => flag, ask(flag, k) => k(0, value), } }
@@ -396,6 +402,8 @@ fn generic_effect_with_secret_argument() {
 
 /// From `function_typed_fields_are_callable_values`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn function_field_with_capability() {
     accepts(
         r#"copy struct Holder { f: fn(f64) -> f64 eff [DetFloat] } fn run(sink h: Holder, x: f64) -> f64 eff [DetFloat] { h.f(x) }

@@ -58,6 +58,12 @@ fn vesper(command: &str, t: &Temp) -> std::process::Output {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
+#[cfg_attr(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    should_panic(expected = "not yet in the Rust-free vesper (#2922)")
+)]
 fn jit_and_run_bind_libc_from_the_process() {
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return;
@@ -79,6 +85,8 @@ fn jit_and_run_bind_libc_from_the_process() {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn a_dynamic_library_that_does_not_load_is_refused() {
     let t = package("refuse", "vesper_no_such_library");
     let out = vesper("jit", &t);

@@ -129,6 +129,17 @@ fn libc_app(t: &Temp) -> PathBuf {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
+#[cfg_attr(
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    ),
+    should_panic(expected = "not yet in the Rust-free vesper (#2922)")
+)]
 fn jit_and_run_bind_the_c_library_from_the_process() {
     if !host_jit() {
         return;
@@ -144,6 +155,8 @@ fn jit_and_run_bind_the_c_library_from_the_process() {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn a_library_that_does_not_load_is_refused_before_running() {
     let t = Temp::new("missing");
     t.write(
@@ -186,6 +199,16 @@ fn a_library_that_does_not_load_is_refused_before_running() {
 /// A shared library built with the system C compiler, loaded by `vesper
 /// jit` from `--link-search`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
+#[cfg_attr(
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+    ),
+    should_panic(expected = "not yet in the Rust-free vesper (#2922)")
+)]
 fn jit_loads_a_shared_library_from_link_search() {
     if cfg!(windows) || !host_jit() || Command::new("cc").arg("--version").output().is_err() {
         return;
@@ -407,6 +430,17 @@ fn executables_link_a_package_c_source() {
 /// The JIT and the evaluator do not load package objects; they say so
 /// rather than looking for a `twice_asm` library.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
+#[cfg_attr(
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    ),
+    should_panic(expected = "not yet in the Rust-free vesper (#2922)")
+)]
 fn jit_and_run_refuse_assembly_objects() {
     if !host_jit() {
         return;
@@ -466,6 +500,8 @@ fn test_runner_refuses_a_called_assembly_backed_library() {
 // ---- Per-target .vsys constants (#1504 part 3) ----------------------------
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn reading_constants_does_not_load_or_link_the_library() {
     let t = Temp::new("consts-only");
     let dir = app(

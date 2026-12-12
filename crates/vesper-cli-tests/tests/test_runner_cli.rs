@@ -883,6 +883,8 @@ test {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn package_test_mode_only_enables_blocks_in_the_root_package() {
     let temp = Temp::new(&[
         (

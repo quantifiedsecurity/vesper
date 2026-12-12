@@ -127,6 +127,17 @@ fn run(c: &mut Command) -> String {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+// Hosts that skip the body expect no panic; only the hosts that run it expect the decline.
+#[cfg_attr(
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    ),
+    should_panic(expected = "not yet in the Rust-free vesper (#2922)")
+)]
 fn cli_checks_jits_and_runs_an_executable_over_std_fs() {
     if !host_jit() {
         return;
@@ -145,6 +156,8 @@ fn cli_checks_jits_and_runs_an_executable_over_std_fs() {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn cli_reports_a_dependency_error_at_its_file() {
     let t = Temp::new("err");
     let tool = fs_tool(&t);
@@ -160,6 +173,8 @@ fn cli_reports_a_dependency_error_at_its_file() {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn jit_refuses_a_library_it_cannot_load() {
     let t = Temp::new("nohost");
     let app = probe_graph(&t, "vsys = [\"sys/probe.vsys\"]");

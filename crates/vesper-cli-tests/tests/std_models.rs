@@ -304,6 +304,8 @@ fn conformance_traces_replay_identically_as_an_executable() {
 /// Every std package checks on its own, within a capability ceiling of at
 /// most `Fail` and `Alloc`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn every_std_package_checks_on_its_own_within_the_ceiling() {
     let std = support::repo_root().join("packages/vesper-std");
     for name in STD_PACKAGES {

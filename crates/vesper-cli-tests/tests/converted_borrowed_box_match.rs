@@ -137,6 +137,8 @@ fn main() -> u64 { 0 }
 
 /// From `borrowed_string_bindings_are_not_freed`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn borrowed_string_bindings() {
     runs(
         r#"enum Term {

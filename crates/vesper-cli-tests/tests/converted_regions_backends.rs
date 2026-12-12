@@ -261,6 +261,8 @@ fn main() -> i64 {
 
 /// From `run_time_faults_agree`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn fault_stale_argument() {
     faults(
         r#"fn stale[r: Region]() -> i64 {

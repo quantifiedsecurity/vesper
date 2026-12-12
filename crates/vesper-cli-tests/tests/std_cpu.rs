@@ -334,6 +334,8 @@ fn an_executable_runs_the_unprivileged_reads() {
 }
 
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn the_evaluator_refuses_cpu_instructions() {
     let source = if cfg!(target_arch = "aarch64") {
         AARCH64
