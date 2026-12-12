@@ -8902,6 +8902,19 @@ const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
 ];
 
 #[test]
+fn invalid_widening_matches_rust() {
+    for source in [
+        "gen fn items(value: u64) -> u64 { let _bad = { yield 0; value } :> u8; }",
+        "fn too_small(x: i64) -> i16 { widen_i16(x) }",
+        "fn wrong_sign(x: i32) -> u64 { widen_u64(x) }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
+
+#[test]
 fn loop_rejections_match_rust_or_decline() {
     let _quiet = quiet_panics();
     for (i, (source, exact)) in LOOP_REJECT_SOURCES.iter().enumerate() {
