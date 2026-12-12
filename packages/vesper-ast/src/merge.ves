@@ -922,6 +922,83 @@ pub fn ast_merge(in mods: ChunkSeq[Ast]) -> Ast {
     m.ast
 }
 
+// Append compiler-provided definitions without renumbering the source module.
+pub fn append_items(inout a: Ast, in extra: Ast) {
+    let mut m = Merger { ast: replace(inout a, sink ast_new()), names: ChunkSeq::new[u32]() };
+    merge_items(inout m, in extra);
+    let Merger { ast: merged, names: _ } = m;
+    a = merged;
+}
+
+fn copy_name_list(inout m: Merger, in a: Ast, list: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, list) {
+        ids.push(name(inout m, in a, list_at(in a, list, i)));
+    }
+    make_list(inout m, in ids)
+}
+
+// Rebuild just the reachable syntax after an erasing rewrite. Some passes
+// inspect whole arenas (for example, type validity), so unlinking nodes
+// from the item lists alone is insufficient. Unlike a package merge, this
+// also preserves a standalone module's imports, aliases and constants.
+pub fn reachable_module(in a: Ast) -> Ast {
+    let mut m = merger_new();
+    merge_items(inout m, in a);
+    merge_model_uses(inout m, in a);
+    merge_bounds(inout m, in a);
+    ast_merge_public(inout m.ast, in a.names, in a.m_public);
+    for i in 0..a.m_uses.len() {
+        let id = a.m_uses.try_get(i).unwrap_or(none());
+        if let Option::Some(u) = a.uses.at(widen_u64(id)) {
+            let mut row = u;
+            row.package = name(inout m, in a, u.package);
+            row.path = copy_name_list(inout m, in a, u.path);
+            let mut ids = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, u.names) {
+                if let Option::Some(n) = a.use_names.at(widen_u64(list_at(in a, u.names, j))) {
+                    let mut entry = n;
+                    entry.name = name(inout m, in a, n.name);
+                    entry.alias = name(inout m, in a, n.alias);
+                    ids.push(m.ast.use_names.alloc(entry).raw());
+                }
+            }
+            row.names = make_list(inout m, in ids);
+            m.ast.m_uses.push(m.ast.uses.alloc(row).raw());
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(t) = a.type_aliases.at(i) {
+            let mut row = t;
+            row.name = name(inout m, in a, t.name);
+            row.params = copy_name_list(inout m, in a, t.params);
+            row.ty = copy_type(inout m, in a, t.ty);
+            let _ = m.ast.type_aliases.alloc(row);
+        }
+    }
+    for i in 0..a.constants.len() {
+        if let Option::Some(c) = a.constants.try_get(i) {
+            let mut row = c;
+            row.name = name(inout m, in a, c.name);
+            for j in 0..m.ast.fns.len() {
+                if let Option::Some(f) = m.ast.fns.at(j) {
+                    if f.name == row.name {
+                        row.function = wrapping_u32(j);
+                        row.ty = f.result;
+                        row.initializer = copy_expr(inout m, in a, c.initializer);
+                        if c.literal != none() {
+                            row.literal = copy_lit(inout m, in a, c.literal);
+                        }
+                        m.ast.constants.push(row);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    m.ast
+}
+
 // Adds the names `public` (symbols of `names`) to the public item names of
 // the merged `merged`, in order.
 pub fn ast_merge_public(inout merged: Ast, in names: Interner, in public: ChunkSeq[u32]) {

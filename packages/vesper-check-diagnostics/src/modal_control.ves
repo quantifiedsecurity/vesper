@@ -1,0 +1,75 @@
+use @vesper/ast::{
+    Ast, GHOST_EXPR_OPERATOR, expr_at, list_at, list_len, ExprNode, GHOST_LET_OPERATOR,
+    PAT_CONSTRUCTOR, type_at, TYPE_NAMED, pat_at
+};
+use @vesper/front::parse::{MODE_LIFO_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use self::unknown_types::{fn_node, stmt_node};
+use @vesper/check-data::util::{u64_at};
+use self::modal_usage::{leave};
+use self::modal_flow::{visit};
+use self::ghost::{marked};
+use self::modes_4axis::{annotation};
+use self::modal_patterns::{PAT_BIND, pattern};
+use self::modal_state::{Value, Flow, fail, plain, typed};
+use self::index_check::{valid_type};
+use self::modal_signatures::{typed_contract};
+use self::modal_types::{compatible, conflict};
+
+const STMT_LET: u8 = 1;
+
+pub fn block(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: bool) -> Value {
+    let mark = s.locals.len();
+    for i in 0..list_len(in a, e.a) {
+        let st = stmt_node(in a, list_at(in a, e.a, i));
+        let binding = st.kind == STMT_LET;
+        // Standalone ghost blocks can capture witnesses, but no runtime locals.
+        let outer = s.closed_ghost;
+        s.closed_ghost = outer || (!binding && marked(in a, st.value, GHOST_EXPR_OPERATOR));
+        let proof = ghost || s.closed_ghost || marked(in a, st.value, GHOST_LET_OPERATOR);
+        let mut v = visit(in a, in g, inout s, st.value, proof, TyPass::Sink);
+        s.closed_ghost = outer;
+        if s.returned {
+            break;
+        }
+        if binding {
+            typed_contract(in a, in g, inout s, st.ty, v, expr_at(in a, st.value));
+            let required = annotation(in a, st.ty);
+            if conflict(v.bits, required) {
+                fail(inout s, GateReason::ModeMismatch, expr_at(in a, st.value));
+            }
+            if type_at(in a, st.ty).kind == TYPE_NAMED {
+                let declared = typed(in a, in g, st.ty);
+                let f = fn_node(in a, s.owner);
+                if !valid_type(in a, f, st.ty) || !compatible(in a, st.ty, v.ty, f, 0) {
+                    fail(inout s, GateReason::GhostIndex, expr_at(in a, st.value));
+                }
+                v.ty = st.ty;
+                v.name = declared.name;
+                v.bits = v.bits | declared.bits;
+            }
+            if (v.bits & MODE_LIFO_BIT) != 0
+                && (st.mutable
+                    || pat_at(in a, st.pat).kind != PAT_BIND
+                        && pat_at(in a, st.pat).kind != PAT_CONSTRUCTOR)
+            {
+                fail(inout s, GateReason::Lifo, expr_at(in a, st.value));
+            }
+            pattern(in a, in g, inout s, st.pat, v, proof);
+        } else if (v.bits & MODE_LIFO_BIT) != 0 {
+            fail(inout s, GateReason::Lifo, expr_at(in a, st.value));
+        }
+    }
+    let v = if s.returned {
+        plain(0)
+    } else {
+        visit(in a, in g, inout s, e.b, ghost, TyPass::Sink)
+    };
+    if s.stack.len() != 0 && u64_at(in s.stack, wrapping_sub(s.stack.len(), 1)) >= mark {
+        fail(inout s, GateReason::Lifo, e);
+    }
+    leave(inout s, mark, e);
+    s.locals.truncate(mark);
+    v
+}

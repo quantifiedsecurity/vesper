@@ -1,0 +1,135 @@
+use @vesper/ast::{
+    Ast, EX_NAME, EX_FIELD, EX_CALL, expr_at, list_at, list_len, none, ArgNode, ExprNode, FnNode,
+    TypeNode, type_at, GHOST_INDEX_EXPR_NAME, TYPE_NAMED, AdtNode, ParamNode, Lit, LIT_INT,
+    EX_LITERAL
+};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{n32};
+use self::unknown_types::{fn_node, adt_node};
+use @vesper-std/arena::{idx_from_raw};
+use self::pact_ast::{list_new};
+use self::modes_4axis::{symbol, SLICE_NAME, INDEXED_SLICE_ARGS};
+use self::index_binders::{decimal, index_type, generic_name, adt_generics, ordinary};
+
+// An index occupies a generic argument position in source. Keep the
+// corresponding scalar argument in proofs and remove it from executable code.
+
+fn witness(in a: Ast, inout b: Ast, t: u32, start: u32, position: u64) -> u32 {
+    let ty = type_at(in a, t);
+    if ty.a == symbol(in a, GHOST_INDEX_EXPR_NAME) {
+        return type_at(in a, list_at(in a, ty.b, 0)).a;
+    }
+    let mut e = ExprNode {
+        kind: EX_NAME,
+        start: start,
+        end: wrapping_add(start, n32(wrapping_add(position, 1))),
+        a: ty.a,
+        b: none(),
+        c: none(),
+        d: none(),
+        e: none()
+    };
+    if let Option::Some(n) = decimal(in a, ty.a) {
+        e.kind = EX_LITERAL;
+        e.a = b.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: n, hi: 0 }).raw();
+    }
+    b.exprs.alloc(e).raw()
+}
+
+fn project_call(in a: Ast, inout b: Ast, call: ExprNode, runtime: bool) -> ExprNode {
+    let mut e = call;
+    let target = expr_at(in a, e.a);
+    if target.kind != EX_NAME && target.kind != EX_FIELD {
+        return e;
+    }
+    let name = if target.kind == EX_NAME {
+        target.a
+    } else {
+        target.b
+    };
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, n32(i));
+        if f.name != name {
+            continue;
+        }
+        let mut args = ChunkSeq::new[u32]();
+        if !runtime {
+            for j in 0..list_len(in a, e.c) {
+                args.push(list_at(in a, e.c, j));
+            }
+            for j in 0..list_len(in a, e.b) {
+                if index_type(in a, name, generic_name(in a, f.generics, j)) != none() {
+                    let x = witness(in a, inout b, list_at(in a, e.b, j), target.end, j);
+                    let arg = b.args.alloc(ArgNode {
+                        pass: TyPass::In,
+                        explicit: true,
+                        expr: x,
+                        projections: 0
+                    });
+                    args.push(arg.raw());
+                }
+            }
+            e.c = list_new(inout b, in args);
+        }
+        e.b = ordinary(in a, inout b, name, f.generics, e.b);
+        break;
+    }
+    e
+}
+
+pub fn project_indices(in a: Ast, inout b: Ast, runtime: bool) {
+    for i in 0..a.adts.len() {
+        let mut adt = adt_node(in a, i);
+        adt.generics = ordinary(in a, inout b, adt.name, adt.generics, adt.generics);
+        b.adts.set(idx_from_raw[AdtNode](n32(i)), adt);
+    }
+    for i in 0..a.fns.len() {
+        let mut f = fn_node(in b, n32(i));
+        if !runtime {
+            let mut params = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, f.params) {
+                params.push(list_at(in a, f.params, j));
+            }
+            for j in 0..list_len(in a, f.generics) {
+                let name = generic_name(in a, f.generics, j);
+                let ty = index_type(in a, f.name, name);
+                if ty != none() {
+                    let p = b.params.alloc(ParamNode {
+                        name: name,
+                        ty: ty,
+                        pass: TyPass::In,
+                        projections: 0,
+                        projection_passes: 0,
+                        start: f.start,
+                        end: f.end
+                    });
+                    params.push(p.raw());
+                }
+            }
+            f.params = list_new(inout b, in params);
+        }
+        f.generics = ordinary(in a, inout b, f.name, f.generics, f.generics);
+        b.fns.set(idx_from_raw[FnNode](n32(i)), f);
+    }
+    for i in 0..a.types.len() {
+        let mut t = type_at(in b, n32(i));
+        if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
+            continue;
+        }
+        if t.a == symbol(in a, SLICE_NAME) && list_len(in a, t.b) == INDEXED_SLICE_ARGS {
+            let mut ids = ChunkSeq::new[u32]();
+            ids.push(list_at(in a, t.b, 0));
+            t.b = list_new(inout b, in ids);
+        } else {
+            t.b = ordinary(in a, inout b, t.a, adt_generics(in a, t.a), t.b);
+        }
+        b.types.set(idx_from_raw[TypeNode](n32(i)), t);
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in b, n32(i));
+        if e.kind == EX_CALL && list_len(in a, e.b) != 0 {
+            let call = project_call(in a, inout b, e, runtime);
+            b.exprs.set(idx_from_raw[ExprNode](n32(i)), call);
+        }
+    }
+}

@@ -1,0 +1,96 @@
+use @vesper/ast::{Ast, EX_FIELD, expr_at, list_at, list_len, none, ExprNode, FnNode, type_name};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use @vesper/check-data::util::{n32};
+use self::unknown_types::{fn_node};
+use self::modal_projection::{place};
+use self::modal_flow::{visit};
+use self::modes_4axis::{bound};
+use self::modal_state::{Value, Flow, fail, plain, find_local};
+use self::modal_types::{abstract_bits, conflict};
+use self::modal_graph::{facts};
+use self::index_binders::{index_type, generic_name};
+use self::index_terms::{valid_index};
+
+pub fn function_named(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.fns.len() {
+        if fn_node(in a, n32(i)).name == name {
+            return n32(i);
+        }
+    }
+    none()
+}
+
+fn method(in a: Ast, owner: u32, name: u32) -> u32 {
+    for i in 0..a.impls.len() {
+        if let Option::Some(item) = a.impls.at(i) {
+            if type_name(in a, item.ty) != owner {
+                continue;
+            }
+            for j in 0..list_len(in a, item.methods) {
+                let id = list_at(in a, item.methods, j);
+                if fn_node(in a, id).name == name {
+                    return id;
+                }
+            }
+        }
+    }
+    none()
+}
+
+pub fn resolve(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    e: ExprNode,
+    ghost: bool,
+    seal: bool
+) -> (u32, u64, Value) {
+    let target = expr_at(in a, e.a);
+    let mut id = none();
+    let mut receiver: u64 = 0;
+    let mut indirect = plain(0);
+    if target.kind == EX_FIELD {
+        let x = expr_at(in a, target.a);
+        if let Option::Some(value) = place(in a, in g, in s, x) {
+            id = method(in a, value.name, target.b);
+            if id != none() {
+                receiver = 1;
+            }
+        }
+    }
+    if !seal && receiver == 0 {
+        indirect = visit(in a, in g, inout s, e.a, ghost, TyPass::In);
+        id = indirect.callable;
+    }
+
+    (id, receiver, indirect)
+}
+
+pub fn check_arguments(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, f: FnNode) {
+    let caller = fn_node(in a, s.owner);
+    for i in 0..list_len(in a, f.generics) {
+        let param = generic_name(in a, f.generics, i);
+        let index = index_type(in a, f.name, param);
+        let t = list_at(in a, e.b, i);
+        if index != none() {
+            let bound_name = type_name(in a, t);
+            let local = match s.locals.try_get(find_local(in s, bound_name)) {
+                Option::Some(l) => l.ghost && l.value.name == type_name(in a, index),
+                Option::None => false,
+            };
+            if i >= list_len(in a, e.b)
+                || (!local && !valid_index(in a, caller, t, type_name(in a, index)))
+            {
+                fail(inout s, GateReason::GhostIndex, e);
+            }
+        } else if i < list_len(in a, e.b)
+            && conflict(
+                facts(in a, in g, t) | abstract_bits(in a, caller, t),
+                bound(in a, f.name, param)
+            )
+        {
+            fail(inout s, GateReason::ModeMismatch, e);
+        }
+    }
+}

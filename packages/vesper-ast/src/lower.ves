@@ -1359,7 +1359,8 @@ fn fields(inout l: L, cli: bool) -> u32 {
 
 fn ghost_field_ahead(in l: L, offset: u64) -> bool {
     let next = nth(in l, inc(offset));
-    at_text(in l, offset, in "ghost") && (next == k_lower() || is_mode_kind(next))
+    at_zero(in l, offset)
+        || (at_text(in l, offset, in "ghost") && (next == k_lower() || is_mode_kind(next)))
 }
 
 // `Parser::attr_paren_args`: a balanced `(...)` after `@test` or
@@ -1526,11 +1527,13 @@ fn at_quotient(in l: L, start: u64) -> bool {
     at_text(in l, end, in "quotient") && nth(in l, inc(end)) == k_upper()
 }
 
-fn at_ghost_decl(in l: L, offset: u64) -> bool {
+fn at_ghost_decl(in l: L, start: u64) -> bool {
+    let zero = at_zero(in l, start);
+    let offset = if zero { inc(start) } else { start };
     let next = nth(in l, inc(offset));
     let after = nth(in l, wrapping_add(offset, 2));
     let decl = nth(in l, mode_prefix_end(in l, inc(offset)));
-    at_text(in l, offset, in "ghost")
+    (zero || at_text(in l, offset, in "ghost"))
         && (next == k_struct()
             || next == k_enum()
             || ((is_mode_kind(next) || at_word(in l, inc(offset), w_wire()))
@@ -1742,13 +1745,15 @@ fn declaration(inout l: L) -> u32 {
     if node_ahead(in l, NodeKind::QuotientDecl) {
         return quotient_decl(inout l, public);
     }
-    if node_ahead(in l, NodeKind::GhostMeasure) {
+    if node_ahead(in l, NodeKind::GhostMeasure)
+        || (node_ahead(in l, NodeKind::GhostDeclModifier) && nth(in l, 2) == k_fn())
+    {
         let f = function(inout l, false, false);
         return item_node(inout l, 2, f);
     }
     let ghost_span = if node_ahead(in l, NodeKind::GhostDeclModifier) {
         let start = cur_start(in l);
-        bump(inout l);
+        bump_ghost(inout l);
         Option::Some((start, l.last))
     } else {
         Option::None
@@ -2235,6 +2240,10 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     let old_values = vals_mark(in l);
     let start = cur_start(in l);
     let measure = node_ahead(in l, NodeKind::GhostMeasure);
+    let proof = node_ahead(in l, NodeKind::GhostDeclModifier);
+    if proof {
+        bump_ghost(inout l);
+    }
     if measure {
         bump(inout l);
         bump(inout l);
@@ -2281,6 +2290,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     } else {
         unit(inout l)
     };
+    let result = wrap_ghost_type(inout l, result, proof);
     let declared = effects(inout l);
     let effs = region_parameters_into_row(inout l, declared);
     if at_word(in l, 0, w_where()) {
@@ -3921,11 +3931,20 @@ fn parameter_type(inout l: L) -> u32 {
     named(inout l, name, args)
 }
 
+fn at_zero(in l: L, offset: u64) -> bool {
+    nth(in l, offset) == k_at() && at_text(in l, inc(offset), in "0")
+}
+
+fn bump_ghost(inout l: L) {
+    eat(inout l, k_at());
+    bump(inout l);
+}
+
 fn ghost_type_modifier(inout l: L) -> bool {
     if !node_ahead(in l, NodeKind::GhostTypeModifier) {
         return false;
     }
-    bump(inout l);
+    bump_ghost(inout l);
     true
 }
 
@@ -4774,7 +4793,7 @@ pub fn block(inout l: L) -> u32 {
             let let_end = l.last;
             let ghost_binding = node_ahead(in l, NodeKind::GhostLetModifier);
             if ghost_binding {
-                bump(inout l);
+                bump_ghost(inout l);
             }
             let mutable = at_word(in l, 0, w_mut()) && nth(in l, 1) != k_colon();
             if mutable {
@@ -6153,7 +6172,7 @@ fn args(inout l: L) -> u32 {
         let start = cur_start(in l);
         let ghost_argument = node_ahead(in l, NodeKind::GhostArgModifier);
         if ghost_argument {
-            bump(inout l);
+            bump_ghost(inout l);
         }
         let ps = pass(inout l);
         let value = dexpr(inout l);
@@ -6202,7 +6221,7 @@ fn args(inout l: L) -> u32 {
 fn primary(inout l: L) -> u32 {
     let start = cur_start(in l);
     if node_ahead(in l, NodeKind::GhostExpression) {
-        bump(inout l);
+        bump_ghost(inout l);
         let operand = primary(inout l);
         let name = l.ast.names.intern(in GHOST_EXPR_OPERATOR).id();
         return mk(inout l, EX_UNARY, start, l.last, name, operand, none());

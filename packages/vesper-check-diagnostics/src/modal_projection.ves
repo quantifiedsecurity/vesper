@@ -1,0 +1,92 @@
+// A projection uses the field's instantiated type. The source declaration
+// alone may only name a type parameter.
+use @vesper/ast::{
+    Ast, ExprNode, EX_NAME, EX_FIELD, expr_at, list_at, list_len, type_at, type_name, none
+};
+use @vesper/front::parse::{MODE_CONTENDED_BIT};
+use @vesper/check-data::types::{RESULT_OK_CTOR, RESULT_ERROR_CTOR};
+use @vesper/check-collect::{name_text};
+use self::modal_patterns::{field_value};
+use self::modal_types::{mentions};
+use self::modal_state::{Flow, Value, typed, find_local};
+use self::modal_graph::{facts};
+use self::modes_4axis::{base_type, symbol, RESTRICTED, OWNED, EXTERNAL};
+use self::index_binders::{generic_name, adt_generics};
+use self::unknown_types::{adt_node, variant_node};
+
+const OPTION_SOME: Str = "Option::Some";
+const PATH_SEPARATOR: Str = "::";
+
+pub fn constructor(in a: Ast, name: u32) -> u32 {
+    if name == none() {
+        return none();
+    }
+    if name == symbol(in a, OPTION_SOME) {
+        return name;
+    }
+    if name == symbol(in a, RESULT_OK_CTOR) || name == symbol(in a, RESULT_ERROR_CTOR) {
+        return name;
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        for j in 0..list_len(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, j));
+            if variant.name == name {
+                return adt.name;
+            }
+            let mut full = name_text(in a, adt.name);
+            let short = name_text(in a, variant.name);
+            full.push_str(in PATH_SEPARATOR);
+            full.push_str(in short.as_str());
+            if symbol(in a, full.as_str()) == name {
+                return adt.name;
+            }
+        }
+    }
+    none()
+}
+
+pub fn project_field(in a: Ast, in g: ChunkSeq[u64], owner: Value, key: u32) -> Value {
+    let mut field = field_value(in a, in g, owner.name, key);
+    let params = adt_generics(in a, owner.name);
+    let ty = type_at(in a, base_type(in a, owner.ty));
+    for i in 0..list_len(in a, params) {
+        let param = generic_name(in a, params, i);
+        let actual = list_at(in a, ty.b, i);
+        if actual != none() && mentions(in a, field.ty, param) {
+            if type_name(in a, base_type(in a, field.ty)) == param {
+                let required = field.bits & RESTRICTED;
+                field = typed(in a, in g, actual);
+                field.bits = field.bits | required;
+            } else {
+                field.bits = field.bits | (facts(in a, in g, actual) & RESTRICTED);
+            }
+        }
+    }
+    if (field.bits & OWNED) != 0 {
+        field.bits = field.bits | (owner.bits & (MODE_CONTENDED_BIT | EXTERNAL));
+    }
+    field
+}
+
+// Look up a place for method dispatch without evaluating or moving its base.
+pub fn place(in a: Ast, in g: ChunkSeq[u64], in s: Flow, x: ExprNode) -> Option[Value] {
+    if x.kind == EX_NAME {
+        if let Option::Some(local) = s.locals.try_get(find_local(in s, x.a)) {
+            return Option::Some(local.value);
+        }
+    } else if x.kind == EX_FIELD {
+        if let Option::Some(v) = place(in a, in g, in s, expr_at(in a, x.a)) {
+            return Option::Some(project_field(in a, in g, v, x.b));
+        }
+    }
+    Option::None
+}
+
+pub fn element_bits(in a: Ast, in g: ChunkSeq[u64], v: Value) -> u64 {
+    if v.ty == none() {
+        return v.bits & RESTRICTED;
+    }
+    let t = type_at(in a, base_type(in a, v.ty));
+    facts(in a, in g, list_at(in a, t.b, 0)) & RESTRICTED
+}

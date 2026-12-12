@@ -1,0 +1,87 @@
+use @vesper/ast::{Ast, expr_at, none, ExprNode};
+use @vesper/front::parse::{MODE_LIFO_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use @vesper/check-data::util::{n32};
+use self::unknown_types::{fn_node};
+use self::modal_flow::{EX_TRY, EX_LOOP, EX_FOR, EX_BREAK, EX_RETURN, EX_CONTINUE, visit};
+use self::modal_state::{Value, Flow, fail, plain};
+use self::modal_usage::{exhaust};
+use self::modal_signatures::{typed_contract};
+use self::modal_types::{compatible, conflict};
+
+pub fn exit_value(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    e: ExprNode,
+    ghost: bool
+) -> Value {
+    if e.kind == EX_RETURN || e.kind == EX_BREAK || e.kind == EX_CONTINUE {
+        if e.kind != EX_CONTINUE {
+            let v = visit(in a, in g, inout s, e.a, ghost, TyPass::Sink);
+            if e.kind == EX_RETURN {
+                let ret = s.result_type;
+                typed_contract(in a, in g, inout s, ret, v, expr_at(in a, e.a));
+            }
+            if e.kind == EX_RETURN
+                && !compatible(in a, s.result_type, v.ty, fn_node(in a, s.owner), 0)
+            {
+                fail(inout s, GateReason::GhostIndex, e);
+            }
+            if e.kind == EX_BREAK {
+                if (v.bits & MODE_LIFO_BIT) != 0 {
+                    fail(inout s, GateReason::Lifo, e);
+                }
+                s.breaks = s.breaks | v.bits;
+            }
+            if e.kind == EX_RETURN && conflict(v.bits, s.result) {
+                fail(inout s, GateReason::ModeMismatch, e);
+            }
+        }
+        let floor = if e.kind == EX_RETURN {
+            s.capture_from
+        } else {
+            s.loop_floor
+        };
+        exhaust(inout s, floor, e);
+        let expected = if e.kind == EX_RETURN { 0 } else { s.loop_depth };
+        if expected != none() && n32(s.stack.len()) != expected {
+            fail(inout s, GateReason::Lifo, e);
+        }
+        s.returned = true;
+    } else if e.kind == EX_TRY {
+        let v = visit(in a, in g, inout s, e.a, ghost, TyPass::Sink);
+        let from = s.capture_from;
+        exhaust(inout s, from, e);
+        if s.stack.len() != 0 {
+            fail(inout s, GateReason::Lifo, e);
+        }
+        return v;
+    } else if e.kind == EX_LOOP || e.kind == EX_FOR {
+        if e.kind == EX_FOR {
+            visit(in a, in g, inout s, e.b, ghost, TyPass::In);
+        }
+        let mut stack = ChunkSeq::new[u64]();
+        stack.extend(in s.stack.as_slice());
+        let saved = s.loop_depth;
+        let old_floor = s.loop_floor;
+        s.loop_floor = s.locals.len();
+        let old = s.breaks;
+        s.loop_depth = n32(stack.len());
+        s.breaks = 0;
+        let body = if e.kind == EX_FOR { e.c } else { e.a };
+        visit(in a, in g, inout s, body, ghost, TyPass::Sink);
+        if !s.returned && stack.len() != s.stack.len() {
+            fail(inout s, GateReason::Lifo, e);
+        }
+        let bits = s.breaks;
+        s.loop_depth = saved;
+        s.loop_floor = old_floor;
+        s.breaks = old;
+        s.returned = false;
+        s.stack = stack;
+        return plain(bits);
+    }
+    plain(0)
+}

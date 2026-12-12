@@ -67,6 +67,8 @@ use @vesper/check-data::util::{copy_seq, push_decimal, stage2_heap_mark, stage2_
 use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
+use @vesper/check-diagnostics::modes_4axis::{has_modal};
+use @vesper/check-diagnostics::ghost::{project};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred, compact_words,
     checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
@@ -99,8 +101,8 @@ use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_modul
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
     checked_typing_input_words_of, lowering_typing_input_words_of, plain_conformance_input_words_of,
-    plain_lowering_input_words_of, typing_input_words, typing_input_words_of,
-    verification_typing_input_words, without_generated_bodies
+    plain_lowering_input_words_of, typing_input_words_of, verification_typing_input_words,
+    without_generated_bodies
 };
 use @vesper/ir-check::{standalone_ir_check};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -325,6 +327,14 @@ pub fn lean_lower_input_words_lowered_of(in source: Str, in a: Ast) -> ChunkSeq[
 }
 
 fn lean_lower_input_words_kind(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64] {
+    if has_modal(in a) {
+        let proof = project(in a, source.len(), false);
+        return lean_projection(in source, in proof, generators);
+    }
+    lean_projection(in source, in a, generators)
+}
+
+fn lean_projection(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64] {
     let mut code = PRODUCED;
     let mut t = match typed_of_kind(in source, in a, generators, inout code) {
         Option::Some(t) => t,
@@ -543,11 +553,11 @@ fn typed_for_lowering(
     verification_regions: bool,
     inout code: u64
 ) -> Option[Typed] {
-    let typing = if verification {
-        verification_typing_input_words(in source)
-    } else {
-        typing_input_words(in source)
-    };
+    if !verification {
+        let a = lower_source(in source).ast;
+        return typed_lowering_of(in source, in a, inout code);
+    }
+    let typing = verification_typing_input_words(in source);
     if word_at(in typing, 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
@@ -557,7 +567,7 @@ fn typed_for_lowering(
     let w = checked_collected(in source);
     let answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
-    let t = typed_from(
+    typed_from(
         sink w,
         in typing,
         verification,
@@ -565,12 +575,7 @@ fn typed_for_lowering(
         in answers,
         in answer_texts,
         inout code
-    )?;
-    if t.ck.struct_updates.len() == 0 || verification || verification_regions {
-        return Option::Some(t);
-    }
-    let a = lower_source(in source).ast;
-    typed_lowering_of(in source, in a, inout code)
+    )
 }
 
 // The lowered world of `source` (the module `a` the caller parsed) with the
@@ -900,6 +905,15 @@ fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed
             code = DECLINED_WORLD;
             return Option::None;
         },
+    }
+    if has_modal(in a) {
+        match checked_fields_of_deferred(in source, in a) {
+            DeferredFields::CleanModule(m) => return typed_injected(in m, inout code),
+            _ => {
+                code = DECLINED_WORLD;
+                return Option::None;
+            },
+        }
     }
     let t = typed_of(in source, in a, inout code)?;
     if t.ck.struct_updates.len() == 0 {
@@ -2818,6 +2832,15 @@ pub fn optimizer_types_lowered(in source: Str, sink ast: Ast) -> Option[Optimize
 
 fn optimizer_types_kind(in source: Str, sink ast: Ast, generators: bool) -> Option[OptimizerTypes] {
     let mut code = PRODUCED;
+    if has_modal(in ast) {
+        match checked_fields_of_deferred(in source, in ast) {
+            DeferredFields::CleanModule(m) => {
+                let mut t = typed_injected(in m, inout code)?;
+                return optimizer_rows(inout t.ck.ctx, sink m.module, 0, NO_SPAN_LIMIT);
+            },
+            _ => return Option::None,
+        }
+    }
     match elaborate_module(in ast) {
         TensorStage::TensorLowered(lowered) => {
             let mut t = match typed_of(in source, in lowered.ast, inout code) {

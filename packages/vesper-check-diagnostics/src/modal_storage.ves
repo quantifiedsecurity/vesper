@@ -1,0 +1,128 @@
+// Recheck representation restrictions when a field's generic hole is
+// instantiated. A formal that was unordered in isolation may now hold a guard.
+use @vesper/ast::{Ast, ExprNode, TYPE_TUPLE, TYPE_NAMED, expr_at, type_at, list_at, list_len, none};
+use @vesper/check-data::types::{RESULT_NAME};
+use @vesper/check-data::util::{n32};
+use @vesper/front::parse::{MODE_LIFO_BIT};
+use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
+use self::unknown_types::{fn_node, param_node, stmt_node, adt_node, field_node, variant_node};
+use self::modes_4axis::{
+    symbol, bound, SEQUENCE_NAME, STRING_NAME, BOX_NAME, OPTION_NAME, OWNED, EXTERNAL, RESTRICTED
+};
+use self::modal_fields::{field_conflict};
+use self::modal_graph::{facts};
+use self::modal_types::{conflict};
+use self::modal_state::{Value, plain};
+use self::linear::{SEQ_NEW, SEQ_WITH_CAPACITY};
+use self::index_binders::{adt_generics, generic_name, index_type};
+
+// Type nodes do not carry spans. Find the declaration or initializer that
+// owns this occurrence instead of highlighting the entire module.
+fn storage_site(in a: Ast, t: u32) -> (u64, u64) {
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, n32(i));
+        if f.result == t {
+            return (widen_u64(f.start), widen_u64(f.end));
+        }
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            if p.ty == t {
+                return (widen_u64(p.start), widen_u64(p.end));
+            }
+        }
+    }
+    for i in 0..a.stmts.len() {
+        let st = stmt_node(in a, n32(i));
+        if st.ty == t {
+            let x = expr_at(in a, st.value);
+            return (widen_u64(x.start), widen_u64(x.end));
+        }
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        for j in 0..list_len(in a, adt.variants) {
+            let v = variant_node(in a, list_at(in a, adt.variants, j));
+            for k in 0..list_len(in a, v.fields) {
+                if field_node(in a, list_at(in a, v.fields, k)).ty == t {
+                    return (widen_u64(adt.start), widen_u64(adt.end));
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+pub fn check_storage(in a: Ast, in g: ChunkSeq[u64], inout error: Option[GateDiagnostic]) -> bool {
+    for i in 0..a.types.len() {
+        let t = type_at(in a, n32(i));
+        if t.kind != TYPE_TUPLE && t.kind != TYPE_NAMED {
+            continue;
+        }
+        let tuple = t.kind == TYPE_TUPLE;
+        let owner = if tuple { none() } else { t.a };
+        let args = if tuple { t.a } else { t.b };
+        if list_len(in a, args) == 0 {
+            continue;
+        }
+        let generics = adt_generics(in a, owner);
+        let stores = tuple
+            || list_len(in a, generics) != 0
+            || owner == symbol(in a, SEQUENCE_NAME)
+            || owner == symbol(in a, BOX_NAME)
+            || owner == symbol(in a, OPTION_NAME)
+            || owner == symbol(in a, RESULT_NAME);
+        if !stores {
+            continue;
+        }
+        for j in 0..list_len(in a, args) {
+            let p = generic_name(in a, generics, j);
+            if index_type(in a, owner, p) != none() {
+                continue;
+            }
+            let bits = facts(in a, in g, list_at(in a, args, j));
+            let bad = conflict(bits, bound(in a, owner, p));
+            if bad
+                || field_conflict(in a, owner, p, bits)
+                || (bits & MODE_LIFO_BIT) != 0
+                || conflict(bits, bound(in a, owner, owner))
+            {
+                let reason = if bad {
+                    GateReason::ModeMismatch
+                } else {
+                    GateReason::FieldMode
+                };
+                let (start, end) = storage_site(in a, n32(i));
+                reject_gate(inout error, reason, start, end);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const STRING_NEW: Str = "String::new";
+const STRING_CAPACITY: Str = "String::with_capacity";
+pub const BOX_NEW: Str = "Box::new";
+
+// Builtin owned constructors do not have source declarations. Their
+// type arguments still contribute every reachable transfer restriction.
+pub fn allocation(in a: Ast, in g: ChunkSeq[u64], name: u32, e: ExprNode) -> Value {
+    let mut v = plain(EXTERNAL);
+    if name == none() {
+        return v;
+    }
+    if name == symbol(in a, SEQ_NEW) || name == symbol(in a, SEQ_WITH_CAPACITY) {
+        v.name = symbol(in a, SEQUENCE_NAME);
+    } else if name == symbol(in a, STRING_NEW) || name == symbol(in a, STRING_CAPACITY) {
+        v.name = symbol(in a, STRING_NAME);
+    } else if name == symbol(in a, BOX_NEW) {
+        v.name = symbol(in a, BOX_NAME);
+    } else {
+        return v;
+    }
+    v.bits = OWNED;
+    for i in 0..list_len(in a, e.b) {
+        v.bits = v.bits | (facts(in a, in g, list_at(in a, e.b, i)) & (EXTERNAL | RESTRICTED));
+    }
+    v
+}

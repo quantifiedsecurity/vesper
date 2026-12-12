@@ -1,0 +1,120 @@
+use @vesper/ast::{
+    Ast, list_at, list_len, none, FnNode, type_at, GHOST_INDEX_EXPR_NAME, TYPE_NAMED, TYPE_TUPLE,
+    type_name
+};
+use self::gate_diagnostic::{GateReason, GateDiagnostic, reject_gate};
+use self::unknown_types::{param_node, fn_node, field_node, variant_node, adt_node};
+use @vesper/check-data::util::{n32};
+use self::modes_4axis::{symbol, SLICE_NAME, INDEXED_SLICE_ARGS, has_indices, base_type};
+use self::index_binders::{index_type, generic_name, adt_generics};
+use self::index_terms::{LENGTH_TYPE, index_scalar, valid_index};
+
+// Refinement binders range over scalar logical values. Check each use
+// while the declaration's generic list and argument positions are intact.
+
+pub fn valid_type(in a: Ast, f: FnNode, id: u32) -> bool {
+    let t = type_at(in a, base_type(in a, id));
+    if t.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, t.a) {
+            if !valid_type(in a, f, list_at(in a, t.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if t.kind != TYPE_NAMED {
+        return true;
+    }
+    if t.a == symbol(in a, GHOST_INDEX_EXPR_NAME) {
+        return false;
+    }
+    let generics = adt_generics(in a, t.a);
+    let n = list_len(in a, t.b);
+    for i in 0..list_len(in a, generics) {
+        let param = generic_name(in a, generics, i);
+        if index_type(in a, t.a, param) != none() && n != list_len(in a, generics) {
+            return false;
+        }
+    }
+    for i in 0..n {
+        let arg = list_at(in a, t.b, i);
+        let ty = index_type(in a, t.a, generic_name(in a, generics, i));
+        if t.a == symbol(in a, SLICE_NAME) && n == INDEXED_SLICE_ARGS && i == 1 {
+            if !valid_index(in a, f, arg, symbol(in a, LENGTH_TYPE)) {
+                return false;
+            }
+        } else if ty != none() {
+            if !valid_index(in a, f, arg, type_name(in a, ty)) {
+                return false;
+            }
+        } else if !valid_type(in a, f, arg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_binders(in a: Ast, f: FnNode) -> bool {
+    for i in 0..list_len(in a, f.generics) {
+        let name = generic_name(in a, f.generics, i);
+        let t = index_type(in a, f.name, name);
+        if t != none() && !index_scalar(in a, type_name(in a, t)) {
+            return false;
+        }
+        for j in 0..i {
+            if generic_name(in a, f.generics, j) == name {
+                return false;
+            }
+        }
+    }
+    valid_type(in a, f, f.result)
+}
+
+pub fn check_ghost(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
+    if !has_indices(in a) {
+        return false;
+    }
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, n32(i));
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            if index_type(in a, f.name, p.name) != none() || !valid_type(in a, f, p.ty) {
+                reject_gate(
+                    inout result,
+                    GateReason::GhostIndex,
+                    widen_u64(p.start),
+                    widen_u64(p.end)
+                );
+                return true;
+            }
+        }
+        if !valid_binders(in a, f) {
+            reject_gate(inout result, GateReason::GhostIndex, widen_u64(f.start), widen_u64(f.end));
+            return true;
+        }
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        let mut scope = fn_node(in a, none());
+        scope.name = adt.name;
+        scope.generics = adt.generics;
+        let mut ok = valid_binders(in a, scope);
+        for j in 0..list_len(in a, adt.variants) {
+            let v = variant_node(in a, list_at(in a, adt.variants, j));
+            for k in 0..list_len(in a, v.fields) {
+                let field = field_node(in a, list_at(in a, v.fields, k));
+                ok = ok && valid_type(in a, scope, field.ty);
+            }
+        }
+        if !ok {
+            reject_gate(
+                inout result,
+                GateReason::GhostIndex,
+                widen_u64(adt.start),
+                widen_u64(adt.end)
+            );
+            return true;
+        }
+    }
+    false
+}

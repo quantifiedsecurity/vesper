@@ -129,10 +129,26 @@ pub(crate) fn check_source_module(
     module: &Module,
     retained: Option<&mut Option<crate::ir::Program>>,
 ) -> Checked {
+    match check::modes_4axis::elaborate(module, |proof| check_projected(proof, None)) {
+        Ok(Some(projection)) => {
+            let mut checked = check_projected(&projection.runtime, retained);
+            checked.world.proof_world = projection.proof;
+            checked
+        }
+        Ok(None) => check_projected(module, retained),
+        Err(diagnostics) => Checked {
+            world: World::default(),
+            diagnostics,
+            expression_types: TypeMap::new(),
+        },
+    }
+}
+
+fn check_projected(module: &Module, retained: Option<&mut Option<crate::ir::Program>>) -> Checked {
     // Call-site region arguments become region-specialized clones first.
     match crate::regions::generics::specialize(module) {
         Ok(Some(specialized)) => {
-            let mut checked = check_source_module(&specialized.module, retained);
+            let mut checked = check_projected(&specialized.module, retained);
             specialized.relocate(&mut checked.diagnostics);
             return checked;
         }
@@ -180,8 +196,29 @@ pub fn check_package_with(
     identity: &PackageIdentity,
     options: &FrontendOptions,
 ) -> FrontendChecked {
-    let prepared = crate::stream_effects::with_prelude(module);
-    check_prepared_package(&prepared, identity, options)
+    let check = |module: &Module| {
+        let prepared = crate::stream_effects::with_prelude(module);
+        check_prepared_package(&prepared, identity, options)
+    };
+    match check::modes_4axis::elaborate(module, |proof| check(proof).checked) {
+        Ok(Some(projection)) => {
+            let mut result = check(&projection.runtime);
+            result.checked.world.proof_world = projection.proof;
+            result
+        }
+        Ok(None) => check(module),
+        Err(diagnostics) => FrontendChecked {
+            checked: Checked {
+                world: World::default(),
+                diagnostics,
+                expression_types: TypeMap::new(),
+            },
+            bindings: BindingsDto::empty(identity.clone()),
+            session: None,
+            revision: None,
+            evidence: vec![],
+        },
+    }
 }
 
 fn check_prepared_package(

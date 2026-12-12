@@ -1,74 +1,140 @@
 use @vesper/ast::{
-    Ast, GHOST_ARG_OPERATOR, GHOST_DECL_NAME, GHOST_EXPR_OPERATOR, GHOST_INDEX_BOUND_NAME,
-    GHOST_INDEX_EXPR_NAME, GHOST_LET_OPERATOR, GHOST_MEASURE_TYPE_NAME, GHOST_TYPE_NAME, EX_UNARY,
-    expr_at, none, type_name
+    Ast, EX_BLOCK, EX_CALL, EX_UNARY, EX_BINARY, MODE_SPEC_TYPE_NAME, GHOST_EXPR_OPERATOR, expr_at,
+    list_at, list_len, none, ArgNode, ExprNode, TypeNode, GHOST_ARG_OPERATOR, GHOST_DECL_NAME,
+    GHOST_INDEX_BOUND_NAME, GHOST_LET_OPERATOR, ast_clone_in_heap, TYPE_FUNCTION
 };
-use @vesper/check-data::util::{n32};
-use self::gate_diagnostic::{
-    GateDiagnostic, GateReason, reject_gate, reject_bound_marker, reject_named_type
-};
+use self::unknown_types::{param_node, stmt_node};
+use @vesper/check-data::util::{n32, u32_at};
+use @vesper/ast::merge::{reachable_module};
+use @vesper-std/arena::{idx_from_raw};
+use self::pact_ast::{list_new};
+use self::modal_flow::{EX_CLOSURE};
+use self::modes_4axis::{ERASED, symbol, has_indices, needs_capsule, annotation};
+use self::ghost_indices::{project_indices};
+use self::capsule::{capsule_prelude, representation, transfer};
+use self::ghost_items::{kept_fields, erase_items};
 
-pub fn check_ghost(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
-    if reject_bound_marker(in a, inout result, in GHOST_DECL_NAME, GateReason::GhostUnavailable)
-        || reject_bound_marker(
-            in a,
-            inout result,
-            in GHOST_INDEX_BOUND_NAME,
-            GateReason::GhostUnavailable
-        )
-        || reject_named_type(in a, inout result, in GHOST_TYPE_NAME, GateReason::GhostUnavailable)
-        || reject_named_type(
-            in a,
-            inout result,
-            in GHOST_INDEX_EXPR_NAME,
-            GateReason::GhostUnavailable
-        )
-    {
-        return true;
+// Build two projections of the same syntax tree. The proof projection
+// retains all obligations for ordinary type, effect and ownership checking.
+// Only the runtime projection may supply the executable lowering.
+
+pub const EX_STRUCT: u8 = 4;
+pub const PAIR_WORDS: u64 = 2;
+pub fn marked(in a: Ast, e: u32, in op: Str) -> bool {
+    let ex = expr_at(in a, e);
+    ex.kind == EX_UNARY && ex.a == symbol(in a, op)
+}
+
+pub fn erased(in a: Ast, ty: u32) -> bool {
+    (annotation(in a, ty) & ERASED) != 0
+}
+
+pub fn argument(in a: Ast, id: u32) -> ArgNode {
+    a.args.get_or(
+        idx_from_raw[ArgNode](id),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+    )
+}
+
+fn stripped(in a: Ast, id: u32, runtime: bool) -> ExprNode {
+    let x = expr_at(in a, id);
+    if runtime {
+        let inner = transfer(in a, x);
+        if inner != none() {
+            return stripped(in a, inner, runtime);
+        }
     }
-    if let Option::Some(marker) = a.names.lookup(in GHOST_MEASURE_TYPE_NAME) {
-        for i in 0..a.fns.len() {
-            if let Option::Some(fun) = a.fns.at(i) {
-                if type_name(in a, fun.result) == marker.id() {
-                    reject_gate(
-                        inout result,
-                        GateReason::GhostUnavailable,
-                        widen_u64(fun.start),
-                        widen_u64(fun.end)
-                    );
-                    return true;
+    if marked(in a, id, GHOST_LET_OPERATOR)
+        || marked(in a, id, GHOST_ARG_OPERATOR)
+        || marked(in a, id, GHOST_EXPR_OPERATOR)
+        || (x.kind == EX_BINARY && x.a == symbol(in a, MODE_SPEC_TYPE_NAME))
+    {
+        return stripped(in a, x.b, runtime);
+    }
+    x
+}
+
+pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
+    let mut scratch = String::new();
+    let mut b = ast_clone_in_heap(in a, inout scratch);
+    b.m_bounds.clear();
+    for i in 0..a.m_bounds.len() {
+        let id = u32_at(in a.m_bounds, i);
+        if let Option::Some(row) = a.bounds.at(widen_u64(id)) {
+            if let Option::Some(r) = a.trait_refs.at(widen_u64(row.trait_ref)) {
+                if r.name != symbol(in a, MODE_SPEC_TYPE_NAME)
+                    && r.name != symbol(in a, GHOST_DECL_NAME)
+                    && r.name != symbol(in a, GHOST_INDEX_BOUND_NAME)
+                {
+                    b.m_bounds.push(id);
                 }
             }
         }
     }
-    let name = match a.names.lookup(in GHOST_EXPR_OPERATOR) {
-        Option::Some(symbol) => symbol.id(),
-        Option::None => none(),
-    };
-    let binding = match a.names.lookup(in GHOST_LET_OPERATOR) {
-        Option::Some(symbol) => symbol.id(),
-        Option::None => none(),
-    };
-    let argument = match a.names.lookup(in GHOST_ARG_OPERATOR) {
-        Option::Some(symbol) => symbol.id(),
-        Option::None => none(),
-    };
-    if name == none() && binding == none() && argument == none() {
-        return false;
+    for i in 0..a.types.len() {
+        let id = n32(i);
+        let mut t = representation(in a, id, runtime);
+        if runtime && t.kind == TYPE_FUNCTION {
+            let mut ids = ChunkSeq::new[u32]();
+            for j in 0..(list_len(in a, t.a) / PAIR_WORDS) {
+                let pos = wrapping_mul(j, PAIR_WORDS);
+                let ty = list_at(in a, t.a, wrapping_add(pos, 1));
+                if !erased(in a, ty) {
+                    ids.push(list_at(in a, t.a, pos));
+                    ids.push(ty);
+                }
+            }
+            t.a = list_new(inout b, in ids);
+        }
+        b.types.set(idx_from_raw[TypeNode](id), t);
+    }
+    if runtime {
+        erase_items(in a, inout b);
     }
     for i in 0..a.exprs.len() {
-        let expression = expr_at(in a, n32(i));
-        if expression.kind == EX_UNARY
-            && (expression.a == name || expression.a == binding || expression.a == argument)
-        {
-            reject_gate(
-                inout result,
-                GateReason::GhostUnavailable,
-                widen_u64(expression.start),
-                widen_u64(expression.end)
-            );
-            return true;
+        let mut e = stripped(in a, n32(i), runtime);
+        if runtime && e.kind == EX_BLOCK {
+            let mut ids = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, e.a) {
+                let id = list_at(in a, e.a, j);
+                let v = stmt_node(in a, id).value;
+                if !marked(in a, v, GHOST_LET_OPERATOR) && !marked(in a, v, GHOST_EXPR_OPERATOR) {
+                    ids.push(id);
+                }
+            }
+            e.a = list_new(inout b, in ids);
+        } else if runtime && e.kind == EX_CALL {
+            let mut ids = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, e.c) {
+                let id = list_at(in a, e.c, j);
+                if !marked(in a, argument(in a, id).expr, GHOST_ARG_OPERATOR) {
+                    ids.push(id);
+                }
+            }
+            e.c = list_new(inout b, in ids);
+        } else if runtime && e.kind == EX_CLOSURE {
+            let mut ids = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, e.a) {
+                let id = list_at(in a, e.a, j);
+                if !erased(in a, param_node(in a, id).ty) {
+                    ids.push(id);
+                }
+            }
+            e.a = list_new(inout b, in ids);
+        } else if runtime && e.kind == EX_STRUCT {
+            e.b = kept_fields(in a, inout b, e.a, e.b);
         }
+        b.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
     }
-    false
+    let indexed = has_indices(in a);
+    if indexed {
+        project_indices(in a, inout b, runtime);
+    }
+    if runtime || indexed {
+        b = reachable_module(in b);
+    }
+    if !runtime && needs_capsule(in a) {
+        capsule_prelude(inout b, end);
+    }
+    b
 }

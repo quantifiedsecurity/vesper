@@ -89,8 +89,10 @@ use self::gate_diagnostic::{
     REFINEMENT_CODE
 };
 use self::source_contracts::{Decision, verify_contracts};
-use self::ghost::{check_ghost};
-use self::modes_4axis::{check_modes_4axis};
+use self::ghost::{project};
+use self::index_check::{check_ghost};
+use self::modes_4axis::{has_modal, has_ghost, needs_capsule};
+use self::modal_check::{check_modal};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
 use self::resource_grades::{check_resource_grades};
@@ -189,6 +191,8 @@ const ROW_DIAGNOSTIC: u8 = 68;
 const ROW_RELATED: u8 = 76;
 const ROW_HELP: u8 = 78;
 const ROW_SKIPPED: u8 = 83;
+const ROW_PARTIAL: u8 = 80;
+const ROW_OVERFLOW: u8 = 79;
 // `F start end`: a checked function's rows follow.
 const ROW_FUNCTION: u8 = 70;
 // `A start end site`: an annotation is checked here (`AnnotMark`); `site` is
@@ -455,6 +459,8 @@ copy struct AnnotMark {
 }
 
 struct Diags {
+    // Operations checked for totality before erasing a ghost context.
+    proof_ops: ChunkSeq[ExprNode],
     text: ChunkSeq[u8],
     rows: ChunkSeq[Diag],
     rels: ChunkSeq[Rel],
@@ -487,6 +493,7 @@ struct Diags {
 
 fn diags_new() -> Diags {
     Diags {
+        proof_ops: ChunkSeq::new[ExprNode](),
         text: ChunkSeq::new[u8](),
         rows: ChunkSeq::new[Diag](),
         rels: ChunkSeq::new[Rel](),
@@ -947,6 +954,24 @@ fn typing_rows(in text: Slice[u8], source_len: u64, inout d: Diags) -> bool {
         }
         if tag == ROW_SKIPPED {
             skipped = true;
+        } else if d.proof_ops.len() != 0 && (tag == ROW_PARTIAL || tag == ROW_OVERFLOW) {
+            let (start, past_start) = number_at(in text, body);
+            let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            for i in 0..d.proof_ops.len() {
+                if let Option::Some(op) = d.proof_ops.try_get(i) {
+                    if start == widen_u64(op.start) && end == widen_u64(op.end) {
+                        let row = new_diag(
+                            inout d,
+                            in gate_code(GateReason::GhostEffect).as_bytes(),
+                            in gate_message(GateReason::GhostEffect).as_bytes(),
+                            start,
+                            end
+                        );
+                        d.rows.push(row);
+                        break;
+                    }
+                }
+            }
         } else if tag == ROW_FUNCTION {
             if open {
                 d.rows.push(pending);
@@ -3780,7 +3805,7 @@ fn checked_core(
     }
     if check_out_dest(in a, inout gate)
         || check_ghost(in a, inout gate)
-        || check_modes_4axis(in a, inout gate)
+        || (has_modal(in a) && check_modal(in a, inout gate, inout d.proof_ops))
         || check_refinements(in a, inout gate)
         || check_clock_quotient(in a, inout gate)
         || check_resource_grades(in a, inout gate)
@@ -3858,6 +3883,44 @@ fn checked_core(
         }
         return ChunkSeq::new[u8]();
     }
+    if has_modal(in a) {
+        if has_ghost(in a) || needs_capsule(in a) {
+            let proof = project(in a, source.len(), false);
+            let reason = checked_projection(
+                in source,
+                in proof,
+                standalone,
+                builtin_from,
+                scan_len,
+                inout d
+            );
+            if !is_clean_decline(in reason.as_slice()) {
+                return reason;
+            }
+            d.clean.pop();
+            d.proof_ops.clear();
+        }
+        let runtime = project(in a, source.len(), true);
+        return checked_projection(
+            in source,
+            in runtime,
+            standalone,
+            builtin_from,
+            scan_len,
+            inout d
+        );
+    }
+    checked_projection(in source, in a, standalone, builtin_from, scan_len, inout d)
+}
+
+fn checked_projection(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     if standalone && builtin_from == NO_BUILTINS {
         // Function objects first (`check_prepared_package`): hidden traits,
         // closure structs and conformances, whose diagnostics are reported

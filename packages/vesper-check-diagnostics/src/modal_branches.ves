@@ -1,0 +1,98 @@
+use @vesper/ast::{Ast, expr_at, list_at, list_len, none, ExprNode};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use @vesper/check-data::util::{n32, u64_at};
+use self::unknown_types::{fn_node};
+use self::modal_flow::{EX_MATCH, EX_HANDLE, visit};
+use self::ghost::{PAIR_WORDS};
+use self::modal_patterns::{pattern};
+use self::modal_state::{Value, Flow, fail, plain};
+use self::modal_usage::{Obligation, snapshot, join_usage, leave};
+use self::modal_signatures::{contract};
+use self::modal_types::{compatible};
+
+pub fn branches(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: bool) -> Value {
+    let matching = e.kind == EX_MATCH;
+    let pass = if matching { TyPass::Sink } else { TyPass::In };
+    let handler = e.kind == EX_HANDLE;
+    let value = if handler {
+        visit(in a, in g, inout s, e.c, ghost, TyPass::Sink);
+        visit(in a, in g, inout s, e.d, ghost, TyPass::Sink)
+    } else {
+        visit(in a, in g, inout s, e.a, ghost, pass)
+    };
+    let mark = s.locals.len();
+    let mut stack = ChunkSeq::new[u64]();
+    stack.extend(in s.stack.as_slice());
+    let count = if handler {
+        list_len(in a, e.e)
+    } else if matching {
+        list_len(in a, e.b) / PAIR_WORDS
+    } else {
+        PAIR_WORDS
+    };
+    let before = snapshot(in s);
+    let mut joined = ChunkSeq::new[Obligation]();
+    let mut depth = none();
+    let mut result = plain(0);
+    let mut first = none();
+    for i in 0..count {
+        s.stack.clear();
+        s.stack.extend(in stack.as_slice());
+        s.usage.clear();
+        s.usage.extend(in before.as_slice());
+        s.returned = false;
+        let body = if handler {
+            match a.clauses.at(widen_u64(list_at(in a, e.e, i))) {
+                Option::Some(clause) => clause.body,
+                Option::None => none(),
+            }
+        } else if matching {
+            let pos = wrapping_mul(i, PAIR_WORDS);
+            pattern(in a, in g, inout s, list_at(in a, e.b, pos), value, ghost);
+            list_at(in a, e.b, wrapping_add(pos, 1))
+        } else if i == 0 {
+            e.b
+        } else {
+            e.c
+        };
+        let v = visit(in a, in g, inout s, body, ghost, TyPass::Sink);
+        leave(inout s, mark, e);
+        if !s.returned {
+            join_usage(inout s, inout joined, e);
+            if (depth != none() && depth != n32(s.stack.len()))
+                || (s.stack.len() != 0
+                    && u64_at(in s.stack, wrapping_sub(s.stack.len(), 1)) >= mark)
+            {
+                fail(inout s, GateReason::Lifo, e);
+            }
+            if depth != none()
+                && (!compatible(in a, result.ty, v.ty, fn_node(in a, s.owner), 0)
+                    || !compatible(in a, v.ty, result.ty, fn_node(in a, s.owner), 0))
+            {
+                fail(inout s, GateReason::GhostIndex, e);
+            }
+            if depth == none() {
+                result = v;
+                first = body;
+            } else {
+                contract(in a, in g, inout s, v, result, expr_at(in a, first));
+                contract(in a, in g, inout s, result, v, expr_at(in a, body));
+            }
+            depth = n32(s.stack.len());
+            result.bits = result.bits | v.bits;
+            result.name = v.name;
+            result.payload = v.payload;
+            result.payload_bits = result.payload_bits | v.payload_bits;
+        }
+        s.locals.truncate(mark);
+    }
+    s.returned = depth == none();
+    if !s.returned {
+        s.usage = joined;
+        s.stack.clear();
+        s.stack.extend(in stack.as_slice());
+        s.stack.truncate(widen_u64(depth));
+    }
+    result
+}

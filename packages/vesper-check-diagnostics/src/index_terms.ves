@@ -1,0 +1,114 @@
+use @vesper/ast::{
+    Ast, EX_NAME, EX_CALL, EX_BINARY, expr_at, lit_at, list_at, list_len, none, FnNode, type_at,
+    GHOST_MEASURE_TYPE_NAME, GHOST_INDEX_EXPR_NAME, TYPE_NAMED, type_name, LIT_INT, EX_LITERAL,
+    LIT_BOOL
+};
+use @vesper/check-data::types::{TyPass};
+use self::unknown_types::{param_node, fn_node};
+use @vesper/check-data::util::{n32};
+use @vesper/check-collect::{name_text, is_scalar_text};
+use self::ghost::{argument};
+use self::modes_4axis::{symbol, base_type};
+use self::index_binders::{decimal, index_type};
+
+use @vesper/check-data::world::{known_new};
+use @vesper/check-data::names::{names_new};
+use @vesper/check-core-typing::ints::{fits, small_lit};
+
+fn fits_index(in a: Ast, name: u32, n: u64) -> bool {
+    let mut names = names_new();
+    let known = known_new(inout names);
+    let text = name_text(in a, name);
+    let kind = names.intern(in text.as_bytes());
+    fits(known, kind, small_lit(false, n))
+}
+
+pub const LENGTH_TYPE: Str = "usize";
+const BOOL_TYPE: Str = "bool";
+const SIGNED: u8 = 105;
+const UNSIGNED: u8 = 117;
+const PLUS: Str = "+";
+const MINUS: Str = "-";
+const TIMES: Str = "*";
+const BIT_AND: Str = "&";
+const BIT_OR: Str = "|";
+const BIT_XOR: Str = "^";
+
+pub fn index_scalar(in a: Ast, name: u32) -> bool {
+    let text = name_text(in a, name);
+    let first = text.as_bytes().try_get(0).unwrap_or(0);
+    is_scalar_text(in text.as_str())
+        && (first == SIGNED || first == UNSIGNED || name == symbol(in a, BOOL_TYPE))
+}
+
+fn value_name(in a: Ast, f: FnNode, n: u32) -> u32 {
+    let ty = index_type(in a, f.name, n);
+    if ty != none() {
+        return type_name(in a, ty);
+    }
+    for i in 0..list_len(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        if p.name == n && p.pass != TyPass::Inout {
+            return type_name(in a, base_type(in a, p.ty));
+        }
+    }
+    none()
+}
+
+fn expression(in a: Ast, f: FnNode, id: u32, want: u32) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind == EX_NAME {
+        return value_name(in a, f, e.a) == want;
+    }
+    if e.kind == EX_LITERAL {
+        let kind = lit_at(in a, e.a).kind;
+        return if want == symbol(in a, BOOL_TYPE) {
+            kind == LIT_BOOL
+        } else {
+            kind == LIT_INT && fits_index(in a, want, lit_at(in a, e.a).bits)
+        };
+    }
+    if e.kind == EX_BINARY {
+        let op = e.a;
+        let arithmetic = op == symbol(in a, PLUS)
+            || op == symbol(in a, MINUS)
+            || op == symbol(in a, TIMES)
+            || op == symbol(in a, BIT_AND)
+            || op == symbol(in a, BIT_OR)
+            || op == symbol(in a, BIT_XOR);
+        return arithmetic
+            && want != symbol(in a, BOOL_TYPE)
+            && expression(in a, f, e.b, want)
+            && expression(in a, f, e.c, want);
+    }
+    if e.kind == EX_CALL && list_len(in a, e.c) == 1 {
+        let target = expr_at(in a, e.a);
+        for i in 0..a.fns.len() {
+            let m = fn_node(in a, n32(i));
+            if target.kind == EX_NAME
+                && target.a == m.name
+                && type_name(in a, m.result) == symbol(in a, GHOST_MEASURE_TYPE_NAME)
+            {
+                let arg = argument(in a, list_at(in a, e.c, 0));
+                let p = param_node(in a, list_at(in a, m.params, 0));
+                return type_name(in a, base_type(in a, m.result)) == want
+                    && expression(in a, f, arg.expr, type_name(in a, base_type(in a, p.ty)));
+            }
+        }
+    }
+    false
+}
+
+pub fn valid_index(in a: Ast, f: FnNode, id: u32, want: u32) -> bool {
+    let t = type_at(in a, id);
+    if t.kind != TYPE_NAMED || want == none() {
+        return false;
+    }
+    if t.a == symbol(in a, GHOST_INDEX_EXPR_NAME) {
+        return expression(in a, f, type_at(in a, list_at(in a, t.b, 0)).a, want);
+    }
+    if let Option::Some(n) = decimal(in a, t.a) {
+        return fits_index(in a, want, n);
+    }
+    value_name(in a, f, t.a) == want
+}

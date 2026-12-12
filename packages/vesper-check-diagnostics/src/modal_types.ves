@@ -1,0 +1,116 @@
+use @vesper/ast::{Ast, list_at, list_len, none, FnNode, type_at, TYPE_NAMED, TYPE_TUPLE};
+use @vesper/front::parse::{
+    MODE_LIFO_BIT, MODE_CONTENDED_BIT, MODE_PORTABLE_BIT, MODE_PINNED_BIT, MODE_UNCONTENDED_BIT,
+    MODE_UNORDERED_BIT
+};
+use self::modes_4axis::{
+    CAPSULE, RESTRICTED, USAGE, symbol, SLICE_NAME, bound, base_type, annotation
+};
+use self::index_equal::{index_equal};
+use self::modal_graph::{facts};
+use self::unknown_types::{TYPE_INFER};
+use self::index_binders::{index_type, generic_name, adt_generics};
+
+// Preserve source contracts until checking is over. The ordinary type
+// checker sees the same signatures with the modal wrappers projected out.
+
+pub fn defaults(bits: u64) -> u64 {
+    let mut need: u64 = 0;
+    if (bits & MODE_PINNED_BIT) == 0 {
+        need = need | MODE_PORTABLE_BIT;
+    }
+    if (bits & MODE_CONTENDED_BIT) == 0 {
+        need = need | MODE_UNCONTENDED_BIT;
+    }
+    if (bits & MODE_LIFO_BIT) == 0 {
+        need = need | MODE_UNORDERED_BIT;
+    }
+    need
+}
+
+pub fn mentions(in a: Ast, ty: u32, name: u32) -> bool {
+    let t = type_at(in a, base_type(in a, ty));
+    if t.kind == TYPE_NAMED {
+        if t.a == name {
+            return true;
+        }
+        if t.a == symbol(in a, CAPSULE) {
+            return false;
+        }
+    } else if t.kind != TYPE_TUPLE {
+        return false;
+    }
+    let list = if t.kind == TYPE_TUPLE { t.a } else { t.b };
+    for i in 0..list_len(in a, list) {
+        if mentions(in a, list_at(in a, list, i), name) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn abstract_bits(in a: Ast, f: FnNode, ty: u32) -> u64 {
+    let mut bits: u64 = 0;
+    for i in 0..list_len(in a, f.generics) {
+        let name = generic_name(in a, f.generics, i);
+        if mentions(in a, ty, name) {
+            let mask = bound(in a, f.name, name);
+            bits = bits | (mask & RESTRICTED);
+            if (mask & MODE_PORTABLE_BIT) == 0 {
+                bits = bits | MODE_PINNED_BIT;
+            }
+            if (mask & MODE_UNCONTENDED_BIT) == 0 {
+                bits = bits | MODE_CONTENDED_BIT;
+            }
+        }
+    }
+    bits
+}
+
+pub fn requirements(in a: Ast, in g: ChunkSeq[u64], f: FnNode, ty: u32) -> u64 {
+    let mut need = annotation(in a, ty);
+    let mut generic = false;
+    for i in 0..list_len(in a, f.generics) {
+        let name = generic_name(in a, f.generics, i);
+        if mentions(in a, ty, name) {
+            need = need | bound(in a, f.name, name);
+            generic = true;
+        }
+    }
+    if !generic && ty != none() && type_at(in a, ty).kind != TYPE_INFER {
+        need = need | defaults(facts(in a, in g, ty));
+    }
+    need
+}
+
+pub fn compatible(in a: Ast, want: u32, actual: u32, f: FnNode, args: u32) -> bool {
+    let l = type_at(in a, base_type(in a, want));
+    let r = type_at(in a, base_type(in a, actual));
+    if l.kind != TYPE_NAMED || r.kind != TYPE_NAMED || l.a != r.a {
+        return true;
+    }
+    let params = adt_generics(in a, l.a);
+    for i in 0..list_len(in a, l.b) {
+        let x = list_at(in a, l.b, i);
+        let y = list_at(in a, r.b, i);
+        if index_type(in a, l.a, generic_name(in a, params, i)) != none()
+            || (l.a == symbol(in a, SLICE_NAME) && i == 1)
+        {
+            if !index_equal(in a, x, y, f, args) {
+                return false;
+            }
+        } else if !compatible(in a, x, y, f, args) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn conflict(actual: u64, required: u64) -> bool {
+    let both = actual | required;
+    let usage = required & USAGE;
+    (usage != 0 && (usage & wrapping_sub(usage, 1)) != 0)
+        || ((required & MODE_PORTABLE_BIT) != 0 && (both & MODE_PINNED_BIT) != 0)
+        || ((required & MODE_UNCONTENDED_BIT) != 0 && (both & MODE_CONTENDED_BIT) != 0)
+        || ((required & MODE_UNORDERED_BIT) != 0 && (both & MODE_LIFO_BIT) != 0)
+}

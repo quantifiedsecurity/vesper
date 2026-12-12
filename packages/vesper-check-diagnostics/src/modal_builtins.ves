@@ -1,0 +1,123 @@
+// The builtin operations do not have source-level parameter annotations.
+// A write must respect the mode of the actual destination, including both
+// directions of swap and the element of a mutable sequence.
+use @vesper/ast::{Ast, ExprNode, EX_FIELD, expr_at, list_at, list_len, none};
+use @vesper/front::parse::{MODE_CONTENDED_BIT, MODE_LIFO_BIT};
+use self::gate_diagnostic::{GateReason};
+use self::modes_4axis::{symbol, RESTRICTED, EXTERNAL};
+use self::modal_projection::{place, element_bits, constructor};
+use self::modal_state::{Flow, Value, fail, plain};
+use self::modal_types::{defaults, conflict};
+use self::linear::{PLACE_SWAP, PLACE_REPLACE, REGION_SET, SEQ_PUSH, SEQ_POP};
+use self::ghost::{argument};
+use self::modal_storage::{BOX_NEW};
+
+const TRY_GET: Str = "try_get";
+const GET: Str = "get";
+const LAST: Str = "last";
+const SLICE: Str = "as_slice";
+const TRY_SET: Str = "try_set";
+const RESIZE: Str = "resize";
+const FILL: Str = "fill";
+const EXTEND: Str = "extend";
+const CLEAR: Str = "clear";
+const TRUNCATE: Str = "truncate";
+const RESERVE: Str = "reserve";
+const SLICE_MUT: Str = "as_slice_mut";
+const GET_MUT: Str = "try_get_mut";
+const PUSH_STR: Str = "push_str";
+const PUSH_CHAR: Str = "push_char";
+const BOX_NEW_CALLER: Str = "Box::new_in_caller";
+
+pub fn destination(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    target: ExprNode,
+    inout result: Value
+) -> Option[u64] {
+    if target.kind != EX_FIELD {
+        return Option::None;
+    }
+    let x = expr_at(in a, target.a);
+    let m = target.b;
+    let stores = m == symbol(in a, SEQ_PUSH)
+        || m == symbol(in a, REGION_SET)
+        || m == symbol(in a, TRY_SET)
+        || m == symbol(in a, RESIZE)
+        || m == symbol(in a, FILL)
+        || m == symbol(in a, EXTEND);
+    let changes = stores
+        || m == symbol(in a, SEQ_POP)
+        || m == symbol(in a, CLEAR)
+        || m == symbol(in a, TRUNCATE)
+        || m == symbol(in a, RESERVE)
+        || m == symbol(in a, SLICE_MUT)
+        || m == symbol(in a, GET_MUT)
+        || m == symbol(in a, PUSH_STR)
+        || m == symbol(in a, PUSH_CHAR);
+    if let Option::Some(v) = place(in a, in g, in s, x) {
+        if changes && (v.bits & MODE_CONTENDED_BIT) != 0 {
+            fail(inout s, GateReason::ModeMismatch, x);
+        }
+        if m == symbol(in a, TRY_GET)
+            || m == symbol(in a, GET)
+            || m == symbol(in a, LAST)
+            || m == symbol(in a, SEQ_POP)
+            || m == symbol(in a, SLICE)
+            || m == symbol(in a, SLICE_MUT)
+        {
+            result.bits = result.bits | element_bits(in a, in g, v);
+        }
+        if stores {
+            return Option::Some(defaults(element_bits(in a, in g, v)));
+        }
+    }
+    Option::None
+}
+
+pub fn operand(
+    in a: Ast,
+    inout s: Flow,
+    e: ExprNode,
+    name: u32,
+    i: u64,
+    element: Option[u64],
+    v: Value,
+    inout result: Value
+) {
+    let x = expr_at(in a, argument(in a, list_at(in a, e.c, i)).expr);
+    if let Option::Some(bits) = element {
+        if wrapping_add(i, 1) == list_len(in a, e.c) && conflict(v.bits, bits) {
+            fail(inout s, GateReason::FieldMode, x);
+        }
+    }
+    if name == none() {
+        return;
+    }
+    if name == symbol(in a, PLACE_SWAP) || name == symbol(in a, PLACE_REPLACE) {
+        if i == 0 {
+            result = v;
+            return;
+        }
+        let swap_op = name == symbol(in a, PLACE_SWAP);
+        if conflict(v.bits, defaults(result.bits))
+            || (swap_op && conflict(result.bits, defaults(v.bits)))
+        {
+            fail(inout s, GateReason::ModeMismatch, x);
+        }
+        if swap_op {
+            result = plain(0);
+        }
+    }
+    let owner = constructor(in a, name);
+    if owner != none() || name == symbol(in a, BOX_NEW) || name == symbol(in a, BOX_NEW_CALLER) {
+        if owner != none() {
+            result.name = owner;
+        }
+        if (v.bits & MODE_LIFO_BIT) != 0 {
+            fail(inout s, GateReason::FieldMode, x);
+        }
+        result.bits = result.bits | (v.bits & (RESTRICTED | EXTERNAL));
+    }
+}

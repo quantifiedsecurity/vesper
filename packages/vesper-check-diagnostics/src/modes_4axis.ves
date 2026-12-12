@@ -1,40 +1,162 @@
-use @vesper/ast::{Ast, EX_BINARY, MODE_SPEC_TYPE_NAME, expr_at};
-use @vesper/check-data::util::{n32};
-use self::gate_diagnostic::{
-    GateDiagnostic, GateReason, reject_gate, reject_bound_marker, reject_named_type
+use @vesper/ast::{
+    Ast, EX_NAME, EX_UNARY, EX_BINARY, MODE_SPEC_TYPE_NAME, GHOST_EXPR_OPERATOR, lit_at, list_at,
+    list_len, none, GHOST_ARG_OPERATOR, GHOST_DECL_NAME, GHOST_INDEX_BOUND_NAME, GHOST_LET_OPERATOR,
+    type_at, GHOST_TYPE_NAME, GHOST_MEASURE_TYPE_NAME, GHOST_INDEX_EXPR_NAME, TYPE_NAMED, type_name
 };
+use @vesper/front::parse::{
+    MODE_LIFO_BIT, MODE_CONTENDED_BIT, MODE_AFFINE_BIT, MODE_COPY_BIT, MODE_LINEAR_BIT,
+    MODE_PINNED_BIT
+};
+use @vesper/check-data::util::{n32, u32_at};
 
-pub fn check_modes_4axis(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
-    if reject_bound_marker(
-        in a,
-        inout result,
-        in MODE_SPEC_TYPE_NAME,
-        GateReason::ModeSpecUnavailable
-    )
-        || reject_named_type(
-            in a,
-            inout result,
-            in MODE_SPEC_TYPE_NAME,
-            GateReason::ModeSpecUnavailable
-        )
-    {
-        return true;
+// Source modalities. Compute the reachable restrictions of each nominal
+// type to a fixed point, including recursive types and all enum variants.
+// Usage is still checked by the ordinary ownership pass.
+
+pub const CAPSULE: Str = "Capsule";
+pub const SEAL: Str = "Capsule::seal";
+pub const OPEN: Str = "Capsule::open";
+pub const PAYLOAD: Str = "$capsule_payload";
+pub const OPTION_NAME: Str = "Option";
+pub const STRING_NAME: Str = "String";
+pub const SEQUENCE_NAME: Str = "ChunkSeq";
+pub const BOX_NAME: Str = "Box";
+// These bits are internal facts, outside the surface mask.
+pub const EXTERNAL: u64 = 512;
+pub const ERASED: u64 = 1024;
+pub const OWNED: u64 = 2048;
+pub const RESTRICTED: u64 = MODE_PINNED_BIT | MODE_CONTENDED_BIT | MODE_LIFO_BIT;
+pub const UNSEALABLE: u64 = MODE_LIFO_BIT | MODE_CONTENDED_BIT | EXTERNAL | ERASED;
+pub const USAGE: u64 = MODE_COPY_BIT | MODE_AFFINE_BIT | MODE_LINEAR_BIT;
+
+pub fn symbol(in a: Ast, in text: Str) -> u32 {
+    match a.names.lookup(in text) {
+        Option::Some(s) => s.id(),
+        Option::None => none(),
     }
-    let name = match a.names.lookup(in MODE_SPEC_TYPE_NAME) {
-        Option::Some(symbol) => symbol.id(),
-        Option::None => return false,
-    };
+}
+
+// The interner also holds literal text. A hit there is only a fast filter.
+fn has_marker(in a: Ast, in text: Str, kind: u8) -> bool {
+    let name = symbol(in a, text);
+    if name == none() {
+        return false;
+    }
     for i in 0..a.exprs.len() {
-        let expression = expr_at(in a, n32(i));
-        if expression.kind == EX_BINARY && expression.a == name {
-            reject_gate(
-                inout result,
-                GateReason::ModeSpecUnavailable,
-                widen_u64(expression.start),
-                widen_u64(expression.end)
-            );
-            return true;
+        if let Option::Some(e) = a.exprs.at(i) {
+            if e.kind == kind && e.a == name {
+                return true;
+            }
         }
     }
     false
+}
+
+fn names_type(in a: Ast, in text: Str) -> bool {
+    let name = symbol(in a, text);
+    if name == none() {
+        return false;
+    }
+    for i in 0..a.types.len() {
+        if type_name(in a, n32(i)) == name {
+            return true;
+        }
+    }
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
+            if let Option::Some(r) = a.trait_refs.at(widen_u64(b.trait_ref)) {
+                if r.name == name {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub const SLICE_NAME: Str = "Slice";
+pub const INDEXED_SLICE_ARGS: u64 = 2;
+
+pub fn has_indices(in a: Ast) -> bool {
+    if names_type(in a, GHOST_INDEX_BOUND_NAME) || names_type(in a, GHOST_INDEX_EXPR_NAME) {
+        return true;
+    }
+    let slice = symbol(in a, SLICE_NAME);
+    if slice != none() {
+        for i in 0..a.types.len() {
+            let t = type_at(in a, n32(i));
+            if t.kind == TYPE_NAMED && t.a == slice && list_len(in a, t.b) == INDEXED_SLICE_ARGS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn has_ghost(in a: Ast) -> bool {
+    names_type(in a, GHOST_DECL_NAME)
+        || names_type(in a, GHOST_TYPE_NAME)
+        || names_type(in a, GHOST_MEASURE_TYPE_NAME)
+        || has_indices(in a)
+        || has_marker(in a, GHOST_LET_OPERATOR, EX_UNARY)
+        || has_marker(in a, GHOST_ARG_OPERATOR, EX_UNARY)
+        || has_marker(in a, GHOST_EXPR_OPERATOR, EX_UNARY)
+}
+
+pub fn needs_capsule(in a: Ast) -> bool {
+    names_type(in a, CAPSULE) || has_marker(in a, SEAL, EX_NAME) || has_marker(in a, OPEN, EX_NAME)
+}
+
+pub fn has_modal(in a: Ast) -> bool {
+    names_type(in a, MODE_SPEC_TYPE_NAME)
+        || has_marker(in a, MODE_SPEC_TYPE_NAME, EX_BINARY)
+        || has_ghost(in a)
+        || needs_capsule(in a)
+}
+
+pub fn mask(in a: Ast, t: u32) -> u64 {
+    lit_at(in a, type_at(in a, t).a).bits
+}
+
+pub fn bound(in a: Ast, owner: u32, param: u32) -> u64 {
+    let mut bits: u64 = 0;
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
+            if b.owner == owner && b.param == param {
+                if let Option::Some(r) = a.trait_refs.at(widen_u64(b.trait_ref)) {
+                    if r.name == symbol(in a, MODE_SPEC_TYPE_NAME) {
+                        bits = bits | mask(in a, list_at(in a, r.args, 0));
+                    } else if r.name == symbol(in a, GHOST_DECL_NAME) {
+                        bits = bits | ERASED;
+                    }
+                }
+            }
+        }
+    }
+    bits
+}
+
+pub fn base_type(in a: Ast, t: u32) -> u32 {
+    let ty = type_at(in a, t);
+    if ty.kind == TYPE_NAMED
+        && (ty.a == symbol(in a, MODE_SPEC_TYPE_NAME)
+            || ty.a == symbol(in a, GHOST_TYPE_NAME)
+            || ty.a == symbol(in a, GHOST_MEASURE_TYPE_NAME))
+    {
+        return base_type(in a, list_at(in a, ty.b, 0));
+    }
+    t
+}
+
+pub fn annotation(in a: Ast, t: u32) -> u64 {
+    let ty = type_at(in a, t);
+    if ty.kind == TYPE_NAMED {
+        if ty.a == symbol(in a, MODE_SPEC_TYPE_NAME) {
+            return mask(in a, list_at(in a, ty.b, 1));
+        }
+        if ty.a == symbol(in a, GHOST_TYPE_NAME) || ty.a == symbol(in a, GHOST_MEASURE_TYPE_NAME) {
+            return annotation(in a, list_at(in a, ty.b, 0)) | ERASED;
+        }
+    }
+    0
 }

@@ -294,6 +294,30 @@ fn ghost_arguments_keep_pass_markers_and_full_operands() {
 }
 
 #[test]
+fn zero_presence_is_lossless_and_contextual() {
+    let source = "@0 linear struct Proof {} fn f(@0 sink p: Proof) -> @0 bool { let @0 Proof {} = p; true } fn main() { let ghost = false; let @0 b = f(@0 sink Proof {}); @0 { let x = b; }; }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let nodes = parsed
+        .syntax()
+        .descendants()
+        .map(|n| n.kind())
+        .collect::<Vec<_>>();
+    for marker in [
+        parser::GHOST_DECL_MODIFIER,
+        parser::GHOST_TYPE_MODIFIER,
+        parser::GHOST_LET_MODIFIER,
+        parser::GHOST_ARG_MODIFIER,
+        parser::GHOST_EXPRESSION,
+    ] {
+        assert!(nodes.contains(&marker), "{marker:?}");
+    }
+    let repeated = parser::parse("linear + lifo + lifo struct Guard {}");
+    assert!(!repeated.diagnostics.is_empty());
+}
+
+#[test]
 fn ghost_measures_and_refinement_indices_survive_lowering() {
     use vesper_syntax::ast::{GHOST_INDEX_BOUND, GHOST_INDEX_EXPR, GHOST_MEASURE_TYPE, Item};
 

@@ -1,0 +1,162 @@
+use @vesper/ast::{Ast, list_at, list_len, none, type_at, TYPE_FUNCTION, TYPE_NAMED, TYPE_TUPLE};
+use @vesper/front::parse::{MODE_LIFO_BIT, MODE_PINNED_BIT};
+use self::gate_diagnostic::{GateReason, GateDiagnostic, reject_gate};
+use @vesper/check-data::util::{u32_at, u64_at, n32};
+use self::unknown_types::{fn_node};
+use self::unknown_types::{field_node, variant_node, adt_node};
+use @vesper/check-collect::{name_text, is_scalar_text};
+use @vesper/check-data::types::{TyMode, RESULT_NAME};
+use self::modes_4axis::{
+    CAPSULE, OPTION_NAME, STRING_NAME, SEQUENCE_NAME, BOX_NAME, EXTERNAL, ERASED, OWNED, RESTRICTED,
+    symbol, bound, base_type, annotation
+};
+use self::modal_types::{conflict};
+use self::scopes::{REGION_BOX_TYPE, WATERMARK_TYPE};
+
+pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
+    if name == none() {
+        return EXTERNAL;
+    }
+    if name == symbol(in a, CAPSULE) {
+        return OWNED;
+    }
+    for i in 0..a.adts.len() {
+        if adt_node(in a, i).name == name {
+            return u64_at(in graph, i);
+        }
+    }
+    let text = name_text(in a, name);
+    let n = text.as_str();
+    if n == REGION_BOX_TYPE || n == WATERMARK_TYPE {
+        return EXTERNAL | MODE_PINNED_BIT;
+    }
+    if is_scalar_text(in n) || n == OPTION_NAME || n == RESULT_NAME {
+        return 0;
+    }
+    if n == STRING_NAME || n == SEQUENCE_NAME || n == BOX_NAME {
+        return OWNED;
+    }
+    // Views, capabilities, functions, opaque host handles and unresolved
+    // formals lack a proof of isolation.
+    EXTERNAL
+}
+
+pub fn facts(in a: Ast, in graph: ChunkSeq[u64], t: u32) -> u64 {
+    field_facts(in a, in graph, t, none())
+}
+
+// During the declaration fixed point a type parameter is a hole. Its
+// restrictions come from the actual arguments at each use of the type.
+fn field_facts(in a: Ast, in graph: ChunkSeq[u64], t: u32, generics: u32) -> u64 {
+    let node = type_at(in a, base_type(in a, t));
+    let mut bits = annotation(in a, t) & (RESTRICTED | ERASED);
+    if node.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, generics) {
+            if let Option::Some(p) = a.generics.at(widen_u64(list_at(in a, generics, i))) {
+                if p.name == node.a {
+                    return bits;
+                }
+            }
+        }
+        bits = bits | nominal(in a, in graph, node.a);
+        if node.a == symbol(in a, CAPSULE) {
+            return bits;
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        return bits | EXTERNAL;
+    } else if node.kind != TYPE_TUPLE {
+        return EXTERNAL;
+    }
+    let args = if node.kind == TYPE_TUPLE {
+        node.a
+    } else {
+        node.b
+    };
+    for i in 0..list_len(in a, args) {
+        bits = bits | field_facts(in a, in graph, list_at(in a, args, i), generics);
+    }
+    bits
+}
+
+pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64] {
+    let mut graph = ChunkSeq::new[u64]();
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
+            if b.owner != b.param && conflict(0, bound(in a, b.owner, b.param)) {
+                for j in 0..a.fns.len() {
+                    let f = fn_node(in a, n32(j));
+                    if f.name == b.owner {
+                        reject_gate(
+                            inout error,
+                            GateReason::ModeMismatch,
+                            widen_u64(f.start),
+                            widen_u64(f.end)
+                        );
+                        return graph;
+                    }
+                }
+                reject_gate(
+                    inout error,
+                    GateReason::ModeMismatch,
+                    widen_u64(b.start),
+                    widen_u64(b.end)
+                );
+                return graph;
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        let bits = bound(in a, adt.name, adt.name);
+        let own: u64 = if adt.mode == TyMode::Copy { 0 } else { OWNED };
+        graph.push((bits & (RESTRICTED | ERASED)) | own);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..a.adts.len() {
+            let adt = adt_node(in a, i);
+            let old = u64_at(in graph, i);
+            let mut bits = old;
+            let mut empty = true;
+            for j in 0..list_len(in a, adt.variants) {
+                let v = variant_node(in a, list_at(in a, adt.variants, j));
+                for k in 0..list_len(in a, v.fields) {
+                    empty = false;
+                    let f = field_node(in a, list_at(in a, v.fields, k));
+                    let field = field_facts(in a, in graph, f.ty, adt.generics);
+                    if (field & MODE_LIFO_BIT) != 0 || conflict(field, annotation(in a, f.ty)) {
+                        reject_gate(
+                            inout error,
+                            GateReason::FieldMode,
+                            widen_u64(adt.start),
+                            widen_u64(adt.end)
+                        );
+                        return graph;
+                    }
+                    bits = bits | (field & (RESTRICTED | EXTERNAL | OWNED));
+                }
+            }
+            let declared = bound(in a, adt.name, adt.name);
+            // A pinned opaque leaf might be thread-affine. A pinned owner
+            // with a fully known representation can be sealed.
+            if empty && (declared & MODE_PINNED_BIT) != 0 {
+                bits = bits | EXTERNAL;
+            }
+            if conflict(bits, declared) {
+                reject_gate(
+                    inout error,
+                    GateReason::FieldMode,
+                    widen_u64(adt.start),
+                    widen_u64(adt.end)
+                );
+                return graph;
+            }
+            if old != bits {
+                graph.try_set(i, bits);
+                changed = true;
+            }
+        }
+    }
+    graph
+}

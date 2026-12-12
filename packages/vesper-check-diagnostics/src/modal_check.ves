@@ -1,0 +1,133 @@
+use @vesper/ast::{Ast, expr_at, list_at, list_len, none, ExprNode};
+use @vesper/front::parse::{MODE_LIFO_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason, GateDiagnostic, reject_gate};
+use self::unknown_types::{param_node, fn_node};
+use @vesper/check-data::util::{n32};
+use self::modal_flow::{visit};
+use self::ghost::{erased};
+use self::modes_4axis::{ERASED, annotation};
+use self::modal_state::{Local, Flow, fail, typed, bind};
+use self::modal_types::{abstract_bits, requirements, compatible, conflict};
+use self::modal_graph::{facts, graph_of};
+use self::index_binders::{index_type, generic_name};
+use self::ghost_purity::{pure_signature};
+use self::modal_usage::{Obligation, exhaust};
+use self::modal_signatures::{typed_contract};
+use self::modal_storage::{check_storage};
+
+pub fn check_modal(
+    in a: Ast,
+    inout error: Option[GateDiagnostic],
+    inout proof_ops: ChunkSeq[ExprNode]
+) -> bool {
+    let g = graph_of(in a, inout error);
+    if let Option::Some(_) = error {
+        return true;
+    }
+    if check_storage(in a, in g, inout error) {
+        return true;
+    }
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, n32(i));
+        if conflict(facts(in a, in g, f.result), annotation(in a, f.result)) {
+            reject_gate(
+                inout error,
+                GateReason::ModeMismatch,
+                widen_u64(f.start),
+                widen_u64(f.end)
+            );
+            return true;
+        }
+        let ghost = erased(in a, f.result);
+        if ghost && !pure_signature(in a, n32(i)) {
+            reject_gate(inout error, GateReason::GhostEffect, widen_u64(f.start), widen_u64(f.end));
+            return true;
+        }
+        let mut s = Flow {
+            locals: ChunkSeq::new[Local](),
+            stack: ChunkSeq::new[u64](),
+            proof_ops: ChunkSeq::new[ExprNode](),
+            error: Option::None,
+            owner: n32(i),
+            result: requirements(in a, in g, f, f.result),
+            result_type: f.result,
+            loop_depth: none(),
+            loop_floor: 0,
+            usage: ChunkSeq::new[Obligation](),
+            breaks: 0,
+            capture_from: 0,
+            closed_ghost: false,
+            captures: 0,
+            returned: false
+        };
+        for j in 0..list_len(in a, f.generics) {
+            let name = generic_name(in a, f.generics, j);
+            let ty = index_type(in a, f.name, name);
+            if ty != none() {
+                bind(inout s, name, typed(in a, in g, ty), true, true);
+            }
+        }
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            let mut v = typed(in a, in g, p.ty);
+            v.bits = v.bits | abstract_bits(in a, f, p.ty);
+            if conflict(v.bits, annotation(in a, p.ty)) {
+                reject_gate(
+                    inout error,
+                    GateReason::ModeMismatch,
+                    widen_u64(p.start),
+                    widen_u64(p.end)
+                );
+                return true;
+            }
+            let proof = erased(in a, p.ty);
+            if (v.bits & ERASED) != 0 && !proof && !ghost {
+                reject_gate(
+                    inout error,
+                    GateReason::GhostLeak,
+                    widen_u64(p.start),
+                    widen_u64(p.end)
+                );
+                return true;
+            }
+            if ghost && p.pass == TyPass::Inout {
+                reject_gate(
+                    inout error,
+                    GateReason::GhostEffect,
+                    widen_u64(p.start),
+                    widen_u64(p.end)
+                );
+                return true;
+            }
+            if (v.bits & MODE_LIFO_BIT) != 0 && p.pass == TyPass::Inout {
+                reject_gate(inout error, GateReason::Lifo, widen_u64(p.start), widen_u64(p.end));
+                return true;
+            }
+            bind(inout s, p.name, v, proof || ghost, p.pass != TyPass::Sink);
+        }
+        if f.body == none() {
+            continue;
+        }
+        let result = visit(in a, in g, inout s, f.body, ghost, TyPass::Sink);
+        if !s.returned {
+            exhaust(inout s, 0, expr_at(in a, f.body));
+        }
+        proof_ops.extend(in s.proof_ops.as_slice());
+        if s.stack.len() != 0 {
+            fail(inout s, GateReason::Lifo, expr_at(in a, f.body));
+        }
+        typed_contract(in a, in g, inout s, f.result, result, expr_at(in a, f.body));
+        if !compatible(in a, f.result, result.ty, f, 0) {
+            fail(inout s, GateReason::GhostIndex, expr_at(in a, f.body));
+        }
+        if conflict(result.bits, s.result) {
+            fail(inout s, GateReason::ModeMismatch, expr_at(in a, f.body));
+        }
+        if let Option::Some(reason) = s.error {
+            error = Option::Some(reason);
+            return true;
+        }
+    }
+    false
+}

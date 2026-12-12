@@ -1,0 +1,81 @@
+use @vesper/ast::{Ast, expr_at, EX_BINARY, ExprNode};
+use @vesper/front::parse::{MODE_LIFO_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use self::unknown_types::{fn_node};
+use self::modal_flow::{AND_OP, OR_OP, EX_ASSIGN, EX_INDEX, visit};
+use self::modes_4axis::{symbol};
+use self::modal_state::{Value, Flow, fail, plain};
+use self::modal_projection::{element_bits};
+use self::modal_usage::{snapshot, join_usage};
+use self::modal_signatures::{contract};
+use self::modal_types::{defaults, compatible, conflict};
+
+pub fn operation(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    e: ExprNode,
+    ghost: bool,
+    pass: u8
+) -> Value {
+    if e.kind == EX_ASSIGN || e.kind == EX_BINARY {
+        let left_pass = if e.kind == EX_ASSIGN {
+            TyPass::Inout
+        } else {
+            TyPass::In
+        };
+        let left = visit(in a, in g, inout s, e.b, ghost, left_pass);
+        let short = e.kind == EX_BINARY
+            && (e.a == symbol(in a, AND_OP) || e.a == symbol(in a, OR_OP));
+        let mut before = snapshot(in s);
+        let mut stack = ChunkSeq::new[u64]();
+        if short {
+            stack.extend(in s.stack.as_slice());
+        }
+        let right_pass = if e.kind == EX_ASSIGN {
+            TyPass::Sink
+        } else {
+            TyPass::In
+        };
+        let right = visit(in a, in g, inout s, e.c, ghost, right_pass);
+        if short {
+            if !s.returned {
+                if s.stack.len() != stack.len() {
+                    fail(inout s, GateReason::Lifo, e);
+                }
+                join_usage(inout s, inout before, e);
+            }
+            s.usage = before;
+            s.stack = stack;
+            s.returned = false;
+        }
+        if e.kind == EX_ASSIGN {
+            contract(in a, in g, inout s, left, right, expr_at(in a, e.c));
+        }
+        if e.kind == EX_ASSIGN && !compatible(in a, left.ty, right.ty, fn_node(in a, s.owner), 0) {
+            fail(inout s, GateReason::GhostIndex, e);
+        }
+        if e.kind == EX_ASSIGN
+            && conflict(right.bits, defaults(left.bits))
+            && (right.bits & MODE_LIFO_BIT) == 0
+        {
+            fail(inout s, GateReason::ModeMismatch, e);
+        }
+        if e.kind == EX_ASSIGN && (right.bits & MODE_LIFO_BIT) != 0 {
+            fail(inout s, GateReason::Lifo, e);
+        }
+    } else {
+        let access = if pass == TyPass::Inout {
+            TyPass::Inout
+        } else {
+            TyPass::In
+        };
+        let v = visit(in a, in g, inout s, e.a, ghost, access);
+        visit(in a, in g, inout s, e.b, ghost, TyPass::In);
+        if e.kind == EX_INDEX {
+            return plain(element_bits(in a, in g, v));
+        }
+    }
+    plain(0)
+}

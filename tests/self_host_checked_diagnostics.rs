@@ -280,7 +280,12 @@ impl Tally {
         let r = std::panic::catch_unwind(|| rust(source));
         let Ok(Some(r)) = r else {
             if std::env::var(HARNESS_VERBOSE).is_ok() {
-                eprintln!("{name}: left out");
+                let reason = if r.is_err() {
+                    "Rust panic"
+                } else {
+                    "parse diagnostics"
+                };
+                eprintln!("{name}: left out ({reason})");
             }
             self.unparsed += 1;
             return;
@@ -566,13 +571,7 @@ fn part_one_feature_rejection_matches_rust() {
             "E1595",
         ),
         ("fn init(out result[0..4]: [u8; 4]) {}", "E1595"),
-        ("linear + portable struct Handle {}", "E1596"),
-        ("fn isolate[T: portable](value: T) {}", "E1596"),
         ("fn proof() { ghost true }", "E1597"),
-        ("ghost struct Proof {}", "E1597"),
-        ("ghost measure size(in value: u8) -> u64 { 0 }", "E1597"),
-        ("struct Proof[@slot: u32] {}", "E1597"),
-        ("fn proof() { let ghost value = true; }", "E1597"),
     ] {
         let diagnostics = rust(source).expect("feature parses");
         assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
@@ -588,6 +587,436 @@ fn part_one_feature_rejection_matches_rust() {
             "{source}"
         );
     }
+}
+
+const MODAL_ACCEPT: &[&str] = &[
+    "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} fn f(@0 sink t:Ticket) {ghost {release(sink t);};}",
+    "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} fn main()->bool {ghost {let t=Ticket {};release(sink t);};true}",
+    "@proof fn identity(in proof: bool) -> bool { proof } fn f(){let @0 witness = identity(in true);}",
+    "fn proof() -> bool { true } fn main()->bool { proof() }",
+    "fn f(in x:u64 @ pinned)->u64 @ pinned { let a = if true { |in y:u64 @ pinned|{y} } else { |in y:u64 @ pinned|{y} }; a(in x)}",
+    "fn give()->u64 {1} fn call(sink f:fn()->u64 @ pinned) -> u64 @ pinned {f()} fn main()->u64 @ pinned{call(sink give)}",
+    "struct C { items: ChunkSeq[u64] } fn f(inout c: C){c.items.push(1);}",
+    "struct Pair[T] { v: T } fn f(in p: Pair[u64 @ pinned]) -> u64 @ pinned { p.v }",
+    "fn f(in s:ChunkSeq[u64 @ pinned])->u64 {s.len()}",
+    "fn f(@0 sink n: u64 @ linear) { let @0 x = n; }",
+    "fn f(@0 sink n: u64 @ linear, b: bool) { if b { let @0 x = n; } else { let @0 y = n; }; }",
+    "fn f(@0 sink n: u64 @ affine) {}",
+    "struct Pair[T] { v: T @ portable } fn f(in p: Pair[u64]) {}",
+    "fn f[@n: u32]() {} fn main(){f[@(2+1)]();}",
+    "fn f(in x:u64 @ pinned) {let k = || {x};}",
+    "fn id[@n: u32](v: u64) -> u64 {v} fn main() -> u64 {let @0 k: u32 = 2; id[@k](42)}",
+    "ghost measure next(in n: u32) -> u32 { wrapping_add(n, 1) }",
+    "ghost measure pick(in n: u32) -> u32 { if n == 0 { return 1; }; n }",
+    "pinned struct Arena { edges: ChunkSeq[u64] } fn main() -> u64 { let mut items = ChunkSeq::new[u64](); items.push(1); items.push(0); let a = Arena { edges: items }; let cap = Capsule::seal(sink a); let b = Capsule::open(sink cap); b.edges.len() }",
+    "fn f(sink s: ChunkSeq[u64]) -> Capsule[ChunkSeq[u64]] { { let alias = s.as_slice(); }; Capsule::seal(sink s) }",
+    "fn f(in n: u64) -> u64 { let @0 x = n; let @0 y = x; n }",
+    "struct P[@slot: u32] {} fn f[@i: u32](in p: P[@(i+1)]) {}",
+    "ghost measure size(in n: u32) -> u32 { n } struct P[@n: u32] {} fn f(in x: u32, in p: P[@(size(in x))]) {}",
+    "ghost measure size(in n: u32) -> u32 { n } fn main() -> u64 { let @0 p = size(in 42); 42 }",
+    "fn f[@n: u32]() {} fn main() { f[@(1 + 1)](); }",
+    "linear + lifo struct G {} fn consume(sink g: G) { let G {} = g; } fn f(sink g: G, b: bool) { if b { consume(sink g); return; }; consume(sink g); }",
+    "ghost measure size(in value: u8) -> u64 { 0 }",
+    "struct Proof[@slot: u32] {}",
+    "ghost measure size(in value: u64) -> u64 { value }
+     fn main() -> u64 { let @0 k = size(in 7); 42 }",
+    "fn id[@n: u32](x: u64) -> u64 { let @0 witness = n; x }
+     fn main() -> u64 { id[@5](42) }",
+    "ghost linear struct Perm[@slot: u32] {}
+     fn use_perm[@n: u32](@0 sink p: Perm[@n]) { let @0 Perm {} = p; }
+     fn main() { let @0 p: Perm[@2] = Perm {}; use_perm[@2](@0 sink p); }",
+    "fn observe[@n: usize](in xs: Slice[u8, @n]) { let @0 size = n; }",
+    "fn relay[T: portable](in x: T) {} fn f[V: portable](in v: V) { relay(in v); }",
+    "fn f(in x: u64 @ pinned) -> u64 @ pinned { x }",
+    "lifo struct G {} fn f(sink g: G) { loop { break; }; let G {} = g; }",
+    "pinned struct Arena { edges: ChunkSeq[u64] }
+     fn pack(sink a: Arena) -> Capsule[Arena] { Capsule::seal(sink a) }",
+    "linear + portable struct Handle {}",
+    "fn isolate[T: portable](value: T) {}",
+    "ghost struct Proof {}",
+    "fn proof() { let ghost value = true; }",
+    "fn main() -> bool { let @0 witness = true; let ghost b = witness; false }",
+    "fn keep(@0 proof: bool, x: bool) -> bool { x } fn main() -> bool { keep(@0 false, true) }",
+    "linear + lifo struct Guard {} fn release(sink g: Guard) { let Guard {} = g; }
+     fn main() { let a = Guard {}; let b = Guard {}; release(sink b); release(sink a); }",
+    "pinned struct Graph { n: u64 } fn pack(sink x: Graph) -> Capsule[Graph] { Capsule::seal(sink x) }",
+    "fn main() { let @0 n: u64 = 1 + 2; }",
+    "ghost linear struct Proof {} fn keep(@0 sink p: Proof, x: u64) -> u64 { let ghost Proof {} = p; x }
+     fn main() -> u64 { let @0 p = Proof {}; keep(@0 sink p, 42) }",
+    "struct Pair { @0 proof: bool, n: u64 }
+     fn main() -> u64 { let p = Pair { proof: true, n: 42 }; p.n }",
+    "contended struct Cell { n: u64 } fn observe(in c: Cell) -> u64 { c.n }",
+];
+
+const MODAL_REJECT: &[(&str, &str)] = &[
+    (
+        "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} fn main(b:bool)->bool {ghost {if b {let t=Ticket {};release(sink t);}};true}",
+        "E1597",
+    ),
+    (
+        "@proof fn p() -> bool { true } fn main() -> bool { p() }",
+        "E1597",
+    ),
+    ("@proof fn p() { p(); }", "E1597"),
+    ("@proof fn p() eff [Fail[RuntimeError]] {}", "E1597"),
+    (
+        "ghost linear struct Ticket {} @proof fn leak(sink t: Ticket) {}",
+        "E0302",
+    ),
+    (
+        "ghost linear struct Ticket {} @proof fn release(sink t: Ticket) { let Ticket {} = t; } fn f(){ ghost { let t = Ticket {}; release(sink t); release(sink t); }; }",
+        "E0303",
+    ),
+    (
+        "fn give()->u64 @ pinned {1} fn call(sink f:fn()->u64) -> u64{f()} fn main()->u64{call(sink give)}",
+        "E1596",
+    ),
+    (
+        "fn give()->u64 @ pinned {1} fn main()->u64{let k:fn()->u64=give;k()}",
+        "E1596",
+    ),
+    (
+        "fn give()->u64 @ pinned {1} fn f()->fn()->u64 {give}",
+        "E1596",
+    ),
+    (
+        "fn f(in x:u64 @ pinned)->u64 { let a = if true { |in y:u64 @ pinned|{y} } else { |in y:u64 @ pinned|{0} }; a(in x)}",
+        "E1596",
+    ),
+    (
+        "fn deliver(sink arg: u64 @ portable) {} fn call(sink f:fn(u64 @ pinned),in x:u64 @ pinned){ f(x); } fn main(){call(sink deliver,in 3);}",
+        "E1596",
+    ),
+    (
+        "fn f(in x:u64 @ pinned)->u64 { let a = if true { |in y:u64 @ pinned|{1u64} } else { |in y:u64 @ pinned|{y} }; a(in x)}",
+        "E1596",
+    ),
+    (
+        "struct Pair[T] { v: T } fn f(in p: Pair[u64 @ pinned]) -> u64 { p.v }",
+        "E1596",
+    ),
+    (
+        "struct Pair[T] { v: T } fn f(sink p: Pair[u64 @ pinned]) -> u64 { let Pair{v}=p; v }",
+        "E1596",
+    ),
+    (
+        "struct C { items: ChunkSeq[u64] } fn f(inout c: C @ contended){c.items.push(1);}",
+        "E1596",
+    ),
+    (
+        "struct C { items: ChunkSeq[u64] } fn f(inout c: C, in n:u64 @ pinned){c.items.push(n);}",
+        "E0105",
+    ),
+    (
+        "struct C { v: u64 } impl C {fn put(in self, in x:u64 @ portable) {}} struct Holder {inner:C} fn f(in h:Holder,in x:u64 @ pinned){h.inner.put(in x);}",
+        "E1596",
+    ),
+    (
+        "fn f(in s:ChunkSeq[u64 @ pinned])->Option[u64] {s.try_get(0)}",
+        "E1596",
+    ),
+    (
+        "fn f(in x:u64 @ pinned) -> u64 {let v = Option::Some(x);match v {Option::Some(z)=>z,Option::None=>0,}}",
+        "E1596",
+    ),
+    (
+        "fn f(in x:u64 @ pinned)->u64 {let v:Option[u64] = Option::Some(x);match v {Option::Some(z)=>z,Option::None=>0,}}",
+        "E1596",
+    ),
+    (
+        "fn f(in x:u64 @ pinned)->u64 { let r = Result::Ok[u64,bool](x);match r { Result::Ok(n)=>n, Result::Err(b)=>0,}}",
+        "E1596",
+    ),
+    (
+        "fn f(in s:ChunkSeq[u64 @ pinned])->u64 eff [Fail[RuntimeError]] {s[0]}",
+        "E1596",
+    ),
+    (
+        "linear + lifo struct G {} fn f(sink g:G) { let x = Option::Some(g); }",
+        "E0105",
+    ),
+    (
+        "struct Pair[T] { v: T @ portable } pinned struct L {} fn f(in p: Pair[L]) {}",
+        "E0105",
+    ),
+    (
+        "struct Pair[T] { v: T @ uncontended } contended struct L {} fn f(in p: Pair[L]) {}",
+        "E0105",
+    ),
+    ("fn f(@0 sink n: u64 @ linear) {}", "E0302"),
+    ("fn f() { let @0 x: u64 @ linear = 1; }", "E0302"),
+    (
+        "fn f(@0 sink n: u64 @ linear) { let @0 x = n; let @0 y = n; }",
+        "E0303",
+    ),
+    (
+        "fn f(@0 sink n: u64 @ linear, b: bool) { if b { return; }; let @0 x = n; }",
+        "E0302",
+    ),
+    (
+        "fn f(@0 sink n: u64 @ linear, b: bool) { if b { let @0 x = n; }; }",
+        "E0302",
+    ),
+    (
+        "fn f(@0 sink n: u64 @ affine) { let @0 x = n; let @0 y = n; }",
+        "E0303",
+    ),
+    (
+        "fn f(@0 sink n: u64 @ linear) { loop { let @0 x = n; }; }",
+        "E0303",
+    ),
+    (
+        "fn f(inout seq: ChunkSeq[u64] @ contended) { seq.push(1); }",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) {let mut seq = ChunkSeq::new[u64](); seq.push(x);}",
+        "E0105",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) -> u64 {let mut y: u64 = 0; let mut z = x; swap(inout y, inout z); y}",
+        "E1596",
+    ),
+    (
+        "fn f[r: Region](in x: RegionBox[r, u64] @ portable) {}",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) -> u64 { loop { break x; } }",
+        "E1596",
+    ),
+    (
+        "struct P[@n: u32] {} fn f[@n: u32](in x:P[@(n+1)]) {} fn g[@n: u32](in x:P[@(n+2)]) { f[@n](in x); }",
+        "E1597",
+    ),
+    (
+        "struct Pair[T] { v: T } lifo struct G {} fn f(in p: Pair[G]) {}",
+        "E0105",
+    ),
+    (
+        "struct Pair[T: portable] { v: T } pinned struct L {} fn f(in p: Pair[L]) {}",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) { let k = |in a: u64 @ portable| { true }; k(in x); }",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) -> u64 { let k = || { x }; k() }",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) -> u64 { let k = if true { x } else { 1 }; k }",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) -> u64 { if true { return x; }; 1 }",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ contended) { let mut n: u64 @ uncontended = 0; n = x; }",
+        "E1596",
+    ),
+    (
+        "fn f(in s: Slice[u64]) -> Capsule[Slice[u64]] { Capsule::seal(sink s) }",
+        "E1596",
+    ),
+    (
+        "fn f[r: Region](sink a: RegionBox[r, u64]) -> Capsule[RegionBox[r, u64]] { Capsule::seal(sink a) }",
+        "E1596",
+    ),
+    (
+        "fn f(sink s: ChunkSeq[u64]) -> Capsule[ChunkSeq[u64]] { let alias = s.as_slice(); Capsule::seal(sink s) }",
+        "E1531",
+    ),
+    (
+        "ghost linear struct Token {} fn f(@0 sink t: Token, b: bool) { if b { return; }; let @0 Token {} = t; }",
+        "E0302",
+    ),
+    (
+        "fn f(in n: u64) -> u64 { let @0 x = n; let k = || { x }; k() }",
+        "E1597",
+    ),
+    (
+        "fn bad(in n: u64)->u64 {bad(in n)} fn f(){let @0 k = bad(in 1);}",
+        "E1597",
+    ),
+    ("struct P[@slot: u8] {} fn f(in p: P[@257]){}", "E1597"),
+    (
+        "fn f(in x: u64 @ pinned)->u64 { let id = |y: u64| {y}; id(x) }",
+        "E1596",
+    ),
+    (
+        "pinned struct S {} struct Boxed { n: u64 } fn bad(in x: u64 @ pinned) -> Boxed { Boxed { n: x } }",
+        "E0105",
+    ),
+    (
+        "pinned struct G { n: u64 } fn open(sink c: Capsule[G]) -> G @ portable { Capsule::open(sink c) }",
+        "E1596",
+    ),
+    (
+        "fn f(in x: u64 @ pinned) -> u64 { let mut y = 0; y = x; y }",
+        "E1596",
+    ),
+    ("fn f[@i: u32](in xs: Slice[u8, @i]) {}", "E1597"),
+    (
+        "struct P[@i: u32] {} fn bad(in p: P[@1]) -> P[@2] { p }",
+        "E1597",
+    ),
+    ("ghost measure bad(in n: u32) -> u32 { bad(in n) }", "E1597"),
+    (
+        "ghost measure bad(in n: u32) -> u32 eff [Fail[RuntimeError]] { n }",
+        "E1597",
+    ),
+    (
+        "ghost measure size(in n: u32) -> u32 { n } fn f() -> u32 { size(in 1) }",
+        "E1597",
+    ),
+    ("fn leak[@n: u32]() -> u32 { n }", "E1597"),
+    (
+        "struct Proof[@slot: u32] {} fn f(in p: Proof[@missing]) {}",
+        "E1597",
+    ),
+    ("struct Proof[@slot: u32] {} fn f(in p: Proof) {}", "E1597"),
+    (
+        "struct Proof[@slot: u32] {} fn f(in p: Proof[@1]) {} fn g(in q: Proof[@2]) { f(in q); }",
+        "E1597",
+    ),
+    ("fn f[@n: u32]() {} fn g() { f[@missing](); }", "E1597"),
+    ("fn f(in x: u64 @ pinned) -> u64 { x }", "E1596"),
+    (
+        "fn f(in x: u64 @ pinned) { let mut y: u64 @ portable = 1; y = x; }",
+        "E1596",
+    ),
+    (
+        "fn send(in x: u64 @ portable) {} fn f(in x: u64 @ pinned) { let k = send; k(in x); }",
+        "E1596",
+    ),
+    (
+        "fn send[T: portable](in x: T) {} fn f[V](in v: V) { send(in v); }",
+        "E1596",
+    ),
+    (
+        "fn send[T: portable](in x: Box[T]) {} pinned struct Local {} fn f(in x: Box[Local]) { send(in x); }",
+        "E1596",
+    ),
+    (
+        "struct S {} impl S { fn put(in self, in n: u64 @ portable) {} }
+      fn f(in s: S, in n: u64 @ pinned) { s.put(in n); }",
+        "E1596",
+    ),
+    (
+        "lifo struct G {} fn f() { loop { let g = G {}; break; }; }",
+        "E0306",
+    ),
+    ("lifo struct G {} fn f(sink g: G) { return; }", "E0306"),
+    (
+        "lifo struct G {} fn f(sink g: G) { let p = (g, true); }",
+        "E0105",
+    ),
+    ("fn f[T: portable + pinned](in x: T) {}", "E1596"),
+    (
+        "fn f(in x: u64 @ pinned) { let send = || @ portable { x }; }",
+        "E1596",
+    ),
+    ("fn f(inout x: u64 @ contended) { x = 1; }", "E1596"),
+    (
+        "ghost linear struct Proof {} fn f() { let @0 p = Proof {}; }",
+        "E0302",
+    ),
+    (
+        "fn f(n: u64) eff [Fail[RuntimeError]] { let @0 x: u64 = 1 / n; }",
+        "E1597",
+    ),
+    ("fn f() { let mut a: u64 @ lifo = 1; }", "E0306"),
+    ("fn f(sink x: u64 @ lifo) { let @0 y = x; }", "E1597"),
+    (
+        "lifo struct Guard {} fn observe(in x: Guard) {}
+         fn f(sink x: Guard) { let Guard {} = x; observe(in x); }",
+        "E0306",
+    ),
+    (
+        "struct Pair { @0 proof: bool, n: u64 } fn f(in p: Pair) -> bool { p.proof }",
+        "E1597",
+    ),
+    (
+        "pinned struct Local {} portable struct Bad { local: Local }",
+        "E0105",
+    ),
+    (
+        "linear + lifo struct Guard {} struct Bad { g: Guard }",
+        "E0105",
+    ),
+    (
+        "contended struct Cell {} fn f(x: Cell @ uncontended) {}",
+        "E1596",
+    ),
+    (
+        "pinned struct Local {} fn send[T: portable](in x: T) {} fn f(in x: Local) { send(in x); }",
+        "E1596",
+    ),
+    (
+        "linear + lifo struct G {} fn release(sink g: G) { let G {} = g; }
+      fn f(sink a: G, sink b: G) { release(sink a); release(sink b); }",
+        "E0306",
+    ),
+    ("lifo struct G {} fn f(sink a: G) {}", "E0306"),
+    (
+        "lifo struct G {} fn f(sink a: G, p: bool) { if p { let G {} = a; }; }",
+        "E0306",
+    ),
+    (
+        "fn f() -> bool { let @0 x = true; if x { true } else { false } }",
+        "E1597",
+    ),
+    ("fn f(ghost x: bool) -> bool { x }", "E1597"),
+    ("fn f() { let ghost x = loop {}; }", "E1597"),
+    ("fn f(inout n: u64) { ghost { n = 1; }; }", "E1597"),
+    (
+        "pinned struct UiThread {} struct Nested { h: UiThread }
+      fn f(sink n: Nested) -> Capsule[Nested] { Capsule::seal(sink n) }",
+        "E1596",
+    ),
+    (
+        "struct G { n: u64 } fn f(in g: G) -> Capsule[G] { Capsule::seal(sink g) }",
+        "E1596",
+    ),
+    (
+        "contended struct G { n: u64 } fn f(sink g: G) -> Capsule[G] { Capsule::seal(sink g) }",
+        "E1596",
+    ),
+];
+
+#[test]
+fn source_modal_rust() {
+    for source in MODAL_ACCEPT {
+        let ds = rust(source).unwrap_or_else(|| panic!("parse: {source}"));
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+    for &(source, code) in MODAL_REJECT {
+        let ds = rust(source).unwrap_or_else(|| panic!("parse: {source}"));
+        assert!(ds.iter().any(|d| d.code == code), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn source_modal_stage_two() {
+    let mut failures = vec![];
+    for source in MODAL_ACCEPT {
+        let answer = vesper(source);
+        if answer != Answer::Declined("post-checks".into()) {
+            failures.push(format!("{source}: {answer:?}"));
+        }
+    }
+    for &(source, code) in MODAL_REJECT {
+        let answer = vesper(source);
+        let ds = rust(source).expect("modal fixture parses");
+        let expected = Answer::Rows(rows_of(&ds));
+        if !ds.iter().any(|d| d.code == code) || answer != expected {
+            failures.push(format!("{source}: expected {expected:?}, got {answer:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

@@ -1091,7 +1091,8 @@ fn fields(inout p: P, cli: bool) {
 
 fn ghost_field_ahead(in p: P, offset: u64) -> bool {
     let next = nth(in p, inc(offset));
-    at_lower(in p, offset, in "ghost") && (next == k_lower() || is_mode_kind(next))
+    at_zero(in p, offset)
+        || (at_lower(in p, offset, in "ghost") && (next == k_lower() || is_mode_kind(next)))
 }
 
 fn fip_attr(inout p: P) -> bool {
@@ -1298,6 +1299,7 @@ fn declaration(inout p: P) -> bool {
         && !at_quotient(in p, 0)
         && !at_ghost_decl(in p, 0)
         && !at_ghost_measure(in p)
+        && !at_proof_fn(in p)
         && !at_decl_mode_spec(in p, 0)
     {
         sugar_phrase(inout p, NodeKind::SugarItem);
@@ -1429,14 +1431,14 @@ fn declaration(inout p: P) -> bool {
         quotient_decl(inout p);
         return true;
     }
-    if at_ghost_measure(in p) {
+    if at_ghost_measure(in p) || at_proof_fn(in p) {
         function(inout p, false);
         return true;
     }
     if at_ghost_decl(in p, 0) {
         trivia(inout p);
         start_node(inout p, NodeKind::GhostDeclModifier);
-        bump(inout p);
+        bump_ghost(inout p);
         finish_node(inout p);
     }
     let mut tiled = false;
@@ -1613,15 +1615,25 @@ fn declaration(inout p: P) -> bool {
     }
 }
 
+fn proof_attribute() -> String {
+    "proof"
+}
+
+fn at_proof_fn(in p: P) -> bool {
+    at(in p, k_at()) && at_lower(in p, 1, in proof_attribute()) && nth(in p, 2) == k_fn()
+}
+
 fn at_ghost_measure(in p: P) -> bool {
     at_lower(in p, 0, in "ghost") && at_lower(in p, 1, in "measure") && nth(in p, 2) == k_lower()
 }
 
-fn at_ghost_decl(in p: P, offset: u64) -> bool {
+fn at_ghost_decl(in p: P, start: u64) -> bool {
+    let zero = at_zero(in p, start);
+    let offset = if zero { inc(start) } else { start };
     let next = nth(in p, inc(offset));
     let after = nth(in p, wrapping_add(offset, 2));
     let decl = nth(in p, mode_prefix_end(in p, inc(offset)));
-    at_lower(in p, offset, in "ghost")
+    (zero || at_lower(in p, offset, in "ghost"))
         && (next == k_struct()
             || next == k_enum()
             || ((is_mode_kind(next) || at_word(in p, inc(offset), w_wire()))
@@ -1820,6 +1832,12 @@ fn inline_generator(inout p: P) -> Ex {
 // `Parser::function_header`; whether the function is generic.
 fn function_header(inout p: P) -> bool {
     let measure = at_ghost_measure(in p);
+    if at_proof_fn(in p) {
+        trivia(inout p);
+        start_node(inout p, NodeKind::GhostDeclModifier);
+        bump_ghost(inout p);
+        finish_node(inout p);
+    }
     if measure {
         trivia(inout p);
         start_node(inout p, NodeKind::GhostMeasure);
@@ -1977,7 +1995,8 @@ fn params(inout p: P, end: u8) {
         let start = cur_start(in p);
         let uses = p.aliases.len();
         let next = nth(in p, 1);
-        let ghost = (next == k_lower()
+        let ghost = (at_zero(in p, 0)
+            || next == k_lower()
             || next == k_self_kw()
             || next == k_in()
             || next == k_inout()
@@ -2133,11 +2152,17 @@ fn read_type_mode_spec(inout p: P) {
 }
 
 fn mode_axes(inout p: P) {
+    let mut seen: u64 = 0;
     loop {
-        if mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0)) == 0 {
+        let bit = mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0));
+        if bit == 0 {
             err(inout p, in "expected mode qualifier");
             break;
         }
+        if (seen & bit) != 0 {
+            err(inout p, in "duplicate mode qualifier");
+        }
+        seen = seen | bit;
         bump(inout p);
         if !eat(inout p, k_plus()) {
             break;
@@ -2145,15 +2170,15 @@ fn mode_axes(inout p: P) {
     }
 }
 
-const MODE_COPY_BIT: u64 = 1;
-const MODE_AFFINE_BIT: u64 = 2;
-const MODE_LINEAR_BIT: u64 = 4;
-const MODE_PORTABLE_BIT: u64 = 8;
-const MODE_PINNED_BIT: u64 = 16;
-const MODE_UNCONTENDED_BIT: u64 = 32;
-const MODE_CONTENDED_BIT: u64 = 64;
-const MODE_UNORDERED_BIT: u64 = 128;
-const MODE_LIFO_BIT: u64 = 256;
+pub const MODE_COPY_BIT: u64 = 1;
+pub const MODE_AFFINE_BIT: u64 = 2;
+pub const MODE_LINEAR_BIT: u64 = 4;
+pub const MODE_PORTABLE_BIT: u64 = 8;
+pub const MODE_PINNED_BIT: u64 = 16;
+pub const MODE_UNCONTENDED_BIT: u64 = 32;
+pub const MODE_CONTENDED_BIT: u64 = 64;
+pub const MODE_UNORDERED_BIT: u64 = 128;
+pub const MODE_LIFO_BIT: u64 = 256;
 
 fn extended_mode_spec(in p: P, marker: u8) -> bool {
     at(in p, marker)
@@ -2285,20 +2310,30 @@ fn u8_at_slice(in b: Slice[u8], i: u64) -> u8 {
     }
 }
 
+fn at_zero(in p: P, offset: u64) -> bool {
+    nth(in p, offset) == k_at() && at_text(in p, inc(offset), in "0")
+}
+
+fn bump_ghost(inout p: P) {
+    eat(inout p, k_at());
+    bump(inout p);
+}
+
 fn ghost_type_modifier(inout p: P) -> bool {
-    if !at_lower(in p, 0, in "ghost") {
+    if !at_zero(in p, 0) && !at_lower(in p, 0, in "ghost") {
         return false;
     }
     trivia(inout p);
     start_node(inout p, NodeKind::GhostTypeModifier);
-    bump(inout p);
+    bump_ghost(inout p);
     finish_node(inout p);
     true
 }
 
 fn ghost_signature_type(inout p: P) {
     let next = nth(in p, 1);
-    if next == k_upper()
+    if at_zero(in p, 0)
+        || next == k_upper()
         || next == k_lower()
         || next == k_l_paren()
         || next == k_l_bracket()
@@ -2973,11 +3008,12 @@ fn block_inner(inout p: P) -> Ex {
             continue;
         }
         if eat(inout p, k_let()) {
-            let ghost_binding = at_lower(in p, 0, in "ghost") && ghost_let_pattern(nth(in p, 1));
+            let ghost_binding = at_zero(in p, 0)
+                || (at_lower(in p, 0, in "ghost") && ghost_let_pattern(nth(in p, 1)));
             if ghost_binding {
                 trivia(inout p);
                 start_node(inout p, NodeKind::GhostLetModifier);
-                bump(inout p);
+                bump_ghost(inout p);
                 finish_node(inout p);
             }
             let mutable = at_word(in p, 0, w_mut()) && nth(in p, 1) != k_colon();
@@ -4109,7 +4145,7 @@ fn args(inout p: P, pipe: bool) -> u32 {
         if ghost_argument {
             trivia(inout p);
             start_node(inout p, NodeKind::GhostArgModifier);
-            bump(inout p);
+            bump_ghost(inout p);
             finish_node(inout p);
         }
         let consuming = at(in p, k_sink());
@@ -4169,7 +4205,7 @@ fn primary_inner(inout p: P) -> Ex {
     if ghost_expression_starts(in p) {
         trivia(inout p);
         start_node(inout p, NodeKind::GhostExpression);
-        bump(inout p);
+        bump_ghost(inout p);
         let operand = primary(inout p);
         finish_node(inout p);
         return ex(x_unary(), start, last_end(in p), operand.h);
@@ -4349,10 +4385,11 @@ fn primary_inner(inout p: P) -> Ex {
 }
 
 fn ghost_expression_starts(in p: P) -> bool {
-    at_lower(in p, 0, in "ghost")
-        && tend(in p, idx(in p, 0)) < tstart(in p, idx(in p, 1))
-        && !(p.no_struct && nth(in p, 1) == k_l_brace())
-        && ghost_operand(nth(in p, 1))
+    at_zero(in p, 0)
+        || at_lower(in p, 0, in "ghost")
+            && tend(in p, idx(in p, 0)) < tstart(in p, idx(in p, 1))
+            && !(p.no_struct && nth(in p, 1) == k_l_brace())
+            && ghost_operand(nth(in p, 1))
 }
 
 fn ghost_operand(k: u8) -> bool {

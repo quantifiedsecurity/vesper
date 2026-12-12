@@ -1,0 +1,111 @@
+use @vesper/ast::{
+    Ast, EX_NAME, EX_BLOCK, EX_TUPLE, EX_FIELD, EX_CALL, EX_IF, EX_UNARY, EX_BINARY,
+    MODE_SPEC_TYPE_NAME, GHOST_EXPR_OPERATOR, expr_at, lit_at, none
+};
+use self::gate_diagnostic::{GateReason};
+use self::unknown_types::{fn_node};
+use self::ghost::{EX_STRUCT, marked, erased};
+use self::modes_4axis::{SEAL, OPEN, RESTRICTED, symbol};
+use self::modal_calls::{call};
+use self::modal_control::{block};
+use self::modal_state::{Value, Flow, fail, plain, find_local, read};
+use self::modal_types::{conflict};
+use self::modal_branches::{branches};
+use self::modal_values::{value};
+use self::modal_operators::{operation};
+use self::modal_exits::{exit_value};
+use self::modal_resolve::{function_named};
+
+pub const AND_OP: Str = "&&";
+pub const OR_OP: Str = "||";
+pub const EX_INDEX: u8 = 8;
+pub const EX_TRY: u8 = 9;
+pub const EX_ASSIGN: u8 = 12;
+pub const EX_MATCH: u8 = 14;
+pub const EX_CLOSURE: u8 = 15;
+pub const EX_HANDLE: u8 = 16;
+pub const EX_LOOP: u8 = 17;
+pub const EX_FOR: u8 = 18;
+pub const EX_RANGE: u8 = 19;
+pub const EX_BREAK: u8 = 20;
+pub const EX_RETURN: u8 = 21;
+pub const EX_CONTINUE: u8 = 22;
+
+pub fn visit(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    id: u32,
+    ghost: bool,
+    pass: u8
+) -> Value {
+    if id == none() {
+        return plain(0);
+    }
+    if let Option::Some(_) = s.error {
+        return plain(0);
+    }
+    let e = expr_at(in a, id);
+    if ghost && (e.kind == EX_BINARY || e.kind == EX_UNARY) {
+        s.proof_ops.push(e);
+    }
+    if ghost
+        && (e.kind == EX_LOOP
+            || e.kind == EX_FOR
+            || e.kind == EX_ASSIGN
+            || e.kind == EX_HANDLE
+            || e.kind == EX_TRY
+            || (e.kind == EX_RETURN && !erased(in a, s.result_type))
+            || e.kind == EX_BREAK
+            || e.kind == EX_CONTINUE
+            || e.kind == EX_INDEX)
+    {
+        fail(inout s, GateReason::GhostEffect, e);
+        return plain(0);
+    }
+    if e.kind == EX_NAME {
+        if e.a == symbol(in a, SEAL) || e.a == symbol(in a, OPEN) {
+            fail(inout s, GateReason::Capsule, e);
+        }
+        if find_local(in s, e.a) == s.locals.len() {
+            let mut v = plain(0);
+            v.callable = function_named(in a, e.a);
+            if v.callable != none() && !ghost && erased(in a, fn_node(in a, v.callable).result) {
+                fail(inout s, GateReason::GhostLeak, e);
+            }
+            return v;
+        }
+        return read(inout s, e, ghost, pass);
+    }
+    if e.kind == EX_BLOCK {
+        return block(in a, in g, inout s, e, ghost);
+    }
+    if e.kind == EX_IF || e.kind == EX_MATCH || e.kind == EX_HANDLE {
+        return branches(in a, in g, inout s, e, ghost);
+    }
+    if e.kind == EX_CALL {
+        return call(in a, in g, inout s, e, ghost);
+    }
+    if e.kind == EX_UNARY {
+        if !ghost && marked(in a, id, GHOST_EXPR_OPERATOR) {
+            fail(inout s, GateReason::GhostLeak, e);
+        }
+        return visit(in a, in g, inout s, e.b, ghost, pass);
+    }
+    if e.kind == EX_BINARY && e.a == symbol(in a, MODE_SPEC_TYPE_NAME) {
+        let mut v = visit(in a, in g, inout s, e.b, ghost, pass);
+        let required = lit_at(in a, expr_at(in a, e.c).a).bits;
+        if conflict(v.bits, required) {
+            fail(inout s, GateReason::ModeMismatch, e);
+        }
+        v.bits = v.bits | (required & RESTRICTED);
+        return v;
+    }
+    if e.kind == EX_STRUCT || e.kind == EX_TUPLE || e.kind == EX_FIELD || e.kind == EX_CLOSURE {
+        return value(in a, in g, inout s, id, ghost, pass);
+    }
+    if e.kind == EX_ASSIGN || e.kind == EX_BINARY || e.kind == EX_RANGE || e.kind == EX_INDEX {
+        return operation(in a, in g, inout s, e, ghost, pass);
+    }
+    exit_value(in a, in g, inout s, e, ghost)
+}

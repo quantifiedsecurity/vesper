@@ -1,0 +1,97 @@
+// The ordinary place checker sees nominal usage. Keep only the extra
+// obligations introduced by a stricter binding annotation here.
+use @vesper/ast::{ExprNode};
+use @vesper/front::parse::{MODE_LINEAR_BIT, MODE_AFFINE_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use self::modal_state::{Flow, fail};
+
+pub const LIMITED: u64 = MODE_LINEAR_BIT | MODE_AFFINE_BIT;
+pub copy struct Obligation {
+    id: u64,
+    linear: bool,
+    moved: bool
+}
+
+pub fn acquire(inout s: Flow, bits: u64) {
+    if (bits & LIMITED) != 0 {
+        s.usage.push(Obligation {
+            id: s.locals.len(),
+            linear: (bits & MODE_LINEAR_BIT) != 0,
+            moved: false
+        });
+    }
+}
+
+pub fn consume(inout s: Flow, id: u64, e: ExprNode, pass: u8) {
+    for i in 0..s.usage.len() {
+        if let Option::Some(entry) = s.usage.try_get(i) {
+            if entry.id == id {
+                if entry.moved
+                    || (pass == TyPass::Sink && (id < s.capture_from || id < s.loop_floor))
+                {
+                    fail(inout s, GateReason::Reused, e);
+                } else if pass == TyPass::Sink {
+                    let mut used = entry;
+                    used.moved = true;
+                    s.usage.try_set(i, used);
+                }
+                return;
+            }
+        }
+    }
+}
+
+pub fn exhaust(inout s: Flow, from: u64, e: ExprNode) {
+    for i in 0..s.usage.len() {
+        if let Option::Some(entry) = s.usage.try_get(i) {
+            if entry.id >= from && entry.linear && !entry.moved {
+                fail(inout s, GateReason::Unconsumed, e);
+                return;
+            }
+        }
+    }
+}
+
+pub fn leave(inout s: Flow, mark: u64, e: ExprNode) {
+    if !s.returned {
+        exhaust(inout s, mark, e);
+    }
+    for i in 0..s.usage.len() {
+        if let Option::Some(entry) = s.usage.try_get(i) {
+            if entry.id >= mark {
+                s.usage.truncate(i);
+                return;
+            }
+        }
+    }
+}
+
+pub fn snapshot(in s: Flow) -> ChunkSeq[Obligation] {
+    let mut copy_of_usage = ChunkSeq::new[Obligation]();
+    copy_of_usage.extend(in s.usage.as_slice());
+    copy_of_usage
+}
+
+// A linear owner has to be consumed on both live paths or neither.
+// An affine owner can only be used again if both paths leave it live.
+pub fn join_usage(inout s: Flow, inout joined: ChunkSeq[Obligation], e: ExprNode) {
+    if joined.len() == 0 {
+        joined.extend(in s.usage.as_slice());
+        return;
+    }
+    for i in 0..joined.len() {
+        if let Option::Some(previous) = joined.try_get(i) {
+            if let Option::Some(next) = s.usage.try_get(i) {
+                if previous.moved != next.moved {
+                    if previous.linear {
+                        fail(inout s, GateReason::Unconsumed, e);
+                    }
+                    if next.moved {
+                        joined.try_set(i, next);
+                    }
+                }
+            }
+        }
+    }
+}

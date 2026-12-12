@@ -1,0 +1,64 @@
+use @vesper/ast::{Ast, list_at, list_len, PAT_CONSTRUCTOR, pat_at, none};
+use self::gate_diagnostic::{GateReason, reject_gate};
+use self::unknown_types::{field_node, variant_node, adt_node};
+use self::ghost::{PAIR_WORDS};
+use self::modes_4axis::{EXTERNAL, ERASED, RESTRICTED, annotation};
+use self::modal_projection::{project_field};
+use self::modal_state::{Value, Flow, plain, typed, bind};
+
+const PAT_WILD: u8 = 1;
+pub const PAT_BIND: u8 = 2;
+const PAT_TUPLE: u8 = 4;
+
+pub fn field_value(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> Value {
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        if adt.name == owner {
+            for j in 0..list_len(in a, adt.variants) {
+                let v = variant_node(in a, list_at(in a, adt.variants, j));
+                for k in 0..list_len(in a, v.fields) {
+                    let f = field_node(in a, list_at(in a, v.fields, k));
+                    if f.name == field {
+                        let mut value = typed(in a, in g, f.ty);
+                        value.bits = value.bits | annotation(in a, f.ty);
+                        return value;
+                    }
+                }
+            }
+        }
+    }
+    plain(EXTERNAL)
+}
+
+pub fn pattern(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, id: u32, v: Value, ghost: bool) {
+    let p = pat_at(in a, id);
+    if p.kind == PAT_BIND {
+        bind(inout s, p.a, v, ghost, false);
+    } else if p.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in a, p.b) / PAIR_WORDS) {
+            let pos = wrapping_mul(i, PAIR_WORDS);
+            let field = list_at(in a, p.b, pos);
+            let mut fv = project_field(in a, in g, v, field);
+            if fv.ty == none() {
+                fv = field_value(in a, in g, p.a, field);
+                fv.bits = fv.bits | (v.bits & RESTRICTED);
+            }
+            let child = list_at(in a, p.b, wrapping_add(pos, 1));
+            let sub = pat_at(in a, child);
+            if !ghost && (fv.bits & ERASED) != 0 && sub.kind != PAT_BIND && sub.kind != PAT_WILD {
+                reject_gate(
+                    inout s.error,
+                    GateReason::GhostLeak,
+                    widen_u64(sub.start),
+                    widen_u64(sub.end)
+                );
+                return;
+            }
+            pattern(in a, in g, inout s, child, fv, ghost || (fv.bits & ERASED) != 0);
+        }
+    } else if p.kind == PAT_TUPLE {
+        for i in 0..list_len(in a, p.a) {
+            pattern(in a, in g, inout s, list_at(in a, p.a, i), v, ghost);
+        }
+    }
+}

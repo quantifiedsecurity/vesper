@@ -1,0 +1,112 @@
+// Check higher-order contracts before projection removes the mode wrappers.
+// Function results are covariant, arguments are contravariant. Presence
+// must agree in both directions because it changes the executable ABI.
+use @vesper/ast::{Ast, ExprNode, TYPE_FUNCTION, type_at, expr_at, list_at, list_len, none};
+use self::gate_diagnostic::{GateReason};
+use self::ghost::{PAIR_WORDS, erased};
+use self::unknown_types::{fn_node, param_node};
+use self::modal_state::{Flow, Value, plain, fail};
+use self::modal_graph::{facts};
+use self::modal_types::{conflict, defaults};
+use self::modes_4axis::{base_type};
+
+copy struct Signature {
+    params: u32,
+    result: u32,
+    inferred: u64,
+    pairs: bool
+}
+
+fn signature(in a: Ast, v: Value) -> Option[Signature] {
+    if v.closure != none() {
+        let c = expr_at(in a, v.closure);
+        return Option::Some(Signature {
+            params: c.a,
+            result: c.c,
+            inferred: v.payload_bits,
+            pairs: false
+        });
+    }
+    if v.callable != none() {
+        let f = fn_node(in a, v.callable);
+        return Option::Some(Signature {
+            params: f.params,
+            result: f.result,
+            inferred: 0,
+            pairs: false
+        });
+    }
+    let t = type_at(in a, base_type(in a, v.ty));
+    if t.kind == TYPE_FUNCTION {
+        return Option::Some(Signature { params: t.a, result: t.b, inferred: 0, pairs: true });
+    }
+    Option::None
+}
+
+fn argument_type(in a: Ast, sig: Signature, i: u64) -> u32 {
+    if sig.pairs {
+        return list_at(in a, sig.params, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+    }
+    param_node(in a, list_at(in a, sig.params, i)).ty
+}
+
+pub fn contract(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    want: Value,
+    actual: Value,
+    site: ExprNode
+) {
+    let expected = match signature(in a, want) {
+        Option::Some(sig) => sig,
+        Option::None => {
+            return;
+        },
+    };
+    let provided = match signature(in a, actual) {
+        Option::Some(sig) => sig,
+        Option::None => {
+            return;
+        },
+    };
+    if erased(in a, expected.result) != erased(in a, provided.result) {
+        fail(inout s, GateReason::GhostLeak, site);
+    }
+    let need = facts(in a, in g, expected.result) | expected.inferred;
+    let have = facts(in a, in g, provided.result) | provided.inferred;
+    if conflict(have, defaults(need)) {
+        fail(inout s, GateReason::ModeMismatch, site);
+    }
+    let words = list_len(in a, expected.params);
+    let count = if expected.pairs {
+        words / PAIR_WORDS
+    } else {
+        words
+    };
+    for i in 0..count {
+        let x = argument_type(in a, expected, i);
+        let y = argument_type(in a, provided, i);
+        if erased(in a, x) != erased(in a, y) {
+            fail(inout s, GateReason::GhostLeak, site);
+        }
+        if conflict(facts(in a, in g, x), defaults(facts(in a, in g, y))) {
+            fail(inout s, GateReason::ModeMismatch, site);
+        }
+    }
+}
+
+pub fn typed_contract(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    ty: u32,
+    actual: Value,
+    site: ExprNode
+) {
+    if type_at(in a, base_type(in a, ty)).kind == TYPE_FUNCTION {
+        let mut expected = plain(0);
+        expected.ty = ty;
+        contract(in a, in g, inout s, expected, actual, site);
+    }
+}

@@ -178,6 +178,81 @@ fn reject_json(out: Output, expected_stage: Option<&str>) {
 }
 
 #[test]
+fn extract_replays_ghost_witnesses_and_rejects_a_false_result() {
+    const SOURCE: &str = "ghost linear struct Ticket {}
+@proof fn release(sink t: Ticket) { let Ticket {} = t; }
+ghost measure size(in n: u32) -> u32 { n }
+fn keep[@slot: u32](@0 sink ticket: Ticket, x: u64) -> u64 {
+    let @0 witness = size(in slot);
+    ghost { release(sink ticket); };
+    x
+}
+fn main() -> u64 {
+    let @0 t = Ticket {};
+    keep[@7](@0 sink t, 42)
+}";
+    const PROOFS: &str = "theorem ghost_measure (n : UInt32) : Vesper.size n = n := rfl
+theorem ghost_release (t : Vesper.Ticket) : Vesper.release t = () := by
+  cases t
+  rfl
+theorem ghost_irrelevance (t : Vesper.Ticket) (x : UInt64) (slot : UInt32) :
+    Vesper.keep t x slot = x := by
+  cases t
+  rfl
+theorem ghost_entry : Vesper.main = (42 : UInt64) := rfl";
+    const FALSE_CLAIM: &str = "theorem wrong : Vesper.main = (43 : UInt64) := rfl";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(lean) = lean() else { return };
+    let fixture = Fixture::new(SOURCE.as_bytes());
+    let path = fixture.root.join("Ghost.lean");
+    let verify = |proofs: &str| {
+        fs::write(&path, proofs).unwrap();
+        fixture.verify(&[
+            "--extract",
+            "--lean",
+            lean.to_str().unwrap(),
+            "--proofs",
+            path.to_str().unwrap(),
+            "--json",
+        ])
+    };
+    let out = verify(PROOFS);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "kernel_checked");
+    assert_eq!(
+        report["omitted_executable_definitions"],
+        serde_json::json!([])
+    );
+    let audit = &report["audit"];
+    assert_eq!(audit["kernel_replayed"], true);
+    let mut names = audit["theorems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|theorem| {
+            assert_eq!(theorem["axioms"], serde_json::json!([]));
+            theorem["name"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "ghost_entry",
+            "ghost_irrelevance",
+            "ghost_measure",
+            "ghost_release"
+        ]
+    );
+    reject_json(verify(FALSE_CLAIM), Some("compile"));
+}
+
+#[test]
 fn extract_rejects_valid_unrelated_artifact_under_current_source_cache_key() {
     use vesper_loom_cas::{DerivationInputs, Domain, Store};
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());

@@ -1,0 +1,93 @@
+use @vesper/ast::{Ast, list_at, list_len, FnNode, PatNode, VariantNode, PAT_CONSTRUCTOR};
+use self::unknown_types::{param_node, fn_node, field_node, variant_node, adt_node};
+use @vesper/check-data::util::{n32, u32_at};
+use @vesper-std/arena::{idx_from_raw};
+use self::pact_ast::{list_new};
+use self::ghost::{PAIR_WORDS, erased};
+use self::modes_4axis::{ERASED, bound};
+
+const ITEM_ADT: u8 = 1;
+const ITEM_FUNCTION: u8 = 2;
+
+pub fn ghost_field(in a: Ast, name: u32, field: u32) -> bool {
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        if adt.name == name {
+            for j in 0..list_len(in a, adt.variants) {
+                let v = variant_node(in a, list_at(in a, adt.variants, j));
+                for k in 0..list_len(in a, v.fields) {
+                    let f = field_node(in a, list_at(in a, v.fields, k));
+                    if f.name == field {
+                        return erased(in a, f.ty);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn kept_fields(in a: Ast, inout b: Ast, name: u32, list: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..(list_len(in a, list) / PAIR_WORDS) {
+        let pos = wrapping_mul(i, PAIR_WORDS);
+        let field = list_at(in a, list, pos);
+        if !ghost_field(in a, name, field) {
+            ids.push(field);
+            ids.push(list_at(in a, list, wrapping_add(pos, 1)));
+        }
+    }
+    list_new(inout b, in ids)
+}
+
+pub fn erase_items(in a: Ast, inout b: Ast) {
+    b.m_items.clear();
+    for i in 0..a.m_items.len() {
+        let id = u32_at(in a.m_items, i);
+        if let Option::Some(item) = a.items.at(widen_u64(id)) {
+            if item.kind == ITEM_ADT {
+                let adt = adt_node(in a, widen_u64(item.node));
+                if (bound(in a, adt.name, adt.name) & ERASED) != 0 {
+                    continue;
+                }
+            }
+            if item.kind == ITEM_FUNCTION && erased(in a, fn_node(in a, item.node).result) {
+                continue;
+            }
+            b.m_items.push(id);
+        }
+    }
+    for i in 0..a.fns.len() {
+        let mut f = fn_node(in a, n32(i));
+        let mut params = ChunkSeq::new[u32]();
+        for j in 0..list_len(in a, f.params) {
+            let id = list_at(in a, f.params, j);
+            if !erased(in a, param_node(in a, id).ty) {
+                params.push(id);
+            }
+        }
+        f.params = list_new(inout b, in params);
+        b.fns.set(idx_from_raw[FnNode](n32(i)), f);
+    }
+    for i in 0..a.variants.len() {
+        let mut v = variant_node(in a, n32(i));
+        let mut fields = ChunkSeq::new[u32]();
+        for j in 0..list_len(in a, v.fields) {
+            let id = list_at(in a, v.fields, j);
+            if !erased(in a, field_node(in a, id).ty) {
+                fields.push(id);
+            }
+        }
+        v.fields = list_new(inout b, in fields);
+        b.variants.set(idx_from_raw[VariantNode](n32(i)), v);
+    }
+    for i in 0..a.pats.len() {
+        if let Option::Some(p) = a.pats.at(i) {
+            if p.kind == PAT_CONSTRUCTOR {
+                let mut pattern = p;
+                pattern.b = kept_fields(in a, inout b, p.a, p.b);
+                b.pats.set(idx_from_raw[PatNode](n32(i)), pattern);
+            }
+        }
+    }
+}

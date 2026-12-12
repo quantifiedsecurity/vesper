@@ -629,6 +629,7 @@ fn adt_groups(world: &World) -> Vec<Vec<&Adt>> {
 }
 
 pub fn extract(world: &World) -> Result<String, String> {
+    let world = world.proof_world.as_deref().unwrap_or(world);
     (LEAN_EXTRACT.get().unwrap_or(&RUST_LEAN_EXTRACT).extract)(world)
 }
 
@@ -666,6 +667,7 @@ pub fn extract_module(world: &World) -> Result<Module, String> {
 /// The module plus, per source function, whether the kernel sees a total
 /// definition, and which functions received contract propositions.
 pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
+    let world = world.proof_world.as_deref().unwrap_or(world);
     let prepared = generator_callback_world(world)?;
     let world = prepared.as_ref().unwrap_or(world);
     let mut declarations = prelude()?;

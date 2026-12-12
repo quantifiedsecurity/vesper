@@ -48,6 +48,7 @@ pub const GHOST_MEASURE: SyntaxKind = SyntaxKind(250);
 pub const GHOST_INDEX_BINDER: SyntaxKind = SyntaxKind(251);
 pub const GHOST_INDEX_ARGUMENT: SyntaxKind = SyntaxKind(252);
 pub const QUOTIENT_METHOD_ATTRIBUTE: SyntaxKind = SyntaxKind(253);
+const PROOF_ATTRIBUTE: &str = "proof";
 const LATER_TYPE_SPELLING: &str = "Later";
 mod effect_aliases;
 mod generators;
@@ -1474,7 +1475,8 @@ impl<'a> Parser<'a> {
         out
     }
     fn ghost_field_ahead(&self, at: usize) -> bool {
-        self.at_word(at, "ghost") && (self.nth(at + 1) == K::Lower || self.at_mode(at + 1))
+        self.at_zero(at)
+            || (self.at_word(at, "ghost") && (self.nth(at + 1) == K::Lower || self.at_mode(at + 1)))
     }
     fn fip_attr(&mut self) -> bool {
         if self.at(K::At) && self.at_word(1, "fip") {
@@ -1702,6 +1704,7 @@ impl<'a> Parser<'a> {
             && !self.at_quotient(0)
             && !self.at_ghost_decl(0)
             && !self.at_ghost_measure()
+            && !self.at_proof_fn()
             && !self.at_decl_mode_spec(0)
             && !matches!(
                 self.text(0),
@@ -1848,7 +1851,7 @@ impl<'a> Parser<'a> {
                 public,
             ));
         }
-        if self.at_ghost_measure() {
+        if self.at_ghost_measure() || self.at_proof_fn() {
             return Some((Item::Function(Box::new(self.function(false, false))), false));
         }
         if self.at_word(0, "type") {
@@ -1890,11 +1893,11 @@ impl<'a> Parser<'a> {
         }
         let ghost = if self.at_ghost_decl(0) {
             self.trivia();
-            let span = self.span();
+            let start = self.start();
             self.builder.start_node(GHOST_DECL_MODIFIER);
-            self.bump_token();
+            self.bump_ghost();
             self.builder.finish_node();
-            Some(span)
+            Some(start..self.end())
         } else {
             None
         };
@@ -2214,7 +2217,9 @@ impl<'a> Parser<'a> {
     }
 
     fn at_ghost_decl(&self, offset: usize) -> bool {
-        self.at_word(offset, "ghost")
+        let zero = self.at_zero(offset);
+        let offset = offset + usize::from(zero);
+        (zero || self.at_word(offset, "ghost"))
             && (matches!(self.nth(offset + 1), K::Struct | K::Enum)
                 || ((self.at_mode(offset + 1) || self.at_word(offset + 1, "wire"))
                     && matches!(self.nth(offset + 2), K::Struct | K::Enum))
@@ -2223,6 +2228,10 @@ impl<'a> Parser<'a> {
                         self.nth(self.mode_prefix_end(offset + 1)),
                         K::Struct | K::Enum
                     )))
+    }
+
+    fn at_proof_fn(&self) -> bool {
+        self.at(K::At) && self.at_word(1, PROOF_ATTRIBUTE) && self.nth(2) == K::Fn
     }
 
     fn at_ghost_measure(&self) -> bool {
@@ -2357,6 +2366,13 @@ impl<'a> Parser<'a> {
     ) -> crate::macro_source::FunctionHeader {
         let start = self.start();
         let measure = self.at_ghost_measure();
+        let proof = self.at_proof_fn();
+        if proof {
+            self.trivia();
+            self.builder.start_node(GHOST_DECL_MODIFIER);
+            self.bump_ghost();
+            self.builder.finish_node();
+        }
         if measure {
             self.trivia();
             self.builder.start_node(GHOST_MEASURE);
@@ -2394,6 +2410,9 @@ impl<'a> Parser<'a> {
         } else {
             default_result
         };
+        // A legacy proof helper is a ghost function, even with implicit
+        // unit result. Keep its body for ownership, purity and Lean.
+        let result = Self::ghost_type(result, proof);
         let mut effects = self.effects();
         region_parameters_into_row(&mut effects, regions);
         if self.at_word(0, "where") {
@@ -2650,10 +2669,12 @@ impl<'a> Parser<'a> {
         let mut out = vec![];
         while !self.at(end) && !self.at(K::Eof) {
             let start = self.start();
-            let ghost = matches!(
-                self.nth(1),
-                K::Lower | K::SelfKw | K::In | K::Inout | K::Out | K::Sink
-            ) && self.eat_ghost_type_modifier();
+            let ghost = (self.at_zero(0)
+                || matches!(
+                    self.nth(1),
+                    K::Lower | K::SelfKw | K::In | K::Inout | K::Out | K::Sink
+                ))
+                && self.eat_ghost_type_modifier();
             let (outer_pass, outer_explicit) = self.pass();
             let receiver = self.at(K::SelfKw);
             let name = self.lower();
@@ -2843,6 +2864,9 @@ impl<'a> Parser<'a> {
                 self.error("expected mode qualifier");
                 break;
             };
+            if modes & axis != 0 {
+                self.error("duplicate mode qualifier");
+            }
             self.bump_token();
             modes |= axis;
             if !self.eat(K::Plus) {
@@ -2878,36 +2902,47 @@ impl<'a> Parser<'a> {
             mode,
         }
     }
+    fn at_zero(&self, offset: usize) -> bool {
+        self.nth(offset) == K::At && self.text(offset + 1) == "0"
+    }
+
+    fn bump_ghost(&mut self) {
+        self.eat(K::At);
+        self.bump_token();
+    }
+
     fn eat_ghost_type_modifier(&mut self) -> bool {
-        if !self.at_word(0, "ghost") {
+        if !self.at_zero(0) && !self.at_word(0, "ghost") {
             return false;
         }
         self.trivia();
         self.builder.start_node(GHOST_TYPE_MODIFIER);
-        self.bump_token();
+        self.bump_ghost();
         self.builder.finish_node();
         true
     }
 
     fn ghost_signature_type(&mut self) -> bool {
-        matches!(
-            self.nth(1),
-            K::Upper
-                | K::Lower
-                | K::LParen
-                | K::LBracket
-                | K::Lt
-                | K::Fn
-                | K::Copy
-                | K::Affine
-                | K::Linear
-                | K::At
-                | K::SelfKw
-                | K::In
-                | K::Inout
-                | K::Out
-                | K::Sink
-        ) && self.eat_ghost_type_modifier()
+        (self.at_zero(0)
+            || matches!(
+                self.nth(1),
+                K::Upper
+                    | K::Lower
+                    | K::LParen
+                    | K::LBracket
+                    | K::Lt
+                    | K::Fn
+                    | K::Copy
+                    | K::Affine
+                    | K::Linear
+                    | K::At
+                    | K::SelfKw
+                    | K::In
+                    | K::Inout
+                    | K::Out
+                    | K::Sink
+            ))
+            && self.eat_ghost_type_modifier()
     }
 
     fn ghost_type(ty: Type, ghost: bool) -> Type {
@@ -3799,25 +3834,26 @@ impl<'a> Parser<'a> {
             }
             let let_keyword = self.span();
             if self.eat(K::Let) {
-                let ghost = self.at_word(0, "ghost")
-                    && matches!(
-                        self.nth(1),
-                        K::Lower
-                            | K::Upper
-                            | K::LParen
-                            | K::LBracket
-                            | K::Int
-                            | K::SuffixedInt
-                            | K::Character
-                            | K::Byte
-                            | K::True
-                            | K::False
-                            | K::Minus
-                    );
+                let ghost = self.at_zero(0)
+                    || self.at_word(0, "ghost")
+                        && matches!(
+                            self.nth(1),
+                            K::Lower
+                                | K::Upper
+                                | K::LParen
+                                | K::LBracket
+                                | K::Int
+                                | K::SuffixedInt
+                                | K::Character
+                                | K::Byte
+                                | K::True
+                                | K::False
+                                | K::Minus
+                        );
                 if ghost {
                     self.trivia();
                     self.builder.start_node(GHOST_LET_MODIFIER);
-                    self.bump_token();
+                    self.bump_ghost();
                     self.builder.finish_node();
                 }
                 // `let mut` (manuscript `LetStmt`); `mut` is a contextual word.
@@ -5149,7 +5185,7 @@ impl<'a> Parser<'a> {
             if ghost {
                 self.trivia();
                 self.builder.start_node(GHOST_ARG_MODIFIER);
-                self.bump_token();
+                self.bump_ghost();
                 self.builder.finish_node();
             }
             let (pass, explicit) = self.pass();
@@ -5285,30 +5321,31 @@ impl<'a> Parser<'a> {
         self.record_expr(result)
     }
     fn ghost_expression_starts(&self) -> bool {
-        self.at_word(0, "ghost")
-            && self.tokens[self.index(0)].span.end < self.tokens[self.index(1)].span.start
-            && !(self.no_struct && self.nth(1) == K::LBrace)
-            && matches!(
-                self.nth(1),
-                K::Lower
-                    | K::Upper
-                    | K::SelfKw
-                    | K::LParen
-                    | K::LBrace
-                    | K::LBracket
-                    | K::Int
-                    | K::Float
-                    | K::String
-                    | K::ByteString
-                    | K::Character
-                    | K::Byte
-                    | K::SuffixedInt
-                    | K::SuffixedFloat
-                    | K::True
-                    | K::False
-                    | K::If
-                    | K::Match
-            )
+        self.at_zero(0)
+            || self.at_word(0, "ghost")
+                && self.tokens[self.index(0)].span.end < self.tokens[self.index(1)].span.start
+                && !(self.no_struct && self.nth(1) == K::LBrace)
+                && matches!(
+                    self.nth(1),
+                    K::Lower
+                        | K::Upper
+                        | K::SelfKw
+                        | K::LParen
+                        | K::LBrace
+                        | K::LBracket
+                        | K::Int
+                        | K::Float
+                        | K::String
+                        | K::ByteString
+                        | K::Character
+                        | K::Byte
+                        | K::SuffixedInt
+                        | K::SuffixedFloat
+                        | K::True
+                        | K::False
+                        | K::If
+                        | K::Match
+                )
     }
 
     fn primary_inner(&mut self) -> Expr {
@@ -5319,7 +5356,7 @@ impl<'a> Parser<'a> {
         if self.ghost_expression_starts() {
             self.trivia();
             self.builder.start_node(GHOST_EXPRESSION);
-            self.bump_token();
+            self.bump_ghost();
             let operand = self.primary();
             self.builder.finish_node();
             return Expr {

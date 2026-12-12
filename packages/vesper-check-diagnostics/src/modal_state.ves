@@ -1,0 +1,153 @@
+use @vesper/ast::{Ast, list_at, none, ExprNode, type_at, type_name};
+use @vesper/front::parse::{MODE_LIFO_BIT, MODE_CONTENDED_BIT, MODE_PINNED_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason, GateDiagnostic, reject_gate};
+use @vesper/check-data::util::{u64_at};
+use self::modes_4axis::{CAPSULE, EXTERNAL, OWNED, symbol, base_type, annotation};
+use self::modal_usage::{Obligation, LIMITED, acquire, consume};
+use self::modal_graph::{facts};
+
+// Lexical binding identities are indices, never source spellings. A branch
+// can only pop a suffix of the incoming stack. Local guards must be gone
+// at the end of their scope, so equal depths at a join imply equal stacks.
+pub copy struct Value {
+    name: u32,
+    ty: u32,
+    callable: u32,
+    closure: u32,
+    bits: u64,
+    payload: u32,
+    payload_bits: u64
+}
+
+pub copy struct Local {
+    name: u32,
+    value: Value,
+    ghost: bool,
+    borrowed: bool
+}
+
+pub struct Flow {
+    locals: ChunkSeq[Local],
+    stack: ChunkSeq[u64],
+    proof_ops: ChunkSeq[ExprNode],
+    error: Option[GateDiagnostic],
+    owner: u32,
+    result: u64,
+    result_type: u32,
+    loop_depth: u32,
+    loop_floor: u64,
+    usage: ChunkSeq[Obligation],
+    breaks: u64,
+    capture_from: u64,
+    closed_ghost: bool,
+    captures: u64,
+    returned: bool
+}
+
+pub fn fail(inout s: Flow, reason: GateReason, e: ExprNode) {
+    if let Option::None = s.error {
+        reject_gate(inout s.error, reason, widen_u64(e.start), widen_u64(e.end));
+    }
+}
+
+pub fn plain(bits: u64) -> Value {
+    Value {
+        name: none(),
+        ty: none(),
+        callable: none(),
+        closure: none(),
+        bits: bits,
+        payload: none(),
+        payload_bits: MODE_PINNED_BIT | OWNED
+    }
+}
+
+pub fn typed(in a: Ast, in g: ChunkSeq[u64], t: u32) -> Value {
+    let base = base_type(in a, t);
+    let mut v = plain(facts(in a, in g, t) | (annotation(in a, t) & LIMITED));
+    v.ty = t;
+    v.name = type_name(in a, base);
+    if v.name != none() && v.name == symbol(in a, CAPSULE) {
+        let inner = list_at(in a, type_at(in a, base).b, 0);
+        v.payload = type_name(in a, base_type(in a, inner));
+        v.payload_bits = facts(in a, in g, inner);
+    }
+    v
+}
+
+pub fn bind(inout s: Flow, name: u32, v: Value, ghost: bool, borrowed: bool) {
+    if !borrowed && (v.bits & MODE_LIFO_BIT) != 0 {
+        s.stack.push(s.locals.len());
+    }
+    if !borrowed {
+        acquire(inout s, v.bits);
+    }
+    s.locals.push(Local { name: name, value: v, ghost: ghost, borrowed: borrowed });
+}
+
+pub fn find_local(in s: Flow, name: u32) -> u64 {
+    let mut i = s.locals.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if let Option::Some(local) = s.locals.try_get(i) {
+            if local.name == name {
+                return i;
+            }
+        }
+    }
+    s.locals.len()
+}
+
+fn active_guard(in s: Flow, id: u64) -> bool {
+    for i in 0..s.stack.len() {
+        if u64_at(in s.stack, i) == id {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read(inout s: Flow, e: ExprNode, ghost: bool, pass: u8) -> Value {
+    let id = find_local(in s, e.a);
+    if let Option::Some(local) = s.locals.try_get(id) {
+        let bits = local.value.bits;
+        if !ghost && local.ghost {
+            fail(inout s, GateReason::GhostLeak, e);
+        }
+        if ghost
+            && !local.ghost
+            && (s.closed_ghost
+                || pass == TyPass::Inout
+                || (pass == TyPass::Sink && (bits & (OWNED | MODE_LIFO_BIT | LIMITED)) != 0))
+        {
+            fail(inout s, GateReason::GhostEffect, e);
+        }
+        if id < s.capture_from {
+            s.captures = s.captures | bits;
+            if (bits & MODE_LIFO_BIT) != 0 && !local.borrowed {
+                fail(inout s, GateReason::Lifo, e);
+            }
+        }
+        if (bits & MODE_CONTENDED_BIT) != 0 && pass == TyPass::Inout {
+            fail(inout s, GateReason::ModeMismatch, e);
+        }
+        if (bits & MODE_LIFO_BIT) != 0 && !local.borrowed && !active_guard(in s, id) {
+            fail(inout s, GateReason::Lifo, e);
+        }
+        if (bits & MODE_LIFO_BIT) != 0
+            && pass != TyPass::In
+            && (local.borrowed || pass != TyPass::Sink || s.stack.pop() != Option::Some(id))
+        {
+            fail(inout s, GateReason::Lifo, e);
+        }
+        consume(inout s, id, e, pass);
+        let mut v = local.value;
+        v.bits = v.bits ^ (v.bits & LIMITED);
+        if local.borrowed {
+            v.bits = v.bits | EXTERNAL;
+        }
+        return v;
+    }
+    plain(0)
+}

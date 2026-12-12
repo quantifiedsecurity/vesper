@@ -1,0 +1,79 @@
+use @vesper/ast::{Ast, ExprNode, EX_NAME, EX_CALL, EX_UNARY, EX_BINARY, expr_at, list_len, none};
+use @vesper/check-data::util::{n32};
+use self::modal_flow::{EX_INDEX, EX_TRY, EX_ASSIGN, EX_HANDLE, EX_LOOP, EX_FOR};
+use self::linear::{WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL};
+use self::modes_4axis::{symbol};
+use self::unknown_types::{fn_node};
+use self::modal_resolve::{function_named};
+
+pub fn intrinsic(in a: Ast, name: u32) -> bool {
+    name != none()
+        && (name == symbol(in a, WRAPPING_ADD)
+            || name == symbol(in a, WRAPPING_SUB)
+            || name == symbol(in a, WRAPPING_MUL))
+}
+
+pub fn pure_signature(in a: Ast, id: u32) -> bool {
+    let f = fn_node(in a, id);
+    if f.body == none() {
+        return false;
+    }
+    if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
+        return row.tail == none() && list_len(in a, row.instances) == 0;
+    }
+    true
+}
+
+// Only total, acyclic calls can disappear. Check transitively, including
+// helpers whose signature happens to have an empty effect row.
+pub fn total(
+    in a: Ast,
+    id: u32,
+    inout active: ChunkSeq[u32],
+    inout ops: ChunkSeq[ExprNode]
+) -> bool {
+    for i in 0..active.len() {
+        if active.try_get(i) == Option::Some(id) {
+            return false;
+        }
+    }
+    if !pure_signature(in a, id) {
+        return false;
+    }
+    let f = fn_node(in a, id);
+    active.push(id);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.start < f.start || x.end > f.end {
+            continue;
+        }
+        if x.kind == EX_LOOP
+            || x.kind == EX_FOR
+            || x.kind == EX_TRY
+            || x.kind == EX_HANDLE
+            || x.kind == EX_ASSIGN
+            || x.kind == EX_INDEX
+        {
+            return false;
+        }
+        if x.kind == EX_BINARY || x.kind == EX_UNARY {
+            ops.push(x);
+        }
+        if x.kind == EX_CALL {
+            let target = expr_at(in a, x.a);
+            if target.kind == EX_NAME
+                && intrinsic(in a, target.a)
+                && function_named(in a, target.a) == none()
+            {
+                continue;
+            }
+            if target.kind != EX_NAME
+                || !total(in a, function_named(in a, target.a), inout active, inout ops)
+            {
+                return false;
+            }
+        }
+    }
+    active.pop();
+    true
+}

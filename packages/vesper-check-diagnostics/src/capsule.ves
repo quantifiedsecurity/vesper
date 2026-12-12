@@ -1,0 +1,77 @@
+use @vesper/ast::{
+    Ast, expr_at, FnNode, FieldNode, PAT_CONSTRUCTOR, ExprNode, TypeNode, EX_CALL, EX_NAME,
+    TYPE_NAMED, type_at, list_at, list_len, none
+};
+use @vesper/check-data::util::{n32};
+use self::unknown_types::{fn_node, field_node};
+use @vesper/ast::lower::{lower_source};
+use @vesper/ast::merge::{append_items};
+use @vesper-std/arena::{idx_from_raw};
+use self::ghost::{EX_STRUCT, argument};
+use self::modes_4axis::{SEAL, OPEN, PAYLOAD, CAPSULE, symbol, base_type};
+
+// The nominal proof projection checks the sink and the payload type. No
+// wrapper, intrinsic call or allocation survives in the runtime projection.
+pub fn representation(in a: Ast, id: u32, runtime: bool) -> TypeNode {
+    let t = type_at(in a, base_type(in a, id));
+    if runtime && t.kind == TYPE_NAMED && t.a == symbol(in a, CAPSULE) && list_len(in a, t.b) == 1 {
+        return representation(in a, list_at(in a, t.b, 0), runtime);
+    }
+    t
+}
+
+pub fn transfer(in a: Ast, e: ExprNode) -> u32 {
+    if e.kind == EX_CALL && list_len(in a, e.c) == 1 {
+        let callee = expr_at(in a, e.a);
+        if callee.kind == EX_NAME
+            && (callee.a == symbol(in a, SEAL) || callee.a == symbol(in a, OPEN))
+        {
+            return argument(in a, list_at(in a, e.c, 0)).expr;
+        }
+    }
+    none()
+}
+
+// The unspellable field prevents clients from projecting or fabricating
+// a sealed value. Its only constructors/destructors are these sink calls.
+const CAPSULE_DEFS: Str = "struct Capsule[T] { payload: T } fn seal[T](sink x: T) -> Capsule[T] { Capsule { payload: x } } fn open[T](sink x: Capsule[T]) -> T { let Capsule { payload: y } = x; y }";
+
+pub fn capsule_prelude(inout b: Ast, end: u64) {
+    let mut src = String::new();
+    for _ in 0..end {
+        src.push_str(in " ");
+    }
+    src.push_str(in CAPSULE_DEFS);
+    let mut extra = lower_source(in src.as_str()).ast;
+    let payload = extra.names.intern(in PAYLOAD).id();
+    let mut field = field_node(in extra, 0);
+    field.name = payload;
+    extra.fields.set(idx_from_raw[FieldNode](0), field);
+    for i in 0..extra.fns.len() {
+        let mut f = fn_node(in extra, n32(i));
+        f.name = if i == 0 {
+            extra.names.intern(in SEAL).id()
+        } else {
+            extra.names.intern(in OPEN).id()
+        };
+        extra.fns.set(idx_from_raw[FnNode](n32(i)), f);
+    }
+    for i in 0..extra.exprs.len() {
+        let e = expr_at(in extra, n32(i));
+        if e.kind == EX_STRUCT {
+            if let Option::Some(list) = extra.lists.at(widen_u64(e.b)) {
+                extra.pool.try_set(widen_u64(list.first), payload);
+            }
+        }
+    }
+    for i in 0..extra.pats.len() {
+        if let Option::Some(p) = extra.pats.at(i) {
+            if p.kind == PAT_CONSTRUCTOR {
+                if let Option::Some(list) = extra.lists.at(widen_u64(p.b)) {
+                    extra.pool.try_set(widen_u64(list.first), payload);
+                }
+            }
+        }
+    }
+    append_items(inout b, in extra);
+}

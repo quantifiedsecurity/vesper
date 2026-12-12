@@ -1,0 +1,128 @@
+use @vesper/ast::{
+    Ast, EX_NAME, expr_at, list_at, list_len, none, ExprNode, GHOST_ARG_OPERATOR, type_at,
+    TYPE_FUNCTION, type_name
+};
+use @vesper/front::parse::{MODE_LIFO_BIT, MODE_CONTENDED_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use self::unknown_types::{param_node, fn_node};
+use self::modal_flow::{visit};
+use self::ghost::{PAIR_WORDS, marked, erased, argument};
+use self::modes_4axis::{
+    CAPSULE, SEAL, OPEN, OWNED, RESTRICTED, UNSEALABLE, symbol, bound, base_type
+};
+use self::modal_state::{Value, Flow, fail, plain, typed};
+use self::modal_types::{mentions, requirements, compatible, conflict};
+use self::modal_graph::{facts};
+use self::index_binders::{generic_name};
+use self::modal_signatures::{typed_contract};
+use self::modal_storage::{allocation};
+use self::modal_builtins::{destination, operand};
+use self::modal_resolve::{resolve, check_arguments};
+use self::ghost_purity::{total, intrinsic};
+
+pub fn call(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: bool) -> Value {
+    let target = expr_at(in a, e.a);
+    let name = if target.kind == EX_NAME {
+        target.a
+    } else {
+        none()
+    };
+    let seal = name != none() && name == symbol(in a, SEAL);
+    let open = name != none() && name == symbol(in a, OPEN);
+    let (id, receiver, indirect) = resolve(in a, in g, inout s, e, ghost, seal || open);
+    let mut f = fn_node(in a, id);
+    let sig = type_at(in a, base_type(in a, indirect.ty));
+    if indirect.closure != none() {
+        let c = expr_at(in a, indirect.closure);
+        f.params = c.a;
+        f.result = c.c;
+    } else if sig.kind == TYPE_FUNCTION {
+        f.result = sig.b;
+    }
+    if ghost {
+        let mut active = ChunkSeq::new[u32]();
+        if !(id == none() && intrinsic(in a, name))
+            && !total(in a, id, inout active, inout s.proof_ops)
+        {
+            fail(inout s, GateReason::GhostEffect, e);
+        }
+    } else if erased(in a, f.result) {
+        fail(inout s, GateReason::GhostLeak, e);
+    }
+    check_arguments(in a, in g, inout s, e, f);
+    let mut result = if f.result == none() {
+        allocation(in a, in g, name, e)
+    } else {
+        typed(in a, in g, f.result)
+    };
+    result.bits = result.bits | (bound(in a, f.name, result.name) & RESTRICTED);
+    if indirect.closure != none() {
+        result.bits = result.bits | indirect.payload_bits;
+    }
+    let element = if id == none() {
+        destination(in a, in g, inout s, target, inout result)
+    } else {
+        Option::None
+    };
+    for i in 0..wrapping_add(list_len(in a, e.c), receiver) {
+        let self_arg = i < receiver;
+        let mut arg = argument(in a, list_at(in a, e.c, wrapping_sub(i, receiver)));
+        let mut p = param_node(in a, list_at(in a, f.params, i));
+        if self_arg {
+            arg.expr = target.a;
+        }
+        if sig.kind == TYPE_FUNCTION && id == none() && indirect.closure == none() {
+            let pos = wrapping_mul(i, PAIR_WORDS);
+            p.pass = wrapping_u8(list_at(in a, sig.a, pos));
+            p.ty = list_at(in a, sig.a, wrapping_add(pos, 1));
+        }
+        let proof = marked(in a, arg.expr, GHOST_ARG_OPERATOR);
+        if proof != erased(in a, p.ty) {
+            fail(inout s, GateReason::GhostLeak, expr_at(in a, arg.expr));
+        }
+        let pass = if p.ty == none() { arg.pass } else { p.pass };
+        let v = visit(in a, in g, inout s, arg.expr, ghost || proof, pass);
+        if id == none() {
+            operand(in a, inout s, e, name, i, element, v, inout result);
+        }
+        if seal {
+            if arg.pass != TyPass::Sink || (v.bits & OWNED) == 0 || (v.bits & UNSEALABLE) != 0 {
+                fail(inout s, GateReason::Capsule, e);
+            }
+            result = plain(OWNED);
+            result.name = symbol(in a, CAPSULE);
+            result.payload = v.name;
+            result.payload_bits = v.bits;
+        } else if open {
+            result = plain(v.payload_bits);
+            result.name = v.payload;
+        }
+        typed_contract(in a, in g, inout s, p.ty, v, expr_at(in a, arg.expr));
+        if !compatible(in a, p.ty, v.ty, f, e.b) {
+            fail(inout s, GateReason::GhostIndex, expr_at(in a, arg.expr));
+        }
+        let required = requirements(in a, in g, f, p.ty);
+        if (v.bits & MODE_LIFO_BIT) != 0
+            && pass == TyPass::Sink
+            && ((facts(in a, in g, p.ty) | required) & MODE_LIFO_BIT) == 0
+        {
+            fail(inout s, GateReason::Lifo, e);
+        }
+        if conflict(v.bits, required)
+            || ((v.bits & MODE_CONTENDED_BIT) != 0 && pass == TyPass::Inout)
+        {
+            fail(inout s, GateReason::ModeMismatch, expr_at(in a, arg.expr));
+        }
+        for j in 0..list_len(in a, f.generics) {
+            let generic = generic_name(in a, f.generics, j);
+            if mentions(in a, p.ty, generic) && mentions(in a, f.result, generic) {
+                if type_name(in a, base_type(in a, f.result)) == generic {
+                    result = v;
+                }
+                result.bits = result.bits | (v.bits & RESTRICTED);
+            }
+        }
+    }
+    result
+}

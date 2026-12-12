@@ -1,0 +1,123 @@
+use @vesper/ast::{Ast, EX_TUPLE, EX_FIELD, expr_at, list_at, list_len, none};
+use @vesper/front::parse::{MODE_LIFO_BIT, MODE_CONTENDED_BIT};
+use @vesper/check-data::types::{TyPass};
+use self::gate_diagnostic::{GateReason};
+use self::unknown_types::{param_node, fn_node};
+use self::modal_flow::{visit};
+use self::ghost::{EX_STRUCT, PAIR_WORDS, erased};
+use self::modes_4axis::{CAPSULE, EXTERNAL, ERASED, OWNED, symbol};
+use self::modal_projection::{project_field};
+use self::modal_patterns::{field_value};
+use self::modal_state::{Value, Flow, fail, plain, typed, bind};
+use self::modal_types::{defaults, requirements, conflict};
+use self::modal_usage::{leave};
+use self::modal_graph::{nominal};
+use self::ghost_items::{ghost_field};
+
+pub fn value(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    id: u32,
+    ghost: bool,
+    pass: u8
+) -> Value {
+    let e = expr_at(in a, id);
+    if e.kind == EX_STRUCT || e.kind == EX_TUPLE {
+        let record = e.kind == EX_STRUCT;
+        let list = if record { e.b } else { e.a };
+        let step: u64 = if record { PAIR_WORDS } else { 1 };
+        let mut result = plain(0);
+        if record {
+            result.name = e.a;
+            result.bits = nominal(in a, in g, e.a);
+            if !ghost && (result.bits & ERASED) != 0 {
+                fail(inout s, GateReason::GhostLeak, e);
+            }
+            if e.a == symbol(in a, CAPSULE) {
+                fail(inout s, GateReason::Capsule, e);
+            }
+        }
+        let words = list_len(in a, list);
+        let count = if record { words / PAIR_WORDS } else { words };
+        for i in 0..count {
+            let pos = wrapping_mul(i, step);
+            let proof = record && ghost_field(in a, e.a, list_at(in a, list, pos));
+            let child = list_at(in a, list, wrapping_sub(wrapping_add(pos, step), 1));
+            let v = visit(in a, in g, inout s, child, ghost || proof, TyPass::Sink);
+            if record {
+                let field = field_value(in a, in g, e.a, list_at(in a, list, pos));
+                if conflict(v.bits, field.bits | defaults(field.bits)) {
+                    fail(inout s, GateReason::FieldMode, e);
+                }
+            }
+            if (v.bits & MODE_LIFO_BIT) != 0 {
+                fail(inout s, GateReason::FieldMode, e);
+            }
+            if !proof {
+                result.bits = result.bits | v.bits;
+            }
+        }
+        return result;
+    }
+    if e.kind == EX_FIELD {
+        let v = visit(in a, in g, inout s, e.a, ghost, TyPass::In);
+        let mut field = project_field(in a, in g, v, e.b);
+        if !ghost && (field.bits & ERASED) != 0 {
+            fail(inout s, GateReason::GhostLeak, e);
+        }
+        if (field.bits & OWNED) != 0 || pass == TyPass::Inout {
+            field.bits = field.bits | (v.bits & (MODE_CONTENDED_BIT | EXTERNAL));
+        }
+        if pass == TyPass::Inout && (field.bits & MODE_CONTENDED_BIT) != 0 {
+            fail(inout s, GateReason::ModeMismatch, e);
+        }
+        return field;
+    }
+    {
+        let mark = s.locals.len();
+        let old = s.capture_from;
+        let previous = s.captures;
+        let saved_result = s.result;
+        let saved_type = s.result_type;
+        let saved_depth = s.loop_depth;
+        s.result_type = e.c;
+        s.loop_depth = none();
+        let mut outer = ChunkSeq::new[u64]();
+        swap(inout s.stack, inout outer);
+        s.result = requirements(in a, in g, fn_node(in a, s.owner), e.c);
+        s.capture_from = mark;
+        s.captures = 0;
+        for i in 0..list_len(in a, e.a) {
+            let p = param_node(in a, list_at(in a, e.a, i));
+            bind(
+                inout s,
+                p.name,
+                typed(in a, in g, p.ty),
+                ghost || erased(in a, p.ty),
+                p.pass != TyPass::Sink
+            );
+        }
+        let result = visit(in a, in g, inout s, e.e, ghost, TyPass::Sink);
+        if conflict(result.bits, s.result) {
+            fail(inout s, GateReason::ModeMismatch, e);
+        }
+        let captures = s.captures;
+        if s.stack.len() != 0 {
+            fail(inout s, GateReason::Lifo, e);
+        }
+        swap(inout s.stack, inout outer);
+        leave(inout s, mark, expr_at(in a, e.e));
+        s.returned = false;
+        s.result = saved_result;
+        s.result_type = saved_type;
+        s.loop_depth = saved_depth;
+        s.locals.truncate(mark);
+        s.capture_from = old;
+        s.captures = previous | captures;
+        let mut v = plain(captures | EXTERNAL);
+        v.closure = id;
+        v.payload_bits = result.bits;
+        v
+    }
+}
