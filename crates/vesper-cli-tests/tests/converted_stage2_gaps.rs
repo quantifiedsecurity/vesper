@@ -1,8 +1,10 @@
 //! Cases converted from tests/closure_modes.rs, tests/regions.rs and
-//! tests/capability_effects_more.rs that Stage 2 answers differently from Rust
-//! (#7002). Programs and expectations are the Rust tests'; they run through the
-//! evaluator and stay ignored until Stage 2 agrees.
+//! tests/capability_effects_more.rs (#7002). Exercise the evaluator through
+//! the CLI. Keep the root oracles until the retirement tag for their native
+//! JIT comparisons, allocation checks and linked closure executable.
 
+#[path = "support/conformance.rs"]
+mod conformance;
 mod support;
 use std::{
     fs,
@@ -36,7 +38,6 @@ fn evaluates(source: &str, expected: &str) {
 }
 
 #[test]
-#[ignore = "#7002: Stage 2 answers this differently from Rust"]
 fn a_linear_function_parameter_takes_a_lent_closure() {
     evaluates(
         r#"
@@ -49,6 +50,18 @@ fn main() -> u64 {
 }
 "#,
         "42",
+    );
+}
+
+#[test]
+fn borrowing_an_owned_linear_temporary_still_requires_a_binding() {
+    conformance::assert_rejected(
+        "borrow_linear_temporary",
+        "linear struct Ticket {}
+fn peek(in t: Ticket) -> u64 { 0 }
+fn main() -> u64 { peek(in Ticket {}) }",
+        "E0302",
+        "bind a temporary linear value",
     );
 }
 
@@ -74,7 +87,6 @@ fn main() -> i64 {
 }
 
 #[test]
-#[ignore = "#7002: Stage 2 answers this differently from Rust"]
 fn const_denorm_flushes_subnormals_on_both_backends() {
     evaluates(
         r#"
