@@ -46,6 +46,7 @@ use self::report::{
     ANNOTATION_CLOSURE, ANNOTATION_LET, RESULT_NAME, annotation_site, bound_error, ctor_word, error,
     escape_error, fail, literal_range, mismatch, reported
 };
+use self::handler_groups::{assign_group};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
     callee_rows_unported, cannot_infer_row, declared_effect_rows, closure_observed, failure_here,
@@ -152,7 +153,7 @@ const E_CONTINUE: u8 = 21;
 // its pattern in mag's low half), x = body, a/n = clauses (the return
 // clause first); mag's high half is the row type of the handler's inferred
 // effects + 1, or 0 before inference.
-const E_HANDLE: u8 = 22;
+pub const E_HANDLE: u8 = 22;
 // `e?`: x = e.
 const E_TRY: u8 = 23;
 // `|params| body`: a = the closure's signature (a `fns` entry: parameters,
@@ -277,12 +278,12 @@ const REGION_PATH: Str = "Region::";
 const REGION_MARKER: Str = "$region";
 
 // Pattern kinds (patterns.ves).
-const P_WILD: u8 = 0;
-const P_BIND: u8 = 1;
+pub const P_WILD: u8 = 0;
+pub const P_BIND: u8 = 1;
 const P_TRUE: u8 = 2;
 const P_FALSE: u8 = 3;
 const P_LIT: u8 = 4;
-const P_TUPLE: u8 = 5;
+pub const P_TUPLE: u8 = 5;
 const P_CTOR: u8 = 6;
 const P_RANGE: u8 = 7;
 
@@ -1607,7 +1608,11 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             }
         }
     }
-    push_ex(inout ck, ex)
+    let id = push_ex(inout ck, ex);
+    if kind == E_HANDLE {
+        assign_group(inout ck, id);
+    }
+    id
 }
 
 // One signature of the function table: generics, parameters and result.
@@ -3452,8 +3457,12 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     if root != NONE32 {
         let bind_index = lookup(in ck, root);
         if bind_index == NONE32 {
-            // `peek_type` of an unknown root, then `place`'s E0201: a
-            // qualified name (`Enum::Variant.x`) or a typo; not ported.
+            // A capability label has no value binding. If dispatch did
+            // not find its operation, Rust checks the field as a place.
+            if labeled_cap(inout ck, root) != NONE64 {
+                fail(inout ck, "E0201 unknown binding '$n'", w(root), 0, 0, ex.start, ex.end);
+                return hole;
+            }
             ck.skip = true;
             return hole;
         }
@@ -7954,7 +7963,10 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         }
         let labeled = labeled_cap(inout ck, root);
         if labeled != NONE64 {
-            return labeled_op(inout ck, labeled, callee.y, ex);
+            if base.kind != E_NAME || path.len() != 0 {
+                return untyped_call(inout ck, e, ex);
+            }
+            return labeled_op(inout ck, labeled, callee.y, e, ex);
         }
         // An unknown capability label, or a qualified name.
         ck.skip = true;
@@ -8507,7 +8519,7 @@ fn labeled_cap(inout ck: Ck, label: u32) -> u64 {
 
 // `label.op(args)`: the effect operation of the capability at `cap_index`,
 // with the capability's effect arguments, requiring that capability.
-fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, ex: Ex) -> u32 {
+fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let cap = cap_at(in ck, cap_index);
     let label = cap_label(inout ck, cap_index);
@@ -8522,9 +8534,7 @@ fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, ex: Ex) -> u32 {
         op_index(in ck, full)
     };
     if op == NONE32 {
-        // Not an operation of the effect: E0206 and friends, not ported.
-        ck.skip = true;
-        return hole;
+        return untyped_call(inout ck, e, ex);
     }
     let sig = ck.fsig(op);
     let marked = ck.frozen_facts.try_set(w(ex.x), FROZEN_CAPABILITY_CALLEE);

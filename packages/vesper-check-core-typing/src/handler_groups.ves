@@ -1,0 +1,219 @@
+// Resolve the parser's handler groups once before the result and row
+// inference loop. A second head is encoded as a nested handler with a
+// marker return. Plain nested handlers keep their own clauses.
+use @vesper/check-data::names::{HANDLER_HEAD, HANDLER_SELECTION};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use self::exprs::{
+    Ck, ClauseX, E_HANDLE, Ex, PatX, P_BIND, P_TUPLE, P_WILD, clause_at, effect_decl, handler_label
+};
+use self::handlers::{op_short_name};
+use self::report::{fail};
+
+const NO_INDEX: u64 = 18446744073709551615;
+const NO_STATE: u32 = 4294967295;
+const DECIMAL: u64 = 10;
+
+copy struct Assigned {
+    owner: u64,
+    clause: ClauseX
+}
+
+fn declares(inout ck: Ck, head: Ex, operation: u32) -> bool {
+    let decl = effect_decl(in ck, head.y);
+    for i in 0..w(decl.op_count) {
+        let sig = ck.fsig(n32(add(w(decl.op_start), i)));
+        if op_short_name(inout ck, sig.name) == operation {
+            return true;
+        }
+    }
+    false
+}
+
+fn selected(in ck: Ck, name: u32) -> bool {
+    ck.ctx.names.has_prefix(name, in HANDLER_SELECTION.as_bytes())
+}
+
+fn owner(inout ck: Ck, in heads: ChunkSeq[u32], clause: ClauseX) -> Assigned {
+    let body = ck.ex(clause.body);
+    if selected(in ck, clause.name) {
+        let mut index: u64 = 0;
+        for i in HANDLER_SELECTION.len()..ck.ctx.names.size(clause.name) {
+            let b = ck.ctx.names.byte(clause.name, i);
+            if b < b'0' || b > b'9' {
+                break;
+            }
+            index = add(wrapping_mul(index, DECIMAL), widen_u64(wrapping_sub(b, b'0')));
+        }
+        let operation = op_short_name(inout ck, clause.name);
+        if index < heads.len() {
+            let head = ck.ex(u32_at(in heads, index));
+            if declares(inout ck, head, operation) {
+                let mut renamed = clause;
+                renamed.name = operation;
+                return Assigned { owner: index, clause: renamed };
+            }
+        }
+        fail(
+            inout ck,
+            "E0400 the selected handler effect has no operation '$n'",
+            w(operation),
+            0,
+            0,
+            body.start,
+            body.end
+        );
+        return Assigned { owner: NO_INDEX, clause };
+    }
+    let mut found = NO_INDEX;
+    for i in 0..heads.len() {
+        let head = ck.ex(u32_at(in heads, i));
+        if declares(inout ck, head, clause.name) {
+            if found != NO_INDEX {
+                fail(
+                    inout ck,
+                    "E0400 ambiguous handler operation '$n'; qualify it with a head's name or label",
+                    w(clause.name),
+                    0,
+                    0,
+                    body.start,
+                    body.end
+                );
+                return Assigned { owner: NO_INDEX, clause };
+            }
+            found = i;
+        }
+    }
+    if found == NO_INDEX {
+        fail(
+            inout ck,
+            "E0400 no handler head declares operation '$n'",
+            w(clause.name),
+            0,
+            0,
+            body.start,
+            body.end
+        );
+    }
+    Assigned { owner: found, clause }
+}
+
+// Reuse the last synthetic identity body, now displaced by the explicit
+// return. The outer head may bind a different state pattern.
+fn forwarding(inout ck: Ck, outer: Ex, identity: ClauseX) -> ClauseX {
+    let mut body = ck.ex(identity.body);
+    body.start = outer.start;
+    body.end = inc(outer.start);
+    let stored = ck.exs.try_set(w(identity.body), body);
+    let mut extra = PatX {
+        start: body.start,
+        end: body.end,
+        name: body.x,
+        qualifier: 0,
+        lit_kind: 0,
+        neg: false,
+        mag: 0,
+        hi: 0
+    };
+    let empty = ChunkSeq::new[u32]();
+    let mut pat = ck.pats.add(P_BIND, 0, in empty, in empty);
+    ck.pat_extras.push(extra);
+    if outer.z != NO_STATE {
+        extra.name = 0;
+        let wild = ck.pats.add(P_WILD, 0, in empty, in empty);
+        ck.pat_extras.push(extra);
+        let mut kids = ChunkSeq::new[u32]();
+        kids.push(pat);
+        kids.push(wild);
+        pat = ck.pats.add(P_TUPLE, 0, in kids, in empty);
+        ck.pat_extras.push(extra);
+    }
+    let at = n32(ck.clause_pats.len());
+    ck.clause_pats.push(pat);
+    let name = ck.ctx.names.intern(in "return".as_bytes());
+    ClauseX { name, pat_start: at, pat_count: 1, body: identity.body }
+}
+
+fn extra_head(in ck: Ck, e: Ex) -> bool {
+    e.kind == E_HANDLE
+        && e.n != 0
+        && ck.ctx.names.spells(clause_at(in ck, w(e.a)).name, in HANDLER_HEAD.as_bytes())
+}
+
+fn grouped(in ck: Ck, e: Ex) -> bool {
+    if extra_head(in ck, ck.ex(e.x)) {
+        return true;
+    }
+    for i in 1..w(e.n) {
+        if selected(in ck, clause_at(in ck, add(w(e.a), i)).name) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn assign_group(inout ck: Ck, id: u32) {
+    let outer = ck.ex(id);
+    if outer.n == 0 || extra_head(in ck, outer) || !grouped(in ck, outer) {
+        return;
+    }
+    let mut heads = ChunkSeq::new[u32]();
+    let mut next = id;
+    loop {
+        let head = ck.ex(next);
+        let label = handler_label(in ck, head);
+        if label != 0 {
+            for i in 0..heads.len() {
+                if handler_label(in ck, ck.ex(u32_at(in heads, i))) == label {
+                    fail(
+                        inout ck,
+                        "E0400 duplicate label '$n' in handler head",
+                        wrapping_sub(w(label), 1),
+                        0,
+                        0,
+                        outer.start,
+                        outer.end
+                    );
+                    break;
+                }
+            }
+        }
+        heads.push(next);
+        next = head.x;
+        if !extra_head(in ck, ck.ex(next)) {
+            break;
+        }
+    }
+    let mut assigned = ChunkSeq::new[Assigned]();
+    for i in 1..w(outer.n) {
+        let clause = clause_at(in ck, add(w(outer.a), i));
+        assigned.push(owner(inout ck, in heads, clause));
+    }
+    let explicit = clause_at(in ck, w(outer.a));
+    let last = wrapping_sub(heads.len(), 1);
+    let inner = ck.ex(u32_at(in heads, last));
+    let identity = clause_at(in ck, w(inner.a));
+    for i in 0..heads.len() {
+        let index = u32_at(in heads, i);
+        let mut head = ck.ex(index);
+        let ret = if i == last {
+            explicit
+        } else if i == 0 {
+            forwarding(inout ck, outer, identity)
+        } else {
+            let mut pass = clause_at(in ck, w(head.a));
+            pass.name = ck.ctx.names.intern(in "return".as_bytes());
+            pass
+        };
+        head.a = n32(ck.clauses.len());
+        ck.clauses.push(ret);
+        for j in 0..assigned.len() {
+            if let Option::Some(op) = assigned.try_get(j) {
+                if op.owner == i {
+                    ck.clauses.push(op.clause);
+                }
+            }
+        }
+        head.n = n32(wrapping_sub(ck.clauses.len(), w(head.a)));
+        let stored = ck.exs.try_set(w(index), head);
+    }
+}

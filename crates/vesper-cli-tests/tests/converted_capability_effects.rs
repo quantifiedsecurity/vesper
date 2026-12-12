@@ -10,6 +10,87 @@ use std::{
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// The rejection half of tests/multi_effect_handlers.rs. The qualified
+/// positive case still exercises all the backends in the root test.
+#[test]
+fn handler_heads_require_unique_operation_owners() {
+    const QUALIFIED: &str = r#"copy enum LeftError { Hit }
+copy enum RightError { Hit }
+fn choose(code: u64) -> u64 {
+    handle state: Fail[LeftError], second: Fail[RightError] in {
+        if code == 1 { state.raise(LeftError::Hit); }
+        if code == 2 { second.raise(RightError::Hit); }
+        20u64
+    } with {
+        return value => value +% 1,
+        state::raise(_, _) => 10,
+        second::raise(_, _) => 11,
+    }
+}
+fn main() -> u64 { choose(0) +% choose(1) +% choose(2) }
+"#;
+    const CODE: &str = "E0400";
+    accepts(QUALIFIED);
+    for (operation, message) in [
+        (
+            "raise",
+            "ambiguous handler operation 'raise'; qualify it with a head's name or label",
+        ),
+        ("missing", "no handler head declares operation 'missing'"),
+        (
+            "state::missing",
+            "the selected handler effect has no operation 'missing'",
+        ),
+    ] {
+        let source = QUALIFIED.replacen("state::raise", operation, 1);
+        let rows = rejects(&source, CODE, message, "");
+        assert_eq!(rows.len(), 1);
+        let start = source.find("10,").unwrap();
+        assert_eq!(rows[0]["message"], message);
+        assert_eq!(
+            rows[0]["span"],
+            serde_json::json!({"start":start, "end":start + "10".len()})
+        );
+    }
+}
+
+#[test]
+fn duplicate_handler_label_keeps_the_inner_operation_scope() {
+    const SOURCE: &str = r#"effect Read { fn get() -> u64; }
+effect Mark { fn mark() -> u64; }
+fn main() -> u64 {
+    handle read: Read, read: Mark in {
+        read.get() +% read.mark()
+    } with {
+        get(k) => k(20u64),
+        mark(k) => k(22u64),
+    }
+}
+"#;
+    let diagnostics = check_errors(SOURCE);
+    let actual: Vec<_> = diagnostics
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["code"].as_str().unwrap(),
+                row["message"].as_str().unwrap(),
+                span_text(SOURCE, row),
+            )
+        })
+        .collect();
+    let head = &SOURCE[SOURCE.find("handle ").unwrap()..SOURCE.rfind("\n}").unwrap()];
+    assert_eq!(
+        actual,
+        [
+            ("E0400", "duplicate label 'read' in handler head", head),
+            ("E0201", "unknown binding 'read'", "read.get"),
+            ("E0206", "_ is not callable", "read.get()"),
+        ]
+    );
+}
+
 /// A scratch directory holding one program.
 struct Temp(PathBuf);
 
@@ -36,9 +117,7 @@ impl Drop for Temp {
     }
 }
 
-/// `vesper check` reports `code` for `source`, with `needle` in its message and
-/// `help` in its help text; returns the diagnostics with that code.
-fn rejects(source: &str, code: &str, needle: &str, help: &str) -> Vec<serde_json::Value> {
+fn check_errors(source: &str) -> serde_json::Value {
     let temp = Temp::new(source);
     let out = support::vesper()
         .arg("check")
@@ -47,13 +126,19 @@ fn rejects(source: &str, code: &str, needle: &str, help: &str) -> Vec<serde_json
         .output()
         .unwrap();
     assert!(!out.status.success(), "the checker accepted:\n{source}");
-    let diagnostics: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
         panic!(
             "invalid json ({e}): {}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         )
-    });
+    })
+}
+
+/// `vesper check` reports `code` for `source`, with `needle` in its message and
+/// `help` in its help text; returns the diagnostics with that code.
+fn rejects(source: &str, code: &str, needle: &str, help: &str) -> Vec<serde_json::Value> {
+    let diagnostics = check_errors(source);
     let found: Vec<serde_json::Value> = diagnostics
         .as_array()
         .into_iter()
