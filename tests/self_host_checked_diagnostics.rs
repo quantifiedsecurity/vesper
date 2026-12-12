@@ -535,6 +535,39 @@ fn break_and_continue_outside_loop_match_rust() {
 }
 
 #[test]
+fn sequence_loop_sink_arguments_match_rust() {
+    for (source, codes) in [
+        (
+            "fn consume(sink seq: ChunkSeq[u64]) -> u64 { seq.len() }
+             fn check() -> u64 {
+                 let xs: ChunkSeq[u64] = ChunkSeq::new();
+                 let mut n = 0;
+                 for item in xs { n = consume(xs); }
+                 n
+             }",
+            &["E0301", "E0312"][..],
+        ),
+        (
+            "fn consume(sink text: String) -> u64 { text.len() }
+             fn check() -> u64 {
+                 let xs: ChunkSeq[String] = ChunkSeq::new();
+                 let mut n = 0;
+                 for item in xs { n = consume(item); }
+                 n
+             }",
+            &["E0305"][..],
+        ),
+    ] {
+        let rows = rust(source).unwrap();
+        assert_eq!(
+            rows.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            codes
+        );
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+#[test]
 fn shared_slice_loops_borrow_the_iterable() {
     let valid = "fn check(in bytes: Slice[u8], start: u64) -> u64 {
         let mut total: u64 = 0;

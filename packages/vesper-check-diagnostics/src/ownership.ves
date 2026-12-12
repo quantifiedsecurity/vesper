@@ -485,17 +485,18 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
     false
 }
 
-// Whether every mention of a lent loop variable in the body only borrows
-// it. Rust rejects moving or lending an element view; anything this proof
-// cannot place as a borrow declines.
-fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex) -> bool {
-    let name = match ck.pat_extras.try_get(widen_u64(ex.y)) {
-        Option::Some(x) => x.name,
+// A lent element is an implicit borrowed parameter. A direct move to a
+// sink reports E0305 at the use and points back to the loop pattern.
+fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
+    let binding = match ck.pat_extras.try_get(widen_u64(ex.y)) {
+        Option::Some(x) => x,
         Option::None => return true,
     };
+    let name = binding.name;
     if ck.pats.pat(ex.y).kind != PAT_BIND {
         return true;
     }
+    let mut moved = false;
     for i in 0..ck.exs.len() {
         if ck.ex_kind(wrapping_u32(i)) != E_NAME {
             continue;
@@ -508,8 +509,18 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex) -> bool {
         {
             continue;
         }
-        if !borrowed_position(inout ck, wrapping_u32(i)) {
+        if moved {
             return false;
+        }
+        if !borrowed_position(inout ck, wrapping_u32(i)) {
+            if access_pass(inout ck, wrapping_u32(i)) != P_SINK
+                || bound_inside(in ck, name, NONE64, body.start, body.end)
+                || named_after(in ck, name, occurrence.end, body.end)
+            {
+                return false;
+            }
+            found.push(borrowed_move_finding(occurrence, name, binding.start, binding.end));
+            moved = true;
         }
     }
     true
@@ -2302,16 +2313,19 @@ fn loop_place_findings(
         if !paths_overlap(in path, in iterated) {
             continue;
         }
+        let mut write = false;
         for k in 0..moves.len() {
             let wr = match moves.try_get(k) {
                 Option::Some(x) => x,
                 Option::None => continue,
             };
             if name.start >= wr.start && name.end <= wr.end {
-                return false;
+                if place.origin != NONE64 || name.start != wr.start || name.end != wr.end {
+                    return false;
+                }
+                write = true;
             }
         }
-        let mut write = false;
         for k in 0..covered.len() {
             let wr = match covered.try_get(k) {
                 Option::Some(x) => x,
@@ -2984,8 +2998,8 @@ fn has_moved_use(in found: ChunkSeq[FailUnwind]) -> bool {
     false
 }
 
-// A loop move's cause label is dropped where the same move is already an
-// E1531 finding (Rust records no move site for it).
+// A conflicting loop or view loan already reported the move at its site.
+// Rust still diagnoses the back edge, without recording a move cause.
 fn without_viewed_causes(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
     let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
     for i in 0..found.len() {
@@ -2997,7 +3011,7 @@ fn without_viewed_causes(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind]
             for j in 0..found.len() {
                 match found.try_get(j) {
                     Option::Some(view) => {
-                        if view.kind == FINDING_VIEW_SOURCE
+                        if (view.kind == FINDING_VIEW_SOURCE || view.kind == FINDING_LOOP_PLACE)
                             && view.start == row.use_start
                             && view.end == row.use_end
                         {
@@ -3716,7 +3730,7 @@ pub fn maybe_ownership_error(
             {
                 return OWNERSHIP_VIEW_SOURCE;
             }
-            if !lent_uses_ok(inout ck, ex, body) {
+            if !lent_uses_ok(inout ck, ex, body, inout found) {
                 return OWNERSHIP_LENT;
             }
             mark(inout borrowed, ex.x);
@@ -3897,7 +3911,6 @@ pub fn maybe_ownership_error(
     if has_repeated_loop_move(in found) {
         return OWNERSHIP_VIEW_SOURCE;
     }
-    found = without_viewed_causes(in found);
     // Rust checks functions in name order, which rows of two functions would
     // follow instead of their position: not modelled for view-source findings
     // and loop moves alike.
@@ -3947,6 +3960,7 @@ pub fn maybe_ownership_error(
             }
         }
     }
+    found = without_viewed_causes(in found);
     // `inout` writes of shared parameters (E0307) and of places an
     // enclosing match borrows (E0301).
     for i in 0..writes.len() {
@@ -4083,8 +4097,16 @@ pub fn view_sources_only(in found: ChunkSeq[FailUnwind]) -> bool {
     true
 }
 
-// `found` ordered by the start of each finding (evaluation order within the
-// straight-line runs `affine_findings` accepts).
+// A loop move is reported at the back edge, after the body's accesses.
+fn finding_site(row: FailUnwind) -> u64 {
+    if row.kind == FINDING_LOOP_MOVE {
+        row.end
+    } else {
+        row.start
+    }
+}
+
+// Evaluation order within the straight-line runs affine_findings accepts.
 pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
     let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
     for _ in 0..found.len() {
@@ -4112,7 +4134,7 @@ pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
                 continue;
             }
             let better = match found.try_get(best) {
-                Option::Some(b) => candidate.start < b.start,
+                Option::Some(b) => finding_site(candidate) < finding_site(b),
                 Option::None => true,
             };
             if better {
