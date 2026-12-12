@@ -502,16 +502,39 @@ impl Assembled {
     }
 
     /// The Bridge imports of every package in the graph ([`Self::vsys`]) for
-    /// an object of `target` (the host when `None`), each with the `direct`
-    /// handler, for [`crate::ffi_lowering::check_module`].
+    /// an object of `target` (the host when `None`). A root module can select
+    /// a handler for a carried library using the same directive as --lib.
     pub fn imports(&self, target: Option<&str>) -> Result<crate::ffi_lowering::Imports, String> {
         let mut imports = crate::ffi_lowering::Imports::new();
+        let mut links = BTreeMap::new();
+        if let Some(root) = self.sources.files.get(self.root_module.unwrap_or(0))
+            && root.text.contains("vsys")
+        {
+            let directives = crate::native::export::Directives::parse(&root.text, target)
+                .map_err(|e| e.to_string())?;
+            if directives
+                .vsys
+                .iter()
+                .any(|lib| lib.handler == crate::ffi_lowering::Handler::IsolatedMpk)
+            {
+                return Err("isolated(mpk) requires a manifest .vsys library".into());
+            }
+            for link in directives.links {
+                links.insert(link.library, link.handler);
+            }
+        }
         for v in &self.vsys {
             let source = v
                 .source_for(target)
                 .map_err(|e| format!("{}: {e}", v.display))?;
+            let descriptor = vesper_ffi::sys::parse(&source, vesper_ffi::sys::Limits::default())
+                .map_err(|e| format!("{}: {e}", v.display_for(target)))?;
+            let handler = links
+                .remove(descriptor.name())
+                .flatten()
+                .unwrap_or(crate::ffi_lowering::Handler::Direct);
             let library = imports
-                .add(&source, crate::ffi_lowering::Handler::Direct)
+                .add_descriptor(descriptor, handler)
                 .map_err(|e| format!("{}: {e}", v.display_for(target)))?;
             // A package's objects provide its own static libraries
             // (manuscript §16.3).
@@ -522,6 +545,9 @@ impl Assembled {
                 let name = link.name().to_owned();
                 imports.provide_by_objects(&name, &v.package);
             }
+        }
+        if let Some(name) = links.keys().next() {
+            return Err(format!("@export vsys: no carried library '{name}'"));
         }
         Ok(imports)
     }

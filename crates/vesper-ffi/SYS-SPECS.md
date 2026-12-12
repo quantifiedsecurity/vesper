@@ -146,6 +146,12 @@ Every return explicitly uses `ForeignVal[T]`, where T is a supported scalar,
 `bool`, declared enum, `Unit` (C void), `Ptr[integer]`, `NullablePtr[integer]`,
 an extern type `H`, or `Option[H]`.
 
+Vesper exposes `Ptr[T]` and `NullablePtr[T]` results as
+`Result[u64, ForeignInvalid]`. The address must meet the alignment of
+`T`. Only a nullable result may return zero. The error preserves the
+original address in `raw`. An address carries no ownership or permission
+to dereference it. Use a `nocapture` borrow to pass a pointee to C.
+
 `linear extern type H;` and `affine extern type H;` declare opaque handles
 (#1065): one pointer-sized word the library owns. A handle parameter is
 `in h: H`, `inout h: H` or `sink h: H` (no `nocapture`: the callee receives

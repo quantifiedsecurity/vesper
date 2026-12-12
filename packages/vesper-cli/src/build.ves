@@ -84,7 +84,7 @@ use @vesper/msvc::{
 };
 use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
-    IoError, arch_name, error_text, is_file_path, metadata_path, read_path, remove_file,
+    IoError, arch_name, create_new, error_text, is_file_path, metadata_path, read_path, remove_file,
     stderr_accepts_ansi, write_path, write_stderr, write_stdout
 };
 use @vesper-std/fmt::{parse_u64};
@@ -96,6 +96,7 @@ use @vesper-std/process::{
     stderr_stream, stdio, stdout_stream, success, wait
 };
 use self::root_directives::{root_directives};
+use self::bridge_inspect::{inspect_archive};
 use self::schema_build::{has_schema_steps, park_schema_request};
 
 // Exit statuses: Rust's for a failed command.
@@ -393,8 +394,17 @@ const LINK_MODE_MACOS_SIGNED: u64 = 2;
 // The link plan of a program with `.vsys` operations (@vesper/exe-builder
 // `LINK_SUFFIX`): `lib <name> <s|d>` and `obj <path>` lines.
 const PLAN_LIB: Str = "lib ";
+const PLAN_GATE: Str = "gate ";
+const PLAN_PIN: Str = "pin ";
+const BRIDGE_SUFFIX: Str = ".bridge.c";
+const BRIDGE_LAYOUT: Str = ".bridge.ld";
+const BRIDGE_SCRIPT_FLAG: Str = "-T";
+const BRIDGE_WRAP: Str = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=pthread_create";
+const PIN_SUFFIX: Str = ".bridge.";
+const PIN_FAILED: Str = "isolated(mpk) requires a matching pinned static archive without WRPKRU, XRSTOR or MSR POR_EL0";
 const PLAN_OBJECT: Str = "obj ";
 const PLAN_STATIC: u8 = 115;
+const PLAN_MODE_BYTES: u64 = 2;
 const NEWLINE_BYTE: u8 = 10;
 const SPACE_BYTE: u8 = 32;
 // The package objects' compile and the link's extra arguments
@@ -955,6 +965,139 @@ fn find_in_link_search(
     Option::None
 }
 
+fn bridge_file(in path: Slice[u8], in bytes: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let name = match String::from_utf8(in path) {
+        Option::Some(name) => name,
+        Option::None => return false,
+    };
+    handle Fail[IoError] in {
+        create_new(in name, in bytes);
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+// A package-provided object cannot substitute for a pinned library.
+fn static_input(in plan: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    let mut found = false;
+    let start = PLAN_LIB.len();
+    let stop = wrapping_add(start, name.len());
+    loop {
+        if at >= plan.len() {
+            return found;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        if line.len() == wrapping_add(stop, PLAN_MODE_BYTES)
+            && starts_with(in line, in PLAN_LIB)
+            && line[start..stop].eq(in name)
+            && byte_of(in line, stop) == SPACE_BYTE
+        {
+            if byte_of(in line, wrapping_add(stop, 1)) != PLAN_STATIC {
+                return false;
+            }
+            found = true;
+        }
+        at = wrapping_add(end, 1);
+    }
+}
+
+// Collect only compiler-generated lines of the gate translation unit.
+// Every named archive is verified and frozen before the linker sees it.
+fn bridge_inputs(
+    in object: Slice[u8],
+    in plan: Slice[u8],
+    in o: Options,
+    inout compiled: ChunkSeq[ChunkSeq[u8]],
+    inout pins: ChunkSeq[ChunkSeq[u8]]
+) -> bool eff [Ffi[StdFs]] {
+    let mut source = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let mut verified: u64 = 0;
+    loop {
+        if at >= plan.len() {
+            break;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = wrapping_add(end, 1);
+        if starts_with(in line, in PLAN_GATE) {
+            if source.len() == 0 {
+                source.extend(in include_str("data/bridge_linux.c").as_bytes());
+            }
+            let start = PLAN_GATE.len();
+            source.extend(in line[start..line.len()]);
+            source.push(NEWLINE);
+        } else if starts_with(in line, in PLAN_PIN) {
+            let mut space = PLAN_PIN.len();
+            loop {
+                if space >= line.len() {
+                    return false;
+                }
+                if byte_of(in line, space) == SPACE_BYTE {
+                    break;
+                }
+                space = wrapping_add(space, 1);
+            }
+            let mut name = ChunkSeq::new[u8]();
+            let start = PLAN_PIN.len();
+            name.extend(in line[start..space]);
+            if !static_input(in plan, in name.as_slice()) {
+                return false;
+            }
+            let mut archive = str_bytes(in STATIC_LIB_PREFIX);
+            archive.extend(in name.as_slice());
+            archive.extend(in STATIC_LIB_SUFFIX.as_bytes());
+            let path = match find_in_link_search(in o, in archive.as_slice()) {
+                Option::Some(path) => path,
+                Option::None => return false,
+            };
+            let pin = line[wrapping_add(space, 1)..line.len()];
+            let bytes = handle Fail[IoError] in {
+                read_path(in path.as_slice())
+            } with {
+                return b => b,
+                raise(_, _) => ChunkSeq::new[u8](),
+            };
+            let caller = handle Fail[IoError] in {
+                read_path(in object)
+            } with {
+                return b => b,
+                raise(_, _) => ChunkSeq::new[u8](),
+            };
+            if !inspect_archive(in caller.as_slice(), in bytes.as_slice(), in pin) {
+                return false;
+            }
+            let mut frozen = beside(in object, in PIN_SUFFIX);
+            push_dec(inout frozen, verified);
+            frozen.extend(in STATIC_LIB_SUFFIX.as_bytes());
+            if !bridge_file(in frozen.as_slice(), in bytes.as_slice()) {
+                return false;
+            }
+            compiled.push(sink frozen);
+            pins.push(sink name);
+            verified = wrapping_add(verified, 1);
+        }
+    }
+    if source.len() == 0 {
+        return verified == 0;
+    }
+    let gate = beside(in object, in BRIDGE_SUFFIX);
+    if verified == 0 || !bridge_file(in gate.as_slice(), in source.as_slice()) {
+        return false;
+    }
+    compiled.push(sink gate);
+    let layout = beside(in object, in BRIDGE_LAYOUT);
+    if !bridge_file(in layout.as_slice(), in include_str("data/bridge_linux.ld").as_bytes()) {
+        return false;
+    }
+    compiled.push(sink layout);
+    true
+}
+
 fn link(
     in linker: Slice[u8],
     in object: Slice[u8],
@@ -1000,8 +1143,23 @@ fn link(
         }
         package_objects.push(sink made);
     }
+    let mut pins = ChunkSeq::new[ChunkSeq[u8]]();
+    let pin_start = compiled.len();
+    if !bridge_inputs(in object, in plan, in o, inout compiled, inout pins) {
+        remove_all(in compiled);
+        return error(in PIN_FAILED.as_bytes());
+    }
     let mut command: ProcCommand = command_path(in linker);
     arg_bytes(inout command, in object);
+    let gate_index = wrapping_add(pin_start, pins.len());
+    if let Option::Some(gate) = compiled.try_get(gate_index) {
+        arg_bytes(inout command, in gate.as_slice());
+        arg_bytes(inout command, in BRIDGE_WRAP.as_bytes());
+        arg_bytes(inout command, in BRIDGE_SCRIPT_FLAG.as_bytes());
+        if let Option::Some(layout) = compiled.try_get(wrapping_add(gate_index, 1)) {
+            arg_bytes(inout command, in layout.as_slice());
+        }
+    }
     for i in 0..package_objects.len() {
         match package_objects.try_get(i) {
             Option::Some(o) => arg_bytes(inout command, in o.as_slice()),
@@ -1038,8 +1196,22 @@ fn link(
         libraries = true;
         // `lib <name> <s|d>`: the mode is the last byte after a space.
         let name_at = PLAN_LIB.len();
-        let name = line[name_at..wrapping_sub(line.len(), 2)];
+        let name = line[name_at..wrapping_sub(line.len(), PLAN_MODE_BYTES)];
         let statically = byte_of(in line, wrapping_sub(line.len(), 1)) == PLAN_STATIC;
+        let mut pinned = false;
+        for i in 0..pins.len() {
+            if let Option::Some(key) = pins.try_get(i) {
+                if name.eq(in key.as_slice()) {
+                    if let Option::Some(path) = compiled.try_get(wrapping_add(pin_start, i)) {
+                        arg_bytes(inout command, in path.as_slice());
+                        pinned = true;
+                    }
+                }
+            }
+        }
+        if pinned {
+            continue;
+        }
         let mut flag: ChunkSeq[u8] = ChunkSeq::new[u8]();
         flag.extend(in LINK_LIB_PREFIX.as_bytes());
         flag.extend(in name);

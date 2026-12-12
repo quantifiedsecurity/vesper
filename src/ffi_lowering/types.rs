@@ -637,11 +637,9 @@ impl Generated {
             ValueType::Enum(e) => {
                 Type::Named("Result".into(), vec![Type::named(e.name()), invalid()])
             }
+            // As for Pinned.address(), the word conveys no dereference rights.
             ValueType::Address { .. } => {
-                return Err(
-                    "ForeignVal[Ptr[..]] results have no source carrier (source code has no raw pointers)"
-                        .into(),
-                );
+                Type::Named("Result".into(), vec![Type::named("u64"), invalid()])
             }
             ValueType::Handle {
                 handle,

@@ -1960,6 +1960,17 @@ fn compile_foreign(
     }
     let checked = crate::ffi_lowering::check_module(module, &imports)
         .map_err(|e| ExportError::Compile(e.to_string()))?;
+    // This export only writes an object and bindings. It cannot verify
+    // which archive a downstream linker will provide to an isolated gate.
+    if checked
+        .calls()
+        .iter()
+        .any(|call| call.handler == crate::ffi_lowering::Handler::IsolatedMpk)
+    {
+        return Err(ExportError::Directive(
+            "isolated(mpk) requires an executable build with a pinned archive".into(),
+        ));
+    }
     let interface =
         plan_with(checked.world(), public, options.library, directives).map_err(joined)?;
     let object = checked

@@ -394,7 +394,13 @@ fn foreign_value(t: &ValueType, raw: u64) -> Result<Value, String> {
             }
             handle_value(handle.name(), raw)
         }
-        ValueType::Address { .. } => return Err("address results have no source value".into()),
+        ValueType::Address { pointee, nullable } => {
+            if (*nullable || raw != 0) && raw.is_multiple_of(pointee.bytes() as u64) {
+                result("Ok", scalar_value(Scalar::U64, raw))
+            } else {
+                invalid(raw)
+            }
+        }
         ValueType::CStr if raw == 0 => data("Option", "None", vec![]),
         // SAFETY: the library returned a NUL-terminated string it keeps
         // (the `.vsys` contract), read before any other foreign call.

@@ -454,6 +454,7 @@ mod hw {
             unsafe {
                 std::arch::asm!(
                     "wrpkru",
+                    "lfence",
                     in("eax") value as u32,
                     in("ecx") 0u32,
                     in("edx") 0u32,
@@ -486,6 +487,7 @@ mod hw {
         pub const MECHANISM: Mechanism = Mechanism::ArmPoe;
         /// Linux uapi `HWCAP2_POE`.
         const HWCAP2_POE: u64 = 1 << 63;
+        const POR_BITS_PER_KEY: u64 = 4;
         const POE_R: u64 = 0x1;
         const POE_W: u64 = 0x4;
         pub fn feature() -> Result<(), Unavailable> {
@@ -528,7 +530,7 @@ mod hw {
         }
         /// POR_EL0: 4 bits per key (R = 1, X = 2, W = 4).
         pub fn revoked(saved: u64, key: i32, revoke: Revoke) -> u64 {
-            let shift = 4 * key as u64;
+            let shift = POR_BITS_PER_KEY * key as u64;
             saved
                 & !(match revoke {
                     Revoke::Write => POE_W,
@@ -536,7 +538,7 @@ mod hw {
                 } << shift)
         }
         pub fn rights(value: u64, key: i32) -> Rights {
-            let bits = (value >> (4 * key as u64)) & 0xf;
+            let bits = value >> (POR_BITS_PER_KEY * key as u64);
             Rights {
                 read: bits & POE_R != 0,
                 write: bits & POE_W != 0,

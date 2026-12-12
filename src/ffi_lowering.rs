@@ -28,8 +28,8 @@
 //!
 //! | `.vsys` | source |
 //! | --- | --- |
-//! | `u8`, `u32`, `u64`, `i64` | the same type |
-//! | `usize` | `u64` |
+//! | `u8`..`u64`, `i8`..`i64` | the same type |
+//! | `usize` | `usize` |
 //! | `bool` (a `uint8_t` carrier) | `bool` |
 //! | `enum E: uN { .. }` | a generated `copy enum E` |
 //! | `wire struct W { .. }` | a generated `copy struct W` (padding hidden, `ByteArray[N]` as an `N`-tuple of `u8`) |
@@ -37,11 +37,11 @@
 //! | `Option[T]` pointer | `Option[T]` (`None` is `NULL`) |
 //! | `nocapture in/inout s: CSlice[T]` | `in`/`inout` homogeneous tuple of `T` (its arity is the length) |
 //! | `Option[CSlice[T]]` | `Option` of such a tuple (`None` is `(NULL, 0)`) |
-//! | `ForeignVal[T]` result, `T` total | `T` (narrow results widen: `i32` to `i64`, `u16` to `u32`) |
+//! | `ForeignVal[T]` result, `T` total | `T` |
+//! | `ForeignVal[Ptr[T]]`, `ForeignVal[NullablePtr[T]]` | `Result[u64, ForeignInvalid]` (alignment checked, zero allowed only for nullable addresses) |
 //! | `ForeignVal[bool]`, `ForeignVal[E]` | `Result[T, ForeignInvalid]`, validated at the boundary |
 //!
-//! Parameters of `i8`, `i16`, `i32` and `u16`, `ForeignVal[Ptr[..]]` results,
-//! wire fields without a source carrier, and first-class uses of a foreign
+//! Wire fields without a source carrier and first-class uses of a foreign
 //! function are rejected with an [`FfiError`]. A slice's tuple arity is fixed
 //! at each call site: the frontend checks the module once with slice
 //! parameters left open, reads each slice argument's tuple type, and checks
@@ -62,16 +62,9 @@
 //! (only 64-bit native-endian fields) are passed by address without a copy.
 //! Bool and enum results are validated before they become source values.
 //!
-//! An `isolated(mpk)` call (Linux x86-64 only) is wrapped in a generated
-//! trampoline: it reads `PKRU`, sets the access- and write-disable bits of
-//! the package's protection key, calls the foreign function, and restores the
-//! saved `PKRU`. The key's bits come from the exported data symbol
-//! [`isolation_symbol`]`(Lib)`, which the host sets after `pkey_alloc`; a
-//! zero mask, or one that touches key 0, traps before the call (fail closed).
-//! Memory the host tags with that key therefore faults when the foreign code
-//! touches it. This is protection-key isolation of the tagged pages only: the
-//! trampoline does not pivot to a sandbox stack and does not stop foreign
-//! code from executing `WRPKRU` itself.
+//! On Linux x86-64 and AArch64 an `isolated(mpk)` import calls a typed
+//! gate on a guarded stack. [`ForeignObject::isolation_source`] supplies
+//! its link companion. See [`isolation`] for the protection boundary.
 //!
 //! Rust ownership of these types says nothing about the Vesper source typing
 //! rules; those are the checker's, and the `.vsys` contract (`nocapture`,
@@ -91,6 +84,7 @@ pub mod cpu;
 pub mod drops;
 #[path = "ffi_lowering/eval_host.rs"]
 mod eval_host;
+pub mod isolation;
 pub use eval_host::EvalHost;
 #[path = "ffi_lowering/types.rs"]
 pub(crate) mod types;
@@ -114,9 +108,6 @@ pub const HANDLE_FIELD: &str = crate::check::FOREIGN_HANDLE_FIELD;
 /// Slice-length marker of a `CSlice` argument that is a source `Slice[T]`
 /// lent in place as `(ptr, len)` (its length is a run-time value).
 pub(crate) const SOURCE_SLICE: usize = usize::MAX;
-/// Trap code of a call through an `isolated(mpk)` trampoline whose
-/// protection-key mask was never configured (or would revoke key 0).
-pub const ISOLATION_TRAP: u8 = 5;
 /// Trap code of a `ForeignVal[NonNull[H]]` import that returned `NULL`.
 pub const NULL_HANDLE_TRAP: u8 = 6;
 /// Trap code of a `CStr` argument whose terminated copy could not be
@@ -164,7 +155,7 @@ pub enum Handler {
     /// `unsafe handle Ffi[Lib] direct`: a plain native call.
     Direct,
     /// `handle Ffi[Lib] isolated(mpk)`: the call runs with the package's
-    /// protection key revoked (Linux x86-64 `WRPKRU`).
+    /// protection key revoked (Linux x86-64 PKRU or AArch64 POR_EL0).
     IsolatedMpk,
 }
 impl Handler {
@@ -357,8 +348,7 @@ pub fn is_foreign_effect(name: &str) -> bool {
 pub fn effect_name(library: &str) -> String {
     format!("{EFFECT_PREFIX}{library}")
 }
-/// The exported `u32` data symbol holding the `PKRU` bits an
-/// `isolated(mpk)` call of `library` revokes.
+/// Optional additional host keys to revoke, in PKRU format on both targets.
 pub fn isolation_symbol(library: &str) -> String {
     format!("vesper_bridge_pkru_revoke_{library}")
 }
@@ -412,6 +402,15 @@ pub(crate) struct OpPlan {
     pub library: String,
     pub handler: Handler,
     pub function: FunctionDescriptor,
+}
+impl OpPlan {
+    pub(crate) fn link_symbol(&self) -> String {
+        if self.handler == Handler::IsolatedMpk {
+            isolation::gate_name(&self.library, self.function.symbol())
+        } else {
+            self.function.link_symbol().to_owned()
+        }
+    }
 }
 thread_local! {
     /// Host functions bound to foreign symbols while [`ForeignChecked::jit`]
@@ -604,8 +603,11 @@ pub struct ForeignObject {
     pub clif: String,
     /// Libraries the object calls, sorted by name.
     pub link: Vec<LinkInput>,
-    /// Exported `PKRU` mask symbols of the isolated libraries it calls.
+    /// Additional host key masks exported by the link companion.
     pub isolation_symbols: Vec<String>,
+    /// If nonempty, link this C translation unit with the object, the
+    /// verified archive, [`isolation::WRAP`] and [`isolation::LAYOUT`].
+    pub isolation_source: String,
 }
 impl ForeignObject {
     /// Check that `bytes` are the artifact `library`'s `.vsys` pinned.
@@ -627,6 +629,9 @@ impl ForeignObject {
                 format!("artifact of '{library}' differs from its declared BLAKE3 digest"),
                 None,
             ));
+        }
+        if input.handler == Handler::IsolatedMpk {
+            isolation::inspect(&self.bytes, bytes)?;
         }
         Ok(())
     }
@@ -954,6 +959,7 @@ impl ForeignChecked {
             });
         }
         Ok(ForeignObject {
+            isolation_source: self.isolation_source(&used)?,
             bytes,
             clif,
             link,
@@ -986,14 +992,14 @@ fn target_support(library: &LibraryPlan, triple: &target_lexicon::Triple) -> Res
         ));
     }
     if library.handler == Handler::IsolatedMpk
-        && (triple.architecture != target_lexicon::Architecture::X86_64
-            || triple.operating_system != target_lexicon::OperatingSystem::Linux)
+        && (!matches!(
+            triple.architecture,
+            target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::Aarch64(_)
+        ) || triple.operating_system != target_lexicon::OperatingSystem::Linux)
     {
         return Err(FfiError::new(
             FfiErrorKind::IsolationUnavailable,
-            format!(
-                "isolated(mpk) trampolines are generated for Linux x86-64 (WRPKRU) only; {triple} is not supported (AArch64 POE is not implemented)"
-            ),
+            format!("isolated(mpk) requires Linux x86-64 or AArch64; {triple} is not supported"),
             None,
         ));
     }
@@ -2051,7 +2057,7 @@ pub mod plan_probe {
         }
         let plan = super::op_plan(effect, op).ok()?;
         let function = &plan.function;
-        let symbol = function.link_symbol().to_owned();
+        let symbol = plan.link_symbol();
         let triple = target.parse::<target_lexicon::Triple>().ok()?;
         let architecture = triple.architecture;
         let little = triple.endianness() == Ok(target_lexicon::Endianness::Little);
@@ -2221,6 +2227,14 @@ pub mod plan_probe {
             sys::ValueType::CStr => words.extend([BODY_RESULT_CSTR, 0]),
             sys::ValueType::Float(f) => words.extend([BODY_RESULT_FLOAT, float_bits(*f)]),
             sys::ValueType::Bool => words.extend([BODY_RESULT_BOOL, 0]),
+            sys::ValueType::Address { pointee, nullable } => words.extend([
+                if *nullable {
+                    BODY_RESULT_NULLABLE_ADDRESS
+                } else {
+                    BODY_RESULT_ADDRESS
+                },
+                (pointee.bytes() - 1) as u64,
+            ]),
             sys::ValueType::Enum(e) => {
                 words.extend([BODY_RESULT_ENUM, scalar(e.scalar())]);
                 enums.push(e.variants().len() as u64);
@@ -2251,8 +2265,9 @@ pub mod plan_probe {
         // padding words (`sys::Variadic`), which a direct call makes (the
         // first variadic parameter's form is marked); elsewhere a variadic
         // call is a fixed one.
-        let plain = plan.handler == Handler::Direct
-            && !(apple && function.variadic_from().is_some() && function.is_indirect())
+        let plain = !(function.is_indirect()
+            && (plan.handler == Handler::IsolatedMpk
+                || (apple && function.variadic_from().is_some())))
             && (function.mapping_length().is_none()
                 || matches!(
                     function.result(),
@@ -2388,6 +2403,8 @@ pub mod plan_probe {
                 | BODY_RESULT_CWSTR
                 | BODY_RESULT_CSTR
                 | BODY_RESULT_NONNULL_HANDLE
+                | BODY_RESULT_ADDRESS
+                | BODY_RESULT_NULLABLE_ADDRESS
                 | BODY_RESULT_HANDLE,
                 ..,
             ] => key.push(SIGNATURE_WORD),
@@ -2495,6 +2512,9 @@ pub mod plan_probe {
     /// A handle that may not be `NULL`, validated:
     /// `Result[Handle, ForeignInvalid]`.
     pub const BODY_RESULT_HANDLE: u64 = 9;
+    /// Address result's word is the pointee alignment mask.
+    pub const BODY_RESULT_ADDRESS: u64 = 10;
+    pub const BODY_RESULT_NULLABLE_ADDRESS: u64 = 11;
     /// A float's width in bits (`BODY_PARAM_FLOAT`, `BODY_RESULT_FLOAT`).
     const FLOAT_BITS_F32: u64 = 32;
     const FLOAT_BITS_F64: u64 = 64;

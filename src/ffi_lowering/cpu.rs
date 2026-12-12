@@ -65,7 +65,7 @@ const DSB_SY: u32 = 0xd503_3f9f;
 /// `mrs x0, por_el0` (S3_3_C10_C2_4, FEAT_S1POE).
 const MRS_POR: u32 = 0xd53b_a280;
 /// `msr por_el0, x0`.
-const MSR_POR: u32 = 0xd51b_a280;
+pub(super) const MSR_POR: u32 = 0xd51b_a280;
 const RET: u32 = 0xd65f_03c0;
 /// `mrs x0, cntvct_el0`.
 const MRS_CNTVCT: u32 = 0xd53b_e040;

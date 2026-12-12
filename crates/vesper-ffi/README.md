@@ -22,11 +22,11 @@ Supported scalars are signed/unsigned 8-, 16-, 32- and 64-bit integers, plus fix
 
 The separate [`sys` module](SYS-SPECS.md) now parses bounded `.vsys` contracts, records explicit C target/convention/link descriptors, checks canonical artifact identity and raw foreign-return refinements, and prepares owner-preserving numerical call arguments. Single-element `nocapture in|out|inout` pointer parameters may point to one integer or to a `wire struct` declared in the `.vsys` file; those declarations compile through `Registry`, so a pointee has zero implicit padding and total bit validity.
 
-## Isolation domains (§15.4)
+## Isolation domains (§16.4)
 
 `isolation::IsolationDomain` allocates a protection key (`pkey_alloc`), maps page-aligned anonymous regions tagged with it (`pkey_mprotect`), and `with_revoked(Revoke::Write | Revoke::Access, f)` runs `f` with the current thread's rights to those regions removed: `WRPKRU` on x86_64 Linux (Intel/AMD PKU) and `MSR POR_EL0` on AArch64 Linux (Arm POE, `HWCAP2_POE`). The previous register value is restored on every exit, including unwinding panics. Region bytes are only copied through raw pointers (`read`/`write`), never exposed as Rust references. `isolation::contain` runs work in a forked child with a `SIGSEGV`/`SIGBUS` handler so a protection-key fault (`SEGV_PKUERR`) is reported as `ChildExit::Fault` with its address instead of killing the caller. Without PKU/POE (or on other targets) every constructor returns `Unavailable` with the reason. This is a same-address-space tripwire for stray writes, not a security boundary against code that can rewrite PKRU/POR_EL0 itself, and it does not pivot stacks or separate a foreign heap.
 
-This milestone does not implement compiler source integration, HIR/PCG borrowing, CLIF generation, native foreign-call trampolines (and so no `handle Ffi[Lib] isolated(mpk)` lowering), or foreign-handle finalizers. Rust slice lifetimes protect this library's views; they are not evidence that the language's corresponding typing rules have been implemented.
+The compiler checks linear `sink` finalizers and generates the native call gates separately. See the [Bridge build and isolation report](../../docs/parallel-results/bridge-linear-extern.md) for the executable build directive, guarded stack, artifact checks and limits of the protection.
 
 The crate is registered in the main workspace; root workspace checks include its tests.
 

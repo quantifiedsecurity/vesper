@@ -69,6 +69,13 @@ pub fn run(c: Command<'_>) -> Result<(), String> {
         _ => None,
     };
     let imports = c.package.imports(object_target)?;
+    if wasm
+        && imports
+            .libraries()
+            .any(|(_, h)| h == ffi_lowering::Handler::IsolatedMpk)
+    {
+        return Err("isolated(mpk) requires a native Linux build".into());
+    }
     let checked = match ffi_lowering::check_module(c.module, &imports) {
         Ok(checked) => checked,
         Err(error) => {
@@ -160,6 +167,12 @@ pub(crate) fn host_symbols(
     search: &[PathBuf],
 ) -> Result<Vec<(String, *const u8)>, String> {
     let mut out = vec![];
+    if imports
+        .libraries()
+        .any(|(_, h)| h == ffi_lowering::Handler::IsolatedMpk)
+    {
+        return Err(format!("{command}: isolated(mpk) requires a native build"));
+    }
     for (library, _) in imports.libraries() {
         // `@vesper-std/cpu`'s instructions are native code the backend
         // defines; nothing hosts them.
@@ -460,6 +473,7 @@ pub(crate) fn link_objects<'a>(
     let object = scratch.0.join("vesper.o");
     fs::write(&object, caller).map_err(|e| e.to_string())?;
     let (names, used) = link_inputs(checked, imports);
+    let mut snapshots = std::collections::BTreeMap::new();
     let mut objects = match prepared {
         Some(objects) => objects.to_vec(),
         None => {
@@ -469,6 +483,61 @@ pub(crate) fn link_objects<'a>(
             package_objects(c, &scratch.0, &used)?
         }
     };
+    let isolated: std::collections::BTreeSet<_> = checked
+        .calls()
+        .iter()
+        .filter(|call| call.handler == ffi_lowering::Handler::IsolatedMpk)
+        .map(|call| call.library.clone())
+        .collect();
+    if !isolated.is_empty() {
+        let gates = checked
+            .isolation_source(&isolated)
+            .map_err(|e| e.to_string())?;
+        let source = scratch.0.join("bridge.c");
+        fs::write(&source, gates).map_err(|e| e.to_string())?;
+        objects.push(source);
+        for (library, _) in imports
+            .libraries()
+            .filter(|(l, _)| isolated.contains(l.name()))
+        {
+            let link = library.link();
+            let name = link.name();
+            if link.mode() != vesper_ffi::sys::LinkMode::Static
+                || imports.objects_provider(name).is_some()
+                || names.iter().any(|(n, m)| n == name && *m != link.mode())
+            {
+                return Err(format!(
+                    "isolated(mpk) requires a pinned static archive for {name}"
+                ));
+            }
+            let file = format!("lib{name}.a");
+            let path = c
+                .link_search
+                .iter()
+                .map(|d| d.join(&file))
+                .find(|p| p.is_file())
+                .ok_or_else(|| format!("isolated(mpk) requires {file} in --link-search"))?;
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if blake3::hash(&bytes).as_bytes() != link.artifact_blake3() {
+                return Err(format!(
+                    "ArtifactMismatch: {file} differs from its declared BLAKE3 digest"
+                ));
+            }
+            ffi_lowering::isolation::inspect(caller, &bytes).map_err(|e| e.to_string())?;
+            // Link the inspected snapshot. Never search for the name again.
+            if let Some(previous) = snapshots.get(name) {
+                if fs::read(previous).map_err(|e| e.to_string())? != bytes {
+                    return Err(format!("conflicting isolated archives for {name}"));
+                }
+                continue;
+            }
+            let pinned = scratch
+                .0
+                .join(format!("isolated.bridge.{}.a", snapshots.len()));
+            fs::write(&pinned, bytes).map_err(|e| e.to_string())?;
+            snapshots.insert(name.to_owned(), pinned);
+        }
+    }
     for (index, bytes) in dependencies.into_iter().enumerate() {
         let dependency_object = scratch.0.join(format!("vesper-dependencies-{index}.o"));
         fs::write(&dependency_object, bytes).map_err(|e| e.to_string())?;
@@ -476,7 +545,7 @@ pub(crate) fn link_objects<'a>(
     }
     c.ui.phase(crate::build_viz::Phase::Link);
     c.ui.park();
-    link_executable(c, &object, &objects, path, &names)
+    link_executable(c, &object, &objects, path, &names, &snapshots)
 }
 
 type LinkNames = Vec<(String, vesper_ffi::sys::LinkMode)>;
@@ -551,7 +620,14 @@ impl LinkScratch {
         loop {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = output.with_file_name(format!(".vesper-link-{}-{serial}", process::id()));
-            match fs::create_dir(&path) {
+            let builder = &mut fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                const OWNER_ONLY: u32 = 0o700;
+                builder.mode(OWNER_ONLY);
+            }
+            match builder.create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -726,6 +802,7 @@ fn link_executable(
     objects: &[PathBuf],
     path: &std::path::Path,
     names: &[(String, vesper_ffi::sys::LinkMode)],
+    snapshots: &std::collections::BTreeMap<String, PathBuf>,
 ) -> Result<PathBuf, String> {
     if vesper::native::windows::is_windows_target(c.target) {
         // Windows (runtime glue gap G11): link.exe or lld-link, as for any
@@ -734,6 +811,13 @@ fn link_executable(
     }
     let mut link = crate::host_linker(c.linker);
     link.arg(object);
+    if !snapshots.is_empty() {
+        let layout = object.with_extension("bridge.ld");
+        fs::write(&layout, ffi_lowering::isolation::LAYOUT).map_err(|e| e.to_string())?;
+        link.arg(ffi_lowering::isolation::WRAP)
+            .arg("-T")
+            .arg(layout);
+    }
     for input in objects {
         if input
             .extension()
@@ -754,6 +838,10 @@ fn link_executable(
         link.arg("-L").arg(dir);
     }
     for (name, mode) in names {
+        if let Some(archive) = snapshots.get(name) {
+            link.arg(archive);
+            continue;
+        }
         match mode {
             vesper_ffi::sys::LinkMode::Dynamic => {
                 link.arg(format!("-l{name}"));

@@ -947,6 +947,12 @@ fn named_libraries(source: &str, pool: &[LibraryDescriptor]) -> Vec<LibraryDescr
 /// Hand-written sources for the paths the suites do not reach, with the
 /// library they import.
 const HAND_SOURCES: &[(&str, &str)] = &[
+    // A foreign result may be a checked address. A Vesper callback still
+    // cannot manufacture a pointer to hand back to C.
+    (
+        "Shapes",
+        "fn bad() eff [Ffi[Shapes]] { Shapes::with_address(produce); }",
+    ),
     (
         "Shapes",
         r#"
@@ -1222,6 +1228,7 @@ fn rewriter_matches_rust_on_the_ffi_corpus() {
             "HandleMisuse",
             "ForeignHandler",
             "UnknownForeignFunction",
+            "CallbackArgument",
             "UnsupportedType",
             "site @",
             "instance",
@@ -1480,6 +1487,8 @@ const HANDWRITTEN: [&str; 7] = [
     affine extern type View drop view_free;
     fn view_free(sink v: View) -> ForeignVal[Unit];
     fn get_addr() -> ForeignVal[Ptr[u32]];
+    callback AddressSource() -> ForeignVal[Ptr[u32]];
+    fn with_address(nocapture produce: AddressSource) -> ForeignVal[Unit];
     fn mode(m: Mode) -> ForeignVal[Mode];
     fn wide() -> ForeignVal[Wide];
     fn ok() -> ForeignVal[bool] errno;

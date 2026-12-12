@@ -311,7 +311,7 @@ impl Scalar {
         }
     }
     /// Bytes of the carrier: its size, and its alignment as a pointee.
-    pub(crate) fn bytes(self) -> usize {
+    pub fn bytes(self) -> usize {
         usize::from(self.bits()) / crate::BITS_PER_BYTE
     }
     pub fn signed(self) -> bool {

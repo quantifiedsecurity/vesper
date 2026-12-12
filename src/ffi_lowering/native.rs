@@ -1,8 +1,7 @@
 //! Native lowering of foreign operations (design §13.3-13.4). A child module
 //! of `crate::native`, entered from `Codegen::perform` for effects of
-//! imported `.vsys` libraries. No `unsafe` Rust: the only machine code that
-//! is not Cranelift output is the two generated `RDPKRU`/`WRPKRU` leaf
-//! functions of the `isolated(mpk)` trampoline.
+//! imported `.vsys` libraries. Isolated imports use a generated C gate with
+//! exactly the declared ABI, shared by the Rust and Vesper emitters.
 use super::*;
 use crate::ffi_lowering::{self as ffi, Handler};
 use cranelift_module::DataDescription;
@@ -11,10 +10,6 @@ use vesper_ffi::sys::{
     ValueType,
 };
 use vesper_ffi::{Endian, FieldKind, WireLayout};
-
-use crate::ffi_lowering::cpu::{RDPKRU, WRPKRU};
-const RDPKRU_SYMBOL: &str = "vesper_bridge_rdpkru";
-const WRPKRU_SYMBOL: &str = "vesper_bridge_wrpkru";
 
 /// Byte offsets of a sequence header's words ([`crate::seq::HEADER_BYTES`]
 /// in all): length, capacity and data pointer.
@@ -506,7 +501,8 @@ impl<M: Module> Codegen<'_, '_, M> {
         // target (`ffi::cpu`);
         // every other call imports its symbol.
         let architecture = self.m.isa().triple().architecture;
-        let cpu = ffi::cpu::code_for(plan.function.link_symbol(), architecture)?;
+        let symbol = plan.link_symbol();
+        let cpu = ffi::cpu::code_for(&symbol, architecture)?;
         let callee = if plan.function.is_indirect() {
             let pointer = c_args.remove(0);
             Callee::Indirect(self.b.import_signature(sig), pointer)
@@ -514,9 +510,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             if arch == ffi::cpu::Arch::X86_64 {
                 sig.call_conv = cranelift_codegen::isa::CallConv::SystemV;
             }
-            Callee::Direct(self.foreign_code(plan.function.link_symbol(), &sig, &code)?)
+            Callee::Direct(self.foreign_code(&symbol, &sig, &code)?)
         } else {
-            self.foreign_import(plan.function.link_symbol(), sig)?
+            self.foreign_import(&symbol, sig)?
         };
         // A `CStr` argument holding a NUL byte refuses the whole call:
         // `Err(ForeignInvalid { raw: offset })` of the first such argument.
@@ -555,11 +551,6 @@ impl<M: Module> Codegen<'_, '_, M> {
             self.b.seal_block(call_block);
             Some((layout, slot, join))
         };
-        let saved = if plan.handler == Handler::IsolatedMpk {
-            Some(self.foreign_isolate(&plan.library)?)
-        } else {
-            None
-        };
         for &(_, data, len, stride) in &released {
             self.foreign_range_unregister(data, len, stride)?;
         }
@@ -582,10 +573,6 @@ impl<M: Module> Codegen<'_, '_, M> {
             for (header, _, _, _) in released {
                 self.b.ins().call(free, &[header]);
             }
-        }
-        if let Some(saved) = saved {
-            let wrpkru = self.foreign_helper(WRPKRU_SYMBOL, &[types::I32], None, &WRPKRU)?;
-            self.b.ins().call(wrpkru, &[saved]);
         }
         let os_error = if plan.function.reads_errno() {
             Some(self.foreign_os_error()?)
@@ -1814,7 +1801,16 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 self.foreign_validated(ty, valid, index, word)
             }
-            ValueType::Address { .. } => Err("foreign address results have no lowering".into()),
+            ValueType::Address { pointee, nullable } => {
+                let word = raw()?;
+                let low = self.b.ins().band_imm(word, (pointee.bytes() - 1) as i64);
+                let mut valid = self.b.ins().icmp_imm(IntCC::Equal, low, 0);
+                if !nullable {
+                    let present = self.b.ins().icmp_imm(IntCC::NotEqual, word, 0);
+                    valid = self.b.ins().band(valid, present);
+                }
+                self.foreign_validated(ty, valid, word, word)
+            }
             ValueType::CStr | ValueType::CWStr => {
                 let word = raw()?;
                 let copy = if *result == ValueType::CWStr {
@@ -1918,35 +1914,6 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         Ok(self.m.declare_func_in_func(id, self.b.func))
     }
-    /// A local leaf function defined from generated machine code, declared
-    /// and defined once per module.
-    fn foreign_helper(
-        &mut self,
-        name: &str,
-        params: &[ir::Type],
-        result: Option<ir::Type>,
-        code: &[u8],
-    ) -> Result<ir::FuncRef, String> {
-        let defined = self.foreign_symbol_free(name, Linkage::Local)?;
-        let mut sig = self.m.make_signature();
-        sig.call_conv = cranelift_codegen::isa::CallConv::SystemV;
-        for p in params {
-            sig.params.push(AbiParam::new(*p));
-        }
-        if let Some(r) = result {
-            sig.returns.push(AbiParam::new(r));
-        }
-        let id = self
-            .m
-            .declare_function(name, Linkage::Local, &sig)
-            .map_err(|e| e.to_string())?;
-        if !defined {
-            self.m
-                .define_function_bytes(id, HELPER_CODE_ALIGN, code, &[])
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(self.m.declare_func_in_func(id, self.b.func))
-    }
     /// Whether function symbol `name` is already declared with `linkage`.
     /// A foreign import must not bind to a Vesper function (for example an
     /// entry exported under the same name), and a generated helper must not
@@ -2020,68 +1987,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                 "foreign symbol '{name}' collides with another symbol of this object; rename the Vesper function or the .vsys import"
             )),
         }
-    }
-    fn foreign_isolation_data(
-        &mut self,
-        library: &str,
-    ) -> Result<cranelift_module::DataId, String> {
-        let isa = self.m.isa();
-        if isa.triple().architecture != target_lexicon::Architecture::X86_64
-            || isa.triple().operating_system != target_lexicon::OperatingSystem::Linux
-        {
-            return Err("isolated(mpk) trampolines are generated for Linux x86-64 only".into());
-        }
-        let symbol = ffi::isolation_symbol(library);
-        let defined = match self.m.declarations().get_name(&symbol) {
-            Some(cranelift_module::FuncOrDataId::Data(_)) => true,
-            Some(_) => {
-                return Err(format!(
-                    "isolation symbol '{symbol}' collides with a function of this object"
-                ));
-            }
-            None => false,
-        };
-        let data = self
-            .m
-            .declare_data(&symbol, Linkage::Export, true, false)
-            .map_err(|e| e.to_string())?;
-        if !defined {
-            let mut description = DataDescription::new();
-            description.define(vec![0u8; 4].into_boxed_slice());
-            description.set_align(4);
-            self.m
-                .define_data(data, &description)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(data)
-    }
-    /// Revoke the library's protection key; returns the saved PKRU.
-    fn foreign_isolate(&mut self, library: &str) -> Result<ir::Value, String> {
-        let data = self.foreign_isolation_data(library)?;
-        let global = self.m.declare_data_in_func(data, self.b.func);
-        let pointer = self.m.target_config().pointer_type();
-        let address = self.b.ins().symbol_value(pointer, global);
-        let mask = self
-            .b
-            .ins()
-            .load(types::I32, ir::MemFlags::new(), address, 0);
-        let unset = self.b.ins().icmp_imm(IntCC::Equal, mask, 0);
-        let host = self
-            .b
-            .ins()
-            .band_imm(mask, i64::from(ffi::PKRU_KEY_DISABLE_BITS));
-        let host = self.b.ins().icmp_imm(IntCC::NotEqual, host, 0);
-        let bad = self.b.ins().bor(unset, host);
-        self.b
-            .ins()
-            .trapnz(bad, ir::TrapCode::unwrap_user(ffi::ISOLATION_TRAP));
-        let rdpkru = self.foreign_helper(RDPKRU_SYMBOL, &[], Some(types::I32), &RDPKRU)?;
-        let call = self.b.ins().call(rdpkru, &[]);
-        let saved = self.b.inst_results(call)[0];
-        let revoked = self.b.ins().bor(saved, mask);
-        let wrpkru = self.foreign_helper(WRPKRU_SYMBOL, &[types::I32], None, &WRPKRU)?;
-        self.b.ins().call(wrpkru, &[revoked]);
-        Ok(saved)
     }
 }
 
@@ -2167,7 +2072,11 @@ fn value_words(v: &ValueType, out: &mut Vec<u64>) {
             ]);
             out.extend(e.variants().iter().map(|(_, raw)| *raw));
         }
-        ValueType::Address { .. } => out.push(VALUE_ADDRESS),
+        ValueType::Address { pointee, nullable } => out.extend([
+            VALUE_ADDRESS,
+            (pointee.bytes() - 1) as u64,
+            u64::from(*nullable),
+        ]),
         ValueType::Handle { nullable, .. } => out.extend([VALUE_HANDLE, u64::from(*nullable)]),
         ValueType::NonNullHandle { .. } => out.push(VALUE_NON_NULL_HANDLE),
         ValueType::Float(f) => out.extend([
@@ -2593,7 +2502,8 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
         }
         let architecture = self.m.isa().triple().architecture;
-        let cpu = ffi::cpu::code_for(plan.function.link_symbol(), architecture)?;
+        let symbol = plan.link_symbol();
+        let cpu = ffi::cpu::code_for(&symbol, architecture)?;
         let (call_op, mut words) = if plan.function.is_indirect() {
             let pointer = c_args.remove(0);
             let sig_ref = self.b.import_signature(sig);
@@ -2605,10 +2515,10 @@ impl<M: Module> Codegen<'_, '_, M> {
             if arch == ffi::cpu::Arch::X86_64 {
                 sig.call_conv = cranelift_codegen::isa::CallConv::SystemV;
             }
-            let callee = self.foreign_code(plan.function.link_symbol(), &sig, &code)?;
+            let callee = self.foreign_code(&symbol, &sig, &code)?;
             (swap::CALL, vec![u64::from(callee.as_u32())])
         } else {
-            match self.foreign_import(plan.function.link_symbol(), sig)? {
+            match self.foreign_import(&symbol, sig)? {
                 Callee::Direct(callee) => (swap::CALL, vec![u64::from(callee.as_u32())]),
                 Callee::Indirect(sig_ref, address) => (
                     swap::CALL_INDIRECT,
@@ -2673,22 +2583,12 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             None => (NO_VALUE, 0, NO_VALUE),
         };
-        let saved = if plan.handler == Handler::IsolatedMpk {
-            let data = self.foreign_isolation_data(&plan.library)?;
-            let r = self.foreign_request(
-                swap::ISOLATE,
-                &[u64::from(data.as_u32()), u64::from(pointer == types::I64)],
-            )?;
-            *r.first().ok_or("malformed ffi ISOLATE answer")?
-        } else {
-            NO_VALUE
-        };
         for &(_, data, len, stride) in &released {
             self.foreign_range_unregister(value_of_word(data)?, value_of_word(len)?, stride)?;
         }
         words.extend([
             errno,
-            saved,
+            NO_VALUE, // Reserved (formerly the inline PKRU save).
             u64::from(abi.result.is_some()),
             little,
             len_word,
@@ -2811,7 +2711,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         ty: &Type,
         out: &mut Vec<u64>,
     ) -> Result<(), String> {
-        let needs_raw = !matches!(v, ValueType::Unit | ValueType::Address { .. });
+        let needs_raw = !matches!(v, ValueType::Unit);
         if needs_raw && !raw {
             return Err("foreign call returned no value".into());
         }
@@ -2835,8 +2735,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         };
         match v {
             ValueType::Unit | ValueType::Scalar(_) | ValueType::Float(_) => Ok(()),
-            ValueType::Bool | ValueType::Enum(_) => validated(self.world, out),
-            ValueType::Address { .. } => Err("foreign address results have no lowering".into()),
+            ValueType::Bool | ValueType::Enum(_) | ValueType::Address { .. } => {
+                validated(self.world, out)
+            }
             ValueType::NonNullHandle { .. } => {
                 let layout = Layout::of(self.world, ty)?;
                 out.extend([u64::from(layout.aggregate()), u64::from(layout.size)]);

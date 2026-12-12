@@ -39,7 +39,7 @@ use @vesper-std/intern::{symbol_from_id};
 use @vesper/ffi-lowering::{
     S, Err, Sh, Sp, ConstRow, Reader, Inst, Item, s_new, read_library, generate, slice_count,
     put_op_name, check_collisions, unported_check, UNPORTED_NONE, UNPORTED_PINNED,
-    UNPORTED_CALLBACK, UNPORTED_DROP, has_slice_parameters, slice_length, H_DIRECT
+    UNPORTED_CALLBACK, UNPORTED_DROP, has_slice_parameters, slice_length, H_DIRECT, P_FUNCTION
 };
 
 const NONE: u32 = 4294967295;
@@ -62,6 +62,7 @@ const K_HANDLE_MISUSE: u8 = 14;
 const K_FOREIGN_HANDLER: u8 = 15;
 const K_UNKNOWN_FUNCTION: u8 = 16;
 const K_UNSUPPORTED: u8 = 17;
+const K_CALLBACK_ARGUMENT: u8 = 18;
 
 // Expression kinds (`@vesper/ast` `ExprNode`).
 const E_NAME: u8 = 2;
@@ -86,6 +87,7 @@ const E_BREAK: u8 = 20;
 const E_RETURN: u8 = 21;
 
 // Pattern kinds.
+const P_BIND: u8 = 2;
 const P_LIT: u8 = 3;
 const P_TUPLE: u8 = 4;
 const P_CONSTRUCTOR: u8 = 5;
@@ -107,6 +109,13 @@ const I_CONF: u8 = 6;
 // Statement kinds.
 const ST_LET: u8 = 1;
 
+copy struct CallbackUse {
+    library: u32,
+    symbol: u32,
+    param: u64,
+    arg: u32
+}
+
 // The state of one pass over one module.
 pub struct R {
     state: S,
@@ -119,6 +128,10 @@ pub struct R {
     // The first error by span (`Rewriter::finish`).
     has_err: bool,
     err: Err,
+    // Resolve callback names after visiting the entire function, so even
+    // a later local binder disqualifies a trampoline (Rust expr_binders).
+    locals: ChunkSeq[u32],
+    callbacks: ChunkSeq[CallbackUse],
     // Pass 1 slice sites: (call start, end, n), then n x (arg start, end,
     // element type, nullable, in place).
     sites: ChunkSeq[u64],
@@ -181,6 +194,8 @@ fn r_new(
         lens: lens_copy,
         has_err: false,
         err: no_err(),
+        locals: ChunkSeq::new[u32](),
+        callbacks: ChunkSeq::new[CallbackUse](),
         sites: ChunkSeq::new[u64](),
         insts: ChunkSeq::new[u64](),
         inst_lens: ChunkSeq::new[u64](),
@@ -433,9 +448,14 @@ fn function(inout r: R, fi: u32) {
         Option::Some(x) => x,
         Option::None => return,
     };
+    r.locals.clear();
+    r.callbacks.clear();
     for j in 0..list_len(in r.ast, func.params) {
         match r.ast.params.get(idx_from_raw[ParamNode](list_at(in r.ast, func.params, j))) {
-            Option::Some(param) => ty(inout r, param.ty, func.start, func.end),
+            Option::Some(param) => {
+                r.locals.push(param.name);
+                ty(inout r, param.ty, func.start, func.end);
+            },
             Option::None => {}
         }
     }
@@ -444,6 +464,51 @@ fn function(inout r: R, fi: u32) {
     if func.body != NONE {
         expr(inout r, func.body);
     }
+    for i in 0..r.callbacks.len() {
+        let use_site = match r.callbacks.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        let arg = expr_at(in r.ast, use_site.arg);
+        if arg.kind == E_NAME && plain_function(in r, arg.a) {
+            continue;
+        }
+        let p = r.state.par(use_site.param);
+        let mark = r.state.r#out.len();
+        r.state.put_name(use_site.library);
+        r.state.put(in "::");
+        r.state.put_name(use_site.symbol);
+        r.state.put(in ": the `");
+        r.state.put_name(p.name);
+        r.state.put(in "` argument (a ");
+        r.state.put_name(p.type_name);
+        r.state.put(in ") must name a top-level function that is not generic (E0831)");
+        let msg = message(inout r, mark);
+        raise(inout r, K_CALLBACK_ARGUMENT, msg, arg.start, arg.end);
+    }
+}
+
+fn plain_function(in r: R, name: u32) -> bool {
+    for i in 0..r.locals.len() {
+        if r.locals.try_get(i).unwrap_or(NONE) == name {
+            return false;
+        }
+    }
+    for i in 0..r.ast.m_items.len() {
+        let item_id = r.ast.m_items.try_get(i).unwrap_or(NONE);
+        let item = match r.ast.items.get(idx_from_raw[ItemNode](item_id)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if item.kind == I_FN {
+            if let Option::Some(f) = r.ast.fns.get(idx_from_raw[FnNode](item.node)) {
+                if f.name == name && f.body != NONE && list_len(in r.ast, f.generics) == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // `Rewriter::effects`: rewrites each `Ffi[Lib]` instance of row `row_id` to
@@ -691,6 +756,7 @@ fn expr(inout r: R, expr_id: u32) {
             expr(inout r, list_at(in r.ast, node.b, wrapping_add(i << 1, 1)));
         }
     } else if expr_kind == E_FOR {
+        pattern(inout r, node.a);
         expr(inout r, node.b);
         expr(inout r, node.c);
     } else if expr_kind == E_BREAK || expr_kind == E_RETURN {
@@ -698,7 +764,10 @@ fn expr(inout r: R, expr_id: u32) {
     } else if expr_kind == E_CLOSURE {
         for i in 0..list_len(in r.ast, node.a) {
             match r.ast.params.get(idx_from_raw[ParamNode](list_at(in r.ast, node.a, i))) {
-                Option::Some(param) => ty(inout r, param.ty, node.start, node.end),
+                Option::Some(param) => {
+                    r.locals.push(param.name);
+                    ty(inout r, param.ty, node.start, node.end);
+                },
                 Option::None => {}
             }
         }
@@ -719,6 +788,7 @@ fn expr(inout r: R, expr_id: u32) {
             ty(inout r, list_at(in r.ast, eff.args, i), node.start, node.end);
         }
         if node.b != NONE {
+            pattern(inout r, node.b);
             expr(inout r, node.c);
         }
         expr(inout r, node.d);
@@ -744,7 +814,9 @@ fn pattern(inout r: R, pat_id: u32) {
         return;
     }
     let node = pat_at(in r.ast, pat_id);
-    if node.kind == P_CONSTRUCTOR {
+    if node.kind == P_BIND {
+        r.locals.push(node.a);
+    } else if node.kind == P_CONSTRUCTOR {
         if list_len(in r.ast, node.b) == 0 {
             let (lib, at) = foreign_path(inout r, node.a);
             if lib != NONE64 {
@@ -911,6 +983,20 @@ fn call(inout r: R, lib: u64, sym: u32, at: u64, args: u32, start: u32, end: u32
         raise(inout r, K_UNSUPPORTED, msg, start, end);
         return NONE;
     }
+    for j in 0..func.param_count {
+        let p = wrapping_add(func.param_start, j);
+        if r.state.par(p).tag == P_FUNCTION && j < list_len(in r.ast, args) {
+            let ai = list_at(in r.ast, args, j);
+            if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](ai)) {
+                r.callbacks.push(CallbackUse {
+                    library: lib_row.name,
+                    symbol: func.sym,
+                    param: p,
+                    arg: arg.expr
+                });
+            }
+        }
+    }
     r.buf.push_str(in "Ffi$");
     buf_name(inout r, lib_row.name);
     r.buf.push_str(in "::");
@@ -1005,6 +1091,8 @@ fn put_kind(inout state: S, kind: u8) {
         state.put(in "ForeignHandler");
     } else if kind == K_UNKNOWN_FUNCTION {
         state.put(in "UnknownForeignFunction");
+    } else if kind == K_CALLBACK_ARGUMENT {
+        state.put(in "CallbackArgument");
     } else {
         state.put(in "UnsupportedType");
     }

@@ -1,0 +1,194 @@
+// Static inputs only. Walk the ELF64 sections of each ordinary ar member,
+// including members the linker would otherwise leave out. Scan x86 at every
+// byte boundary. The trusted gate itself is built separately.
+use @vesper-std/fmt::{parse_u64};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+const ARCHIVE: Str = "!<arch>\n";
+const MEMBER_SIZE: u64 = 60;
+const SIZE_FIELD: u64 = 48;
+const TRAILER: u64 = 58;
+const END_MEMBER: Str = "\x60\n";
+const AR_SYMBOLS: Str = "/ ";
+const AR_SYMBOLS64: Str = "/SYM64/ ";
+const AR_LONG_NAMES: Str = "// ";
+const SPACE: u8 = 32;
+const ELF_ID: Str = "\x7fELF\x02\x01\x01";
+const ELF_TYPE: u64 = 16;
+const ELF_RELOCATABLE: u16 = 1;
+const ELF_ARCH: u64 = 18;
+const X86_64: u16 = 62;
+const AARCH64: u16 = 183;
+const SECTIONS_AT: u64 = 40;
+const SECTION_SIZE_AT: u64 = 58;
+const SECTION_COUNT_AT: u64 = 60;
+const NAMES_INDEX_AT: u64 = 62;
+const SECTION_BYTES: u64 = 64;
+const SECTION_TYPE: u64 = 4;
+const SECTION_FLAGS: u64 = 8;
+const DATA_AT: u64 = 24;
+const DATA_SIZE: u64 = 32;
+const EXECUTABLE: u64 = 4;
+const COMPRESSED: u64 = 2048;
+const NO_BYTES: u32 = 8;
+const LTO: Str = ".gnu.lto_";
+const ARM_WORD_BYTES: u64 = 4;
+const MSR_POR: u32 = 0xd51ba280;
+const MSR_MASK: u32 = 0xffffffe0;
+const EXTENDED: u8 = 0x0f;
+const SYSTEM: u8 = 0x01;
+const WRPKRU: u8 = 0xef;
+const RESTORE: u8 = 0xae;
+const RESTORE_SUPERVISOR: u8 = 0xc7;
+const MOD_REG: u8 = 0xc0;
+const GROUP: u8 = 0x38;
+const XRSTOR: u8 = 0x28;
+const XRSTORS: u8 = 0x18;
+const MODRM_AT: u64 = 2;
+const INVALID: u64 = 18446744073709551615;
+
+fn begins(in bytes: Slice[u8], in text: Str) -> bool {
+    bytes.len() >= text.len() && bytes[0..text.len()].eq(in text.as_bytes())
+}
+
+fn safe_code(in code: Slice[u8], arch: u16) -> bool {
+    if arch == AARCH64 {
+        if code.len() % ARM_WORD_BYTES != 0 {
+            return false;
+        }
+        for i in 0..(code.len() / ARM_WORD_BYTES) {
+            let instruction = code.try_read_u32_le(wrapping_mul(i, ARM_WORD_BYTES)).unwrap_or(0);
+            if (instruction & MSR_MASK) == MSR_POR {
+                return false;
+            }
+        }
+        return true;
+    }
+    for i in 0..code.len() {
+        if code.try_get(i).unwrap_or(0) != EXTENDED || wrapping_add(i, MODRM_AT) >= code.len() {
+            continue;
+        }
+        let op = code.try_get(wrapping_add(i, 1)).unwrap_or(0);
+        let mode = code.try_get(wrapping_add(i, MODRM_AT)).unwrap_or(0);
+        if op == SYSTEM && mode == WRPKRU {
+            return false;
+        }
+        if (mode & MOD_REG) != MOD_REG
+            && ((op == RESTORE && (mode & GROUP) == XRSTOR)
+                || (op == RESTORE_SUPERVISOR && (mode & GROUP) == XRSTORS))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn fits(start: u64, size: u64, limit: u64) -> bool {
+    start <= limit && size <= wrapping_sub(limit, start)
+}
+
+// None for a refused input. Some(false) for an ordinary data-only object.
+fn inspect_elf(in elf: Slice[u8], arch: u16) -> Option[bool] {
+    if !begins(in elf, in ELF_ID)
+        || elf.try_read_u16_le(ELF_TYPE).unwrap_or(0) != ELF_RELOCATABLE
+        || elf.try_read_u16_le(ELF_ARCH).unwrap_or(0) != arch
+        || widen_u64(elf.try_read_u16_le(SECTION_SIZE_AT).unwrap_or(0)) != SECTION_BYTES
+    {
+        return Option::None;
+    }
+    let table = elf.try_read_u64_le(SECTIONS_AT).unwrap_or(INVALID);
+    let count = widen_u64(elf.try_read_u16_le(SECTION_COUNT_AT).unwrap_or(0));
+    let names = widen_u64(elf.try_read_u16_le(NAMES_INDEX_AT).unwrap_or(0));
+    if names >= count || !fits(table, wrapping_mul(count, SECTION_BYTES), elf.len()) {
+        return Option::None;
+    }
+    let strings = wrapping_add(table, wrapping_mul(names, SECTION_BYTES));
+    let start = elf.try_read_u64_le(wrapping_add(strings, DATA_AT)).unwrap_or(INVALID);
+    let size = elf.try_read_u64_le(wrapping_add(strings, DATA_SIZE)).unwrap_or(INVALID);
+    if !fits(start, size, elf.len()) {
+        return Option::None;
+    }
+    let mut text = false;
+    for i in 0..count {
+        let s = wrapping_add(table, wrapping_mul(i, SECTION_BYTES));
+        let name = widen_u64(elf.try_read_u32_le(s).unwrap_or(0));
+        if name >= size
+            || begins(in elf[wrapping_add(start, name)..wrapping_add(start, size)], in LTO)
+        {
+            return Option::None;
+        }
+        let flags = elf.try_read_u64_le(wrapping_add(s, SECTION_FLAGS)).unwrap_or(0);
+        if (flags & EXECUTABLE) == 0 {
+            continue;
+        }
+        let offset = elf.try_read_u64_le(wrapping_add(s, DATA_AT)).unwrap_or(INVALID);
+        let n = elf.try_read_u64_le(wrapping_add(s, DATA_SIZE)).unwrap_or(INVALID);
+        if !fits(offset, n, elf.len())
+            || (flags & COMPRESSED) != 0
+            || elf.try_read_u32_le(wrapping_add(s, SECTION_TYPE)).unwrap_or(0) == NO_BYTES
+            || !safe_code(in elf[offset..wrapping_add(offset, n)], arch)
+        {
+            return Option::None;
+        }
+        text = text || n != 0;
+    }
+    Option::Some(text)
+}
+
+fn matches_pin(in pin: Slice[u8], in digest: Str) -> bool {
+    pin.eq(in digest.as_bytes())
+}
+
+pub fn inspect_archive(in caller: Slice[u8], in bytes: Slice[u8], in pin: Slice[u8]) -> bool {
+    let arch = caller.try_read_u16_le(ELF_ARCH).unwrap_or(0);
+    if (arch != X86_64 && arch != AARCH64) || !begins(in bytes, in ARCHIVE) {
+        return false;
+    }
+    let mut digest = String::new();
+    digest_hex(blake3(in bytes), inout digest);
+    if !matches_pin(in pin, in digest.as_str()) {
+        return false;
+    }
+    let mut text = false;
+    let mut pos = ARCHIVE.len();
+    loop {
+        if pos >= bytes.len() {
+            return pos == bytes.len() && text;
+        }
+        if !fits(pos, MEMBER_SIZE, bytes.len()) {
+            return false;
+        }
+        let start = wrapping_add(pos, MEMBER_SIZE);
+        let header = bytes[pos..start];
+        let trailer = TRAILER;
+        if !header[trailer..MEMBER_SIZE].eq(in END_MEMBER.as_bytes()) {
+            return false;
+        }
+        let mut end = SIZE_FIELD;
+        loop {
+            if end == TRAILER || header.try_get(end).unwrap_or(SPACE) == SPACE {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        let size_at = SIZE_FIELD;
+        let size = match parse_u64(in header[size_at..end]) {
+            Result::Ok(n) => n,
+            Result::Err(_) => return false,
+        };
+        if !fits(start, size, bytes.len()) {
+            return false;
+        }
+        let stop = wrapping_add(start, size);
+        if !begins(in header, in AR_SYMBOLS)
+            && !begins(in header, in AR_LONG_NAMES)
+            && !begins(in header, in AR_SYMBOLS64)
+        {
+            match inspect_elf(in bytes[start..stop], arch) {
+                Option::Some(found) => text = text || found,
+                Option::None => return false,
+            }
+        }
+        pos = wrapping_add(stop, size & 1);
+    }
+}
