@@ -7478,9 +7478,9 @@ const LOWER_BATCH_SIZE: u64 = 256;
 const REBUILD_ROW_BYTES: u64 = 512;
 // Room kept free in the region beyond that bound.
 const REBUILD_SLACK_BYTES: u64 = 16777216;
-// An upper bound on what one round of `reserve_lower` capacity takes
-// (about 75 MiB of rows at the batch limits below).
-const RESERVE_LOWER_BYTES: u64 = 134217728;
+// Leave room for a batch's records and temporary sequences in the slab.
+// Table capacity is allocated separately, before the next scratch mark.
+const LOWER_SLAB_LOW_WATER: u64 = 134217728;
 
 // Whether a rebuild of the rows added since the `n_*` counts fits in what
 // is left of the region (`low_perm`..`low_perm_end`). A rebuild that ran
@@ -7537,7 +7537,9 @@ pub fn lower_all(inout l: L) {
     let mut max_ast_params = wrapping_add(l.ast.pms.len(), 32768);
     let mut max_ast_caps = wrapping_add(l.ast.caps.len(), 16384);
     let mut max_ast_exts = wrapping_add(l.ast.exts.len(), 16384);
-    let low_entry = stage2_heap_swap(low_perm);
+    // Reserving a sequence can replace its entire backing store. Keep
+    // these allocations below the first scratch mark on the ordinary
+    // heap. Only bounded copies of newly appended rows use the slab.
     l.program.reserve_lower(
         max_fns,
         max_blocks,
@@ -7559,7 +7561,7 @@ pub fn lower_all(inout l: L) {
         rows_cap,
         wrapping_add(l.ctx.types.effs.len(), 8192)
     );
-    // Grown here, in the region, so no batch's interning moves a hash
+    // Grown before the first mark so no batch's interning moves a hash
     // table into the batch's heap: a moved table keeps the batch from being
     // rebuilt, and everything the batch allocated stays on the heap.
     l.ctx.names.reserve_slots(names_cap);
@@ -7567,7 +7569,6 @@ pub fn lower_all(inout l: L) {
     for i in 0..l.ast.pool_count {
         l.program.pool.push(PoolRow { kind: PoolKind::Expr, label: 0 });
     }
-    low_perm = stage2_heap_swap(low_entry);
     let mut n_fns = l.program.fns.len();
     let mut n_blocks = l.program.blocks.len();
     let mut n_insts = l.program.insts.len();
@@ -7650,11 +7651,13 @@ pub fn lower_all(inout l: L) {
                 }
                 heap_mark = stage2_heap_mark();
             } else {
-                // The new capacity goes in the region while it has room
-                // for it, and on the heap below the batch's mark if not.
-                let mut in_perm = low_perm < low_perm_end
-                    && wrapping_sub(low_perm_end, low_perm) > RESERVE_LOWER_BYTES;
-                if !in_perm && low_perm_end != 0 {
+                // A capacity increase can be larger than the entire
+                // remaining slab on a compiler-sized input. Advancing its
+                // cursor past the end would overwrite live function rows.
+                if low_perm_end != 0
+                    && (low_perm >= low_perm_end
+                        || wrapping_sub(low_perm_end, low_perm) <= LOWER_SLAB_LOW_WATER)
+                {
                     let top = stage2_heap_mark();
                     let limit = stage2_heap_limit();
                     if limit > top && wrapping_sub(limit, top) > LOW_PERM_BYTES {
@@ -7662,14 +7665,8 @@ pub fn lower_all(inout l: L) {
                         slab.reserve(LOW_PERM_BYTES);
                         low_perm_end = stage2_heap_mark();
                         low_perm = wrapping_sub(low_perm_end, LOW_PERM_BYTES);
-                        in_perm = true;
                     }
                 }
-                let saved_heap = if in_perm {
-                    stage2_heap_swap(low_perm)
-                } else {
-                    0
-                };
                 max_fns = wrapping_add(l.program.fns.len(), 32768);
                 max_blocks = wrapping_add(l.program.blocks.len(), 131072);
                 max_insts = wrapping_add(l.program.insts.len(), 524288);
@@ -7698,9 +7695,6 @@ pub fn lower_all(inout l: L) {
                     wrapping_add(l.ctx.types.nodes.len(), LOWER_NODES_HEADROOM),
                     wrapping_add(l.ctx.types.rows.len(), LOWER_ROWS_HEADROOM)
                 );
-                if in_perm {
-                    low_perm = stage2_heap_swap(saved_heap);
-                }
                 prev_name_mask = l.ctx.names.mask;
                 prev_type_mask = l.ctx.types.mask;
                 prev_row_mask = l.ctx.types.row_mask;
