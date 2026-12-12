@@ -29,7 +29,7 @@ use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
 use self::host::{
     Host, PROC_CLOCK_READ, declare_effects, host_new, host_fn, meta_param, op_index, returns_handle,
-    takes_handle, RECEIPT_CHECK, RECEIPT_INPUTS, COMMAND_STATUS, abi_call, abi_reset_code
+    takes_handle, RECEIPT_CHECK, RECEIPT_INPUTS, COMMAND_STATUS, abi_call, abi_reset_code, abi_stage
 };
 use self::plan::{
     Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
@@ -3999,9 +3999,7 @@ impl L {
                 let base = if wide { self.stage_view(view, 1) } else { view };
                 self.cur_fn.code.get(base);
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
-                self.cur_fn.code.get(view);
-                self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
-                self.cur_fn.code.op(OP_I64_SHR_U);
+                self.cur_fn.code.view_count(view);
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
             }
             if wide {
@@ -5570,6 +5568,22 @@ impl L {
         self.vty(self.ctx.ir.word(inc(self.seq_arg(args_at, arg_index))))
     }
 
+    // A wide heap's copy of the slice `view` (elements of `size` bytes) in
+    // the canonical ABI window. Returns the local holding its address.
+    pub fn stage_view(inout self, view: u32, size: u64) -> u32 {
+        let src = self.local();
+        let n = self.local();
+        let dst = self.local();
+        self.cur_fn.code.view_base(view);
+        self.cur_fn.code.set(src);
+        self.cur_fn.code.view_count(view);
+        self.cur_fn.code.u64_const(size);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.set(n);
+        abi_stage(inout self.cur_fn.code, in self.host, src, n, dst);
+        dst
+    }
+
     // (address, length) of buffer or view `buf` of type `buf_ty`.
     fn parts(inout self, buf: u32, buf_ty: u32) -> (u32, u32) eff [Fail[WErr]] {
         let kind = self.seq_kind(buf_ty);
@@ -5585,13 +5599,9 @@ impl L {
             self.cur_fn.code.op(OP_I64_AND);
             self.cur_fn.code.set(n);
         } else if kind == SK_VIEW {
-            self.cur_fn.code.get(buf);
-            self.cur_fn.code.u64_const(self.cur_fn.code.view_addr_mask());
-            self.cur_fn.code.op(OP_I64_AND);
+            self.cur_fn.code.view_base(buf);
             self.cur_fn.code.set(addr);
-            self.cur_fn.code.get(buf);
-            self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
-            self.cur_fn.code.op(OP_I64_SHR_U);
+            self.cur_fn.code.view_count(buf);
             self.cur_fn.code.set(n);
         } else {
             Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 231));
@@ -5599,16 +5609,10 @@ impl L {
         (addr, n)
     }
 
-    // The view `a | n << view_shift`.
+    // The sequence's inline or extended view.
     fn pack(inout self, a: u32, n: u32) -> u32 {
         let view = self.local();
-        self.view_len_guard(n);
-        self.cur_fn.code.get(a);
-        self.cur_fn.code.get(n);
-        self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
-        self.cur_fn.code.op(OP_I64_SHL);
-        self.cur_fn.code.op(OP_I64_OR);
-        self.cur_fn.code.set(view);
+        self.cur_fn.code.pack_view(a, n, self.alloc, view);
         view
     }
 

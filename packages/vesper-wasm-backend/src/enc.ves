@@ -132,7 +132,18 @@ pub const VIEW_LEN_SHIFT: i64 = 32;
 pub const WIDE_VIEW_LEN_SHIFT: i64 = 34;
 pub const VIEW_ADDR_MASK: u64 = 4294967295;
 pub const WIDE_VIEW_ADDR_MASK: u64 = 17179869183;
+// In memory64 the all-ones inline length is an escape. The low bits
+// then address two heap words, the original base and element count.
+// This also represents the escape length itself, without truncation.
+const EXTENDED_VIEW_LEN: u64 = 1073741823;
+const VIEW_BASE_OFFSET: u64 = 0;
+const VIEW_LEN_OFFSET: u64 = 8;
+const VIEW_DESCRIPTOR_BYTES: u64 = 16;
 pub const ABI_MEMORY: u8 = 1;
+
+fn extended_view_tag() -> u64 {
+    wrapping_shl_u64(EXTENDED_VIEW_LEN, wrapping_u32(wrapping_u64(WIDE_VIEW_LEN_SHIFT)))
+}
 
 // Block types: empty, or one result.
 pub const BT_EMPTY: u8 = 64;
@@ -268,7 +279,7 @@ impl Code {
 
     // A slice view packs its address and length into one i64:
     // `addr | len << view_shift()`. A wide heap gives the address 34 bits
-    // (16 GiB) and the length 30 (1 GiB).
+    // (16 GiB) and the inline length 30 (see EXTENDED_VIEW_LEN).
     pub fn view_shift(in self) -> i64 {
         if self.wide {
             WIDE_VIEW_LEN_SHIFT
@@ -283,6 +294,74 @@ impl Code {
         } else {
             VIEW_ADDR_MASK
         }
+    }
+
+    // The same packed i64 crosses calls, globals and sequence slots. Only
+    // an extended view needs storage. Keep its descriptor in the same
+    // ordinary heap as the viewed bytes, never in the transient ABI window.
+    pub fn pack_view(inout self, base: u32, n: u32, alloc: u32, dest: u32) {
+        if self.wide {
+            self.get(n);
+            self.u64_const(EXTENDED_VIEW_LEN);
+            self.op(OP_I64_GE_U);
+            self.open(OP_IF);
+            self.u64_const(VIEW_DESCRIPTOR_BYTES);
+            self.call(alloc);
+            self.set(dest);
+            self.get(dest);
+            self.get(base);
+            self.store(VIEW_BASE_OFFSET);
+            self.get(dest);
+            self.get(n);
+            self.store(VIEW_LEN_OFFSET);
+            self.get(dest);
+            self.u64_const(extended_view_tag());
+            self.op(OP_I64_OR);
+            self.set(dest);
+            self.op(OP_ELSE);
+        }
+        self.get(base);
+        self.get(n);
+        self.i64_const(self.view_shift());
+        self.op(OP_I64_SHL);
+        self.op(OP_I64_OR);
+        self.set(dest);
+        if self.wide {
+            self.op(OP_END);
+        }
+    }
+
+    fn view_word(inout self, view: u32, offset: u64) {
+        if self.wide {
+            self.get(view);
+            self.u64_const(extended_view_tag());
+            self.op(OP_I64_GE_U);
+            self.open_result(OP_IF, vt(VT_I64));
+            self.get(view);
+            self.u64_const(WIDE_VIEW_ADDR_MASK);
+            self.op(OP_I64_AND);
+            self.load(offset);
+            self.op(OP_ELSE);
+        }
+        self.get(view);
+        if offset == VIEW_BASE_OFFSET {
+            self.u64_const(self.view_addr_mask());
+            self.op(OP_I64_AND);
+        } else {
+            self.i64_const(self.view_shift());
+            self.op(OP_I64_SHR_U);
+        }
+        if self.wide {
+            self.op(OP_END);
+        }
+    }
+
+    pub fn view_base(inout self, view: u32) {
+        self.view_word(view, VIEW_BASE_OFFSET);
+    }
+
+    pub fn view_count(inout self, view: u32) {
+        self.view_word(view, VIEW_LEN_OFFSET);
     }
 
     // Widens an address that `addr` narrowed back to an i64 value.
