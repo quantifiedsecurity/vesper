@@ -6,7 +6,7 @@
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, TyPass};
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
-use @vesper/check-data::util::{stage2_heap_mark};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir::{InstRow, Program, put_program, read_program};
 use self::fun::{Fun, add, inc, insert, n32, read_fun, u32_at, u64_at, u8_at, w};
 use self::encode::{POOL_GUARD, TypeCache, encode_fun, type_cache};
@@ -16,7 +16,8 @@ use self::plans::{
     next_loop, order_list
 };
 use self::rewrite::{
-    Convert, Fresh, Guards, convert_new, copy_loop, fresh_new, make_unchecked, pool_entry, prog_inst
+    Convert, Fresh, Guards, convert_new, copy_loop, fresh_new, has_access, make_unchecked,
+    pool_entry, prog_inst
 };
 use @vesper/place-ir::codes::{Op, Tag};
 
@@ -490,6 +491,22 @@ pub fn hoist_function(
     inout cx: Ctx2,
     fi: u64
 ) -> u64 {
+    let (count, _) = hoist_one(inout p, inout t, inout names, inout cx, fi);
+    count
+}
+
+// A reused pool entry can leave all table lengths unchanged even when
+// make_unchecked has written an instruction allocated after the mark.
+fn hoist_one(
+    inout p: Program,
+    inout t: Types,
+    inout names: Names,
+    inout cx: Ctx2,
+    fi: u64
+) -> (u64, bool) {
+    if !has_access(in p, in names, fi) {
+        return (0, false);
+    }
     // The function is encoded afresh only after a rewrite changed it.
     let mut f = fun_of(in p, inout t, in names, inout cx, fi);
     let compared = compared_list(in f);
@@ -541,7 +558,17 @@ pub fn hoist_function(
     if dominated.len() > 0 {
         make_unchecked(inout p, in names, fi, in dominated);
     }
-    versioned
+    (versioned, versioned != 0 || compared.len() != 0 || dominated.len() != 0)
+}
+
+// Stage 2 copies records on an inout field write. Move the live records
+// together before discarding a visit's temporary graph. Any rewrite,
+// including an update to an instruction in place, keeps its allocations.
+fn retain_visit(inout p: Program, inout c: Ctx, inout cx: Ctx2) {
+    p.respine();
+    c.names.respine();
+    c.types.respine();
+    cx.tc.respine();
 }
 
 // `bounds_hoist::run` on the program of `input` (the words of
@@ -588,11 +615,33 @@ pub fn hoist_until(inout p: Program, inout c: Ctx, from: u64, limit: u64) -> (u6
     };
     let mut versioned: u64 = 0;
     let n = p.fn_count();
+    if stage2_heap_mark() != 0 {
+        cx.tc.prepare(c.types.size());
+    }
     for fi in from..n {
-        versioned = add(
-            versioned,
-            hoist_function(inout p, inout c.types, inout c.names, inout cx, fi)
-        );
+        let mark = stage2_heap_mark();
+        let types = c.types.growth_mark();
+        let names = c.names.len();
+        let cached = cx.tc.entries();
+        let (count, changed) = hoist_one(inout p, inout c.types, inout c.names, inout cx, fi);
+        versioned = add(versioned, count);
+        if mark != 0
+            && !changed
+            && c.types.growth_mark() == types
+            && c.names.len() == names
+            && cx.tc.entries() == cached
+        {
+            // First take a copy above the temporary graph. Move it back
+            // only if the measured copy fits entirely below its source.
+            // Reset here, outside retain_visit, so no inout cell is freed.
+            let top = stage2_heap_mark();
+            retain_visit(inout p, inout c, inout cx);
+            let used = wrapping_sub(stage2_heap_mark(), top);
+            if used < wrapping_sub(top, mark) {
+                stage2_heap_reset(mark);
+                retain_visit(inout p, inout c, inout cx);
+            }
+        }
         if limit != 0 && stage2_heap_mark() > limit {
             return (inc(fi), versioned);
         }
