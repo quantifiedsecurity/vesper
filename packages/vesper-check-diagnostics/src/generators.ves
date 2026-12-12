@@ -25,6 +25,7 @@ use @vesper/ast::generators::{
     generator_shells, lower_deferred_generators
 };
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
+use @vesper/check-core-typing::methods::{NO_RECEIVER_PASS, builtin_receiver_pass};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::names::{
@@ -43,8 +44,10 @@ const STREAM_PAYLOAD_WORD: u64 = 1;
 const NONE32: u32 = 4294967295;
 // The pass of an operator that is no receiver marker.
 const NO_PASS: u8 = 255;
-// Core typing's expression kind of a field access (`E_FIELD` in exprs.ves).
+// Core typing's expression kinds of a field access and a call (`E_FIELD` and
+// `E_CALL` in exprs.ves).
 const E_FIELD: u8 = 10;
+const E_CALL: u8 = 9;
 // The AST's struct literal kind (`ExprNode`), and the words of one of its
 // (name, value) field pairs.
 const AST_EX_STRUCT: u8 = 4;
@@ -380,6 +383,19 @@ fn field_at(in ast: Ast, in ck: Ck, x: u32) -> u32 {
     NONE32
 }
 
+// The receiver pass of the builtin method `method` on a receiver `receiver`,
+// called through the callee `field`, or `NO_RECEIVER_PASS` when the callee is
+// not called (no arity) or is no builtin operation.
+fn builtin_pass_of_callee(inout ck: Ck, field: u32, receiver: u32, method: u32) -> u8 {
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(n32(i));
+        if call.kind == E_CALL && call.x == field {
+            return builtin_receiver_pass(in ck, ex_type(in ck, receiver), method, call.n);
+        }
+    }
+    NO_RECEIVER_PASS
+}
+
 // Whether every receiver written with a pass (`(inout source).next()`,
 // which the typing input reads as `source.next()`) agrees with the pass of
 // the method's receiver. `lower_source`'s generators write them on the frame
@@ -411,7 +427,14 @@ pub fn marked_receivers_supported(in ast: Ast, inout ck: Ck) -> bool {
         }
         let call = ck.ex(field);
         let method = method_fn(inout ck, ex_type(in ck, call.x), call.y);
-        if method == NONE32 || param_pass_of(in ck, method, 0) != written {
+        if method == NONE32 {
+            // A sequence, slice or text operation has no function: its
+            // receiver pass is the operation's (`SeqOp::receiver_pass`).
+            let actual = builtin_pass_of_callee(inout ck, field, call.x, call.y);
+            if actual == NO_RECEIVER_PASS || actual != written {
+                return false;
+            }
+        } else if param_pass_of(in ck, method, 0) != written {
             return false;
         }
     }

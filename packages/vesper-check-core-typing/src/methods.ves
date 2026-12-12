@@ -47,6 +47,7 @@ const P_SINK: u8 = 2;
 const NO_ELEMENT_VIEW: u8 = 255;
 const AS_SLICE: Str = "as_slice";
 const AS_SLICE_MUT: Str = "as_slice_mut";
+const TRY_GET_MUT: Str = "try_get_mut";
 const AS_BYTES: Str = "as_bytes";
 const AS_STR: Str = "as_str";
 // Pattern kinds (keep equal to patterns.ves).
@@ -868,6 +869,44 @@ fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
         return seq_op(SEQ_FILL_RANGE, false);
     }
     op
+}
+
+// `builtin_receiver_pass` for a receiver that is no sequence, slice or text,
+// or a method that is none of that type's operations.
+pub const NO_RECEIVER_PASS: u8 = 255;
+
+// How the method `method` of `operands` arguments borrows a receiver of type
+// `ty` when it is a sequence, slice or `String`/`Str` operation
+// (`SeqOp::receiver_pass`, which `element_paths` asks), else NO_RECEIVER_PASS.
+pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> u8 {
+    if is_seq_or_slice(in ck, ty) {
+        let seq = is_seq(in ck, ty);
+        let op = seq_resolve(in ck, method, seq, operands);
+        if op.code == OP_NONE {
+            return NO_RECEIVER_PASS;
+        }
+        // A mutable element view or view of the whole place takes an `inout`
+        // pass Rust records beside the operation's (`element_view`): not
+        // modelled here.
+        if is_method(in ck, method, TRY_GET_MUT) || is_method(in ck, method, AS_SLICE_MUT) {
+            return NO_RECEIVER_PASS;
+        }
+        if seq_mutates(op) || (op.code == SEQ_SET && !seq) {
+            return P_INOUT;
+        }
+        return P_IN;
+    }
+    if is_string(in ck, ty) || is_str(in ck, ty) {
+        let op = resolve(in ck, method, ty);
+        if op == OP_NONE {
+            return NO_RECEIVER_PASS;
+        }
+        if mutates(op) {
+            return P_INOUT;
+        }
+        return P_IN;
+    }
+    NO_RECEIVER_PASS
 }
 
 // The receiver's own loan for a whole sequence view. Its enclosing
